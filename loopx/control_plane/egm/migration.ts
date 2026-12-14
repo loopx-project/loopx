@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 
 import type { JsonObject } from "../effect_program.ts";
 import { canonicalAuthorityObject, canonicalAuthoritySha256 } from "../coordination/authority_store_codec.ts";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { durableWriteJson } from "../effect_runtime_io.ts";
 import {
   egmMigrationMarkerPath,
@@ -81,7 +82,7 @@ async function readMarker(path: string): Promise<EgmMigrationMarker | null> {
       typeof value.source_revision !== "string" || typeof value.source_projection_sha256 !== "string" ||
       typeof value.target_store_identity !== "string" || typeof value.prepared_at !== "string" || !Number.isFinite(Date.parse(String(value.prepared_at))) ||
       (value.state === "completed" && (typeof value.completed_at !== "string" || !Number.isFinite(Date.parse(String(value.completed_at))) ||
-        typeof value.target_goal_revision !== "string" || !/^[0-9a-f]{64}$/u.test(value.target_goal_revision)))) {
+        typeof value.target_goal_revision !== "string" || !BARE_SHA256_PATTERN.test(value.target_goal_revision)))) {
     fail("invalid_marker", "EGM migration marker is invalid");
   }
   const marker = value as unknown as EgmMigrationMarker;

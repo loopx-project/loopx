@@ -103,6 +103,11 @@ const DECLARED_UNFOLDABLE: Record<string, { count: number; reason: string }> = {
 /** Every module that reads the owner, pinned so that dropping an import is loud. */
 const CANONICAL_CONSUMERS = [
   "control_plane/effect_program.ts",
+  "control_plane/egm/bundle.ts",
+  "control_plane/egm/migration.ts",
+  "control_plane/egm/model.ts",
+  "control_plane/egm/sqlite_store.ts",
+  "control_plane/egm/verification.ts",
   "control_plane/agents/supervisor_event_append.ts",
   "control_plane/capabilities/benchmark_cli_source_activation.ts",
   "control_plane/capabilities/change_quality_validation.ts",

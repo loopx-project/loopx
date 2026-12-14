@@ -1,4 +1,5 @@
 import { canonicalAuthoritySha256 } from "../coordination/authority_store_codec.ts";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 
 /** Pure EGM fill-lifecycle state and checkout-index invariants.
  *
@@ -206,7 +207,7 @@ export class EgmModelError extends Error {
   }
 }
 
-const DIGEST = /^[0-9a-f]{64}$/u;
+const DIGEST = BARE_SHA256_PATTERN;
 const TOKEN = /^[A-Za-z0-9_.:-]{1,160}$/u;
 const COMMIT = /^[0-9a-f]{7,64}$/u;
 

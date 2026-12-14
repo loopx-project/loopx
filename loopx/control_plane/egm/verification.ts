@@ -10,6 +10,7 @@ import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { EgmModelError, controllerVerificationBindingSha256, type EgmControllerVerificationReference, type EgmReservation } from "./model.ts";
 import { observeLeaseWorktree } from "../work_items/task_lease_workspace.ts";
 
@@ -193,7 +194,7 @@ export async function executeControllerVerification(input: {
   if (input.reservation.reservation_id !== input.reservation_id || input.reservation.grant_id !== input.grant_id || input.reservation.submission_id !== input.submission_id) {
     return {ok: false, operation_id: input.operation_id, reason_code: "invalid_manifest", reason: "verification identity does not match the reservation", failed_check: null};
   }
-  if (!/^[0-9a-f]{64}$/u.test(input.input_set_sha256)) {
+  if (!BARE_SHA256_PATTERN.test(input.input_set_sha256)) {
     return {ok: false, operation_id: input.operation_id, reason_code: "invalid_manifest", reason: "input_set_sha256 must be a lowercase SHA-256 digest", failed_check: null};
   }
   let checks: readonly EgmManifestCheck[];

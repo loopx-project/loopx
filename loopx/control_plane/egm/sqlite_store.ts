@@ -12,6 +12,7 @@ import type { DatabaseSync } from "node:sqlite";
 
 import type { JsonObject } from "../effect_program.ts";
 import { canonicalAuthorityBytes, canonicalAuthorityObject, canonicalAuthoritySha256 } from "../coordination/authority_store_codec.ts";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { sqliteAuthorityRuntime } from "../coordination/sqlite_runtime.ts";
 import {
   applyEgmBundle,
@@ -106,7 +107,7 @@ function parseObject(value: string, label: string): JsonObject {
 }
 
 function requireDigest(value: unknown, label: string): string {
-  if (typeof value !== "string" || !/^[0-9a-f]{64}$/u.test(value)) protocol(`${label} must be a lowercase SHA-256 digest`);
+  if (typeof value !== "string" || !BARE_SHA256_PATTERN.test(value)) protocol(`${label} must be a lowercase SHA-256 digest`);
   return value;
 }
 

@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 
 import type { JsonObject } from "../effect_program.ts";
 import { canonicalAuthorityObject } from "../coordination/authority_store_codec.ts";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { leaseOwnerRejection } from "../work_items/task_lease_eligibility.ts";
 import {
   EgmModelError,
@@ -129,7 +130,7 @@ function reservationById(projection: JsonObject, reservationId: string): EgmRese
 }
 
 function assertExpectedRevisions(state: EgmBundleState, goalId: string, expectedGoalRevision: string, expectedIndexRevision: string): void {
-  if (!/^[0-9a-f]{64}$/u.test(expectedGoalRevision) || !/^[0-9a-f]{64}$/u.test(expectedIndexRevision)) {
+  if (!BARE_SHA256_PATTERN.test(expectedGoalRevision) || !BARE_SHA256_PATTERN.test(expectedIndexRevision)) {
     fail("invalid_identity", "expected Goal and index revisions must be lowercase SHA-256 digests");
   }
   if (state.goal_revisions[goalId] !== expectedGoalRevision) {
@@ -362,7 +363,7 @@ export function emptyEgmBundleState(): EgmBundleState {
 
 export function egmBundleStateWithGoal(goalId: string, projection: JsonObject, state = emptyEgmBundleState(), goalRevision = "0".repeat(64)): EgmBundleState {
   if (projection.goal_id !== goalId) fail("invalid_identity", "Goal projection identity mismatch");
-  if (!/^[0-9a-f]{64}$/u.test(goalRevision)) fail("invalid_identity", "Goal revision must be a lowercase SHA-256 digest");
+  if (!BARE_SHA256_PATTERN.test(goalRevision)) fail("invalid_identity", "Goal revision must be a lowercase SHA-256 digest");
   return Object.freeze({
     ...state,
     goals: Object.freeze({...state.goals, [goalId]: projection}),
