@@ -13,7 +13,7 @@ from ..control_plane.coordination.configuration import resolve_coordination_runt
 from ..control_plane.coordination.promotion_review import execute_reviewed_coordination_promotion
 from ..control_plane.coordination.shadow_goal_scope import shadow_goal_scope
 from ..control_plane.projects.registry_codec import load_project_registry
-from ..paths import resolve_runtime_root
+from ..paths import resolve_runtime_root, validate_goal_id_path_segment
 from ..registry import find_registry_goal
 from ..control_plane.goals.state_resolution import resolve_goal_state
 
@@ -64,8 +64,8 @@ def register_coordination_shadow_command(
         action = actions.add_parser(name, help=help_text)
         action.add_argument("--goal-id", required=True)
         if name not in {"recover-promotion", "apply-import", "recover-import"}:
-            action.add_argument("--project", type=Path)
-            action.add_argument("--state-file", type=Path)
+            action.add_argument("--project")
+            action.add_argument("--state-file")
         if name in {"bootstrap", "rollback", "promote", "recover-promotion"}:
             action.add_argument(
                 "--execute",
@@ -73,7 +73,7 @@ def register_coordination_shadow_command(
                 help="Execute the administrative effect; otherwise preview only.",
             )
         if name in {"promote", "recover-promotion"}:
-            action.add_argument("--reviewed-plan", type=Path, required=name == "recover-promotion",
+            action.add_argument("--reviewed-plan", required=name == "recover-promotion",
                 help="Saved successful promotion preview or its exact reviewed_plan envelope. The plan owns operation and qualification policy.")
         if name == "rollback":
             selector = action.add_mutually_exclusive_group(required=True)
@@ -125,7 +125,7 @@ def register_coordination_shadow_command(
             )
         if name == "prepare-import":
             action.add_argument("--operation-id", required=True)
-            action.add_argument("--backup-manifest", type=Path,
+            action.add_argument("--backup-manifest",
                 help=("Existing private backup manifest. Omit to create or replay a scoped "
                       "local-authority migration backup that excludes unrelated artifacts."))
             action.add_argument("--provider", choices=("file", "sqlite"), required=True)
@@ -233,6 +233,82 @@ def _render(payload: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def _require_non_blank(value: object, flag: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{flag} must not be empty")
+    return value
+
+
+def _expand_path(value: object, flag: str) -> Path:
+    text = str(value) if isinstance(value, (str, Path)) else ""
+    if not text.strip():
+        raise ValueError(f"{flag} must be a non-empty path")
+    try:
+        return Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
+
+
+def _resolve_file_arg(value: object, flag: str) -> Path | None:
+    if value is None:
+        return None
+    path = _expand_path(value, flag)
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"{flag} must not be a broken symbolic link")
+    if path.exists() and path.is_dir():
+        raise ValueError(f"{flag} must be a file path, not a directory")
+    return path
+
+
+def _resolve_dir_arg(value: object, flag: str) -> Path | None:
+    if value is None:
+        return None
+    path = _expand_path(value, flag)
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"{flag} must not be a broken symbolic link")
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"{flag} must be a directory path, not a regular file")
+    return path
+
+
+def _validate_command_inputs(
+    args: argparse.Namespace,
+    *,
+    registry_path: Path,
+    runtime_root_arg: str | None,
+) -> tuple[str, Path, Path | None, Path | None, Path | None, Path | None]:
+    goal_id = validate_goal_id_path_segment(
+        _require_non_blank(args.goal_id, "--goal-id")
+    )
+    resolved_registry = _resolve_file_arg(registry_path, "--registry")
+    assert resolved_registry is not None
+    if runtime_root_arg is not None:
+        _resolve_dir_arg(runtime_root_arg, "--runtime-root")
+    project_override = _resolve_dir_arg(getattr(args, "project", None), "--project")
+    state_file_override = _resolve_file_arg(getattr(args, "state_file", None), "--state-file")
+    reviewed_path = _resolve_file_arg(getattr(args, "reviewed_plan", None), "--reviewed-plan")
+    backup_manifest = _resolve_file_arg(getattr(args, "backup_manifest", None), "--backup-manifest")
+    action = args.coordination_shadow_command
+    if action in {"prepare-import", "apply-import", "recover-import"}:
+        _require_non_blank(getattr(args, "operation_id", None), "--operation-id")
+    if action in {"apply-import", "recover-import"}:
+        _require_non_blank(getattr(args, "plan_sha256", None), "--plan-sha256")
+    if action == "read-candidate":
+        _require_non_blank(getattr(args, "todo_id", None), "--todo-id")
+    if action == "rollback":
+        if getattr(args, "provider_revision", None) is not None:
+            _require_non_blank(args.provider_revision, "--provider-revision")
+        if getattr(args, "bootstrap_operation_id", None) is not None:
+            _require_non_blank(args.bootstrap_operation_id, "--bootstrap-operation-id")
+    if action in {"qualify", "promote"}:
+        min_ops = getattr(args, "minimum_operations", None)
+        if min_ops is not None and min_ops <= 0:
+            raise ValueError("--minimum-operations must be a positive integer")
+        if any(not str(kind).strip() for kind in (getattr(args, "require_event_kind", None) or [])):
+            raise ValueError("--require-event-kind must not be empty")
+    return goal_id, resolved_registry, project_override, state_file_override, reviewed_path, backup_manifest
+
+
 def handle_coordination_shadow_command(
     args: argparse.Namespace,
     *,
@@ -244,39 +320,52 @@ def handle_coordination_shadow_command(
     if args.command != "coordination-shadow":
         return None
     try:
-        registry = load_project_registry(registry_path)
-        goal = find_registry_goal(registry, args.goal_id)
+        (
+            goal_id,
+            resolved_registry,
+            project_override,
+            state_file_override,
+            reviewed_path,
+            backup_manifest,
+        ) = _validate_command_inputs(
+            args,
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+        )
+        registry = load_project_registry(resolved_registry)
+        goal = find_registry_goal(registry, goal_id)
         if goal is None:
-            raise ValueError(f"goal {args.goal_id!r} is not present in the registry")
-        runtime_root = resolve_runtime_root(registry, runtime_root_arg, registry_path=registry_path)
+            raise ValueError(f"goal {goal_id!r} is not present in the registry")
+        runtime_root = resolve_runtime_root(registry, runtime_root_arg, registry_path=resolved_registry)
+        _resolve_dir_arg(runtime_root, "--runtime-root")
         if args.coordination_shadow_command in {"prepare-import", "apply-import", "recover-import"}:
             # Backup/source codecs bind physical Host paths. Resolve aliases at
             # this IO boundary, retaining the same identity across all phases.
             runtime_root = runtime_root.resolve()
             from ..control_plane.coordination.local_authority_shadow_projection import source_effect_runtime_result
             request = {"schema_version": "loopx_cold_source_import_request_v0",
-                "runtime_root": str(runtime_root.expanduser().absolute()), "goal_id": args.goal_id,
+                "runtime_root": str(runtime_root.expanduser().absolute()), "goal_id": goal_id,
                 "operation_id": args.operation_id}
             if args.coordination_shadow_command == "prepare-import":
                 from ..control_plane.coordination.cold_source_backup import (
                     create_cold_source_backup, read_cold_source_backup,
                 )
-                _, project, state_path = resolve_goal_state(registry=registry, goal_id=args.goal_id,
-                    project_override=args.project, state_file_override=args.state_file)
+                _, project, state_path = resolve_goal_state(registry=registry, goal_id=goal_id,
+                    project_override=project_override, state_file_override=state_file_override)
                 projection, snapshot = build_runtime_shadow_source_snapshot(goal=goal,
-                    runtime_root=runtime_root, state_path=state_path, registry_path=registry_path,
+                    runtime_root=runtime_root, state_path=state_path, registry_path=resolved_registry,
                     include_all_archived_todos=True)
                 source_paths = [
                     Path(snapshot["state_path"]), Path(snapshot["registry_source"]["path"]),
                     *(Path(item["path"]) for item in snapshot["evidence_files"]),
-                    runtime_root / "goals" / args.goal_id / "task-leases",
+                    runtime_root / "goals" / goal_id / "task-leases",
                 ]
-                source_backup = (read_cold_source_backup(args.backup_manifest,
+                source_backup = (read_cold_source_backup(backup_manifest,
                     source_paths=source_paths,
-                    workspace=runtime_root / "authority-transition" / "migration-work" / args.goal_id)
-                    if args.backup_manifest is not None else
+                    workspace=runtime_root / "authority-transition" / "migration-work" / goal_id)
+                    if backup_manifest is not None else
                     create_cold_source_backup(project=Path(project), runtime_root=runtime_root,
-                        registry_path=registry_path.resolve(), goal_id=args.goal_id,
+                        registry_path=resolved_registry.resolve(), goal_id=goal_id,
                         operation_id=args.operation_id, source_paths=source_paths))
                 request.update(action="prepare", projection=projection, source_snapshot=snapshot,
                     target_handoff_mode=args.target_handoff_mode, target_provider=args.provider,
@@ -290,12 +379,11 @@ def handle_coordination_shadow_command(
                 retry_safe=False, timeout=300.0)
             payload = {"ok": result.get("status") in {"prepared", "applied", "recovered", "replayed"},
                 "schema_version": "loopx_coordination_shadow_admin_v0",
-                "action": args.coordination_shadow_command, "goal_id": args.goal_id,
+                "action": args.coordination_shadow_command, "goal_id": goal_id,
                 "executed": result.get("executed") is True, "cold_import": result,
                 "decision_read_from_shadow": False}
             print_payload(payload, output_format(args), _render)
             return 0 if payload["ok"] else 1
-        reviewed_path = getattr(args, "reviewed_plan", None)
         reviewed_plan = None
         if reviewed_path is not None:
             reviewed_plan = json.loads(reviewed_path.read_text(encoding="utf-8"))
@@ -305,13 +393,13 @@ def handle_coordination_shadow_command(
             if reviewed_plan is None:
                 raise ValueError("promotion recovery requires --reviewed-plan")
             promotion = execute_reviewed_coordination_promotion(
-                reviewed_plan=reviewed_plan, runtime_root=runtime_root, goal_id=args.goal_id,
+                reviewed_plan=reviewed_plan, runtime_root=runtime_root, goal_id=goal_id,
                 action="recover", execute=bool(args.execute),
             )
             payload = {
                 "ok": promotion.get("status") in {"recovery_ready", "applied", "replayed", "recovered"},
                 "schema_version": "loopx_coordination_shadow_admin_v0",
-                "action": "recover-promotion", "goal_id": args.goal_id,
+                "action": "recover-promotion", "goal_id": goal_id,
                 "executed": promotion.get("executed") is True, "promotion": promotion,
                 "decision_read_from_shadow": False,
             }
@@ -320,19 +408,19 @@ def handle_coordination_shadow_command(
         if args.coordination_shadow_command == "inspect-source":
             from ..control_plane.coordination.local_authority_shadow_projection import source_effect_runtime_result
 
-            _, _, state_path = resolve_goal_state(registry=registry, goal_id=args.goal_id,
-                project_override=args.project, state_file_override=args.state_file)
+            _, _, state_path = resolve_goal_state(registry=registry, goal_id=goal_id,
+                project_override=project_override, state_file_override=state_file_override)
             projection, snapshot = build_runtime_shadow_source_snapshot(goal=goal,
-                runtime_root=runtime_root, state_path=state_path, registry_path=registry_path,
+                runtime_root=runtime_root, state_path=state_path, registry_path=resolved_registry,
                 include_all_archived_todos=True)
             inventory = source_effect_runtime_result("coordination.source.inspect", {
                 "schema_version": "loopx_cold_source_inspection_request_v0",
-                "runtime_root": str(runtime_root.expanduser().absolute()), "goal_id": args.goal_id,
+                "runtime_root": str(runtime_root.expanduser().absolute()), "goal_id": goal_id,
                 "projection": projection, "source_snapshot": snapshot,
             })
             payload = {"ok": inventory.get("status") == "inspected",
                 "schema_version": "loopx_coordination_shadow_admin_v0",
-                "action": "inspect-source", "goal_id": args.goal_id,
+                "action": "inspect-source", "goal_id": goal_id,
                 "executed": False, "source_inventory": inventory,
                 "decision_read_from_shadow": False}
             print_payload(payload, output_format(args), _render)
@@ -347,7 +435,7 @@ def handle_coordination_shadow_command(
                 "ok": False,
                 "schema_version": "loopx_coordination_shadow_admin_v0",
                 "action": args.coordination_shadow_command,
-                "goal_id": args.goal_id,
+                "goal_id": goal_id,
                 "executed": False,
                 "configuration": {
                     "enabled": False,
@@ -361,13 +449,13 @@ def handle_coordination_shadow_command(
             print_payload(payload, output_format(args), _render)
             return 1
 
-        _, _, state_path = resolve_goal_state(registry=registry, goal_id=args.goal_id,
-            project_override=args.project, state_file_override=args.state_file)
+        _, _, state_path = resolve_goal_state(registry=registry, goal_id=goal_id,
+            project_override=project_override, state_file_override=state_file_override)
         if args.coordination_shadow_command == "rollback":
             projection, source_snapshot = {}, {"state_path": str(state_path)}
         else:
             projection, source_snapshot = build_runtime_shadow_source_snapshot(goal=goal,
-                runtime_root=runtime_root, state_path=state_path, registry_path=registry_path)
+                runtime_root=runtime_root, state_path=state_path, registry_path=resolved_registry)
         projection_version = _projection_version(projection)
         projected_todos = projection.get("todos")
         projected_leases = projection.get("leases")
