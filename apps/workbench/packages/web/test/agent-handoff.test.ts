@@ -439,3 +439,86 @@ test('replacing an owner credential clears its privileges before the link check 
   await act(async () => { respond(Response.json({ auth_error: 'link_expired' }, { status: 401 })); });
   assert.equal(seen.at(-1), 'link_expired');
 });
+
+for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched']) {
+  test(`linked receiver handles a stalled ${stall} read without widening access`, async t => {
+    const { ManagedConversation } = await import('../src/components/OriginalConversations');
+    const { t: tr } = await import('../src/i18n');
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
+    Object.assign(globalThis, { React });
+    const base = '/api/loopx/api/chat/sessions';
+    const directory = base + '?goal_id=book&managed_agent_id=editor&session_id=received';
+    const reads: string[] = [];
+    let checks = 0;
+    let blocked = true;
+    let denied = false;
+    const stalled: AbortSignal[] = [];
+    t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+      reads.push((init.method ?? 'GET') + ' ' + path);
+      const signal = init.signal!;
+      const hang = () => new Promise<never>((_, reject) => {
+        stalled.push(signal);
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+      if (path === directory) {
+        checks++;
+        if (blocked && (stall === 'persistent' || (checks === 1 && stall !== 'body'))) return hang();
+        if (denied || stall === 'revoked') return new Response(null, { status: 403 });
+        return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
+          managed_agent_id: 'editor', goal_instance_id: 'edition', sessions: [session] });
+      }
+      if (path === base + '/received') {
+        if (stall === 'body' && checks === 1) return { ok: true, status: 200, json: hang };
+        return Response.json({ ok: true, session, schema_version: 'loopx_chat_store_v1', messages: [
+          { role: 'user', turn_id: 'receipt', message_id: 'setup', text: 'Hidden preparation' },
+          { role: 'agent', turn_id: 'later', message_id: 'reply', text: 'Verified result' },
+        ] });
+      }
+      return Response.json({ ok: true, available: true, session_id: 'received', managed_agent_id: 'editor' });
+    });
+    let ui!: ReactTestRenderer;
+    await act(async () => { ui = create(React.createElement(ManagedConversation, {
+      handoff, active: true, readOnly: true, token: 'test',
+    })); });
+    t.after(async () => {
+      await act(async () => ui.unmount());
+      if (prior) Object.defineProperty(globalThis, 'React', prior);
+      else Reflect.deleteProperty(globalThis, 'React');
+    });
+    const text = () => JSON.stringify(ui.toJSON());
+    assert.ok(text().includes(tr('common.loading')));
+    if (stall === 'switched') await act(async () => ui.update(React.createElement('div')));
+    await act(async () => t.mock.timers.tick(5_000));
+    assert.equal(stalled[0].aborted, true);
+    if (stall === 'switched') {
+      assert.deepEqual(reads, ['GET ' + directory]);
+      return;
+    }
+    assert.equal(checks, 2, 'recheck registration before retrying the transcript');
+    if (stall === 'persistent' || stall === 'revoked') {
+      await act(async () => t.mock.timers.tick(15_000));
+      const alert = ui.root.findByProps({ role: 'alert' });
+      assert.ok(!text().includes(tr('common.loading')));
+      assert.deepEqual(reads, ['GET ' + directory, 'GET ' + directory]);
+      if (stall === 'revoked') return;
+      assert.equal(stalled[1].aborted, true);
+      blocked = false;
+      await act(async () => alert.findByType('button').props.onClick());
+    }
+    assert.match(text(), /Verified result/);
+    assert.doesNotMatch(text(), /Hidden preparation|data-managed-(advance|continue)|textarea/);
+    assert.deepEqual(new Set(reads), new Set(['GET ' + directory, 'GET ' + base + '/received',
+      'GET ' + base + '/received/native-turn?agent_id=editor']));
+
+    // A recovered read is not a grant to keep showing the transcript after revocation.
+    const priorChecks = checks;
+    denied = true;
+    await act(async () => t.mock.timers.tick(10_000));
+    assert.equal(checks, priorChecks + 1);
+    assert.doesNotMatch(text(), /Verified result/);
+    assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+    await act(async () => t.mock.timers.tick(60_000));
+    assert.equal(checks, priorChecks + 1, 'a denial stops background polling');
+  });
+}
