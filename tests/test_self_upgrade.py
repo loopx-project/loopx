@@ -2555,3 +2555,145 @@ def test_finish_upgrade_stop_to_start_concurrent_launch_verifies_adoption(
             stop_a()
             if stop_b_holder:
                 stop_b_holder[0]()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix domain sockets test")
+@pytest.mark.parametrize(
+    "scenario,expected_retry_ok,expected_restart,expected_status",
+    [
+        ("unpinned_old_bundled_release", False, "stop_timed_out", "stop_timed_out"),
+        ("pinned_independent", True, "skipped_different_app_dir", "bundled"),
+    ],
+)
+def test_finish_upgrade_retry_while_workbench_stopping_preserves_incomplete_until_closed(
+    tmp_path: Path,
+    monkeypatch,
+    scenario: str,
+    expected_retry_ok: bool,
+    expected_restart: str,
+    expected_status: str,
+):
+    import socket as sock_mod
+    import tempfile
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    repo_root = Path(__file__).resolve().parents[1]
+    releases_dir = tmp_path / "releases"
+    old_release = releases_dir / "20261213T171903Z"
+    new_release = releases_dir / "20261214T042211Z"
+    (new_release / "scripts").mkdir(parents=True)
+    wrapper = new_release / "scripts/loopx"
+    start_log = tmp_path / "start-calls.log"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f"for arg in \"$@\"; do if [ \"$arg\" = \"start\" ]; then echo \"$*\" >> \"{start_log}\"; fi; done\n"
+        f"PYTHONPATH={repo_root} exec {sys.executable} -m loopx.cli \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    old_bundled_dir = old_release / "apps/workbench"
+    new_bundled_dir = new_release / "apps/workbench"
+    pinned_dir = tmp_path / "custom-checkout/apps/workbench"
+    _make_built_workbench(old_bundled_dir)
+    _make_built_workbench(new_bundled_dir)
+    _make_built_workbench(pinned_dir)
+
+    running_app_dir = (
+        old_bundled_dir if scenario == "unpinned_old_bundled_release" else pinned_dir
+    )
+    app_dir_pinned = scenario == "pinned_independent"
+
+    with tempfile.TemporaryDirectory(prefix="wb-stopping-", dir="/tmp") as raw_state:
+        state_dir = Path(raw_state)
+        socket_path = state_dir / "lifecycle.sock"
+        (state_dir / "launch.json").write_text(
+            json.dumps({
+                "appDir": str(running_app_dir),
+                "appDirPinned": app_dir_pinned,
+                "sourceRoot": str(old_release),
+            }),
+            encoding="utf-8",
+        )
+        stop_srv, stop_requests = _start_unix_workbench_listener(
+            socket_path,
+            {
+                "ok": True,
+                "service": "loopx-workbench",
+                "instance_id": "inst-draining",
+                "state": "running",
+                "pid": os.getpid(),
+                "parent_pid": 0,
+                "url": "http://127.0.0.1:8796",
+                "app_dir": str(running_app_dir),
+                "state_dir": str(state_dir),
+                "running_threads": 0,
+            },
+            shutdown_delay_seconds=None,
+        )
+        monkeypatch.setenv("LOOPX_RELEASES_DIR", str(releases_dir))
+        monkeypatch.setenv("WORKBENCH_STATE_DIR", str(state_dir))
+        monkeypatch.setattr(
+            upgrade_mod,
+            "_sync_workbench_for_upgrade",
+            lambda *_args, **_kwargs: {
+                "ok": True,
+                "status": "bundled",
+                "revision": "a" * 40,
+                "workbench_dir": str(new_bundled_dir),
+                "changes_applied": False,
+            },
+        )
+        monkeypatch.setattr(
+            upgrade_mod,
+            "_upgrade_desktop",
+            lambda *_args, **_kwargs: {"ok": True, "status": "ready", "readback": {"app_version": "2.0.0"}},
+        )
+        upgrade_input = {
+            "ok": True,
+            "execute_requested": True,
+            "execution": {
+                "installed_runtime_identity": {
+                    "package_version": "2.4.3",
+                    "release_id": "20261214T042211Z",
+                }
+            },
+            "desktop_upgrade": {"status": "planned"},
+        }
+        try:
+            # First accept one /stop while keeping the listener alive in `stopping` state.
+            with sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as client:
+                client.connect(str(socket_path))
+                client.sendall(
+                    b"POST /stop HTTP/1.1\r\nHost: localhost\r\nx-loopx-instance: inst-draining\r\nConnection: close\r\n\r\n"
+                )
+                first_resp = client.recv(4096)
+            assert b'"state": "stopping"' in first_resp
+            assert stop_requests == [{"path": "/stop", "instance": "inst-draining"}]
+
+            # Retry upgrade while the previous stop is still draining.
+            result = finish_upgrade(dict(upgrade_input), timeout_seconds=10)
+            assert stop_requests == [{"path": "/stop", "instance": "inst-draining"}]
+            assert not start_log.exists()
+            assert result["ok"] is expected_retry_ok
+            assert result["upgrade_complete"] is expected_retry_ok
+            assert result["workbench_upgrade"]["ok"] is expected_retry_ok
+            assert result["workbench_upgrade"]["daemon_restart"] == expected_restart
+            assert result["workbench_upgrade"]["status"] == expected_status
+            if not expected_retry_ok:
+                assert result["workbench_upgrade"]["restart_required"] is True
+                assert "still shutting down" in result["recommended_action"]
+                assert "Wait for shutdown" in result["recommended_action"]
+                md = render_upgrade_markdown(result)
+                assert md.startswith("LoopX upgrade incomplete.")
+                assert "LoopX upgrade completed." not in md
+
+                # Once the draining listener closes, retrying upgrade completes cleanly.
+                stop_srv()
+                recovered = finish_upgrade(dict(upgrade_input), timeout_seconds=10)
+                assert recovered["ok"] is True
+                assert recovered["upgrade_complete"] is True
+                assert recovered["workbench_upgrade"]["daemon_restart"] == "not_running"
+                assert stop_requests == [{"path": "/stop", "instance": "inst-draining"}]
+                assert render_upgrade_markdown(recovered).startswith("LoopX upgrade completed.")
+        finally:
+            stop_srv()

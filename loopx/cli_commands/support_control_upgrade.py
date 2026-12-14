@@ -1061,19 +1061,34 @@ def _refresh_running_workbench(
     status = _query_workbench_status(wrapper, env=child_env, timeout_seconds=timeout_seconds)
     if status is None:
         return {**workbench, "daemon_restart": "status_unavailable"}
-    if status.get("service") != "loopx-workbench" or status.get("state") != "running":
+    state = status.get("state")
+    if status.get("service") != "loopx-workbench" or state not in {"running", "stopping"}:
         return {**workbench, "daemon_restart": "not_running"}
-
-    instance_id_raw = status.get("instance_id")
-    if not isinstance(instance_id_raw, str) or not instance_id_raw.strip():
-        return {**workbench, "daemon_restart": "status_unavailable"}
-    instance_id = instance_id_raw.strip()
 
     try:
         upgraded_app_dir = Path(upgraded_dir_raw).resolve()
         release_root_resolved = release_root.resolve()
     except OSError:
         return {**workbench, "daemon_restart": "status_unavailable"}
+
+    if state == "stopping":
+        skip_reason, _ = _workbench_restart_eligibility(
+            status,
+            workbench,
+            upgraded_app_dir=upgraded_app_dir,
+            release_root_resolved=release_root_resolved,
+        )
+        if skip_reason == "skipped_different_app_dir":
+            return {**workbench, "daemon_restart": skip_reason}
+        return _workbench_stop_timed_out_result(
+            workbench,
+            reason="Workbench accepted stop and is still shutting down",
+        )
+
+    instance_id_raw = status.get("instance_id")
+    if not isinstance(instance_id_raw, str) or not instance_id_raw.strip():
+        return {**workbench, "daemon_restart": "status_unavailable"}
+    instance_id = instance_id_raw.strip()
 
     skip_reason, state_dir = _workbench_restart_eligibility(
         status,
