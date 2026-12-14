@@ -291,3 +291,40 @@ def test_authority_archive_handles_home_expansion_and_missing_user_fail_closed(
         env=env,
     )
     _assert_failed_no_change(bad_common, expected_substring="common_runtime_root")
+
+    # Dangling parent symlink and regular-file parent ancestor fail closed before dispatch.
+    broken_link = tmp_path / "broken-parent"
+    broken_link.symlink_to(tmp_path / "missing-target")
+    regular_file = tmp_path / "not-a-dir.txt"
+    regular_file.write_text("x", encoding="utf-8")
+
+    for cli_args, expected in (
+        (["--registry", str(registry), "--runtime-root", str(broken_link / "rt"), "authority-archive", "export", "--goal-id", "home-expand-goal", "--archive", str(tmp_path / "out1.ndjson")], "--runtime-root"),
+        (["--registry", str(registry), "--runtime-root", str(regular_file / "rt"), "authority-archive", "export", "--goal-id", "home-expand-goal", "--archive", str(tmp_path / "out2.ndjson")], "--runtime-root"),
+        (["--registry", str(registry), "--runtime-root", str(runtime), "authority-archive", "export", "--goal-id", "home-expand-goal", "--archive", str(broken_link / "out3.ndjson")], "--archive"),
+        (["--registry", str(registry), "--runtime-root", str(runtime), "authority-archive", "migrate", "--goal-id", "home-expand-goal", "--plan", str(broken_link / "plan.json"), "--plan-sha256", "a" * 64, "--execute"], "--plan"),
+    ):
+        completed = _run_cli(cli_args, cwd=tmp_path, env=env)
+        _assert_failed_no_change(completed, expected_substring=expected)
+
+    # Positive contrast: valid symlink parent directory still exports cleanly.
+    valid_parent = tmp_path / "valid-parent"
+    valid_parent.symlink_to(fake_home)
+    via_link = _run_cli(
+        [
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(valid_parent / "runtime"),
+            "authority-archive",
+            "export",
+            "--goal-id",
+            "home-expand-goal",
+            "--archive",
+            str(valid_parent / "exported-via-link.ndjson"),
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert via_link.returncode == 0, via_link.stdout + via_link.stderr
+    assert json.loads(via_link.stdout)["status"] == "exported"

@@ -33,8 +33,29 @@ def _expand_non_empty_path(value: str | Path, flag: str) -> Path:
         raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
 
 
+def _validate_path_ancestors(path: Path, flag: str) -> Path:
+    for parent in path.parents:
+        if parent.is_symlink() and not parent.is_dir():
+            raise ValueError(f"{flag} parent symlink target is not an existing directory")
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"{flag} parent path must be a directory")
+    return path
+
+
+def _validate_directory_target(path: Path, flag: str) -> Path:
+    if path.is_symlink() and not path.is_dir():
+        raise ValueError(f"{flag} symlink target is not an existing directory")
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"{flag} must be a directory, not a file")
+    return _validate_path_ancestors(path, flag)
+
+
 def _require_resolved_path(value: str | Path, flag: str) -> Path:
-    return _expand_non_empty_path(value, flag).resolve()
+    expanded = _expand_non_empty_path(value, flag)
+    if expanded.is_symlink() and not expanded.exists():
+        raise ValueError(f"{flag} symlink target does not exist")
+    _validate_path_ancestors(expanded, flag)
+    return expanded.resolve()
 
 
 def _resolve_archive_runtime_root(
@@ -44,9 +65,10 @@ def _resolve_archive_runtime_root(
     if runtime_root_arg is not None:
         _expand_non_empty_path(runtime_root_arg, "--runtime-root")
         try:
-            return resolve_runtime_root({}, runtime_root_arg, registry_path=registry_path)
+            resolved = resolve_runtime_root({}, runtime_root_arg, registry_path=registry_path)
         except RuntimeError as exc:
             raise ValueError(f"--runtime-root could not expand home directory: {exc}") from exc
+        return _validate_directory_target(resolved, "--runtime-root")
     registry = load_registry(registry_path)
     raw_declared = registry.get("common_runtime_root") if isinstance(registry, dict) else None
     if raw_declared is not None:
@@ -56,9 +78,10 @@ def _resolve_archive_runtime_root(
         if declared_text and not declared_text.strip():
             raise ValueError("common_runtime_root must not be whitespace-only")
     try:
-        return resolve_runtime_root(registry, None, registry_path=registry_path)
+        resolved = resolve_runtime_root(registry, None, registry_path=registry_path)
     except RuntimeError as exc:
         raise ValueError(f"common_runtime_root could not expand home directory: {exc}") from exc
+    return _validate_directory_target(resolved, "common_runtime_root")
 
 
 def register_authority_archive_command(
