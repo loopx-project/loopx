@@ -362,7 +362,8 @@ def test_minimum_interval_defers_even_authorized_repair(monkeypatch):
              "automation_cadence_readback": {"min_interval_minutes": 720,
                  "eligibility": {"eligible_now": False, "next_eligible_at_ms": 4070908800000}}}
     monkeypatch.setattr(continuation, "native_command", lambda *a, **k: guard)
-    assert continuation.check_continuation(SimpleNamespace(controller=controller), actor, ()) == (actor, guard)
+    service = SimpleNamespace(controller=controller, store=SimpleNamespace())
+    assert continuation.check_continuation(service, actor, ()) == (actor, guard)
     status = continuation.continuation_status(controller, actor)
     assert status["state"] == "scheduled" and status["next_eligible_at_ms"] == 4070908800000
     assert not status["independent_worktree"]
