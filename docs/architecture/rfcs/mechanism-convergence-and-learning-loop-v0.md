@@ -342,6 +342,14 @@ They do not yet trace a Workbench dispatch to the original Core delegation.
 | Does the original conversation receive a deferred notice after restart? | In [#11177](https://github.com/loopx-project/loopx/pull/11177) at `a30dced58f`, the compiled macOS daemon with SQLite and synthetic adapters delivered once on the unchanged route. Removing the binding, changing the Goal, replacing its instance or adding an instance to a legacy binding kept the notice pending without delivery. | Two unversioned bindings cannot distinguish a recreated Goal with the same name. The earlier Linux run covered `a4d34eacc3`. |
 | When is a corrected request overdue? | In [#11200](https://github.com/loopx-project/loopx/pull/11200) at `de8b40c939`, a request delivered at 00:00 was revised at 09:00. Both Core readers stayed quiet through 12:59:59. At 13:00 the receiver inbox showed one reminder for revision two. Replay and both readers suppressed duplicates. | Debian ARM64, File and SQLite, controlled clock and local inbox. Missing, retiring or conflicting Goal bindings prevented a new receipt. No external delivery was tested. |
 
+At `c54fda9fac` in #11177, rebinding the parent to another Goal instance
+blocked both concurrent and stored retries of the same client request.
+Restoring the original binding returned the original task. A change during
+agent selection left the request key unused. The client key alone cannot
+identify a Core delegation. At `eab38c22db` in #11200, Chat kept the answer
+when the reminder lacked a binding. After binding, the receiver saw one
+reminder. Reading that history in Workbench does not prove daemon delivery.
+
 **Acceptance examples.** Enable supervision with no child tasks, explicitly
 authorize future tasks, close the page, dispatch a task, restart the daemon
 and reopen the page.
@@ -437,6 +445,13 @@ returned all three receipts to their respective Controllers, rejected the
 other Controller and the Worker, and preserved journals, transcripts and
 debits byte for byte. This covers the daemon API and CLI. Browser, Core HTTP
 and automatic recovery remain outside this check.
+
+A later Debian ARM64 check used [#11172](https://github.com/loopx-project/loopx/pull/11172)
+at `8eea01935a` with Workbench `a4d34eacc3`. On File and SQLite,
+Chromium showed the failed and committed Turns at widths of 1280 and
+390 pixels after restart. With the CLI unavailable, the daemon returned
+409 and the page disabled sending. Restoring the CLI recovered the same
+Turn key without changing journals, transcripts or debits.
 
 A separate SQLite control with all protected directories present failed to
 start the sandbox launcher with `CODEX_HOME` under `/tmp`. Moving the binary
@@ -742,6 +757,15 @@ aborted control attempt lacked complete usage. Equal counts conceal
 different outcomes, so these runs do not establish lower total cost for
 equivalent work.
 
+Across these two transfer tasks, Recall took 81.98 s less measured wall
+time and 0.73 s more child CPU time. Charging Recall the 23.36 s cold start
+and each arm its measured preflight setup reduces the time difference to
+52.06 s. Another 262.43 s between service readiness and the trials remains
+unallocated, including checks and possible idle time. Charging more than
+52.06 s of extra overhead to Recall would reverse the comparison. The
+aborted control recorded 17 distinct responses. Its repeated final token
+count adds no usage and cannot rule out an unmetered request.
+
 ### C1 cold full-context comparison on the native Host
 
 On 2026-12-01, the original quota packet and current Complete Turn ran the same
@@ -804,6 +828,15 @@ Complete Turn used less measured time and fewer model tokens in this recovery
 pair. The cold pair above measured higher time and token use. These are
 fixed-order observations. Interruption after writeback remains a separate case.
 [Recompute both interrupted runs, original receipts and usage](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7299508121).
+
+**Retry after a rejected result.** In [#11170](https://github.com/loopx-project/loopx/pull/11170)
+at `193ed3c434`, Codex CLI 0.172.0 used fixed local responses on File and
+SQLite. The first result omitted a required successor. After session
+replacement, two retries per store left the journal unchanged and made no
+provider request. Restoring the original binding allowed the same Turn to
+commit one successor with one debit. Preview and terminal replay changed
+neither the transcript nor the debit count. This checks recovery with a
+supplied correction. It does not measure whether a model follows the guidance.
 
 ### C3/C4 native role recovery within one C1 Turn
 
@@ -1117,6 +1150,14 @@ managed executor settings. SDK `0.1.5rc1` left no endpoint binding. With
 [OAR profile](../../../loopx/hosts/dsh/session_profile.py) includes the
 execution engine. A matching historical SDK profile alone cannot authorize
 a change of engine.
+
+**Registration cannot recover missing ownership.** At `0094ab49fe` in
+[#11160](https://github.com/loopx-project/loopx/pull/11160), the full CLI
+registered isolated `source_session_v1` Goals on File and SQLite. Core
+2.4.1 and 2.4.3 read the same instance on each store. The lifecycle profile
+refused all four DSH launches before any provider request or debit. The
+full CLI also refused Todo creation on both stores. A new registration
+therefore supplies no evidence tying an older session to that instance.
 
 Before default adoption, verify that the installed OAR path can bind a
 legacy session to its original Goal, Agent, Todo and launch profile from
