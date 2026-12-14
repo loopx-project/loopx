@@ -190,14 +190,14 @@ def _read_markdown(
                 compact_bytes = len((compact + os.linesep).encode("utf-8"))
                 if compact_bytes <= min(inline_limit, output_bytes):
                     return compact, True
-                # Keep large comparisons with their immutable source. The full
-                # Inbox remains the sole baseline even when paging the changes.
+                # A progressive view and its source are both immutable. Never
+                # publish a paged comparison over the new file baseline.
                 if compact_bytes < size:
                     from ..control_plane.turn_driver.decision_capture import capture_context_projection
 
                     try:
                         reference = capture_context_projection(delta, directory=Path(reference["path"]).parent,
-                            filename="required-context.json", max_page_output_bytes=output_bytes)
+                            filename="delivery.json", max_page_output_bytes=output_bytes)
                     except (OSError, ValueError):
                         pass  # Read the exact current snapshot instead.
         if reference.get("available") is not False:

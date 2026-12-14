@@ -580,7 +580,7 @@ def capture_context_projection(
     """Save the full projection independently of the optional presentation codec."""
     from ...command_invocation import current_loopx_cli_argv
 
-    if filename not in ("projection.json", "required-context.json"):
+    if filename not in ("projection.json", "required-context.json", "delivery.json"):
         raise ValueError("unsupported captured context filename")
     projection = directory / filename
     digest = write_decision_capture(projection, payload)

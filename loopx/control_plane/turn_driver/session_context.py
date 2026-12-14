@@ -38,12 +38,12 @@ def prepare_session_file_context(
     if prune_root is not None:
         prune_root(root)
     offer = Path(mkdtemp(prefix="context-", dir=root))
-    # The managed packet already contains quota's progressive opening. A second
-    # progressive pass over the instruction wrapper would address the wrong source.
+    # Model input wraps Quota's already-projected work. The Inbox has its
+    # own raw source and uses the same progressive pass before file comparison.
     prepared = prepare_codex_context(payload, directory=cursor, capture_directory=offer,
         goal_id=identity["goal_id"], agent_id=identity["agent_id"], surface=surface,
         capture_id=capture_id, captured_file_session=native_session, continuity_generation=continuity_generation,
-        progressive_enabled=False if surface in ("managed_model_input", "managed_inbox") else None,
+        progressive_enabled=surface != "managed_model_input",
         include_initial_read_plan=False, max_page_output_bytes=max_page_output_bytes)
     return prepared, offer
 
@@ -92,9 +92,10 @@ def managed_session_inbox_delivery(
         wire["recovery"]["sha256"] = recovery["sha256"]
         wire["instruction"] = (
             "This compares files, not observed reads. Use only with the fully read base SHA-256. "
-            "If the base is missing, incomplete, compacted or uncertain, read the current full Inbox "
+            "If the base is missing, incomplete, compacted or uncertain, read the current Inbox view "
             "via recovery.command through EOF and verify recovery.sha256 before work. "
-            "Review full current items with their page's shared_item_guidance before acting. "
+            "For supporting_material_pointer rows select the full row from the current context_details source "
+            "before use, including this Turn's peer token. Apply each page's shared_item_guidance. "
             "value replaces, from copies from the immutable base, edit patches that copy, values assigns "
             "fields, changed/items recurse, removed deletes keys and length sets array length."
         )

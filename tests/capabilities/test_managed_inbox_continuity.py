@@ -1,6 +1,7 @@
 """The managed worker can read a complete current Inbox without another receipt."""
 from functools import partial
 import json
+from pathlib import Path
 import shlex
 
 import pytest
@@ -129,13 +130,32 @@ def test_required_inbox_and_work_prompt_resume_independently(steward, tmp_path, 
                     "context": "Independent observations. " * 24, "constraints": [], "inputs": [],
                     "acceptance": ["Report findings."], "return_requirement": "Return to requester.",
                 })
+    # The fake native server reports compaction while completing the second
+    # request. Both independent input streams must retire their baselines.
+    server = Path(runtime.codex_bin)
+    marker = "        response = 'Visible runtime response."
+    server.write_text(server.read_text().replace(marker, """
+        if turn_count == 2:
+            for event in ("item/started", "item/completed"):
+                print(json.dumps({"method": event, "params": {
+                    "threadId": "durable-thread", "turnId": active_turn,
+                    "item": {"id": "compact", "type": "contextCompaction"}}}), flush=True)
+""" + marker, 1))
     offset = capture.stat().st_size
-    for operation in ("first", "second"):
+    for operation in ("first", "second", "after-compaction", "resumed"):
         turn, created = service.submit(session["session_id"], agent_id=actor["agent_id"],
                                        operation_id=operation, todo_id=todo)
         assert created and finish(runtime, turn)["response"]["native_loopx"]["effects"]["host_invoked"]
     calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
-    first, second = [row["params"]["input"][0]["text"] for row in calls if row["method"] == "turn/start"]
+    first, second, cold, resumed = [
+        row["params"]["input"][0]["text"] for row in calls if row["method"] == "turn/start"
+    ]
+    replacement, fresh_digest = _document(cold)
+    following, _ = _document(resumed)
+    assert fresh_digest and len(replacement["items"]) == 7
+    assert following["mode"] == "delta" and following["base"]["sha256"] == fresh_digest
+    assert '"continuity_basis":"captured_file"' not in cold.split("# Manager Inbox")[0]
+    assert '"continuity_basis":"captured_file"' in resumed.split("# Manager Inbox")[0]
     prior, digest = _document(first)
     delta, _ = _document(second)
     assert digest and delta["mode"] == "delta" and delta["base"]["sha256"] == digest
@@ -144,3 +164,92 @@ def test_required_inbox_and_work_prompt_resume_independently(steward, tmp_path, 
     for view in (prior, snapshot):
         assert len(view["items"]) == 7
         assert any(item["request_id"] == rid and item["recorded_decision"] is None for item in view["items"])
+
+
+def _large_inbox(note="Original source", generation=1):
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Check the receipt",
+             "context": "Compare against the previous receipt. " * 100,
+             "inputs": [], "acceptance": ["Return the evidence."], "constraints": ["Keep the owner."],
+             "return_requirement": "Return to sender."}
+    incoming = {"schema_version": "loopx_manager_context_entry_v1", "request_id": "a" * 64,
+                "agent_id": "member", "goal_id": "goal", "brief": brief, "message": note * 200,
+                "inbox_state": "awaiting_conclusion", "receiver_decision_recorded": True,
+                "recorded_decision": "adopt", "receiver_followthrough": {
+                    "recorded_decision": "adopt", "assessment_required": False, "answer_owed": True,
+                    "step": "review_request_work", "linked_todos": [], "evidence_refs": []}}
+    peer = {"request_id": "b" * 64, "agent_id": "peer", "text": "One condition is outstanding.",
+            "brief": brief, "result_key": "conclusion", "read_token": str(generation) * 64}
+    return {"pages": [
+        {"ok": True, "items": [incoming], "open_request_summaries": [{"request_id": "c" * 64}]},
+        {"ok": True, "items": [], "peer_returns": {"items": [peer], "next_cursor": None}},
+    ]}
+
+
+def _check_opening(view, source):
+    first, last = view["pages"]
+    assessed, = first["items"]
+    peer, = last["peer_returns"]["items"]
+    assert assessed["recorded_decision"] == "adopt" and "message" not in assessed
+    assert assessed["brief"]["constraints"] == ["Keep the owner."] and "context" not in assessed["brief"]
+    assert first["open_request_summaries"] == source["pages"][0]["open_request_summaries"]
+    assert peer["text"] == "One condition is outstanding." and "read_token" not in peer
+    details = view["context_details"]
+    assert details["unread_context_index"]["coverage_confirmed"] is False
+    pointers = [assessed["supporting_material_pointer"], peer["supporting_material_pointer"]]
+    assert pointers == ["/pages/0/items/0", "/pages/1/peer_returns/items/0"]
+    assert details["unread_context_index"]["pointers"] == pointers
+    _, _, original = _read(details["command_template"], details["sha256"])
+    assert original == source
+    return pointers
+
+
+def test_current_inbox_rebuilds_once_after_compaction_then_compares_the_new_opening(tmp_path):
+    original = _large_inbox()
+    first, _ = _render(tmp_path, "one", original)
+    _check_opening(first, original)
+    current = _large_inbox("New source", 2)
+    second, digest = _render(tmp_path, "two", current, epoch="compacted")
+    _check_opening(second, current)
+    before = second["pages"][0]["items"][0]["supporting_material_digest"]
+    assert before != first["pages"][0]["items"][0]["supporting_material_digest"]
+    updated = _large_inbox("Changed again", 3)
+    wire, _ = _render(tmp_path, "three", updated, epoch="compacted")
+    assert wire["mode"] == "delta" and wire["base"]["sha256"] == digest
+    recovery = wire["recovery"]
+    _, _, opening = _read(recovery["command"], recovery["sha256"])
+    _check_opening(opening, updated)
+    after = opening["pages"][0]["items"][0]["supporting_material_digest"]
+    assert before != after and after in json.dumps(wire["changes"])
+    assert opening["context_details"]["sha256"] in json.dumps(wire["changes"])
+    assert "Changed again" not in json.dumps(wire)
+
+
+def test_large_delta_never_replaces_either_current_inbox_file(tmp_path):
+    original = _large_inbox()
+    _render(tmp_path, "before", original)
+    current = _large_inbox()
+    current["pages"][0]["items"][0]["remaining_work"] = {"summary": "Pending new evidence. " * 390}
+    wire, stamp = _render(tmp_path, "after", current)
+    assert stamp and wire["mode"] == "delta"
+    recovery = wire["recovery"]
+    current_file, _, opening = _read(recovery["command"], recovery["sha256"])
+    _check_opening(opening, current)
+    assert {p.name for p in current_file.parent.glob("*.json") if ".reader." not in p.name} == {
+        "projection.json", "required-context.json", "delivery.json"}
+    assert opening["pages"][0]["items"][0]["remaining_work"] == current["pages"][0]["items"][0]["remaining_work"]
+    again, _ = _render(tmp_path, "another", current)
+    assert again["base"]["sha256"] == recovery["sha256"]
+
+
+def test_initial_and_uncertain_requests_keep_complete_source_on_each_page(tmp_path):
+    source = _large_inbox()
+    row = source["pages"][0]["items"][0]
+    for i, extra in enumerate([
+        {"inbox_state": "pending", "recorded_decision": None}, {"warnings": ["Recover original receipt"]},
+        {"receiver_followthrough": {"assessment_required": True}}, {"request_revision": 2},
+        {"schema_version": "future"}, {"return_replies": [{}]}, {"future_control": True},
+        {"brief": {**row["brief"], "new_condition": True}},
+    ]):
+        page = {"ok": True, "items": [{**row, **extra}]}
+        assert _render(tmp_path / str(i), "one", page)[0] == page
+    assert _render(tmp_path, "single", source["pages"][0])[0]["items"][0]["supporting_material_pointer"] == "/items/0"
