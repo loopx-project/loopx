@@ -411,51 +411,74 @@ export function buildQuotaArgs(binding) {
   return args
 }
 
-// Large Goals emit a compact context_capture_navigation_v1 wrapper pointing at
-// a context_capture_read_reference_v1 file and its digest-verified payload file.
-// Unwrap up to two hops fail-closed so shouldRunNow() and waitPlan() inspect the
-// authoritative quota decision instead of stopping on the navigation wrapper.
-export async function resolveQuotaDecisionEnvelope(payload) {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+// A quota probe needs the current scheduler decision even when the visible
+// opening is only a delta. Never apply a patch locally or replay should-run.
+function quotaObject(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("loopx quota should-run returned a non-object payload")
   }
-  let current = payload
-  for (let hop = 0; hop < 2; hop += 1) {
-    if (
-      current.schema_version === "context_capture_navigation_v1" &&
-      typeof current.reference_file === "string" &&
-      current.reference_file.trim()
-    ) {
-      const rawRef = await fs.readFile(current.reference_file.trim(), "utf8")
-      const parsedRef = JSON.parse(rawRef)
-      if (!parsedRef || typeof parsedRef !== "object" || Array.isArray(parsedRef)) {
-        throw new Error("quota context reference file did not contain a JSON object")
-      }
-      current = parsedRef
-      continue
-    }
-    if (
-      current.schema_version === "context_capture_read_reference_v1" &&
-      typeof current.path === "string" &&
-      current.path.trim()
-    ) {
-      const rawPayload = await fs.readFile(current.path.trim(), "utf8")
-      if (typeof current.sha256 === "string" && current.sha256.trim()) {
-        const digest = createHash("sha256").update(rawPayload, "utf8").digest("hex")
-        if (digest !== current.sha256.trim()) {
-          throw new Error("quota context capture sha256 mismatch")
-        }
-      }
-      const parsedPayload = JSON.parse(rawPayload)
-      if (!parsedPayload || typeof parsedPayload !== "object" || Array.isArray(parsedPayload)) {
-        throw new Error("quota context capture payload did not contain a JSON object")
-      }
-      current = parsedPayload
-      continue
-    }
-    break
+  return value
+}
+
+async function quotaReference(file) {
+  if (typeof file !== "string" || !file.trim()) throw new Error("missing quota reference file")
+  return quotaObject(JSON.parse(await fs.readFile(file, "utf8")))
+}
+
+async function quotaCapture(ref) {
+  if (ref.schema_version !== "context_capture_read_reference_v1" ||
+      typeof ref.path !== "string" || !ref.path.trim() || typeof ref.sha256 !== "string" ||
+      !/^[0-9a-f]{64}$/.test(ref.sha256) || "selection" in ref || "selection_paths" in ref) {
+    throw new Error("invalid quota context reference")
   }
-  return current
+  const raw = await fs.readFile(ref.path)
+  if (createHash("sha256").update(raw).digest("hex") !== ref.sha256) {
+    throw new Error("quota context capture sha256 mismatch")
+  }
+  return quotaObject(JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(raw)))
+}
+
+export async function resolveQuotaDecisionEnvelope(payload, binding) {
+  const packet = quotaObject(payload)
+  const navigation = packet.schema_version === "context_capture_navigation_v1"
+  const wrapped = navigation || packet.schema_version === "context_capture_read_reference_v1"
+  let decision = packet
+  if (wrapped) {
+    if (packet.ok === false) throw new Error("quota context unavailable")
+    const ref = navigation ? await quotaReference(packet.reference_file) : packet
+    decision = await quotaCapture(ref)
+    if (navigation && packet.mode === "delta") {
+      // Only a verified file delta can identify another file. The independent
+      // current reader must agree with that exact path and digest.
+      if (packet.continuity_basis !== "captured_file" ||
+          decision.schema_version !== "context_delivery_v1" || decision.mode !== "delta" ||
+          decision.continuity_basis !== "captured_file") {
+        throw new Error("unsupported quota context delta")
+      }
+      const current = await quotaReference(packet.recovery?.reference_file)
+      if (current.path !== decision.recovery?.path || current.sha256 !== decision.recovery?.sha256) {
+        throw new Error("quota context recovery mismatch")
+      }
+      const target = decision.target
+      decision = await quotaCapture(current)
+      if (!target?.goal_id || target.goal_id !== decision.goal_id ||
+          !target.agent_id || target.agent_id !== (decision.agent_identity?.agent_id ?? decision.agent_id)) {
+        throw new Error("quota context target mismatch")
+      }
+    }
+  }
+  if (["context_capture_navigation_v1", "context_capture_read_reference_v1", "context_delivery_v1"]
+      .includes(decision.schema_version)) throw new Error("unresolved quota context")
+  // The extension probes readiness only. A work receipt cannot trigger a
+  // second Turn, even if a file reader was pointed at an admitted decision.
+  const agent = decision.agent_identity?.agent_id ?? decision.agent_id
+  if (binding && decision.should_run === true &&
+      (decision.heartbeat_receipt ||
+       ((wrapped || decision.goal_id !== undefined) && decision.goal_id !== binding.goalId) ||
+       (binding.agentId && (wrapped || agent !== undefined) && agent !== binding.agentId))) {
+    throw new Error("quota decision does not match the Pi probe")
+  }
+  return decision
 }
 
 function taskLeaseFailure(action, errorCode, message) {

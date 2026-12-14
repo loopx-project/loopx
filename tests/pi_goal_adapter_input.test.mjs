@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire, registerHooks, syncBuiltinESMExports } from "node:module";
@@ -94,6 +95,44 @@ async function harness(t, { prime = true } = {}) {
   return {directory, ctx, delivery, emit, command, read, settle, outgoing, notices,
     restart: async () => { await emit("session_shutdown"); extension(pi); },
     busy: () => { idle = false; }, probes: () => probes};
+}
+
+for (const outcome of ["current", "stop", "foreign", "admitted", "stale", "tampered"]) {
+  test(`Pi uses only the pinned current quota decision after a file delta (${outcome})`, async t => {
+    const h = await harness(t, {prime: false});
+    const save = async (name, data) => {
+      const file = path.join(h.directory, name);
+      const raw = JSON.stringify(data);
+      await fs.writeFile(file, raw, {mode: 0o600});
+      const ref = {path: file, sha256: createHash("sha256").update(raw).digest("hex")};
+      const reader = file + ".reader.json";
+      await fs.writeFile(reader, JSON.stringify({schema_version: "context_capture_read_reference_v1", ...ref}),
+        {mode: 0o600});
+      return {ref, reader};
+    };
+    const scope = {goal_id: "synthetic-goal", agent_id: "synthetic-agent"};
+    const current = await save("current", {
+      ok: true, should_run: true, goal_id: scope.goal_id,
+      agent_identity: {agent_id: outcome === "foreign" ? "other" : scope.agent_id},
+      ...(outcome === "admitted" ? {heartbeat_receipt: {turn_instance_id: "prior"}} : {}),
+      ...(outcome === "stop" ? {scheduler_hint: {action: "stop_until_explicit_resume"}} : {}),
+    });
+    const delta = {mode: "delta", continuity_basis: "captured_file"};
+    const wire = await save("delta", {schema_version: "context_delivery_v1", ...delta,
+      target: scope, recovery: current.ref, changes: {}});
+    if (outcome === "tampered") await fs.appendFile(current.ref.path, " ");
+    const stale = await save("baseline", {ok: true, should_run: true, ...scope});
+    let calls = 0;
+    cliReply = () => {
+      calls++;
+      return {schema_version: "context_capture_navigation_v1", ...delta, ok: true,
+        reference_file: wire.reader, baseline_reference: {reference_file: stale.reader},
+        recovery: {reference_file: outcome === "stale" ? stale.reader : current.reader}};
+    };
+    await h.settle();
+    assert.equal(calls, 1);
+    assert.deepEqual(h.outgoing, outcome === "current" ? ["Synthetic task body"] : []);
+  });
 }
 
 function workbenchEnvironment(t) {

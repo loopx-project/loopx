@@ -2710,6 +2710,11 @@ test("missing bindings and rejected resume writes never obtain admission", async
 test("resolveQuotaDecisionEnvelope unwraps context_capture_navigation_v1 fail-closed", async () => {
   const direct = { ok: true, should_run: true }
   assert.deepEqual(await resolveQuotaDecisionEnvelope(direct), direct)
+  const binding = {goalId: "goal-a", agentId: "agent-a"}
+  assert.deepEqual(await resolveQuotaDecisionEnvelope(direct, binding), direct)
+  for (const conflict of [{heartbeat_receipt: {}}, {goal_id: "goal-b"}, {agent_id: "agent-b"}]) {
+    await assert.rejects(resolveQuotaDecisionEnvelope({...direct, ...conflict}, binding), /Pi probe/)
+  }
 
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-quota-envelope-"))
   try {
@@ -2736,6 +2741,18 @@ test("resolveQuotaDecisionEnvelope unwraps context_capture_navigation_v1 fail-cl
     })
     assert.equal(unwrapped.should_run, true)
     assert.equal(unwrapped.effective_action, "normal_run")
+
+    const nav = {ok: true, schema_version: "context_capture_navigation_v1", reference_file: readerPath}
+    const ref = {schema_version: "context_capture_read_reference_v1", path: payloadPath, sha256}
+    for (const malformed of [
+      {...ref, sha256: undefined}, {...ref, sha256: ""}, {...ref, schema_version: "unexpected"},
+      {...ref, selection: {}}, {...direct},
+    ]) {
+      await fs.writeFile(readerPath, JSON.stringify(malformed))
+      await assert.rejects(resolveQuotaDecisionEnvelope(nav))
+    }
+    await assert.rejects(resolveQuotaDecisionEnvelope({...nav, reference_file: "", should_run: true}))
+    await assert.rejects(resolveQuotaDecisionEnvelope({...ref, sha256: undefined}))
 
     await fs.writeFile(readerPath, JSON.stringify({
       schema_version: "context_capture_read_reference_v1",
