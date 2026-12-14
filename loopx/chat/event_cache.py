@@ -288,6 +288,11 @@ class ChatEventStreamMixin:
             for row in result
         ]
 
+    def event_compaction_matches(self, session_id: str, turn_id: str, marker: object) -> bool:
+        """A terminal Turn's cleanup marker only covers the same non-missing stream."""
+        revision = self._event_revision(self._event_path(session_id, turn_id))
+        return revision is not None and marker == list(revision)
+
     def compact_completed_events(self, *, older_than_hours: float = 24.0) -> int:
         """Drop replay-only deltas after the durable final message is old enough."""
         from .. import chat_store as _store

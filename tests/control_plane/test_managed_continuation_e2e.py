@@ -507,6 +507,24 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             done = controller.wait_for_turn(session_id=sid, turn_id=resumed["turn_id"], timeout_sec=20)
             result = done["response"]["native_loopx"]
             assert result["status"] == "committed" and result["receipt"]["lineage"]["todo_id"] == selected
+            if mode == "selection-gap" and step == 1:
+                # Startup cleanup can compact the old selection after its
+                # replacement and a subsequent automatic slot both settled.
+                store = controller.store
+                assert store.compact_completed_events(older_than_hours=0) > 0
+                history = store.events_after(sid, first["turn_id"], None)
+                assert [(e["kind"], e["sequence"]) for e in history] == [
+                    ("turn.queued", 1), ("manager.context", 3), ("native_loopx.result", 4), ("turn.completed", 5),
+                ]
+                # A changed stream cannot authorize another attempt or hide
+                # the broken evidence behind an unrelated wait.
+                from loopx.capabilities.native_chat.managed_goal_continuation import continuation_status
+
+                with monkeypatch.context() as stale:
+                    stale.setattr(store, "event_compaction_matches", lambda *_: False)
+                    controller._steward_monitor_next_check.clear()
+                    assert not pump_managed_session_monitors(controller)
+                    assert continuation_status(controller, store.load_session(sid))["state"] == "admission_failed"
             if mode == "resume-choice" and step == 1:
                 # A second explicit advance on B cannot hide the manual
                 # progress on A immediately preceding this automatic slot.

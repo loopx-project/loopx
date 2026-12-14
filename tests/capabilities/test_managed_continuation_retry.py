@@ -226,6 +226,38 @@ def test_retry_never_rebinds_original_request_or_bypasses_missing_evidence(monke
     assert managed_retry.retry_candidate(store, actor, retry, existing, probe)[0] is None
 
 
+def test_compacted_selection_requires_the_original_gap_and_matching_terminal():
+    failure = {"ok": False, "resume_turn_key": "original"}
+    turn = {"session_id": "s", "turn_id": "t", "response": {"native_loopx": failure},
+            "event_compaction_revision": [5, 100, 200]}
+    events = [
+        {"sequence": 1, "event_id": "1", "kind": "turn.queued"},
+        {"sequence": 3, "event_id": "3", "kind": "manager.context"},
+        {"sequence": 4, "event_id": "4", "kind": "native_loopx.result", "payload": failure},
+        {"sequence": 5, "event_id": "5", "kind": "turn.completed", "payload": {"response": turn["response"]}},
+    ]
+    store = Mock()
+    store.event_compaction_matches.return_value = True
+
+    def matches(rows):
+        store.events_after.return_value = rows
+        return managed_retry._settled_selection_events(store, turn, failure)
+
+    assert matches(events)
+    store.event_compaction_matches.assert_called_once_with("s", "t", turn["event_compaction_revision"])
+    # A recovered completion cannot become permission to replay the failed launch.
+    assert not managed_retry._only_selection_or_preparation(events, failure)
+    for index, change in [
+        (0, {"sequence": 2}), (1, {"kind": "turn.started"}), (1, {"event_id": "2"}),
+        (2, {"payload": {"ok": False}}), (3, {"payload": {"response": {}}}), (3, {"step_outcomes": []}),
+    ]:
+        assert not matches([*events[:index], {**events[index], **change}, *events[index + 1:]])
+    assert not matches(events[1:])
+    assert not matches([*events, events[-1]])
+    store.event_compaction_matches.return_value = False
+    assert not matches(events)
+
+
 def test_only_matching_failed_preparations_can_yield_to_later_settled_work(tmp_path, monkeypatch):
     from loopx.capabilities.native_chat import managed_worktree
 

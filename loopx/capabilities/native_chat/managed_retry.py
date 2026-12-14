@@ -100,6 +100,28 @@ def _only_selection_or_preparation(events: list[Any], result: Mapping[str, Any])
     )
 
 
+def _settled_selection_events(store: Any, turn: Mapping[str, Any], failure: Mapping[str, Any]) -> bool:
+    """Check a historical selection only after its direct replacement has settled."""
+    sid, tid = turn["session_id"], turn["turn_id"]
+    events = store.events_after(sid, tid, None)
+    if _only_selection_or_preparation(events, failure):
+        return True
+    # Chat compaction removes the display phase before manager.context.
+    # This exact gap can explain an existing settlement, never a retry.
+    if [row.get("kind") for row in events] != [
+        "turn.queued", "manager.context", "native_loopx.result", "turn.completed",
+    ]:
+        return False
+    return (
+        all(row.get("sequence") == seq and row.get("event_id") == str(seq)
+            for row, seq in zip(events, (1, 3, 4, 5), strict=True))
+        and events[2].get("payload") == failure
+        and events[3].get("payload") == {"response": turn["response"]}
+        and "step_outcomes" not in events[3]
+        and store.event_compaction_matches(sid, tid, turn.get("event_compaction_revision")) is True
+    )
+
+
 def recovery_probe(
     service: Any, actor: dict[str, Any], *, todo_id: str | None = None,
     watch: dict[str, Any] | None = None, choices: dict[str, str] | None = None,
@@ -384,7 +406,7 @@ def progress_after_failed_choice(
     # instance lookup. Missing evidence alone never lets this work proceed.
     progress = direct_progress_in_gap(store, actor, tid, turn, following, runtime_root=root)
     if (not progress or progress.get("resume_turn_key") == key
-            or not _only_selection_or_preparation(store.events_after(actor["session_id"], turn["turn_id"], None), failed)):
+            or not _settled_selection_events(store, turn, failed)):
         return None
     request = turn["loopx_request"]
     actual = _inspect_turn_native_journals(
