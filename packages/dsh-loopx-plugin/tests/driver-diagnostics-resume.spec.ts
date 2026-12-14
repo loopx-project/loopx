@@ -39,6 +39,7 @@ import {
   errorPauseFallbackFile,
   errorPauseFile,
   errorPauseLogDirFile,
+  errorPausePendingClearFile,
   writePersistedErrorPause,
 } from '../src/driver-error-pause.ts'
 
@@ -1478,5 +1479,157 @@ describe('DSH driver diagnostics and restart resume (#9299)', () => {
     expect(await clearDriver.evaluateActivatedSession({ agent: live2.agent, session: live2.session })).toEqual({ kind: 'applied' })
     await clearDriver.dispose()
     expect(await runChildColdResume(home2, 'sess-diag-only-survived-rotation')).toEqual(['sess-diag-only-survived-rotation'])
+  })
+
+  it('keeps pause durable across restart when primary readback throws EIO right after atomic renameSync', async () => {
+    const home = await makeTempHome('dsh-post-rename-eio-')
+    const sessionId = 'sess-post-rename-eio'
+    const fixture = makeTestAgent(sessionId, {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+    })
+    const primaryPath = errorPauseFile(home, fixture.session)!
+    const pendingClearPath = errorPausePendingClearFile(home, fixture.session)!
+
+    // Pause the activated session durably in primary storage.
+    const pauseDriver = new LoopXContinuationDriver({
+      isLiveAgent: () => true,
+      errorPauseHome: home,
+      diagnosticHome: home,
+      runner: makeRunner({ shouldRun: false }),
+      retryDelaysMs: [0, 0],
+    })
+    pauseDriver.observeAgent(fixture.agent)
+    pauseDriver.onAgentError(fixture.agent)
+    await pauseDriver.dispose()
+
+    // Inject EIO ONLY on the very first readFileSync of `primaryPath` right after
+    // `renameSync(..., primaryPath)` replaces the file with `paused=false`.
+    const origRenameSync = fs.renameSync
+    const origReadFileSync = fs.readFileSync
+    let primaryRenamed = false
+    let injectedEioCount = 0
+    try {
+      fs.renameSync = ((oldPath: fs.PathLike, newPath: fs.PathLike) => {
+        origRenameSync(oldPath, newPath)
+        if (String(newPath) === primaryPath) primaryRenamed = true
+      }) as typeof fs.renameSync
+      fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
+        if (primaryRenamed && injectedEioCount === 0 && String(args[0]) === primaryPath) {
+          injectedEioCount += 1
+          const err = Object.assign(new Error('injected EIO on primary pause readback'), { code: 'EIO' })
+          throw err
+        }
+        return (origReadFileSync as (...a: unknown[]) => unknown)(...args)
+      }) as typeof fs.readFileSync
+      syncBuiltinESMExports()
+
+      const startDriver = new LoopXContinuationDriver({
+        isLiveAgent: () => true,
+        errorPauseHome: home,
+        diagnosticHome: home,
+        runner: makeRunner({ shouldRun: true }),
+        retryDelaysMs: [0, 0],
+      })
+      startDriver.observeAgent(fixture.agent)
+      const outcome = await startDriver.evaluateActivatedSession({
+        agent: fixture.agent,
+        session: fixture.session,
+      })
+      expect(outcome).toEqual({ kind: 'unavailable', reason: 'evaluation_unavailable' })
+      expect(fixture.nextTurn).toHaveLength(0)
+      expect(fixture.nextStep).toHaveLength(0)
+      await startDriver.dispose()
+    } finally {
+      fs.renameSync = origRenameSync
+      fs.readFileSync = origReadFileSync
+      syncBuiltinESMExports()
+    }
+
+    // Confirm the exact post-rename EIO window occurred: primary already contains paused=false,
+    // while the cross-process pending-clear guard remains on disk with paused=true.
+    expect(primaryRenamed).toBe(true)
+    expect(injectedEioCount).toBe(1)
+    expect(JSON.parse(await readFile(primaryPath, 'utf8')).paused).toBe(false)
+    expect(JSON.parse(await readFile(pendingClearPath, 'utf8')).paused).toBe(true)
+
+    const diagText = await readFile(join(home, 'logs', 'dsh-loopx-driver.jsonl'), 'utf8')
+    expect(diagText).toContain('"kind":"resume_pause_clear_failed"')
+
+    const runChildColdResume = async (moduleUrl: string): Promise<string[]> => {
+      const script = `
+        import { LoopXContinuationDriver } from ${JSON.stringify(moduleUrl)};
+        const home = ${JSON.stringify(home)};
+        const sessionId = ${JSON.stringify(sessionId)};
+        const session = {
+          id: sessionId,
+          header: { version: 0, id: sessionId, createdAt: 1, cwd: '/fixture/project', seedLength: 0 },
+          snapshotEvents: () => [
+            { type: 'user/message', seq: 1, time: 1, data: { id: 'm1', role: 'user', content: [{ type: 'text', text: 'Loaded loopx.' }], source: { kind: 'skill-invocation', name: 'loopx', form: 'instructions' } } },
+            { type: 'turn/end', seq: 2, time: 2, data: { turn: 0, reason: { kind: 'completed' } } },
+          ],
+          surface: { nodes: [] },
+        };
+        const resolved = [];
+        const runner = async (_file, args) => {
+          if (args.at(-1) === '--version') return { exitCode: 0, stdout: 'loopx 2.4.0\\n', stderr: '' };
+          if (args.includes('resolve-agent-thread')) {
+            return { exitCode: 0, stdout: JSON.stringify({ schema_version: 'loopx_thread_agent_binding_resolution_v0', ok: true, status: 'bound', host_surface: 'deepseek-harness-native', thread_id: sessionId, goal_id: 'g1', agent_id: 'a1', matches: [{ goal_id: 'g1', agent_id: 'a1' }] }), stderr: '' };
+          }
+          if (args.includes('goal-lifecycle')) {
+            return { exitCode: 0, stdout: JSON.stringify({ schema_version: 'loopx_goal_activation_transition_v1', goal_id: 'g1', ok: true, dry_run: true, execute: false, written: false, partial_write: false, before_state: 'active', after_state: 'stopped', changed: true, readback: { schema_version: 'loopx_goal_activation_readback_v1', status: 'not_executed', verified: false } }), stderr: '' };
+          }
+          throw new Error('unexpected args: ' + args.join(' '));
+        };
+        const driver = new LoopXContinuationDriver({ isLiveAgent: () => false, errorPauseHome: home, diagnosticHome: home, runner, retryDelaysMs: [0, 0] });
+        await driver.resumePersistedSessions(
+          {
+            async listSessions() { return [{ header: session.header, persisted: true }]; },
+            async inspectSession(_id, inspect) { return inspect(session); },
+          },
+          {
+            async resolveAgent(id) { resolved.push(String(id)); return { agent: { id, session } }; },
+          },
+          () => false,
+          new AbortController().signal,
+        );
+        await driver.dispose();
+        process.stdout.write(JSON.stringify(resolved));
+      `
+      const { stdout } = await execFileAsync(process.execPath, [
+        '--no-warnings',
+        '--experimental-transform-types',
+        '--input-type=module',
+        '-e',
+        script,
+      ])
+      return JSON.parse(stdout) as string[]
+    }
+
+    // Fresh OS process must still load 0 times while the pending-clear guard remains.
+    expect(await runChildColdResume(DRIVER_MODULE_URL)).toEqual([])
+
+    // Explicit Start without fault clears primary + removes the pending-clear guard.
+    const retryFixture = makeTestAgent(sessionId, {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+    })
+    const retryDriver = new LoopXContinuationDriver({
+      isLiveAgent: () => true,
+      errorPauseHome: home,
+      diagnosticHome: home,
+      runner: makeRunner({ shouldRun: false }),
+      retryDelaysMs: [0, 0],
+    })
+    retryDriver.observeAgent(retryFixture.agent)
+    expect(await retryDriver.evaluateActivatedSession({
+      agent: retryFixture.agent,
+      session: retryFixture.session,
+    })).toEqual({ kind: 'applied' })
+    await retryDriver.dispose()
+
+    await expect(stat(pendingClearPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(JSON.parse(await readFile(primaryPath, 'utf8')).paused).toBe(false)
+
+    // After verified clear, a fresh OS process loads the session exactly once.
+    expect(await runChildColdResume(DRIVER_MODULE_URL)).toEqual([sessionId])
   })
 })

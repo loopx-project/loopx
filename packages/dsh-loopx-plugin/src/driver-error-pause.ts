@@ -67,6 +67,11 @@ export function errorPauseFile(home: string | undefined, session: Agent['session
   return join(home, 'dsh-loopx-driver-pauses', sessionHash(session.id))
 }
 
+export function errorPausePendingClearFile(home: string | undefined, session: Agent['session']): string | undefined {
+  if (home === undefined) return undefined
+  return join(home, 'dsh-loopx-driver-pauses', `${sessionHash(session.id)}.pending-clear`)
+}
+
 export function errorPauseFallbackFile(home: string | undefined, session: Agent['session']): string | undefined {
   if (home === undefined) return undefined
   return join(home, 'dsh-loopx-driver-pause-fallback', sessionHash(session.id))
@@ -267,14 +272,6 @@ function mergePersistedPause(
   }
 }
 
-function optionalFileMayExist(file: string): boolean {
-  try {
-    return statSync(file, { throwIfNoEntry: false }) !== undefined
-  } catch {
-    return true
-  }
-}
-
 function clearOptionalPauseFile(
   file: string,
   sessionId: string,
@@ -298,6 +295,7 @@ function readPersistedErrorPauseState(
   let persisted: PersistedPauseRecord | undefined
   for (const file of [
     errorPauseFile(home, session)!,
+    errorPausePendingClearFile(home, session)!,
     errorPauseFallbackFile(home, session)!,
     errorPauseLogDirFile(home, session)!,
   ]) {
@@ -337,6 +335,7 @@ export function writePersistedErrorPause(
   const updatedAt = nextPauseTimestamp()
   if (home === undefined) return { ok: true, durable: true, throughSeq, updatedAt, fallbackWritten: false }
   const primary = errorPauseFile(home, session)!
+  const pendingClear = errorPausePendingClearFile(home, session)!
   const fallback = errorPauseFallbackFile(home, session)!
   const logDirFallback = errorPauseLogDirFile(home, session)!
   const key = latchKey(home, session.id)
@@ -344,6 +343,7 @@ export function writePersistedErrorPause(
   if (paused) {
     if (writeAndVerifyPauseFile(primary, session.id, throughSeq, true, updatedAt)) {
       unverifiedPauseLatch.delete(key)
+      try { rmSync(pendingClear, { force: true }) } catch { /* primary already verified paused */ }
       try { rmSync(fallback, { force: true }) } catch { /* primary already verified paused */ }
       try { rmSync(logDirFallback, { force: true }) } catch { /* primary already verified paused */ }
       return { ok: true, durable: true, throughSeq, updatedAt, fallbackWritten: false }
@@ -357,16 +357,18 @@ export function writePersistedErrorPause(
     return { ok: false, durable: fallbackWritten, throughSeq, updatedAt, fallbackWritten }
   }
 
-  // Clearing a pause uses a two-phase commit so a failed fallback cleanup never commits
-  // a newer primary `paused=false` record that would override an unremoved pause across restart:
-  // 1. Anchor `paused=true` on primary when any secondary file may exist (proving primary is
-  //    writable without discarding fallback pause protection).
-  // 2. Remove or clear every secondary marker.
-  // 3. Commit primary `paused=false` with readback verification only after all fallbacks succeed.
-  const hasSecondary = optionalFileMayExist(fallback) || optionalFileMayExist(logDirFallback)
-  const primaryAnchored = !hasSecondary
-    || writeAndVerifyPauseFile(primary, session.id, throughSeq, true, updatedAt)
-  if (!primaryAnchored) {
+  // Clearing a pause uses a crash-safe multi-phase commit so neither a failed secondary
+  // cleanup nor a failed primary readback verification can leave an unguarded `paused=false`
+  // record across process restart:
+  // 1. Write and readback-verify a cross-process pending-clear pause guard (`paused=true`)
+  //    in the primary pause directory BEFORE touching any existing pause file.
+  // 2. Remove or clear every secondary marker (`fallback`, `logDirFallback`).
+  // 3. Write and readback-verify primary `paused=false` using the same `updatedAt` timestamp
+  //    (so while the guard exists, equal-timestamp fail-closed merge preserves `paused=true`).
+  // 4. Remove the pending-clear guard and verify it is absent only after primary verification
+  //    succeeds.
+  const guardWritten = writeAndVerifyPauseFile(pendingClear, session.id, throughSeq, true, updatedAt)
+  if (!guardWritten) {
     return { ok: false, durable: false, throughSeq, updatedAt, fallbackWritten: false }
   }
   const fallbackCleared = clearOptionalPauseFile(fallback, session.id, throughSeq, updatedAt)
@@ -376,10 +378,19 @@ export function writePersistedErrorPause(
   if (!fallbackCleared || !logDirCleared) {
     return { ok: false, durable: false, throughSeq, updatedAt, fallbackWritten: false }
   }
-  const commitAt = hasSecondary ? nextPauseTimestamp() : updatedAt
-  const primaryCleared = writeAndVerifyPauseFile(primary, session.id, throughSeq, false, commitAt)
-  if (primaryCleared) unverifiedPauseLatch.delete(key)
-  return { ok: primaryCleared, durable: primaryCleared, throughSeq, updatedAt: commitAt, fallbackWritten: false }
+  const primaryCleared = writeAndVerifyPauseFile(primary, session.id, throughSeq, false, updatedAt)
+  if (!primaryCleared) {
+    return { ok: false, durable: false, throughSeq, updatedAt, fallbackWritten: false }
+  }
+  let guardRemoved = false
+  try {
+    rmSync(pendingClear, { force: true })
+    guardRemoved = statSync(pendingClear, { throwIfNoEntry: false }) === undefined
+  } catch {
+    guardRemoved = false
+  }
+  if (guardRemoved) unverifiedPauseLatch.delete(key)
+  return { ok: guardRemoved, durable: guardRemoved, throughSeq, updatedAt, fallbackWritten: false }
 }
 
 /**
