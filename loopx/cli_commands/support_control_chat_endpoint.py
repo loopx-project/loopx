@@ -43,23 +43,22 @@ def _require_non_empty_text(raw: str, *, flag: str) -> str:
 
 
 def _expand_path(raw: str, *, flag: str) -> Path:
-    text = _require_non_empty_text(raw, flag=flag)
+    if not raw.strip():
+        raise ValueError(f"{flag} must not be blank")
     try:
-        return Path(text).expanduser()
+        return Path(raw).expanduser()
     except RuntimeError as exc:
         raise ValueError(f"invalid {flag}: {exc}") from exc
 
 
-def _validate_runtime_root_dir(path: Path) -> Path:
-    if path.is_symlink() and not path.is_dir():
-        raise ValueError(
-            f"runtime_root must be a directory, not a non-directory or broken symlink: {path}"
-        )
-    if path.exists() and not path.is_dir():
-        raise ValueError(f"runtime_root must be a directory, not a file: {path}")
-    for parent in path.parents:
-        if parent.exists() and not parent.is_dir():
-            raise ValueError(f"runtime_root parent must be a directory: {parent}")
+def _validate_runtime_root_dir(path: Path, *, label: str = "runtime_root") -> Path:
+    for candidate in (path, *path.parents):
+        if candidate.is_symlink() and not candidate.is_dir():
+            raise ValueError(
+                f"{label} must be a directory, not a non-directory or broken symlink: {candidate}"
+            )
+        if candidate.exists() and not candidate.is_dir():
+            raise ValueError(f"{label} must be a directory, not a file: {candidate}")
     return path
 
 
@@ -70,10 +69,7 @@ def _resolve_chat_endpoint_runtime_root(
 ) -> Path:
     if runtime_root_arg is not None:
         expanded = _expand_path(runtime_root_arg, flag="--runtime-root")
-        if expanded.is_symlink() and not expanded.is_dir():
-            raise ValueError(
-                f"--runtime-root must be a directory, not a non-directory or broken symlink: {expanded}"
-            )
+        _validate_runtime_root_dir(expanded, label="--runtime-root")
         resolved = resolve_runtime_root(
             {},
             str(expanded),
@@ -89,10 +85,9 @@ def _resolve_chat_endpoint_runtime_root(
         if not isinstance(raw_common, str):
             raise ValueError("registry common_runtime_root must be a string path")
         expanded_common = _expand_path(raw_common, flag="registry common_runtime_root")
-        if expanded_common.is_symlink() and not expanded_common.is_dir():
-            raise ValueError(
-                f"registry common_runtime_root must be a directory, not a non-directory or broken symlink: {expanded_common}"
-            )
+        _validate_runtime_root_dir(
+            expanded_common, label="registry common_runtime_root"
+        )
         registry = {**registry, "common_runtime_root": str(expanded_common)}
     resolved = resolve_runtime_root(
         registry,

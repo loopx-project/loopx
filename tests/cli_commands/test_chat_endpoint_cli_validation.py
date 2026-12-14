@@ -286,3 +286,36 @@ def test_chat_endpoint_handles_unknown_tilde_user_without_traceback(
         assert proc.stderr == ""
         assert payload["ok"] is False
         assert expected in payload["error"]
+
+
+def test_chat_endpoint_rejects_nested_dangling_ancestor_and_preserves_trailing_space_paths(
+    tmp_path: Path,
+) -> None:
+    dangling_parent = tmp_path / "dangling-parent"
+    dangling_parent.symlink_to(tmp_path / "missing-parent")
+    file_parent = tmp_path / "file-parent"
+    file_parent.write_text("file", encoding="utf-8")
+
+    for bad_rt in (
+        dangling_parent / "nested" / "rt",
+        file_parent / "nested" / "rt",
+    ):
+        proc, payload = _run_chat_endpoint_cli(
+            "--runtime-root", str(bad_rt), "chat-endpoint", "list", cwd=tmp_path
+        )
+        assert proc.returncode == 1
+        assert proc.stderr == ""
+        assert payload["ok"] is False
+        assert "must be a directory" in payload["error"]
+    assert not (tmp_path / "missing-parent").exists()
+
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    symlink_parent = tmp_path / "symlink-parent"
+    symlink_parent.symlink_to(real_parent)
+    spaced_rt = symlink_parent / "rt-space "
+    proc, payload = _run_chat_endpoint_cli(
+        "--runtime-root", str(spaced_rt), "chat-endpoint", "list", cwd=tmp_path
+    )
+    assert proc.returncode == 0
+    assert payload["ok"] is True
