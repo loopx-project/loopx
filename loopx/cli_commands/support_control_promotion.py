@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+import json
 from pathlib import Path
 
+from ..paths import registry_project_root, validate_goal_id_path_segment
 from ..promotion_gate import (
     build_promotion_gate,
     record_promotion_readiness,
@@ -37,7 +39,7 @@ PROMOTION_CONTROL_COMMANDS = {
 
 
 def register_promotion_control_commands(
-    subparsers: argparse._SubParsersAction,
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: Callable[[argparse.ArgumentParser], None],
 ) -> None:
     promotion_gate_parser = subparsers.add_parser(
@@ -103,6 +105,130 @@ def register_promotion_control_commands(
         help="Prompt mode to compare. Repeatable; defaults to the thin installed heartbeat contract.",
     )
 
+def _expand_path(raw_path: str, *, option_name: str) -> Path:
+    try:
+        return Path(raw_path).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"invalid {option_name} path: {exc}") from exc
+
+
+def _require_directory_candidate(path: Path, *, label: str) -> Path:
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"{label} is a broken symlink: {path}")
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"{label} must be a directory path, not a file: {path}")
+    for ancestor in path.parents:
+        if ancestor.is_symlink() and not ancestor.exists():
+            raise ValueError(f"{label} has a broken symlink ancestor: {ancestor}")
+        if ancestor.exists() and not ancestor.is_dir():
+            raise ValueError(
+                f"{label} has a non-directory ancestor: {ancestor}"
+            )
+    return path
+
+
+def _validate_registry_and_runtime_root(
+    args: argparse.Namespace,
+    registry_path: Path,
+) -> tuple[Path, str | None]:
+    raw_registry = getattr(args, "registry", None)
+    if raw_registry is not None:
+        registry_text = str(raw_registry)
+        if not registry_text.strip():
+            raise ValueError("--registry must be a non-empty file path")
+        effective_registry = _expand_path(registry_text, option_name="--registry")
+        if effective_registry.is_symlink() and not effective_registry.exists():
+            raise ValueError(f"--registry is a broken symlink: {effective_registry}")
+        if effective_registry.is_dir():
+            raise ValueError(
+                f"--registry must be a file path, not a directory: {effective_registry}"
+            )
+    else:
+        effective_registry = registry_path
+        if effective_registry.is_symlink() and not effective_registry.exists():
+            raise ValueError(f"registry path is a broken symlink: {effective_registry}")
+        if effective_registry.is_dir():
+            raise ValueError(
+                f"registry path must be a file path, not a directory: {effective_registry}"
+            )
+
+    raw_runtime_root = getattr(args, "runtime_root", None)
+    if raw_runtime_root is not None:
+        runtime_text = str(raw_runtime_root)
+        if not runtime_text.strip():
+            raise ValueError("--runtime-root must be a non-empty directory path")
+        expanded_runtime = _expand_path(runtime_text, option_name="--runtime-root")
+        anchored_runtime = (
+            expanded_runtime
+            if expanded_runtime.is_absolute()
+            else registry_project_root(effective_registry) / expanded_runtime
+        )
+        _require_directory_candidate(anchored_runtime, label="--runtime-root")
+        return effective_registry, str(anchored_runtime)
+
+    if effective_registry.is_file():
+        registry_data = json.loads(effective_registry.read_text(encoding="utf-8"))
+        if not isinstance(registry_data, dict):
+            raise ValueError(
+                f"registry must contain a JSON object: {effective_registry}"
+            )
+        if (
+            "common_runtime_root" in registry_data
+            and registry_data["common_runtime_root"] is not None
+        ):
+            raw_common = registry_data["common_runtime_root"]
+            if not isinstance(raw_common, str) or not raw_common.strip():
+                raise ValueError(
+                    "registry common_runtime_root must be a non-empty string path"
+                )
+            expanded_common = _expand_path(
+                raw_common, option_name="common_runtime_root"
+            )
+            anchored_common = (
+                expanded_common
+                if expanded_common.is_absolute()
+                else registry_project_root(effective_registry) / expanded_common
+            )
+            _require_directory_candidate(
+                anchored_common, label="common_runtime_root"
+            )
+            return effective_registry, str(anchored_common)
+
+    return effective_registry, None
+
+
+def _validate_upgrade_plan_inputs(
+    args: argparse.Namespace,
+) -> tuple[Path | None, str, list[str] | None]:
+    raw_manifest = getattr(args, "installed_manifest", None)
+    manifest_path: Path | None = None
+    if raw_manifest is not None:
+        manifest_text = str(raw_manifest)
+        if not manifest_text.strip():
+            raise ValueError("--installed-manifest must be a non-empty file path")
+        manifest_path = _expand_path(
+            manifest_text, option_name="--installed-manifest"
+        )
+        if manifest_path.is_symlink() and not manifest_path.exists():
+            raise ValueError(
+                f"--installed-manifest is a broken symlink: {manifest_path}"
+            )
+        if manifest_path.is_dir():
+            raise ValueError(
+                f"--installed-manifest must be a file path, not a directory: {manifest_path}"
+            )
+
+    cli_bin = str(getattr(args, "cli_bin", "") or "").strip()
+    if not cli_bin:
+        raise ValueError("--cli-bin must be a non-empty command name")
+
+    raw_goal_ids = getattr(args, "goal_id", None) or []
+    validated_goal_ids = [
+        validate_goal_id_path_segment(str(item)) for item in raw_goal_ids
+    ] or None
+    return manifest_path, cli_bin, validated_goal_ids
+
+
 def handle_promotion_control_command(
     args: argparse.Namespace,
     *,
@@ -115,9 +241,12 @@ def handle_promotion_control_command(
 
     if args.command == "promotion-gate":
         try:
+            effective_registry, effective_runtime_root = (
+                _validate_registry_and_runtime_root(args, registry_path)
+            )
             payload = build_promotion_gate(
-                registry_path=registry_path,
-                runtime_root_override=args.runtime_root,
+                registry_path=effective_registry,
+                runtime_root_override=effective_runtime_root,
             )
         except Exception as exc:
             payload = {
@@ -137,9 +266,12 @@ def handle_promotion_control_command(
 
     if args.command == "promotion-readiness":
         try:
+            effective_registry, effective_runtime_root = (
+                _validate_registry_and_runtime_root(args, registry_path)
+            )
             payload = record_promotion_readiness(
-                registry_path=registry_path,
-                runtime_root_override=args.runtime_root,
+                registry_path=effective_registry,
+                runtime_root_override=effective_runtime_root,
                 dashboard_readiness=args.dashboard_readiness,
                 execute=args.execute,
             )
@@ -162,15 +294,17 @@ def handle_promotion_control_command(
 
     if args.command == "upgrade-plan":
         try:
+            effective_registry, effective_runtime_root = (
+                _validate_registry_and_runtime_root(args, registry_path)
+            )
+            manifest_path, cli_bin, goal_ids = _validate_upgrade_plan_inputs(args)
             payload = build_upgrade_plan(
-                registry_path=registry_path,
-                runtime_root_override=args.runtime_root,
-                installed_manifest=Path(args.installed_manifest).expanduser()
-                if args.installed_manifest
-                else None,
-                cli_bin=args.cli_bin,
+                registry_path=effective_registry,
+                runtime_root_override=effective_runtime_root,
+                installed_manifest=manifest_path,
+                cli_bin=cli_bin,
                 modes=args.mode or None,
-                goal_ids=args.goal_id or None,
+                goal_ids=goal_ids,
             )
         except Exception as exc:
             payload = {
