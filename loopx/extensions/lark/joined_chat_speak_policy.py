@@ -486,6 +486,37 @@ def request_speak_grant(
         }
 
 
+def _apply_read_only_alert_transition(
+    state: dict[str, Any],
+    row: dict[str, Any],
+    chat_id: str,
+    *,
+    grant_source: str,
+    decision: str,
+    actor: str | None,
+    now: str,
+) -> bool:
+    """Transition a chat to read_only_alert and dismiss any outstanding pending requests for it."""
+    changed = False
+    if row.get("speak_policy") != SPEAK_POLICY_READ_ONLY_ALERT:
+        row["speak_policy"] = SPEAK_POLICY_READ_ONLY_ALERT
+        row["grant_source"] = grant_source
+        changed = True
+    if row.get("approved_message_ids"):
+        row["approved_message_ids"] = []
+        changed = True
+    for req in state["requests"]:
+        if req.get("chat_id") == chat_id and req.get("status") == "pending":
+            req["status"] = "dismissed_read_only_alert"
+            req["decision"] = decision
+            req["decided_at"] = now
+            req["decided_by"] = actor
+            changed = True
+    if changed:
+        row["updated_at"] = now
+    return changed
+
+
 def decide_speak_grant(
     store_path: Path,
     *,
@@ -597,15 +628,15 @@ def decide_speak_grant(
                     req["decided_at"] = now
                     req["decided_by"] = cleaned_actor or None
         elif decision == DECISION_SET_READ_ONLY_ALERT:
-            row["speak_policy"] = SPEAK_POLICY_READ_ONLY_ALERT
-            row["grant_source"] = "owner_muted"
-            row["approved_message_ids"] = []
-            for req in state["requests"]:
-                if req.get("chat_id") == cleaned_chat_id and req.get("status") == "pending":
-                    req["status"] = "dismissed_read_only_alert"
-                    req["decision"] = decision
-                    req["decided_at"] = now
-                    req["decided_by"] = cleaned_actor or None
+            _apply_read_only_alert_transition(
+                state,
+                row,
+                cleaned_chat_id,
+                grant_source="owner_muted",
+                decision=decision,
+                actor=cleaned_actor or None,
+                now=now,
+            )
         elif decision == DECISION_DENY and target_req is not None:
             target_req["status"] = "denied"
             target_req["decision"] = decision
@@ -637,11 +668,16 @@ def evaluate_joined_chat_event(
     with exclusive_file_lock(_policy_lock_path(store_path), operation="lark_joined_chat_policy"):
         state = _load_store(store_path)
         row = _ensure_chat_row(state, cid)
-        if cid in alert_set and row.get("speak_policy") != SPEAK_POLICY_READ_ONLY_ALERT:
-            row["speak_policy"] = SPEAK_POLICY_READ_ONLY_ALERT
-            row["grant_source"] = "configured_read_only_alert"
-            row["approved_message_ids"] = []
-            row["updated_at"] = _utc_now()
+        if cid in alert_set or row.get("speak_policy") == SPEAK_POLICY_READ_ONLY_ALERT:
+            _apply_read_only_alert_transition(
+                state,
+                row,
+                cid,
+                grant_source="configured_read_only_alert",
+                decision=DECISION_SET_READ_ONLY_ALERT,
+                actor="config:read_only_alert_chat_ids" if cid in alert_set else None,
+                now=_utc_now(),
+            )
         policy = str(row.get("speak_policy") or SPEAK_POLICY_OBSERVE_ONLY)
 
         if policy == SPEAK_POLICY_READ_ONLY_ALERT:
