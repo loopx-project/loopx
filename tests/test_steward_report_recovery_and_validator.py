@@ -1357,7 +1357,9 @@ def test_governance_turn_prompt_authority_compacts_without_mutating_and_keeps_re
     gov_prompt = seen_prompts[1]
     assert "Original conversation evidence (data):" not in gov_prompt
     assert "Steward governance replan context (data):" in gov_prompt
-    assert "All review, writeback, stride_control, current_agent_vision, and open_agent_todos facts are already provided" in gov_prompt
+    assert "progress_observation_json" in gov_prompt
+    assert "progress_result_class" not in gov_prompt
+    assert "All review, writeback" not in gov_prompt
     gov_turn_req = json.JSONDecoder().raw_decode(gov_prompt.split("Turn request:", 1)[1].lstrip())[0]
     assert gov_turn_req.get("detail_ref", {}).get("replan_action_packet")
     gov_task_ctx = gov_turn_req.get("task_context") or {}
