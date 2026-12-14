@@ -3,13 +3,16 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .command_invocation import validate_cli_bin
 from .control_plane.scheduler.execution_context import (
     GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT,
     scheduler_execution_context_for_turn,
 )
+from .control_plane.todos.contract import normalize_todo_claimed_by
 from .control_plane.turn_driver.driver import SUPPORTED_HOSTS
 from .host_loop_activation import _identity_state
 from .hosts.capabilities import get_host_capabilities
+from .paths import validate_goal_id_path_segment
 from .project_prompt import render_cli_command_prefix, render_quota_guard_command, shell_arg
 
 
@@ -762,6 +765,64 @@ def _transitions(
     ]
 
 
+def _validate_goal_id(goal_id: Any) -> str:
+    if not isinstance(goal_id, str):
+        raise HostModePlanError(reason="goal id is required", field="goal_id")
+    if any(ord(char) < 32 for char in goal_id):
+        raise HostModePlanError(
+            reason="goal id must not include control characters",
+            field="goal_id",
+        )
+    try:
+        return validate_goal_id_path_segment(goal_id)
+    except ValueError as exc:
+        raise HostModePlanError(reason=str(exc), field="goal_id") from exc
+
+
+def _validate_cli_bin_arg(cli_bin: Any) -> str:
+    if not isinstance(cli_bin, str):
+        raise HostModePlanError(
+            reason="--cli-bin requires one non-empty executable name or path",
+            field="cli_bin",
+        )
+    try:
+        return validate_cli_bin(cli_bin)
+    except ValueError as exc:
+        raise HostModePlanError(reason=str(exc), field="cli_bin") from exc
+
+
+def _validate_optional_agent_id(agent_id: Any) -> str | None:
+    if agent_id is None:
+        return None
+    if not isinstance(agent_id, str):
+        raise HostModePlanError(
+            reason="agent_id must be a valid LoopX agent id",
+            field="agent_id",
+        )
+    normalized = normalize_todo_claimed_by(agent_id)
+    if normalized is None:
+        raise HostModePlanError(
+            reason="agent_id must be a valid LoopX agent id",
+            field="agent_id",
+        )
+    return normalized
+
+
+def _validate_registered_agents(registered_agents: Any) -> list[str] | None:
+    if registered_agents is None:
+        return None
+    normalized: list[str] = []
+    for entry in registered_agents:
+        agent = normalize_todo_claimed_by(entry) if isinstance(entry, str) else None
+        if agent is None:
+            raise HostModePlanError(
+                reason="registered_agents entries must be valid LoopX agent ids",
+                field="registered_agents",
+            )
+        normalized.append(agent)
+    return normalized
+
+
 def build_host_mode_plan(
     *,
     goal_id: str,
@@ -783,6 +844,10 @@ def build_host_mode_plan(
     state, validates work, or spends quota.
     """
 
+    normalized_goal_id = _validate_goal_id(goal_id)
+    validated_cli_bin = _validate_cli_bin_arg(cli_bin)
+    normalized_agent_id = _validate_optional_agent_id(agent_id)
+    normalized_registered_agents = _validate_registered_agents(registered_agents)
     intents = _normalize_supported(
         user_intent, field="user_intent", supported=SUPPORTED_INTENTS, required=True
     )
@@ -795,12 +860,18 @@ def build_host_mode_plan(
     available = _normalize_tokens(available_capabilities)
     normalized_host_identity = None
     connector_override_identity = None
-    if host_identity:
+    if host_identity is not None:
         # Host identities are Turn host kinds and already use dashes
         # (codex-cli, claude-code, generic-cli); normalize case without
         # converting dashes to underscores. OpenCode and Pi alias onto the
         # generic-cli Turn host while keeping their own connector identity.
         raw_identity = str(host_identity).strip().lower()
+        if not raw_identity:
+            raise HostModePlanError(
+                reason="host_identity must not be blank",
+                field="host_identity",
+                suggestions=SUPPORTED_TURN_HOST_IDENTITIES,
+            )
         candidate = VISIBLE_OPENCODE_ALIASES.get(raw_identity, raw_identity)
         candidate = VISIBLE_PI_ALIASES.get(candidate, candidate)
         if candidate not in SUPPORTED_TURN_HOST_IDENTITIES:
@@ -816,27 +887,27 @@ def build_host_mode_plan(
     # Host-mode planning continues an existing goal; fresh identity creation
     # belongs to the onboarding entry points that opt into that policy.
     identity = _identity_state(
-        agent_id=agent_id,
-        registered_agents=registered_agents,
+        agent_id=normalized_agent_id,
+        registered_agents=normalized_registered_agents,
         fresh_agent_default=False,
     )
     raw_scoped = identity.get("selected_agent_id")
     scoped_agent_id = str(raw_scoped) if raw_scoped else None
 
     cli_prefix = (
-        render_cli_command_prefix(cli_bin=cli_bin, registry_path=registry_path, runtime_root=runtime_root)
+        render_cli_command_prefix(cli_bin=validated_cli_bin, registry_path=registry_path, runtime_root=runtime_root)
         if registry_path is not None or runtime_root is not None
-        else shell_arg(cli_bin)
+        else shell_arg(validated_cli_bin)
     )
     primary_mode = _INTENT_PRIMARY_MODE[intents[0]]
     ordered_modes = [primary_mode] + [mode for mode in CANONICAL_MODES if mode != primary_mode]
     mode_options = [
         _build_mode_option(
             mode=mode,
-            goal_id=goal_id,
+            goal_id=normalized_goal_id,
             agent_id=scoped_agent_id,
             host_capabilities=caps,
-            cli_bin=cli_bin,
+            cli_bin=validated_cli_bin,
             cli_prefix=cli_prefix,
             registry_path=registry_path,
             runtime_root=runtime_root,
@@ -853,7 +924,7 @@ def build_host_mode_plan(
         "schema_version": SCHEMA_VERSION,
         "mode": "dry_run_host_mode_selector",
         "agent_model": "peer_v1",
-        "goal_id": goal_id,
+        "goal_id": normalized_goal_id,
         "agent_id": scoped_agent_id,
         "user_intent": intents,
         "host_capabilities": caps,
@@ -895,9 +966,9 @@ def build_host_mode_plan(
             "raw_session_or_transcript_publication_allowed": False,
         },
         "transitions": _transitions(
-            goal_id=goal_id,
+            goal_id=normalized_goal_id,
             agent_id=scoped_agent_id,
-            cli_bin=cli_bin,
+            cli_bin=validated_cli_bin,
             cli_prefix=cli_prefix,
             registry_path=registry_path,
             runtime_root=runtime_root,
