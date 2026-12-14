@@ -75,7 +75,8 @@ def test_ensure_ssh_source_starts_remote_status_when_missing() -> None:
     ), mock.patch(
         "loopx.control_plane.status.ssh_tunnel._loopback_status_ok", fake_loopback
     ), mock.patch(
-        "loopx.control_plane.status.ssh_tunnel._remote_status_ok", return_value=False
+        "loopx.control_plane.status.ssh_tunnel._remote_status_ok",
+        side_effect=[False, True],
     ), mock.patch(
         "loopx.control_plane.status.ssh_tunnel._start_remote_status", return_value=None
     ) as start_remote, mock.patch(
@@ -88,6 +89,85 @@ def test_ensure_ssh_source_starts_remote_status_when_missing() -> None:
     assert len(calls) == 1
     assert calls[0][0] == "ssh"
     assert result["remote_started"] is True
+
+
+def test_ensure_ssh_source_does_not_open_tunnel_when_remote_exits_after_launch() -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(args))
+        cmd = args[-1]
+        if "curl " in cmd:
+            return subprocess.CompletedProcess(args=args, returncode=7, stdout="000", stderr="")
+        if "nohup " in cmd:
+            # Background launch succeeds, but remote serve-status exits before listening.
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+        raise AssertionError(f"unexpected ssh call: {args!r}")
+
+    with mock.patch(
+        "loopx.control_plane.status.ssh_tunnel.configured_ssh_host_aliases",
+        return_value=["ark-devbox"],
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._loopback_status_ok", return_value=False
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel.subprocess.run", side_effect=fake_run
+    ):
+        with pytest.raises(
+            SshTunnelError, match="did not become reachable after startup"
+        ) as exc_info:
+            ensure_ssh_source("ark-devbox", 8877, wait_seconds=0.02)
+
+    assert exc_info.value.status_code == 502
+    assert any("nohup " in call[-1] for call in calls)
+    assert sum(1 for call in calls if "curl " in call[-1]) >= 2
+    assert not any("-L" in call for call in calls)
+
+
+def test_ensure_ssh_source_waits_for_delayed_remote_readiness_before_single_forward() -> None:
+    calls: list[list[str]] = []
+    remote_probes = 0
+    loopback_probes = 0
+
+    def fake_loopback(port: int, **kwargs: object) -> bool:
+        nonlocal loopback_probes
+        loopback_probes += 1
+        return loopback_probes >= 2
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal remote_probes
+        calls.append(list(args))
+        cmd = args[-1]
+        if "curl " in cmd:
+            remote_probes += 1
+            # Probe 1 (pre-start) and probe 2 (immediately after launch) fail;
+            # probe 3 observes delayed remote readiness.
+            if remote_probes < 3:
+                return subprocess.CompletedProcess(args=args, returncode=7, stdout="000", stderr="")
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="200", stderr="")
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+
+    with mock.patch(
+        "loopx.control_plane.status.ssh_tunnel.configured_ssh_host_aliases",
+        return_value=["ark-devbox"],
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._loopback_status_ok", fake_loopback
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel.subprocess.run", side_effect=fake_run
+    ):
+        result = ensure_ssh_source("ark-devbox", 8877, wait_seconds=0.2)
+
+    assert result == {
+        "ok": True,
+        "status_url": "http://127.0.0.1:8877/status.json",
+        "tunnel_required": True,
+        "remote_started": True,
+    }
+    assert remote_probes == 3
+    assert sum(1 for call in calls if "nohup " in call[-1]) == 1
+    assert sum(1 for call in calls if "-L" in call) == 1
+    forward_index = next(i for i, call in enumerate(calls) if "-L" in call)
+    last_curl_index = max(i for i, call in enumerate(calls) if "curl " in call[-1])
+    assert forward_index > last_curl_index
 
 
 def test_ensure_ssh_source_does_not_open_tunnel_when_remote_loopx_is_missing() -> None:
@@ -174,7 +254,8 @@ def test_ensure_ssh_source_reuses_existing_tunnel_after_restarting_remote_status
     ), mock.patch(
         "loopx.control_plane.status.ssh_tunnel._loopback_status_ok", fake_loopback
     ), mock.patch(
-        "loopx.control_plane.status.ssh_tunnel._remote_status_ok", return_value=False
+        "loopx.control_plane.status.ssh_tunnel._remote_status_ok",
+        side_effect=[False, True],
     ), mock.patch(
         "loopx.control_plane.status.ssh_tunnel._start_remote_status", return_value=None
     ) as start_remote, mock.patch(
@@ -202,7 +283,8 @@ def test_ensure_ssh_source_raises_bind_error_when_port_occupied_by_unrelated_ser
     ), mock.patch(
         "loopx.control_plane.status.ssh_tunnel._loopback_status_ok", return_value=False
     ), mock.patch(
-        "loopx.control_plane.status.ssh_tunnel._remote_status_ok", return_value=False
+        "loopx.control_plane.status.ssh_tunnel._remote_status_ok",
+        side_effect=[False, True],
     ), mock.patch(
         "loopx.control_plane.status.ssh_tunnel._start_remote_status", return_value=None
     ), mock.patch(

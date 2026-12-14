@@ -94,6 +94,23 @@ def _wait_for_loopback_status(port: int, *, wait_seconds: float) -> bool:
         time.sleep(min(interval, remaining))
 
 
+def _wait_for_remote_status(
+    alias: str, *, deadline: float, wait_seconds: float
+) -> bool:
+    interval = (
+        min(0.25, max(0.005, wait_seconds / 10.0)) if wait_seconds > 0 else 0.0
+    )
+    while True:
+        remaining = deadline - time.monotonic()
+        probe_timeout = min(5.0, max(0.5, remaining)) if remaining > 0 else 0.5
+        if _remote_status_ok(alias, timeout=probe_timeout):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(interval, remaining))
+
+
 def _remote_status_ok(alias: str, *, timeout: float = 5.0) -> bool:
     try:
         result = subprocess.run(
@@ -216,11 +233,21 @@ def ensure_ssh_source(
     remote_started = False
     if tunnel_required:
         # Verify or launch the remote status server before binding a local
-        # tunnel so missing remote LoopX installs or SSH failures never leave
-        # an orphaned local port forward occupying `local_port`.
+        # tunnel so missing remote LoopX installs, immediate startup exits, or
+        # SSH failures never leave an orphaned local port forward occupying
+        # `local_port`.
+        wait_deadline: float | None = None
         if not _remote_status_ok(alias):
             _start_remote_status(alias)
             remote_started = True
+            wait_deadline = time.monotonic() + max(0.0, wait_seconds)
+            if not _wait_for_remote_status(
+                alias, deadline=wait_deadline, wait_seconds=wait_seconds
+            ):
+                raise SshTunnelError(
+                    f"Remote LoopX status server on '{alias}' did not become reachable after startup.",
+                    status_code=502,
+                )
 
         tunnel_error: SshTunnelError | None = None
         try:
@@ -230,7 +257,12 @@ def ensure_ssh_source(
                 raise
             tunnel_error = exc
 
-        if not _wait_for_loopback_status(local_port, wait_seconds=wait_seconds):
+        remaining_wait = (
+            max(0.0, wait_deadline - time.monotonic())
+            if wait_deadline is not None
+            else wait_seconds
+        )
+        if not _wait_for_loopback_status(local_port, wait_seconds=remaining_wait):
             if tunnel_error is not None:
                 raise tunnel_error
             raise SshTunnelError(
