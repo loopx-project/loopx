@@ -13,6 +13,7 @@ from ..authority import (
 )
 from .registry_authority_metadata import update_authority_source
 from ..global_registry import sync_project_registry_to_global
+from ..paths import registry_project_root, validate_goal_id_path_segment
 
 
 PrintPayload = Callable[
@@ -28,7 +29,9 @@ REGISTRY_AUTHORITY_COMMANDS = {
 }
 
 
-def register_registry_authority_commands(subparsers: argparse._SubParsersAction) -> None:
+def register_registry_authority_commands(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
     sources = subparsers.add_parser(
         "authority-sources", help="Find registered Goal material metadata without opening sources.",
     )
@@ -139,6 +142,97 @@ def register_registry_authority_commands(subparsers: argparse._SubParsersAction)
     )
 
 
+def _expand_non_blank_path(raw_value: object, *, option_name: str) -> Path:
+    text = str(raw_value)
+    if not text.strip():
+        raise ValueError(f"{option_name} must be a non-empty path")
+    try:
+        return Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"invalid {option_name} path: {exc}") from exc
+
+
+def _require_non_blank_optional_text(
+    raw_value: object, *, option_name: str
+) -> str | None:
+    if raw_value is None:
+        return None
+    text = str(raw_value)
+    if not text.strip():
+        raise ValueError(f"{option_name} must be non-empty when provided")
+    return text
+
+
+def _validate_registry_arg(args: argparse.Namespace, registry_path: Path) -> Path:
+    raw_registry = getattr(args, "registry", None)
+    if raw_registry is not None:
+        effective_registry = _expand_non_blank_path(
+            raw_registry, option_name="--registry"
+        )
+        label = "--registry"
+    else:
+        effective_registry = registry_path
+        label = "registry path"
+    if effective_registry.is_symlink() and not effective_registry.exists():
+        raise ValueError(f"{label} is a broken symlink: {effective_registry}")
+    if effective_registry.is_dir():
+        raise ValueError(
+            f"{label} must be a file path, not a directory: {effective_registry}"
+        )
+    return effective_registry
+
+
+def _validate_runtime_root_override(
+    args: argparse.Namespace, *, registry_path: Path
+) -> str | None:
+    raw_runtime_root = getattr(args, "runtime_root", None)
+    if raw_runtime_root is None:
+        return None
+    expanded = _expand_non_blank_path(raw_runtime_root, option_name="--runtime-root")
+    anchored = (
+        expanded
+        if expanded.is_absolute()
+        else registry_project_root(registry_path) / expanded
+    )
+    if anchored.is_symlink() and not anchored.exists():
+        raise ValueError(f"--runtime-root is a broken symlink: {anchored}")
+    for ancestor in anchored.parents:
+        if ancestor.is_symlink() and not ancestor.is_dir():
+            raise ValueError(
+                f"--runtime-root has an invalid symlink ancestor: {ancestor}"
+            )
+    return str(anchored)
+
+
+def _apply_global_sync_outcome(
+    payload: dict[str, object],
+    *,
+    args: argparse.Namespace,
+    registry_path: Path,
+    runtime_root_override: str | None,
+    goal_id: str,
+) -> None:
+    if bool(args.no_global_sync):
+        payload["global_sync"] = {"enabled": False}
+        return
+    if args.dry_run:
+        payload["global_sync"] = {"enabled": True, "dry_run": True, "wrote": False}
+        return
+    sync_result = sync_project_registry_to_global(
+        registry_path=registry_path,
+        runtime_root_override=runtime_root_override,
+        goal_id=goal_id,
+        dry_run=False,
+    )
+    payload["global_sync"] = sync_result
+    if sync_result.get("ok") is False:
+        payload["ok"] = False
+        payload["error"] = (
+            "Project metadata was written, but shared registry synchronization failed: "
+            + str(sync_result.get("error") or "shared registry rejected the update")
+        )
+
+
 def handle_registry_authority_command(
     args: argparse.Namespace,
     *,
@@ -149,11 +243,14 @@ def handle_registry_authority_command(
         from .registry_authority_read import list_authority_sources, render_authority_sources_markdown
 
         try:
+            effective_registry = _validate_registry_arg(args, registry_path)
+            goal_id = validate_goal_id_path_segment(str(args.goal_id))
+            topic = _require_non_blank_optional_text(args.topic, option_name="--topic")
             payload = list_authority_sources(
-                registry_path, args.goal_id, query=args.query, topic=args.topic,
+                effective_registry, goal_id, query=args.query, topic=topic,
                 offset=args.offset, limit=args.limit,
             )
-        except (OSError, ValueError, TypeError) as exc:
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
             payload = {"ok": False, "goal_id": args.goal_id, "read_only": True, "error": str(exc)}
         print_payload(payload, args.format, render_authority_sources_markdown)
         return 0 if payload["ok"] else 1
@@ -161,49 +258,60 @@ def handle_registry_authority_command(
     if args.command in {"register-authority-source", "update-authority-source"}:
         local_written = False
         try:
+            effective_registry = _validate_registry_arg(args, registry_path)
+            runtime_root_override = _validate_runtime_root_override(
+                args, registry_path=effective_registry
+            )
+            goal_id = validate_goal_id_path_segment(str(args.goal_id))
             if args.command == "update-authority-source":
                 payload = update_authority_source(
-                    registry_path=registry_path, goal_id=args.goal_id, source_id=args.source_id,
+                    registry_path=effective_registry, goal_id=goal_id, source_id=args.source_id,
                     freshness=args.freshness, owner_status=args.owner_status, gate_status=args.gate_status,
                     revision=args.revision, conflict_rule=args.conflict_rule, dry_run=bool(args.dry_run),
                 )
             else:
+                source_ref = _require_non_blank_optional_text(
+                    args.source_ref, option_name="--source-ref"
+                )
+                owner_status = _require_non_blank_optional_text(
+                    args.owner_status, option_name="--owner-status"
+                )
+                gate_status = _require_non_blank_optional_text(
+                    args.gate_status, option_name="--gate-status"
+                )
+                revision = _require_non_blank_optional_text(
+                    args.revision, option_name="--revision"
+                )
+                conflict_rule = _require_non_blank_optional_text(
+                    args.conflict_rule, option_name="--conflict-rule"
+                )
+                topic = _require_non_blank_optional_text(
+                    args.topic, option_name="--topic"
+                )
                 payload = register_authority_source(
-                    registry_path=registry_path,
-                    goal_id=args.goal_id,
+                    registry_path=effective_registry,
+                    goal_id=goal_id,
                     source_id=args.source_id,
-                    source_ref=args.source_ref,
+                    source_ref=source_ref,
                     source_kind=args.source_kind,
                     role=args.role,
                     freshness=args.freshness,
-                    owner_status=args.owner_status,
-                    gate_status=args.gate_status,
+                    owner_status=owner_status,
+                    gate_status=gate_status,
                     boundary=args.boundary,
-                    revision=args.revision,
-                    conflict_rule=args.conflict_rule,
-                    topic=args.topic,
+                    revision=revision,
+                    conflict_rule=conflict_rule,
+                    topic=topic,
                     dry_run=bool(args.dry_run),
                 )
             local_written = bool(payload.get("written"))
-            if not bool(args.no_global_sync):
-                if args.dry_run:
-                    payload["global_sync"] = {"enabled": True, "dry_run": True, "wrote": False}
-                else:
-                    sync_result = sync_project_registry_to_global(
-                        registry_path=registry_path,
-                        runtime_root_override=args.runtime_root,
-                        goal_id=args.goal_id,
-                        dry_run=False,
-                    )
-                    payload["global_sync"] = sync_result
-                    if args.command == "update-authority-source" and sync_result.get("ok") is False:
-                        payload["ok"] = False
-                        payload["error"] = (
-                            "Project metadata was written, but shared registry synchronization failed: "
-                            + str(sync_result.get("error") or "shared registry rejected the update")
-                        )
-            else:
-                payload["global_sync"] = {"enabled": False}
+            _apply_global_sync_outcome(
+                payload,
+                args=args,
+                registry_path=effective_registry,
+                runtime_root_override=runtime_root_override,
+                goal_id=goal_id,
+            )
         except Exception as exc:
             payload = {
                 "ok": False,
@@ -222,37 +330,72 @@ def handle_registry_authority_command(
     if args.command != "import-doc-registry-authority":
         return None
 
+    local_written = False
     try:
+        effective_registry = _validate_registry_arg(args, registry_path)
+        runtime_root_override = _validate_runtime_root_override(
+            args, registry_path=effective_registry
+        )
+        goal_id = validate_goal_id_path_segment(str(args.goal_id))
+        doc_registry_path = _expand_non_blank_path(
+            args.doc_registry_path, option_name="--doc-registry-path"
+        )
+        if doc_registry_path.is_symlink() and not doc_registry_path.exists():
+            raise ValueError(
+                f"--doc-registry-path is a broken symlink: {doc_registry_path}"
+            )
+        if doc_registry_path.is_dir():
+            raise ValueError(
+                f"--doc-registry-path must be a file path, not a directory: {doc_registry_path}"
+            )
+        max_imported_topics = int(args.max_imported_topics)
+        if max_imported_topics < 0:
+            raise ValueError("--max-imported-topics must be non-negative")
+        owner_status = _require_non_blank_optional_text(
+            args.owner_status, option_name="--owner-status"
+        )
+        gate_status = _require_non_blank_optional_text(
+            args.gate_status, option_name="--gate-status"
+        )
+        revision = _require_non_blank_optional_text(
+            args.revision, option_name="--revision"
+        )
+        conflict_rule = _require_non_blank_optional_text(
+            args.conflict_rule, option_name="--conflict-rule"
+        )
+        import_topic_prefix = _require_non_blank_optional_text(
+            args.import_topic_prefix, option_name="--import-topic-prefix"
+        )
+        topics = [
+            _require_non_blank_optional_text(item, option_name="--topic") or ""
+            for item in (args.topic or [])
+        ]
         payload = import_doc_registry_authority(
-            registry_path=registry_path,
-            goal_id=args.goal_id,
+            registry_path=effective_registry,
+            goal_id=goal_id,
             source_id=args.source_id,
-            doc_registry_path=Path(args.doc_registry_path),
+            doc_registry_path=doc_registry_path,
             source_kind=args.source_kind,
             role=args.role,
             freshness=args.freshness,
-            owner_status=args.owner_status,
-            gate_status=args.gate_status,
+            owner_status=owner_status,
+            gate_status=gate_status,
             boundary=args.boundary,
-            revision=args.revision,
-            conflict_rule=args.conflict_rule,
-            topics=list(args.topic or []),
-            import_topic_prefix=args.import_topic_prefix,
-            max_imported_topics=int(args.max_imported_topics),
+            revision=revision,
+            conflict_rule=conflict_rule,
+            topics=topics,
+            import_topic_prefix=import_topic_prefix,
+            max_imported_topics=max_imported_topics,
             dry_run=bool(args.dry_run),
         )
-        if not bool(args.no_global_sync):
-            if args.dry_run:
-                payload["global_sync"] = {"enabled": True, "dry_run": True, "wrote": False}
-            else:
-                payload["global_sync"] = sync_project_registry_to_global(
-                    registry_path=registry_path,
-                    runtime_root_override=args.runtime_root,
-                    goal_id=args.goal_id,
-                    dry_run=False,
-                )
-        else:
-            payload["global_sync"] = {"enabled": False}
+        local_written = bool(payload.get("written"))
+        _apply_global_sync_outcome(
+            payload,
+            args=args,
+            registry_path=effective_registry,
+            runtime_root_override=runtime_root_override,
+            goal_id=goal_id,
+        )
     except Exception as exc:
         payload = {
             "ok": False,
@@ -260,7 +403,7 @@ def handle_registry_authority_command(
             "runtime_root": args.runtime_root,
             "goal_id": args.goal_id,
             "source_id": getattr(args, "source_id", None),
-            "written": False,
+            "written": local_written,
             "dry_run": bool(getattr(args, "dry_run", False)),
             "error": str(exc),
         }
