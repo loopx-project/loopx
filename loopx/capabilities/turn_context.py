@@ -79,20 +79,18 @@ def attach_turn_context(
     registrations: list[TurnContextHookRegistration] = [memory]
     if anti_entropy.readback_slots:
         registrations.append(anti_entropy)
-    if runtime_root is not None and (runtime_root / "machine" / "configuration.json").is_file():
-        from ..extensions.openviking_managed_turn.turn_hooks import (
-            openviking_turn_context_registration,
-        )
+    if runtime_root is not None:
+        from .turn_memory.hooks import turn_memory_context_registration
 
-        ov_hook = openviking_turn_context_registration(
+        tm_hook = turn_memory_context_registration(
             payload,
             runtime_root=runtime_root,
             goal_id=goal_id,
             agent_id=agent_id,
             decision=decision,
         )
-        if ov_hook.readback_slots:
-            registrations.append(ov_hook)
+        if tm_hook.readback_slots:
+            registrations.append(tm_hook)
     resolved_runtime_root: Path | None = None
     if resolved_strategy.get("mode") == "auto" or (
         isinstance(resolved_research, Mapping) and resolved_research.get("enabled") is True
@@ -172,19 +170,17 @@ def configured_post_settlement(
     )
     if memory_reg is not None:
         registrations.append(memory_reg)
-    if runtime_root is not None and (runtime_root / "machine" / "configuration.json").is_file():
-        from ..extensions.openviking_managed_turn.turn_hooks import (
-            openviking_settlement_registration,
-        )
+    if runtime_root is not None:
+        from .turn_memory.hooks import turn_memory_settlement_registration
 
-        ov_reg = openviking_settlement_registration(
+        tm_reg = turn_memory_settlement_registration(
             payload,
             runtime_root=runtime_root,
             goal_id=goal_id,
             agent_id=agent_id,
         )
-        if ov_reg is not None:
-            registrations.append(ov_reg)
+        if tm_reg is not None:
+            registrations.append(tm_reg)
     resolved_runtime_root: Path | None = None
     if resolved_strategy.get("mode") == "auto" or (
         isinstance(resolved_research, Mapping) and resolved_research.get("enabled") is True

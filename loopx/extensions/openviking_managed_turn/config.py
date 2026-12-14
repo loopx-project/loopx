@@ -28,6 +28,7 @@ def default_openviking_managed_turn_configuration() -> dict[str, Any]:
         "auto_recall": True,
         "auto_sync": True,
         "commit_on_compaction": True,
+        "goal_shared_memory": False,
         "recall_timeout_seconds": _DEFAULT_TURN_RECALL_TIMEOUT_SECONDS,
         "sync_timeout_seconds": _DEFAULT_TURN_SYNC_TIMEOUT_SECONDS,
         "dedup_turns": _DEFAULT_TURN_DEDUP_TURNS,
@@ -47,7 +48,7 @@ def normalize_openviking_managed_turn_configuration(raw: Mapping[str, Any]) -> d
         )
     if raw.get("schema_version") != OPENVIKING_MANAGED_TURN_SCHEMA:
         raise ValueError(f"openviking_managed_turn must use {OPENVIKING_MANAGED_TURN_SCHEMA}")
-    for bool_key in ("enabled", "auto_recall", "auto_sync", "commit_on_compaction"):
+    for bool_key in ("enabled", "auto_recall", "auto_sync", "commit_on_compaction", "goal_shared_memory"):
         val = raw.get(bool_key, defaults[bool_key])
         if type(val) is not bool:
             raise ValueError(f"openviking_managed_turn.{bool_key} must be a boolean")
@@ -89,6 +90,9 @@ def normalize_openviking_managed_turn_configuration(raw: Mapping[str, Any]) -> d
         "auto_sync": bool(raw.get("auto_sync", defaults["auto_sync"])),
         "commit_on_compaction": bool(
             raw.get("commit_on_compaction", defaults["commit_on_compaction"])
+        ),
+        "goal_shared_memory": bool(
+            raw.get("goal_shared_memory", defaults["goal_shared_memory"])
         ),
         "recall_timeout_seconds": recall_timeout,
         "sync_timeout_seconds": sync_timeout,

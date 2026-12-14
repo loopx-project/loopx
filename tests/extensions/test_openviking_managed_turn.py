@@ -313,7 +313,7 @@ def test_openviking_managed_turn_loopback_lifecycle_and_fail_open(tmp_path: Path
             query="Check warm delta prompt reduction results again",
         )
         assert r2 is not None and r2["owner_preference_count"] == 1
-        assert recorded["ls"] == ["viking://user/owner/memories/preferences/owner"]
+        assert recorded["ls"] == ["viking://user/owner/memories/preferences"]
 
         # 3. Compaction triggers final commit (keep_recent_count=0); new epoch creates a fresh session.
         s2 = sync_managed_turn_memory(
@@ -746,14 +746,14 @@ def test_openviking_recall_supports_v058_text_entries_and_user_scoped_preference
     _write_machine_config(tmp_path)
 
     class _FakeV058Client:
-        user_id = "ark4-rsi-agent"
+        user_id = "worker-alpha"
 
         def resolve_namespace(self, *, timeout_seconds: float = 3.0) -> str:
             return "ns-v058"
 
         def list_uris(self, uri: str, *, timeout_seconds: float = 3.0) -> list[str]:
-            assert uri == "viking://user/ark4-rsi-agent/memories/preferences/owner"
-            return ["viking://user/ark4-rsi-agent/memories/preferences/owner/reporting.md"]
+            assert uri == "viking://user/worker-alpha/memories/preferences"
+            return ["viking://user/worker-alpha/memories/preferences/owner/reporting.md"]
 
         def read_content(self, uri: str, *, timeout_seconds: float = 3.0) -> str | None:
             if uri.endswith("/reporting.md"):
@@ -772,14 +772,14 @@ def test_openviking_recall_supports_v058_text_entries_and_user_scoped_preference
         ) -> list[dict[str, Any]]:
             return [
                 {
-                    "uri": "viking://user/ark4-rsi-agent/memories/events/2026/12/10",
+                    "uri": "viking://user/worker-alpha/memories/events/2026/12/10",
                     "category": "events",
                     "score": 0.77,
                     "detail": "overview",
                     "text": "# 10\n\n## Directory navigation\n\n- [item](./item.md)",
                 },
                 {
-                    "uri": "viking://user/ark4-rsi-agent/memories/events/2026/12/10/item.md",
+                    "uri": "viking://user/worker-alpha/memories/events/2026/12/10/item.md",
                     "category": "events",
                     "score": 0.76,
                     "detail": "full",
@@ -797,8 +797,8 @@ def test_openviking_recall_supports_v058_text_entries_and_user_scoped_preference
     )
     assert recalled is not None
     assert recalled["status"] == "recalled"
-    assert recalled["user_id"] == "ark4-rsi-agent"
-    assert recalled["memories_root"] == "viking://user/ark4-rsi-agent/memories"
+    assert recalled["user_id"] == "worker-alpha"
+    assert recalled["memories_root"] == "viking://user/worker-alpha/memories"
     assert recalled["owner_preference_count"] == 1
     assert recalled["entry_count"] == 2
     block = recalled["prompt_block"]
@@ -887,6 +887,7 @@ def test_lark_steering_closeout_syncs_turn_to_openviking_fail_open(tmp_path: Pat
     from loopx.extensions.lark.managed_inbox_steering import _sync_steering_turn_to_openviking
     from loopx.extensions.openviking_managed_turn import runtime as ov_runtime
 
+    _write_machine_config(tmp_path, enabled=True, auto_sync=True)
     calls: list[dict[str, object]] = []
 
     def _fake_sync(**kwargs):
@@ -906,6 +907,7 @@ def test_lark_steering_closeout_syncs_turn_to_openviking_fail_open(tmp_path: Pat
     assert calls[0]["epoch"] == "steering:sess-1"
     assert calls[0]["turn_key"] == "lark_steering:sess-1:turn-1"
     assert calls[0]["compacted"] is False
+    assert calls[0]["commit_immediately"] is True
 
     def _boom(**_kwargs):
         raise RuntimeError("openviking_down")
@@ -957,6 +959,7 @@ def test_agent_preference_remember_execute_syncs_and_commits_to_openviking(tmp_p
     assert calls == []
 
     # Applied (execute=True) must sync with compacted=True to trigger immediate commit_session
+    _write_machine_config(tmp_path, enabled=True, auto_sync=True)
     monkeypatch.setattr(
         pref_mod,
         "effect_runtime_result",
@@ -2050,7 +2053,7 @@ def test_recursive_preference_recall_honors_single_deadline_across_depths(
                 uri = (qs.get("uri") or [""])[0]
                 ls_requests.append((uri, time.monotonic()))
                 time.sleep(delay_seconds["value"])
-                if uri.endswith("/preferences/owner"):
+                if uri.endswith("/preferences"):
                     payload = {
                         "status": "ok",
                         "result": [{"uri": f"{uri}/level1", "isDir": True}],

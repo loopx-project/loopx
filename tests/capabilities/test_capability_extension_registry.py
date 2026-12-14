@@ -48,6 +48,7 @@ BUILTIN_IDS = [
     "progress-review-sentinel",
     "goal-capability-organization",
     "anti-entropy-governance",
+    "turn-memory",
 ]
 
 

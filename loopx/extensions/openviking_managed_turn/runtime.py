@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any
@@ -27,14 +28,21 @@ from .transport import (
 )
 
 _EPOCH_STATE_SCHEMA = "openviking_managed_turn_epoch_state_v0"
-_TURN_MEMORY_OWNER_PREF_URI_TEMPLATE = "viking://user/{user_id}/memories/preferences/owner"
+_TURN_MEMORY_PREF_URI_TEMPLATE = "viking://user/{user_id}/memories/preferences"
 _TURN_MEMORY_PREF_CACHE_TTL_SECONDS = 600.0
 _TURN_MEMORY_PREF_CHAR_LIMIT = 2400
 _TURN_MEMORY_ENTRY_CHAR_LIMIT = 400
 _TURN_MEMORY_MAX_ENTRIES = 6
 _TURN_MEMORY_HISTORY_LIMIT = 200
 _TURN_MEMORY_MIN_QUERY_CHARS = 8
-_TURN_MEMORY_PERIODIC_COMMIT_TURNS = 4
+_TURN_MEMORY_PERIODIC_COMMIT_TURNS = 3
+_GOAL_SHARED_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+
+
+def goal_shared_user_id(goal_id: str) -> str:
+    """Derive a stable, tenant-isolated Goal-shared OpenViking user_id."""
+    slug = _GOAL_SHARED_SLUG_RE.sub("-", str(goal_id or "").strip()).strip("-").lower()[:48]
+    return f"goal-{slug}" if slug else ""
 
 _PREF_CACHE_LOCK = threading.Lock()
 _PREF_CACHE: dict[str, tuple[float, list[str]]] = {}
@@ -179,19 +187,23 @@ def _build_client(
     client: OpenVikingManagedTurnClient | None,
     *,
     agent_id: str | None = None,
+    override_user_id: str | None = None,
 ) -> OpenVikingManagedTurnClient | None:
     if client is not None:
         return client
     creds = load_openviking_managed_turn_credentials(runtime_root)
     if creds is None:
         return None
-    resolved_user_id = creds.get("user_id")
-    clean_agent_id = str(agent_id or "").strip()
-    agent_user_ids = creds.get("agent_user_ids")
-    if clean_agent_id and isinstance(agent_user_ids, Mapping):
-        mapped = agent_user_ids.get(clean_agent_id)
-        if isinstance(mapped, str) and mapped.strip():
-            resolved_user_id = mapped.strip()
+    if isinstance(override_user_id, str) and override_user_id.strip():
+        resolved_user_id = override_user_id.strip()
+    else:
+        resolved_user_id = creds.get("user_id")
+        clean_agent_id = str(agent_id or "").strip()
+        agent_user_ids = creds.get("agent_user_ids")
+        if clean_agent_id and isinstance(agent_user_ids, Mapping):
+            mapped = agent_user_ids.get(clean_agent_id)
+            if isinstance(mapped, str) and mapped.strip():
+                resolved_user_id = mapped.strip()
     return OpenVikingManagedTurnClient(
         service_url=creds["service_url"],
         api_key=creds.get("api_key"),
@@ -216,14 +228,14 @@ def _load_owner_preferences(
     rem = deadline - time.monotonic()
     if rem <= 0.15:
         return []
-    pref_uri = _TURN_MEMORY_OWNER_PREF_URI_TEMPLATE.format(user_id=raw_user)
+    pref_uri = _TURN_MEMORY_PREF_URI_TEMPLATE.format(user_id=raw_user)
     if isinstance(client, OpenVikingManagedTurnClient):
         uris = client.list_uris(
             pref_uri,
             timeout_seconds=rem,
             deadline=deadline,
             recursive=True,
-            max_depth=2,
+            max_depth=3,
         )
     else:
         uris = client.list_uris(pref_uri, timeout_seconds=rem)
@@ -256,8 +268,14 @@ def _load_owner_preferences(
     return snippets
 
 
-def _format_recall_block(*, owner_preferences: list[str], entries: list[dict[str, Any]]) -> str:
-    if not owner_preferences and not entries:
+def _format_recall_block(
+    *,
+    owner_preferences: list[str],
+    entries: list[dict[str, Any]],
+    shared_goal_lines: list[str] | None = None,
+) -> str:
+    shared_lines = list(shared_goal_lines or [])
+    if not owner_preferences and not entries and not shared_lines:
         return ""
     lines = [
         "",
@@ -269,6 +287,9 @@ def _format_recall_block(*, owner_preferences: list[str], entries: list[dict[str
     if owner_preferences:
         lines.append("Owner standing preferences:")
         lines.extend(owner_preferences)
+    if shared_lines:
+        lines.append("Shared Goal conventions:")
+        lines.extend(shared_lines)
     rendered_entries: list[str] = []
     concrete_entries = [
         item
@@ -302,6 +323,7 @@ def recall_managed_turn_memory(
     agent_id: str,
     epoch: str,
     query: str,
+    include_goal_shared: bool = True,
     client: OpenVikingManagedTurnClient | None = None,
 ) -> dict[str, Any] | None:
     """Fail-open bounded pre-turn OpenViking recall for an opted-in turn."""
@@ -348,8 +370,51 @@ def recall_managed_turn_memory(
                 raw_entries,
                 user_id=getattr(ov_client, "user_id", None),
             )
-        prompt_block = _format_recall_block(owner_preferences=owner_prefs, entries=entries)
         effective_user = str(getattr(ov_client, "user_id", None) or "").strip() or "default"
+        shared_goal_lines: list[str] = []
+        shared_user = goal_shared_user_id(goal_id)
+        if (
+            include_goal_shared
+            and setting.get("goal_shared_memory") is True
+            and client is None
+            and shared_user
+            and shared_user != effective_user
+            and (deadline - time.monotonic()) > 0.35
+        ):
+            shared_client = _build_client(runtime_root, None, override_user_id=shared_user)
+            if shared_client is not None:
+                try:
+                    shared_prefs = _load_owner_preferences(
+                        shared_client, namespace=namespace, deadline=deadline
+                    )
+                    shared_goal_lines.extend(shared_prefs[:4])
+                    rem_shared = deadline - time.monotonic()
+                    if len(clean_query) >= _TURN_MEMORY_MIN_QUERY_CHARS and rem_shared > 0.2:
+                        raw_shared = shared_client.search_context(
+                            clean_query,
+                            session_id=None,
+                            score_threshold=score_threshold,
+                            max_tokens=min(int(setting["recall_max_tokens"]), 400),
+                            dedup_turns=int(setting["dedup_turns"]),
+                            timeout_seconds=rem_shared,
+                        )
+                        shared_entries = filter_tenant_recall_entries(
+                            raw_shared, user_id=shared_user
+                        )
+                        for item in shared_entries[:3]:
+                            compact = public_safe_compact_text(
+                                str(item.get("text") or ""), limit=_TURN_MEMORY_ENTRY_CHAR_LIMIT
+                            ) or ""
+                            if compact:
+                                uri = str(item.get("uri") or "").strip()
+                                shared_goal_lines.append(f"- [{uri}] {compact}" if uri else f"- {compact}")
+                except (OpenVikingTransportError, OSError, ValueError):
+                    pass
+        prompt_block = _format_recall_block(
+            owner_preferences=owner_prefs,
+            entries=entries,
+            shared_goal_lines=shared_goal_lines,
+        )
         memories_root = str(
             getattr(ov_client, "memories_root_uri", None) or f"viking://user/{effective_user}/memories"
         )
@@ -360,6 +425,7 @@ def recall_managed_turn_memory(
             "user_id": effective_user,
             "memories_root": memories_root,
             "owner_preference_count": len(owner_prefs),
+            "shared_goal_count": len(shared_goal_lines),
             "entry_count": len(entries),
             "prompt_block": prompt_block,
         }
@@ -377,6 +443,9 @@ def sync_managed_turn_memory(
     inbound_summary: str,
     outbound_summary: str,
     compacted: bool = False,
+    commit_immediately: bool = False,
+    share_to_goal_scope: bool = False,
+    override_user_id: str | None = None,
     client: OpenVikingManagedTurnClient | None = None,
 ) -> dict[str, Any]:
     """Fail-open post-turn epoch session sync limited to compact public-safe summaries."""
@@ -387,7 +456,9 @@ def sync_managed_turn_memory(
             "status": "disabled",
             "external_writes_performed": False,
         }
-    ov_client = _build_client(runtime_root, client, agent_id=agent_id)
+    ov_client = _build_client(
+        runtime_root, client, agent_id=agent_id, override_user_id=override_user_id
+    )
     if ov_client is None:
         return {
             "schema_version": "openviking_managed_turn_sync_v0",
@@ -589,7 +660,11 @@ def sync_managed_turn_memory(
                 setting.get("commit_on_compaction") is True
                 and turns_since_commit >= _TURN_MEMORY_PERIODIC_COMMIT_TURNS
             )
-            if (compacted and setting.get("commit_on_compaction") is True) or periodic_commit_due:
+            if (
+                (compacted and setting.get("commit_on_compaction") is True)
+                or commit_immediately
+                or periodic_commit_due
+            ):
                 commit_state = entry.get("commit")
                 writes_confirmed = confirmed.any_performed
                 if commit_state == "uncertain":
@@ -650,6 +725,31 @@ def sync_managed_turn_memory(
             memories_root = str(
                 getattr(ov_client, "memories_root_uri", None) or f"viking://user/{effective_user}/memories"
             )
+            goal_shared_synced = False
+            shared_user = goal_shared_user_id(goal_id)
+            if (
+                share_to_goal_scope
+                and setting.get("goal_shared_memory") is True
+                and override_user_id is None
+                and client is None
+                and shared_user
+                and shared_user != effective_user
+                and _remaining_budget(deadline) > 0.5
+            ):
+                shared_res = sync_managed_turn_memory(
+                    runtime_root=runtime_root,
+                    goal_id=goal_id,
+                    agent_id=shared_user,
+                    epoch=f"goal_shared:{goal_id}",
+                    turn_key=f"goal_shared:{turn_key}" if turn_key else "",
+                    inbound_summary=clean_inbound,
+                    outbound_summary=clean_outbound,
+                    compacted=True,
+                    commit_immediately=True,
+                    share_to_goal_scope=False,
+                    override_user_id=shared_user,
+                )
+                goal_shared_synced = shared_res.get("status") in {"synced", "deduped"}
             return {
                 "schema_version": "openviking_managed_turn_sync_v0",
                 "status": "deduped" if already_synced and not confirmed.committed else "synced",
@@ -658,6 +758,7 @@ def sync_managed_turn_memory(
                 "memories_root": memories_root,
                 "appended": confirmed.appended,
                 "committed": confirmed.committed,
+                "goal_shared_synced": goal_shared_synced,
                 "external_writes_performed": confirmed.any_performed,
                 "memory_types": list(OV_MANAGED_TURN_MEMORY_TYPES),
             }

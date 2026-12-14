@@ -368,6 +368,13 @@ def capability_configuration_editor(
                     description="Finalize OpenViking session memory when context compaction is observed.",
                 ),
                 _field(
+                    "goal_shared_memory",
+                    "Share Goal conventions across peer agents",
+                    "boolean",
+                    required=False,
+                    description="Opt-in Goal-scoped shared convention recall and mirroring across registered peer agents of the same Goal.",
+                ),
+                _field(
                     "recall_timeout_seconds",
                     "Recall timeout (seconds)",
                     "number",

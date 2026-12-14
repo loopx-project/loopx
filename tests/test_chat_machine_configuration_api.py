@@ -267,6 +267,7 @@ def test_real_chat_http_catalog_and_machine_write_boundary(tmp_path: Path) -> No
                 "auto_recall": True,
                 "auto_sync": True,
                 "commit_on_compaction": True,
+                "goal_shared_memory": False,
                 "recall_timeout_seconds": 3,
                 "sync_timeout_seconds": 5,
                 "dedup_turns": 8,

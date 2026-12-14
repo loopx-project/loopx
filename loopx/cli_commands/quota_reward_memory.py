@@ -82,25 +82,23 @@ def attach_reward_memory_ingest_after_spend(
     if (identity is None or not identity.todo_id
             or readback.writeback.failure is not None or readback.spend.failure is not None):
         return
-    if (runtime_root / "machine" / "configuration.json").is_file():
-        from ..extensions.openviking_managed_turn.runtime import sync_managed_turn_memory
+    from ..capabilities.turn_memory.hooks import capture_quota_spend_memory
 
-        ov_sync = sync_managed_turn_memory(
-            runtime_root=runtime_root,
-            goal_id=identity.goal_id,
-            agent_id=identity.agent_id,
-            epoch=f"quota:{identity.goal_id}:{identity.agent_id}",
-            turn_key=str(identity.effect_id or identity.turn_instance_id or ""),
-            inbound_summary=str(identity.todo_id or ""),
-            outbound_summary=str(
-                (writeback_event.get("summary") if isinstance(writeback_event, Mapping) else "")
-                or details.get("summary")
-                or details.get("classification")
-                or ""
-            ),
-        )
-        if ov_sync.get("status") not in {"disabled", "unconfigured", "empty"}:
-            payload["openviking_memory_sync"] = ov_sync
+    tm_sync = capture_quota_spend_memory(
+        runtime_root=runtime_root,
+        goal_id=identity.goal_id,
+        agent_id=identity.agent_id,
+        turn_key=str(identity.effect_id or identity.turn_instance_id or ""),
+        inbound_summary=str(identity.todo_id or ""),
+        outbound_summary=str(
+            (writeback_event.get("summary") if isinstance(writeback_event, Mapping) else "")
+            or details.get("summary")
+            or details.get("classification")
+            or ""
+        ),
+    )
+    if tm_sync is not None:
+        payload["openviking_memory_sync"] = tm_sync
     if not candidate_id:
         from ..capabilities.reward_memory.sidecar_paths import (
             codex_app_outcome_directory_missing,
