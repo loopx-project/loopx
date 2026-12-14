@@ -3042,7 +3042,7 @@ export const ja: Messages = {
   'loopx.goalSteward.fromLoop': (title: string) => `loop「${title}」からの引用`,
   'loopx.goalSteward.moveMentions': '下書きの共同作業者を外してください。委任するには目標ページで管家を開いてください。',
   'loopx.goalSteward.unavailable': 'この目標の管家を開けません。目標とモデルが利用可能か確認してください。',
-  'loopx.dispatch.title': '稼働中のエージェント',
+  'loopx.dispatch.title': '進行中の作業',
   'loopx.dispatch.host': 'サブエージェント',
   'loopx.dispatch.core': 'Core',
   'loopx.dispatch.dispatched': '派遣済み',
