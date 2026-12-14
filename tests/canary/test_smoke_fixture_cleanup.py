@@ -224,6 +224,10 @@ def test_install_fixture_cleanup_stays_within_owned_dependencies(
         directory.mkdir(parents=True)
         (directory / "package.json").write_text("{}", encoding="utf-8")
 
+    for sibling in ("docs", "apps/site", "apps/workbench/dist", "loopx/chat",
+                    "loopx/control_plane/oar/node_modules/@vendor/runtime"):
+        (releases / "installed" / sibling).mkdir(parents=True)
+
     external = tmp_path / "external"
     external_modules = external / "apps/workbench/node_modules"
     external_modules.mkdir(parents=True)
@@ -235,6 +239,8 @@ def test_install_fixture_cleanup_stays_within_owned_dependencies(
     (releases / "linked-release").symlink_to(external, target_is_directory=True)
     (modules / "@linked-scope").symlink_to(external_modules, target_is_directory=True)
     (modules / "@scope/linked-package").symlink_to(external_package, target_is_directory=True)
+    (releases / "installed/loopx/chat/link").symlink_to(external, target_is_directory=True)
+    os.link(marker, releases / "installed/docs/marker")
     os.link(marker, modules / "tool/marker")
 
     rmtree = shutil.rmtree
@@ -249,7 +255,32 @@ def test_install_fixture_cleanup_stays_within_owned_dependencies(
     monkeypatch.setattr(shutil, "rmtree", observe)
     remove_install_fixture(root)
 
-    assert sorted(deleted) == ["package", "tool"]
+    assert sorted(deleted) == ["chat", "dist", "docs", "package", "runtime", "site", "tool"]
     assert not root.exists()
     assert marker.read_text(encoding="utf-8") == "external"
     assert stat.S_IMODE(marker.stat().st_mode) == 0o444
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS installation fixture teardown")
+def test_install_fixture_reports_failed_subtree_before_final_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    script = Path(__file__).resolve().parents[2] / "examples" / "install-local-smoke.py"
+    remove = runpy.run_path(str(script))["_remove_install_fixture"]
+    root = tmp_path / "fixture"
+    release = root / "home/.local/share/loopx/releases/installed"
+    (release / "docs").mkdir(parents=True)
+    (release / "skills").mkdir()
+    rmtree = shutil.rmtree
+
+    def fail_docs(path, *args, **kwargs):
+        if path == "docs" and kwargs.get("dir_fd") is not None:
+            raise OSError("busy docs")
+        return rmtree(path, *args, **kwargs)
+
+    fail_docs.avoids_symlink_attacks = rmtree.avoids_symlink_attacks
+    monkeypatch.setattr(shutil, "rmtree", fail_docs)
+    with pytest.raises(OSError, match="busy docs"):
+        remove(root)
+    assert (release / "docs").is_dir()
+    assert not (release / "skills").exists()
