@@ -381,8 +381,17 @@ def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(
     guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": task,
              "action_portfolio": {"selection_policy": {"requires_explicit_turn_binding": True}}}
     monkeypatch.setattr(continuation, "_should_run_guard", lambda *_a, **_kw: guard)
-    prior = {"status": "stopped", "result_kind": "wait", "effects": {"state_written": False},
-             "receipt": {"lineage": {"goal_id": "example", "agent_id": "worker", "todo_id": "todo_b"}}}
+    prior = {
+        "schema_version": "loopx_turn_execution_v0", "ok": True, "execution_mode": "isolated-headless",
+        "dry_run": False, "replayed": False, "status": "stopped", "result_kind": "wait", "quota_slot_spend_count": 0,
+        "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
+        "receipt": {
+            "schema_version": "loopx_turn_receipt_validation_v0", "turn_key": "wait-1", "ok": True,
+            "result_kind": "wait", "status": "stopped",
+            "commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False},
+            "lineage": {"goal_id": "example", "agent_id": "worker", "todo_id": "todo_b"},
+        },
+    }
     service.store.turn_for_client.side_effect = lambda _, token: (
         {"status": "completed", "response": {"native_loopx": prior}}
         if token.startswith("managed.advancement.choice.") and not token.endswith(".progress.1") else None)
@@ -392,6 +401,16 @@ def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(
     prior["task_read_only"] = True
     assert continuation.advance_idle_session(service, actor) is None
     assert continuation.continuation_status(service.controller, actor)["task_read_only"] is True
+    for target, key, value in (
+        (prior["receipt"], "ok", False),
+        (prior["receipt"], "status", "committed"),
+        (prior["effects"], "quota_spent", True),
+        (prior, "replayed", True),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setitem(target, key, value)
+            assert continuation.advance_idle_session(service, actor) is None
+            assert continuation.continuation_status(service.controller, actor)["state"] != "retained_wait"
     prior["receipt"]["lineage"]["agent_id"] = "other"
     assert continuation.advance_idle_session(service, actor) is None
     assert continuation.continuation_status(service.controller, actor)["state"] != "retained_wait"

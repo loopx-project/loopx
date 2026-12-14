@@ -108,6 +108,23 @@ const current = {schema_version: "loopx_chat_conversation_bindings_v0", revision
 const request = {current, expected_revision: 0, operation: "configure", binding: row, observation,
   available_projects: [project]};
 
+test("a model edit only replaces its observed private project without changing the audience or grant", () => {
+  const binding = {...row, binding_id: "e".repeat(24), executor_model: "next", executor_reasoning_effort: "high"};
+  const edit = {...request, current: {...current, revision: 1, bindings: [row]}, expected_revision: 1,
+    binding_id: row.binding_id, binding};
+  assert.equal(planConversationBinding(edit).changed, true);
+  const target = {target_ref: "f".repeat(24), host_ref: "a".repeat(24), session_id: "exact-session", goal_id: "sample-goal",
+    goal_instance_id: "lifetime-a", agent_id: "notes-worker", executor_endpoint_id: "codex"};
+  for (const prior of [
+    {...row, audience: "group", group_refs: ["a".repeat(24)]}, {...row, agent_targets: [target]},
+    {...row, grant: "workspace_write"}, {...row, project_ref: "f".repeat(24)},
+    {...row, operator_ref: "f".repeat(24)}, {...row, provider_ref: "f".repeat(24)}, {...row, transport_ref: "other"},
+  ]) {
+    assert.throws(() => planConversationBinding({...edit, current: {...edit.current, bindings: [prior]}}),
+      {kind: "conflict", code: "conversation_binding_conflict"});
+  }
+});
+
 test("a completed project partial result admits one restricted review while retaining business", () => {
   const selected = {...row, grant: "workspace_write"};
   const available = {...project, grant: "workspace_write"};

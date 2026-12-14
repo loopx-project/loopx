@@ -24,8 +24,9 @@ Covers these Turn Driver & Executor invariants:
   expected-version rejection, release invalidation, and un-transferred claim guard.
 - VT-TURN-DRIVER-07: Managed session scope, independent checkout delivery,
   command-validated completion and idempotent replay on SQLite and files.
-- VT-TURN-DRIVER-08: Quota keeps the open Todo while automatic selection
-  excludes retained waits, then admits only new work or a revised Todo without a debit.
+- VT-TURN-DRIVER-08: Selection respects an owner interval and distinguishes
+  its reservation from task writeback. Quota keeps waiting Todos open and
+  automatic selection admits independent work or a revised Todo without a debit.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -1958,6 +1959,14 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
         assert code == 0 and guard["should_run"] and guard["effective_action"] == "normal_run", guard
         return guard["selected_todo"]["todo_id"]
 
+    def cadence(*edits):
+        code, result, _ = _run_json(
+            *base, "automation-cadence", "--goal-id", goal, "--agent-id", worker,
+            *edits, cwd=project, home_dir=home,
+        )
+        assert code == 0 and result["ok"], result
+        return result
+
     tasks = [add_task(part) for part in ("index", "examples", "appendix")]
     recommended = preview()
     assert recommended in tasks
@@ -1994,9 +2003,19 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
             assert sorted(actual) == sorted(expected)
             assert not _spend_run_rows(runtime, goal)
 
+        # Reserving a scheduled selection persists local state. It cannot
+        # turn a wait into a task writeback or waive the owner's interval.
+        cadence("--min-interval-minutes", "720", "--expected-revision", "0",
+                "--owner-reference", "test-first-window", "--execute")
         first = wake(2)
         assert set(first[0]["offered"]) == set(tasks)
         assert_waits(other)
+        held = cadence()
+        assert held["eligibility"]["eligible_now"] is False
+        assert wake(2) == first
+        assert_waits(other)
+        cadence("--min-interval-minutes", "0", "--expected-revision", str(held["configuration_revision"]),
+                "--owner-reference", "test-next-window", "--approve-reduction", "--execute")
         second = wake(4)
         assert set(second[2]["offered"]) == set(tasks) - {other}
         assert_waits(other, recommended)

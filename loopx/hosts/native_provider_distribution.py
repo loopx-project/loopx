@@ -6,6 +6,7 @@ and installing over the old venv would mutate a running service and rollback.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ import venv
 
 _PROJECT = "packages/loopx-codex-provider-routing"
 _PACKAGE = "loopx_codex_provider_routing"
+_MANAGED = ".local/share/loopx/providers/native-accounts"
 _FILES = ("pyproject.toml", "README.md")
 PROVIDER_INPUTS = tuple(f"{_PROJECT}/{name}" for name in (*_FILES, f"src/{_PACKAGE}"))
 
@@ -65,10 +67,22 @@ def _install(source: Path, target: dict[str, bytes], prefix: Path, builder: str)
         raise RuntimeError("installed native provider differs from the release")
 
 
+def _login_provider(parent: Path) -> bool:
+    """A staged HOME may select the login user's existing managed interpreter."""
+    if os.name != "posix" or not parent.match(_MANAGED):
+        return False
+    import pwd
+
+    try:
+        return parent == Path(pwd.getpwuid(os.getuid()).pw_dir) / _MANAGED
+    except (KeyError, OSError):
+        return False
+
+
 def pair_python(root: Path, python: Path) -> Path:
     prefix = python.parent.parent
-    managed = Path.home() / ".local/share/loopx/providers/native-accounts"
-    if prefix.parent != managed:
+    managed = Path.home() / _MANAGED
+    if prefix.parent != managed and not _login_provider(prefix.parent):
         return python
     if prefix.resolve() != prefix or not provider_pinned(python):
         raise RuntimeError("unverified native provider environment")
@@ -81,6 +95,10 @@ def pair_python(root: Path, python: Path) -> Path:
     builder = shutil.which("uv")
     if not builder:
         raise RuntimeError("updating the managed native provider requires uv or a matching preinstalled environment")
+    # A staged update may read a matching login venv. Build only inside this install's HOME.
+    if managed.resolve() != Path.home().resolve() / _MANAGED:
+        raise RuntimeError("unverified native provider destination")
+    managed.mkdir(mode=0o700, parents=True, exist_ok=True)
     candidate = Path(tempfile.mkdtemp(prefix="snapshot-", dir=managed))
     try:
         config = (prefix / "pyvenv.cfg").read_text(encoding="utf-8")
