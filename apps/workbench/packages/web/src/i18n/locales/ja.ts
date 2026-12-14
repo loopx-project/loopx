@@ -3759,6 +3759,7 @@ export const ja: Messages = {
   'loopx.original.created': 'セッション作成',
   'loopx.original.lastMessage': '最終メッセージ',
   'loopx.original.title': '外部セッション',
+  'loopx.original.memberUnavailable': '選択したメンバーはこの目標にいません。',
   'loopx.original.noAgents': '登録済みのエージェントはありません',
   'loopx.original.empty': '外部セッションはありません',
   'loopx.original.noMessages': 'テキストメッセージはありません',

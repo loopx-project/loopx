@@ -1194,7 +1194,10 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
 }
 
 export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void }) {
-  const [chosen, choose] = useState<string | null>(null);
+  const [selection, setSelection] = useState<{ original?: OriginalConversation; id: string } | null>(null);
+  const choose = (id: string) => setSelection({ original, id });
+  const chosen = selection && selection.original === original ? selection.id
+    : original?.goalId === goalId ? original.agentId : null;
   const host = getLoopxHostId();
   // A verified write bridges only the current snapshot. The next read owns the full list.
   const [receipt, setReceipt] = useState<{ before: string[]; members: string[] } | null>(null);
@@ -1215,7 +1218,7 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
 
   // Invalidate the next write before a late response can start a session or arm continuation.
   useLayoutEffect(() => {
-    choose(original?.goalId === goalId ? original.agentId : null);
+    setSelection(null);
     setReceipt(null);
     setRosterCheck(null);
     setRegisterOpen(false);
@@ -1415,10 +1418,13 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
     </form>
   );
 
+  // Only a directory visit may implicitly select the sole remaining member.
+  const missingOriginal = original && (!chosen || !mergedAgents.includes(chosen));
+  const unavailable = missingOriginal && <p role="alert" className="goal-failure">{t('loopx.original.memberUnavailable')}</p>;
   if (!mergedAgents.length) {
     return <>
       <div className="original-agent-header">
-        <p className="goal-empty">{t('loopx.original.noAgents')}</p>
+        {unavailable || <p className="goal-empty">{t('loopx.original.noAgents')}</p>}
         {canRegister && !registerOpen && (
           <button
             type="button"
@@ -1434,15 +1440,17 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
     </>;
   }
 
-  const agent = mergedAgents.length === 1 ? mergedAgents[0]! : chosen && mergedAgents.includes(chosen) ? chosen : null;
+  const agent = chosen && mergedAgents.includes(chosen) ? chosen
+    : !original && mergedAgents.length === 1 ? mergedAgents[0]! : null;
   // A poll may publish the new member before the registration request returns.
   // Mount its conversation once the launch receipt can seed the session or retry.
   const registering = registerBusy !== null && agent === normalizeAgentIdDraft(draftAgentId);
   const externalThreads = agent ? (hostTurns?.threads ?? []).filter(row => row.agent === agent) : [];
   return <>
     <div className="original-agent-header">
-      {directReader && (mergedAgents.length === 1 || !agent) && <p className="managed-goal-agent">{agent ?? t('loopx.original.choose')}</p>}
-      {mergedAgents.length > 1 && <div className="original-agent-choices" role="group" aria-label={t('loopx.original.choose')}>{mergedAgents.map(id =>
+      {unavailable}
+      {directReader && !missingOriginal && (mergedAgents.length === 1 || !agent) && <p className="managed-goal-agent">{agent ?? t('loopx.original.choose')}</p>}
+      {(mergedAgents.length > 1 || missingOriginal) && <div className="original-agent-choices" role="group" aria-label={t('loopx.original.choose')}>{mergedAgents.map(id =>
         <button type="button" key={id} className="ghost" aria-pressed={id === agent} onClick={() => { setInitialLaunch(null); choose(id); }}>{id === agent && <IconCheck size={14} />}{id}</button>)}</div>}
       {canRegister && !registerOpen && (
         <button

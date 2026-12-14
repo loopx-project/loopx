@@ -1681,3 +1681,34 @@ test('the sidebar projects only verified unrepresented receivers and reads no tr
   assert.deepEqual(requests, ['/api/loopx/api/chat/sessions?goal_id=goal',
     '/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer']);
 });
+
+test('an explicit original cannot drift to the sole remaining agent', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+  const reads: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    reads.push(url);
+    if (url.includes('managed_agent_id=editor')) return Response.json({
+      ...directory, managed_agent_id: 'editor',
+      sessions: [{ ...session, session_id: 'other', managed_agent_id: 'editor', channel_id: 'agent.editor' }],
+    });
+    if (url.includes('managed_agent_id=writer')) return Response.json(directory);
+    return url.endsWith('/second') ? Response.json(snapshot) : new Response('', { status: 404 });
+  });
+  const render = (agents: string[]) => React.createElement(OriginalConversations, {
+    goalId: 'goal', agents, token: 'owner', directReader: true, original: target,
+  });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render(['writer'])); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.ok(reads.some(url => url.endsWith('/second')));
+  await act(async () => ui.update(render(['editor'])));
+  await act(async () => ui.update(React.cloneElement(render(['editor']), { key: 'fresh' })));
+  assert.ok(!reads.some(url => url.includes('managed_agent_id=editor') || url.endsWith('/other')));
+  assert.ok(ui.root.findAllByProps({ role: 'alert' }).length);
+  const select = ui.root.findByProps({ 'aria-pressed': false });
+  await act(async () => select.props.onClick());
+  assert.ok(reads.some(url => url.includes('managed_agent_id=editor')));
+});

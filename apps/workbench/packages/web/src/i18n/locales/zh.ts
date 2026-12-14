@@ -3761,6 +3761,7 @@ export const zh = {
   'loopx.original.created': '会话创建',
   'loopx.original.lastMessage': '最后消息',
   'loopx.original.title': '外部会话',
+  'loopx.original.memberUnavailable': '所选成员已不在此目标中。',
   'loopx.original.noAgents': '未找到已注册的 Agent',
   'loopx.original.empty': '暂无外部会话',
   'loopx.original.noMessages': '暂无文本消息',
