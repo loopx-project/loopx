@@ -342,6 +342,36 @@ def test_managed_session_reports_publish_delivers_to_lark_outside_controller_loc
     assert reports.publish("s1", window) is True
     assert sender_calls["count"] == 2
 
+    # Health is a readback of this generation, even if an old receipt survives a retry.
+    from loopx.capabilities.native_chat import steward_reports
+
+    monkeypatch.setattr(steward_reports, "configuration_summary", lambda _: {"route_ref": "managed-session:s1"})
+    monkeypatch.setattr(steward_reports, "read_cadence_journal", lambda **_: {"window": window})
+    monkeypatch.setattr(reports, "subscription", lambda _: {})
+    monkeypatch.setattr(reports, "_execution_failed", lambda *_: False)
+    monkeypatch.setattr(reports, "_published_window", lambda _: True)
+    generation = folder / "private-generation.json"
+    generation.write_text(json.dumps({"window_id": "win-1", "generation_id": "gen-1", "generation_complete": True}))
+    path = folder / LARK_DELIVERY_RECEIPT_FILENAME
+    receipt = json.loads(path.read_text())
+    assert reports.health("s1")["lark_delivery_verified"] is True
+    for field in ("schema_version", "window_id", "generation_id", "delivery_id", "route_key"):
+        path.write_text(json.dumps({**receipt, field: "" if field == "route_key" else "stale"}))
+        health = reports.health("s1")
+        assert health["publication_verified"] is True
+        assert health["lark_delivery_verified"] is False, field
+    path.write_text(json.dumps(receipt))
+    for key, value in (("generation_id", "gen-2"), ("window_id", "win-2"), ("generation_complete", False)):
+        generation.write_text(json.dumps({
+            "window_id": "win-1", "generation_id": "gen-1", "generation_complete": True, key: value,
+        }))
+        assert reports.health("s1")["lark_delivery_verified"] is False, key
+    generation.write_text("{")
+    assert reports.health("s1")["lark_delivery_verified"] is False
+    generation.unlink()
+    assert reports.health("s1")["lark_delivery_verified"] is False
+    assert sender_calls["count"] == 2
+
 
 @pytest.mark.parametrize("work_kind", ["report", "scheduled_task"])
 def test_report_and_scheduled_turns_install_non_preempting_inbox_projector(

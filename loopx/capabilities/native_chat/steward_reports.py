@@ -1166,7 +1166,9 @@ class ManagedSessionReports(_StewardReportsBase):
                 "retained_window_due_at": window["due_at"] if window else None,
                 "generation_complete": bool(folder and (folder / "private-generation.json").exists()),
                 "execution_failed": failed, "publication_verified": verified,
-                "lark_delivery_verified": bool(folder and report_mirror_verified(folder)),
+                "lark_delivery_verified": bool(
+                    folder and window and report_mirror_verified(folder, window_id=str(window["window_id"]))
+                ),
                 "report_message_id": returned[0]["message_id"] if verified else None,
             }
         except (OSError, ValueError, KeyError, TypeError):

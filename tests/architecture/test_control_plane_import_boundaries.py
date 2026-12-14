@@ -573,7 +573,7 @@ def test_inert_lark_projector_does_not_load_routes_before_activation(tmp_path) -
             "root = Path(sys.argv[1])",
             "assert prepare_report_mirror(registry_path=root / 'registry.json', runtime_root=root, goal_id='g',",
             "    agent_id='a', session={}, folder=root, window_id='w', generation_id='gen', body='test') is None",
-            "assert not report_mirror_verified(root)",
+            "assert not report_mirror_verified(root, window_id='w')",
             "assert 'loopx.extensions.lark.event_inbox' not in sys.modules",
             "assert authorized_continuation_reply_routes({'continuation_reply_route': 'updates'}) == ('updates',)",
             "assert 'loopx.extensions.lark.conversation_interaction' not in sys.modules",

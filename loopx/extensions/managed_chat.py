@@ -92,8 +92,23 @@ def prepare_report_mirror(
     )
 
 
-def report_mirror_verified(folder: Path) -> bool:
-    from .lark.managed_session_reports import read_managed_session_report_lark_receipt
+def report_mirror_verified(folder: Path, *, window_id: str) -> bool:
+    """Match the historical delivery to the frozen generation without resolving a live route."""
+    import json
+
+    from .lark.managed_session_reports import read_managed_session_report_lark_receipt, verified_report_delivery
 
     receipt = read_managed_session_report_lark_receipt(folder)
-    return bool(receipt and receipt.get("status") == "sent_verified")
+    if not receipt:
+        return False
+    try:
+        generation = json.loads((folder / "private-generation.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if (not isinstance(generation, dict) or generation.get("generation_complete") is not True
+            or generation.get("window_id") != window_id):
+        return False
+    generation_id = generation.get("generation_id")
+    return isinstance(generation_id, str) and bool(generation_id.strip()) and verified_report_delivery(
+        receipt, window_id=window_id, generation_id=generation_id,
+    )

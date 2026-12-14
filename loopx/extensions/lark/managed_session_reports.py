@@ -82,6 +82,22 @@ def read_managed_session_report_lark_receipt(folder: Path) -> dict[str, object] 
     return dict(raw) if isinstance(raw, dict) else None
 
 
+def verified_report_delivery(
+    receipt: Mapping[str, object] | None, *, window_id: str, generation_id: str,
+) -> bool:
+    if receipt is None:
+        return False
+    route = receipt.get("route_key")
+    return (
+        receipt.get("schema_version") == MANAGED_SESSION_REPORT_LARK_DELIVERY_SCHEMA_VERSION
+        and receipt.get("status") == "sent_verified"
+        and isinstance(route, str) and bool(route.strip())
+        and receipt.get("window_id") == window_id
+        and receipt.get("generation_id") == generation_id
+        and receipt.get("delivery_id") == f"periodic-report:{window_id}:{generation_id}"
+    )
+
+
 def deliver_managed_session_report_to_lark(
     *,
     folder: Path,
@@ -96,13 +112,8 @@ def deliver_managed_session_report_to_lark(
     delivery_id = f"periodic-report:{window_id}:{generation_id}"
     existing = read_managed_session_report_lark_receipt(folder)
     if (
-        existing is not None
-        and existing.get("schema_version") == MANAGED_SESSION_REPORT_LARK_DELIVERY_SCHEMA_VERSION
-        and existing.get("status") == "sent_verified"
-        and existing.get("window_id") == window_id
-        and existing.get("generation_id") == generation_id
-        and existing.get("route_key") == route_key
-        and existing.get("delivery_id") == delivery_id
+        existing is not None and existing.get("route_key") == route_key
+        and verified_report_delivery(existing, window_id=window_id, generation_id=generation_id)
     ):
         return {"ok": True, "reused": True, "receipt": existing}
 
