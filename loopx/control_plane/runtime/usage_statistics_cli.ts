@@ -18,7 +18,7 @@ try {
     if (input.length > 4096) throw new Error("usage_request_too_large");
   }
   const request: unknown = JSON.parse(input);
-  if (!object(request) || typeof request.path !== "string" || !object(request.facts)) throw new Error("usage_request_invalid");
+  if (!object(request) || typeof request.path !== "string" || !request.path.trim() || request.path.includes("\0") || !object(request.facts)) throw new Error("usage_request_invalid");
   const ctx: Context = { env: process.env, version: String(request.facts.version), python: String(request.facts.python), channel: String(request.facts.channel) };
   let result: unknown;
   if (request.action === "status") result = await inspect(request.path, ctx);

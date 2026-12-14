@@ -1,7 +1,8 @@
 /** Local, lossy duration observations; never a Goal lifecycle or billing authority. */
-import { readFile, chmod } from "node:fs/promises";
+import { chmod } from "node:fs/promises";
 import { atomicWriteJson } from "../effect_runtime_io.ts";
 import type { JsonObject } from "../effect_program.ts";
+import { readBoundedRegularUtf8 } from "./usage_statistics_io.ts";
 
 import { object } from "./usage_statistics_contract.ts";
 import { GOAL_SCHEMA, HOSTS, MEASUREMENTS, goalDuration, validGoalObservation } from "./usage_statistics_goal_contract.ts";
@@ -25,8 +26,7 @@ export function union(intervals: Interval[], next: Interval): Interval[] {
 }
 async function load(path: string, generation: string): Promise<GoalState> {
   try {
-    const text = await readFile(path, "utf8");
-    if (text.length > 4 * 1024 * 1024) throw new Error("goal_usage_too_large");
+    const text = await readBoundedRegularUtf8(path, 4 * 1024 * 1024, "goal_usage_too_large");
     const value = JSON.parse(text) as GoalState;
     if (value.generation !== generation) return { generation, goals: [] };
     if (!Array.isArray(value.goals) || value.goals.length > MAX_GOALS || value.goals.some(g => !object(g)

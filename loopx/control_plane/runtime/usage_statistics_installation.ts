@@ -1,7 +1,8 @@
 /** Bounded machine-local daily interval union; uses the common consent lock. */
-import { readFile, chmod } from "node:fs/promises";
+import { chmod } from "node:fs/promises";
 import { atomicWriteJson } from "../effect_runtime_io.ts";
 import type { JsonObject } from "../effect_program.ts";
+import { readBoundedRegularUtf8 } from "./usage_statistics_io.ts";
 import { object, MAX_COUNT } from "./usage_statistics_contract.ts";
 import { union } from "./usage_statistics_goals.ts";
 import { validGoalObservation, MEASUREMENTS } from "./usage_statistics_goal_contract.ts";
@@ -15,8 +16,7 @@ type LocalState = { generation: string; days: LocalDay[]; last_attempt?: number 
 function utc(ms: number) { return new Date(ms).toISOString().slice(0, 10); }
 async function load(path: string, generation: string): Promise<LocalState> {
   try {
-    const text = await readFile(path, "utf8");
-    if (text.length > 1024 * 1024) throw new Error("installation_usage_too_large");
+    const text = await readBoundedRegularUtf8(path, 1024 * 1024, "installation_usage_too_large");
     const value: unknown = JSON.parse(text);
     if (!object(value)) throw new Error("installation_usage_invalid");
     if (value.generation !== generation) return { generation, days: [] };

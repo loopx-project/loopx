@@ -1,7 +1,8 @@
 /** Diagnostic cycle pairing shared by every Host; never admission or settlement authority. */
-import { readFile, chmod } from "node:fs/promises";
+import { chmod } from "node:fs/promises";
 import { atomicWriteJson } from "../effect_runtime_io.ts";
 import type { JsonObject } from "../effect_program.ts";
+import { readBoundedRegularUtf8 } from "./usage_statistics_io.ts";
 import { object } from "./usage_statistics_contract.ts";
 import { hostCategory } from "./usage_statistics_goal_contract.ts";
 import type { GoalObservation } from "./usage_statistics_goal_contract.ts";
@@ -21,8 +22,7 @@ export function validCycle(value: unknown, now: number): value is CycleObservati
 export async function cycleObservations(path: string, generation: string, now: number, input: CycleObservation): Promise<GoalObservation[]> {
   let state: State = { generation, cycles: [], cursors: {} };
   try {
-    const text = await readFile(path, "utf8");
-    if (text.length > 256000) throw new Error("usage_cycle_limit");
+    const text = await readBoundedRegularUtf8(path, 256000, "usage_cycle_limit");
     const prior = JSON.parse(text);
     if (prior.generation === generation && Array.isArray(prior.cycles) && prior.cycles.length <= 128 && object(prior.cursors) && Object.keys(prior.cursors).length <= 64) state = prior;
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }

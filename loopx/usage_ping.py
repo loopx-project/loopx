@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,8 @@ from .control_plane.runtime.node_probe import (
 from .paths import select_default_runtime_root
 
 STATE_FILENAME = "usage-ping.json"
+_MAX_STATE_HINT_BYTES = 1024 * 1024
+_STATE_HINT_CHUNK_BYTES = 64 * 1024
 # Scheduling hint only; keep aligned with the TypeScript notice revision.
 _NOTICE_VERSION = 6
 _ENTRY = Path(__file__).parent / "control_plane/runtime/usage_statistics_cli.ts"
@@ -183,6 +186,53 @@ def _environment_suppressed(environment: Mapping[str, str] | None = None) -> boo
     )
 
 
+def _read_state_hint(path: Path) -> dict[str, Any] | None:
+    """Read machine-local usage state non-blockingly and within a byte cap.
+
+    Returns ``{}`` when the state file does not exist yet, or ``None`` when the
+    path is not a regular file (for example a POSIX FIFO or directory), exceeds
+    the size cap, or contains unreadable/invalid JSON.
+    """
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_STATE_HINT_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        limit = _MAX_STATE_HINT_BYTES + 1
+        while total < limit:
+            chunk = os.read(fd, min(_STATE_HINT_CHUNK_BYTES, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > _MAX_STATE_HINT_BYTES:
+            return None
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        parsed = json.loads(b"".join(chunks).decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def begin(command: str) -> tuple[str, float] | None:
     """Read a small host hint; do not start a synchronous Node process on warm commands."""
     _observation.set({})
@@ -196,7 +246,9 @@ def begin(command: str) -> tuple[str, float] | None:
         return None
     try:
         path = state_path()
-        state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        state = _read_state_hint(path)
+        if state is None:
+            return None
         if state.get("consent") == "disabled":
             return None
         if (state.get("notice") or {}).get("version") != _NOTICE_VERSION:
@@ -253,13 +305,16 @@ def finish(ticket: tuple[str, float] | None, command: str, code: int, error: Bas
 def observe_verified_return() -> None:
     """An existing provider verified and durably settled a new result return."""
     try:
-        state = json.loads(state_path().read_text(encoding='utf-8'))
+        path = state_path()
+        state = _read_state_hint(path)
+        if not state:
+            return
         if state.get('consent') == 'disabled' or (state.get('notice') or {}).get('version') != _NOTICE_VERSION:
             return
         generation = state.get('generation')
         if not isinstance(generation, str) or not generation:
             return
-        _detach(_request('observe', state_path(), generation=generation, feature='other', operation='result-return',
+        _detach(_request('observe', path, generation=generation, feature='other', operation='result-return',
                          exit_code=0, activity_day=datetime.now(timezone.utc).date().isoformat(),
                          result_facts={'ok': True, 'changed': True, 'reply_verified': True}, elapsed_ms=0))
     except Exception:
@@ -278,7 +333,10 @@ def _pin_caller_paths(request: dict[str, Any]) -> dict[str, Any]:
     for field in _CALLER_PATH_FIELDS:
         value = pinned.get(field)
         if isinstance(value, str) and value:
-            pinned[field] = str(Path(value).expanduser().resolve())
+            try:
+                pinned[field] = str(Path(value).expanduser().resolve())
+            except (OSError, RuntimeError):
+                pinned[field] = value
     return pinned
 
 

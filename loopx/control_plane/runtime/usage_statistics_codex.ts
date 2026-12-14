@@ -1,8 +1,8 @@
 /** Read only timing envelopes from one explicitly bound session, in bounded chunks. */
-import { open } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import type { GoalObservation, Host } from "./usage_statistics_goal_contract.ts";
 import { object } from "./usage_statistics_contract.ts";
+import { openRegularFile } from "./usage_statistics_io.ts";
 export type CodexCursor = { offset: number; inode: string; since: number; seen: number; skipping?: boolean; open?: { id: string; start: number } };
 const BUDGET = 1024 * 1024;
 // The first line is not a short id record: Codex's recorder writes
@@ -44,9 +44,8 @@ async function readHeaderLine(file: FileHandle, size: number): Promise<HeaderLin
   return offset >= HEADER_BUDGET ? { error: "too_large" } : { error: "incomplete" };
 }
 export async function readCodexTiming(path: string, thread: string, previous: CodexCursor | undefined, now: number, key: string, host: Host) {
-  const file = await open(path, "r");
+  const { handle: file, stat } = await openRegularFile(path);
   try {
-    const stat = await file.stat();
     const inode = `${stat.dev}:${stat.ino}`;
     const header = await readHeaderLine(file, stat.size);
     if ("error" in header) {

@@ -1,9 +1,10 @@
 /** Machine-local telemetry owner. Never opens Goal/provider state. */
-import { readFile, chmod, rm } from "node:fs/promises";
+import { chmod, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { arch, platform } from "node:os";
 import type { JsonObject } from "../effect_program.ts";
 import { withFileMutationLock, atomicWriteJson } from "../effect_runtime_io.ts";
+import { readBoundedRegularUtf8 } from "./usage_statistics_io.ts";
 import { AGGREGATE_SCHEMA, PING_SCHEMA, MAX_COUNT, MAX_ROWS, counterKey, object, validAggregate, validCounter, validId, validPing } from "./usage_statistics_contract.ts";
 import type { Aggregate, Counter, Ping } from "./usage_statistics_contract.ts";
 import { CONTEXTS, usageContext, DIAGNOSTIC_SCHEMA, diagnosticKey, validDiagnostic, validDiagnostics } from "./usage_statistics_diagnostics.ts";
@@ -29,6 +30,7 @@ export type Context = { env: Env; version: string; python: string; channel: stri
 type Notice = { version: number; endpoint: string; policy: string };
 type Delivery = { day: string; channel: "heartbeat" | "cli" | "goal" | "installation"; rows: number; status: "accepted" | "rejected" | "unavailable" };
 const MAX_DELIVERIES = 20;
+const MAX_STATE_BYTES = 1024 * 1024;
 type State = {
   schema: typeof STATE_SCHEMA; consent: "default" | "enabled" | "disabled"; generation: string;
   install_id?: string; notice?: Notice; last_attempt_day?: string; last_sent_day?: string;
@@ -79,7 +81,7 @@ export function blockedBy(state: State, ctx: Context, path: string): string | nu
 }
 async function load(path: string): Promise<State> {
   let raw: unknown;
-  try { raw = JSON.parse(await readFile(path, "utf8")); }
+  try { raw = JSON.parse(await readBoundedRegularUtf8(path, MAX_STATE_BYTES, "usage_state_too_large")); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { schema: STATE_SCHEMA, consent: "default", generation: "" };
     throw new Error("usage_state_invalid");
