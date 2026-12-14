@@ -1024,7 +1024,7 @@ export class StewardSupervisionService {
   private ticking = false;
   private reconcileGrants = false;
   private lastEnabled: boolean | null = null;
-  // Only this boot's child transitions can wake a parent. Retry deadlines remain in SQLite.
+  // Dispatch restores explicitly deferred child transitions. Retry deadlines remain in SQLite.
   private readonly pendingRecovery = new Map<string, string>();
   // Coalesce only concurrent evidence requests. An explicit owner verdict must remain independent.
   private readonly runningReviews = new Map<string, {
@@ -1421,6 +1421,7 @@ export class StewardSupervisionService {
     ) {
       throw new HttpError(409, `task_not_supervisable:${task.status}`);
     }
+    this.opts.dispatch.assertMainRouteBinding(task.returnRoute);
     const actions = normalizeSupervisionActions(opts.actions ?? (task.readonly ? ['retry', 'continue'] : undefined));
     if (task.readonly && actions.some(action => action !== 'retry' && action !== 'continue')) {
       throw new HttpError(409, 'readonly_task');
@@ -1468,24 +1469,33 @@ export class StewardSupervisionService {
     return this.getTaskGrant(task.id)!;
   }
 
-  private loopPolicyKey(scope: { goalId?: string | null; parentThreadId?: string | null }): string | null {
-    const goalId = scope.goalId?.trim() || null;
-    const parent = scope.parentThreadId?.trim();
-    if (parent) return 'loop:' + JSON.stringify([goalId, parent]);
-    return goalId ? 'goal:' + goalId : null;
+  private loopPolicyKey(scope: ReturnType<StewardDispatchService['resolveMainScope']>): string | null {
+    const { goalId, parentThreadId, goalInstanceId } = scope;
+    if (!parentThreadId) return goalId ? 'goal:' + goalId : null;
+    // Keep the original key only for parents without an instance. Never infer the
+    // lifetime of an older standing authorization from the current Goal name.
+    return 'loop:' + JSON.stringify(goalInstanceId ? [goalId, parentThreadId, goalInstanceId] : [goalId, parentThreadId]);
   }
 
-  /** Read the persisted per-loop supervision policy including pause reason and server-backed standing intent. */
+  /** Only the live server binding can identify a parent's standing authorization. */
   getLoopSupervisionPolicy(scope: { goalId?: string | null; parentThreadId?: string | null }): StewardLoopSupervisionPolicy | null {
+    return this.readLoopPolicy(this.opts.dispatch.resolveMainScope(scope));
+  }
+
+  private readLoopPolicy(scope: ReturnType<StewardDispatchService['resolveMainScope']>): StewardLoopSupervisionPolicy | null {
     const key = this.loopPolicyKey(scope);
     if (!key) return null;
+    // A legacy parent or Goal-wide pause still fences existing work. A
+    // name-only grant cannot authorize children of a versioned parent.
+    const legacy = scope.goalInstanceId ? this.loopPolicyKey({ ...scope, goalInstanceId: null }) : key;
     const row = this.opts.store.db
       .prepare(
         `SELECT scope_key, auto_grant, paused_reason, standing_armed_at, standing_source, updated_at
          FROM steward_loop_supervision_policy
-         WHERE scope_key IN (?, ?) ORDER BY scope_key = ? DESC LIMIT 1`,
+         WHERE scope_key = ? OR (scope_key IN (?, ?) AND (auto_grant = 0 OR ? = 1))
+         ORDER BY scope_key = ? DESC, scope_key = ? DESC LIMIT 1`,
       )
-      .get(key, scope.goalId ? 'goal:' + scope.goalId : key, key) as
+      .get(key, legacy, scope.goalId ? 'goal:' + scope.goalId : key, scope.goalInstanceId ? 0 : 1, key, legacy) as
       | {
           scope_key: string;
           auto_grant: number;
@@ -1504,7 +1514,8 @@ export class StewardSupervisionService {
         updatedAt: null,
       };
     }
-    const standingIntent: StewardLoopStandingSupervision | null = row.standing_armed_at
+    const inherited = scope.goalInstanceId && row.scope_key !== key;
+    const standingIntent: StewardLoopStandingSupervision | null = !inherited && row.standing_armed_at
       ? {
           armedAt: row.standing_armed_at,
           source: row.standing_source === 'chat_input' ? 'chat_input' : 'top_bar',
@@ -1543,7 +1554,7 @@ export class StewardSupervisionService {
     const nowIso = new Date(this.now()).toISOString();
     const pausedReason = opts.enabled ? null : (opts.reason?.trim() || 'paused_by_owner');
     if (opts.enabled && !this.isEnabled()) throw new HttpError(409, 'supervision_disabled');
-    const existing = this.getLoopSupervisionPolicy(resolved);
+    const existing = this.readLoopPolicy(resolved);
     let standingArmedAt: string | null = null;
     let standingSource: 'top_bar' | 'chat_input' | null = null;
     if (opts.enabled) {
@@ -1642,7 +1653,7 @@ export class StewardSupervisionService {
       const scope = this.opts.dispatch.resolveMainScope({
         goalId: route.goalId, parentThreadId: route.parentThreadId ?? route.originId,
       });
-      const policy = this.getLoopSupervisionPolicy(scope);
+      const policy = this.readLoopPolicy(scope);
       if (!policy?.enabled || !policy.standingIntent || (expectedScope && expectedScope !== policy.scopeKey)) {
         return 'scope_not_armed';
       }
@@ -1782,6 +1793,7 @@ export class StewardSupervisionService {
     const route = task.returnRoute;
     if (route?.channel === 'main_conversation') {
       try {
+        this.opts.dispatch.assertMainRouteBinding(route);
         const scope = this.opts.dispatch.resolveMainScope({
           goalId: route.goalId, parentThreadId: route.parentThreadId ?? route.originId,
         });
@@ -2955,13 +2967,20 @@ export class StewardSupervisionService {
     if (opts.resumeAuthFence && (previousKind === 'auth_expired' || previousKind === 'usage_limit')) {
       const task = this.opts.dispatch.latestTaskForThread(threadId);
       if (task?.returnRoute?.channel === 'main_conversation') {
+        try {
+          this.opts.dispatch.assertMainRouteBinding(task.returnRoute);
+        } catch {
+          return { threadId, dismissed: true, resumedLoopScopeKey: null };
+        }
         const loopScope = {
           goalId: task.returnRoute.goalId ?? null,
           parentThreadId: task.returnRoute.parentThreadId ?? task.returnRoute.originId ?? null,
         };
-        const policy = this.getLoopSupervisionPolicy(loopScope);
+        const scope = this.opts.dispatch.resolveMainScope(loopScope);
+        const policy = this.readLoopPolicy(scope);
         // Only lift a fence automatically created by the matching auth/quota error; never override an owner revoke.
-        if (policy && !policy.enabled && policy.pausedReason === previousKind) {
+        if (policy && !policy.enabled && policy.pausedReason === previousKind &&
+            (!scope.goalInstanceId || policy.scopeKey === this.loopPolicyKey(scope))) {
           const nowIso = new Date(this.now()).toISOString();
           this.opts.store.db
             .prepare(
