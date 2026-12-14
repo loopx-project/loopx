@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import stat
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -61,6 +62,7 @@ def _render(payload: dict[str, object]) -> str:
         "effective_decision",
         "health_state",
         "case_ref",
+        "error",
     ):
         if key in payload:
             lines.append(f"- {key}: `{payload[key]}`")
@@ -75,12 +77,86 @@ def _render(payload: dict[str, object]) -> str:
     return "\n".join(lines) + "\n"
 
 
+MAX_INPUT_BYTES = 16 * 1024 * 1024
+
+
+def _require_text(value: object, *, flag: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"{flag} must be non-empty text without NUL")
+    return value
+
+
+def _require_optional_text(value: object, *, flag: str) -> str | None:
+    if value is None:
+        return None
+    return _require_text(value, flag=flag)
+
+
+def _check_input_ancestors(target: Path) -> None:
+    for parent in target.parents:
+        try:
+            parent_lstat = parent.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            raise ValueError("--input parent path is not accessible") from exc
+        if stat.S_ISLNK(parent_lstat.st_mode):
+            try:
+                parent_stat = parent.stat()
+            except FileNotFoundError as exc:
+                raise ValueError("--input has a broken symlink parent") from exc
+            except NotADirectoryError as exc:
+                raise ValueError("--input has a non-directory parent") from exc
+            except OSError as exc:
+                raise ValueError("--input parent path could not be resolved") from exc
+            if not stat.S_ISDIR(parent_stat.st_mode):
+                raise ValueError("--input has a non-directory parent")
+        elif not stat.S_ISDIR(parent_lstat.st_mode):
+            raise ValueError("--input has a non-directory parent")
+
+
 def _load_json_object(path_value: str) -> dict[str, object]:
-    path = Path(path_value).expanduser()
+    if not isinstance(path_value, str) or not path_value.strip() or "\0" in path_value:
+        raise ValueError("--input must be a non-empty file path without NUL")
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        path = Path(path_value).expanduser()
+    except RuntimeError as exc:
+        raise ValueError("invalid --input: could not expand user home directory") from exc
+    _check_input_ancestors(path)
+    try:
+        lstat_res = path.lstat()
+    except FileNotFoundError as exc:
+        raise ValueError("--input does not exist") from exc
+    except NotADirectoryError as exc:
+        raise ValueError("--input has a non-directory parent") from exc
     except OSError as exc:
-        raise ValueError(f"cannot read input JSON: {exc}") from exc
+        raise ValueError("--input is not accessible") from exc
+    if stat.S_ISLNK(lstat_res.st_mode):
+        try:
+            target_stat = path.stat()
+        except FileNotFoundError as exc:
+            raise ValueError("--input is a broken symlink") from exc
+        except NotADirectoryError as exc:
+            raise ValueError("--input has a non-directory parent") from exc
+        except OSError as exc:
+            raise ValueError("--input could not be resolved") from exc
+    else:
+        target_stat = lstat_res
+    if stat.S_ISDIR(target_stat.st_mode):
+        raise ValueError("--input must be a file, not a directory")
+    if not stat.S_ISREG(target_stat.st_mode):
+        raise ValueError("--input must be a regular file")
+    try:
+        with path.open("rb") as source:
+            raw = source.read(MAX_INPUT_BYTES + 1)
+    except OSError as exc:
+        raise ValueError("--input could not be read") from exc
+    if len(raw) > MAX_INPUT_BYTES:
+        raise ValueError("--input exceeds the 16 MiB limit")
+    try:
+        payload = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("--input must contain valid UTF-8 JSON") from exc
     if not isinstance(payload, dict):
         raise ValueError("input JSON must contain one object")
     return payload
@@ -318,15 +394,19 @@ def handle_reward_memory_command(
             payload = review_reward_memory_candidate(candidate, review)
             payload["adapter"] = adapter
         elif args.reward_memory_command == "experiment-status":
+            goal_id = _require_text(args.goal_id, flag="--goal-id")
+            agent_id = _require_text(args.agent_id, flag="--agent-id")
             payload, _ = resolve_reward_memory_experiment(
                 registry_path=registry_path,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
+                goal_id=goal_id,
+                agent_id=agent_id,
             )
         elif args.reward_memory_command == "ingest-event":
             source = _load_json_object(args.input)
-            configured_route = bool(args.goal_id or args.agent_id)
-            if configured_route and not (args.goal_id and args.agent_id):
+            route_goal_id = _require_optional_text(args.goal_id, flag="--goal-id")
+            route_agent_id = _require_optional_text(args.agent_id, flag="--agent-id")
+            configured_route = route_goal_id is not None or route_agent_id is not None
+            if configured_route and (route_goal_id is None or route_agent_id is None):
                 raise ValueError("--goal-id and --agent-id must be supplied together")
             if args.execute and not configured_route:
                 raise ValueError(
@@ -353,10 +433,11 @@ def handle_reward_memory_command(
             experiment_status: dict[str, object] | None = None
             experiment_config: dict[str, object] | None = None
             if configured_route:
+                assert route_goal_id is not None and route_agent_id is not None
                 experiment_status, experiment_config = resolve_reward_memory_experiment(
                     registry_path=registry_path,
-                    goal_id=args.goal_id,
-                    agent_id=args.agent_id,
+                    goal_id=route_goal_id,
+                    agent_id=route_agent_id,
                 )
                 if experiment_config is None:
                     raise ValueError(
@@ -511,6 +592,17 @@ def handle_reward_memory_command(
             )
         elif args.reward_memory_command == "operator-control":
             source = _load_json_object(args.input)
+            control_ref = _require_text(args.control_ref, flag="--control-ref")
+            reasoning_summary = _require_text(
+                args.reasoning_summary, flag="--reasoning-summary"
+            )
+            edited_content_summary = _require_optional_text(
+                args.edited_content_summary, flag="--edited-content-summary"
+            )
+            if args.action == "retire" and edited_content_summary is not None:
+                raise ValueError(
+                    "--edited-content-summary is only supported when --action is edit"
+                )
             reviewed_record = source.get("reviewed_record")
             corpus = source.get("corpus")
             checkpoint = source.get("operator_checkpoint")
@@ -525,9 +617,9 @@ def handle_reward_memory_command(
                 corpus,
                 action=args.action,
                 operator_checkpoint=checkpoint,
-                control_ref=args.control_ref,
-                reasoning_summary=args.reasoning_summary,
-                edited_content_summary=args.edited_content_summary,
+                control_ref=control_ref,
+                reasoning_summary=reasoning_summary,
+                edited_content_summary=edited_content_summary,
             )
         else:
             observation = (
