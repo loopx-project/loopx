@@ -28,6 +28,11 @@ from ..extensions.lark import (
     goal_inbox_config as _goal_inbox_config,
 )
 from ..file_lock import lock_timeout_error_fields
+from .lark_inbox_validation import (
+    expand_non_blank_path,
+    validate_card_templates_cli_inputs,
+    validate_lark_inbox_common_inputs,
+)
 
 
 # Quota/Turn compose urgency from this module without selecting provider sync,
@@ -87,10 +92,20 @@ def _host_export(name: str) -> Callable[..., Any]:
 def _inbox_context_and_runtime(
     args: argparse.Namespace, registry_path: Path
 ) -> tuple[Path, str | None, str | None]:
-    if getattr(args, "config", None):
+    raw_config = getattr(args, "config", None)
+    if raw_config is not None:
+        expanded_config = expand_non_blank_path(raw_config, "--config")
+        assert expanded_config is not None
+        raw_project = getattr(args, "project", None)
+        project_path = (
+            expand_non_blank_path(raw_project, "--project")
+            if raw_project is not None
+            else Path(".")
+        )
+        assert project_path is not None
         return (
-            Path(getattr(args, "project", None) or ".").expanduser(),
-            str(args.config),
+            project_path,
+            str(expanded_config),
             None,
         )
     if getattr(args, "goal_id", None):
@@ -807,6 +822,11 @@ def handle_lark_inbox_command(
         return None
     activation: dict[str, object] | None = None
     try:
+        validated_runtime_root = validate_lark_inbox_common_inputs(
+            args,
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+        )
         inbox_commands = {
             "drain",
             "ack",
@@ -832,20 +852,19 @@ def handle_lark_inbox_command(
                 render_preset_card_template,
             )
 
-            action = str(args.card_template_action)
+            validated = validate_card_templates_cli_inputs(args)
+            action = str(validated["action"])
             if action == "list":
                 payload = {
                     "ok": True,
                     "schema_version": PRESET_CARD_TEMPLATE_SCHEMA_VERSION,
                     "action": "list",
                     "templates": list_preset_card_templates(
-                        include_examples=bool(args.include_examples)
+                        include_examples=bool(validated["include_examples"])
                     ),
                 }
             elif action == "describe":
-                if not args.template:
-                    raise ValueError("card-templates describe requires --template")
-                spec = get_preset_card_template(str(args.template))
+                spec = get_preset_card_template(str(validated["template_id"]))
                 payload = {
                     "ok": True,
                     "schema_version": PRESET_CARD_TEMPLATE_SCHEMA_VERSION,
@@ -853,32 +872,32 @@ def handle_lark_inbox_command(
                     "template": spec.to_dict(include_example=True),
                 }
             else:
-                if not args.template:
-                    raise ValueError("card-templates render requires --template")
-                if args.payload_file and args.payload_json:
-                    raise ValueError("pass only one of --payload-file or --payload-json")
-                if args.payload_file:
-                    if str(args.payload_file) == "-":
-                        raw_payload = sys.stdin.read()
-                    else:
-                        raw_payload = Path(str(args.payload_file)).expanduser().read_text(encoding="utf-8")
-                elif args.payload_json:
-                    raw_payload = str(args.payload_json)
+                template_id = str(validated["template_id"])
+                payload_file = validated["payload_file"]
+                if payload_file == "-":
+                    raw_payload = sys.stdin.read()
+                elif isinstance(payload_file, Path):
+                    raw_payload = payload_file.read_text(encoding="utf-8")
                 else:
-                    raise ValueError("card-templates render requires --payload-file or --payload-json")
+                    raw_payload = str(validated["payload_json"])
                 parsed_payload = json.loads(raw_payload)
-                card = render_preset_card_template(str(args.template), parsed_payload)
+                if not isinstance(parsed_payload, dict):
+                    raise ValueError("card-templates render payload must be a JSON object")
+                card = render_preset_card_template(template_id, parsed_payload)
                 output_path: str | None = None
-                if args.out:
-                    target = Path(str(args.out)).expanduser()
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(json.dumps(card, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                    output_path = str(target)
+                out_target = validated["out_path"]
+                if isinstance(out_target, Path):
+                    out_target.parent.mkdir(parents=True, exist_ok=True)
+                    out_target.write_text(
+                        json.dumps(card, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    output_path = str(out_target)
                 payload = {
                     "ok": True,
                     "schema_version": PRESET_CARD_TEMPLATE_SCHEMA_VERSION,
                     "action": "render",
-                    "template_id": str(args.template),
+                    "template_id": template_id,
                     "card": card,
                     "output_path": output_path,
                 }
@@ -903,7 +922,9 @@ def handle_lark_inbox_command(
         activation = _resolve_lark_activation(
             args.lark_inbox_command,
             runtime_root_arg=(
-                runtime_root_arg if runtime_root_arg is not None else goal_runtime_root
+                validated_runtime_root
+                if validated_runtime_root is not None
+                else goal_runtime_root
             ),
         )
         if args.lark_inbox_command == "drain":
@@ -1063,13 +1084,13 @@ def handle_lark_inbox_command(
             payload = _host_export("plan_lark_event_collector")(
                 project=args.project,
                 config_path=args.config,
-                runtime_root=runtime_root_arg,
+                runtime_root=validated_runtime_root,
             )
         elif args.lark_inbox_command == "collector-install":
             payload = _host_export("install_lark_event_collector")(
                 project=args.project,
                 config_path=args.config,
-                runtime_root=runtime_root_arg,
+                runtime_root=validated_runtime_root,
                 execute=args.execute,
             )
         elif args.lark_inbox_command == "collector-route-reconcile":
@@ -1086,17 +1107,17 @@ def handle_lark_inbox_command(
                 project=args.project,
                 config_path=args.config,
                 lark_cli_executable=args.lark_cli_executable,
-                runtime_root=runtime_root_arg,
+                runtime_root=validated_runtime_root,
                 node_executable=args.node_executable,
             )
         else:
             payload = _host_export("inspect_lark_event_collector")(
                 project=args.project,
                 config_path=args.config,
-                runtime_root=runtime_root_arg,
+                runtime_root=validated_runtime_root,
                 probe_event_bus=args.probe_event_bus,
             )
-    except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError) as exc:
         payload = {
             "ok": False,
             "schema_version": "lark_event_inbox_error_v0",
