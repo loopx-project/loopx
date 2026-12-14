@@ -4,6 +4,7 @@ import { createElement } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { buildTimeline, groupByTurn, type StoredEvent } from '../src/timeline.js';
 import { interleaveTimelineOverlays } from '../src/loopx/timeline-stream.js';
+import type { DisplayTurn } from '../src/loopx/goal-loop-turn.js';
 import {
   TimelineDispatchCard,
 } from '../src/components/TimelineLoopCards.js';
@@ -38,7 +39,7 @@ function makeTask(overrides: Partial<StewardTaskRecord> & { id: string; title: s
     threadId: overrides.threadId !== undefined ? overrides.threadId : `th-${overrides.id}`,
     status,
     lastTurnId: null,
-    returnRoute: { channel: 'main_conversation', goalId: 'g1', parentThreadId: 'main-1' },
+    returnRoute: overrides.returnRoute ?? { channel: 'main_conversation', goalId: 'g1', parentThreadId: 'main-1' },
     resultSummary: overrides.resultSummary ?? null,
     queueSeq: null,
     errorMessage: overrides.errorMessage ?? null,
@@ -104,6 +105,25 @@ test('interleaveTimelineOverlays anchors dispatches at their chronological turn 
   assert.equal(plan.afterGroup.get(1), undefined);
   // Turn 3 stays quiet
   assert.equal(plan.afterGroup.get(2), undefined);
+});
+
+test('conversation overlays exclude sibling plans and legacy approval turns without a scoped task', () => {
+  const taskA = makeTask({ id: 'plan-a', title: 'Plan A', createdAt: '2026-12-06T10:00:00Z',
+    returnRoute: { channel: 'main_conversation', goalId: 'g1', parentThreadId: 'parent-A' } });
+  const taskB = makeTask({ id: 'plan-b', title: 'Plan B', createdAt: '2026-12-06T10:00:01Z',
+    returnRoute: { channel: 'main_conversation', goalId: 'g1', parentThreadId: 'parent-B' } });
+  const turn = (id: string, patch: Partial<DisplayTurn>): DisplayTurn => ({ id, source: 'co_create', status: 'needs_user',
+    title: id, turnNumber: 1, startedAt: '2026-12-06T10:00:00Z', updatedAt: '2026-12-06T10:00:00Z',
+    elapsedMs: null, tokensUsed: null, ...patch });
+  const turns = [
+    turn('co_create:plan-a', { phase: 'awaiting_approval', gate: { gateId: 'task:plan-a', kind: 'task_plan', prompt: 'Approve A' } }),
+    turn('co_create:plan-b', { parentThreadId: 'parent-B', phase: 'awaiting_approval',
+      gate: { gateId: 'task:plan-b', kind: 'plan_approval', prompt: 'Approve B' } }),
+    turn('co_create:legacy', { phase: 'awaiting_approval', gate: { gateId: 'task:legacy', kind: 'task', prompt: 'Legacy approval' } }),
+  ];
+  const plan = interleaveTimelineOverlays([], [taskA, taskB], turns, 'parent-A');
+  assert.deepEqual(plan.beforeFirst.map(row => row.key), ['goal-turn:co_create:plan-a']);
+  assert.equal(plan.beforeFirst.some(row => row.key.includes('plan-b') || row.key.includes('legacy')), false);
 });
 
 test('TimelineDispatchCard renders inline failure reason, opens child thread, and opens detail drawer', async () => {

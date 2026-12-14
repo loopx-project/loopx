@@ -294,6 +294,15 @@ export interface GoalSurfaceDataModel extends GoalSurfaceProgress {
   readonly mountedVerifyTree?: GoalSurfaceMountedVerifyTree | null;
 }
 
+export interface GoalSurfaceGovernance {
+  owner: 'workbench_local_budget';
+  hourlyUsed: number;
+  hourlyLimit: number;
+  minIntervalMs: number;
+  reactiveAuthorized: boolean;
+  authorizedPair: { agent: string; model: string } | null;
+}
+
 /** What a loop's current cycle produced. Each field is absent until the cycle has it. */
 export interface GoalSurfaceCycle {
   metric?: GoalSurfaceMetric | null;
@@ -372,6 +381,7 @@ export interface GoalSurfaceEnvelope extends SurfaceMetadata {
   /** The Goal's loop and its cycle, sent along; the page reads loops from their own route. */
   loop?: Record<string, unknown> | null;
   activeCycle?: Record<string, unknown> | null;
+  governance?: GoalSurfaceGovernance;
 }
 
 /** The layout and the data it binds to, as the page renders them. */

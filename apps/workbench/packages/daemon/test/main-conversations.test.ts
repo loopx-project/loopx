@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -14,6 +14,7 @@ const LOOPX_CONTEXT_BIN = resolve(dirname(fileURLToPath(import.meta.url)), '../b
 import { AttachmentStore } from '../src/attachments.js';
 import { LoopxBindings, type LoopxPermission } from '../src/adapters/loopx/binding.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
+import { ManagedGoals } from '../src/adapters/loopx/managed-goals.js';
 import type {
   AgentAdapter,
   AgentSession,
@@ -350,10 +351,13 @@ test('Goal permission is read from its binding, switched live, persisted and bro
       assert.equal(bad.ok, false);
       assert.ok(bad.code && bad.error);
     }
-    const change = await h.call('permission', { permission: 'full_access' });
+    const change = await h.call('permission', { permission: 'full_access', threadId: h.parent.id,
+      expectedPermission: 'workspace_auto', goalInstanceId: null });
     assert.equal(change.ok, true);
     assert.equal(change.goalId, 'g');
     assert.equal(change.permission, 'full_access');
+    assert.equal(change.threadId, h.parent.id);
+    assert.equal(change.goalInstanceId, null);
     assert.equal(h.claude.modeChanges.at(-1), 'full_access');
     const persisted = new LoopxBindings(join(h.dir, 'data', 'loopx-threads.json'));
     assert.equal(persisted.get(h.parent.id)?.permission, 'full_access');
@@ -363,20 +367,180 @@ test('Goal permission is read from its binding, switched live, persisted and bro
     while (!raw.includes('event: goal_inline_turns.updated')) raw += (await reader.read()).value;
     assert.match(raw, /"goalId":"g"/);
     h.claude.failModeChange = true;
-    const failed = await h.call('permission', { permission: 'read_only' }, 409);
+    const failed = await h.call('permission', { permission: 'read_only', threadId: h.parent.id,
+      expectedPermission: 'full_access', goalInstanceId: null }, 409);
     assert.ok(failed.ok === false && failed.code && failed.error);
     assert.equal((await read()).permission, 'full_access');
 
     const limited = await h.manager.createThread({ agent: 'pi', cwd: h.wsA, title: 'Limited' });
     h.loopx.bindings.set(limited.id, { ...h.loopx.binding(h.parent.id)!, goalAgentId: 'pi', permission: 'workspace_auto' });
     assert.deepEqual((await read()).availablePermissions, ['workspace_auto']);
-    const unsupported = await h.call('permission', { permission: 'full_access' }, 409);
+    const unsupported = await h.call('permission', { permission: 'full_access', threadId: limited.id,
+      expectedPermission: 'workspace_auto', goalInstanceId: null }, 409);
     assert.ok(unsupported.ok === false && unsupported.code && unsupported.error);
     assert.equal(h.loopx.binding(limited.id)?.permission, 'workspace_auto');
     assert.equal(h.loopx.binding(h.parent.id)?.permission, 'full_access');
-    assert.equal((await h.call('permission', { permission: 'workspace_auto' })).ok, true);
+    assert.equal((await h.call('permission', { permission: 'workspace_auto', threadId: limited.id,
+      expectedPermission: 'workspace_auto', goalInstanceId: null })).ok, true);
     assert.equal(h.loopx.binding(h.parent.id)?.permission, 'full_access');
   } finally { controller.abort(); await h.close(); }
+});
+
+test('permission writes stay pinned to one conversation and reject stale Goal and permission identity', async () => {
+  const h = await inlineHarness();
+  try {
+    const a = h.parent;
+    const b = await h.bindGoalThread('g', h.wsA, 'workspace_auto', 'Session B');
+    h.loopx.bindings.update(a.id, { goalInstanceId: 'instance-a' });
+    h.loopx.bindings.update(b.id, { goalInstanceId: 'instance-b' });
+    const payload = (threadId: string, extra: Record<string, unknown> = {}) => ({
+      permission: 'read_only', threadId, expectedPermission: 'workspace_auto',
+      goalInstanceId: threadId === a.id ? 'instance-a' : 'instance-b', ...extra,
+    });
+    const post = async (goalId: string, body: unknown, status: number) => {
+      const response = await fetch(`${h.httpBase}/api/loopx/goals/${goalId}/permission`, {
+        method: 'POST', headers: h.headers, body: JSON.stringify(body),
+      });
+      const result = await response.json();
+      assert.equal(response.status, status, JSON.stringify(result));
+      return result;
+    };
+    const missingThread = await post('g', { permission: 'read_only', expectedPermission: 'workspace_auto' }, 400);
+    assert.equal(missingThread.code, 'invalid_goal_permission_request');
+    assert.equal(missingThread.error, 'threadId is required');
+    const missingExpected = await post('g', { permission: 'read_only', threadId: a.id }, 400);
+    assert.equal(missingExpected.code, 'invalid_goal_permission_request');
+    assert.equal(missingExpected.error, 'expectedPermission is required');
+    for (const [goalId, body] of [
+      ['g', payload(a.id, { expectedPermission: 'read_only' })],
+      ['g', payload(a.id, { goalInstanceId: 'stale-instance' })],
+      ['another-goal', payload(a.id)],
+    ] as const) {
+      assert.equal((await post(goalId, body, 409)).code, 'goal_permission_changed');
+      assert.equal(h.loopx.binding(a.id)?.permission, 'workspace_auto');
+      assert.equal(h.loopx.binding(b.id)?.permission, 'workspace_auto');
+    }
+    const changed = await post('g', payload(a.id), 200);
+    assert.deepEqual([changed.threadId, changed.goalInstanceId, changed.permission], [a.id, 'instance-a', 'read_only']);
+    assert.equal(h.loopx.binding(a.id)?.permission, 'read_only');
+    assert.equal(h.loopx.binding(b.id)?.permission, 'workspace_auto');
+    const overview = await h.call('inline-turns');
+    assert.equal(overview.permissions.threadId, b.id);
+    const scoped = await h.call('inline-turns?parentThreadId=' + encodeURIComponent(a.id));
+    assert.equal(scoped.permissions.threadId, a.id);
+    assert.equal(scoped.permissions.permission, 'read_only');
+  } finally { await h.close(); }
+});
+
+test('inline turns and approval gates are strictly scoped to the requesting parent conversation', async () => {
+  const h = await inlineHarness();
+  try {
+    const a = h.parent;
+    const b = await h.bindGoalThread('g', h.wsA, 'workspace_auto', 'Session B');
+    const planFor = (threadId: string, title: string) => h.ledger.dispatch.taskPlan({
+      tasks: [{ title, objective: `Verify ${title}`, agent: 'claude', doneWhen: ['Independent check passes'], cwd: h.wsA }],
+      returnRoute: { channel: 'main_conversation', goalId: 'g', parentThreadId: threadId, originId: threadId },
+      requireApproval: true,
+    });
+    const planA = await planFor(a.id, 'Plan A');
+    const planB = await planFor(b.id, 'Plan B');
+    const routeA = 'inline-turns?parentThreadId=' + encodeURIComponent(a.id);
+    const routeB = 'inline-turns?parentThreadId=' + encodeURIComponent(b.id);
+    const scopedA = await h.call(routeA);
+    const scopedB = await h.call(routeB);
+    const tasksA = scopedA.turns.filter((turn: any) => turn.source === 'co_create');
+    const tasksB = scopedB.turns.filter((turn: any) => turn.source === 'co_create');
+    assert.deepEqual(tasksA.map((turn: any) => turn.id), ['co_create:' + planA.tasks[0].id]);
+    assert.deepEqual(tasksB.map((turn: any) => turn.id), ['co_create:' + planB.tasks[0].id]);
+    assert.equal(tasksA[0].parentThreadId, a.id);
+    assert.equal(tasksB[0].parentThreadId, b.id);
+    assert.equal(scopedA.coverage.scope, 'conversation');
+    const overview = await h.call('inline-turns');
+    assert.equal(overview.coverage.scope, 'goal');
+    assert.deepEqual(overview.turns.filter((turn: any) => turn.source === 'co_create').map((turn: any) => turn.id).sort(),
+      ['co_create:' + planA.tasks[0].id, 'co_create:' + planB.tasks[0].id].sort());
+
+    const gateA = tasksA[0].gate.gateId;
+    const gateB = tasksB[0].gate.gateId;
+    await h.call('gates/' + encodeURIComponent(gateB) + '/resolve', { decision: 'approve', parentThreadId: a.id }, 409);
+    assert.equal(h.ledger.dispatch.getTask(planB.tasks[0].id)?.status, 'awaiting_approval');
+    assert.equal((await h.call('gates/' + encodeURIComponent(gateA) + '/resolve',
+      { decision: 'approve', parentThreadId: a.id })).outcome, 'approved');
+    const approvedA = h.ledger.dispatch.getTask(planA.tasks[0].id);
+    assert.ok(approvedA && ['running', 'idle', 'completed'].includes(approvedA.status), `unexpected status: ${approvedA?.status}`);
+    assert.ok(approvedA?.threadId);
+    assert.equal(h.ledger.dispatch.getTask(planB.tasks[0].id)?.status, 'awaiting_approval');
+    await h.call('inline-turns?parentThreadId=', undefined, 400);
+    await h.call('inline-turns?limit=201', undefined, 400);
+  } finally { await h.close(); }
+});
+
+test('inline turn reads bound session fan-out, report coverage, and share concurrent Core reads', async () => {
+  const h = await inlineHarness();
+  try {
+    h.core.sessions.splice(0, h.core.sessions.length, ...Array.from({ length: 6 }, (_, index) => ({
+      ...h.core.session,
+      session_id: 'synthetic-session-' + index,
+      updated_at: `2026-01-${String(index + 1).padStart(2, '0')}T00:00:00Z`,
+      messages: [{ turn_id: 'synthetic-turn-' + index, role: 'user', origin: 'native_loopx',
+        created_at: `2026-01-${String(index + 1).padStart(2, '0')}T00:00:00Z` }],
+    })));
+    const before = h.core.history.length;
+    const [first, second] = await Promise.all([h.call('inline-turns?limit=2'), h.call('inline-turns?limit=2')]);
+    assert.deepEqual(first.coverage, { scope: 'goal', bounded: true, sessionsInspected: 4,
+      sessionsTotal: 6, turnsReturned: 2, truncated: true });
+    assert.deepEqual(second.coverage, first.coverage);
+    const history = h.core.history.slice(before);
+    assert.equal(history.filter(row => row.path.startsWith('/status.json?')).length, 1);
+    assert.equal(history.filter(row => row.path.startsWith('/api/chat/sessions?')).length, 1);
+    const scoped = await h.call('inline-turns?parentThreadId=' + encodeURIComponent(h.parent.id) + '&limit=1');
+    assert.equal(scoped.coverage.scope, 'conversation');
+    assert.equal(scoped.coverage.turnsReturned, scoped.turns.length);
+    assert.ok(scoped.coverage.turnsReturned <= 1);
+  } finally { await h.close(); }
+});
+
+test('ManagedGoals bounds per-session receipts and caches quota reads without spawning when Core projects quota', async () => {
+  const h = await inlineHarness();
+  try {
+    h.core.sessions.splice(0, h.core.sessions.length, ...Array.from({ length: 6 }, (_, index) => ({
+      ...h.core.session,
+      session_id: 'bounded-session-' + index,
+      updated_at: `2026-02-${String(index + 1).padStart(2, '0')}T00:00:00Z`,
+      messages: Array.from({ length: 4 }, (_, turn) => ({ turn_id: `bounded-turn-${index}-${turn}`,
+        role: 'user', origin: 'native_loopx', created_at: `2026-02-${String(index + 1).padStart(2, '0')}T00:0${turn}:00Z` })),
+    })));
+    h.core.statusGoal.quota = { tokens_used: 17, token_budget: 100 };
+    const marker = join(h.dir, 'synthetic-quota-invocations.txt');
+    const cliScript = "const fs=require('node:fs');fs.appendFileSync(process.argv[1],'x');const i=process.argv.indexOf('--goal-id');const goal=process.argv[i+1];process.stdout.write(JSON.stringify({groups:{synthetic:[{goal_id:goal,tokens_used:1}]}}));";
+    let now = 0;
+    const managed = new ManagedGoals(h.coreUrl!, { command: [process.execPath, '-e', cliScript, marker], cwd: h.dir },
+      h.loopx.bindings, { maxSessions: 2, maxTurns: 2, now: () => now });
+    managed.dispatch = h.ledger.dispatch;
+    const read = await managed.read('g', h.manager, { parentThreadId: h.parent.id, limit: 2 });
+    assert.deepEqual(read.coverage, { scope: 'conversation', bounded: true, sessionsInspected: 2,
+      sessionsTotal: 6, turnsReturned: 2, truncated: true });
+    assert.equal(read.budget.tokensUsed, 17);
+    assert.equal(existsSync(marker), false, 'Core quota projection prevents the CLI subprocess');
+    const eventPaths = h.core.history.filter(row => row.path.includes('/turns/bounded-turn-'));
+    assert.equal(eventPaths.length, 4, 'only the latest two completed messages in each of two sessions are inspected');
+    assert.ok(eventPaths.every(row => /bounded-session-[45]\//.test(row.path)), 'newest sessions are inspected first');
+
+    const [first, second] = await Promise.all([managed.quota('quota-cache'), managed.quota('quota-cache')]);
+    assert.deepEqual(first, second);
+    assert.equal(readFileSync(marker, 'utf8'), 'x', 'concurrent quota calls share one subprocess');
+    await managed.quota('quota-cache');
+    assert.equal(readFileSync(marker, 'utf8'), 'x', 'quota result is cached for the TTL');
+    now = 15_000;
+    await managed.quota('quota-cache');
+    assert.equal(readFileSync(marker, 'utf8'), 'xx', 'quota cache expires at the configured TTL');
+    managed.changed('g');
+    await managed.quota('quota-cache');
+    assert.equal(readFileSync(marker, 'utf8'), 'xx', 'changed(otherGoal) leaves unrelated quota cache warm');
+    managed.changed('quota-cache');
+    await managed.quota('quota-cache');
+    assert.equal(readFileSync(marker, 'utf8'), 'xxx', 'changed(goalId) invalidates matching quota cache');
+  } finally { await h.close(); }
 });
 
 test('only ceiling-authorized, in-scope handoffs can skip the initial plan and inherit full access', async () => {
@@ -388,7 +552,8 @@ test('only ceiling-authorized, in-scope handoffs can skip the initial plan and i
     assert.equal(viaLoopSocket.status, 403);
     const send = (options: Partial<Parameters<typeof h.ledger.dispatch.sessionHandoff>[0]>, ceiling = h.loopx.binding(h.parent.id)!.permission) =>
       h.ledger.dispatch.sessionHandoff({ mode: 'spawn', objective: 'Inspect changes', cwd: h.subA, returnRoute: h.route, ...options }, ceiling);
-    await h.call('permission', { permission: 'full_access' });
+    await h.call('permission', { permission: 'full_access', threadId: h.parent.id,
+      expectedPermission: 'workspace_auto', goalInstanceId: null });
     const direct = await send({ permissionMode: 'full_access' });
     assert.equal(direct.task.status, 'running');
     assert.equal(direct.task.sourceCwd, h.subA);
@@ -408,7 +573,8 @@ test('only ceiling-authorized, in-scope handoffs can skip the initial plan and i
       assert.match(gate.reasonSummary, /[一-龥]/);
     }
     await assert.rejects(() => send({ cwd: h.wsB }), /cwd_outside_goal_workspace/);
-    await h.call('permission', { permission: 'workspace_auto' });
+    await h.call('permission', { permission: 'workspace_auto', threadId: h.parent.id,
+      expectedPermission: 'full_access', goalInstanceId: null });
     await assert.rejects(() => send({ permissionMode: 'full_access' }), /permission_escalation_denied/);
   } finally { await h.close(); }
 });
@@ -428,7 +594,8 @@ test('a downgrade during agent discovery fences a previously eligible direct dis
       'workspace_auto',
     );
     await entered.promise;
-    await h.call('permission', { permission: 'read_only' });
+    await h.call('permission', { permission: 'read_only', threadId: h.parent.id,
+      expectedPermission: 'workspace_auto', goalInstanceId: null });
     resume.resolve();
     await assert.rejects(() => pending, /goal_permission_changed/);
     assert.deepEqual(h.ledger.dispatch.goalTasks('g'), []);

@@ -453,24 +453,41 @@ export class LoopxService implements LoopxHooks {
     return { adapter, goalAgentId, permission };
   }
 
-  async setGoalPermission(goalId: string, permission: unknown) {
-    if (!isLoopxPermission(permission)) throw new HttpError(400, 'invalid_goal_permission');
-    const current = this.bindings.latest(goalId);
-    if (!current || current.binding.goalMissing) throw new HttpError(409, 'goal_binding_unavailable');
-    this.requireLocalOwner(current.threadId);
-    if (!this.manager?.availableGoalPermissions(current.threadId).includes(permission)) {
+  async setGoalPermission(goalId: string, input: unknown) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)
+      || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) {
+      throw new HttpError(400, 'invalid_goal_permission');
+    }
+    const body = input as Record<string, unknown>;
+    if (!isLoopxPermission(body.permission)) throw new HttpError(400, 'invalid_goal_permission');
+    if (typeof body.threadId !== 'string' || !body.threadId.trim()) throw new HttpError(400, 'threadId is required');
+    if (!isLoopxPermission(body.expectedPermission)) throw new HttpError(400, 'expectedPermission is required');
+    if (body.goalInstanceId !== undefined && body.goalInstanceId !== null && typeof body.goalInstanceId !== 'string') {
+      throw new HttpError(400, 'invalid_goal_instance_id');
+    }
+    const threadId = body.threadId.trim();
+    const permission = body.permission;
+    const binding = this.binding(threadId);
+    if (!binding || binding.goalMissing) throw new HttpError(409, 'goal_binding_unavailable');
+    if (binding.goalId !== goalId) throw new HttpError(409, 'goal_permission_changed');
+    this.requireLocalOwner(threadId);
+    if (binding.permission !== body.expectedPermission
+      || (binding.goalInstanceId ?? null) !== (body.goalInstanceId ?? null)) {
+      throw new HttpError(409, 'goal_permission_changed');
+    }
+    if (!this.manager?.availableGoalPermissions(threadId).includes(permission)) {
       throw new HttpError(409, 'goal_permission_unavailable');
     }
-    await this.changePermission(current.threadId, current.binding, permission, true);
-    return { ok: true, goalId, permission };
+    await this.changePermission(threadId, binding, permission);
+    return { ok: true, goalId, threadId, goalInstanceId: binding.goalInstanceId ?? null, permission };
   }
 
-  private async changePermission(threadId: string, binding: LoopxBinding, permission: LoopxPermission, requireLatest = false) {
+  private async changePermission(threadId: string, binding: LoopxBinding, permission: LoopxPermission) {
     if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
     await this.manager.changeGoalPermission(threadId, permission, () => {
       const current = this.binding(threadId);
-      if (current?.goalId !== binding.goalId || current.permission !== binding.permission
-        || (requireLatest && this.bindings.latest(binding.goalId)?.threadId !== threadId)) {
+      if (!current || current.goalMissing || current.goalId !== binding.goalId || current.permission !== binding.permission
+        || (current.goalInstanceId ?? null) !== (binding.goalInstanceId ?? null)) {
         throw new HttpError(409, 'goal_permission_changed');
       }
       this.bindings.update(threadId, { permission, permissionChangedAt: new Date().toISOString() });
@@ -715,7 +732,9 @@ export class LoopxService implements LoopxHooks {
   private resolveGoalPermission(goalId: string, agent: unknown, requestedPermission: unknown) {
     const earlier = this.bindings.latest(goalId)?.binding;
     const ceiling: LoopxPermission = earlier?.permission ?? 'read_only';
-    const asked = requestedPermission === undefined ? ceiling : requestedPermission;
+    const asked = requestedPermission === undefined
+      ? ceiling === 'full_access' ? 'workspace_auto' : ceiling
+      : requestedPermission;
     if (isLoopxPermission(asked) && exceedsGoalPermission(asked, ceiling)) {
       throw new HttpError(409, '所选权限超过此 Goal 的权限上限', { code: 'permission_mismatch' });
     }
@@ -1448,7 +1467,19 @@ export class LoopxService implements LoopxHooks {
       const id = decode(inline[1]);
       if (!/^[\w][\w.-]{0,159}$/.test(id)) throw new HttpError(400, 'Invalid Goal id');
       try {
-        if (method === 'GET') send(res, 200, await this.inlineTurns.read(id, this.manager));
+        if (method === 'GET') {
+          const rawParent = url.searchParams.get('parentThreadId') ?? url.searchParams.get('threadId');
+          const rawLimit = url.searchParams.get('limit');
+          if (rawParent !== null && (!rawParent.trim() || rawParent.length > 200
+            || /[\u0000-\u001f\u007f]/.test(rawParent))) throw new HttpError(400, 'Invalid parentThreadId');
+          const parentThreadId = rawParent === null ? undefined : rawParent.trim();
+          let limit: number | undefined;
+          if (rawLimit !== null) {
+            limit = Number(rawLimit);
+            if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new HttpError(400, 'Invalid limit');
+          }
+          send(res, 200, await this.inlineTurns.read(id, this.manager, { parentThreadId, limit }));
+        }
         else {
           const input = await body(req, 8192);
           if (!input || typeof input !== 'object' || Array.isArray(input)) throw new HttpError(400, 'Expected a request object');
@@ -1467,6 +1498,8 @@ export class LoopxService implements LoopxHooks {
       this.requireLocalOwner(id);
       const binding = this.binding(id);
       if (!binding) throw new HttpError(404, 'Goal binding not found');
+      if (input?.goalInstanceId !== undefined
+        && (binding.goalInstanceId ?? null) !== (input.goalInstanceId ?? null)) throw new HttpError(409, 'goal_permission_changed');
       if (binding.permission !== input?.expectedPermission) throw new HttpError(409, 'goal_permission_changed');
       const { permission } = this.pick(this.manager.getThread(id).agent, input.permission);
       await this.changePermission(id, binding, permission);

@@ -169,6 +169,7 @@ interface Props {
   onOpenEntity?: (target: EntityTarget) => void;
   /** Existing local task receipts interleaved chronologically into the conversation. */
   loopOverlays?: {
+    parentThreadId?: string | null;
     goalTurns?: Pick<TurnActions, 'control' | 'onExpand'>;
     tasks: readonly ClassifiedLoopTask[];
     agents: readonly AgentInfo[];
@@ -276,8 +277,9 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   const hiddenCount = folded ? groups.length - shown.length : 0;
   const hiddenMessages = folded ? groups.slice(0, -RECENT_TURNS).reduce((n, g) => n + g.items.length, 0) : 0;
   const overlayPlan = useMemo(
-    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks, loopOverlays.goalTurns?.control.turns) : null),
-    [loopOverlays, shown],
+    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks, loopOverlays.goalTurns?.control.turns,
+      loopOverlays.parentThreadId ?? historyThreadId) : null),
+    [loopOverlays, shown, historyThreadId],
   );
 
   // Scrolling up near the top brings in what is above, like Codex: first the folded turns, then

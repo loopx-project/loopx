@@ -9,8 +9,8 @@ import { goalTurnFeed, type DisplayTurn, type GateDecision, type GoalTurnFeed } 
 import { IconAgents, IconAlertTriangle, IconCheckCircle, IconChevron, IconClock, IconDatabase, IconExternal, IconRefresh, IconCheck, IconShield, IconShieldAlert } from './icons';
 
 export function useGoalTurns(api: Api, goalId: string | null, token: string | undefined,
-  agents: string[], stream: MutableRefObject<GoalTurnFeed | null>, refreshTick: number) {
-  const feed = useMemo(() => goalTurnFeed(api, goalId ?? '', token), [api, goalId, token]);
+  agents: string[], stream: MutableRefObject<GoalTurnFeed | null>, refreshTick: number, parentThreadId?: string | null) {
+  const feed = useMemo(() => goalTurnFeed(api, goalId ?? '', token, parentThreadId), [api, goalId, token, parentThreadId]);
   const state = useSyncExternalStore(feed.subscribe, feed.getSnapshot);
   const { snapshot, pending, readFailed } = state;
   const directory = agents.join('\0');

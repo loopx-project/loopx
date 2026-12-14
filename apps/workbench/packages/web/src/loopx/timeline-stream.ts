@@ -85,20 +85,28 @@ export function interleaveTimelineOverlays(
   groups: readonly TurnGroup[],
   tasks: readonly ClassifiedLoopTask[],
   turns: readonly DisplayTurn[] = [],
+  parentThreadId?: string | null,
 ): TimelineOverlayPlan {
   const rawItems: RawOverlayItem[] = [];
   const represented = new Set<string>();
+  const scopedTasks = parentThreadId ? tasks.filter(({ task }) =>
+    !task.returnRoute?.parentThreadId || task.returnRoute.parentThreadId === parentThreadId) : tasks;
   for (const turn of turns) {
-    const task = turn.source === 'co_create' ? tasks.find(({ task }) =>
+    const task = turn.source === 'co_create' ? scopedTasks.find(({ task }) =>
       turn.id === task.id || turn.id === `co_create:${task.id}` || turn.runId === task.id
       || (turn.threadId && turn.threadId === task.threadId)) : undefined;
+    if (parentThreadId && turn.source === 'co_create'
+      && (turn.parentThreadId ? turn.parentThreadId !== parentThreadId : !task)) continue;
+    if (parentThreadId && (turn.phase === 'awaiting_approval'
+      || ['task_plan', 'plan_approval', 'task'].includes(turn.gate?.kind ?? ''))
+      && (turn.parentThreadId ? turn.parentThreadId !== parentThreadId : !task)) continue;
     if (task?.task.status === 'awaiting_approval') continue;
     if (task) represented.add(task.task.id);
     const at = turn.startedAt || turn.updatedAt;
     rawItems.push({ kind: 'goal_turn', key: `goal-turn:${turn.id}`, turn, dispatch: task,
       at, atMs: parseIsoMs(at) ?? Number.MAX_SAFE_INTEGER });
   }
-  for (const classified of tasks) {
+  for (const classified of scopedTasks) {
     if (represented.has(classified.task.id)) continue;
     const at = classified.task.createdAt || classified.task.updatedAt || '';
     const parsed = parseIsoMs(at);

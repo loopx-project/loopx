@@ -8,6 +8,7 @@ import {
   synthesizeGoalSurface,
   type A2UISurfaceSpec,
   type GoalSurfaceStage,
+  type GoalSurfaceGovernance,
 } from './a2ui-goal-surface.js';
 import { HttpError } from './errors.js';
 import type { GenerationStatus, GoalSurfaceGenerator } from './goal-surface-generator.js';
@@ -42,6 +43,7 @@ interface GoalSurfaceEnvelope {
   overrideStateHash: string | null;
   reactive: boolean;
   generation: GenerationStatus;
+  governance?: GoalSurfaceGovernance;
   deduped?: boolean;
   surface: A2UISurfaceSpec;
   dataModel: ReturnType<ProductLoopsService['buildGoalSurfaceDataModel']>;
@@ -203,6 +205,7 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
       overrideStateHash: override.stateHash ?? null,
       reactive: loops.surfaceStore.getReactiveEnabled(goalId),
       generation: generator?.statusOf(goalId, stage, override.revision ?? 0) ?? { status: 'idle' },
+      ...(generator ? { governance: generator.governanceOf(goalId) } : {}),
       surface,
       dataModel,
       loop,
@@ -228,7 +231,7 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
         const stage = parseStage(url.searchParams.get('stage'));
         if (stage && url.searchParams.get('generation') === '1') {
           const generation = generator?.statusOf(goalId, stage) ?? { status: 'idle' };
-          deps.sendJson(res, 200, { goalId, stage, generation });
+          deps.sendJson(res, 200, { goalId, stage, generation, ...(generator ? { governance: generator.governanceOf(goalId) } : {}) });
           return;
         }
         deps.sendJson(res, 200, await envelope(loops, goalId, stage));
