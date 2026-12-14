@@ -103,6 +103,15 @@ export function currentWorkbenchRoots(discovery: WorkbenchCandidates, core = cor
   };
 }
 
+/** Managed standalone checkouts created by install.sh / `loopx upgrade` carry an installed-revision
+ *  marker inside `.git/` and must never be offered as a fallback user project workspace. */
+function isManagedWorkbenchCheckout(dir: string): boolean {
+  return (
+    existsSync(join(dir, '.git', 'loopx-workbench-installed-revision')) ||
+    existsSync(join(dir, '.git', 'loochat-installed-revision'))
+  );
+}
+
 function matchWorkbenchRoots(checkout: string, candidates: string[], registered: Set<string>,
   grants: Map<string | undefined, string | undefined>, checkoutFallback: boolean): string[] {
   const result = new Set<string>();
@@ -130,7 +139,10 @@ function matchWorkbenchRoots(checkout: string, candidates: string[], registered:
         }
         if (dir === real || registered.has(path)) writable = true;
       }
-      if (!restricted && (writable || (checkoutFallback && path === checkout && existsSync(join(real, '.git'))))) result.add(real);
+      if (
+        !restricted &&
+        (writable || (checkoutFallback && path === checkout && existsSync(join(real, '.git')) && !isManagedWorkbenchCheckout(real)))
+      ) result.add(real);
     } catch { /* A removed or inaccessible local candidate is not an available workspace. */ }
   }
   return [...result].filter(dir => !restrictedAncestors.has(dir));

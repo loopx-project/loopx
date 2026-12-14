@@ -745,6 +745,20 @@ changes no current default.
 
 ## 9. Validation and acceptance
 
+**R1 native interruption recovery.** On a standalone Core 2.4.3 install from
+`01051e4013`, the built-in Codex host timed out on a SQLite hard-lease Todo
+before writing the artifact or spending a slot. A new process retried the same
+Turn key and resumed the same native Session. An independent command checked
+the artifact and the Todo read back done. Two host attempts spent one LoopX
+slot and replay had no further effects. Provider billing, arbitrary process
+crashes and full R1 remain outside this result. To reproduce, point
+`LOOPX_CORE_TEST_PYTHON` at the isolated Core interpreter, set `LOOPX_LIVE_CODEX_HOME` to an authenticated
+Codex profile directory, explicitly set
+`LOOPX_LIVE_CODEX_RECOVERY=1` and run
+`tests/test_core_distribution.py::test_installed_core_live_codex_recovery`.
+This uses real model capacity and requires POSIX, authenticated Codex and
+write access to the temporary workspace.
+
 | Claim | Test or evidence | Required result | Boundary / exclusions |
 | --- | --- | --- | --- |
 | Top-level module count never grows | `tests/architecture/test_top_level_module_budget.py` | fails when `len(loopx/*.py) > max_top_level_modules` | Does not judge module quality |
@@ -770,6 +784,19 @@ The reference Domain Pack now uses the supported `loopx.domain_packs.operator_ru
 interface. The source import ratchet passed, and both reference samples ran in a
 fresh offline Linux arm64 install of Core 2.4.2 and reference Domain Pack 0.1.1.
 [Reference Domain Pack fix #10897](https://github.com/loopx-project/loopx/pull/10897)
+
+Both installation checks passed again with Core 2.4.3 and reference pack 0.1.1
+rebuilt from `main@01051e4013`. The D2 generic-cli/SQLite candidate retains
+child receipt reads. Ordinary Turns, recovery and replay need no Codex capacity
+configuration import. Explicit preview and apply still use the same implementation,
+which remains in the Core wheel.
+
+In a candidate wheel SQLite run, external Codex computed a fixed example and
+the generic-cli adapter wrote the artifact. After result confirmation and before
+independent validation completed, the Turn process was killed. Recovery with
+the original Turn key and no adapter read back a done Todo, one host call and
+one quota spend. Replay had no effects. Native model Session continuity and
+full R1 remain open.
 
 [Issue #5072](https://github.com/loopx-project/loopx/issues/5072) tracks the
 remaining full R1, public M3, and D1–D7 acceptance work.
@@ -799,6 +826,22 @@ them. Measure real status/admission/settlement latency separately on
 representative small and large state, including SQLite contention/recovery;
 do not apply a CLI-help target to those operations or subtract their required I/O.
 
+### D2 / R1 candidate checks (2026-12-13)
+
+Against `01051e4013`, retain report subscription checks and defer profile and
+adapter imports when no schedule exists. Reading quality policy and machine
+defaults needs no receipt or repository inspection. Explore still routes explicit
+research requests. Ordinary Turns and replay skip Explore evaluation. These
+implementations remain packaged. In the installed SQLite fixture, loaded Python
+capability modules fell from 59 to 47 on recovery and from 41 to 34 on both
+missing-validator refusal and settled replay. Counts describe this fixture only.
+
+Both baseline and candidate Core wheels passed a native Codex host check. One
+process started a read-only Session. A second process used a new Turn key,
+resumed the same nonempty Session ID and recalled a random marker omitted from
+the second request. This covers host restart between completed Turns. Mid-turn
+native interruption, end-to-end managed Todo settlement and full R1 remain open.
+
 ## 10. Operational contract
 
 - `loopx doctor` reports the installed distribution set and versions and flags
@@ -815,6 +858,33 @@ missing prerequisites, stale authority and uncertain effects. Record startup
 and Turn overhead separately; observer failure does not rewrite committed
 results, while required evidence/delivery receipts remain governed by their
 owner. Capacity/backpressure and recovery retain existing work/host contracts.
+
+### R1 native runtime exit
+
+On a standalone install from `01051e4013`, killing Codex during tool execution
+left a saved Session but no recovery instruction in the failed Turn journal.
+Retrying the same key conflicted with the existing binding. The candidate wheel
+maps OAR `runtime_exited` to the existing `resume_session` path. Recovery
+requires a saved native identity and still checks binding and retry policy.
+In the SQLite hard-lease case, SIGKILL stopped the dedicated Codex process
+before artifact creation. The same Session resumed, independent validation
+passed and the Todo read back done. Two attempts spent one LoopX slot and
+replay had no effects. LoopX remained alive to record the failure. Machine
+crashes, deduplication of prior external effects and provider billing are outside
+this evidence.
+
+**Controller loss during execution.** A local wheel combining #11026, #11027,
+#11028 and #11030 was tested by killing both the Turn controller and Codex
+before artifact creation. The direct built-in route had no durable Session
+binding or result. Restart refused retry with `host_outcome_unknown`. Process
+exit alone cannot establish absence of external effects. A separate isolated
+run used `generic-cli` with an independent host retaining the original request
+and Session identity. After confirming no fixture artifact had been written,
+the host explicitly resumed that native Session. Without a receipt settlement
+remained blocked. Read-only lookup of the original Turn result allowed
+independent validation, done Todo readback and one slot spent after replay.
+This depends on a surviving host witness. Direct recovery after losing both
+processes remains open.
 
 ## 11. Normative delivery plan
 
