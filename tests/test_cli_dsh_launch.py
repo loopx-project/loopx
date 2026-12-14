@@ -407,4 +407,3 @@ def test_dsh_launch_expands_tilde_in_dsh_bin(
         environ={},
     )
     assert Path(dsh_bin) == fake_dsh
-
