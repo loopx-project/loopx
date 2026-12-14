@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 import fnmatch
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -54,6 +55,146 @@ _BESPOKE_VERIFY_SCRIPT_PATTERNS = (
 _CLI_STEP_ITEM_TYPES = frozenset(
     {"command_execution", "local_shell_call", "function_call", "custom_tool_call"}
 )
+_MAX_ACCEPTANCE_TREE_JSON_BYTES = 16 * 1024 * 1024
+_MAX_SESSION_ROLLOUT_BYTES = 64 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant is not allowed: {token}")
+
+
+def _resolve_safe_path(path: str | Path, *, field_name: str) -> Path:
+    raw = os.fspath(path)
+    if not isinstance(raw, str):
+        raise ValueError(f"{field_name} must be a path string")
+    if not raw.strip():
+        raise ValueError(f"{field_name} must be a non-empty path")
+    if "\x00" in raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError(f"{field_name} must not contain control characters")
+    try:
+        expanded = Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{field_name} could not expand home directory: {exc}") from exc
+    if raw.startswith("~") and str(expanded) == raw:
+        raise ValueError(f"{field_name} could not expand home directory")
+    return expanded.resolve()
+
+
+def _read_regular_file_bytes(
+    path: Path,
+    *,
+    field_name: str,
+    max_bytes: int,
+) -> bytes:
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, open_flags)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"{field_name} not found: {path.name}") from exc
+    except IsADirectoryError as exc:
+        raise ValueError(f"{field_name} must be a regular file, not a directory") from exc
+
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"{field_name} must be a regular file, not a directory")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{field_name} must be a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError(f"{field_name} exceeds maximum size of {max_bytes} bytes")
+    except Exception:
+        os.close(fd)
+        raise
+
+    chunks: list[bytes] = []
+    total = 0
+    with os.fdopen(fd, "rb") as stream:
+        while True:
+            remaining = max_bytes - total + 1
+            chunk = stream.read(min(_READ_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"{field_name} exceeds maximum size of {max_bytes} bytes"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _require_finite_float(
+    value: Any,
+    *,
+    field_name: str,
+    non_negative: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a finite number")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{field_name} must be a finite number")
+    if non_negative and num < 0:
+        raise ValueError(f"{field_name} must be a non-negative finite number")
+    return num
+
+
+def _optional_finite_float(
+    value: Any,
+    *,
+    field_name: str,
+    non_negative: bool = False,
+) -> float | None:
+    if value is None:
+        return None
+    return _require_finite_float(value, field_name=field_name, non_negative=non_negative)
+
+
+def _coerce_non_negative_int(
+    value: Any,
+    *,
+    field_name: str,
+    default_zero: bool = False,
+) -> int:
+    if value is None and default_zero:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be a non-negative integer")
+    if value < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer")
+    return int(value)
+
+
+def _validate_efficiency_mapping(efficiency: Mapping[str, Any]) -> dict[str, Any]:
+    resolved = dict(efficiency)
+    for int_field in (
+        "cli_steps",
+        "input_tokens",
+        "cached_input_tokens",
+        "cache_write_input_tokens",
+        "output_tokens",
+        "reasoning_output_tokens",
+        "total_tokens",
+    ):
+        if int_field in resolved and resolved[int_field] is not None:
+            resolved[int_field] = _coerce_non_negative_int(
+                resolved[int_field], field_name=f"efficiency.{int_field}"
+            )
+    if "duration_ms" in resolved and resolved["duration_ms"] is not None:
+        resolved["duration_ms"] = _require_finite_float(
+            resolved["duration_ms"],
+            field_name="efficiency.duration_ms",
+            non_negative=True,
+        )
+    return resolved
+
+
+def _assert_strict_json_payload(payload: Mapping[str, Any]) -> None:
+    try:
+        json.dumps(payload, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Request payload contains non-JSON-serializable or non-finite values: {exc}") from exc
 
 
 class FrontierModelQualificationError(ValueError):
@@ -68,7 +209,7 @@ class FrontierModelQualificationError(ValueError):
 def _parse_iso_epoch_ms(value: object) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         num = float(value)
-        return num if num > 0 else None
+        return num if math.isfinite(num) and num > 0 else None
     if not isinstance(value, str) or not value.strip():
         return None
     text = value.strip()
@@ -182,9 +323,21 @@ def extract_codex_rollout_efficiency_metrics(
       blocks and `usage.{input, cacheRead, cacheWrite, output, reasoning, totalTokens}`,
       normalizing `input_tokens = input + cacheRead + cacheWrite` identically to Workbench `piUsage`)
     """
-    path = Path(rollout_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"Session rollout file not found: {path}")
+    validated_fallback_duration = _optional_finite_float(
+        fallback_duration_ms,
+        field_name="fallback_duration_ms",
+        non_negative=True,
+    )
+    path = _resolve_safe_path(rollout_path, field_name="rollout_path")
+    raw_bytes = _read_regular_file_bytes(
+        path,
+        field_name="Session rollout file",
+        max_bytes=_MAX_SESSION_ROLLOUT_BYTES,
+    )
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Session rollout file must be valid UTF-8: {exc}") from exc
 
     cli_steps = 0
     sum_exec_input = 0
@@ -217,92 +370,169 @@ def extract_codex_rollout_efficiency_metrics(
             if last_ts_ms is None or ts_ms > last_ts_ms:
                 last_ts_ms = ts_ms
 
-    with path.open("r", encoding="utf-8") as stream:
-        for raw_line in stream:
-            line = raw_line.strip()
-            if not line:
-                continue
-            event = json.loads(line)
-            if not isinstance(event, Mapping):
-                continue
+    for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line, parse_constant=_reject_non_finite_json_constant)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Session rollout line {line_no} is invalid JSON: {exc}") from exc
+        if not isinstance(event, Mapping):
+            continue
 
-            _observe_ts(event.get("timestamp"))
+        _observe_ts(event.get("timestamp"))
 
-            ev_type = event.get("type")
-            if ev_type == "item.completed":
-                item = event.get("item")
-                if isinstance(item, Mapping) and item.get("type") in _CLI_STEP_ITEM_TYPES:
-                    cli_steps += 1
-            elif ev_type == "turn.completed":
-                usage = event.get("usage")
-                if isinstance(usage, Mapping):
-                    saw_exec_turn_completed = True
-                    sum_exec_input += int(usage.get("input_tokens") or 0)
-                    sum_exec_cached += int(usage.get("cached_input_tokens") or 0)
-                    sum_exec_cache_write += int(usage.get("cache_write_input_tokens") or 0)
-                    sum_exec_output += int(usage.get("output_tokens") or 0)
-                    sum_exec_reasoning += int(usage.get("reasoning_output_tokens") or 0)
-            elif ev_type == "response_item":
-                payload = event.get("payload")
-                if isinstance(payload, Mapping) and payload.get("type") in _CLI_STEP_ITEM_TYPES:
-                    cli_steps += 1
-            elif ev_type == "event_msg":
-                payload = event.get("payload")
-                if isinstance(payload, Mapping) and payload.get("type") == "token_count":
-                    info = payload.get("info")
-                    total_usage = info.get("total_token_usage") if isinstance(info, Mapping) else None
-                    if isinstance(total_usage, Mapping):
-                        latest_cumulative = {
-                            "input_tokens": int(total_usage.get("input_tokens") or 0),
-                            "cached_input_tokens": int(total_usage.get("cached_input_tokens") or 0),
-                            "cache_write_input_tokens": int(total_usage.get("cache_write_input_tokens") or 0),
-                            "output_tokens": int(total_usage.get("output_tokens") or 0),
-                            "reasoning_output_tokens": int(total_usage.get("reasoning_output_tokens") or 0),
-                            "total_tokens": int(
-                                total_usage.get("total_tokens")
-                                or (
-                                    int(total_usage.get("input_tokens") or 0)
-                                    + int(total_usage.get("output_tokens") or 0)
-                                )
-                            ),
-                        }
-            elif ev_type in ("message", "message_end"):
-                msg = event.get("message")
-                if isinstance(msg, Mapping):
-                    _observe_ts(msg.get("timestamp"))
-                    if msg.get("role") == "assistant":
-                        reply_key = str(msg.get("responseId") or event.get("id") or "")
-                        if reply_key and reply_key in seen_pi_reply_ids:
-                            continue
-                        if reply_key:
-                            seen_pi_reply_ids.add(reply_key)
-                        content = msg.get("content")
-                        if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
-                            for block in content:
-                                if isinstance(block, Mapping) and block.get("type") == "toolCall":
-                                    cli_steps += 1
-                        dur = msg.get("durationMs")
-                        if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > 0:
-                            sum_pi_duration_ms += float(dur)
-                        usage = msg.get("usage")
-                        if isinstance(usage, Mapping):
-                            saw_pi_usage = True
-                            raw_in = int(usage.get("input") or 0)
-                            cache_read = int(usage.get("cacheRead") or 0)
-                            cache_write = int(usage.get("cacheWrite") or 0)
-                            norm_in = raw_in + cache_read + cache_write
-                            out_tok = int(usage.get("output") or 0)
-                            reas_tok = int(usage.get("reasoning") or 0)
-                            tot_tok = max(
-                                norm_in + out_tok,
-                                int(usage.get("totalTokens") or 0),
-                            )
-                            sum_pi_input += norm_in
-                            sum_pi_cached += cache_read
-                            sum_pi_cache_write += cache_write
-                            sum_pi_output += out_tok
-                            sum_pi_reasoning += reas_tok
-                            sum_pi_total += tot_tok
+        ev_type = event.get("type")
+        if ev_type == "item.completed":
+            item = event.get("item")
+            if isinstance(item, Mapping) and item.get("type") in _CLI_STEP_ITEM_TYPES:
+                cli_steps += 1
+        elif ev_type == "turn.completed":
+            usage = event.get("usage")
+            if isinstance(usage, Mapping):
+                saw_exec_turn_completed = True
+                sum_exec_input += _coerce_non_negative_int(
+                    usage.get("input_tokens"),
+                    field_name=f"rollout line {line_no} usage.input_tokens",
+                    default_zero=True,
+                )
+                sum_exec_cached += _coerce_non_negative_int(
+                    usage.get("cached_input_tokens"),
+                    field_name=f"rollout line {line_no} usage.cached_input_tokens",
+                    default_zero=True,
+                )
+                sum_exec_cache_write += _coerce_non_negative_int(
+                    usage.get("cache_write_input_tokens"),
+                    field_name=f"rollout line {line_no} usage.cache_write_input_tokens",
+                    default_zero=True,
+                )
+                sum_exec_output += _coerce_non_negative_int(
+                    usage.get("output_tokens"),
+                    field_name=f"rollout line {line_no} usage.output_tokens",
+                    default_zero=True,
+                )
+                sum_exec_reasoning += _coerce_non_negative_int(
+                    usage.get("reasoning_output_tokens"),
+                    field_name=f"rollout line {line_no} usage.reasoning_output_tokens",
+                    default_zero=True,
+                )
+        elif ev_type == "response_item":
+            payload = event.get("payload")
+            if isinstance(payload, Mapping) and payload.get("type") in _CLI_STEP_ITEM_TYPES:
+                cli_steps += 1
+        elif ev_type == "event_msg":
+            payload = event.get("payload")
+            if isinstance(payload, Mapping) and payload.get("type") == "token_count":
+                info = payload.get("info")
+                total_usage = info.get("total_token_usage") if isinstance(info, Mapping) else None
+                if isinstance(total_usage, Mapping):
+                    cum_input = _coerce_non_negative_int(
+                        total_usage.get("input_tokens"),
+                        field_name=f"rollout line {line_no} total_token_usage.input_tokens",
+                        default_zero=True,
+                    )
+                    cum_cached = _coerce_non_negative_int(
+                        total_usage.get("cached_input_tokens"),
+                        field_name=f"rollout line {line_no} total_token_usage.cached_input_tokens",
+                        default_zero=True,
+                    )
+                    cum_cache_write = _coerce_non_negative_int(
+                        total_usage.get("cache_write_input_tokens"),
+                        field_name=f"rollout line {line_no} total_token_usage.cache_write_input_tokens",
+                        default_zero=True,
+                    )
+                    cum_output = _coerce_non_negative_int(
+                        total_usage.get("output_tokens"),
+                        field_name=f"rollout line {line_no} total_token_usage.output_tokens",
+                        default_zero=True,
+                    )
+                    cum_reasoning = _coerce_non_negative_int(
+                        total_usage.get("reasoning_output_tokens"),
+                        field_name=f"rollout line {line_no} total_token_usage.reasoning_output_tokens",
+                        default_zero=True,
+                    )
+                    raw_cum_total = total_usage.get("total_tokens")
+                    cum_total = (
+                        _coerce_non_negative_int(
+                            raw_cum_total,
+                            field_name=f"rollout line {line_no} total_token_usage.total_tokens",
+                        )
+                        if raw_cum_total is not None
+                        else cum_input + cum_output
+                    )
+                    latest_cumulative = {
+                        "input_tokens": cum_input,
+                        "cached_input_tokens": cum_cached,
+                        "cache_write_input_tokens": cum_cache_write,
+                        "output_tokens": cum_output,
+                        "reasoning_output_tokens": cum_reasoning,
+                        "total_tokens": cum_total,
+                    }
+        elif ev_type in ("message", "message_end"):
+            msg = event.get("message")
+            if isinstance(msg, Mapping):
+                _observe_ts(msg.get("timestamp"))
+                if msg.get("role") == "assistant":
+                    reply_key = str(msg.get("responseId") or event.get("id") or "")
+                    if reply_key and reply_key in seen_pi_reply_ids:
+                        continue
+                    if reply_key:
+                        seen_pi_reply_ids.add(reply_key)
+                    content = msg.get("content")
+                    if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
+                        for block in content:
+                            if isinstance(block, Mapping) and block.get("type") == "toolCall":
+                                cli_steps += 1
+                    dur = msg.get("durationMs")
+                    if (
+                        isinstance(dur, (int, float))
+                        and not isinstance(dur, bool)
+                        and math.isfinite(float(dur))
+                        and float(dur) > 0
+                    ):
+                        sum_pi_duration_ms += float(dur)
+                    usage = msg.get("usage")
+                    if isinstance(usage, Mapping):
+                        saw_pi_usage = True
+                        raw_in = _coerce_non_negative_int(
+                            usage.get("input"),
+                            field_name=f"rollout line {line_no} usage.input",
+                            default_zero=True,
+                        )
+                        cache_read = _coerce_non_negative_int(
+                            usage.get("cacheRead"),
+                            field_name=f"rollout line {line_no} usage.cacheRead",
+                            default_zero=True,
+                        )
+                        cache_write = _coerce_non_negative_int(
+                            usage.get("cacheWrite"),
+                            field_name=f"rollout line {line_no} usage.cacheWrite",
+                            default_zero=True,
+                        )
+                        norm_in = raw_in + cache_read + cache_write
+                        out_tok = _coerce_non_negative_int(
+                            usage.get("output"),
+                            field_name=f"rollout line {line_no} usage.output",
+                            default_zero=True,
+                        )
+                        reas_tok = _coerce_non_negative_int(
+                            usage.get("reasoning"),
+                            field_name=f"rollout line {line_no} usage.reasoning",
+                            default_zero=True,
+                        )
+                        reported_tot = _coerce_non_negative_int(
+                            usage.get("totalTokens"),
+                            field_name=f"rollout line {line_no} usage.totalTokens",
+                            default_zero=True,
+                        )
+                        tot_tok = max(norm_in + out_tok, reported_tot)
+                        sum_pi_input += norm_in
+                        sum_pi_cached += cache_read
+                        sum_pi_cache_write += cache_write
+                        sum_pi_output += out_tok
+                        sum_pi_reasoning += reas_tok
+                        sum_pi_total += tot_tok
 
     if latest_cumulative is not None:
         input_tokens = latest_cumulative["input_tokens"]
@@ -339,8 +569,8 @@ def extract_codex_rollout_efficiency_metrics(
         duration_ms = round(sum_pi_duration_ms, 3)
     elif first_ts_ms is not None and last_ts_ms is not None and last_ts_ms >= first_ts_ms:
         duration_ms = round(last_ts_ms - first_ts_ms, 3)
-    elif fallback_duration_ms is not None:
-        duration_ms = float(fallback_duration_ms)
+    elif validated_fallback_duration is not None:
+        duration_ms = validated_fallback_duration
     else:
         duration_ms = 0.0
 
@@ -357,10 +587,20 @@ def extract_codex_rollout_efficiency_metrics(
 
 
 def _load_acceptance_tree_json(path: str | Path) -> dict[str, Any]:
-    tree_path = Path(path).expanduser().resolve()
-    if not tree_path.is_file():
-        raise FileNotFoundError(f"AcceptanceTree JSON file not found: {tree_path}")
-    parsed = json.loads(tree_path.read_text(encoding="utf-8"))
+    tree_path = _resolve_safe_path(path, field_name="acceptance_tree_path")
+    raw_bytes = _read_regular_file_bytes(
+        tree_path,
+        field_name="AcceptanceTree JSON file",
+        max_bytes=_MAX_ACCEPTANCE_TREE_JSON_BYTES,
+    )
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"AcceptanceTree JSON file must be valid UTF-8: {exc}") from exc
+    try:
+        parsed = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"AcceptanceTree JSON is invalid: {exc}") from exc
     if not isinstance(parsed, dict):
         raise ValueError("AcceptanceTree JSON must decode to a JSON object")
     return parsed
@@ -396,13 +636,24 @@ def build_acceptance_metric_efficiency_receipt(
         raise ValueError("Provide exactly one of efficiency mapping or codex_rollout_path")
     if acceptance_tree is not None and acceptance_tree_path is not None:
         raise ValueError("Provide at most one of acceptance_tree or acceptance_tree_path")
+    validated_turn_index = _coerce_non_negative_int(turn_index, field_name="turn_index")
+    validated_value = _require_finite_float(value, field_name="value")
+    validated_relative_variance = _optional_finite_float(
+        relative_variance, field_name="relative_variance", non_negative=True
+    )
+    validated_baseline_value = _optional_finite_float(
+        baseline_value, field_name="baseline_value"
+    )
+    validated_previous_best_value = _optional_finite_float(
+        previous_best_value, field_name="previous_best_value"
+    )
     resolved_tree: dict[str, Any] | None = None
     if acceptance_tree is not None:
         resolved_tree = dict(acceptance_tree)
     elif acceptance_tree_path is not None:
         resolved_tree = _load_acceptance_tree_json(acceptance_tree_path)
     resolved_efficiency = (
-        dict(efficiency)
+        _validate_efficiency_mapping(efficiency)
         if efficiency is not None
         else extract_codex_rollout_efficiency_metrics(
             codex_rollout_path, fallback_duration_ms=fallback_duration_ms  # type: ignore[arg-type]
@@ -418,23 +669,24 @@ def build_acceptance_metric_efficiency_receipt(
         "metric": metric,
         "unit": unit,
         "higher_is_better": bool(higher_is_better),
-        "turn_index": turn_index,
+        "turn_index": validated_turn_index,
         "candidate_ref": candidate_ref,
         "acceptance_basis_ref": acceptance_basis_ref,
-        "value": float(value),
+        "value": validated_value,
         "runner_strategy": runner_strategy,
-        "relative_variance": relative_variance,
+        "relative_variance": validated_relative_variance,
         "prerequisite_gate_ids": list(prerequisite_gate_ids),
         "no_prerequisite_gates": bool(no_prerequisite_gates),
         "failing_gate_ids": list(failing_gate_ids),
         "gate_evaluations": [dict(item) for item in gate_evaluations],
-        "baseline_value": baseline_value,
-        "previous_best_value": previous_best_value,
+        "baseline_value": validated_baseline_value,
+        "previous_best_value": validated_previous_best_value,
         "recorded_at": ts_text,
         "efficiency": resolved_efficiency,
     }
     if resolved_tree is not None:
         payload["acceptance_tree"] = resolved_tree
+    _assert_strict_json_payload(payload)
     try:
         result = effect_runtime_result(
             "benchmark.frontier_qualification",
@@ -455,9 +707,9 @@ def scan_workspace_for_prebaked_clean_slate_state(
     """Inspect a candidate Stage-2 target workspace for pre-baked bespoke scripts or trees."""
     if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files <= 0:
         raise ValueError("max_files must be a positive integer")
-    root = Path(workspace).expanduser().resolve()
+    root = _resolve_safe_path(workspace, field_name="workspace")
     if not root.is_dir():
-        raise NotADirectoryError(f"Workspace directory does not exist: {root}")
+        raise NotADirectoryError(f"Workspace directory does not exist: {root.name}")
 
     prebaked_scripts: list[str] = []
     preseeded_tree = False
@@ -672,9 +924,13 @@ def audit_stage2_clean_slate_workspace(
     if stage1_primitives is not None:
         payload["stage1_primitives"] = dict(stage1_primitives)
     if runtime_control_plane_root is not None:
-        payload["runtime_control_plane_root"] = str(
-            Path(runtime_control_plane_root).expanduser().resolve()
+        resolved_cp = _resolve_safe_path(
+            runtime_control_plane_root,
+            field_name="runtime_control_plane_root",
         )
+        if resolved_cp.exists() and not resolved_cp.is_dir():
+            raise NotADirectoryError("runtime_control_plane_root must be a directory")
+        payload["runtime_control_plane_root"] = str(resolved_cp)
     try:
         result = effect_runtime_result(
             "benchmark.frontier_qualification",
