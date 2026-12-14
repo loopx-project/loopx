@@ -1135,7 +1135,8 @@ def test_idle_pumps_use_scheduler_deadlines_without_dispatch(
     ("committed", "wait", False, False, False),
     ("failed", "validated_progress", False, False, False),
     ("committed", "validated_progress", True, False, False),
-    ("committed", "validated_progress", False, True, False),
+    # The last automatic slot checks for a review without admitting additional work.
+    ("committed", "validated_progress", False, True, True),
 ])
 def test_managed_wake_retains_other_sessions_and_failure_deadlines(
     tmp_path: Path, status: str, kind: str, replayed: bool, capped: bool, wake: bool,
@@ -1149,11 +1150,22 @@ def test_managed_wake_retains_other_sessions_and_failure_deadlines(
     if capped:
         client += f".progress.{DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1}"
     steward_monitor_pump.wake_managed_continuation(_as_controller(ctrl), "original", {
-        "status": "completed", "client_turn_id": client,
+        "status": "completed", "client_turn_id": client, "_automatic_continuation": True,
         "response": {"native_loopx": {"status": status, "result_kind": kind, "replayed": replayed}},
     })
     assert cache.get("session.original") == (None if wake else 1060.0)
     assert cache["session.other"] == 1050.0 and cache["failure.continuation.session.original"] == 1120.0
+
+
+def test_explicit_reset_clears_the_selected_continuation_backoff_only(tmp_path: Path) -> None:
+    controller = _StubController(tmp_path)
+    keys = ["failure.continuation.session." + sid for sid in ("first", "second")]
+    caches = ("_steward_monitor_next_check", "_steward_monitor_failure_state", "_steward_monitor_failure_witnesses")
+    for name in caches:
+        setattr(controller, name, dict.fromkeys(keys, 42))
+    steward_monitor_pump.clear_steward_monitor_check_hints(_as_controller(controller), "first")
+    for name in caches:
+        assert getattr(controller, name) == {keys[1]: 42}
 
 
 def test_steward_pump_failure_backoff_dedup_and_clear(
