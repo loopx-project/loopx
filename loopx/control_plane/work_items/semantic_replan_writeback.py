@@ -312,6 +312,7 @@ def _build_writeback_projection_context(
     guard_semantic_replan_obligation_id: str | None,
     receipt_bound_guard_recorded_at: str | None,
     receipt_bound_guard_turn_instance_id: str | None,
+    staged_successor_id: str | None,
     receipt_bound_replan_review: Mapping[str, Any] | None,
     goal_ref: Mapping[str, Any] | None,
     admission_event_id: str | None,
@@ -380,6 +381,7 @@ def _build_writeback_projection_context(
         goal_status=str((registry_goal or {}).get("status") or "active"),
         receipt_bound_replan_obligation_id=(guard_semantic_replan_obligation_id if guard_scoped else None),
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
+        staged_successor_id=staged_successor_id if guard_scoped else None,
         receipt_bound_replan_review=receipt_bound_replan_review if guard_scoped else None,
         preferred_todo_id=settlement_todo_id,
         agent_profile=(
@@ -414,6 +416,7 @@ def qualify_replan_writeback(
     guard_capability: Mapping[str, Any] | None = None,
     receipt_bound_guard_recorded_at: str | None = None,
     receipt_bound_guard_turn_instance_id: str | None = None,
+    staged_successor_id: str | None = None,
     receipt_bound_replan_review: Mapping[str, Any] | None = None,
     admission_event_id: str | None = None,
     replan_source_route: Mapping[str, Any] | None = None,
@@ -487,6 +490,7 @@ def qualify_replan_writeback(
         guard_semantic_replan_obligation_id=guard_semantic_replan_obligation_id,
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
         receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
+        staged_successor_id=staged_successor_id,
         receipt_bound_replan_review=receipt_bound_replan_review,
         goal_ref=goal_ref,
         admission_event_id=admission_event_id,
@@ -556,7 +560,8 @@ def qualify_replan_writeback(
                 goal_acceptance_contract=(
                     contract if isinstance(contract := (agent_todos or {}).get("goal_acceptance_contract"), Mapping) else None
                 ),
-                todo_items=agent_todo_source_items,
+                todo_items=agent_todo_source_items, staged_successor_id=staged_successor_id,
+                receipt_bound_replan_obligation_id=guard_semantic_replan_obligation_id if staged_successor_id else None,
                 preferred_todo_id=settlement_todo_id,
             )
     if not obligation:
@@ -646,6 +651,7 @@ def enforce_open_replan_writeback(
     guard_semantic_replan_obligation_id: str | None = None,
     receipt_bound_guard_recorded_at: str | None = None,
     receipt_bound_guard_turn_instance_id: str | None = None,
+    staged_successor_id: str | None = None,
     receipt_bound_replan_review: Mapping[str, Any] | None = None,
     admission_event_id: str | None = None,
     todo_fields: dict[str, Any] | None = None,
@@ -687,6 +693,7 @@ def enforce_open_replan_writeback(
         guard_capability=guard_capability,
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
         receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
+        staged_successor_id=staged_successor_id,
         receipt_bound_replan_review=receipt_bound_replan_review,
         admission_event_id=admission_event_id,
         replan_source_route=replan_source_route, replan_explore_reader=replan_explore_reader,
@@ -738,6 +745,7 @@ def qualify_refresh_replan_writeback(
     settlement_guard_semantic_replan_obligation_id: str | None,
     receipt_bound_guard_recorded_at: str | None = None,
     receipt_bound_guard_turn_instance_id: str | None = None,
+    staged_successor_id: str | None = None,
     receipt_bound_replan_review: Mapping[str, Any] | None = None,
     admission_event_id: str | None = None,
     newest_first_runs: list[dict[str, Any]],
@@ -830,6 +838,7 @@ def qualify_refresh_replan_writeback(
         ),
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
         receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
+        staged_successor_id=staged_successor_id,
         receipt_bound_replan_review=receipt_bound_replan_review,
         admission_event_id=admission_event_id,
         replan_source_route=replan_source_route, replan_explore_reader=replan_explore_reader,
