@@ -887,6 +887,46 @@ def test_quota_rollout_details_capability_guard_fallback_boundaries() -> None:
     assert preserved["semantic_replan_frontier_revision"] == cap_guard["frontier_revision"]
 
 
+@pytest.mark.parametrize("mismatch", [None, "agent_id", "obligation_id", "trigger_count"])
+def test_direct_turn_freezes_only_its_own_complete_review_source(
+    tmp_path: Path, mismatch: str | None,
+) -> None:
+    from loopx.control_plane.quota.effect_program import SettlementIdentity
+    from loopx.control_plane.quota.heartbeat_receipt import ensure_turn_heartbeat_settlement_receipt
+
+    obligation_id = "replan-1111111111111111"
+    identity = SettlementIdentity(GOAL_ID, AGENT_ID, None, TURN_ID, obligation_id)
+    review: dict[str, object] = {
+        "schema_version": "autonomous_replan_obligation_v0", "required": True,
+        "obligation_id": obligation_id, "agent_id": AGENT_ID,
+        "triggers": [{"kind": "periodic_review_due"}], "trigger_count": 1,
+        "stop_condition": "Retain the admitted boundary.",
+        "replan_context": {"task": "Excluded from the compact receipt."},
+    }
+    admitted = dict(review)
+    if mismatch:
+        admitted[mismatch] = {"agent_id": "another-agent", "obligation_id": "replan-2222222222222222",
+                              "trigger_count": 2}[mismatch]
+
+    def bind(source: dict[str, object], dispatch: str | None = None) -> dict[str, object]:
+        event = ensure_turn_heartbeat_settlement_receipt(
+            tmp_path, identity, semantic_replan_guard_scoped=True,
+            semantic_replan_obligation_id=obligation_id,
+            replan_obligation_at_admission=source, host_dispatch_turn_key=dispatch,
+        )
+        assert "Excluded from the compact receipt." not in json.dumps(event)
+        return {key: value for key, value in event["details"].items()
+                if key.startswith("semantic_replan_review_")}
+
+    expected = {} if mismatch else {
+        "semantic_replan_review_kind": "periodic_review_due",
+        "semantic_replan_review_stop_condition": review["stop_condition"],
+    }
+    assert bind(admitted) == expected
+    # Adding a journal locator cannot replace or retrofit a review source.
+    assert bind({**review, "stop_condition": "Changed boundary."}, "sha256:" + "a" * 64) == expected
+
+
 def test_turn_guard_rejects_capability_guard_without_obligation_before_lock_and_before_bind(
     tmp_path: Path,
 ) -> None:
