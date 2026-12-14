@@ -851,7 +851,8 @@ test('OriginalConversations starts a managed session from empty state with chose
   let created = false;
   const openedSession = {
     ...session,
-    session_id: 'managed-new-1',
+    session_id: 'managed-new-1', status: 'ready', updated_at: 'created',
+    managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: 'unrestricted_explicit' },
     agent_id: 'agy-cli',
     executor_endpoint_id: 'agy-cli',
     transcript_revision: 'rev0',
@@ -864,17 +865,22 @@ test('OriginalConversations starts a managed session from empty state with chose
       posts.push({ url, body });
       if (url === '/api/loopx/api/chat/sessions') {
         created = true;
-        return Response.json({ ok: true, session: openedSession }, { status: 201 });
+        return Response.json({ ok: true, resumed: false, session: openedSession }, { status: 201 });
       }
       if (url === '/api/loopx/api/chat/sessions/managed-new-1/native-turn') {
         if ('continue_goal' in body) {
-          return Response.json({ ok: true, continue_goal: body.continue_goal === true, reply_routes: [] }, { status: 200 });
+          return Response.json({ ok: true, session_id: 'managed-new-1', managed_agent_id: 'writer', continue_goal: body.continue_goal === true, reply_routes: [] }, { status: 200 });
         }
         return Response.json({
           ok: true,
           session_id: 'managed-new-1',
           created: true,
-          turn: { turn_id: 'turn-launch-1', session_id: 'managed-new-1', status: 'running' },
+          turn: { turn_id: 'turn-launch-1', session_id: 'managed-new-1', status: 'running',
+            client_turn_id: 'managed.' + body.operation_id, origin: 'native_loopx', loopx_execution: true,
+            loopx_request: { operation: 'native_turn', todo_id: null, actor: {
+              goal_id: 'goal', goal_instance_id: 'lifetime', agent_id: 'writer', session_id: 'managed-new-1',
+            } },
+          },
         }, { status: 202 });
       }
     }
@@ -957,7 +963,8 @@ test('OriginalConversations starts a managed session from empty state with chose
 
   assert.equal(posts.length, 2);
   assert.equal(posts[0]!.url, '/api/loopx/api/chat/sessions');
-  assert.deepEqual(posts[0]!.body, { goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'agy-cli', mode: 'resume_latest' });
+  assert.deepEqual(posts[0]!.body, { goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'agy-cli', mode: 'new',
+    if_no_managed_session: { goal_instance_id: 'lifetime', subscription_slot: null } });
   assert.equal(posts[1]!.url, '/api/loopx/api/chat/sessions/managed-new-1/native-turn');
   assert.equal(posts[1]!.body.agent_id, 'writer');
   assert.equal(typeof posts[1]!.body.operation_id, 'string');
@@ -1019,7 +1026,7 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
           ? (Array.isArray(body.reply_routes) ? body.reply_routes.map(String) : typeof body.reply_route === 'string' ? [body.reply_route] : [])
           : [];
         return Response.json({
-          ok: true,
+          ok: true, session_id: 'second', managed_agent_id: 'writer',
           continue_goal: continueGoal,
           reply_route: replyRoutes[0] ?? null,
           reply_routes: replyRoutes,
@@ -1222,7 +1229,7 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
     if (url.includes('/api/chat/sessions/sess-two/native-turn') && method === 'POST') {
       secondContinuePosts += 1;
       return new Response(JSON.stringify({
-        ok: true,
+        ok: true, session_id: 'sess-two', managed_agent_id: 'writer',
         continue_goal: true,
         reply_routes: [],
       }), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -1231,7 +1238,7 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
       const sid = url.includes('sess-two') ? 'sess-two' : 'sess-one';
       return new Response(JSON.stringify({
         ok: true,
-        session_id: sid,
+        session_id: sid, managed_agent_id: 'writer',
         available: true,
         continue_goal: false,
         reply_routes: [],
@@ -1314,7 +1321,7 @@ test('managed continuation stays on the selected host during a compatibility ret
     paths.push(String(input));
     setLoopxHostId(null);
     return paths.length === 1 ? Response.json({}, { status: 409 })
-      : Response.json({ ok: true, continue_goal: true, reply_route: 'updates' });
+      : Response.json({ ok: true, session_id: 'second', managed_agent_id: 'writer', continue_goal: true, reply_route: 'updates' });
   });
   await configureManagedContinuation(target, undefined, signal, { continueGoal: true, replyRoutes: ['updates', 'reports'] });
   assert.deepEqual(paths, Array(2).fill('/api/hosts/studio/proxy/loopx/api/chat/sessions/second/native-turn'));
@@ -1353,11 +1360,11 @@ for (const launch of ['continue', 'once', 'rejected']) test(
 
   const newSession = {
     ...session,
-    session_id: 'managed-bench-pi-1',
+    session_id: 'managed-bench-pi-1', status: 'ready', updated_at: 'created',
     managed_agent_id: 'bench-pi',
     channel_id: 'agent.bench-pi',
-    agent_id: 'agy-cli',
-    executor_endpoint_id: 'agy-cli',
+    agent_id: 'codex',
+    executor_endpoint_id: 'codex',
     transcript_revision: 'rev-bp-1',
   };
 
@@ -1378,18 +1385,23 @@ for (const launch of ['continue', 'once', 'rejected']) test(
         }, { status: 201 });
       }
       if (url === '/api/loopx/api/chat/sessions') {
-        return Response.json({ ok: true, session: newSession }, { status: 201 });
+        return Response.json({ ok: true, resumed: false, session: newSession }, { status: 201 });
       }
       if (url === '/api/loopx/api/chat/sessions/managed-bench-pi-1/native-turn') {
         if ('continue_goal' in body) {
           if (launch === 'rejected') return Response.json({ error: 'Cannot arm this session' }, { status: 409 });
-          return Response.json({ ok: true, continue_goal: body.continue_goal, reply_routes: [] });
+          return Response.json({ ok: true, session_id: 'managed-bench-pi-1', managed_agent_id: 'bench-pi', continue_goal: body.continue_goal, reply_routes: [] });
         }
         return Response.json({
           ok: true,
           session_id: 'managed-bench-pi-1',
           created: true,
-          turn: { turn_id: 'turn-bp-1', session_id: 'managed-bench-pi-1', status: 'running' },
+          turn: { turn_id: 'turn-bp-1', session_id: 'managed-bench-pi-1', status: 'running',
+            client_turn_id: 'managed.' + body.operation_id, origin: 'native_loopx', loopx_execution: true,
+            loopx_request: { operation: 'native_turn', todo_id: null, actor: {
+              goal_id: 'goal', goal_instance_id: 'lifetime', agent_id: 'bench-pi', session_id: 'managed-bench-pi-1',
+            } },
+          },
         }, { status: 202 });
       }
     }
@@ -1416,7 +1428,7 @@ for (const launch of ['continue', 'once', 'rejected']) test(
       return Response.json({ ok: true, session_id: 'managed-bench-pi-1', goal_id: 'goal', managed_agent_id: 'bench-pi', goal_instance_id: 'lifetime', observation: null });
     }
     if (url.includes('/native-turn?')) {
-      return Response.json({ ok: true, session_id: 'managed-bench-pi-1', managed_agent_id: 'bench-pi', available: true, continue_goal: false, reply_routes: [] });
+      return Response.json({ ok: true, session_id: 'managed-bench-pi-1', managed_agent_id: 'bench-pi', available: true, continue_goal: launch === 'continue', reply_routes: [] });
     }
     if (url.includes('/api/loopx/api/chat/sessions/managed-bench-pi-1')) {
       return Response.json({
@@ -1426,7 +1438,10 @@ for (const launch of ['continue', 'once', 'rejected']) test(
       });
     }
     if (url.includes('managed_agent_id=bench-pi')) {
-      return Response.json({ ...directory, managed_agent_id: 'bench-pi', sessions: [newSession] });
+      return Response.json({ ...directory, managed_agent_id: 'bench-pi',
+        sessions: posts.some(p => p.url.endsWith('/sessions')) ? [{
+          ...newSession, continue_goal: launch === 'continue' && posts.some(p => p.url.endsWith('/native-turn')),
+        }] : [] });
     }
     return Response.json({ ...directory, sessions: [] });
   });
@@ -1470,14 +1485,14 @@ for (const launch of ['continue', 'once', 'rejected']) test(
     assert.deepEqual(posts.map(p => p.url), [
       '/api/loopx/api/chat/goals/agents',
       '/api/loopx/api/chat/sessions',
-      ...(launch === 'rejected' ? ['/api/loopx/api/chat/sessions/managed-bench-pi-1/native-turn'] : []),
       '/api/loopx/api/chat/sessions/managed-bench-pi-1/native-turn',
     ]);
     assert.deepEqual(posts[0]!.body, { goal_id: 'goal', agent_id: 'bench-pi', require_new: true });
     assert.equal(posts[1]!.body.managed_agent_id, 'bench-pi');
-    if (launch !== 'once') assert.deepEqual(posts[2]!.body, { agent_id: 'bench-pi', continue_goal: true });
-    assert.equal('operation_id' in posts.at(-1)!.body, launch !== 'continue');
-    assert.equal(JSON.stringify(ui.toJSON()).includes('Cannot arm this session'), launch === 'rejected');
+    assert.deepEqual(posts[1]!.body.if_no_managed_session, { goal_instance_id: 'lifetime', subscription_slot: null });
+    if (launch !== 'once') assert.deepEqual(posts[2]!.body, { agent_id: 'bench-pi', continue_goal: true, if_session_updated_at: 'created' });
+    assert.equal('operation_id' in posts.at(-1)!.body, launch === 'once');
+    assert.equal(JSON.stringify(ui.toJSON()).includes(tr('loopx.original.launchChanged')), launch === 'rejected');
     assert.equal(posts[1]!.body.agent_id, 'codex');
 
     const rendered = JSON.stringify(ui.toJSON());

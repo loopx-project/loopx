@@ -2754,7 +2754,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       // in the composer are the submission: the Goal is created at once. An agent the core does not take is changed in the
       // dialog, so it opens for that.
       if (!id && draftMain && !draftTeam) {
-        if (goalCap && !goalCap.available) {
+        // A native executor without an enforced sandbox requires an explicit
+        // choice in the review dialog. Never include it in one-click defaults.
+        if (goalCap && (!goalCap.available || (ownerView && canContinueLaunch(goalCap.reviewedLaunch,
+          draftGoalLevel, !!(images.length || videos.length), text)))) {
           return await new Promise<void>((resolve, reject) => setPendingGoal({ text, images: images.map(image => ({ data: image.data, mimeType: image.mimeType })), videos, onCreated: created, resolve, reject }));
         }
         return await createGoalNow(text, images, videos, created);

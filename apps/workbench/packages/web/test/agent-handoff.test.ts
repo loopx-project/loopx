@@ -31,7 +31,7 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
     if (path.endsWith('/native-turn') && init.method === 'POST') {
       rechecks.push(JSON.parse(String(init.body)));
-      return Response.json({ ok: true, continue_goal: true, reply_routes: ['group_a', 'group_b'] });
+      return Response.json({ ok: true, session_id: 'received', managed_agent_id: 'editor', continue_goal: true, reply_routes: ['group_a', 'group_b'] });
     }
     assert.equal(init.method ?? 'GET', 'GET');
     reads.push(path);
@@ -210,7 +210,7 @@ test('the managed reader keeps the receiver status and its actions together outs
     if (init.method === 'POST') {
       assert.equal(path, '/api/loopx/api/chat/sessions/received/native-turn');
       enabled = JSON.parse(String(init.body)).continue_goal;
-      return Response.json({ ok: true, continue_goal: enabled });
+      return Response.json({ ok: true, session_id: 'received', managed_agent_id: 'editor', continue_goal: enabled });
     }
     assert.equal(init.method ?? 'GET', 'GET');
     if (path === '/api/loopx/agent-handoff/external') return Response.json({

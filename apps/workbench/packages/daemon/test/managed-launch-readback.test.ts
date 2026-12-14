@@ -27,6 +27,7 @@ for (const scenario of ['pause', 'conflict', 'pending', 'lost', 'lost-drift', 'd
       if (url.pathname === '/api/chat/sessions') {
         if (!body) return ok({ schema_version: 'loopx_chat_session_list_v1', ...address, goal_id: source.goalId,
           goal_instance_id: source.goalInstanceId, sessions: [] });
+        assert.deepEqual(body.if_no_managed_session, { goal_instance_id: source.goalInstanceId, subscription_slot: null });
         const created = { ...session, updated_at: scenario === 'missing-creation' ? undefined : session.updated_at };
         if (scenario.endsWith('early-pause')) session.updated_at = '2026-01-01T00:00:00.000002Z';
         return ok({ schema_version: 'loopx_chat_session_v1', ...address, session: created, resumed: false,
@@ -63,5 +64,49 @@ for (const scenario of ['pause', 'conflict', 'pending', 'lost', 'lost-drift', 'd
     const blocked = scenario === 'missing-creation' || scenario.endsWith('pause') || scenario === 'pending' || scenario === 'missing-stamp';
     assert.deepEqual(writes, blocked ? [] : [{ agent_id: source.agentId, continue_goal: true,
       ...(!legacy && { if_session_updated_at: stamp }) }]);
+  });
+}
+
+for (const scenario of ['unsupported', 'conflict', 'member', 'instance', 'host', 'envelope', 'model', 'slot', 'default-change']) {
+  test('conditional managed creation stops before wake: ' + scenario, async ctx => {
+    const session = {
+      session_id: sessionId, goal_id: source.goalId, managed_agent_id: source.agentId, goal_instance_id: source.goalInstanceId,
+      agent_id: 'codex', executor_endpoint_id: 'codex', session_mode: 'managed_runtime', channel_id: 'agent.writer',
+      agent_model_id: 'large', agent_reasoning_effort: 'high', subscription_slot: 'approved',
+      status: 'ready', active_turn_id: null, updated_at: stamp,
+    };
+    const calls: string[] = [], opened: string[] = [];
+    const ok = (data: object) => Response.json({ ok: true, ...data });
+    ctx.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
+      calls.push(init.method + ' ' + url.pathname);
+      if (url.pathname !== '/api/chat/sessions') {
+        return ok({ schema_version: 'loopx_chat_store_v1', session: { ...session, agent_model_id: 'different' }, messages: [] });
+      }
+      if (!init.body) return ok({ schema_version: 'loopx_chat_session_list_v1', goal_id: source.goalId,
+        managed_agent_id: source.agentId, goal_instance_id: source.goalInstanceId, sessions: [] });
+      const body = JSON.parse(String(init.body));
+      assert.equal(body.subscription_slot, 'approved');
+      assert.deepEqual(body.if_no_managed_session, { goal_instance_id: source.goalInstanceId });
+      if (scenario === 'unsupported' || scenario === 'conflict') {
+        return Response.json({ ok: false }, { status: scenario === 'unsupported' ? 400 : 409 });
+      }
+      const created = { ...session };
+      if (scenario === 'member') created.managed_agent_id = 'reader';
+      if (scenario === 'instance') created.goal_instance_id = 'previous';
+      if (scenario === 'host') created.executor_endpoint_id = 'another';
+      if (scenario === 'model') created.agent_model_id = 'small';
+      if (scenario === 'slot') created.subscription_slot = 'other';
+      return ok({ schema_version: 'loopx_chat_session_v1', session_id: sessionId, resumed: false, session: created,
+        goal_id: source.goalId, agent_id: 'codex', agent_model_id: scenario === 'envelope' ? 'other' : created.agent_model_id });
+    });
+    const drift = scenario === 'default-change';
+    const target = { source, subscriptionSlot: 'approved', ...(drift ? {} : { model: 'large' }) };
+    await assert.rejects(new ManagedSessions(new URL('http://localhost')).start(target, id => opened.push(id)),
+      error => scenario === 'unsupported' || scenario === 'conflict'
+        ? error instanceof CoreError && error.status === (scenario === 'unsupported' ? 400 : 409)
+        : error instanceof HttpError && error.status === 409);
+    assert.deepEqual(opened, drift ? [sessionId] : []);
+    assert.deepEqual(calls, ['GET /api/chat/sessions', 'POST /api/chat/sessions',
+      ...(drift ? ['GET /api/chat/sessions/' + sessionId] : [])]);
   });
 }
