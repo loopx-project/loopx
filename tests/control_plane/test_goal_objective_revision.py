@@ -8,7 +8,7 @@ import pytest
 
 from test_goal_acceptance_cli import acceptance_goal as acceptance_goal
 from test_goal_acceptance_prepared_action import conversation_check as conversation_check
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService
 
 
@@ -385,7 +385,7 @@ def test_objective_preview_replays_an_accepted_cli_operation_in_chat(acceptance_
 
 
 def test_first_concurrent_preparations_share_one_pending_review(acceptance_goal, monkeypatch):
-    from loopx import chat_action_store
+    from loopx.control_plane.collaboration import action_store as chat_action_store
     from loopx.control_plane.goals.goal_objective_actions import prepare_objective_revision
 
     project, _, _, _ = acceptance_goal

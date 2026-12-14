@@ -136,8 +136,8 @@ def read():
     return pending_operation_handoffs(root, "synthetic-goal", "synthetic-agent", cursor_scope="synthetic-scope")
 
 assert read() == expected
-assert "loopx.chat_action_store" not in sys.modules
-from loopx.chat_action_store import ChatActionStore
+assert "loopx.control_plane.collaboration.action_store" not in sys.modules
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 store = ChatActionStore(root / "chat" / "actions").path
 before = store.read_bytes()
 assert read() == expected and store.read_bytes() == before

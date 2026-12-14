@@ -7,7 +7,7 @@ import runpy
 import signal
 import sys
 
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.chat.actions import ChatActionService, goal_workspace_ref
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler

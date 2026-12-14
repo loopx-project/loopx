@@ -14,7 +14,7 @@ from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_
 from loopx.capabilities.native_chat import steward_monitor, steward_monitor_scope
 from loopx.chat import apply_todo_review_preview, build_todo_review_preview, todo_action_create, todo_creation
 from loopx.chat.todo_source import ChatTodoSourceChanged
-from loopx.chat_action_store import ActionConflictError, ChatActionStore
+from loopx.control_plane.collaboration.action_store import ActionConflictError, ChatActionStore
 from loopx.chat.actions import ChatActionService
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.todos import provider_create

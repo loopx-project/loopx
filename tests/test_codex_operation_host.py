@@ -558,7 +558,7 @@ def test_resume_retains_checkpoint_source_and_fresh_native_identity_does_not(
 def test_start_receipt_failure_aborts_before_operation_tool_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from loopx.chat_action_store import ChatActionStore
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
     store, claimed, request, options = _claimed_native_fixture(tmp_path)
     before = store.path.read_bytes()
     calls = []

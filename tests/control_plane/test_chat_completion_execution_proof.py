@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService
 from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
 from loopx.control_plane.todos import provider_terminal_lifecycle

@@ -5,7 +5,7 @@ from typing import Any
 
 from ..agent_registry import load_goal_from_registry
 from ..boundary_authority import build_checkpointed_boundary_authority_entry
-from ..chat_action_store import ActionConflictError
+from ..control_plane.collaboration.action_store import ActionConflictError
 from ..configure_goal import configure_goal
 from ..control_plane.runtime.time import now_utc
 

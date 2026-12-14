@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from loopx import chat_action_store, domain_state
+from loopx import domain_state
+from loopx.control_plane.collaboration import action_store as chat_action_store
 from loopx.chat import actions as chat_actions
 from loopx.chat import action_normalization
 from loopx.capabilities.benchmark_toolkit import integrity
@@ -109,7 +110,7 @@ SHAPE_CONSUMERS = {
     ),
     OPAQUE_SHAPE: (
         "loopx/chat/actions.py",
-        "loopx/chat_action_store.py",
+        "loopx/control_plane/collaboration/action_store.py",
         "loopx/control_plane/goals/goal_ref_validation.py",
         "loopx/control_plane/goals/botmux_runtime.py",
     ),

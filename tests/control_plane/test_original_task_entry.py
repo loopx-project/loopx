@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from test_new_goal_storage_defaults import environment as environment
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService
 from loopx.chat_runtime import ChatRuntimeController
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler

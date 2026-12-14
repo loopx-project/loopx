@@ -250,7 +250,7 @@ class _GoalSessionCheckPreparation:
         from .loopx_mode import TOOL
         if tool != TOOL["name"]:
             return self.read(tool, arguments)
-        from ..chat_action_store import ActionConflictError
+        from ..control_plane.collaboration.action_store import ActionConflictError
         from ..control_plane.goals.acceptance_actions import prepare_acceptance_check
         try:
             self._current()

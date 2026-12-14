@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ...chat_action_store import (
+from ..collaboration.action_store import (
     ActionConflictError,
     ChatActionStore,
     normalize_idempotency_key,

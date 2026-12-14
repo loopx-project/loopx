@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ...chat_action_store import ChatActionStore
+from .action_store import ChatActionStore
 from ..turn_driver.codex_cli import load_codex_cli_session
 from ..turn_driver.host_binding import managed_executor_binding_from_host_args, turn_host_arg_option
 from ..turn_driver.execution_profile import managed_execution_profile

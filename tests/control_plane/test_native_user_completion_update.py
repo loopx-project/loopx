@@ -217,7 +217,7 @@ def test_packaged_chat_reports_concurrent_completion_without_failing_original(
     from concurrent.futures import ThreadPoolExecutor
     from http.client import HTTPConnection
     from threading import Thread
-    from loopx.chat_action_store import ChatActionStore
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
     from loopx.chat.actions import ChatActionService
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 
@@ -342,7 +342,7 @@ def test_reviewed_chat_completion_recovers_projection(
     tmp_path: Path, provider: str, monkeypatch: pytest.MonkeyPatch,
     failure_boundary: str, host_fallback: bool,
 ) -> None:
-    from loopx.chat_action_store import ChatActionStore
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
     from loopx.chat.actions import ChatActionService
     from loopx.control_plane.todos import provider_projection
 
@@ -386,7 +386,7 @@ def test_reviewed_chat_completion_recovers_projection(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_chat_user_validation_failure_never_creates_success_receipt(tmp_path: Path, provider: str) -> None:
-    from loopx.chat_action_store import ChatActionStore
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
     from loopx.chat.actions import ChatActionService
 
     registry, _state, todo_id = fixture(tmp_path, provider, validation=validation_command("raise SystemExit(1)"))
@@ -409,7 +409,7 @@ def test_packaged_chat_http_user_completion(
 ) -> None:
     from http.client import HTTPConnection
     from threading import Thread
-    from loopx.chat_action_store import ChatActionStore
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
     from loopx.chat.actions import ChatActionService
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 

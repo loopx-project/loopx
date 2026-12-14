@@ -80,7 +80,7 @@ from .coordination import PROJECT_CONTEXT_VERSION
 
 if TYPE_CHECKING:
     from ..attached_session import ManagedSessionGoalCommit
-    from ..chat_action_store import ChatActionStore
+    from ..control_plane.collaboration.action_store import ChatActionStore
     from ..chat_runtime import AttachmentPayload, ChatRuntimeAdapter, ChatRuntimeController, _TurnEventBuffer
     from ..chat_store import ChatSessionStore
 

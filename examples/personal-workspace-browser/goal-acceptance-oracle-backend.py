@@ -8,7 +8,7 @@ from threading import Event
 from types import SimpleNamespace
 
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService
 from loopx.chat.loopx_mode import TOOL
 from loopx.chat_runtime import ChatRuntimeController

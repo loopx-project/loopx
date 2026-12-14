@@ -19,7 +19,7 @@ from loopx.chat.coordination import prepare_turn_context, check_preparation_tool
 from loopx.chat.agent import CodexChatAgentSession
 from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
 from loopx.chat_store import ChatSessionStore
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService
 from loopx.control_plane.collaboration import conversation_scope
 from loopx.control_plane.goals.acceptance import refine_goal_outcome

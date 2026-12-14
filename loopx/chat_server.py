@@ -35,7 +35,7 @@ from .chat.attachments import (
     validate_chat_turn_envelope,
 )
 from .chat.actions import ChatActionService, ProtectedActionGate, goal_workspace_labels, goal_workspace_ref
-from .chat_action_store import ACTION_KINDS, ActionConflictError, ChatActionStore
+from .control_plane.collaboration.action_store import ACTION_KINDS, ActionConflictError, ChatActionStore
 from .control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournalRouteConflict
 from .chat.goal_subagent_api import (
     GoalSubagentConfigurationRequestMixin,

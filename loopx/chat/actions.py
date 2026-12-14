@@ -19,7 +19,7 @@ from ..control_plane.projects.identity import GoalCreationConflictError
 from ..control_plane.coordination.new_goal_storage_transport import initialize_goal_storage_target
 from . import build_todo_review_preview
 from .action_normalization import ChatActionNormalizationMixin
-from ..chat_action_store import (
+from ..control_plane.collaboration.action_store import (
     ACTION_KINDS as SUPPORTED_ACTION_KINDS,
     ActionConflictError,
     ChatActionStore,

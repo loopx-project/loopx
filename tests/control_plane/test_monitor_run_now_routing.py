@@ -1746,7 +1746,7 @@ def test_http_run_now_scoped_compensation_for_file_and_sqlite(
     from threading import Thread
 
     from canonical_authority_fixture import isolate_sqlite_runtime
-    from loopx.chat_action_store import ChatActionStore
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
     from loopx.chat.actions import ChatActionService
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
     from loopx.chat_store import ChatSessionStore

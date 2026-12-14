@@ -746,10 +746,12 @@ changes no current default.
 ## 9. Validation and acceptance
 
 **M1 Chat actions.** Workspace owns the internal action service at
-`loopx.chat.actions`. Core retains the receipt store at `loopx.chat_action_store`.
+`loopx.chat.actions`. Core Inbox and Workspace share the receipt store at `loopx.control_plane.collaboration.action_store`.
 The public `loopx.chat` entry stays in place. Repository callers moved together
-and the former internal `loopx.chat_actions` path has no shim. Moving the action, manager and agent modules
-reduces the top-level Python module budget from 110 to 107. The action lifecycle smoke checks
+and the old internal paths have no shims. The store now sits beside its operation and
+review-card helpers, so Core packaging needs no exception for a Chat module.
+Moving these modules and the manager and agent sessions lowers the top-level
+Python module budget from 110 to 106. The action lifecycle smoke checks
 confirmation, rejection, durable readback and replay through the HTTP boundary.
 
 **M1 chat agent.** Workspace owns `loopx.chat.agent` and its session implementation.

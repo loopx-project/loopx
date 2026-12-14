@@ -16,7 +16,7 @@ from tests.control_plane.canonical_authority_fixture import (
     managed_module_sqlite_runtime,
 )
 from loopx.chat.actions import ChatActionService
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.control_plane.work_items.governed_transition_proposal import (
     GovernedTransitionSettlementPhase, settle_governed_transition_proposals,
 )
@@ -242,7 +242,7 @@ def test_dead_caller_cannot_release_native_source_claims(canonical_team, tmp_pat
 import json, os, subprocess, sys, time
 from pathlib import Path
 from loopx.chat.actions import ChatActionService
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.control_plane.work_items import team_plan_adapter
 registry, runtime, proposal, barrier, provider, probe = sys.argv[1:]
 barrier = Path(barrier)
@@ -487,7 +487,7 @@ import json, sys
 from pathlib import Path
 import loopx
 from loopx.chat.actions import ChatActionService
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.control_plane.work_items import team_plan_adapter
 from loopx.control_plane.todos import provider_projection
 request = json.loads(sys.argv[1])

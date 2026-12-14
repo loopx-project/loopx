@@ -73,7 +73,10 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert "loopx/chat_manager_context.py" not in workspace_zip.namelist()
         assert "loopx/chat_manager_context.py" not in core_zip.namelist()
         assert "loopx/chat_store.py" not in core_zip.namelist()
-        assert "loopx/chat_action_store.py" in core_zip.namelist()
+        receipt_store = "loopx/control_plane/collaboration/action_store.py"
+        assert receipt_store in core_zip.namelist()
+        assert receipt_store not in workspace_zip.namelist()
+        assert "loopx/chat_action_store.py" not in set(core_zip.namelist()) | set(workspace_zip.namelist())
         assert "loopx/dashboard_launcher.py" in workspace_zip.namelist()
         assert {
             "loopx/capabilities/native_chat/managed_inbox_read.py",
@@ -100,7 +103,7 @@ def test_core_requests_and_returns_peer_work_without_workspace(core_python, task
     route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     source = "source-fixture"
     # Core must still read the typed store left by a previously installed Workspace.
-    from loopx.chat_action_store import ChatActionStore
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
 
     actions = ChatActionStore(runtime / "chat" / "actions").path
     original_actions = actions.read_bytes()

@@ -56,7 +56,7 @@ def main():
         from loopx.capabilities.manager_context.roundtrip import drain, report
         from loopx.capabilities.native_chat.transports import install_conversation_transports
         from loopx.chat_runtime import ChatRuntimeController
-        from loopx.chat_action_store import ChatActionStore
+        from loopx.control_plane.collaboration.action_store import ChatActionStore
         from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
         from loopx.chat_store import ChatSessionStore
         from loopx.cli import main as cli

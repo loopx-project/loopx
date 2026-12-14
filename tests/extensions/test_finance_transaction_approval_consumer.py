@@ -10,7 +10,7 @@ import sys
 import pytest
 
 from loopx.chat import action_normalization
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService
 from loopx.extensions.lark.goal_channel_operation import (
     build_goal_channel_operation_card,

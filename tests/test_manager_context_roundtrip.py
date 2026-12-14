@@ -31,7 +31,7 @@ from loopx.capabilities.manager_context.roundtrip import (
     report,
     reply_status,
 )
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat_store import ChatSessionStore
 from loopx.control_plane.collaboration import conversation_scope
 

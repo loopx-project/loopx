@@ -9,7 +9,7 @@ from typing import Any
 
 from ..agent_registry import registered_agent_ids_for_goal
 from ..chat import todo_create_was_duplicate
-from ..chat_action_store import action_checkpoint_steps, is_todo_create_recovery
+from ..control_plane.collaboration.action_store import action_checkpoint_steps, is_todo_create_recovery
 from ..control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityUnavailable,
     check_canonical_todo_commit_current,

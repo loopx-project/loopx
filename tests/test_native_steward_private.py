@@ -12,7 +12,7 @@ import sys
 import pytest
 
 from test_lark_private_conversations import connect
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService, ProtectedActionGate
 from loopx.chat.manager_context import collect_manager_turn_context, manager_turn_context
 from loopx.chat_runtime import ChatRuntimeController

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..chat import redact_local_paths
-from ..chat_action_store import ChatActionStore
+from ..control_plane.collaboration.action_store import ChatActionStore
 from ..control_plane.goals.configure_goal_service import (
     _locked_goal_projection,
     _resolve_authoritative_source_registry,

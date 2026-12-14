@@ -985,7 +985,7 @@ class ChatLoopXMode:
                         or not isinstance(arguments["document"], dict)):
                     raise ValueError("prepare_check requires only a stable operation_id and document")
                 from ..control_plane.goals.acceptance_actions import prepare_acceptance_check
-                from ..chat_action_store import ActionConflictError
+                from ..control_plane.collaboration.action_store import ActionConflictError
 
                 try:
                     result = prepare_acceptance_check(

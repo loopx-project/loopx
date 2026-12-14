@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from ...agent_registry import load_goal_from_registry
-from ...chat_action_store import ChatActionStore, normalize_idempotency_key
+from ..collaboration.action_store import ChatActionStore, normalize_idempotency_key
 from ...file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
 from .acceptance import (
     GoalAcceptanceRoute,

@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService, ProtectedActionGate
 
 

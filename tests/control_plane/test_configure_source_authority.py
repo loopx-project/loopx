@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from loopx import global_registry
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService
 from loopx.configuration_transaction import goal_capability_configuration_revision
 from loopx.configure_goal import configure_goal

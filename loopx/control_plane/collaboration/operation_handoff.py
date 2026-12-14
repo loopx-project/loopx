@@ -20,14 +20,14 @@ from .goal_instance_scope import (
 )
 
 if TYPE_CHECKING:
-    from ...chat_action_store import ChatActionStore
+    from .action_store import ChatActionStore
 
 
 def _store(runtime_root: Path) -> ChatActionStore:
     root = runtime_root / "chat" / "actions"
     if not (root / "actions.json").is_file():
         raise ValueError("canonical operation store is unavailable")
-    from ...chat_action_store import ChatActionStore
+    from .action_store import ChatActionStore
 
     return ChatActionStore(root)
 
@@ -190,7 +190,7 @@ def agent_operation_action(
     real producer/verifier pair is integrated.
     """
     store = _store(runtime_root)
-    from ...chat_action_store import ActionConflictError
+    from .action_store import ActionConflictError
 
     proposal = store.load(proposal_id)
     if proposal is None:

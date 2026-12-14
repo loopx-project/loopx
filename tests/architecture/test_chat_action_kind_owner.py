@@ -1,6 +1,6 @@
 """The Chat action-kind vocabulary has one owner, so a new kind cannot land twice.
 
-``loopx/chat_action_store.py`` decides which action kinds a proposal may be stored
+``loopx/control_plane/collaboration/action_store.py`` decides which action kinds a proposal may be stored
 for, and ``loopx/chat_server.py`` publishes that same set to hosts.
 ``loopx/chat/actions.py`` kept a byte-identical copy under a different name and
 gated dispatch on it, so a kind added to one side stayed invisible to the other
@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from loopx import chat_action_store
+from loopx.control_plane.collaboration import action_store as chat_action_store
 from loopx.chat import actions as chat_actions
 from tests.architecture._repo_ast_cache import (
     iter_python_sources,
@@ -29,7 +29,7 @@ from tests.architecture._repo_ast_cache import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-OWNER_PATH = "loopx/chat_action_store.py"
+OWNER_PATH = "loopx/control_plane/collaboration/action_store.py"
 OWNER_NAME = "ACTION_KINDS"
 KIND_VALUE = frozenset(
     {

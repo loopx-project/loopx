@@ -19,7 +19,7 @@ from legacy_dashboard_paths import legacy_dashboard_dir
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from loopx.capabilities.explore.result_log import validate_explore_result_event
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService
 from loopx.chat_runtime import ChatRuntimeController
 from loopx.chat_server import (

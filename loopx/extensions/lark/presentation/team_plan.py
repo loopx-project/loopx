@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 import html
 from typing import Any
 
-from ....chat_action_store import ActionConflictError
+from ....control_plane.collaboration.action_store import ActionConflictError
 from ....control_plane.effect_runtime import effect_runtime_result
 
 

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from loopx.chat.actions import ChatActionService
-from loopx.chat_action_store import ActionConflictError, ChatActionStore
+from loopx.control_plane.collaboration.action_store import ActionConflictError, ChatActionStore
 from loopx.control_plane.goals import acceptance_actions
 from loopx.control_plane.testing.canary_harness import run_json_cli_result
 from test_goal_acceptance_cli import acceptance_goal as acceptance_goal
