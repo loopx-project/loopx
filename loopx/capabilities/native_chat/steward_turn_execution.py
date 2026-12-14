@@ -821,7 +821,8 @@ def execute_steward_turn(
             try:
                 prompt += managed_inbox_read(actor=actor, authority=authority, registry_path=registry_path,
                                              runtime_root=runtime_root, workspace=Path(str(admitted["workspace_path"])),
-                                             receiver=receiver)
+                                             receiver=receiver, work_turn_key=(native_request.get("turn_key")
+                                                 if managed_todo_execution and not observation_only else None))
             except (OSError, RuntimeError, ValueError):
                 # A read may already have recorded delivery. Don't retry an uncertain receipt.
                 note = "The required Inbox read is incomplete. Check the original receipts before retrying this Turn."
@@ -994,7 +995,7 @@ def execute_steward_turn(
         if write_authorized_undeclared and built.get("result_kind") == "validated_completion":
             return as_dict(build_result(native_request, None,
                 fallback_reason="Undeclared tasks cannot settle validated_completion without independent completion validation."))
-        if receiver is not None and receiver.items:
+        if receiver is not None and (receiver.items or receiver.peer_returns):
             key = str(built["turn_key"])
             receiver.propose(str(response.get("message") or ""), key)
             receivers[key] = receiver

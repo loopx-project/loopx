@@ -455,6 +455,23 @@ or an uncertain write, reconcile the original receipts at the next full read.
 原回执仍为最新才追加更新，最终结论省略 `remaining_work`。排队和送达分别核验，
 中断或写入不确定时按原记录恢复。
 
+When a managed Codex worker receives a peer conclusion on a selected Todo,
+it can include a disposition in the same four private `inbox_actions`.
+Check the full result against the request and the underlying evidence. Return
+exactly `request_id`, `result_key` (use `conclusion` if omitted), `read_token`
+from that result, and `disposition` (`accepted`, `deferred` or `rejected`).
+Keep the read token out of summaries and evidence. The host records a choice
+only after matching progress or completion commits. Deferred or unreviewed
+results remain pending. Replans, waits, failed writes and replay cannot
+acknowledge a peer result. Acknowledging it leaves task acceptance unchanged.
+
+托管 Codex 成员在执行选中的 Todo 时，可以用同一组 `inbox_actions` 处理同伴回报，
+每轮总计最多四项。先对照原请求和实际证据核验完整结果，再在私有回答里填写
+`request_id`、`result_key`（缺省时填 `conclusion`）、该结果的 `read_token` 和
+`disposition`（`accepted`、`deferred` 或 `rejected`）。摘要和证据里不要写读取凭据。
+宿主只在对应工作的进展或完成记录提交后写回。延期与未评估的结果下轮仍可见。
+复盘、等待、写入失败或重放都不能确认同伴回报。确认回报不会改变任务验收状态。
+
 The progressive quota hook's required command requests the Inbox Markdown view.
 When every item on a page has the same `instruction`, `next_action` or
 `receiver_followthrough`, apply that exact field from `shared_item_guidance`

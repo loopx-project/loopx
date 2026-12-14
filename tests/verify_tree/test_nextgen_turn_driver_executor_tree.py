@@ -1801,9 +1801,30 @@ for line in sys.stdin:
             outcome = {"result_kind": "wait", "classification": "observation",
                        "summary": "Reviewed the workspace.", "next_action": "Await review."}
         incoming = Path(__file__).with_suffix(".request")
+        expected = incoming.with_suffix(".return")
+        if expected.exists():
+            import hashlib
+            import shlex
+
+            message, = [x["text"] for x in params["input"] if "# Manager Inbox" in x.get("text", "")]
+            packet = json.loads(message.split("# Manager Inbox", 1)[1].split("\n```json\n")[1].split("\n```")[0])
+            if packet.get("read_complete") is False:
+                command = shlex.split(packet["command"])
+                if "--reference-file" in command:
+                    reference = Path(command[command.index("--reference-file") + 1])
+                    path = Path(json.loads(reference.read_text())["path"])
+                else:
+                    path = Path(command[command.index("--capture-file") + 1])
+                source = path.read_bytes()
+                assert hashlib.sha256(source).hexdigest() == packet["sha256"]
+                packet = json.loads(source)
+            pages = packet.get("pages", [packet])
+            received, = [r for page in pages for r in page.get("peer_returns", {}).get("items", [])]
+            assert received["request_id"] == expected.read_text()
+            assert received["text"] == "The original introduction needs the checked line."
         if incoming.exists():
             rid = incoming.read_text()
-            prompt = json.dumps(params["input"])
+            prompt = json.dumps(packet if expected.exists() else params["input"])
             assert rid in prompt and "Return the introduction check" in prompt
             if policy.get("type") == "readOnly":
                 assert "Check the follow-up." in prompt and "latest_result_key" in prompt
@@ -1816,6 +1837,9 @@ for line in sys.stdin:
                 if incoming.with_suffix(".partial").exists():
                     action["remaining_work"] = {"summary": "Check the follow-up.", "resume_when": "At review."}
                 outcome["inbox_actions"] = [action]
+        if expected.exists():
+            outcome["inbox_actions"].append({"request_id": received["request_id"], "result_key": "conclusion",
+                "read_token": received["read_token"], "disposition": "accepted"})
         response = "<loopx-review-json>" + json.dumps({"schema_version": "loopx_chat_agent_response_v0",
             "message": json.dumps(outcome), "proposals": [], "gate": None}) + "</loopx-review-json>"
         send(method="item/agentMessage/delta", params={"threadId": thread, "turnId": key, "delta": response})
@@ -1927,6 +1951,22 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             )
             assert code == 0 and receipt["ok"], receipt
             trace.with_suffix(".request").write_text(receipt["request_id"])
+        if scope in ("repository", "dirty"):
+            code, asked, _ = _run_json(
+                *base, "manager-inbox", "request", "--goal-id", goal_id, "--agent-id", owner,
+                "--peer-agent-id", "peer", "--operation-id", "independent", "--brief-file", str(brief),
+                cwd=project, home_dir=home,
+            )
+            assert code == 0 and asked["ok"], asked
+            trace.with_suffix(".return").write_text(asked["request_id"])
+            address = ("--goal-id", goal_id, "--agent-id", "peer", "--request-id", asked["request_id"])
+            for action, args in [
+                ("acknowledge", ["--decision", "adopt", "--reason", "Check the source."]),
+                ("report", ["--reply-text", "The original introduction needs the checked line."]),
+            ]:
+                code, replied, _ = _run_json(*base, "manager-inbox", action, *address, *args,
+                                             cwd=project, home_dir=home)
+                assert code == 0 and replied["ok"], replied
         body = {"agent_id": owner, "operation_id": "introduction", "todo_id": todo["todo_id"]}
         launched = request(route, body)
         assert launched["created"]
@@ -1981,6 +2021,7 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
                     assert returned["items"][0]["remaining_work"]["summary"] == "Check the follow-up."
                 assert result["receiver_followthrough"] == {
                     "decisions": 1, "linked": 1, "queued": 1, "unconfirmed": 0,
+                    **({"consumed": 1} if scope == "repository" else {}),
                 }
             else:
                 assert returns == [] and "receiver_followthrough" not in result
@@ -1992,6 +2033,13 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
                 item, = original["items"]
                 assert item["inbox_state"] == "pending" and not item.get("recorded_decision")
             assert "The current check covers the request." not in json.dumps(turn["response"])
+        if scope in ("repository", "dirty"):
+            assert "read_token" not in json.dumps(turn["response"])
+            code, check, _ = _run_json(*base, "manager-inbox", "read", "--goal-id", goal_id,
+                                        "--agent-id", owner, cwd=project, home_dir=home)
+            assert code == 0 and check["ok"], check
+            pending = [r["request_id"] for r in check.get("peer_returns", {}).get("items", [])]
+            assert pending == ([asked["request_id"]] if scope == "dirty" else [])
 
         if scope == "replan":
             code, successor, _ = _run_json(

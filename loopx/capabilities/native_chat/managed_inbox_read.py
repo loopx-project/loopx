@@ -70,6 +70,8 @@ class ManagedInbox:
 
     def __init__(self) -> None:
         self.items: dict[str, dict[str, Any]] = {}
+        self.peer_returns: list[dict[str, Any]] = []
+        self.work_turn_key: str | None = None
         self.todo: str | None = None
         self.turn_key: str | None = None
         self.actions: object = None
@@ -99,10 +101,37 @@ class ManagedInbox:
                     conflicts.add(rid)
         for rid in conflicts:
             self.items.pop(rid, None)
-        if not self.items:
-            return ""
         todo = identity.get("todo_id")
         self.todo = todo if isinstance(todo, str) and todo else None
+        if self.work_turn_key and self.todo:
+            # Operation pages may repeat peer offers. A conflicting read
+            # disqualifies only that version, even if a later page repeats it.
+            offers: dict[tuple[str, str], str | None] = {}
+            for page in pages:
+                for result in as_mapping(page.get("peer_returns")).get("items", []):
+                    if not isinstance(result, dict) or not result.get("text"):
+                        continue
+                    key = result.get("request_id"), result.get("result_key", "conclusion")
+                    token = result.get("read_token")
+                    if all(isinstance(part, str) and part for part in (*key, token)):
+                        if offers.setdefault(key, token) != token:
+                            offers[key] = None
+            self.peer_returns = [
+                {"request_id": request, "result_key": version, "read_token": token}
+                for (request, version), token in offers.items() if token
+            ]
+        if not self.items and not self.peer_returns:
+            return ""
+        guidance = (
+            "\nFor a peer result you evaluated against the original request and actual evidence, a private "
+            "inbox_actions entry may contain exactly request_id, result_key (default conclusion), read_token "
+            "from that full result and disposition (accepted, deferred or rejected). Defer or omit if uncertain. "
+            "Only a committed work Turn can acknowledge results. Never copy tokens into messages or evidence. "
+            "At most four inbox_actions in total.\n"
+            if self.peer_returns else ""
+        )
+        if not self.items:
+            return guidance
         return (
             "\nAssess pending delegations before proceeding. Use the latest full briefs to adjust "
             "the admitted work or replan within scope. Return your own choices in optional inbox_actions "
@@ -118,7 +147,7 @@ class ManagedInbox:
             "a decision without completing "
             "or claiming a task. After verification the host records choices and routes replies "
             "back to the original private conversation or peer. Do not run Inbox writes or claim delivery.\n"
-        )
+        ) + guidance
 
     def propose(self, raw: str, key: str) -> None:
         # Task recovery may repair a malformed answer. Corrections or quoted
@@ -140,7 +169,7 @@ class ManagedInbox:
             candidate = json.loads(body, object_pairs_hook=unique, parse_constant=invalid_number)
         except (ValueError, RecursionError):
             return
-        if isinstance(candidate, dict) and self.items:
+        if isinstance(candidate, dict) and (self.items or self.peer_returns):
             self.turn_key = key
             self.kind = candidate.get("result_kind")
             self.actions = candidate.get("inbox_actions")
@@ -158,13 +187,15 @@ class ManagedInbox:
                     and self.kind in ("validated_progress", "validated_completion", "replan_required"))
         waiting = result.get("status") == "stopped" and self.kind == "wait"
         if (not self.actions or not self.turn_key or result.get("resume_turn_key") != self.turn_key
-                or result.get("ok") is not True or result.get("result_kind") != self.kind
+                or result.get("replayed") is True or result.get("ok") is not True or result.get("result_kind") != self.kind
                 or as_mapping(result.get("effects")).get("host_invoked") is not True or not (accepted or waiting)):
             return None
         summary = {"decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 0}
         try:
             plan = effect_runtime_result("collaboration.result.plan_receiver_actions", {
                 "actions": self.actions, "delivered": list(self.items.values()), "todo_id": None if waiting else self.todo,
+                "peer_returns": self.peer_returns if self.work_turn_key == self.turn_key
+                and self.kind in ("validated_progress", "validated_completion") else [],
             })
         except (RuntimeError, ValueError, TypeError, OSError):
             return {**summary, "unconfirmed": 1}
@@ -185,11 +216,23 @@ class ManagedInbox:
         from ..manager_context.roundtrip import report
 
         rid = action["request_id"]
-        item = self.items[rid]
         goal, agent = str(actor["goal_id"]), str(actor["agent_id"])
         with collaboration_goal_scope(registry, goal_id=goal, agents=(agent,), require_active=True) as scope:
             if actor.get("goal_instance_id") != scope.goal.get("goal_instance_id"):
                 raise ValueError("original Goal is unavailable")
+            if "disposition" in action:
+                from ...control_plane.collaboration.peers import consume_return
+
+                receipt = consume_return(root, goal, agent, rid, scope=scope, result_key=action["result_key"],
+                                         turn_instance_id=self.work_turn_key, disposition=action["disposition"],
+                                         read_token=action["read_token"])
+                if receipt.get("ok") is not True:
+                    raise ValueError("peer return disposition unavailable")
+                if not receipt.get("replay"):
+                    field = "deferred" if receipt.get("status") == "deferred" else "consumed"
+                    counts[field] = counts.get(field, 0) + 1
+                return
+            item = self.items[rid]
             # Inspect the exact row without writing another read receipt. A correction,
             # concurrent assessment or return must be observed before acting again.
             current, = pending(root, goal, agent, request_id=rid, scope=scope)["items"]
@@ -217,6 +260,7 @@ class ManagedInbox:
 def managed_inbox_read(
     *, actor: Mapping[str, object], authority: Mapping[str, object],
     registry_path: Path, runtime_root: Path, workspace: Path, receiver: ManagedInbox | None = None,
+    work_turn_key: object = None,
 ) -> str:
     if not _requires_attention_read(authority):
         return ""
@@ -234,9 +278,16 @@ def managed_inbox_read(
         reference = scope.current_goal_ref
     # Replanning can also close an earlier adoption. Use the same complete reader
     # and private capture as a task. A summary alone cannot authorize a reply.
+    # Match the existing host-bound collaboration reader. Only the selected
+    # work invocation can offer a peer acknowledgement. A review is a preview.
+    if (receiver is not None and isinstance(work_turn_key, str) and work_turn_key
+            and isinstance(identity.get("todo_id"), str) and identity["todo_id"]):
+        receiver.work_turn_key = work_turn_key
     pages = _read_pages(partial(
         read_inbox, runtime_root, registry_path, goal, agent, attention_only=True,
         include_remaining_briefs=receiver is not None,
+        **({"turn_instance_id": receiver.work_turn_key, "private_work_answer": True}
+           if receiver is not None and receiver.work_turn_key else {}),
         workspace=workspace, caller_goal_ref=reference,
     ))
     payload = pages[0] if len(pages) == 1 else {"pages": pages}
