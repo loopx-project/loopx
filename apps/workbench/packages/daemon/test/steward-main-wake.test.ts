@@ -2818,3 +2818,71 @@ test('a queued report rechecks the original parent Goal and instance before star
     }
   }
 });
+
+test('main handoff replay requires the original Goal binding before and after persistence', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+  try {
+    const main = await h.bindMainThread('goal_original');
+    const original = { ...h.loopx.bindings.get(main.id)!, goalInstanceId: 'ginst_' + 'a'.repeat(32) };
+    const replacement = { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) };
+    const target = await h.manager.createThread({ agent: 'codex', cwd: h.ws, title: 'Parser' });
+    for (const request of [
+      { mode: 'spawn', agent: 'codex', cwd: h.ws, title: 'Parser', objective: 'Read parser' },
+      { mode: 'continue', targetKind: 'workbench_thread', targetId: target.id, message: 'Read parser' },
+    ] as const) {
+      const dispatch = () => h.ledger.dispatch.sessionHandoff({
+        ...request, readonly: true, clientRequestId: request.mode, requireApproval: true,
+        returnRoute: { channel: 'main_conversation', parentThreadId: main.id },
+      });
+      h.loopx.bindings.set(main.id, original);
+      const first = dispatch();
+      h.loopx.bindings.set(main.id, replacement);
+      const concurrent = dispatch();
+      h.loopx.bindings.set(main.id, original);
+      await assert.rejects(concurrent, /client_request_id_conflict/);
+      const { task } = await first;
+      assert.equal(task.returnRoute?.goalInstanceId, original.goalInstanceId);
+      for (const changed of [replacement, { ...original, goalInstanceId: null }, { ...original, goalId: 'other' }]) {
+        h.loopx.bindings.set(main.id, changed);
+        const conflict = request.mode === 'continue' && changed.goalId !== original.goalId
+          ? /parent_goal_mismatch/ : /client_request_id_conflict/;
+        await assert.rejects(dispatch(), conflict);
+      }
+      h.loopx.bindings.set(main.id, original);
+      assert.equal((await dispatch()).task.id, task.id);
+    }
+    assert.equal(h.workerAdapter.prompts.length, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('main handoff replay key stays unused if the Goal changes during agent selection', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+  try {
+    const main = await h.bindMainThread('goal_original');
+    const original = { ...h.loopx.bindings.get(main.id)!, goalInstanceId: 'ginst_' + 'a'.repeat(32) };
+    h.loopx.bindings.set(main.id, original);
+    const request = {
+      agent: 'codex', cwd: h.ws, title: 'Parser', objective: 'Read parser',
+      readonly: true, clientRequestId: 'inspect-parser',
+    };
+    const returnRoute = { channel: 'main_conversation', parentThreadId: main.id };
+    const dispatch = h.ledger.dispatch;
+    for (const start of [
+      () => dispatch.sessionHandoff({ ...request, mode: 'spawn', requireApproval: true, returnRoute }),
+      () => dispatch.taskPlan({ tasks: [request], requireApproval: true, returnRoute }),
+    ]) {
+      const pending = start();
+      h.loopx.bindings.set(main.id, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
+      await assert.rejects(pending, /parent_goal_mismatch/);
+      h.loopx.bindings.set(main.id, original);
+    }
+    const first = await dispatch.sessionHandoff({ ...request, mode: 'spawn', requireApproval: true, returnRoute });
+    assert.ok(!first.reused);
+    assert.equal(first.task.returnRoute?.goalInstanceId, original.goalInstanceId);
+    assert.equal(h.workerAdapter.prompts.length, 0);
+  } finally {
+    await h.close();
+  }
+});

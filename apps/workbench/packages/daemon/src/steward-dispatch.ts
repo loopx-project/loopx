@@ -1663,15 +1663,36 @@ export class StewardDispatchService {
     return rows.map((r) => r.parent_thread_id).filter(Boolean);
   }
 
-  private findTaskByClientRequest(parentThreadId: string | null, clientRequestId: string): StewardTaskRecord | null {
+  // The parent thread can be rebound while the same client key is still in use.
+  private mainRequestBinding(route: StewardReturnRoute | null): string | null {
+    return route?.channel === 'main_conversation'
+      ? JSON.stringify([route.goalId, route.goalInstanceId])
+      : null;
+  }
+
+  private checkMainRequestBinding(route: StewardReturnRoute | null): void {
+    if (route?.channel !== 'main_conversation' || !route.parentThreadId || !this.deps.loopx) return;
+    const live = this.deps.loopx.binding(route.parentThreadId);
+    if (!live || live.goalMissing || live.goalId !== route.goalId ||
+        (live.goalInstanceId ?? null) !== (route.goalInstanceId ?? null)) {
+      throw new HttpError(409, 'parent_goal_mismatch');
+    }
+  }
+
+  private findTaskByClientRequest(route: StewardReturnRoute | null, clientRequestId: string): StewardTaskRecord | null {
     const row = this.deps.store.db
       .prepare(
         `SELECT * FROM steward_tasks
          WHERE COALESCE(parent_thread_id, '') = ? AND client_request_id = ?
          LIMIT 1`,
       )
-      .get(parentThreadId ?? '', clientRequestId) as unknown as StewardTaskRow | undefined;
-    return row ? this.hydrateTask(rowToTask(row)) : null;
+      .get(route?.parentThreadId ?? '', clientRequestId) as unknown as StewardTaskRow | undefined;
+    if (!row) return null;
+    const task = rowToTask(row);
+    if (this.mainRequestBinding(task.returnRoute) !== this.mainRequestBinding(route)) {
+      throw new HttpError(409, 'client_request_id_conflict');
+    }
+    return this.hydrateTask(task);
   }
 
   private releaseClientRequestKey(taskId: string): void {
@@ -2367,6 +2388,7 @@ export class StewardDispatchService {
       });
     }
 
+    this.checkMainRequestBinding(returnRoute);
     const requiresApproval = input.requireApproval === true || ownerSteps.size > 0;
     if (permissionCeiling) {
       // Agent selection awaits I/O. Validate the binding last.
@@ -2610,6 +2632,7 @@ export class StewardDispatchService {
           readonly,
           parentThreadId,
         });
+        this.checkMainRequestBinding(returnRoute);
         const resolvedAgent = resolved.agent;
         const resolvedPermissionMode = resolved.permissionMode;
         // Validate adapter permission compatibility up front before creating any row or checking retries.
@@ -2619,7 +2642,7 @@ export class StewardDispatchService {
         }
 
         if (clientRequestId) {
-          const existing = this.findTaskByClientRequest(parentThreadId, clientRequestId);
+          const existing = this.findTaskByClientRequest(returnRoute, clientRequestId);
           if (existing) {
             if (existing.status === 'failed' && existing.threadId === null) {
               this.releaseClientRequestKey(existing.id);
@@ -2747,6 +2770,7 @@ export class StewardDispatchService {
       if (!isWithinWorkdirs(thread.cwd, this.deps.manager.allowedWorkdirs)) {
         throw new HttpError(400, `cwd_outside_workdirs:${thread.cwd}`);
       }
+      this.checkMainRequestBinding(returnRoute);
       const prior = this.latestTaskForThread(thread.id);
       const targetGoal = prior?.returnRoute?.goalId ?? this.deps.loopx?.binding(thread.id)?.goalId;
       if (targetGoal && returnRoute?.goalId && targetGoal !== returnRoute.goalId) throw new HttpError(409, 'parent_goal_mismatch');
@@ -2765,7 +2789,7 @@ export class StewardDispatchService {
       // Check idempotency BEFORE expectedLastTurnId so retries of an already-succeeded/threaded continue
       // return the same child task without restarting or spuriously failing with 409 user_intervened.
       if (clientRequestId) {
-        const existing = this.findTaskByClientRequest(parentThreadId, clientRequestId);
+        const existing = this.findTaskByClientRequest(returnRoute, clientRequestId);
         if (existing) {
           if (existing.status === 'failed' && existing.threadId === null) {
             this.releaseClientRequestKey(existing.id);
@@ -2882,6 +2906,7 @@ export class StewardDispatchService {
     if (clientRequestId) {
       const key = `${parentThreadId ?? ''}::${clientRequestId}`;
       const rawFingerprint = JSON.stringify({
+        mainBinding: this.mainRequestBinding(returnRoute),
         mode: input.mode,
         agent: (input.agent ?? '').trim(),
         cwd: (input.cwd ?? '').trim(),
