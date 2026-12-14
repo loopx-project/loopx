@@ -150,6 +150,18 @@ def _is_same_user_loopx_chat_process(pid: int) -> bool:
     )
 
 
+def _is_loopback_host(host: str) -> bool:
+    if not isinstance(host, str) or not host.strip() or "\x00" in host:
+        return False
+    normalized_host = host.strip().strip("[]")
+    if normalized_host.casefold() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized_host).is_loopback
+    except ValueError:
+        return False
+
+
 def replace_existing_loopx_chat(
     host: str,
     port: int,
@@ -164,15 +176,10 @@ def replace_existing_loopx_chat(
     unverifiable listeners are left untouched.
     """
 
-    normalized_host = host.strip().strip("[]")
-    try:
-        loopback = normalized_host.casefold() == "localhost" or ipaddress.ip_address(
-            normalized_host
-        ).is_loopback
-    except ValueError:
-        loopback = False
-    if not loopback:
+    if not _is_loopback_host(host):
         raise ValueError("managed LoopX Chat replacement requires an explicit loopback host")
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError("--port must be an integer between 1 and 65535")
     existing = _probe_existing_chat(host, port)
     if existing == "unavailable":
         return existing
@@ -209,7 +216,7 @@ def replace_existing_loopx_chat(
 def launch_dashboard(
     *,
     registry_path: Path | None = None,
-    runtime_root_override: Path | None = None,
+    runtime_root_override: str | Path | None = None,
     scan_roots: list[Path] | None = None,
     limit: int = 20,
     host: str = DEFAULT_CHAT_HOST,
@@ -225,6 +232,10 @@ def launch_dashboard(
     prefer_dev: bool = False,
     enable_goal_subagent_configuration: bool = False,
 ) -> int:
+    if not _is_loopback_host(host):
+        raise ValueError("loopx dashboard requires a loopback --host such as 127.0.0.1")
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError("--port must be an integer between 1 and 65535")
     ensure_agent_runtime_path()
     release_root = dashboard_release_root()
     dev_launcher = release_root / "scripts" / "dashboard-dev.sh"

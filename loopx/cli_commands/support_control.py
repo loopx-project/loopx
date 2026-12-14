@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+import os
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from ..status_server import (
     DEFAULT_STATUS_HOST,
     DEFAULT_STATUS_PATH,
     DEFAULT_STATUS_PORT,
+    is_loopback_host,
     serve_status,
 )
 from .support_control_backup import (
@@ -176,6 +178,93 @@ def register_serve_status_command(subparsers: argparse._SubParsersAction) -> Non
     )
 
 
+def _expand_cli_path(value: object, *, label: str) -> Path:
+    if not isinstance(value, (str, Path)):
+        raise ValueError(f"{label} must be a non-empty path")
+    raw = os.fspath(value)
+    if not raw.strip() or "\x00" in raw:
+        raise ValueError(f"{label} must be a non-empty path")
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{label} home directory could not be expanded") from exc
+
+
+def _validate_loopback_host(host: object, *, command: str) -> str:
+    if not isinstance(host, str) or not host.strip() or "\x00" in host:
+        raise ValueError(f"loopx {command} requires a loopback --host such as 127.0.0.1")
+    normalized = host.strip()
+    if not is_loopback_host(normalized):
+        raise ValueError(f"loopx {command} requires a loopback --host such as 127.0.0.1")
+    return normalized
+
+
+def _validate_port(port: object, *, allow_zero: bool) -> int:
+    minimum = 0 if allow_zero else 1
+    if isinstance(port, bool) or not isinstance(port, int) or not minimum <= port <= 65535:
+        raise ValueError(f"--port must be an integer between {minimum} and 65535")
+    return port
+
+
+def _validate_non_negative_limit(limit: object) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("--limit must be a non-negative integer")
+    return limit
+
+
+def _validate_status_path(path: object) -> str:
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        raise ValueError("--path must be a non-empty URL path without whitespace, query, or fragment")
+    if any(ch.isspace() or ord(ch) < 0x20 or ch in "?#" for ch in path):
+        raise ValueError("--path must be a non-empty URL path without whitespace, query, or fragment")
+    return path
+
+
+def _validate_scan_roots(args: argparse.Namespace) -> list[Path]:
+    raw_scan_paths = getattr(args, "scan_path", None) or []
+    scan_roots = [_expand_cli_path(item, label="--scan-path") for item in raw_scan_paths]
+    if scan_roots:
+        return scan_roots
+    raw_scan_root = getattr(args, "scan_root", None)
+    if raw_scan_root is not None:
+        return [_expand_cli_path(raw_scan_root, label="--scan-root")]
+    return []
+
+
+def _validate_optional_runtime_root(value: object) -> str | None:
+    if value is None:
+        return None
+    return str(_expand_cli_path(value, label="--runtime-root"))
+
+
+def _validate_executable_arg(value: object, *, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError(f"{label} must be a non-empty executable name or path")
+    if value.startswith("~"):
+        return str(_expand_cli_path(value, label=label))
+    return value
+
+
+def _validate_optional_goal_id(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError("--goal-id must be a non-empty identifier")
+    normalized = value.strip()
+    if "/" in normalized or "\\" in normalized or ".." in normalized:
+        raise ValueError("--goal-id must not contain path separators or traversal segments")
+    return normalized
+
+
+def _validate_optional_assets_dir(value: object) -> Path | None:
+    if value is None:
+        return None
+    expanded = _expand_cli_path(value, label="--assets-dir")
+    if not expanded.is_dir():
+        raise ValueError("--assets-dir must be an existing directory")
+    return expanded.resolve()
+
+
 def _start_failure_markdown(
     command: str,
 ) -> Callable[[dict[str, object]], str]:
@@ -304,22 +393,25 @@ def handle_support_control_command(
 
     if args.command == "serve-status":
         try:
+            runtime_root_override = _validate_optional_runtime_root(args.runtime_root)
+            host = _validate_loopback_host(args.host, command="serve-status")
+            port = _validate_port(args.port, allow_zero=True)
+            status_path = _validate_status_path(args.path)
+            limit = _validate_non_negative_limit(args.limit)
+            scan_roots = _validate_scan_roots(args)
             status_registry_path = (
-                explicit_global_registry(args.runtime_root, registry_path=registry_path)
+                explicit_global_registry(runtime_root_override, registry_path=registry_path)
                 if args.global_registry
                 else registry_path
             )
-            scan_roots = [Path(item).expanduser() for item in args.scan_path]
-            if not scan_roots:
-                scan_roots = [Path(args.scan_root).expanduser()]
             serve_status(
                 registry_path=status_registry_path,
-                runtime_root_override=args.runtime_root,
+                runtime_root_override=runtime_root_override,
                 scan_roots=scan_roots,
-                limit=max(0, args.limit),
-                host=args.host,
-                port=args.port,
-                status_path=args.path,
+                limit=limit,
+                host=host,
+                port=port,
+                status_path=status_path,
                 enable_reward_write_api=bool(args.enable_reward_write_api),
                 enable_control_plane_write_api=bool(
                     args.enable_control_plane_write_api
@@ -343,37 +435,58 @@ def handle_support_control_command(
                 "runtime_root": args.runtime_root,
                 "error": str(exc),
             }
-            print_payload(payload, args.format, _start_failure_markdown("serve-status"))
+            print_payload(
+                payload, output_format(args), _start_failure_markdown("serve-status")
+            )
             return 1
         return 0
 
     if args.command == "dashboard":
         try:
+            runtime_root_override = _validate_optional_runtime_root(args.runtime_root)
+            host = _validate_loopback_host(
+                getattr(args, "host", DEFAULT_CHAT_HOST), command="dashboard"
+            )
+            port = _validate_port(
+                getattr(args, "port", DEFAULT_CHAT_PORT), allow_zero=False
+            )
+            limit = _validate_non_negative_limit(getattr(args, "limit", 20))
+            scan_roots = _validate_scan_roots(args)
+            goal_id = _validate_optional_goal_id(getattr(args, "goal_id", None))
+            codex_bin = _validate_executable_arg(
+                getattr(args, "codex_bin", "codex"), label="--codex-bin"
+            )
+            claude_bin = _validate_executable_arg(
+                getattr(args, "claude_bin", "claude"), label="--claude-bin"
+            )
+            kiro_cli_bin = _validate_executable_arg(
+                getattr(args, "kiro_cli_bin", KIRO_CLI_BIN), label="--kiro-cli-bin"
+            )
+            raw_lark_bin = getattr(args, "lark_cli_bin", None)
+            lark_cli_bin = (
+                _validate_executable_arg(raw_lark_bin, label="--lark-cli-bin")
+                if raw_lark_bin is not None
+                else None
+            )
+            assets_dir = _validate_optional_assets_dir(getattr(args, "assets_dir", None))
             dashboard_registry_path = (
-                explicit_global_registry(args.runtime_root, registry_path=registry_path)
+                explicit_global_registry(runtime_root_override, registry_path=registry_path)
                 if getattr(args, "global_registry", False)
                 else registry_path
             )
-            scan_roots = [
-                Path(item).expanduser() for item in getattr(args, "scan_path", []) or []
-            ]
-            if not scan_roots and getattr(args, "scan_root", None):
-                scan_roots = [Path(args.scan_root).expanduser()]
             return launch_dashboard(
                 registry_path=dashboard_registry_path,
-                runtime_root_override=args.runtime_root,
+                runtime_root_override=runtime_root_override,
                 scan_roots=scan_roots,
-                limit=max(0, getattr(args, "limit", 20)),
-                host=getattr(args, "host", DEFAULT_CHAT_HOST),
-                port=getattr(args, "port", DEFAULT_CHAT_PORT),
-                goal_id=getattr(args, "goal_id", None),
-                codex_bin=getattr(args, "codex_bin", "codex"),
-                claude_bin=getattr(args, "claude_bin", "claude"),
-                kiro_cli_bin=getattr(args, "kiro_cli_bin", KIRO_CLI_BIN),
-                lark_cli_bin=getattr(args, "lark_cli_bin", None),
-                assets_dir=Path(args.assets_dir).expanduser().resolve()
-                if getattr(args, "assets_dir", None)
-                else None,
+                limit=limit,
+                host=host,
+                port=port,
+                goal_id=goal_id,
+                codex_bin=codex_bin,
+                claude_bin=claude_bin,
+                kiro_cli_bin=kiro_cli_bin,
+                lark_cli_bin=lark_cli_bin,
+                assets_dir=assets_dir,
                 verbose=getattr(args, "verbose", False),
                 open_browser=not getattr(args, "no_open", False),
                 prefer_dev=getattr(args, "dev", False),
@@ -387,7 +500,9 @@ def handle_support_control_command(
                 "schema_version": "loopx_dashboard_start_v0",
                 "error": str(exc),
             }
-            print_payload(payload, args.format, _start_failure_markdown("dashboard"))
+            print_payload(
+                payload, output_format(args), _start_failure_markdown("dashboard")
+            )
             return 1
 
     if args.command == "chat":
