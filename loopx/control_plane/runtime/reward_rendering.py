@@ -151,17 +151,35 @@ def compact_reward(
     """Validate and compact a human reward input payload."""
     if reward not in REWARD_VALUES:
         raise ValueError(f"reward must be one of: {', '.join(sorted(REWARD_VALUES))}")
-    validate_public_safe_text("decision", decision)
-    validate_public_safe_text("reason_summary", reason_summary)
-    validate_public_safe_text("follow_up", follow_up)
+    cleaned_decision = decision.strip() if isinstance(decision, str) else ""
+    if not cleaned_decision:
+        raise ValueError("decision is required")
+    cleaned_reason = reason_summary.strip() if isinstance(reason_summary, str) else ""
+    if not cleaned_reason:
+        raise ValueError("reason_summary is required")
+    cleaned_recorded_at: str
+    if recorded_at is None:
+        cleaned_recorded_at = now_utc()
+    else:
+        cleaned_recorded_at = recorded_at.strip() if isinstance(recorded_at, str) else ""
+        if not cleaned_recorded_at:
+            raise ValueError("recorded_at must not be blank")
+    cleaned_follow_up: str | None = None
+    if follow_up is not None:
+        stripped_follow_up = follow_up.strip() if isinstance(follow_up, str) else ""
+        if stripped_follow_up:
+            cleaned_follow_up = stripped_follow_up
+    validate_public_safe_text("decision", cleaned_decision)
+    validate_public_safe_text("reason_summary", cleaned_reason)
+    validate_public_safe_text("follow_up", cleaned_follow_up)
     payload: dict[str, object] = {
-        "recorded_at": recorded_at or now_utc(),
-        "decision": decision,
+        "recorded_at": cleaned_recorded_at,
+        "decision": cleaned_decision,
         "reward": reward,
-        "reason_summary": reason_summary,
+        "reason_summary": cleaned_reason,
     }
-    if follow_up:
-        payload["follow_up"] = follow_up
+    if cleaned_follow_up:
+        payload["follow_up"] = cleaned_follow_up
     if lesson:
         payload["lesson"] = compact_reward_lesson(lesson)
     return payload

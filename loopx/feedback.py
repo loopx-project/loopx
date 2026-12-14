@@ -154,13 +154,19 @@ def select_run(
     run_generated_at: str | None,
 ) -> dict[str, object]:
     """Select the requested run or latest chronological run from compacted history."""
+    if run_generated_at is not None:
+        normalized_run_generated_at = run_generated_at.strip()
+        if not normalized_run_generated_at:
+            raise ValueError("run_generated_at must not be blank")
+    else:
+        normalized_run_generated_at = None
     if not runs:
         raise ValueError("no compact run records found for goal")
-    if run_generated_at:
+    if normalized_run_generated_at:
         for run in runs:
-            if str(run.get("generated_at") or "") == run_generated_at:
+            if str(run.get("generated_at") or "") == normalized_run_generated_at:
                 return run if isinstance(run, dict) else dict(run)
-        raise ValueError(f"run not found for generated_at={run_generated_at}")
+        raise ValueError(f"run not found for generated_at={normalized_run_generated_at}")
     selected = max(
         enumerate(runs),
         key=lambda item: (

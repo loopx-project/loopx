@@ -253,6 +253,13 @@ def handle_project_lifecycle_command(
         )
 
         try:
+            has_lesson_fields = bool(
+                args.lesson_summary or args.lesson_avoid or args.lesson_prefer
+            )
+            if has_lesson_fields and not args.lesson_kind:
+                raise ValueError(
+                    "--lesson-kind is required when lesson fields are provided"
+                )
             reward = compact_reward(
                 recorded_at=args.recorded_at,
                 decision=args.decision,
