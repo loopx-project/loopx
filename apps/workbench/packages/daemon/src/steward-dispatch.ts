@@ -2790,7 +2790,9 @@ export class StewardDispatchService {
       }
       this.assertMainRouteBinding(returnRoute);
       const prior = this.latestTaskForThread(thread.id);
-      const targetGoal = prior?.returnRoute?.goalId ?? this.deps.loopx?.binding(thread.id)?.goalId;
+      const targetBinding = returnRoute?.channel === 'main_conversation' || !prior?.returnRoute?.goalId
+        ? this.deps.loopx?.binding(thread.id) : null;
+      const targetGoal = prior?.returnRoute?.goalId ?? targetBinding?.goalId;
       if (targetGoal && returnRoute?.goalId && targetGoal !== returnRoute.goalId) throw new HttpError(409, 'parent_goal_mismatch');
       if (permissionMode) {
         this.permissionModeFor(thread.agent, readonly, permissionMode);
@@ -2839,6 +2841,22 @@ export class StewardDispatchService {
               imported: false,
               reused: true,
             };
+          }
+        }
+      }
+
+      if (returnRoute?.channel === 'main_conversation') {
+        // An ordinary follow-up must not erase the original main handoff's lifetime.
+        const previous = this.deps.store.db.prepare(
+          `SELECT parent_goal_id AS goalId, json_extract(return_route_json, '$.goalInstanceId') AS goalInstanceId
+           FROM steward_tasks WHERE thread_id = ? AND json_extract(return_route_json, '$.channel') = 'main_conversation'
+           ORDER BY ${THREAD_HANDOFF_ORDER} LIMIT 1`,
+        ).get(thread.id) as { goalId: string | null; goalInstanceId: string | null } | undefined;
+        if (targetBinding?.goalMissing) throw new HttpError(409, 'parent_goal_mismatch');
+        for (const source of [previous, targetBinding]) {
+          if (source && ((source.goalId ?? null) !== (returnRoute.goalId ?? null) ||
+              (source.goalInstanceId ?? null) !== (returnRoute.goalInstanceId ?? null))) {
+            throw new HttpError(409, 'parent_goal_mismatch');
           }
         }
       }

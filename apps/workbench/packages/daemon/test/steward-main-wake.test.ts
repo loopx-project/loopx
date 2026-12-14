@@ -3044,3 +3044,44 @@ for (const workspace of [true, false]) {
     }
   });
 }
+
+test('a new continuation key cannot move a child between instances of the same Goal', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+  try {
+    const main = await h.bindMainThread('goal_original');
+    const original = { ...h.loopx.bindings.get(main.id)!, goalInstanceId: 'ginst_' + 'a'.repeat(32) };
+    h.loopx.bindings.set(main.id, original);
+    const returnRoute = { channel: 'main_conversation' as const, parentThreadId: main.id };
+    const dispatch = h.ledger.dispatch;
+    const child = await dispatch.sessionHandoff({
+      mode: 'spawn', agent: 'codex', cwd: h.ws, objective: 'Check totals', readonly: true, returnRoute,
+    });
+    await waitFor(() => dispatch.getTask(child.task.id)?.status === 'idle');
+    const resume = () => dispatch.sessionHandoff({
+      mode: 'continue', targetKind: 'workbench_thread', targetId: child.threadId!,
+      message: 'Read details', readonly: true, clientRequestId: 'next', returnRoute,
+    });
+    for (const goalInstanceId of ['ginst_' + 'b'.repeat(32), null]) {
+      h.loopx.bindings.set(main.id, { ...original, goalInstanceId });
+      await assert.rejects(resume(), /parent_goal_mismatch/);
+      assert.equal(dispatch.latestTaskForThread(child.threadId!)?.id, child.task.id);
+      assert.equal(h.workerAdapter.prompts.length, 1);
+    }
+    const ordinary = await dispatch.sessionHandoff({
+      mode: 'continue', targetKind: 'workbench_thread', targetId: child.threadId!,
+      message: 'Check again', readonly: true,
+    });
+    await waitFor(() => dispatch.getTask(ordinary.task.id)?.status === 'idle');
+    await assert.rejects(resume(), /parent_goal_mismatch/);
+    h.loopx.bindings.set(main.id, original);
+    h.loopx.bindings.set(child.threadId!, { ...original, goalInstanceId: null });
+    await assert.rejects(resume(), /parent_goal_mismatch/);
+    h.loopx.bindings.delete(child.threadId!);
+    assert.equal(h.workerAdapter.prompts.length, 2);
+    const next = await resume();
+    assert.equal((await resume()).task.id, next.task.id);
+    await waitFor(() => h.workerAdapter.prompts.length === 3);
+  } finally {
+    await h.close();
+  }
+});
