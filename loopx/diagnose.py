@@ -35,10 +35,12 @@ from .control_plane.status.diagnose_projection import (
     _goal_ids_from_items as _goal_ids_from_items,
     _goal_list_view as _goal_list_view,
     _interaction_user_required as _interaction_user_required,
+    _is_synthetic_contract_item as _is_synthetic_contract_item,
     _machine_signal as _machine_signal,
     _open_count as _open_count,
     _quota_user_action_required as _quota_user_action_required,
     _quota_user_open_count as _quota_user_open_count,
+    _scoped_contract_failed_goal_ids as _scoped_contract_failed_goal_ids,
     _select_attention_item as _select_attention_item,
     _todo_summary as _todo_summary,
     _unregistered_goal_ids as _unregistered_goal_ids,
@@ -162,11 +164,13 @@ def _build_goal_packet(
 ) -> dict[str, object]:
     goal_id = str((item or {}).get("goal_id") or quota.get("goal_id") or "")
     item_map = item or {}
+    synthetic_contract_item = _is_synthetic_contract_item(status_payload, item)
     # An unscoped observation alone cannot establish that a host heartbeat is stale.
     upgrade = _as_mapping(quota.get("automation_prompt_upgrade"))
     retry_agents: list[str] = []
     if (
         agent_id is None
+        and not synthetic_contract_item
         and quota.get("effective_action") == EffectiveAction.AUTOMATION_PROMPT_UPGRADE_REQUIRED
         and upgrade.get("registry_migration_required") is False
     ):
@@ -175,7 +179,7 @@ def _build_goal_packet(
             if isinstance(agent, str) and agent.strip()
         ]
     commands = _agent_commands(
-        goal_id=goal_id or None,
+        goal_id=None if synthetic_contract_item else (goal_id or None),
         registry_path=registry_path,
         limit=limit,
         agent_ids=retry_agents[:limit] or [agent_id],
