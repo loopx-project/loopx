@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..agent_registry import load_goal_from_registry
-from ..capabilities.progress_review.context import external_progress_review_context
 from ..control_plane.effect_runtime import EffectRuntimeRejected
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.effect_program import SettlementIdentity
@@ -449,6 +448,7 @@ def execute_quota_should_run(
     state: ShouldRunExecutionState | None = None,
 ) -> ShouldRunExecutionState:
     from ..capabilities.explore.turn_context import turn_context_projector
+    from .quota_context import live_admission_inputs
 
     export = quota_module._export
     runtime_root = context.runtime_root
@@ -463,14 +463,9 @@ def execute_quota_should_run(
         cache_metadata=cache_metadata,
     )
 
-    interaction_projection_hooks = (
-        export("repository_delivery_interaction_hook")(repo_path=Path.cwd()),
-        export("periodic_report_pending_intent_interaction_hook")(
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-        ),
+    admission_inputs = live_admission_inputs(
+        registry_path=registry_path, runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
+        prefix_hooks=(export("repository_delivery_interaction_hook")(repo_path=Path.cwd()),),
     )
     action_selection = export("load_requested_quota_action_selection")(
         args,
@@ -519,22 +514,15 @@ def execute_quota_should_run(
     decision_builder = export("build_live_quota_should_run_decision")
     decision_kwargs = {
         **({"workspace_path": guard_workspace} if guard_workspace is not None else {}),
-        "goal_id": args.goal_id,
-        "agent_id": args.agent_id,
         "inline_goal_source": complete_context,
         "available_capabilities": args.available_capabilities,
         "include_scheduler_detail": "scheduler" in detail_sections,
         "include_agent_todo_detail": "agent-todos" in detail_sections,
         "codex_app_current_rrule": args.app_automation_current_rrule,
-        "registry_path": registry_path,
-        "runtime_root": runtime_root,
         "host_observation_resolver": export("resolve_codex_app_automation_rrule"),
         "scheduler_execution_context": scheduler_context,
         "operator_inbox_urgency_projector": operator_inbox_urgency_projector,
-        "bounded_research_frontier_projector": export(
-            "project_live_explore_composition_frontier"
-        ),
-        "progress_review_context_reader": external_progress_review_context,
+        **admission_inputs,
         "receipt_bound_todo_id": action_selection.receipt_bound_todo_id,
         "requested_action_todo_id": action_selection.requested_todo_id_for_decision,
         "receipt_bound_replan_obligation_id": (
@@ -544,7 +532,6 @@ def execute_quota_should_run(
             action_selection.retained_todo_id_for_decision
         ),
         "turn_instance_id": heartbeat_turn_id,
-        "interaction_projection_hooks": interaction_projection_hooks,
         "turn_start_hook_dispatch": turn_start_hook_dispatch,
         "turn_context_projector": context_projector,
         "context_navigation": outcome_navigation,
@@ -664,7 +651,7 @@ def execute_quota_should_run(
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
                 context=context,
-                interaction_projection_hooks=interaction_projection_hooks,
+                admission_inputs=admission_inputs,
                 turn_start_hook_dispatch=turn_start_hook_dispatch,
                 turn_context_projector=context_projector,
                 action_selection=action_selection,

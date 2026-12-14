@@ -423,6 +423,7 @@ def _bound_continuation_decision(
     """Build a read-only Turn-scoped native admission decision for the candidate next step."""
     if getattr(controller, "registry_path", None) is None:
         return None
+    from ...cli_commands.quota_context import live_admission_inputs
     from ...cli_commands.turn_decision import TURN_DECISION_ROUTE_SOURCE
     from ...control_plane.quota.live_decision import build_live_quota_should_run_decision
     from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
@@ -452,13 +453,9 @@ def _bound_continuation_decision(
     return build_live_quota_should_run_decision(
         status,
         inline_goal_source=True,
-        goal_id=goal_id,
-        agent_id=agent_id,
         available_capabilities=None,
         include_scheduler_detail=False,
         codex_app_current_rrule=None,
-        registry_path=registry_path,
-        runtime_root=runtime_root,
         route_source=TURN_DECISION_ROUTE_SOURCE,
         operator_inbox_urgency_projector=_scoped_inbox_projector(
             controller, goal_id, allowed_reply_routes=allowed_reply_routes
@@ -468,6 +465,9 @@ def _bound_continuation_decision(
         workspace_path=workspace_path,
         scheduler_execution_context=scheduler_execution_context_for_turn(
             host=managed_session_host_for_session(session), execution_mode="isolated-headless"
+        ),
+        **live_admission_inputs(
+            registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
         ),
     )
 

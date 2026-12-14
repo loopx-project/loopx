@@ -1052,6 +1052,7 @@ class ManagedSessionTurn:
         Preparation may require the native owner to claim a lease. Its final
         admission and launch guards still own execution after this observation.
         """
+        from ...cli_commands.quota_context import live_admission_inputs
         from ...status import collect_status, AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK
         from ...control_plane.quota.live_decision import build_live_quota_should_run_decision
         from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
@@ -1065,15 +1066,18 @@ class ManagedSessionTurn:
             goal_id=actor["goal_id"], agent_lane_id=actor["agent_id"],
             available_capabilities=None, include_presentation_projections=False)
         decision = build_live_quota_should_run_decision(status,
-            goal_id=actor["goal_id"], agent_id=actor["agent_id"], available_capabilities=None,
+            available_capabilities=None,
             include_scheduler_detail=False, codex_app_current_rrule=None,
-            registry_path=registry_path, runtime_root=root,
             requested_action_todo_id=request["todo_id"], turn_instance_id=request["turn_instance_id"],
             workspace_path=Path(actor["workspace_path"]),
             goal_ref=capture_first_party_host_goal_ref(registry_path=registry_path,
                 goal_id=actor["goal_id"]),
             scheduler_execution_context=scheduler_execution_context_for_turn(
-                host=str(request.get("host") or "codex-app-server"), execution_mode="isolated-headless"))
+                host=str(request.get("host") or "codex-app-server"), execution_mode="isolated-headless"),
+            **live_admission_inputs(
+                registry_path=registry_path, runtime_root=root, goal_id=actor["goal_id"], agent_id=actor["agent_id"],
+            ),
+        )
         return decision_selection_admission(decision, requested_todo_id=request["todo_id"]).admitted
 
     def _validation_source(
