@@ -957,7 +957,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     # no longer requires an explicit selection.
     held = held_choice_ids(
         service.store, session_row, actor, guard, revisions, controller=service.controller, history=history,
-        earlier=index.earlier_choices(service.store, session, revisions, history),
+        earlier=index.earlier_choices(service.store, session, revisions, history), explicit=index.last_explicit,
     )
     if held:
         retained_wait(False)

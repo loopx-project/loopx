@@ -9,7 +9,7 @@ from typing import Any
 
 from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
 from ...control_plane.turn_driver.loop_controller import (
-    DEFAULT_BOUNDED_PROGRESS_MAX_TURNS, ScheduledTurnCheck, ValidatedTurnReceipt, scheduled_turn_followups,
+    DEFAULT_BOUNDED_PROGRESS_MAX_TURNS, ScheduledTurnCheck, scheduled_turn_followups,
 )
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
@@ -266,9 +266,18 @@ def direct_progress_in_gap(
         direct = next(adjacent, None)
         if next(adjacent, None) != prior:
             return None
+    return _qualify_direct_progress(store, row, actor, todo_id, prior, direct, following, runtime_root=runtime_root)
+
+
+def _qualify_direct_progress(
+    store: Any, row: Mapping[str, Any], actor: Mapping[str, Any], todo_id: str, prior: Mapping[str, Any],
+    direct: Mapping[str, Any] | None, following: Mapping[str, Any] | None, *,
+    runtime_root: Path | None = None, retained_stop: bool = False,
+) -> Mapping[str, Any] | None:
+    sid = actor["session_id"]
     original = completed_native_execution(direct)
     progress = original
-    if runtime_root is not None and direct and original and original.get("ok") is False:
+    if not retained_stop and runtime_root is not None and direct and original and original.get("ok") is False:
         from .managed_progress import recovered_progress
         progress = recovered_progress(store, direct)
     if (not direct or not progress or progress.get("status") != "committed"
@@ -300,7 +309,13 @@ def direct_progress_in_gap(
     start, end = parse_timestamp(direct.get("created_at")), parse_timestamp(direct.get("completed_at"))
     if not stop or not start or not end or not stop < start <= end:
         return None
-    if following is None:
+    if retained_stop:
+        # A manual reply can retire a wait beyond the bounded message page.
+        # This path never substitutes a budget slot or retries a failed Turn.
+        latest = parse_timestamp(row.get("last_activity_at"))
+        if not latest or end > latest:
+            return None
+    elif following is None:
         if row.get("last_activity_at") != direct.get("completed_at"):
             return None
     else:
@@ -544,11 +559,17 @@ def _progress_after_wait(
     following: Mapping[str, Any] | None,
 ) -> Mapping[str, Any] | None:
     """Locate explicit progress inside this gap. The loop controller qualifies it below."""
+    if not _resumable_wait(actor, todo_id, waited):
+        return None
+    return direct_progress_in_gap(store, actor, todo_id, waited, following)
+
+
+def _resumable_wait(actor: Mapping[str, Any], todo_id: str, waited: Mapping[str, Any]) -> bool:
     prior = completed_native_execution(waited)
     if (not prior or prior.get("ok") is not True or prior.get("replayed") is not False
             or prior.get("status") != "stopped" or prior.get("result_kind") != "wait"
             or has_steward_delivery_output(waited)):
-        return None
+        return False
     request, effects = waited.get("loopx_request"), prior.get("effects")
     sid = actor.get("session_id")
     if (not sid or actor.get("schema_version") != "loopx_managed_session_actor_v0"
@@ -558,35 +579,32 @@ def _progress_after_wait(
             or request.get("operation") != "native_turn" or not request.get("host")
             or request.get("todo_id") not in (None, todo_id)
             or not isinstance(effects, Mapping) or not has_no_turn_delivery_effects(effects)):
-        return None
-    return direct_progress_in_gap(store, actor, todo_id, waited, following)
+        return False
+    return True
 
 
 def _superseded_wait(
-    store: Any, actor: Mapping[str, Any], turn: Mapping[str, Any], todo: str, base: str, step: int,
-    following: Mapping[str, Any] | None,
+    controller: Any, store: Any, session: Mapping[str, Any], actor: Mapping[str, Any],
+    turn: Mapping[str, Any], todo: str, explicit_id: str | None,
 ) -> bool:
-    """Locate the same gap as the budget controller, even after a later manual reply."""
-    if step + 1 < DEFAULT_BOUNDED_PROGRESS_MAX_TURNS:
-        next_operation = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step + 1}"
-        next_slot = store.turn_for_client(actor["session_id"], "managed." + next_operation)
-        if next_slot:
-            following = next_slot
-    progress = _progress_after_wait(store, actor, todo, turn, following)
-    if not progress:
+    """A changed portfolio cannot hide explicit settlement of this particular wait."""
+    if not controller or not explicit_id or not _resumable_wait(actor, todo, turn):
         return False
-    try:
-        receipt = ValidatedTurnReceipt.from_execution(progress)
-    except (TypeError, ValueError):
+    direct = store.load_turn(actor["session_id"], explicit_id)
+    if (not direct or direct.get("turn_id") != explicit_id or direct.get("_automatic_continuation") is not False
+            or session.get("continue_goal") is not True or not isinstance(direct.get("loopx_request"), Mapping)
+            or direct["loopx_request"].get("todo_id") != todo):
         return False
-    return (receipt.status == "committed"
-            and receipt.lineage == {"goal_id": actor["goal_id"], "agent_id": actor["agent_id"], "todo_id": todo})
+    _, root = native_goal_source(controller, actor["goal_id"])
+    return _qualify_direct_progress(
+        store, session, actor, todo, turn, direct, None, runtime_root=root, retained_stop=True,
+    ) is not None
 
 
 def held_choice_ids(
     store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], guard: Mapping[str, Any],
     revisions: Mapping[str, str], *, controller: Any = None, history: list[dict[str, Any]] | None = None,
-    earlier: list[dict[str, Any]] | None = None,
+    earlier: list[dict[str, Any]] | None = None, explicit: Mapping[str, str] | None = None,
 ) -> set[str]:
     """A different sibling set must not reopen the same stopped Todo revision."""
     if history is None:
@@ -613,7 +631,7 @@ def held_choice_ids(
             if _owned_execution(owner, turn, operation, choices):
                 pending.pop(tid)
                 if (position >= len(history) and execution.get("result_kind") == "wait"
-                        and _superseded_wait(store, actor, turn, tid, base, step, history[-1] if history else None)):
+                        and _superseded_wait(controller, store, session, actor, turn, tid, (explicit or {}).get(tid))):
                     break
                 exhausted = step + 1 == DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
                 if execution.get("status") == "stopped" or exhausted:

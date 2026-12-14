@@ -23,6 +23,11 @@ def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(request, Mapping):
         return {}
     ref = {"id": path.stem, "client": client, "start": started}
+    if turn.get("_automatic_continuation") is False:
+        # Remember only the latest explicit request per task, including
+        # failed attempts. An older success cannot eclipse a later stop.
+        explicit = request.get("todo_id")
+        return {**ref, "explicit": explicit} if isinstance(explicit, str) else {}
     result = completed_native_execution(turn) or {}
     choices = request.get("advancement_choices")
     if turn.get("_automatic_continuation") is not True:
@@ -56,7 +61,7 @@ def _references(store: Any, session: str) -> Iterable[dict[str, Any]]:
     # Reuse Chat's terminal headers. Unrelated bodies (including attachments)
     # never enter the managed scheduler's metadata cache.
     paths = (path for path, row, _ in store._turn_discovery_rows(session, directory, read_chat_json)
-             if str(row.get("client_turn_id")).startswith(("managed.advancement.", "managed.replan.")))
+             if str(row.get("client_turn_id")).startswith("managed."))
     discovery = getattr(store, "_advancement_discovery", None)
     if not isinstance(discovery, FileChatDiscovery):
         discovery = store._advancement_discovery = FileChatDiscovery()
@@ -75,6 +80,7 @@ class ManagedHistory:
     first: dict[tuple[str, str], datetime] = field(default_factory=dict)
     last: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     last_choice: dict[tuple[str, str], str] = field(default_factory=dict)
+    last_explicit: dict[str, str] = field(default_factory=dict)
     reviews: list[dict[str, Any]] = field(default_factory=list)
 
     def earlier_choices(
@@ -102,7 +108,10 @@ def managed_history(
     for item in sorted(_references(store, session), key=lambda ref: (ref["start"], ref["id"])):
         if item["id"] == active:
             continue
-        if "todo" not in item:
+        if "explicit" in item:
+            if item["explicit"] in revisions:
+                index.last_explicit[item["explicit"]] = item["id"]
+        elif "todo" not in item:
             index.reviews.append(item)
         elif item["todo"] in revisions:
             pair = (item["todo"], item["revision"])

@@ -18,7 +18,7 @@ from test_original_task_entry import (
 @pytest.mark.parametrize("mode", [
     "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
-    "selection-gap", "selection-gap-intervening", "legacy-choice-gate",
+    "selection-gap", "selection-gap-intervening", "legacy-choice-gate", "resume-changed",
 ])
 def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     environment, cart_host, storage_provider, monkeypatch, mode
@@ -29,6 +29,9 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     configure, *_ = environment
     configure(storage_provider)
     actions, request, controller, _capture, project, runtime = cart_host
+    changed = mode == "resume-changed"
+    if changed:
+        mode = "resume-choice"
     legacy_gate = mode == "legacy-choice-gate"
     if legacy_gate:
         mode = "single-after-gate"
@@ -37,7 +40,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     selection_gap = mode in ("selection-gap", "selection-gap-intervening")
     resume = waited or mode == "repaired" or selection_gap
     extra = () if single else ("Verify the free shipping threshold.",)
-    if mode in ("retained", "independent", "new-wait", "manual"):
+    if changed or mode in ("retained", "independent", "new-wait", "manual"):
         extra += ("Verify discounts with two line items.",)
     if mode in ("choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits"):
         extra += ("Verify the same cart with a coupon.",)
@@ -163,6 +166,19 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
 
             monkeypatch.setattr(controller.store, "turn_for_client", visible_after_choice)
 
+    def complete_sibling(sibling, selected):
+        from loopx.capabilities.native_chat.steward_commands import native_command
+        from loopx.todos import complete_goal_todo
+
+        target = ["--goal-id", "cart-repair", "--todo-id", sibling]
+        native_command(controller, ["todo", "claim", *target, "--agent-id", "codex", "--claimed-by", "codex"])
+        lease = native_command(controller, ["task-lease", "inspect", *target])["lease"]
+        complete_goal_todo(
+            task_lease_idempotency_key=lease["idempotency_key"], task_lease_expected_version=lease["version"],
+            successor_todo_ids=[selected], registry_path=controller.registry_path, runtime_root_arg=str(runtime),
+            goal_id="cart-repair", todo_id=sibling, agent_id="codex", evidence="The subtotal passed separately.",
+        )
+
     def answer(adapter, prompt, sink, policy, **kwargs):
         with adapter.session._launch_guard():
             dispatches.append((adapter.upstream_thread_id, policy["type"]))
@@ -286,9 +302,8 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     assert first["loopx_request"]["todo_id"] == expected_bound
     first_done = controller.wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=20)
     if mode in ("single-after-wait", "single-after-gate"):
-        from loopx.capabilities.native_chat.steward_commands import native_agent_todos, native_command
+        from loopx.capabilities.native_chat.steward_commands import native_agent_todos
         from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
-        from loopx.todos import complete_goal_todo
 
         # Another client completes the sibling. Changing the portfolio must
         # not turn an unchanged stopped choice into a fresh single-task start.
@@ -298,14 +313,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         expected = "wait" if mode == "single-after-wait" else "user_action_required"
         assert (stop["status"], stop["result_kind"], stop["quota_slot_spend_count"]) == ("stopped", expected, 0)
         source = first["loopx_request"]
-        target = ["--goal-id", "cart-repair", "--todo-id", sibling]
-        native_command(controller, ["todo", "claim", *target, "--agent-id", "codex", "--claimed-by", "codex"])
-        lease = native_command(controller, ["task-lease", "inspect", *target])["lease"]
-        complete_goal_todo(
-            task_lease_idempotency_key=lease["idempotency_key"], task_lease_expected_version=lease["version"],
-            successor_todo_ids=[selected], registry_path=controller.registry_path, runtime_root_arg=str(runtime),
-            goal_id="cart-repair", todo_id=sibling, agent_id="codex", evidence="The subtotal passed separately.",
-        )
+        complete_sibling(sibling, selected)
         row = next(t for t in native_agent_todos(controller, source["actor"]) if t["todo_id"] == selected)
         assert advancement_turn_id(row) == source["advancement_choices"][selected]
         if legacy_gate:
@@ -475,13 +483,25 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
                 _observed_activity_at=first_done["completed_at"],
             )
         assert controller.store.turn_for_client(sid, "managed.outdated") is None
-        # The automatic Turn retains its original revision, cadence and choice set.
+        expected_choices = first["loopx_request"].get("advancement_choices")
+        expected_client = first["client_turn_id"]
+        if changed:
+            # A manual recovery stays valid after the third task closes and
+            # the next automatic selection belongs to a different portfolio.
+            from loopx.capabilities.native_chat.managed_retry import choice_operation
+
+            third = ids["todo_ids"][1]
+            complete_sibling(third, choices[0])
+            expected_choices = {key: value for key, value in expected_choices.items() if key != third}
+            assert set(expected_choices) == set(choices)
+            expected_client = "managed." + choice_operation(expected_choices)
         for step, selected in enumerate(choices[1:], 1):
             controller._steward_monitor_next_check.clear()
             resumed, = pump_managed_session_monitors(controller)
-            assert resumed["client_turn_id"] == first["client_turn_id"] + f".progress.{step}"
+            slot = step - 1 if changed else step
+            assert resumed["loopx_request"].get("advancement_choices") == expected_choices
+            assert resumed["client_turn_id"] == expected_client + (f".progress.{slot}" if slot else "")
             assert resumed["loopx_request"]["todo_id"] == expected_bound
-            assert resumed["loopx_request"].get("advancement_choices") == first["loopx_request"].get("advancement_choices")
             done = controller.wait_for_turn(session_id=sid, turn_id=resumed["turn_id"], timeout_sec=20)
             result = done["response"]["native_loopx"]
             assert result["status"] == "committed" and result["receipt"]["lineage"]["todo_id"] == selected
@@ -495,6 +515,12 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
                 sibling = fresh_turn["response"]["native_loopx"]
                 assert sibling["result_kind"] == "validated_progress" and sibling["status"] == "committed"
                 assert sibling["receipt"]["lineage"]["todo_id"] == selected
+                if changed:
+                    # The earlier manual recovery on A is outside both the
+                    # latest reply window and B's new choice operation.
+                    controller.store.append_message(sid, role="agent", origin="native_loopx",
+                                                    turn_id=later["turn"]["turn_id"], text="x" * (512 * 1024))
+                    assert controller.store.previous_reply_turn(sid) is None
         assert len({thread for thread, _ in dispatches}) == 1
         return
     if mode in ("ambiguous", "stale", "retained", "new-wait"):
