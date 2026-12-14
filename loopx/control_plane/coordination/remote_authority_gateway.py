@@ -87,6 +87,20 @@ def _inspection_io_failure(reason: str, message: str, action: str) -> dict[str, 
     }
 
 
+def _expand_readable_registry_path(raw: Path) -> Path:
+    if not str(raw).strip():
+        raise ValueError("registry path must be non-empty")
+    expanded = Path(raw).expanduser()
+    if expanded.is_symlink() and not expanded.exists():
+        raise OSError("registry symlink target is missing")
+    for parent in expanded.parents:
+        if parent.is_symlink() and not parent.is_dir():
+            raise OSError("registry parent symlink target is not a directory")
+        if parent.exists() and not parent.is_dir():
+            raise OSError("registry parent path is not a directory")
+    return expanded
+
+
 def inspect_remote_authority(registry_path: Path, goal_id: str, agent_id: str | None = None) -> dict[str, object]:
     from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
     from ..effect_runtime import EffectRuntimeStartupError, _node_executable
@@ -94,17 +108,11 @@ def inspect_remote_authority(registry_path: Path, goal_id: str, agent_id: str | 
     from ..runtime.runtime_projection_route import resolve_goal_command_source
 
     try:
-        if not str(registry_path).strip():
-            raise ValueError("registry path must be non-empty")
-        expanded_registry = Path(registry_path).expanduser()
-        if expanded_registry.is_symlink() and not expanded_registry.exists():
-            raise OSError("registry symlink target is missing")
+        expanded_registry = _expand_readable_registry_path(registry_path)
         # A shared registry is only a projection. Resolve before reading either
         # the binding or actor membership; a runtime override cannot own either.
         source_registry, _ = resolve_goal_command_source(expanded_registry, None, goal_id)
-        expanded_source = Path(source_registry).expanduser()
-        if expanded_source.is_symlink() and not expanded_source.exists():
-            raise OSError("source registry symlink target is missing")
+        expanded_source = _expand_readable_registry_path(source_registry)
         goal = load_goal_from_registry(expanded_source, goal_id)
     except (OSError, ValueError, RuntimeError):
         return _inspection_io_failure(

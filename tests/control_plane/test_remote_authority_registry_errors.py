@@ -154,3 +154,25 @@ def test_inspect_remote_authority_rejects_broken_symlink_and_missing_user_withou
         mirror_packet,
         forbidden_fragments=("missing-secret-target.json", str(broken_link)),
     )
+
+    # Dangling parent symlink and regular-file parent ancestor also fail closed as registry_unreadable.
+    dangling_parent_reg = broken_link / "registry.json"
+    _assert_registry_unreadable(
+        inspect_remote_authority(dangling_parent_reg, "full-speed", SCOPED_AGENT_ID),
+        forbidden_fragments=("missing-secret-target.json", str(broken_link)),
+    )
+    regular_file = tmp_path / "not-a-dir.txt"
+    regular_file.write_text("x", encoding="utf-8")
+    _assert_registry_unreadable(
+        inspect_remote_authority(regular_file / "registry.json", "full-speed", SCOPED_AGENT_ID),
+        forbidden_fragments=("not-a-dir.txt",),
+    )
+
+    # Positive contrast: valid symlink parent directory still resolves cleanly.
+    valid_link = tmp_path / "valid-parent-link"
+    valid_link.symlink_to(home_registry.parent)
+    valid_via_link = inspect_remote_authority(
+        valid_link / home_registry.name, "full-speed", SCOPED_AGENT_ID
+    )
+    assert valid_via_link["reason_code"] == "remote_authority_disabled"
+    assert valid_via_link["execution_admitted"] is False
