@@ -40,6 +40,10 @@ _LAZY_HOST_EXPORTS = {
     "plan_lark_event_collector": "loopx.extensions.lark.event_collector",
     "reconcile_lark_event_collector_route": "loopx.extensions.lark.event_collector_routes",
     "run_lark_event_collector": "loopx.extensions.lark.event_collector_runtime",
+    "cli_inspect_joined_chat_speak_status": "loopx.extensions.lark.joined_chat_speak_policy",
+    "cli_request_joined_chat_speak_grant": "loopx.extensions.lark.joined_chat_speak_policy",
+    "cli_decide_joined_chat_speak_grant": "loopx.extensions.lark.joined_chat_speak_policy",
+    "cli_register_agent_created_joined_chat": "loopx.extensions.lark.joined_chat_speak_policy",
     "catch_up_lark_group_history": "loopx.extensions.lark.group_history",
     "complete_lark_event_inbox_reactions": "loopx.extensions.lark.inbox_reactions",
     "mark_lark_event_inbox_processing": "loopx.extensions.lark.inbox_reactions",
@@ -364,6 +368,64 @@ def register_lark_inbox_commands(
     collector_run.add_argument("--config", required=True)
     collector_run.add_argument("--lark-cli-executable", required=True)
     collector_run.add_argument("--node-executable")
+    speak_status = sub.add_parser(
+        "speak-status",
+        help="Inspect per-chat speak policies and pending Speak-Grant requests for joined Lark groups.",
+    )
+    add_subcommand_format(speak_status)
+    speak_status.add_argument("--project", default=".")
+    speak_status.add_argument("--config", required=True)
+    speak_request = sub.add_parser(
+        "speak-request",
+        help="Preview or submit a strong (@Bot) or weak (proactive ambient) Speak-Grant request.",
+    )
+    add_subcommand_format(speak_request)
+    speak_request.add_argument("--project", default=".")
+    speak_request.add_argument("--config", required=True)
+    speak_request.add_argument("--chat-id", required=True)
+    speak_request.add_argument(
+        "--trigger-kind",
+        choices=("mention_in_observe_only_chat", "proactive_ambient_intervention"),
+        default="proactive_ambient_intervention",
+    )
+    speak_request.add_argument("--message-id")
+    speak_request.add_argument("--sender-id")
+    speak_request.add_argument("--intent", default="")
+    speak_request.add_argument("--preview", default="")
+    speak_request.add_argument("--execute", action="store_true")
+    speak_decide = sub.add_parser(
+        "speak-decide",
+        help="Preview or apply an Owner Speak-Grant decision without restarting ingress.",
+    )
+    add_subcommand_format(speak_decide)
+    speak_decide.add_argument("--project", default=".")
+    speak_decide.add_argument("--config", required=True)
+    speak_decide.add_argument("--request-id")
+    speak_decide.add_argument("--chat-id")
+    speak_decide.add_argument(
+        "--decision",
+        required=True,
+        choices=(
+            "approve_once",
+            "grant_reply_on_mention",
+            "grant_full_participant",
+            "set_read_only_alert",
+            "deny",
+        ),
+    )
+    speak_decide.add_argument("--actor-id")
+    speak_decide.add_argument("--execute", action="store_true")
+    speak_reg = sub.add_parser(
+        "speak-register-created",
+        help="Fast-track register an Agent-created collaboration group as reply_on_mention.",
+    )
+    add_subcommand_format(speak_reg)
+    speak_reg.add_argument("--project", default=".")
+    speak_reg.add_argument("--config", required=True)
+    speak_reg.add_argument("--chat-id", required=True)
+    speak_reg.add_argument("--agent-id", required=True)
+    speak_reg.add_argument("--reason")
+    speak_reg.add_argument("--execute", action="store_true")
     card_templates = sub.add_parser(
         "card-templates",
         help="List, describe, or render built-in preset Lark interactive card templates.",
@@ -1088,6 +1150,42 @@ def handle_lark_inbox_command(
                 lark_cli_executable=args.lark_cli_executable,
                 runtime_root=runtime_root_arg,
                 node_executable=args.node_executable,
+            )
+        elif args.lark_inbox_command == "speak-status":
+            payload = _host_export("cli_inspect_joined_chat_speak_status")(
+                project=args.project,
+                config_path=args.config,
+            )
+        elif args.lark_inbox_command == "speak-request":
+            payload = _host_export("cli_request_joined_chat_speak_grant")(
+                project=args.project,
+                config_path=args.config,
+                chat_id=args.chat_id,
+                trigger_kind=args.trigger_kind,
+                message_id=args.message_id,
+                sender_id=args.sender_id,
+                proposed_intent=args.intent,
+                message_preview=args.preview,
+                execute=args.execute,
+            )
+        elif args.lark_inbox_command == "speak-decide":
+            payload = _host_export("cli_decide_joined_chat_speak_grant")(
+                project=args.project,
+                config_path=args.config,
+                decision=args.decision,
+                request_id=args.request_id,
+                chat_id=args.chat_id,
+                actor_id=args.actor_id,
+                execute=args.execute,
+            )
+        elif args.lark_inbox_command == "speak-register-created":
+            payload = _host_export("cli_register_agent_created_joined_chat")(
+                project=args.project,
+                config_path=args.config,
+                chat_id=args.chat_id,
+                agent_id=args.agent_id,
+                reason=args.reason,
+                execute=args.execute,
             )
         else:
             payload = _host_export("inspect_lark_event_collector")(
