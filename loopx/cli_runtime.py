@@ -918,7 +918,12 @@ def _dispatch_common_command(
     if args.command == "doctor":
         from .cli_commands.doctor import handle_doctor_command
 
-        return handle_doctor_command(args, print_payload, registry_path=registry_path)
+        return handle_doctor_command(
+            args,
+            print_payload,
+            registry_path=registry_path,
+            registry_was_configured=registry_was_configured,
+        )
     if args.command == "commands":
         from .help_surface import (
             build_command_reference_payload, render_command_reference_markdown,

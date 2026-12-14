@@ -63,8 +63,33 @@ def register_doctor_command(
     return parser
 
 
+def _resolve_doctor_route_inputs(
+    *,
+    registry_path: Path | None,
+    runtime_root_override: str | None,
+    registry_was_configured: bool | None,
+    installation_only: bool,
+) -> tuple[Path | None, str | None]:
+    if registry_path is None or registry_was_configured is not False:
+        return registry_path, runtime_root_override
+    if installation_only or runtime_root_override is not None:
+        return None, runtime_root_override
+    from ..paths import RuntimeRouteStatus, configured_runtime_route
+
+    route = configured_runtime_route(registry_path=registry_path)
+    if route.get("default_status") is None:
+        return None, None
+    if route.get("status") == RuntimeRouteStatus.CONFIGURED:
+        return None, str(route["selected_runtime_root"])
+    return registry_path, None
+
+
 def handle_doctor_command(
-    args: argparse.Namespace, print_payload: PrintPayload, *, registry_path: Path | None = None,
+    args: argparse.Namespace,
+    print_payload: PrintPayload,
+    *,
+    registry_path: Path | None = None,
+    registry_was_configured: bool | None = None,
 ) -> int:
     host_options = {
         name: getattr(args, name, None)
@@ -83,12 +108,19 @@ def handle_doctor_command(
         from ..control_plane.effect_runtime import restart_effect_runtime
 
         restart = restart_effect_runtime()
+    installation_only = bool(getattr(args, "installation_only", False))
+    effective_registry_path, effective_runtime_root = _resolve_doctor_route_inputs(
+        registry_path=registry_path,
+        runtime_root_override=getattr(args, "runtime_root", None),
+        registry_was_configured=registry_was_configured,
+        installation_only=installation_only,
+    )
     payload = collect_doctor(
         deep=bool(args.deep),
         agent_type=args.agent_type,
-        installation_only=bool(getattr(args, "installation_only", False)),
-        registry_path=registry_path,
-        runtime_root_override=getattr(args, "runtime_root", None),
+        installation_only=installation_only,
+        registry_path=effective_registry_path,
+        runtime_root_override=effective_runtime_root,
         **host_options,
     )
     if restart is not None:
