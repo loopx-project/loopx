@@ -29,7 +29,7 @@ _GOVERNANCE_CONTRACT_REMINDER = (
     "Keep each `work_evidence` and `validation_evidence` item <=200 chars (1-8 public-safe items, <=1200 chars total per field) with zero local file paths. "
     "When `Steward governance replan context` supplies `writeback`: set `agent_vision_json` (JSON string of `goal_vision_replan_contract_v0`) keeping total counted text <=1400 chars (hard cap 1800; keep each `stride_decision` plan/reason/probe field <=60 chars), and omit `vision_unchanged_reason`. "
     "If keeping `current_agent_vision.vision_patch` identical, set `path_delta_mode='unchanged'` and `path_delta.outcome='continue'` (or `'no_change'`); if updating any `vision_patch` field or creating an initial baseline, set `path_delta_mode='material_replan'` and `path_delta.outcome='replan'`. "
-    "Populate `path_delta.evidence_refs` from `review.recent_evidence` (1-3 IDs), `todo_delta` using `retain:<todo_id>` only for verified IDs in `open_agent_todos` (<=8 items), and when `writeback.stride_control.required_on_periodic_review` is true include `agent_vision.stride_decision` using `stride_control.compact_authoring` (`stride_decision_v3`: string axes + 2-field `next_probe`) or full `stride_control` (`stride_decision_v2`), with exact `reference_context_id` and `reference_obligation_id` from `stride_control` (plus `previous_review` when `previous_decision_ref` is non-null). "
+    "Populate `path_delta.evidence_refs` from `review.recent_evidence` (1-3 IDs), `todo_delta` (<=8) using `retain:<todo_id>` for every ID in `review.current_agent_overdue_ready_deferred_todo_ids` first, then verified `open_agent_todos`. If the overdue count exceeds the supplied IDs, return `wait`. When `writeback.stride_control.required_on_periodic_review` is true include `agent_vision.stride_decision` using `stride_control.compact_authoring` (`stride_decision_v3`: string axes + 2-field `next_probe`) or full `stride_control` (`stride_decision_v2`), with exact `reference_context_id` and `reference_obligation_id` from `stride_control` (plus `previous_review` when `previous_decision_ref` is non-null). "
     "For `previous_review`, set `reference_decision_ref` to `review.decision_followthrough.previous_decision.evidence_ref` and populate `evidence_refs` ONLY with delivered `evidence_ref` IDs from `review.recent_evidence`, `review.decision_followthrough.observations`, or `review.decision_followthrough.ordinary_work.evidence` (never cite `previous_decision.evidence_ref`, `history_evidence_ref`, or undelivered IDs). "
     "If `review.decision_followthrough.observations` and `ordinary_work.evidence` are empty, set `adoption='unknown'`, `information_gain='unknown'`, and `goal_gain='unknown'`; if `planned_work` is non-empty and none of your cited `evidence_refs` appear in `planned_work[*].observation_refs` or `ordinary_evidence_refs` (or `execution_and_goal_gain=='unknown'`), set `adoption='unknown'` and `goal_gain='unknown'`. "
     "All review, writeback, stride_control, current_agent_vision, and open_agent_todos facts are already provided in Steward governance replan context below; return only the single typed JSON object directly without invoking periodic-report CLI commands or inspecting host source code."
@@ -139,6 +139,24 @@ def steward_followup_context(
     return payload
 
 
+def _review_deferred(view: Mapping[str, object], agent_id: object) -> dict[str, object]:
+    """Use only this actor's captured Quota findings. Never infer readiness from live Todo text."""
+    hygiene = as_mapping(view.get("todo_backlog_hygiene"))
+    if not agent_id or hygiene.get("agent_id") != agent_id:
+        return {}
+    count = as_mapping(hygiene.get("counts_by_finding")).get("current_agent_overdue_ready_deferred")
+    if type(count) is not int or count <= 0:
+        return {}
+    # Respect the vision checkpoint's eight-entry bound. An incomplete list
+    # cannot authorize partial accounting of the current review.
+    ids = hygiene.get("current_agent_overdue_ready_deferred_todo_ids")
+    complete = (isinstance(ids, list) and len(ids) == count <= 8
+                and all(isinstance(item, str) and item.strip() for item in ids)
+                and len(set(ids)) == count)
+    return {"current_agent_overdue_ready_deferred": count,
+            "current_agent_overdue_ready_deferred_todo_ids": ids if complete else []}
+
+
 def governance_replan_context(
     host: StewardTurnHostProtocol,
     actor: Mapping[str, object],
@@ -193,6 +211,7 @@ def governance_replan_context(
                 "triggers": review_view.get("triggers"),
                 "recent_evidence": recent_evidence,
                 "decision_followthrough": review_view.get("decision_followthrough"),
+                **_review_deferred(review_view, actor.get("agent_id")),
                 **({"todo_meta_goals": review_view["todo_meta_goals"]} if "todo_meta_goals" in review_view else {}),
             }
         writeback_view = _read_stage(packet.get("writeback"))

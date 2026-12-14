@@ -395,25 +395,21 @@ _CONTEXT_CAPTURE_PAGE_END = (
     "Do not rerun admission or ask the owner. File existence and page EOF are not retention proof."
 )
 CONTEXT_CAPTURE_SELECTION_GUIDANCE = (
-    "For known required pointers, repeat --select in one call without listing again. "
-    "For unknown pointers, use --list on the nearest known parent; add --list-depth 2 "
-    "when nested discovery helps, expanding only needed branches. "
-    "Size batches against the combined output budget; avoid selecting both a parent and its children. "
-    "A missing pointer rejects the batch: inspect its parent in this capture before retrying. "
+    "Batch known pointers with one --select per path. Skip listing. "
+    "For unknown pointers --list the nearest known parent, adding --list-depth 2 as needed. "
+    "Expand only relevant branches. Respect the combined output budget and avoid parent/child overlap. "
+    "A missing pointer rejects the batch. Inspect its parent in this capture before retrying. "
 )
 
 # A durable capture is a source library, not an instruction to import it all.
 CONTEXT_CAPTURE_NAVIGATION_GUIDANCE = (
-    "The complete decision is saved locally. Choose the sections needed for the current decision; "
-    "you do not need to read the whole file or drain all pages before working. "
+    "The full decision is saved locally. Read the sections you need and skip unrelated pages. "
     + CONTEXT_CAPTURE_SELECTION_GUIDANCE +
-    "Read applicable goals, acceptance criteria, constraints and stop conditions before dependent work; "
-    "read the current operation/settlement contract before effects, and supporting evidence when verification needs it. "
-    "An index is navigation, not evidence of reading or fresh authority. "
-    "Keep the original Turn/capture/effect identities. After compaction recover only missing necessary facts "
-    "from this capture; never rerun admission or repeat effects just to recover context. "
-    "Saved-file deltas may use unread baseline files; this is not a claim of retained model input. "
-    "Selected/index reads never establish full model-context retention. "
+    "Read applicable goals, acceptance criteria, constraints and stop conditions before dependent work, "
+    "the current operation/settlement contract before effects, and supporting evidence as verification requires. "
+    "An index cannot prove reading or fresh authority. Keep the original Turn/capture/effect IDs. "
+    "After compaction recover only missing required facts from this capture. Never repeat admission or effects for recovery. "
+    "File deltas may use unread bases and cannot prove retained input. Selected/index reads cannot prove full retention. "
 )
 
 # Native paging verifies capture bytes; the existing codec separately declares

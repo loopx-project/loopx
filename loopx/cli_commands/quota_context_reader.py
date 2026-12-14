@@ -469,6 +469,10 @@ def model_context_reference(view: dict[str, Any], *, reader_argv: list[str] | No
         return page_bytes, output_bytes
 
     page_bytes, output_bytes = command_budget(view["command"])
+    if view.get("first_read_reference") and reader_argv:
+        # Use the continuation spelling for commands rendered here. Keep
+        # the immutable machine recipe and forwarded commands intact.
+        reader_argv = compact_context_reader_route(reader_argv, bound=False)
 
     def reference(value: dict[str, Any], *, navigation: bool = False) -> dict[str, str]:
         path = Path(value["path"])
@@ -509,7 +513,7 @@ def model_context_reference(view: dict[str, Any], *, reader_argv: list[str] | No
             result["remaining_read_command"] = view["remaining_read_command"]
     result["instruction"] += (" Reader references keep complete digests locally; the CLI checks them on every page. "
         "A reference or digest grants no authority or freshness.")
-    if len(_native_output_bytes(result)) > min(output_bytes, 7900):
+    if not _native_navigation_fits(result, output_bytes):
         return view  # Preserve usable legacy recovery under a very small ceiling.
     return result
 
@@ -567,7 +571,7 @@ def _native_context_reference(projected: dict[str, Any], reference: dict[str, An
             "recovery.command reads current facts directly without that baseline.")
     # The reference must fit even under an explicit small caller ceiling.
     def fits() -> bool:
-        return len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= min(output_bytes, 7900)
+        return _native_navigation_fits(result, output_bytes)
     if first_read_requested or initial_read_pointers or include_vision_detail:
         overview = result.pop("overview")
         instruction = result["instruction"]
@@ -631,6 +635,14 @@ def _native_context_reference(projected: dict[str, Any], reference: dict[str, An
 def _native_output_bytes(value: dict[str, Any]) -> bytes:
     """Match immutable capture publication and compact CLI JSON, including LF."""
     return (json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+
+
+def _native_navigation_fits(view: dict[str, Any], output_bytes: int | None) -> bool:
+    """Apply the same caller and navigation limits to the whole response."""
+    limit = 7900
+    if output_bytes is not None:
+        limit = min(limit, output_bytes)
+    return len(_native_output_bytes(view)) <= limit
 
 
 def _native_context_read_bytes(reference: dict[str, Any], raw: bytes, *,
@@ -755,7 +767,7 @@ def _bounded_initial_read(navigation: dict[str, Any], plan: dict[str, Any], *,
         if not attach_page:
             navigation["first_read_reference"] = str(opening)
             return (navigation if len(_native_output_bytes(page)) <= output_bytes
-                and len(_native_output_bytes(navigation)) <= min(output_bytes, 7900) else None)
+                and _native_navigation_fits(navigation, output_bytes) else None)
         page["read_instruction"] = (
             "EOF ends the opening. Before work, read its content and follow navigation.remaining_read_command "
             "and its next_command cursor through the remaining initial context. Both views pin the same capture. "

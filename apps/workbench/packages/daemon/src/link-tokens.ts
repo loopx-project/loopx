@@ -2,10 +2,59 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
+export type LinkTokenScope = 'read' | 'operator';
+
+export const LINK_TOKEN_SCOPES: readonly LinkTokenScope[] = ['read', 'operator'] as const;
+
+export function isLinkTokenScope(value: unknown): value is LinkTokenScope {
+  return value === 'read' || value === 'operator';
+}
+
+/**
+ * Authorization boundary for temporary link tokens (`wl_…`).
+ *
+ * All link tokens — regardless of scope — are barred from link management, host administration and
+ * remote execution/proxying, interactive terminals, and desktop VNC control. Default `read` link
+ * tokens are additionally restricted to safe read-only routes (GET/HEAD plus the read-only batch
+ * path-presence query used to render thread links).
+ */
+export function linkTokenDenial(scope: LinkTokenScope, method: string, path: string): string | null {
+  if (path === '/api/auth/link-tokens' || path.startsWith('/api/auth/link-tokens/')) {
+    return 'link tokens cannot manage links';
+  }
+  if (/^\/api\/hosts\/[^/]+\/exec(?:\/|$)/.test(path)) {
+    return 'link tokens cannot execute host commands';
+  }
+  if (/^\/api\/hosts\/[^/]+\/proxy(?:\/|$)/.test(path)) {
+    return 'link tokens cannot proxy to other hosts';
+  }
+  if ((path === '/api/hosts' || path.startsWith('/api/hosts/')) && method !== 'GET' && method !== 'HEAD') {
+    return 'link tokens cannot administer hosts';
+  }
+  if (
+    path === '/api/terminals'
+    || path.startsWith('/api/terminals/')
+    || /^\/api\/agents\/[^/]+\/login-terminal(?:\/|$)/.test(path)
+  ) {
+    return 'link tokens cannot access terminals';
+  }
+  if (path === '/api/desktop' || path.startsWith('/api/desktop/')) {
+    return 'link tokens cannot access desktop control';
+  }
+  if (scope === 'read') {
+    const isReadOnlyPost = method === 'POST' && /^\/api\/threads\/[^/]+\/paths$/.test(path);
+    if (method !== 'GET' && method !== 'HEAD' && !isReadOnlyPost) {
+      return 'read-only link token cannot perform write actions';
+    }
+  }
+  return null;
+}
+
 /** One issued link token, as the settings page lists it. The token itself is kept only at issue
  * time — what is stored is its hash, so the file at rest cannot be used to log in. */
 export interface LinkTokenRecord {
   id: string;
+  scope: LinkTokenScope;
   createdAt: string;
   expiresAt: string;
   revokedAt: string | null;
@@ -18,7 +67,7 @@ interface StoredToken extends LinkTokenRecord {
 }
 
 export type LinkCheck =
-  | { ok: true; id: string; expiresAt: string }
+  | { ok: true; id: string; scope: LinkTokenScope; expiresAt: string }
   | { ok: false; reason: 'expired' | 'revoked' }
   | null;
 
@@ -71,21 +120,44 @@ export class LinkTokens {
       return;
     }
     const list = Array.isArray(parsed) ? parsed : [];
-    this.entries = list.filter((e): e is StoredToken =>
-      typeof e === 'object' && e !== null
-      && typeof (e as StoredToken).id === 'string'
-      && typeof (e as StoredToken).hash === 'string'
-      && typeof (e as StoredToken).createdAt === 'string'
-      && typeof (e as StoredToken).expiresAt === 'string');
+    const loaded: StoredToken[] = [];
+    for (const rawEntry of list) {
+      if (
+        typeof rawEntry !== 'object'
+        || rawEntry === null
+        || typeof (rawEntry as StoredToken).id !== 'string'
+        || typeof (rawEntry as StoredToken).hash !== 'string'
+        || typeof (rawEntry as StoredToken).createdAt !== 'string'
+        || typeof (rawEntry as StoredToken).expiresAt !== 'string'
+      ) {
+        continue;
+      }
+      const entry = rawEntry as Partial<StoredToken>;
+      loaded.push({
+        id: entry.id!,
+        hash: entry.hash!,
+        // Legacy records without a scope (or unknown scopes) fail closed to read-only.
+        scope: isLinkTokenScope(entry.scope) ? entry.scope : 'read',
+        createdAt: entry.createdAt!,
+        expiresAt: entry.expiresAt!,
+        revokedAt: typeof entry.revokedAt === 'string' ? entry.revokedAt : null,
+        lastUsedAt: typeof entry.lastUsedAt === 'string' ? entry.lastUsedAt : null,
+      });
+    }
+    this.entries = loaded;
   }
 
   /** Issues a new link token and returns it with its record. The token string exists only here. */
-  async issue(ttlDays = 7): Promise<{ token: string; record: LinkTokenRecord }> {
+  async issue(ttlDays = 7, scope: LinkTokenScope = 'read'): Promise<{ token: string; record: LinkTokenRecord }> {
+    if (!isLinkTokenScope(scope)) {
+      throw new Error(`invalid link token scope: ${String(scope)}`);
+    }
     const token = `wl_${randomBytes(24).toString('hex')}`;
     const at = this.now();
     const entry: StoredToken = {
       id: randomBytes(8).toString('hex'),
       hash: hashToken(token),
+      scope,
       createdAt: at.toISOString(),
       expiresAt: new Date(at.getTime() + Math.max(1, Math.min(90, ttlDays)) * DAY_MS).toISOString(),
       revokedAt: null,
@@ -110,7 +182,7 @@ export class LinkTokens {
       entry.lastUsedAt = used;
       // Best-effort persistence of the usage stamp; a lost stamp costs the settings page a date, nothing more.
       void this.enqueueSave().catch(() => {});
-      return { ok: true, id: entry.id, expiresAt: entry.expiresAt };
+      return { ok: true, id: entry.id, scope: entry.scope, expiresAt: entry.expiresAt };
     }
     return null;
   }
@@ -126,6 +198,11 @@ export class LinkTokens {
     entry.revokedAt = this.now().toISOString();
     await this.enqueueSave();
     return true;
+  }
+
+  /** Waits for any queued persistence write (such as a best-effort usage stamp) to settle. */
+  flush(): Promise<void> {
+    return this.writing;
   }
 
   /** Every write goes through one queue: a usage stamp landing while a revoke saves must not

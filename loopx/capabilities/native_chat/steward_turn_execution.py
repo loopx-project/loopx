@@ -115,6 +115,8 @@ def _finalize_candidate_and_build_result(
 
     candidate = parse_model_json(str(response.get("message") or ""))
     kernel_candidate = as_dict(candidate) if isinstance(candidate, Mapping) else None
+    if kernel_candidate is not None and actor.get("schema_version") == "loopx_managed_session_actor_v0":
+        kernel_candidate.pop("inbox_actions", None)
     if isinstance(adapter, ArkMaChatAdapter) and requires_remote_context_recovery(kernel_candidate):
         import uuid
 
@@ -409,6 +411,7 @@ def execute_steward_turn(
     from ...cli_commands.turn import handle_turn_command
     from ...cli_commands.turn_action_selection import NativeTaskSelector
     from .managed_goal_continuation import current_advancement_choice
+    from .managed_inbox_read import ManagedInbox, managed_inbox_read
     from ...control_plane.turn_driver.host_candidate import build_result, extract_turn_authority
     from .antigravity_adapter import ANTIGRAVITY_IDLE_TIMEOUT_SEC, AntigravityAdapter
     from .codex_adapter import CodexAppServerAdapter
@@ -489,19 +492,36 @@ def execute_steward_turn(
         "validation_error": None,
     }
     managed_leases = ExitStack()
+    receivers: dict[str, ManagedInbox] = {}
+
+    def apply_receiver_actions(outcome: dict[str, object]) -> None:
+        receiver = receivers.pop(str(outcome.get("resume_turn_key")), None)
+        if receiver is None:
+            return
+        summary = receiver.apply(
+            outcome, actor, registry_path=registry_path, runtime_root=runtime_root,
+            # Settlement has already closed the task lease. An Inbox decision
+            # uses the current actor grant, never an expired task write grant.
+            recheck=lambda: current_session(None),
+        )
+        if summary:
+            outcome["receiver_followthrough"] = summary
 
     def report_lease_proof() -> dict[str, object]:
         return host._task_lease_proof(request, report_lease)
+
+    def current_session(observed: dict[str, object] | None) -> None:
+        fresh = host.store.load_turn(session_id, turn_id)
+        host._admit(request, turn=fresh, observed=observed, selection_recovery=selection_recovery)
+        if getattr(adapter, "upstream_thread_id", None) != original_thread:
+            raise ValueError("the original steward native thread changed")
 
     def current(
         observed: dict[str, object] | None = None,
         *,
         allow_settled_self_release: bool = False,
     ) -> None:
-        fresh = host.store.load_turn(session_id, turn_id)
-        host._admit(request, turn=fresh, observed=observed, selection_recovery=selection_recovery)
-        if getattr(adapter, "upstream_thread_id", None) != original_thread:
-            raise ValueError("the original steward native thread changed")
+        current_session(observed)
         if report_lease:
             report_lease_proof()
         if managed_lease and managed_lease_request is not None:
@@ -794,12 +814,14 @@ def execute_steward_turn(
             deliver_model_input=deliver_model_input,
             remote_only_sandbox=remote_only_ma,
         )
+        receiver = None
         if managed_native and isinstance(adapter, CodexAppServerAdapter) and not adapter.uses_oar_backend:
-            from .managed_inbox_read import managed_inbox_read
+            receiver = ManagedInbox()
 
             try:
                 prompt += managed_inbox_read(actor=actor, authority=authority, registry_path=registry_path,
-                                             runtime_root=runtime_root, workspace=Path(str(admitted["workspace_path"])))
+                                             runtime_root=runtime_root, workspace=Path(str(admitted["workspace_path"])),
+                                             receiver=receiver)
             except (OSError, RuntimeError, ValueError):
                 # A read may already have recorded delivery. Don't retry an uncertain receipt.
                 note = "The required Inbox read is incomplete. Check the original receipts before retrying this Turn."
@@ -880,14 +902,17 @@ def execute_steward_turn(
         try:
             typed_adapter = cast(_TurnAdapterProtocol, adapter)
             sink_fn = cast(Callable[[str, dict[str, object]], None] | None, event_sink)
-            # Calendar responses are available to Chat after the original result is verified.
+            # Calendar and private receiver results can contain control data even
+            # on a later Turn with no new requests. Keep activity events and
+            # publish the host-verified answer, never raw model answer events.
+            filter_answer = receiver is not None or dispatch_governance or request.get("work_kind") == "scheduled_task"
             invocation_sink = (
                 (
                     lambda kind, payload: sink_fn(kind, payload)
                     if kind not in {"answer.delta", "answer.final", "turn.native_result"}
                     else None
                 )
-                if (dispatch_governance or request.get("work_kind") == "scheduled_task") and sink_fn is not None
+                if filter_answer and sink_fn is not None
                 else sink_fn
             )
             if managed_native and dispatch_governance:
@@ -956,6 +981,10 @@ def execute_steward_turn(
         if write_authorized_undeclared and built.get("result_kind") == "validated_completion":
             return as_dict(build_result(native_request, None,
                 fallback_reason="Undeclared tasks cannot settle validated_completion without independent completion validation."))
+        if receiver is not None and receiver.items:
+            key = str(built["turn_key"])
+            receiver.propose(str(response.get("message") or ""), key)
+            receivers[key] = receiver
         if managed_turn or steward_advancement:
             managed_answer = str(built.get("summary") or "")
         kind = built.get("result_kind")
@@ -1082,6 +1111,7 @@ def execute_steward_turn(
                 and as_mapping(governance.get("selection_rejection")).get("reason_code") == "autonomous_replan"
             ):
                 governance = probe_governance(None)
+            apply_receiver_actions(governance)
             host.store.append_event(session_id, turn_id, kind="native_loopx.replan_result", payload=governance)
             if governance.get("status") != "committed" or governance.get("result_kind") != "replan_required":
                 assert original is not None
@@ -1241,6 +1271,7 @@ def execute_steward_turn(
                         adv_governance = adv_governance_retry
             finally:
                 governance_work = False
+            apply_receiver_actions(adv_governance)
             host.store.append_event(session_id, turn_id, kind="native_loopx.replan_result", payload=adv_governance)
             replan_cleared = (
                 adv_governance.get("status") == "committed" and adv_governance.get("result_kind") == "replan_required"
@@ -1268,6 +1299,7 @@ def execute_steward_turn(
             (result.get("resume_turn_key"), result.get("result_kind")), ("", False))
         if read_only:
             result["task_read_only"] = True
+    apply_receiver_actions(result)
     _append_native_result_with_readback(host, session_id=session_id, turn_id=turn_id, result=result)
     return finalize_steward_execution_response(
         host,

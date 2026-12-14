@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import socket
 import stat
@@ -44,12 +45,14 @@ from .quota_context_reader import (
     bind_capture_selection_transport as bind_capture_selection_transport,
     _native_context_read_bytes as _native_context_read_bytes,
     _native_context_reference,
+    _native_navigation_fits,
     _native_output_bytes,
     model_context_reference as model_context_reference,
     read_context_capture as read_context_capture,
 )
 
 MAX_INLINE_WORK_RESPONSE_BYTES = 9000
+_LOG = logging.getLogger(__name__)
 
 
 def native_context_activation(args: argparse.Namespace) -> dict[str, Any]:
@@ -482,8 +485,16 @@ def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespa
         include_work_opening=getattr(args, "quota_command", None) == "should-run",
         include_vision_detail=progressive_enabled and "vision" in detail_sections,
         max_page_output_bytes=max_output_bytes, reader_argv=reader_argv)
-    return _present_work_opening(view, reader_argv=reader_argv,
-        output_limit=max_output_bytes)
+    readable = _present_work_opening(view, reader_argv=reader_argv, output_limit=max_output_bytes)
+    if progressive_enabled and captured_file_host is None and directory is not None and view.get("first_read_reference"):
+        from ..control_plane.turn_driver.native_selection_layout import SELECTION_DECODING_GUIDANCE
+
+        # A reader may choose its decoder before seeing the first page. Add
+        # the hint last so it never displaces an opening or settlement step.
+        candidate = {**readable, "instruction": readable["instruction"] + " " + SELECTION_DECODING_GUIDANCE}
+        if _native_navigation_fits(candidate, max_output_bytes):
+            return candidate
+    return readable
 
 
 def progressive_context_or_current(payload: dict[str, Any], args: argparse.Namespace, *,
@@ -540,8 +551,12 @@ def _progressive_context_capture_view_with_initial_reference(
                     payload,
                 ),
             )
-        except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
-            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
+            _LOG.debug(
+                "Best-effort pre-allocation context-delivery pruning failed: %s",
+                type(exc).__name__,
+                exc_info=True,
+            )
         directory = Path(tempfile.mkdtemp(prefix="context-", dir=root))
     if payload.get("schema_version") == COMPLETE_TURN_DECISION_VERSION:
         surface = "complete_turn"
@@ -812,8 +827,12 @@ def budgeted_settlement_result(
                 runtime_root=resolved_runtime,
                 protected_names=lambda: protected_context_delivery_names(root, payload),
             )
-        except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
-            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
+            _LOG.debug(
+                "Best-effort pre-allocation context-delivery pruning failed: %s",
+                type(exc).__name__,
+                exc_info=True,
+            )
         directory = Path(tempfile.mkdtemp(prefix="settlement-", dir=root))
         saved = directory / "result.json"
         digest = write_decision_capture(saved, payload)

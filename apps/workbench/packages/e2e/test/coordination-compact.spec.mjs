@@ -20,6 +20,7 @@ test('compact works from a collaboration composer on desktop and phone in both t
         const page = await context.newPage();
         await openUi(page, daemon);
         if (mobile) await page.locator('.menu-btn').click();
+        await page.getByTestId('sidebar-seg-chat').click();
         await page.locator('.thread-title', { hasText: title }).first().click();
         await openCollaboration(page);
         await page.getByRole('button', { name: '协作设置', exact: true }).click();

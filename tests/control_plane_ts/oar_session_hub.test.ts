@@ -319,6 +319,16 @@ test("error_mapping converts typed OAR errors and FailureClass outcomes into Loo
   assert.equal(rateLimited.retryable, true);
   assert.equal(rateLimited.recovery_kind, "resume_session");
 
+  const exited = mapOarTurnOutcomeToLoopxFailure({
+    kind: "failed",
+    failure: "runtime_exited",
+    reason: "native process exited during execution",
+  });
+  assert.ok(exited);
+  assert.equal(exited.failure_kind, "transport_lost");
+  assert.equal(exited.session_invalidated, false);
+  assert.equal(exited.recovery_kind, "resume_session");
+
   const schemaFail = mapOarTurnOutcomeToLoopxFailure({
     kind: "failed",
     failure: "output_schema",

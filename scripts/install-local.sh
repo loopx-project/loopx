@@ -832,11 +832,8 @@ if [[ "$promote_default" == "1" ]]; then
   # Preparing shared Chat assets is part of the guarded installation.
   mkdir -p "$releases_dir"
   run_under_install_guard "$@"
-  # Only the dedicated native-account environment tracks the target release.
-  # The update driver supplies the current snapshot's pinned Python here.
-  if [[ "$LOOPX_PYTHON" == "$HOME/.local/share/loopx/providers/native-accounts/"* ]]; then
-    LOOPX_PYTHON="$("$LOOPX_PYTHON" -I -B "$repo_root/loopx/hosts/native_provider_distribution.py")"
-  fi
+  # The distribution owner also recognizes the login user's provider under a staged HOME.
+  LOOPX_PYTHON="$("$LOOPX_PYTHON" -I -B "$repo_root/loopx/hosts/native_provider_distribution.py")"
 fi
 update_stage frontend
 if [[ "${LOOPX_PREBUILT_RUNTIME:-0}" == "1" ]]; then

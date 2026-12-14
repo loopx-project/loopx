@@ -192,6 +192,51 @@ export function withExternalSessions(threads: Thread[], external: ExternalSessio
 export const isLoopxRow = (thread: Thread): boolean =>
   Boolean(thread.external ? thread.external.loopx : (thread.loopxInfo || goalOf(thread)));
 
+export interface HostedLoop {
+  thread: Thread;
+  hostId: string | null;
+}
+
+interface LoopGoalGroup {
+  key: string;
+  goalId: string;
+  hostId: string | null;
+  title: string;
+  available: boolean;
+  items: HostedLoop[];
+}
+
+/** Partition the existing activity order without joining hosts or inferring a Goal from a title or cwd. */
+export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly { goalId: string; title: string }[] = []): LoopGoalGroup[] {
+  const directory = new Map(goals.map(goal => [goal.goalId, goal.title.trim() || goal.goalId]));
+  const groups = new Map<string, LoopGoalGroup>();
+  for (const item of items) {
+    const { thread, hostId } = item;
+    const info = thread.external ? thread.external.loopx : thread.loopxInfo;
+    const binding = thread.external ? null : goalOf(thread);
+    const goalId = binding?.goalId || info?.goalId;
+    if (!goalId) continue;
+    const missing = Boolean(info?.missing);
+    const key = JSON.stringify(['goal', hostId, goalId, missing]);
+    const name = !missing && directory.get(goalId);
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        key, goalId, hostId, available: Boolean(name),
+        title: name || binding?.goalTitle?.trim() || info?.goalTitle?.trim() || goalId, items: [],
+      };
+      groups.set(key, group);
+    }
+    group.items.push(item);
+  }
+  const counts = new Map<string, number>();
+  for (const { title } of groups.values()) counts.set(title, (counts.get(title) ?? 0) + 1);
+  for (const group of groups.values()) {
+    if (counts.get(group.title)! > 1 && group.title !== group.goalId) group.title += ' · ' + group.goalId;
+  }
+  return [...groups.values()];
+}
+
 export type SidebarKindFilter = 'all' | 'main' | 'ordinary';
 export type SidebarTabKind = 'ordinary' | 'main';
 
@@ -973,9 +1018,9 @@ export interface HostSource {
 }
 
 export interface MergedModel {
-  groups: Array<{ key: string; label: string; items: Array<{ thread: Thread; hostId: string | null }> }>;
+  groups: Array<{ key: string; label: string; items: HostedLoop[] }>;
   /** Threads the person marked done, together at the bottom under one fold. */
-  done: Array<{ thread: Thread; hostId: string | null }>;
+  done: HostedLoop[];
   count: number;
   /** Machines not read yet, unreachable or failing, in the order given: the list says so rather than leaving them out. */
   notes: HostSource[];

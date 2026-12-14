@@ -936,3 +936,24 @@ def test_pytest_timeout_dumps_blocked_test_and_exits(tmp_path: Path) -> None:
     assert completed.returncode == 1, completed.stdout + completed.stderr
     assert "Timeout (" in completed.stderr
     assert "in test_blocked" in completed.stderr
+
+
+def test_lint_test_suite_covers_all_loopx_packages_and_tab_indentation() -> None:
+    workflow = yaml.load(WORKFLOW, Loader=yaml.BaseLoader)
+    lint_step = next(
+        step
+        for step in workflow["jobs"]["kernel-static-checks"]["steps"]
+        if step.get("name") == "Lint test suite"
+    )
+    tokens = shlex.split(lint_step["run"])
+    assert tokens[:4] == ["python", "-m", "ruff", "check"]
+    assert "--extend-select" in tokens
+    select_index = tokens.index("--extend-select")
+    assert "W191" in tokens[select_index + 1].split(",")
+    positional = [
+        token
+        for idx, token in enumerate(tokens[4:], start=4)
+        if not token.startswith("-") and tokens[idx - 1] != "--extend-select"
+    ]
+    assert "tests" in positional
+    assert "loopx" in positional

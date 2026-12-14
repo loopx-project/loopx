@@ -179,3 +179,12 @@ def test_bundle_digest_verifies_entries_beyond_the_first_batch(tmp_path, monkeyp
     (modules / "unexpected.node").write_bytes(b"invalid")
     with pytest.raises(RuntimeError, match="contains a platform-specific binary"):
         oar_distribution._bundle_files(tmp_path)
+
+
+def test_npm_cmd_uses_local_drive_cwd_for_extended_windows_staging():
+    from pathlib import PureWindowsPath
+
+    staging = PureWindowsPath(r"\\?\D:\candidate path\install")
+    assert oar_distribution._npm_cwd(staging) == PureWindowsPath(r"D:\candidate path\install")
+    for other in (PureWindowsPath(r"\\?\UNC\server\share\install"), Path("install")):
+        assert oar_distribution._npm_cwd(other) == other

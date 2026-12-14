@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
 
 test('compact references coexist with notes, survive reload/failure/queue editing, and work on four layouts', { timeout: 180000 }, async () => {
-  const daemon = await startDaemon();
+  // Quote a visible answer, not the fake model's default echo of every runtime instruction.
+  const daemon = await startDaemon({ FAKE_PI_VISIBLE_ECHO: '1' });
   const browser = await launchBrowser();
   const shots = process.env.LOOPX_WORKBENCH_REFERENCE_SHOTS;
   if (shots) mkdirSync(shots, { recursive: true });
@@ -47,7 +48,8 @@ test('compact references coexist with notes, survive reload/failure/queue editin
       await page.locator('.reference-option', { hasText: 'Reference source' }).click();
       await composer.locator('.context-reference').waitFor();
       assert.equal(await input.inputValue(), 'Please use ');
-      await composer.getByRole('button', { name: '引用会话或目录', exact: true }).click();
+      await composer.getByRole('button', { name: '添加与模式', exact: true }).click();
+      await page.getByRole('menuitem', { name: '引用会话或目录', exact: true }).click();
       await page.getByRole('tab', { name: /目录/ }).click();
       await page.getByRole('button', { name: '引用此目录', exact: true }).click();
       await composer.locator('.context-reference').nth(1).waitFor();
@@ -70,7 +72,8 @@ test('compact references coexist with notes, survive reload/failure/queue editin
       if (shots) await page.screenshot({ path: join(shots, `${mobile ? 'mobile' : 'desktop'}-${theme}-details.png`) });
       await page.getByRole('button', { name: '关闭', exact: true }).last().click();
       if (shots) await page.screenshot({ path: join(shots, `${mobile ? 'mobile' : 'desktop'}-${theme}-composer.png`) });
-      await composer.getByRole('button', { name: '引用会话或目录', exact: true }).click();
+      await composer.getByRole('button', { name: '添加与模式', exact: true }).click();
+      await page.getByRole('menuitem', { name: '引用会话或目录', exact: true }).click();
       await page.locator('.reference-picker').waitFor();
       await page.getByRole('tab', { name: /目录/ }).click();
       await page.getByRole('button', { name: '引用此目录', exact: true }).waitFor();
@@ -105,7 +108,12 @@ test('compact references coexist with notes, survive reload/failure/queue editin
       const started = events.findLast(event => event.type === 'turn.started');
       assert.match(started.data.text, /loopx-context references/);
       assert.match(started.data.text, /\[注释 1\]/);
-      assert.ok(!started.data.displayText.includes('loopx-context'));
+      // displayText carries structured attachment metadata, never the agent's reader command.
+      const visible = /^<loopx-context kind="references">\n([^\n]+)\n<\/loopx-context>\n\n([\s\S]+)$/.exec(started.data.displayText);
+      assert.ok(visible);
+      assert.deepEqual(JSON.parse(visible[1]).map(ref => ref.kind).sort(), ['directory', 'thread']);
+      assert.equal(visible[2], '[注释 1]\n> hi there Please explain the design.\n\nCompare these references and follow note 1.');
+      assert.doesNotMatch(started.data.displayText, /loopx-context references|kind="reference-reader"/);
       assert.ok(!started.data.displayText.includes('loochat-reference-reader'));
       await idle(thread.id);
       await page.locator('.row.user').last().getByRole('button', { name: '编辑这条消息', exact: true }).click();

@@ -10,7 +10,7 @@ import { clockLabel, deliveredPreview } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, sanitizeSidebarTitle, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter, type SidebarTabKind } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, groupLoopsByGoal, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, sanitizeSidebarTitle, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostedLoop, type HostSource, type SidebarKindFilter, type SidebarTabKind } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { DialogSurface } from './Dialog';
 import { HostSwitcher } from './Hosts';
@@ -358,8 +358,9 @@ export function Sidebar({
   // While searching, the tab/workspace bar is hidden, so search spans both Chat and loop across workspaces.
   const activeKindFilter: SidebarKindFilter = search.trim() ? 'all' : effectiveKind;
   const kindFilteredRows = filterThreadsByKind(everyRow, activeKindFilter);
-  // Workspace chips follow the active tab's rows so Chat and loop tabs each carry accurate project counts.
-  const workspaceChips = merged ? [] : buildWorkspaceChips(kindFilteredRows, {
+  const byGoal = activeKindFilter === 'main';
+  // Only Chat groups by directory. A Goal can span several workspaces.
+  const workspaceChips = merged || byGoal ? [] : buildWorkspaceChips(kindFilteredRows, {
     personalDirectory,
     label: (cwd) => (cwd === personalDirectory ? t('personal.private') : folderName(cwd)),
     needsYouGoals,
@@ -389,20 +390,20 @@ export function Sidebar({
       })
     : null;
   const mergedModel = filteredMerged ? buildMerged(filteredMerged, search, new Date(), selectedId) : null;
-  const statusPartition = !mergedModel && !search.trim()
+  const statusPartition = !byGoal && !mergedModel && !search.trim()
     ? partitionSidebarStatusGroups(withExternal, { selectedId, needsYouGoals, dispatchedChildren, members, forks })
     : null;
   // The status groups (needs you, in progress) head the list in both views; what they hold is left
   // out of the time order and of the folder groups below them, so nothing is listed twice. While
   // searching there are no status groups and the time order keeps its own urgent group.
   const restRows = statusPartition ? statusPartition.rest : withExternal;
-  const activityModel = byActivity && !mergedModel
+  const activityModel = (byGoal || byActivity) && !mergedModel
     ? buildActivity(restRows, search, new Date(), selectedId, { forks, members })
     : null;
   const model = buildSidebar(restRows, sections, search);
   const totalVisibleInDefault = (activityModel ? activityModel.count : model.count) + (statusPartition ? statusPartition.need.length + statusPartition.working.length : 0);
   // Out of their project groups, rows say where they are and what was asked last.
-  const flat = byActivity || Boolean(mergedModel);
+  const flat = byGoal || byActivity || Boolean(mergedModel);
   const wanted = sidebarAttentionCount(threads, selectedId, { forks, members });
   const waitingDispatched = dispatchedChildren
     ? [...dispatchedChildren.values()].flat().filter((thread) => thread.waiting).length
@@ -505,8 +506,7 @@ export function Sidebar({
     const parentDone = Boolean(thread.doneAt) && !inDone;
     const loopRow = isLoopxRow(thread);
     const childList = loopRow ? (dispatchedChildren?.get(thread.id) ?? []) : [];
-    const goalNeedsYou = Boolean(thread.loopxInfo?.goalId && needsYouGoals.has(thread.loopxInfo.goalId));
-    const isWaiting = mark === 'waiting' || goalNeedsYou || childList.some((c) => c.waiting);
+    const isWaiting = mark === 'waiting' || childList.some((c) => c.waiting);
     const isRunning = !isWaiting && (thread.status === 'running' || childList.some((c) => c.status === 'running'));
     const dotTone = isWaiting ? 'waiting' : mark === 'error' ? 'error' : isRunning ? 'running' : 'idle';
     const rightMeta = offline ? (
@@ -548,7 +548,7 @@ export function Sidebar({
             {flat && on?.label && <span className="thread-host" title={on.label}>{on.label}</span>}
             {handoff || managed
               ? <span className="thread-note">{t(managed ? 'loopx.handoff.managed' : 'loopx.handoff.incomplete')}</span>
-              : flat && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
+              : flat && !byGoal && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
           </span>
           {detail && <span className="thread-preview">{detail}</span>}
         </span>
@@ -586,7 +586,7 @@ export function Sidebar({
                 <span className={`thread-row-dot is-${dotTone}`} aria-hidden="true" />
               )}
               <span className="thread-title">{thread.title}</span>
-              {flat && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
+              {flat && !byGoal && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
             </span>
           </span>
           <span className="thread-right-meta">
@@ -924,6 +924,57 @@ export function Sidebar({
   const labelOf = new Map((merged ?? []).map((s) => [s.hostId, s.label]));
   const offlineOf = new Map((merged ?? []).filter(s => s.state === 'offline').map(s => [s.hostId, t('sidebar.merged.offline', s.label, clock(s.at))]));
   const agentsOf = new Map((merged ?? []).map((s) => [s.hostId, s.agents ? new Map(s.agents.map((a) => [a.id, a])) : null]));
+  const hostedEntry = ({ thread, hostId: on }: HostedLoop, inDone = false) => (
+    <Fragment key={JSON.stringify([on, thread.id])}>
+      {entry(thread, mergedModel ? {
+        hostId: on,
+        label: byGoal || on === null ? undefined : labelOf.get(on),
+        offline: offlineOf.get(on),
+        open: on === hostId ? undefined : () => onOpenElsewhere?.(on, thread.id),
+        agents: on === hostId ? undefined : agentsOf.get(on) ?? null,
+      } : undefined, inDone)}
+    </Fragment>
+  );
+  const goalGroups = byGoal ? groupLoopsByGoal(
+    mergedModel?.groups.flatMap(group => group.items)
+      ?? activityModel?.groups.flatMap(group => group.threads.map(thread => ({ thread, hostId }))) ?? [],
+    directory?.goals,
+  ) : [];
+  const selectedGroup = selectedId && goalGroups.find(group => group.hostId === hostId && group.items.some(({ thread }) =>
+    thread.id === selectedId || forks?.get(thread.id)?.some(fork => fork.thread.id === selectedId),
+  ))?.key;
+  useEffect(() => {
+    // Reveal a new selection once, while letting the user collapse its group afterwards.
+    if (selectedGroup && collapsed.has(selectedGroup)) toggle(selectedGroup);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedGroup, selectedId]);
+
+  const goalSections = goalGroups.map(group => {
+    const open = isOpen(group.key);
+    const active = group.available && directory?.selectedGoalId === group.goalId;
+    const need = !mergedModel && needsYouGoals.has(group.goalId) && !group.items.every(item => item.thread.loopxInfo?.missing);
+    const machine = mergedModel && labelOf.get(group.hostId);
+    const title = machine ? group.title + ' · ' + machine : group.title;
+    return (
+      <section key={group.key} className="thread-group loop-goal" aria-label={title} data-loop-goal={group.goalId}>
+        <div className="loop-goal-heading">
+          <button className="loop-goal-toggle" type="button" aria-expanded={open}
+            aria-label={t(open ? 'sidebar.collapseGoal' : 'sidebar.expandGoal', title)} onClick={() => toggle(group.key)}>
+            <IconChevron size={13} open={open} />
+          </button>
+          <button className="loop-goal-title" type="button" title={title} aria-current={active ? 'page' : undefined}
+            aria-expanded={group.available ? undefined : open}
+            onClick={() => group.available ? directory?.open(group.goalId) : toggle(group.key)}>
+            <span>{title}</span>
+            {need && <span className="sidebar-ws-dot is-waiting" role="img" aria-label={t('sidebar.statusGroup.need')} />}
+            <span className="loop-goal-count">{group.items.length}</span>
+          </button>
+        </div>
+        {open && <div className="loop-goal-members">{group.items.map(item => hostedEntry(item))}</div>}
+      </section>
+    );
+  });
+
   const groups = mergedModel ? (
     <nav className="thread-groups activity merged" aria-label={t('sidebar.merged.label')}>
       {mergedModel.notes.filter(n => n.state !== 'offline').map((n) => (
@@ -932,21 +983,10 @@ export function Sidebar({
         </p>
       ))}
       {mergedModel.count === 0 && !mergedModel.notes.some((n) => n.state === 'loading') && (offlineOf.size ? <p className="group-empty">{t('sidebar.hostDown')}</p> : empty)}
-      {mergedModel.groups.map((g) => (
+      {byGoal ? goalSections : mergedModel.groups.map((g) => (
         <section key={g.key} className="thread-group" aria-label={g.label}>
           <div className="group-label">{g.label}</div>
-          {g.items.map(({ thread, hostId: on }) => (
-            <Fragment key={`${on ?? ''}:${thread.id}`}>
-              {entry(thread, {
-                hostId: on,
-                // The hub's own machine is the usual one; only threads elsewhere are named.
-                label: on === null ? undefined : labelOf.get(on),
-                offline: offlineOf.get(on),
-                open: on === hostId ? undefined : () => onOpenElsewhere?.(on, thread.id),
-                agents: on === hostId ? undefined : agentsOf.get(on) ?? null,
-              })}
-            </Fragment>
-          ))}
+          {g.items.map(item => hostedEntry(item))}
         </section>
       ))}
       {doneFold(
@@ -958,25 +998,15 @@ export function Sidebar({
             mergedForksByHost?.get(on)?.get(thread.id)?.some((f) => f.thread.id === selectedId) ||
             (!isLoopxRow(thread) && (mergedMembersByHost?.get(on)?.get(thread.id)?.some((m) => m.id === selectedId) ?? false)),
           )
-          .map(({ thread, hostId: on }) => (
-            <Fragment key={`${on ?? ''}:${thread.id}`}>
-              {entry(thread, {
-                hostId: on,
-                label: on === null ? undefined : labelOf.get(on),
-                offline: offlineOf.get(on),
-                open: on === hostId ? undefined : () => onOpenElsewhere?.(on, thread.id),
-                agents: on === hostId ? undefined : agentsOf.get(on) ?? null,
-              }, true)}
-            </Fragment>
-          )),
+          .map(item => hostedEntry(item, true)),
       )}
     </nav>
   ) : activityModel ? (
-    <nav className="thread-groups activity" aria-label={t('sidebar.threadsByActivity')}>
+    <nav className="thread-groups activity" aria-label={t(byGoal ? 'sidebar.loopsByGoal' : 'sidebar.threadsByActivity')}>
       {activityModel.count === 0 && !statusPartition?.need.length && !statusPartition?.working.length && empty}
       {statusPartition && statusGroup('need', t('sidebar.statusGroup.need'), statusPartition.need)}
       {statusPartition && statusGroup('working', t('sidebar.statusGroup.working'), statusPartition.working)}
-      {activityModel.groups.map((g) => (
+      {byGoal ? goalSections : activityModel.groups.map((g) => (
         <section key={g.key} className="thread-group" aria-label={g.label}>
           <div className="group-label">{g.label}</div>
           {groupedRows(g.threads)}
@@ -1146,7 +1176,7 @@ export function Sidebar({
             <span className="sidebar-top-actions">
               {/* The bell switches the list between the time order (the default) and the folders,
                   and its dot says something waits on the person. The same bell in both orders. */}
-              {!down && (
+              {!down && !byGoal && (
                 <button
                   type="button"
                   className={`round-btn activity-btn${byActivity ? ' on' : ''}`}
