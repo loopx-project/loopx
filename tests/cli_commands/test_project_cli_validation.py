@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,10 +14,16 @@ from loopx.control_plane.coordination.local_authority import (
 )
 
 
-def _run_cli(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+def _run_cli(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-m", "loopx.cli", "--format", "json", *args],
         cwd=str(cwd),
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -209,3 +216,127 @@ def test_project_command_catches_local_coordination_authority_unavailable(
     assert emitted[0]["error_code"] == "invalid_runtime_root"
     assert emitted[0]["stage"] == "authority_read"
     assert "absolute path" in str(emitted[0]["error"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ~user home lookup raises RuntimeError")
+def test_project_commands_handle_home_expansion_and_missing_user_without_traceback(
+    tmp_path: Path,
+) -> None:
+    fake_home = tmp_path / "home"
+    knowledge = fake_home / "knowledge"
+    knowledge.mkdir(parents=True)
+    registry = tmp_path / "proj" / ".loopx" / "registry.json"
+    env = {**os.environ, "HOME": str(fake_home)}
+
+    registered = _run_cli(
+        [
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            "~/runtime",
+            "project",
+            "register",
+            "--project-id",
+            "proj-home-expand",
+            "--project-kind",
+            "work",
+            "--knowledge-root",
+            "~/knowledge",
+            "--goal-id",
+            "goal-home-expand",
+            "--objective",
+            "obj",
+            "--acceptance",
+            "acc",
+            "--next-effect",
+            "next",
+            "--stop-condition",
+            "stop",
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert registered.returncode == 0, registered.stderr
+    assert "Traceback" not in registered.stderr
+    registered_payload = json.loads(registered.stdout)
+    assert registered_payload["ok"] is True
+    assert registry.exists()
+    registry_bytes_before = registry.read_bytes()
+
+    resolved_ok = _run_cli(
+        [
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            "~/runtime",
+            "project",
+            "resolve",
+            "--project-id",
+            "proj-home-expand",
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert resolved_ok.returncode == 0, resolved_ok.stderr
+    assert "Traceback" not in resolved_ok.stderr
+    resolved_ok_payload = json.loads(resolved_ok.stdout)
+    assert resolved_ok_payload["ok"] is True
+
+    missing_user_resolve = _run_cli(
+        [
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            "~loopx-missing-account/runtime",
+            "project",
+            "resolve",
+            "--project-id",
+            "proj-home-expand",
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert missing_user_resolve.returncode == 1, missing_user_resolve.stderr
+    assert "Traceback" not in missing_user_resolve.stderr
+    resolve_err = json.loads(missing_user_resolve.stdout)
+    assert resolve_err["ok"] is False
+    assert resolve_err["changed"] is False
+    assert resolve_err["registry"] == str(registry)
+    assert "--runtime-root" in resolve_err["error"]
+    assert registry.read_bytes() == registry_bytes_before
+
+    missing_user_register = _run_cli(
+        [
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            "~/runtime",
+            "project",
+            "register",
+            "--project-id",
+            "proj-missing-user-kr",
+            "--project-kind",
+            "work",
+            "--knowledge-root",
+            "~loopx-missing-account/knowledge",
+            "--goal-id",
+            "goal-missing-user-kr",
+            "--objective",
+            "obj",
+            "--acceptance",
+            "acc",
+            "--next-effect",
+            "next",
+            "--stop-condition",
+            "stop",
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert missing_user_register.returncode == 1, missing_user_register.stderr
+    assert "Traceback" not in missing_user_register.stderr
+    register_err = json.loads(missing_user_register.stdout)
+    assert register_err["ok"] is False
+    assert register_err["changed"] is False
+    assert "--knowledge-root" in register_err["error"]
+    assert registry.read_bytes() == registry_bytes_before

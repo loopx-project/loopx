@@ -143,7 +143,10 @@ def render_project_command_markdown(payload: dict[str, object]) -> str:
 def _require_non_empty_path(value: str, flag: str) -> Path:
     if not str(value).strip():
         raise ValueError(f"{flag} must be a non-empty path")
-    return Path(str(value)).expanduser()
+    try:
+        return Path(str(value)).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
 
 
 def handle_project_command(
