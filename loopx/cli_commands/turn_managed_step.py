@@ -28,6 +28,14 @@ from ..control_plane.turn_driver.managed_step import (
 )
 from .turn_decision import build_fresh_envelope_for_managed_step
 from .turn_rendering import render_loopx_turn_managed_step_markdown
+from .turn_validation import (
+    public_safe_turn_error,
+    require_turn_identifier,
+    validate_turn_directory_path,
+    validate_turn_file_path,
+    validate_turn_goal_id,
+    validate_turn_runtime_root_arg,
+)
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -64,17 +72,25 @@ def handle_turn_managed_step(
     if args.turn_command != "managed-step":
         return None
     try:
+        goal_id = validate_turn_goal_id(args.goal_id)
+        agent_id = require_turn_identifier(args.agent_id, flag="--agent-id")
+        turn_key = require_turn_identifier(args.turn_key, flag="--turn-key")
+        validated_registry = validate_turn_file_path(registry_path, flag="--registry")
+        validated_runtime_root_arg = validate_turn_runtime_root_arg(runtime_root_arg)
         registry_path, runtime_root_arg = resolve_goal_command_source(
-            registry_path, runtime_root_arg, args.goal_id,
+            validated_registry, validated_runtime_root_arg, goal_id,
         )
-        runtime_root = resolve_status_projection_cache_runtime_root(
-            registry_path=registry_path,
-            runtime_root_override=runtime_root_arg,
+        runtime_root = validate_turn_directory_path(
+            resolve_status_projection_cache_runtime_root(
+                registry_path=registry_path,
+                runtime_root_override=runtime_root_arg,
+            ),
+            flag="--runtime-root",
         )
         journal = _load_journal(
             runtime_root,
-            goal_id=args.goal_id,
-            turn_key=args.turn_key,
+            goal_id=goal_id,
+            turn_key=turn_key,
         )
         fresh_decision = build_fresh_envelope_for_managed_step(
             args,
@@ -87,9 +103,9 @@ def handle_turn_managed_step(
             **decide_managed_step(
                 journal,
                 fresh_decision,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-                turn_key=args.turn_key,
+                goal_id=goal_id,
+                agent_id=agent_id,
+                turn_key=turn_key,
                 observed_attempt=args.observed_attempt,
                 observed_max_attempts=args.observed_max_attempts,
             ),
@@ -98,7 +114,9 @@ def handle_turn_managed_step(
         payload = {
             "ok": False,
             "schema_version": LOOPX_TURN_MANAGED_STEP_SCHEMA_VERSION,
-            "error": str(exc),
+            "error": public_safe_turn_error(
+                exc, default_os_message="turn managed-step filesystem operation failed"
+            ),
         }
     print_payload(
         payload,

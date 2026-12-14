@@ -14,6 +14,14 @@ from ..control_plane.runtime.status_projection_cache import (
 )
 from ..turn_identity import normalize_turn_instance_id
 from .turn_rendering import render_loopx_turn_journal_inspection_markdown
+from .turn_validation import (
+    public_safe_turn_error,
+    require_turn_identifier,
+    validate_turn_directory_path,
+    validate_turn_file_path,
+    validate_turn_goal_id,
+    validate_turn_runtime_root_arg,
+)
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -42,6 +50,8 @@ def handle_turn_journal_inspection(
     )
 
     try:
+        validated_registry = validate_turn_file_path(registry_path, flag="--registry")
+        validated_runtime_root_arg = validate_turn_runtime_root_arg(runtime_root_arg)
         instance = normalize_turn_instance_id(args.turn_instance_id)
         identity = (args.goal_id, args.agent_id, instance if instance is not None else args.turn_key)
         session_id = args.match_codex_controller_session
@@ -51,6 +61,9 @@ def handle_turn_journal_inspection(
 
             if not session_id or not session_id.strip() or args.retry_failed_turn or args.watch:
                 raise ValueError("Specify the original Turn, or read it by exact Controller session")
+            session_id = require_turn_identifier(
+                session_id, flag="--match-codex-controller-session"
+            )
             original = find_controller_turn(session_id)
             if original is None:
                 print_payload(
@@ -63,12 +76,20 @@ def handle_turn_journal_inspection(
         elif not all(identity):
             address = "Turn instance ID" if instance is not None else "Turn key"
             raise ValueError(f"Goal, Agent and {address} must be specified together")
+        else:
+            args.goal_id = validate_turn_goal_id(args.goal_id)
+            args.agent_id = require_turn_identifier(args.agent_id, flag="--agent-id")
+            if instance is None:
+                args.turn_key = require_turn_identifier(args.turn_key, flag="--turn-key")
         registry_path, runtime_root_arg = resolve_goal_command_source(
-            registry_path, runtime_root_arg, args.goal_id,
+            validated_registry, validated_runtime_root_arg, args.goal_id,
         )
-        runtime_root = resolve_status_projection_cache_runtime_root(
-            registry_path=registry_path,
-            runtime_root_override=runtime_root_arg,
+        runtime_root = validate_turn_directory_path(
+            resolve_status_projection_cache_runtime_root(
+                registry_path=registry_path,
+                runtime_root_override=runtime_root_arg,
+            ),
+            flag="--runtime-root",
         )
         if instance is not None:
             from ..control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance
@@ -82,6 +103,9 @@ def handle_turn_journal_inspection(
         if session_id is not None:
             if not session_id.strip() or args.retry_failed_turn:
                 raise ValueError("Controller attachment requires an exact session and ordinary readback")
+            session_id = require_turn_identifier(
+                session_id, flag="--match-codex-controller-session"
+            )
             attachment["controller_attachment"] = (registry_path, session_id)
         contract_fields = {}
         scope = "todo"
@@ -223,7 +247,9 @@ def handle_turn_journal_inspection(
         payload = {
             "ok": False,
             "schema_version": LOOPX_TURN_JOURNAL_INSPECTION_SCHEMA_VERSION,
-            "error": str(exc),
+            "error": public_safe_turn_error(
+                exc, default_os_message="turn journal inspection filesystem operation failed"
+            ),
             "effects": [],
         }
     print_payload(
