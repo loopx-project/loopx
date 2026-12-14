@@ -12,7 +12,21 @@ from ..agent_registry import load_goal_from_registry
 from ..control_plane.agents.directory import build_peer_agent_directory
 from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
 from ..control_plane.effect_runtime import EffectRuntimeRemoteError
+from ..control_plane.projects.registry_codec import ProjectRegistryError
 from ..status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
+
+
+def _require_non_blank_text(raw: object, *, flag: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError(f"{flag} must not be blank")
+    return text
+
+
+def _require_optional_non_blank_text(raw: object, *, flag: str) -> str | None:
+    if raw is None:
+        return None
+    return _require_non_blank_text(raw, flag=flag)
 
 
 def register_agent_directory(subparsers, add_format):
@@ -42,38 +56,50 @@ def register_agent_directory(subparsers, add_format):
 
 
 def handle_agent_directory(args, registry_path, runtime_root, print_payload, output_format):
-    goal = load_goal_from_registry(registry_path, args.goal_id)
-    if not goal:
-        payload = {
-            "ok": False,
-            "schema_version": "peer_agent_directory_v0",
-            "error_code": "goal_not_registered",
-            "goal_id": args.goal_id,
-            "reason": (
-                "the registry does not know this Goal, so there is no Agent "
-                "identity to report and no scope to read"
-            ),
-        }
-        print_payload(payload, output_format(args), render_agent_directory)
-        return 1
+    raw_goal_id = getattr(args, "goal_id", None)
     try:
+        goal_id = _require_non_blank_text(raw_goal_id, flag="--goal-id")
+        caller_agent_id = _require_optional_non_blank_text(
+            getattr(args, "agent_id", None),
+            flag="--agent-id",
+        )
+        cursor = _require_optional_non_blank_text(
+            getattr(args, "cursor", None),
+            flag="--cursor",
+        )
+        goal = load_goal_from_registry(registry_path, goal_id)
+        if not goal:
+            payload = {
+                "ok": False,
+                "schema_version": "peer_agent_directory_v0",
+                "error_code": "goal_not_registered",
+                "goal_id": goal_id,
+                "reason": (
+                    "the registry does not know this Goal, so there is no Agent "
+                    "identity to report and no scope to read"
+                ),
+            }
+            print_payload(payload, output_format(args), render_agent_directory)
+            return 1
         status_payload = collect_status(
             registry_path=registry_path,
             runtime_root_override=str(runtime_root) if runtime_root else args.runtime_root,
             limit=AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
-            goal_id=args.goal_id,
+            goal_id=goal_id,
         )
         payload = build_peer_agent_directory(
             status_payload,
-            goal_id=args.goal_id,
-            caller_agent_id=args.agent_id,
-            cursor=args.cursor,
+            goal_id=goal_id,
+            caller_agent_id=caller_agent_id,
+            cursor=cursor,
         )
     except (
         ValueError,
         TypeError,
         OSError,
         KeyError,
+        RuntimeError,
+        ProjectRegistryError,
         EffectRuntimeRemoteError,
         LocalCoordinationAuthorityUnavailable,
     ) as exc:
@@ -81,7 +107,7 @@ def handle_agent_directory(args, registry_path, runtime_root, print_payload, out
             "ok": False,
             "schema_version": "peer_agent_directory_v0",
             "error_code": "agent_directory_collection_failed",
-            "goal_id": args.goal_id,
+            "goal_id": str(raw_goal_id or "").strip() if raw_goal_id is not None else "",
             "reason": str(exc),
         }
     print_payload(payload, output_format(args), render_agent_directory)

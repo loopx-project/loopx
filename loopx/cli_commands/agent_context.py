@@ -1,16 +1,47 @@
 """Read-only lifecycle context for hosts whose native tools bypass LoopX Turn."""
 
+from __future__ import annotations
+
 import argparse
 import json
 
 from ..agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
 from ..capabilities.multi_subagent.native_child_receipts import load_native_child_activity
 from ..control_plane.agent_context import project_goal_agent_context
+from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
+from ..control_plane.effect_runtime import EffectRuntimeRemoteError
 from ..control_plane.goals.first_party_host_admission import (
     capture_first_party_host_goal_ref,
 )
 from ..control_plane.goals.source_session_registry_state import exact_goal_ref
+from ..control_plane.projects.registry_codec import ProjectRegistryError
 from ..orchestration import compact_orchestration_policy
+
+
+def _require_non_blank_text(raw: object, *, flag: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError(f"{flag} must not be blank")
+    return text
+
+
+def _require_optional_non_blank_text(raw: object, *, flag: str) -> str | None:
+    if raw is None:
+        return None
+    return _require_non_blank_text(raw, flag=flag)
+
+
+def _parse_capability_candidates(raw_items: list[str]) -> list[dict[str, object]]:
+    candidates: list[dict[str, object]] = []
+    for item in raw_items:
+        try:
+            parsed = json.loads(item)
+        except json.JSONDecodeError as exc:
+            raise ValueError("capability candidate must be JSON") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("capability candidate must be a JSON object")
+        candidates.append(parsed)
+    return candidates
 
 
 def register_agent_context(subparsers, add_format):
@@ -51,92 +82,81 @@ def register_agent_context(subparsers, add_format):
 
 
 def handle_agent_context(args, registry_path, runtime_root, print_payload, output_format):
-    goal_instance_id = str(
-        getattr(args, "goal_instance_id", None) or ""
-    ).strip()
+    def _error(message: str) -> int:
+        print_payload(
+            {"ok": False, "error": message},
+            output_format(args),
+            render_agent_context,
+        )
+        return 1
+
     try:
+        goal_id = _require_non_blank_text(getattr(args, "goal_id", None), flag="--goal-id")
+        agent_id = _require_non_blank_text(getattr(args, "agent_id", None), flag="--agent-id")
+        goal_instance_id = _require_optional_non_blank_text(
+            getattr(args, "goal_instance_id", None),
+            flag="--goal-instance-id",
+        )
+        turn_instance_id = _require_optional_non_blank_text(
+            getattr(args, "turn_instance_id", None),
+            flag="--turn-instance-id",
+        )
+        capability_gap_ref = _require_optional_non_blank_text(
+            getattr(args, "capability_gap_ref", None),
+            flag="--capability-gap-ref",
+        )
         goal_ref = (
-            exact_goal_ref(args.goal_id, goal_instance_id)
-            if goal_instance_id
+            exact_goal_ref(goal_id, goal_instance_id)
+            if goal_instance_id is not None
             else capture_first_party_host_goal_ref(
                 registry_path=registry_path,
-                goal_id=args.goal_id,
+                goal_id=goal_id,
             )
         )
-    except (OSError, ValueError, RuntimeError) as exc:
-        print_payload(
-            {"ok": False, "error": str(exc)},
-            output_format(args),
-            render_agent_context,
-        )
-        return 1
-    goal = load_goal_from_registry(registry_path, args.goal_id)
-    if goal is None or args.agent_id not in registered_agent_ids_for_goal(goal):
-        print_payload(
-            {"ok": False, "error": "coordinator is not registered for this Goal"},
-            output_format(args),
-            render_agent_context,
-        )
-        return 1
+        goal = load_goal_from_registry(registry_path, goal_id)
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        RuntimeError,
+        ProjectRegistryError,
+        EffectRuntimeRemoteError,
+        LocalCoordinationAuthorityUnavailable,
+    ) as exc:
+        return _error(str(exc))
+
+    if goal is None or agent_id not in registered_agent_ids_for_goal(goal):
+        return _error("coordinator is not registered for this Goal")
     operation = args.native_child_operation
     outcome = args.native_child_outcome
     child_count = args.native_child_count
     if bool(operation) != bool(outcome):
-        print_payload(
-            {
-                "ok": False,
-                "error": (
-                    "--native-child-operation and --native-child-outcome "
-                    "must be provided together"
-                ),
-            },
-            output_format(args),
-            render_agent_context,
+        return _error(
+            "--native-child-operation and --native-child-outcome "
+            "must be provided together"
         )
-        return 1
     if operation and args.phase != "after_delegate_result":
-        print_payload(
-            {
-                "ok": False,
-                "error": "native child outcomes require --phase after_delegate_result",
-            },
-            output_format(args),
-            render_agent_context,
-        )
-        return 1
+        return _error("native child outcomes require --phase after_delegate_result")
     if child_count is not None and (child_count < 0 or not operation):
-        print_payload(
-            {
-                "ok": False,
-                "error": (
-                    "--native-child-count must be non-negative and accompany "
-                    "a native child operation/outcome"
-                ),
-            },
-            output_format(args),
-            render_agent_context,
+        return _error(
+            "--native-child-count must be non-negative and accompany "
+            "a native child operation/outcome"
         )
-        return 1
-    if args.turn_instance_id and args.phase != "after_delegate_result":
-        print_payload(
-            {"ok": False, "error": "Turn child receipts require --phase after_delegate_result"},
-            output_format(args), render_agent_context,
-        )
-        return 1
+    if turn_instance_id is not None and args.phase != "after_delegate_result":
+        return _error("Turn child receipts require --phase after_delegate_result")
     observations = {}
-    if args.capability_gap_ref or args.capability_candidate_json or args.capability_planning_trigger:
+    if capability_gap_ref is not None or args.capability_candidate_json or args.capability_planning_trigger:
         if args.phase != "before_plan":
-            print_payload({"ok": False, "error": "capability improvement observations require --phase before_plan"}, output_format(args), render_agent_context)
-            return 1
+            return _error("capability improvement observations require --phase before_plan")
         try:
-            observations["capability_improvement"] = {
-                "gap_ref": args.capability_gap_ref,
-                "trigger": args.capability_planning_trigger or "before_plan",
-                "candidates": [json.loads(item) for item in args.capability_candidate_json],
-            }
-        except json.JSONDecodeError:
-            print_payload({"ok": False, "error": "capability candidate must be JSON"}, output_format(args), render_agent_context)
-            return 1
+            candidates = _parse_capability_candidates(list(args.capability_candidate_json or []))
+        except ValueError as exc:
+            return _error(str(exc))
+        observations["capability_improvement"] = {
+            "gap_ref": capability_gap_ref,
+            "trigger": args.capability_planning_trigger or "before_plan",
+            "candidates": candidates,
+        }
     if operation:
         native_capacity = {
             "schema_version": "native_subagent_capacity_observation_v0",
@@ -147,42 +167,41 @@ def handle_agent_context(args, registry_path, runtime_root, print_payload, outpu
             native_capacity["child_count"] = child_count
         observations["native_host_capacity"] = native_capacity
     native_activity = None
-    if args.turn_instance_id:
-        orchestration = compact_orchestration_policy(goal.get("spawn_policy"))
-        if (orchestration.get("mode") != "multi_subagent"
-                or orchestration.get("spawn_allowed") is not True
-                or int(orchestration.get("max_children") or 0) < 1):
-            print_payload(
-                {"ok": False, "error": "Turn child receipts require enabled multi_subagent policy"},
-                output_format(args), render_agent_context,
+    try:
+        if turn_instance_id is not None:
+            orchestration = compact_orchestration_policy(goal.get("spawn_policy"))
+            if (orchestration.get("mode") != "multi_subagent"
+                    or orchestration.get("spawn_allowed") is not True
+                    or int(orchestration.get("max_children") or 0) < 1):
+                return _error("Turn child receipts require enabled multi_subagent policy")
+            native_activity = load_native_child_activity(
+                runtime_root, goal_id=goal_id, agent_id=agent_id,
+                turn_instance_id=turn_instance_id,
+                configured_limit=int(orchestration["max_children"]),
+                registry_path=registry_path,
+                goal_ref=goal_ref,
             )
-            return 1
-        native_activity = load_native_child_activity(
-            runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
-            turn_instance_id=args.turn_instance_id,
-            configured_limit=int(orchestration["max_children"]),
+            observations["native_child_activity"] = native_activity
+        context = project_goal_agent_context(
+            phase=args.phase,
+            scope={"goal_id": goal_id, "agent_id": agent_id, "todo_id": None},
+            goal=goal,
             registry_path=registry_path,
-            goal_ref=goal_ref,
+            runtime_root=runtime_root,
+            observations=observations,
         )
-        observations["native_child_activity"] = native_activity
-    context = project_goal_agent_context(
-        phase=args.phase,
-        scope={"goal_id": args.goal_id, "agent_id": args.agent_id, "todo_id": None},
-        goal=goal,
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        observations=observations,
-    )
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        RuntimeError,
+        ProjectRegistryError,
+        EffectRuntimeRemoteError,
+        LocalCoordinationAuthorityUnavailable,
+    ) as exc:
+        return _error(str(exc))
     if operation and context is None:
-        print_payload(
-            {
-                "ok": False,
-                "error": "native child outcomes require enabled multi_subagent policy",
-            },
-            output_format(args),
-            render_agent_context,
-        )
-        return 1
+        return _error("native child outcomes require enabled multi_subagent policy")
     payload = {
         "ok": True,
         "agent_context": context,
