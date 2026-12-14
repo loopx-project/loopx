@@ -1053,6 +1053,8 @@ def test_cli_install_mode_follows_the_loaded_core(
     [
         ("complete", None),
         ("missing-pin", "invalid_companion_metadata"),
+        ("unowned-handler", "unowned_files"),
+        ("missing-helper", "missing_files"),
         ("missing-dependency", "release_dependency_unavailable"),
         ("unreadable-dependency-metadata", "release_dependency_unavailable"),
         ("different-version", "release_dependency_unavailable"),
@@ -1075,7 +1077,18 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
     compatibility_assets = (
         "loopx/cli.py", "loopx/canary/__init__.py", "loopx/canary/planner.py",
         "loopx/canary/premerge.py", "loopx/canary/runner.py",
+        "loopx/cli_commands/canary.py", "loopx/cli_commands/canary_release_qualification.py",
+        "loopx/control_plane/testing/__init__.py", "loopx/control_plane/testing/cli_output_budget.py",
+        "loopx/control_plane/testing/release_commit_qualification.py",
     )
+    if assembly == "unowned-handler":
+        handler = "loopx/cli_commands/canary.py"
+        compatibility_assets = tuple(asset for asset in compatibility_assets if asset != handler)
+        (tmp_path / handler).parent.mkdir(parents=True)
+        (tmp_path / handler).touch()
+    elif assembly == "missing-helper":
+        helper = "loopx/control_plane/testing/release_commit_qualification.py"
+        compatibility_assets = tuple(asset for asset in compatibility_assets if asset != helper)
     origins = {
         "loopx.cli": tmp_path / "loopx/cli.py",
         "loopx.canary": tmp_path / "loopx/canary/__init__.py",
@@ -1126,6 +1139,10 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
     assert state["installed"] is True
     assert state["ready"] is (reason is None)
     assert state["reason"] == reason
+    if assembly == "unowned-handler":
+        assert state["unowned_resources"] == ["loopx/cli_commands/canary.py"]
+    elif assembly == "missing-helper":
+        assert state["missing_resources"] == ["loopx/control_plane/testing/release_commit_qualification.py"]
     assert state.get("unavailable_dependencies", []) == (
         [f"loopx-workspace=={version}"] if reason == "release_dependency_unavailable" else []
     )
