@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
 from ...control_plane.quota.effective_action import EffectiveAction
 from ...control_plane.runtime.time import timestamp_age_at_least
+from ...control_plane.todos.todo_semantics import advancement_snapshot_digest
 from ...control_plane.turn_driver.loop_controller import (
     DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
     ValidatedTurnReceipt,
@@ -287,32 +289,46 @@ def _record_material_review_recovery_exhausted_notice(
     return notice_id
 
 
-def _submit_idle_material_review(
-    service: Any,
-    actor: dict[str, Any],
-    *,
-    agent: str,
-    session: str,
+def _submit_review(
+    service: ManagedSessionTurn, actor: dict[str, Any], operation: str, observed: object,
+    *, evidence: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
+    turn, created = service.submit(
+        actor["session_id"], agent_id=actor["agent_id"], operation_id=operation, _automatic=True,
+        _observed_activity_at=observed if isinstance(observed, str) else None,
+        **({"_idle_delegation": evidence} if evidence else {}),
+    )
+    return turn if created else None
+
+
+def _submit_idle_review(
+    service: ManagedSessionTurn, actor: dict[str, Any], *, evidence: dict[str, str] | None = None,
+    observed: str | None = None,
+) -> dict[str, Any] | None:
+    from ...control_plane.quota.live_decision_turn_reads import idle_delegation_review
     from .steward_managed_mode import managed_session_host_for_session
 
     path = actor.get("workspace_path")
-    guard = _should_run_guard(
-        service.controller,
-        goal_id=actor["goal_id"],
-        agent_id=agent,
-        allowed_reply_routes=(),
-        defer_material_review_preemption=False,
-        workspace=Path(path) if path else None,
-        turn_host=managed_session_host_for_session(service.store.load_session(session) or {}),
-    )
+    goal, agent, session = actor["goal_id"], actor["agent_id"], actor["session_id"]
+    with (idle_delegation_review(native_goal_source(service.controller, goal)[1], goal, agent, evidence)
+          if evidence else nullcontext()):
+        guard = _should_run_guard(
+            service.controller, goal_id=goal, agent_id=agent, allowed_reply_routes=(),
+            defer_material_review_preemption=False, workspace=Path(path) if path else None,
+            turn_host=managed_session_host_for_session(service.store.load_session(session) or {}),
+        )
     cadence = guard.get("automation_cadence_readback") or {}
-    if (cadence.get("eligibility") or {}).get("eligible_now") is False:
+    if (cadence.get("eligibility") or {}).get("eligible_now") is False or guard.get("should_run") is not True:
         return None
-    if (
-        guard.get("should_run") is not True
-        or guard.get("effective_action") != EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value
-    ):
+    action = guard.get("effective_action")
+    if evidence and action == "autonomous_replan_required":
+        obligation = _review_obligation(guard)
+        triggers = (guard.get("autonomous_replan_obligation") or {}).get("triggers") or ()
+        if obligation and any(t.get("kind") == "unlinked_incoming_delegation"
+                              and t.get("frontier_revision") == evidence["frontier_revision"] for t in triggers):
+            operation = _pending_replan(service, actor, guard, obligation, evidence=evidence)
+            return _submit_review(service, actor, operation, observed, evidence=evidence) if operation else None
+    if action != EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value:
         return None
     from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
 
@@ -335,6 +351,21 @@ def _submit_idle_material_review(
         return None
     turn, created = service.submit(session, agent_id=agent, operation_id=operation, _automatic=True)
     return turn if created else None
+
+
+def verify_idle_review(
+    controller: Any, actor: Mapping[str, Any], evidence: Mapping[str, str], registry: Path, root: Path,
+) -> None:
+    """Reobserve the same manager source and full Todo set immediately before dispatch."""
+    from ...control_plane.collaboration.turn_context_observation import read_delegation_turn_context
+    from ...control_plane.quota.live_decision_turn_reads import unsupplied_delegation_revision
+
+    agent = actor["agent_id"]
+    fresh = read_delegation_turn_context(root, registry, actor["goal_id"], agent)
+    if (unsupplied_delegation_revision(fresh, agent) != evidence["frontier_revision"]
+            or advancement_snapshot_digest(native_agent_todos(controller, actor), agent)
+            != evidence["held_advancement_digest"]):
+        raise ValueError("the incoming delegation or ordinary task set changed before launch")
 
 
 def _excluded_summary_todo_ids(guard: dict[str, Any]) -> set[str]:
@@ -504,9 +535,12 @@ def _review_obligation(guard: Mapping[str, Any]) -> str | None:
 
 def _pending_replan(
     service: ManagedSessionTurn, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str,
+    *, evidence: dict[str, str] | None = None,
 ) -> str | None:
     """A later wake needs a qualified wait or a rejected review with a changed basis."""
-    candidate, due = next_replan_attempt(service, actor, guard, obligation, now_ms=time.time_ns() // 1_000_000)
+    candidate, due = next_replan_attempt(
+        service, actor, guard, obligation, now_ms=time.time_ns() // 1_000_000, evidence=evidence,
+    )
     if candidate:
         return candidate
     record_check(service.controller, actor["session_id"], "scheduled" if due else "blocked",
@@ -830,7 +864,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
             return None
         if guard.get("should_run") is not True:
             if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
-                return _submit_idle_material_review(service, actor, agent=agent, session=session)
+                return _submit_idle_review(service, actor)
             return None
         if action != "lark_inbox_reply_due" or not effective_reply_routes:
             break
@@ -850,11 +884,8 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
             return None
         operation = _pending_replan(service, actor, guard, obligation)
         if not operation:
-            return _submit_idle_material_review(service, actor, agent=agent, session=session)
-        observed = session_row.get("last_activity_at")
-        turn, created = service.submit(session, agent_id=agent, operation_id=operation, _automatic=True,
-                                       _observed_activity_at=observed if isinstance(observed, str) else None)
-        return turn if created else None
+            return _submit_idle_review(service, actor)
+        return _submit_review(service, actor, operation, session_row.get("last_activity_at"))
     if action != "normal_run":
         return None
     selected = guard.get("selected_todo") or {}
@@ -916,7 +947,13 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     def reached_limit(limit: int) -> None:
         record_check(service.controller, session, "turn_limit", max_turns=limit)
 
+    # Only observed stops permit an idle intake check. An empty snapshot,
+    # failed admission or unavailable lease alone is insufficient.
+    has_wait = False
+
     def retained_wait(read_only: bool) -> None:
+        nonlocal has_wait
+        has_wait = True
         record_check(service.controller, session, "retained_wait", **({"task_read_only": True} if read_only else {}))
 
     def decision_for(todo_id: str, turn_id: str) -> Mapping[str, Any] | None:
@@ -1018,7 +1055,12 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
                 rows = [todo]
                 break
         else:
-            return _submit_idle_material_review(service, actor, agent=agent, session=session)
+            from ...control_plane.quota.live_decision_turn_reads import pending_delegation_revision
+
+            revision = pending_delegation_revision(guard, agent) if has_wait else None
+            digest = advancement_snapshot_digest(all_todos, agent) if revision else None
+            evidence = {"frontier_revision": revision, "held_advancement_digest": digest} if revision and digest else None
+            return _submit_idle_review(service, actor, observed=observed, evidence=evidence)
 
     if operation is None:
         return None

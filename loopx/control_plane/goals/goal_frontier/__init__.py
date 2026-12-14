@@ -19,6 +19,7 @@ from ...todos.contract import (
 )
 from ...todos.succession_warning import todo_succession_gap_items
 from ...todos.todo_semantics import (
+    advancement_snapshot_digest,
     todo_advancement_frontier_counts,
     todo_item_is_watch_only_monitor,
     todo_scoped_runnable_advancement_count,
@@ -464,6 +465,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
     vision_settlement_query: bool = False,
     vision_acknowledgement: Payload | None = None,
     _frontier_counts: dict[str, int] | None = None,
+    _idle_delegation_revision: str | None = None,
 ) -> Payload | None:
     """Return a compact replan obligation when the goal frontier has no advancement.
 
@@ -492,9 +494,16 @@ def derive_goal_frontier_replan_obligation_from_summaries(
         # exact checkpoint is required to settle; generic vision gaps follow.
         key=lambda gap: gap.get("kind") not in GOAL_ACCEPTANCE_HOLD_TRIGGERS,
     )
-    if any(gap.get("kind") == "unlinked_incoming_delegation" for gap in compact_acceptance_gaps):
+    delegations = [gap for gap in compact_acceptance_gaps if gap.get("kind") == "unlinked_incoming_delegation"]
+    if delegations:
         runnable = todo_scoped_runnable_advancement_count(agent_todo_summary, agent_id=agent_id)
-        if runnable is not None:
+        if _idle_delegation_revision and any(
+            gap.get("frontier_revision") == _idle_delegation_revision and gap.get("agent_id") == agent_id
+            for gap in delegations
+        ):
+            # Only the check of the exact held set changes this review. Retain all commitments.
+            selectable_frontier_advancement = 0
+        elif runnable is not None:
             selectable_frontier_advancement = runnable
     elif any(gap.get("vision_todo_ids") for gap in compact_acceptance_gaps):
         # Diagnostic claim counts retain executor-excluded work. A causal
@@ -813,13 +822,19 @@ def build_goal_frontier_projection_context_from_status(
             frontier_counts["current_agent_claimed_advancement_count"] + frontier_counts["unclaimed_advancement_count"]
         )
     request = _as_dict(status_payload.get("delegation_planning_request"))
-    if agent_id and request.get("agent_id") == agent_id and selectable_advancement_count == 0:
+    held = request.get("held_advancement_digest")
+    held_revision = None
+    held_match = agent_id and held and held == advancement_snapshot_digest(agent_todo_source_items, agent_id)
+    if agent_id and request.get("agent_id") == agent_id and (selectable_advancement_count == 0 or held_match):
         request_id, revision = request.get("request_id"), request.get("request_revision")
         if isinstance(request_id, str) and request_id and type(revision) is int and revision > 0:
+            frontier_revision = f"{request_id}:{revision}"
+            if held_match:
+                held_revision = frontier_revision
             source_acceptance_gaps.append({
                 "kind": "unlinked_incoming_delegation", "agent_id": agent_id,
-                "frontier_revision": f"{request_id}:{revision}",
-                "replan_trigger_summary": "An incoming delegation has no linked work on this idle lane.",
+                "frontier_revision": frontier_revision,
+                "replan_trigger_summary": "An incoming delegation needs a decision or a link to work.",
                 "resolution_hint": "Read the original delegation, roadmap and Agent responsibilities. "
                     "Assess authority, disposition the request or link existing or new work, "
                     "then verify ordinary selection. Preserve existing dependency waits.",
@@ -884,7 +899,7 @@ def build_goal_frontier_projection_context_from_status(
         existing_replan_obligation=replan_obligation, agent_todo_source_items=agent_todo_source_items,
         latest_replan_ack=effective_replan_ack, prior_rearm_ack=prior_rearm_ack,
         current_transition_replan_ack=replan_transition_ack, _frontier_counts=frontier_counts,
-        acceptance_gaps=acceptance_gaps, vision_acknowledgement=vision_acknowledgement,
+        _idle_delegation_revision=held_revision, acceptance_gaps=acceptance_gaps, vision_acknowledgement=vision_acknowledgement,
         monitor_lane_semantically_valid=not goal_vision_state_is_closed(_as_dict(latest_agent_vision).get("state")),
         capability_obligation=_opt_dict(bounded_research.get("obligation")),
     )
