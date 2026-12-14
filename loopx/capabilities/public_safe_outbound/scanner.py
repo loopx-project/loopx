@@ -16,14 +16,22 @@ import codecs
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
 
 from ...public_safe_text import PROVIDER_TOKEN_SHAPE_PATTERN_SOURCE
 
 
 SCHEMA_VERSION = "public_safe_outbound_scan_v0"
+MAX_CONFIG_BYTES = 1_048_576
+_CONFIG_LIST_KEYS = (
+    "internal_domains",
+    "internal_url_patterns",
+    "private_path_prefixes",
+    "credential_patterns",
+)
 
 # --- rule table -------------------------------------------------------------
 # Every matching rule contributes at most one hit, so a value that satisfies two
@@ -62,7 +70,62 @@ RULES: tuple[dict[str, str], ...] = (
 )
 
 
-def _load_config() -> tuple[dict, str | None]:
+def _read_bounded_regular_bytes(
+    path: Path,
+    *,
+    limit_bytes: int,
+) -> tuple[bytes | None, str | None]:
+    """Read a regular file up to ``limit_bytes`` without blocking on POSIX FIFOs."""
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None, "content_unreadable"
+    try:
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            return None, "content_unreadable"
+        if file_stat.st_size > limit_bytes:
+            return None, "content_too_large"
+        chunks: list[bytes] = []
+        total = 0
+        chunk_size = 65536
+        while total <= limit_bytes:
+            remaining = limit_bytes + 1 - total
+            chunk = os.read(fd, min(chunk_size, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit_bytes:
+            return None, "content_too_large"
+        return b"".join(chunks), None
+    except OSError:
+        return None, "content_unreadable"
+    finally:
+        os.close(fd)
+
+
+def _validate_config_schema(loaded: object) -> dict[str, Any] | None:
+    if not isinstance(loaded, dict):
+        return None
+    for key in _CONFIG_LIST_KEYS:
+        if key not in loaded:
+            continue
+        items = loaded[key]
+        if not isinstance(items, list):
+            return None
+        for item in items:
+            if not isinstance(item, str):
+                return None
+            normalized = item.strip().lstrip(".") if key == "internal_domains" else item.strip()
+            if not normalized:
+                return None
+    return loaded
+
+
+def _load_config() -> tuple[dict[str, Any], str | None]:
     """Load company-internal markers from a LOCAL config file (never shipped in
     this public source). Point PUBLIC_SAFE_CONFIG at a JSON file with optional
     keys: internal_domains, internal_url_patterns, private_path_prefixes,
@@ -77,13 +140,25 @@ def _load_config() -> tuple[dict, str | None]:
     path = os.environ.get("PUBLIC_SAFE_CONFIG")
     if not path:
         return {}, None
+    if "\0" in path or not path.strip():
+        return {}, "config_unreadable"
     try:
-        loaded = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        expanded = Path(path).expanduser()
+    except (OSError, RuntimeError, ValueError):
         return {}, "config_unreadable"
-    if not isinstance(loaded, dict):
+    raw_bytes, read_error = _read_bounded_regular_bytes(
+        expanded, limit_bytes=MAX_CONFIG_BYTES
+    )
+    if read_error is not None or raw_bytes is None:
         return {}, "config_unreadable"
-    return loaded, None
+    try:
+        loaded = json.loads(raw_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}, "config_unreadable"
+    validated = _validate_config_schema(loaded)
+    if validated is None:
+        return {}, "config_unreadable"
+    return validated, None
 
 
 # The only value a public receipt ever shows for a hit's content. A context
@@ -113,7 +188,7 @@ class ScanResult:
     # skipped would otherwise treat unscanned content as public-safe.
     unscanned: list[str] = field(default_factory=list)
 
-    def to_public_dict(self) -> dict:
+    def to_public_dict(self) -> dict[str, Any]:
         return {
             "schema_version": SCHEMA_VERSION,
             "ok": self.ok,
@@ -202,7 +277,7 @@ class _Markers:
     credential_patterns: tuple[str, ...] = ()
 
     @classmethod
-    def from_config(cls, cfg: Mapping) -> "_Markers":
+    def from_config(cls, cfg: Mapping[str, Any]) -> "_Markers":
         return cls(
             domains=tuple(str(d).strip().lower().lstrip(".") for d in cfg.get("internal_domains", [])),
             url_patterns=tuple(str(p).lower() for p in cfg.get("internal_url_patterns", [])),
@@ -347,18 +422,9 @@ def scan_paths(
         seen.add(str(p))
         if not p.is_file():
             continue
-        try:
-            size = p.stat().st_size
-        except OSError:
-            result.unscanned.append("content_unreadable")
-            continue
-        if size > limit_bytes:
-            result.unscanned.append("content_too_large")
-            continue
-        try:
-            data = p.read_bytes()
-        except OSError:
-            result.unscanned.append("content_unreadable")
+        data, read_error = _read_bounded_regular_bytes(p, limit_bytes=limit_bytes)
+        if read_error is not None or data is None:
+            result.unscanned.append(read_error or "content_unreadable")
             continue
         text = _candidate_text(data)
         if text is None:

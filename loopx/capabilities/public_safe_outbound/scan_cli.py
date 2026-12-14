@@ -12,13 +12,15 @@ root that does not exist or a directory under it that cannot be listed.
 from __future__ import annotations
 
 import argparse
+import codecs
 import os
+import stat
 import sys
 from collections.abc import Iterator
 from pathlib import Path
 
 from ...entrypoint import pin_utf8_stdio
-from .scanner import compact_json, scan_paths
+from .scanner import ScanResult, compact_json, scan_paths, scan_texts
 
 # Version-control metadata names. They are excluded wherever they appear below
 # the scan root, as a directory or as a file: in a linked worktree `.git` is a
@@ -61,6 +63,7 @@ BINARY_SUFFIXES = frozenset({
 # echo the absolute location it exists to keep out of public text.
 SCAN_ROOT_MISSING = "scan_root_missing"
 DIRECTORY_UNREADABLE = "directory_unreadable"
+MAX_DIFF_BYTES = 16 * 1024 * 1024
 
 
 def _pruned_directory(name: str) -> bool:
@@ -102,14 +105,39 @@ def _iter_text_files(root: Path, *, unscanned: list[str] | None = None) -> Itera
             raise error
         unscanned.append(DIRECTORY_UNREADABLE)
 
-    if not root.is_dir():
-        if root.is_file():
-            if root.suffix.lower() not in BINARY_SUFFIXES:
-                yield root
-        elif not root.exists():
+    try:
+        lstat_result = os.lstat(root)
+    except FileNotFoundError:
+        if unscanned is None:
+            raise FileNotFoundError(SCAN_ROOT_MISSING)
+        unscanned.append(SCAN_ROOT_MISSING)
+        return
+    except OSError as error:
+        unlisted(error)
+        return
+
+    if stat.S_ISLNK(lstat_result.st_mode):
+        try:
+            target_stat = os.stat(root)
+        except FileNotFoundError:
             if unscanned is None:
                 raise FileNotFoundError(SCAN_ROOT_MISSING)
             unscanned.append(SCAN_ROOT_MISSING)
+            return
+        except OSError as error:
+            unlisted(error)
+            return
+    else:
+        target_stat = lstat_result
+
+    if not stat.S_ISDIR(target_stat.st_mode):
+        if stat.S_ISREG(target_stat.st_mode):
+            if root.suffix.lower() not in BINARY_SUFFIXES:
+                yield root
+        else:
+            if unscanned is None:
+                raise OSError("scan root is not a regular file or directory")
+            unscanned.append("content_unreadable")
         return
     # Like Path.rglob, os.walk does not follow symlinked directories by
     # default; unlike rglob, it reports a directory it cannot list.
@@ -122,27 +150,59 @@ def _iter_text_files(root: Path, *, unscanned: list[str] | None = None) -> Itera
                 yield path
 
 
+def _read_bounded_stdin_text(limit_bytes: int) -> str | None:
+    encoding = getattr(sys.stdin, "encoding", None) or "utf-8"
+    errors = getattr(sys.stdin, "errors", None) or "surrogatepass"
+    encoder = codecs.getincrementalencoder(encoding)(errors)
+    chunks: list[str] = []
+    consumed = 0
+    while consumed <= limit_bytes:
+        chunk = sys.stdin.read(max(1, (limit_bytes + 1 - consumed) // 4))
+        if not chunk:
+            consumed += len(encoder.encode("", final=True))
+            break
+        chunks.append(chunk)
+        consumed += len(encoder.encode(chunk))
+    if consumed > limit_bytes:
+        return None
+    return "".join(chunks)
+
+
 def main() -> int:
     pin_utf8_stdio()
     p = argparse.ArgumentParser()
-    p.add_argument("--scan-root", type=Path, default=None)
-    p.add_argument("--diff", action="store_true")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--scan-root", default=None)
+    mode.add_argument("--diff", action="store_true")
     p.add_argument("--format", choices=["json", "text"], default="json")
     args = p.parse_args()
 
-    if args.scan_root:
-        unseen: list[str] = []
-        result = scan_paths(_iter_text_files(args.scan_root, unscanned=unseen), root=args.scan_root)
-        if unseen:
-            result.unscanned.extend(unseen)
-            result.ok = False
-    elif args.diff:
-        diff = sys.stdin.read()
-        from .scanner import scan_texts
-
-        result = scan_texts({"<git-diff>": diff})
+    if args.scan_root is not None:
+        if "\0" in args.scan_root:
+            p.error("--scan-root must not contain NUL bytes")
+        if not args.scan_root.strip():
+            p.error("--scan-root must not be empty")
+        try:
+            scan_root = Path(args.scan_root).expanduser()
+        except (OSError, RuntimeError, ValueError):
+            result = ScanResult(ok=False, unscanned=[SCAN_ROOT_MISSING])
+        else:
+            unseen: list[str] = []
+            result = scan_paths(
+                _iter_text_files(scan_root, unscanned=unseen),
+                root=scan_root,
+            )
+            if unseen:
+                result.unscanned.extend(unseen)
+                result.ok = False
     else:
-        p.error("specify --scan-root or --diff")
+        diff = _read_bounded_stdin_text(MAX_DIFF_BYTES)
+        if diff is None:
+            result = scan_texts({})
+            result.unscanned.append("content_too_large")
+            result.ok = False
+        else:
+            result = scan_texts({"<git-diff>": diff})
 
     if args.format == "json":
         print(compact_json(result))
