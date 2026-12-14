@@ -12,6 +12,7 @@ import { hasMeaningfulGoalProgress, isPlaceholderGoalText, isRedundantGoalSummar
 import {
   buildGoalsDirectory,
   countGoalsByFilter,
+  countNeedsYouGoals,
   directoryNeedsYouIds,
   duplicateGoalDisambiguators,
   filterGoalsDirectory,

@@ -76,7 +76,7 @@ function conversation() {
   };
   function Conversation() {
     control = useGoalTurns(api, 'g', '', [], useRef<GoalTurnFeed | null>(null), 0);
-    const plan = interleaveTimelineOverlays([], [], [], control.turns);
+    const plan = interleaveTimelineOverlays([], [], control.turns);
     const onOpenChildThread = (id: string) => { child = id; };
     return <><TurnPermission control={control} /><TurnFeedback control={control} />
       {renderTimelineOverlayEntries(plan.beforeFirst, { agents: [], onOpenChildThread,
@@ -334,7 +334,7 @@ test('a legacy plan can still be deferred, while legacy tool and input gates nev
   assert.equal(c.posts.length, 1);
 }));
 
-test('timeline deduplicates by identity and keeps unrelated dispatch, plan and intervening messages', () => {
+test('timeline deduplicates by identity and keeps unrelated dispatch and intervening messages', () => {
   const tasks = ['one', 'two', 'three', 'four'].map((id, i) => ({
     task: { id, title: 'Same title', threadId: 'child-' + i, status: i === 3 ? 'awaiting_approval' : 'running' },
   })) as ClassifiedLoopTask[];
@@ -342,11 +342,11 @@ test('timeline deduplicates by identity and keeps unrelated dispatch, plan and i
     id, source: 'co_create', title: 'Same title', status: 'running', threadId: i === 1 ? 'child-1' : null,
     startedAt: '2026-01-01', elapsedMs: null, tokensUsed: null, updatedAt: '2026-01-02', turnNumber: i + 1,
   })) as DisplayTurn[];
-  const plan = interleaveTimelineOverlays([], tasks, [], turns);
-  assert.deepEqual(plan.beforeFirst.map(row => row.kind), ['goal_turns', 'goal_turns', 'dispatch', 'plan']);
+  const plan = interleaveTimelineOverlays([], tasks, turns);
+  assert.deepEqual(plan.beforeFirst.map(row => row.kind), ['goal_turns', 'goal_turns', 'dispatch']);
   assert.equal(plan.beforeFirst[2].key, 'dispatch:three');
   const split = interleaveTimelineOverlays([{ turnId: 't', items: [{ kind: 'user', at: '2026-01-04' } as never] }],
-    [], [], Array.from({ length: 6 }, (_, i) => ({ ...turns[0], id: String(i), source: 'auto_turn',
+    [], Array.from({ length: 6 }, (_, i) => ({ ...turns[0], id: String(i), source: 'auto_turn',
       status: 'verified', startedAt: '2026-01-0' + (i + 1) })));
   assert.equal(split.beforeFirst[0].kind === 'goal_turns' && split.beforeFirst[0].items.length, 3);
   assert.equal(split.afterGroup.get(0)?.length, 1);
@@ -392,14 +392,10 @@ test('all turn labels are translated and locale sources contain no retired brand
   }
 });
 
-test('pending plans retain editing and receive their own gate without another dispatch card', () => {
+test('awaiting-approval tasks defer to the conversation action panel without adding a duplicate dispatch card', () => {
   const plan = { task: { id: 'p', planId: 'plan', status: 'awaiting_approval' } } as ClassifiedLoopTask;
   const request: DisplayTurn = { id: 'co_create:p', title: 'Review plan', source: 'co_create', status: 'needs_user',
     turnNumber: 1, startedAt: '', updatedAt: '', elapsedMs: null, tokensUsed: null, gate: { gateId: 'task:p', prompt: 'Proceed?' } };
-  const { beforeFirst } = interleaveTimelineOverlays([], [plan], [], [request]);
-  assert.equal(beforeFirst.length, 1);
-  const entry = beforeFirst[0];
-  assert.equal(entry.kind, 'plan');
-  assert.deepEqual(entry.gates, [request]);
-  assert.deepEqual(entry.tasks, [plan]);
+  const { beforeFirst } = interleaveTimelineOverlays([], [plan], [request]);
+  assert.equal(beforeFirst.length, 0);
 });

@@ -323,11 +323,12 @@ async function inlineHarness() {
     assert.equal(response.status, status, JSON.stringify(reply));
     return reply;
   };
-  const spawn = (prompt = 'need-approve', readonly = false) => callUnixSocket(h.ledger.socketPath,
-    { method: 'steward_session_handoff', params: { mode: 'spawn', agent: 'claude', title: 'Task', objective: prompt,
-      readonly, workspace: readonly ? 'none' : 'existing_queue', permissionMode: 'ask' } },
-    h.ledger.mainConversationEnvironment(parent.id)!.LOOPX_WORKBENCH_MAIN_TOKEN);
-  return { ...h, parent, call, spawn, core, headers };
+  const route = { channel: 'main_conversation' as const, goalId: 'g', parentThreadId: parent.id, originId: parent.id };
+  const spawn = (prompt = 'need-approve', readonly = false) => h.ledger.dispatch.sessionHandoff({
+    mode: 'spawn', agent: 'claude', title: 'Task', objective: prompt, cwd: h.wsA,
+    readonly, workspace: readonly ? 'none' : 'existing_queue', permissionMode: 'ask', returnRoute: route,
+  });
+  return { ...h, parent, route, call, spawn, core, headers };
 }
 
 test('Goal permission is read from its binding, switched live, persisted and broadcast only on success', async () => {
@@ -378,34 +379,37 @@ test('Goal permission is read from its binding, switched live, persisted and bro
   } finally { controller.abort(); await h.close(); }
 });
 
-test('only authenticated, in-scope main dispatch can skip the initial plan and inherit full access', async () => {
+test('only ceiling-authorized, in-scope handoffs can skip the initial plan and inherit full access', async () => {
   const h = await inlineHarness();
   try {
     const token = h.ledger.mainConversationEnvironment(h.parent.id)!.LOOPX_WORKBENCH_MAIN_TOKEN;
-    const send = (options: object) => callUnixSocket(h.ledger.socketPath, { method: 'steward_session_handoff',
-      params: { mode: 'spawn', objective: 'Inspect changes', cwd: 'nested', ...options } }, token);
+    const viaLoopSocket = await callUnixSocket(h.ledger.socketPath, { method: 'steward_session_handoff',
+      params: { mode: 'spawn', objective: 'Inspect changes', cwd: h.subA } }, token);
+    assert.equal(viaLoopSocket.status, 403);
+    const send = (options: Partial<Parameters<typeof h.ledger.dispatch.sessionHandoff>[0]>, ceiling = h.loopx.binding(h.parent.id)!.permission) =>
+      h.ledger.dispatch.sessionHandoff({ mode: 'spawn', objective: 'Inspect changes', cwd: h.subA, returnRoute: h.route, ...options }, ceiling);
     await h.call('permission', { permission: 'full_access' });
-    const direct = (await send({})).json.result;
+    const direct = await send({ permissionMode: 'full_access' });
     assert.equal(direct.task.status, 'running');
     assert.equal(direct.task.sourceCwd, h.subA);
     assert.equal(direct.task.permissionMode, 'full_access');
-    assert.equal(h.manager.getThread(direct.threadId).permissionMode, 'full_access');
-    const narrow = (await send({ permissionMode: 'ask' })).json.result;
+    assert.equal(h.manager.getThread(direct.threadId!).permissionMode, 'full_access');
+    const narrow = await send({ permissionMode: 'ask' });
     assert.equal(narrow.task.permissionMode, 'ask');
     const untrusted = await h.ledger.dispatch.sessionHandoff({ mode: 'spawn', objective: 'Inspect changes',
       cwd: h.subA, returnRoute: direct.task.returnRoute });
     assert.equal(untrusted.task.status, 'awaiting_approval');
-    for (const ownerStep of ['money', 'outward', 'irreversible', null]) {
-      const gated = (await send({ ownerStep, requireApproval: !ownerStep })).json.result;
+    for (const ownerStep of ['money', 'outward', 'irreversible', null] as const) {
+      const gated = await send({ ownerStep, requireApproval: !ownerStep });
       assert.equal(gated.task.status, 'awaiting_approval');
       assert.equal(gated.threadId, null);
       const { gate } = (await h.call('inline-turns')).turns.find((t: any) => t.gate?.gateId === 'task:' + gated.task.id);
       assert.equal(gate.reasonCode, ownerStep ? 'owner_step_' + ownerStep : 'plan_confirmation');
       assert.match(gate.reasonSummary, /[一-龥]/);
     }
-    assert.equal((await send({ cwd: h.wsB })).status, 403);
+    await assert.rejects(() => send({ cwd: h.wsB }), /cwd_outside_goal_workspace/);
     await h.call('permission', { permission: 'workspace_auto' });
-    assert.equal((await send({ permissionMode: 'full_access' })).status, 403);
+    await assert.rejects(() => send({ permissionMode: 'full_access' }), /permission_escalation_denied/);
   } finally { await h.close(); }
 });
 
@@ -419,13 +423,14 @@ test('a downgrade during agent discovery fences a previously eligible direct dis
       await resume.promise;
       return true;
     };
-    const pending = callUnixSocket(h.ledger.socketPath, { method: 'steward_session_handoff',
-      params: { mode: 'spawn', objective: 'Build the project' } },
-      h.ledger.mainConversationEnvironment(h.parent.id)!.LOOPX_WORKBENCH_MAIN_TOKEN);
+    const pending = h.ledger.dispatch.sessionHandoff(
+      { mode: 'spawn', objective: 'Build the project', cwd: h.wsA, returnRoute: h.route },
+      'workspace_auto',
+    );
     await entered.promise;
     await h.call('permission', { permission: 'read_only' });
     resume.resolve();
-    assert.equal((await pending).status, 409);
+    await assert.rejects(() => pending, /goal_permission_changed/);
     assert.deepEqual(h.ledger.dispatch.goalTasks('g'), []);
     assert.equal(h.claude.starts.length, 0);
   } finally { resume.resolve(); await h.close(); }
@@ -474,7 +479,7 @@ test('a rejected child approval uses only the one-time option and sends the inli
     let data = '';
     while (!data.includes('event: goal_inline_turns.updated')) data += (await reader.read()).value;
     assert.match(data, /"goalId":"g"/);
-    const events = h.store.listEvents(child.json.result.threadId);
+    const events = h.store.listEvents(child.threadId!);
     assert.equal((events.find(e => e.type === 'approval.resolved')?.data.decision as any)?.optionId, 'reject');
   } finally { controller.abort(); await h.close(); }
 });
@@ -1449,7 +1454,7 @@ for (const variant of ['option', 'text', 'cancel']) test('inline input ' + varia
     const body = variant === 'cancel' ? { decision: 'cancel' } : { decision: 'answer', answers };
     assert.equal((await h.call(path, body)).outcome, variant === 'cancel' ? 'cancelled' : 'answered');
     assert.equal(h.manager.inputs.listPending().length, 0);
-    const event = h.store.listEvents(child.json.result.threadId).find(e => e.type === 'input.resolved');
+    const event = h.store.listEvents(child.threadId!).find(e => e.type === 'input.resolved');
     assert.deepEqual(event?.data.answer, variant === 'cancel' ? { cancelled: true } : { answers });
     await h.call(path, body, 409);
   } finally { await h.close(); }
@@ -1476,7 +1481,7 @@ test('a read-only tool gate never grants execution and explicit rejection retire
   const h = await inlineHarness();
   try {
     const child = await h.spawn('need-approve', true);
-    assert.equal(child.json.result.task.readonly, true);
+    assert.equal(child.task.readonly, true);
     await waitFor(() => h.manager.listPendingApprovals().length === 1);
     const gate = (await h.call('inline-turns')).turns.at(-1).gate;
     assert.deepEqual(gate.supportedActions, ['reject']);
@@ -1496,7 +1501,7 @@ test('a Core turn is visible without changing continuation or blocking local dis
     assert.ok(view.turns.some((turn: any) => turn.source === 'auto_turn' && turn.status === 'running'));
     assert.ok(!('execution' in view));
     const reads = h.core.history.length;
-    assert.equal((await h.spawn('check')).status, 200);
+    assert.ok((await h.spawn('check')).threadId);
     assert.equal(h.core.history.length, reads);
     assert.ok(h.core.history.every(r => !r.body));
     assert.equal(existsSync(join(h.dir, 'data', 'loopx-execution.json')), false);
