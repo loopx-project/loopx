@@ -18,6 +18,18 @@ export function normalizeGoalCreationExecution(params: JsonObject): JsonObject {
     }
     result.permission = params.permission;
   }
+  // The endpoint still owns capability checks. A host opening its own managed
+  // session may bind the first Todo to a different, canonical member.
+  if (params.managed_agent_id !== undefined) {
+    const member = params.managed_agent_id;
+    if (params.open_session !== false || typeof params.agent_id !== "string" || !params.agent_id.trim()
+        || params.permission !== "workspace_write_on_confirmation" || params.start_execution === true
+        || params.native_token_budget != null || (params.heartbeat as JsonObject | undefined)?.enabled === true
+        || typeof member !== "string" || !/^[a-z][a-z0-9_.:@-]{0,79}$/.test(member)) {
+      throw new EffectRuntimeRequestError("managed_agent_id requires a canonical member and host-managed Goal creation");
+    }
+    result.managed_agent_id = member;
+  }
   if (params.start_execution !== undefined) {
     if (typeof params.start_execution !== "boolean") {
       throw new EffectRuntimeRequestError("start_execution must be true or false");

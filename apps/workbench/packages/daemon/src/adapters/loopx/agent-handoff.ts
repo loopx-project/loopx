@@ -163,10 +163,11 @@ export class AgentHandoff {
           checkpoint = save({ ...checkpoint, phase: 'reading', sessionId });
         } catch (err) {
           // Only a definitive pre-creation refusal permits a fresh selection. Retain ambiguous outcomes.
-          if (subscriptionSlot && err instanceof CoreError && err.status === 424 && err.code === 'model_auth_unavailable') {
+          const conflict = err instanceof CoreError && err.status === 409 && err.code === 'managed_session_conflict';
+          if (conflict || (subscriptionSlot && err instanceof CoreError && err.status === 424 && err.code === 'model_auth_unavailable')) {
             this.bindings.update(id, { handoff: undefined });
             manager.announceLoopx(id);
-            requireHandoff(false, 'subscription');
+            requireHandoff(false, conflict ? 'conflict' : 'subscription');
           }
           throw err;
         }

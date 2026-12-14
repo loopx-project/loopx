@@ -111,7 +111,10 @@ def test_register_goal_agent_single_project_registry_and_collision(tmp_path: Pat
         close()
 
 
-def test_register_goal_agent_routes_global_registry_to_source_and_syncs(tmp_path: Path) -> None:
+@pytest.mark.parametrize("separate_chat_store", [False, True])
+def test_register_goal_agent_routes_global_registry_to_source_and_syncs(
+    tmp_path: Path, separate_chat_store: bool,
+) -> None:
     repo = tmp_path / "repo"
     runtime_root = tmp_path / "runtime"
     source_reg = _write_project_registry(repo, "shared-goal", ["owner-a"])
@@ -125,7 +128,13 @@ def test_register_goal_agent_routes_global_registry_to_source_and_syncs(tmp_path
     global_reg = runtime_root / "registry.global.json"
     assert global_reg.exists()
 
-    post, close = _start_server(global_reg, runtime_root)
+    chat_root = tmp_path / "chat" if separate_chat_store else runtime_root
+    if separate_chat_store:
+        chat_root.mkdir()
+        sibling = chat_root / global_reg.name
+        sibling.write_bytes(global_reg.read_bytes())
+        prior = sibling.read_bytes()
+    post, close = _start_server(global_reg, chat_root)
     try:
         status, payload = post({"goal_id": "shared-goal", "agent_id": "pi-worker"})
         assert status == 201, payload
@@ -136,6 +145,8 @@ def test_register_goal_agent_routes_global_registry_to_source_and_syncs(tmp_path
         global_goal = registry_goals(load_registry(global_reg))[0]
         assert source_goal["coordination"]["registered_agents"] == ["owner-a", "pi-worker"]
         assert global_goal["coordination"]["registered_agents"] == ["owner-a", "pi-worker"]
+        if separate_chat_store:
+            assert sibling.read_bytes() == prior
     finally:
         close()
 

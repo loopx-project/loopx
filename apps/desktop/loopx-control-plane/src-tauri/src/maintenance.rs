@@ -368,7 +368,11 @@ impl Maintenance {
         *snapshot = value.clone();
         drop(snapshot);
         if let Some(Some(request)) = self.upgrade_request.get() {
-            request.publish(phase, &value["details"]);
+            // Workspace navigation can precede Chat adoption. Only
+            // UpgradeRequest::services_ready publishes a ready receipt.
+            if phase != "ready" {
+                request.publish(phase, &value["details"]);
+            }
         }
         value
     }
@@ -1766,23 +1770,94 @@ pub fn start_services(
         }
     });
     if let Ok(Some(services)) = &result {
-        // Discovery is not adoption. Failed starts must preserve the previous
-        // usable choice; an ephemeral developer pin must not become a default.
-        if !std::env::var("LOOPX_BIN").is_ok_and(|value| !value.trim().is_empty()) {
-            let selection = crate::runtime_selection::Selection {
-                executable: services.runtime().executable.clone(),
-                explicit: false,
-                environment_override: false,
-            };
-            if let Err(error) = crate::runtime_selection::remember(app, &selection) {
-                eprintln!("LoopX runtime preference was not saved: {error}");
-            }
-        }
-        if let Some(Some(request)) = app.state::<Maintenance>().upgrade_request.get() {
-            request.services_ready(services.runtime_identity());
+        if services.chat_deferred() {
+            app.state::<Maintenance>()
+                .service_retry
+                .lock()
+                .unwrap()
+                .failed(Instant::now(), "chat_work_pending");
+        } else {
+            record_connected_runtime(app, services);
         }
     }
     result
+}
+
+fn record_connected_runtime(app: &AppHandle, services: &crate::services::ServiceSet) {
+    // Discovery is not adoption. Failed starts must preserve the previous
+    // usable choice; an ephemeral developer pin must not become a default.
+    if !std::env::var("LOOPX_BIN").is_ok_and(|value| !value.trim().is_empty()) {
+        let selection = crate::runtime_selection::Selection {
+            executable: services.runtime().executable.clone(),
+            explicit: false,
+            environment_override: false,
+        };
+        if let Err(error) = crate::runtime_selection::remember(app, &selection) {
+            eprintln!("LoopX runtime preference was not saved: {error}");
+        }
+    }
+    if let Some(Some(request)) = app.state::<Maintenance>().upgrade_request.get() {
+        request.services_ready(services.runtime_identity());
+    }
+}
+
+// The workspace has its own validated launch URL. Retry only Chat on the
+// supervisor thread, outside the lifecycle lock, without replaying navigation.
+pub fn retry_deferred_chat(
+    app: &AppHandle,
+    endpoints: &crate::service_endpoints::ServiceEndpoints,
+    runtime: &crate::services::SelectedRuntime,
+    lifecycle: &crate::service_lifecycle::ServiceLifecycle,
+) {
+    let state = app.state::<Maintenance>();
+    state.recover_connected(|| {
+        if lifecycle.should_stop() || lifecycle.handoff_active() || reconnect_requested(app) {
+            return;
+        }
+        if let Some(services) = state.retry_chat(Instant::now, || {
+            crate::services::ServiceSet::start_chat(runtime, endpoints, |_| {})
+                .map_err(|e| e.to_string())
+        }) {
+            if lifecycle.adopt(services).is_ok() {
+                if let Some(connected) = lifecycle.services().as_ref() {
+                    record_connected_runtime(app, connected);
+                }
+            }
+        }
+    });
+}
+
+impl Maintenance {
+    fn retry_chat<T>(
+        &self,
+        now: impl Fn() -> Instant,
+        connect: impl FnOnce() -> Result<T, String>,
+    ) -> Option<T> {
+        if !self
+            .service_retry
+            .lock()
+            .unwrap()
+            .remaining(now())
+            .is_zero()
+        {
+            return None;
+        }
+        match connect() {
+            Ok(services) => {
+                *self.service_retry.lock().unwrap() = ServiceRetry::default();
+                Some(services)
+            }
+            Err(error) => {
+                let code = crate::services::activation_error_code(&error)
+                    .unwrap_or("service_start_failed");
+                self.service_retry.lock().unwrap().failed(now(), code);
+                if code != "chat_work_pending" {
+                    eprintln!("LoopX background Chat connection deferred: {code}");
+                }
+                None
+            }
+        }
+    }
 }
 
 // Restore the runtime a released App-update handoff owes back. The pinned
@@ -2571,6 +2646,58 @@ mod tests {
         );
         assert_eq!(state.reconcile_services(|| Ok(())).unwrap(), Some(()));
         assert_eq!(state.snapshot.lock().unwrap()["phase"], "ready");
+    }
+
+    #[test]
+    fn workspace_ready_does_not_finish_an_upgrade_or_replay_startup_on_chat_retry() {
+        let state = Maintenance::default();
+        let root = tempfile::tempdir().unwrap();
+        let id = "a".repeat(32);
+        let request = state
+            .upgrade_request
+            .get_or_init(|| {
+                crate::upgrade_request::UpgradeRequest::from_args(
+                    &[
+                        format!("--loopx-upgrade-request={id}"),
+                        "--loopx-upgrade-channel=main".into(),
+                    ],
+                    root.path().into(),
+                    "1.0.0".into(),
+                    json!("b".repeat(40)),
+                )
+            })
+            .as_ref()
+            .unwrap();
+        state.publish("connecting", json!({}));
+        state.reconcile_services(|| Ok(())).unwrap();
+        let receipt = || -> Value {
+            serde_json::from_slice(
+                &std::fs::read(root.path().join("upgrades").join(format!("{id}.json"))).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(receipt()["phase"], "connecting");
+        let now = Instant::now();
+        assert_eq!(
+            state.retry_chat::<u8>(|| now, || Err("chat_work_pending".into())),
+            None
+        );
+        assert_eq!(
+            state.retry_chat::<u8>(
+                || now + Duration::from_secs(1),
+                || panic!("retry during cooldown")
+            ),
+            None
+        );
+        assert_eq!(
+            state.retry_chat(|| now + Duration::from_secs(2), || Ok(1)),
+            Some(1)
+        );
+        assert!(state.service_retry.lock().unwrap().next_attempt.is_none());
+        assert_eq!(state.startup_snapshot()["phase"], "ready");
+        assert_eq!(receipt()["phase"], "connecting");
+        request.services_ready(Some(&json!({"release_id":"new"})));
+        assert_eq!(receipt()["runtime_identity"]["release_id"], "new");
     }
 
     #[test]

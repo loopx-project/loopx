@@ -2769,6 +2769,16 @@ export class ThreadManager {
     this.attachments.removeThread(id);
   }
 
+  /** Use the same checks before committing a Goal as when opening its thread. */
+  async validateThreadModel(agent: string, choice: { model?: string | null; effort?: string | null }, refresh = false) {
+    // Confirmation may follow the preview by minutes. Refresh once, on the
+    // explicit action, even if the adapter still considers its cache fresh.
+    if (refresh && (choice.model || choice.effort)) await this.listModels(agent, true);
+    const model = choice.model ? await this.validateModel(agent, choice.model) : null;
+    const effort = choice.effort ? await this.validateEffort(agent, model, choice.effort) : null;
+    return { model, effort };
+  }
+
   /** Model ids come from the adapter's own list, so a stale or invented id is rejected early. */
   private async validateModel(agent: string, model: string): Promise<string> {
     const adapter = this.adapters.get(agent);
@@ -3126,8 +3136,7 @@ export class ThreadManager {
         ? 'auto_edit'
         : this.validatePermissionMode(input.agent, input.permissionMode ?? adapter.capabilities.defaultPermissionMode ?? 'auto_edit');
     const workMode = this.validateWorkMode(input.agent, input.workMode ?? 'execute');
-    const model = input.model ? await this.validateModel(input.agent, input.model) : null;
-    const effort = input.effort ? await this.validateEffort(input.agent, model, input.effort) : null;
+    const { model, effort } = await this.validateThreadModel(input.agent, input);
     const speed = input.speed == null ? null : await this.validateSpeed(input.agent, model, input.speed);
     const title = (input.title ?? '').trim() || 'New thread';
     // A new thread has no conversation to move, so any agent can start in a worktree.

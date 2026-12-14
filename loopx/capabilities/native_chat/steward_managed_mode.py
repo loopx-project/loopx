@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from .turn_release import guard_submission, session_owner
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
 from ...chat_store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
@@ -449,7 +450,8 @@ def managed_session_identity(controller: Any, *, goal_id: str, agent_id: str, wo
 
 def registered_managed_session_identity(*, registry_path: Path, goal_id: str, agent_id: str,
                                        session: dict[str, Any] | None = None,
-                                       workspace: Path | None = None) -> dict[str, Any]:
+                                       workspace: Path | None = None,
+                                       opening_worktree: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Observe existing registration; the typed owner admits the exact binding."""
     from .conversation_bindings import ChatConversationBindings
     native_goal = load_goal_from_registry(registry_path, goal_id)
@@ -458,6 +460,7 @@ def registered_managed_session_identity(*, registry_path: Path, goal_id: str, ag
         "goal": goal,
         "goal_active": bool(native_goal and native_goal.get("status") == "active" and not goal_is_stopped(native_goal)),
         "managed_agent_id": agent_id, "workspace_path": str(workspace.resolve()) if workspace else (goal or {}).get("workspace_path"),
+        **({"opening_worktree": opening_worktree} if opening_worktree is not None else {}),
         **({"session": session} if session is not None else {})})
 
 
@@ -640,6 +643,18 @@ class ManagedSessionTurn:
                 "can_guard_launch": True,
                 "continuation": continuation_status(self.controller, self.store.load_session(session_id))}
 
+    def _check_initial_launch(self, session_id: str, row: dict[str, Any], stamp: str) -> None:
+        if (not stamp or row.get("updated_at") != stamp or row.get("continue_goal")
+                or row.get("status") != "ready" or row.get("active_turn_id") or self.store.queued_turns(session_id)):
+            raise ValueError("the original managed Session changed before launch")
+        # Preparing a private checkout does not advance the Session timestamp.
+        # Recheck the actual binding under the Session lock before the first wake.
+        if managed_session_host_for_session(row) == "oar":
+            from ...chat.oar_observation import managed_oar_binding_matches
+
+            if not managed_oar_binding_matches(self.controller, row):
+                raise ValueError("the managed OAR binding changed before launch")
+
     def configure_continuation(
         self,
         session_id: str,
@@ -681,12 +696,10 @@ class ManagedSessionTurn:
                 raise ValueError("the original managed Agent Session is required")
             # A pause or another writer during worktree preparation takes precedence
             # over the first wake. The store repeats the comparison after admission.
-            if if_session_updated_at is not None and (
-                not continue_goal or not if_session_updated_at or reply_route is not None or reply_routes is not None
-                or row.get("updated_at") != if_session_updated_at or row.get("continue_goal")
-                or row.get("status") != "ready" or row.get("active_turn_id") or self.store.queued_turns(session_id)
-            ):
-                raise ValueError("the original managed Session changed before launch")
+            if if_session_updated_at is not None:
+                if not continue_goal or reply_route is not None or reply_routes is not None:
+                    raise ValueError("invalid initial continuation request")
+                self._check_initial_launch(session_id, row, if_session_updated_at)
             existing_routes = authorized_continuation_reply_routes(row)
             if continue_goal and (row.get("continue_goal") is not True or existing_routes != tuple(normalized_routes)):
                 self.admit(self._request(session_id, agent_id, "continuation"))
@@ -839,7 +852,9 @@ class ManagedSessionTurn:
             return None
         return turn
 
+    @guard_submission
     def submit(self, session_id: str, *, agent_id: str, operation_id: str,
+               if_session_updated_at: str | None = None,
                todo_id: str | None = None, monitor_deadline: str | None = None,
                report_window: dict[str, Any] | None = None,
                scheduled_window: dict[str, Any] | None = None,
@@ -850,7 +865,7 @@ class ManagedSessionTurn:
         from ...attached_session import managed_session_goal_commit
         from .steward_commands import native_goal_source
         controller = self.controller
-        with controller._session_adapter_lock(session_id):
+        with session_owner(controller, session_id), controller._session_adapter_lock(session_id):
             request = self._request(session_id, agent_id, operation_id, todo_id)
             if _automatic:
                 row = self.store.load_session(session_id)
@@ -929,6 +944,11 @@ class ManagedSessionTurn:
                     resumed = self.store.turn_for_client(session_id, client_id)
                     if resumed is not None:
                         return resumed, False
+            # Already accepted operations above keep their original receipt on retry.
+            if if_session_updated_at is not None:
+                if _automatic or todo_id is not None or _creation_request is not None:
+                    raise ValueError("invalid initial managed Turn request")
+                self._check_initial_launch(session_id, self.store.load_session(session_id) or {}, if_session_updated_at)
             if _automatic and "managed_subscription" in row:
                 # A cold account observer can lag Chat on startup. Avoid reserving
                 # the one automatic operation while its owner cannot confirm it.
@@ -947,6 +967,7 @@ class ManagedSessionTurn:
                     if not self._creation_allowance(request):
                         raise ValueError("the original creation task has no current preparation admission")
                 accepted = self.store.accept_managed_turn(session_id, client_turn_id=client_id,
+                    expected_updated_at=if_session_updated_at,
                     message="Advance the currently admitted native LoopX work.",
                     display_message="生成本期定时报告。" if report_window is not None else
                         "执行本期定时任务。" if scheduled_window is not None else
@@ -955,7 +976,9 @@ class ManagedSessionTurn:
                     automatic_continuation=(
                         _automatic if request["work_kind"] == "native_turn" and _creation_request is None else None
                     ))
-            self._dispatch_accepted_turn(accepted.turn, admitted)
+            # The locked acceptance may find a peer's receipt after our initial lookup.
+            if accepted.dispatch_required:
+                self._dispatch_accepted_turn(accepted.turn, admitted)
             return accepted.turn, accepted.created
 
     def _dispatch_accepted_turn(self, turn: dict[str, Any], admitted: dict[str, Any]) -> None:
