@@ -83,9 +83,41 @@ def test_implicit_progress_uses_the_checkout_that_can_settle(steward, tmp_path, 
     assert original.read_text() == "local edit"
 
 
+def _prior_choice_timeout(service, runtime, sid, agent, actor, todos):
+    # A retained pre-isolation attempt. Both the transcript and the native
+    # events predate the independent checkout and must stay unchanged.
+    rows = continuation.native_agent_todos(runtime, actor)
+    choices = {r["todo_id"]: continuation.advancement_turn_id(r) for r in rows if r["todo_id"] in todos}
+    operation = continuation.choice_operation(choices)
+    request = {**service._request(sid, agent, operation), "advancement_choices": choices}
+    store = service.store
+    before = store.accept_managed_turn(sid, client_turn_id="managed." + operation, message="Select a task.",
+                                       origin="native_loopx", loopx_execution=True, loopx_request=request)
+    tid = before.turn["turn_id"]
+    native = {"ok": False, "schema_version": "loopx_turn_execution_v0", "mode": "run_once",
+              "error_code": "lock_acquire_timeout", "effects_scope": "current_invocation",
+              "agent_selection": {"host_invoked": False, "todo_id": None},
+              "effects": {"host_invoked": False, "state_written": False, "scheduler_acknowledged": False,
+                          "quota_spent": False}}
+    for kind, payload in (("agent.phase", {"phase": "manager_context"}), ("manager.context", {}),
+                          ("native_loopx.result", native), ("turn.completed", {})):
+        store.append_event(sid, tid, kind=kind, payload=payload)
+    store.update_turn(sid, tid, status="completed", completed_at="2020-01-01T00:00:00Z", delta_count=0,
+                      response={"native_loopx": native})
+    store.update_session(sid, active_turn_id=None)
+    return store.load_turn(sid, tid)
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("action", ["implement", "validate"])
-def test_choice_can_pick_repository_work_under_one_long_interval(steward, tmp_path, monkeypatch, provider, action):
+@pytest.mark.parametrize(("action", "migrated", "auth"), [
+    ("implement", False, False), ("validate", False, False),
+    pytest.param("validate", True, False, id="after-migration"),
+    pytest.param("validate", True, True, id="after-migration-auth"),
+])
+def test_choice_can_pick_repository_work_under_one_long_interval(
+    steward, tmp_path, monkeypatch, provider, action, migrated, auth,
+):
+    from loopx.capabilities.native_chat import managed_retry
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
 
@@ -104,6 +136,7 @@ def test_choice_can_pick_repository_work_under_one_long_interval(steward, tmp_pa
     guard = continuation._should_run_guard(runtime, goal_id=goal, agent_id=agent, allowed_reply_routes=(),
         workspace=original.parent, turn_host="codex-app-server")
     assert guard["effective_action"] == "normal_run" and guard["selected_todo"]["todo_id"] == first
+    prior = _prior_choice_timeout(service, runtime, sid, agent, actor, {first, second}) if migrated else None
     launches = []
     invoke = CodexAppServerAdapter.start_native_task_turn
 
@@ -122,10 +155,45 @@ def test_choice_can_pick_repository_work_under_one_long_interval(steward, tmp_pa
         assert prepared["continuation"]["independent_worktree"] is True
         assert launches == [] and not store.load_session(sid).get("continue_goal")
     service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    if auth:
+        from unittest.mock import Mock
+        from loopx.capabilities.native_chat.steward_monitor_pump import clear_steward_monitor_check_hints
+        from loopx.hosts.errors import CodexChatAgentError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "_ensure_adapter_locked", Mock(side_effect=CodexChatAgentError(
+                "Account owner starting", error_code="model_auth_unavailable", gate=None)))
+            assert not pump_managed_session_monitors(runtime)
+        refused = store.turn_for_client(sid, prior["client_turn_id"] + ".precommit-retry")
+        assert not launches and refused["status"] == "failed" and refused["started_at"] is None
+        check = managed_retry.recovery_probe(service, refused["loopx_request"]["actor"],
+            choices=prior["loopx_request"]["advancement_choices"])
+        operation = prior["client_turn_id"].removeprefix("managed.")
+        assert check(operation, prior)  # older automatic choice set predates the marker
+        for source in (False, None, 0, "yes"):
+            assert not check(operation, {**prior, "_automatic_continuation": source})
+        clear_steward_monitor_check_hints(runtime, sid)
+        monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **kw: True)
     accepted, = pump_managed_session_monitors(runtime)
     settled = finish(runtime, accepted)["response"]["native_loopx"]
     assert settled.get("status") == "committed", settled.get("error") or settled.get("reason")
     assert settled["quota_slot_spend_count"] == 1 and settled["receipt"]["lineage"]["todo_id"] == second
+    if prior:
+        suffix = ".precommit-retry.admission-retry" if auth else ".precommit-retry"
+        assert accepted["client_turn_id"] == prior["client_turn_id"] + suffix
+        assert store.load_turn(sid, prior["turn_id"]) == prior
+        if auth:
+            assert store.load_turn(sid, refused["turn_id"]) == refused
+        # Re-read the same revision after restart, before the 12h cadence can
+        # mask a broken association between the old and new workspace.
+        base = prior["client_turn_id"].removeprefix("managed.")
+        active = accepted["loopx_request"]["actor"]
+        candidate, latest = managed_retry.retry_candidate(store, active, base, prior, None)
+        assert candidate is None and latest["turn_id"] == accepted["turn_id"]
+        for field in ("goal_instance_id", "agent_id", "workspace_path"):
+            changed = {**prior["loopx_request"], "actor": {**actor, field: "foreign"}}
+            with pytest.raises(ValueError, match="different original request"):
+                managed_retry.retry_candidate(store, active, base, {**prior, "loopx_request": changed}, None)
     checkout = observed_worktree(store, store.load_session(sid))
     assert checkout and str(checkout) == accepted["loopx_request"]["actor"]["workspace_path"]
     assert original.read_text() == "local edit" and str(original.parent) == actor["workspace_path"]
@@ -313,8 +381,17 @@ def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(
     guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": task,
              "action_portfolio": {"selection_policy": {"requires_explicit_turn_binding": True}}}
     monkeypatch.setattr(continuation, "_should_run_guard", lambda *_a, **_kw: guard)
-    prior = {"status": "stopped", "result_kind": "wait", "effects": {"state_written": False},
-             "receipt": {"lineage": {"goal_id": "example", "agent_id": "worker", "todo_id": "todo_b"}}}
+    prior = {
+        "schema_version": "loopx_turn_execution_v0", "ok": True, "execution_mode": "isolated-headless",
+        "dry_run": False, "replayed": False, "status": "stopped", "result_kind": "wait", "quota_slot_spend_count": 0,
+        "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
+        "receipt": {
+            "schema_version": "loopx_turn_receipt_validation_v0", "turn_key": "wait-1", "ok": True,
+            "result_kind": "wait", "status": "stopped",
+            "commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False},
+            "lineage": {"goal_id": "example", "agent_id": "worker", "todo_id": "todo_b"},
+        },
+    }
     service.store.turn_for_client.side_effect = lambda _, token: (
         {"status": "completed", "response": {"native_loopx": prior}}
         if token.startswith("managed.advancement.choice.") and not token.endswith(".progress.1") else None)
@@ -324,6 +401,16 @@ def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(
     prior["task_read_only"] = True
     assert continuation.advance_idle_session(service, actor) is None
     assert continuation.continuation_status(service.controller, actor)["task_read_only"] is True
+    for target, key, value in (
+        (prior["receipt"], "ok", False),
+        (prior["receipt"], "status", "committed"),
+        (prior["effects"], "quota_spent", True),
+        (prior, "replayed", True),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setitem(target, key, value)
+            assert continuation.advance_idle_session(service, actor) is None
+            assert continuation.continuation_status(service.controller, actor)["state"] != "retained_wait"
     prior["receipt"]["lineage"]["agent_id"] = "other"
     assert continuation.advance_idle_session(service, actor) is None
     assert continuation.continuation_status(service.controller, actor)["state"] != "retained_wait"

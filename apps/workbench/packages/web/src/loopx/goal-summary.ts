@@ -18,7 +18,7 @@ export interface GoalTodoProgress {
 }
 
 /** Matches boilerplate Goal-advancement prefixes emitted by Core todos when repeating the Goal title. */
-const GOAL_SUMMARY_PREFIX = /^(?:(?:推进|执行|完成|处理|继续|跟进)?(?:当前)?(?:目标|任务|goal)|(?:advance|continue|work\s+on|complete|execute|pursue)\s+(?:(?:this|the)\s+)?goal|goal)\s*[:：\-–—]\s*/i;
+const GOAL_SUMMARY_PREFIX = /^(?:(推进目标直到满足|advance the goal until it is met)|(?:推进|执行|完成|处理|继续|跟进)?(?:当前)?(?:目标|任务|goal)|(?:advance|continue|work\s+on|complete|execute|pursue)\s+(?:(?:this|the)\s+)?goal|goal)\s*[:：\-–—]\s*/i;
 
 /** System-generated bootstrap / domain-adapter boilerplate that adds zero real Goal context. */
 const PLACEHOLDER_GOAL_TEXT = [
@@ -78,7 +78,11 @@ export function selectGoalSummary(
 ): string | null {
   for (const raw of candidates) {
     const trimmed = typeof raw === 'string' ? raw.trim() : '';
-    if (trimmed && !isRedundantGoalSummary(title, trimmed)) return trimmed;
+    if (trimmed && !isRedundantGoalSummary(title, trimmed)) {
+      // Only drop the launcher's fixed completion lead-in for display. Keep the Todo untouched.
+      const prefix = GOAL_SUMMARY_PREFIX.exec(trimmed);
+      return prefix?.[1] ? trimmed.slice(prefix[0].length) : trimmed;
+    }
   }
   return null;
 }

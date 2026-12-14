@@ -96,11 +96,14 @@ def find_controller_turn(session_id: str) -> dict[str, str] | None:
 def _host_attempt_usage_row(
     turn_key: str, attempt: int, measurement: Mapping[str, Any],
 ) -> dict[str, Any] | None:
-    counts = [measurement.get("input_tokens"), measurement.get("output_tokens")]
+    raw_counts = [measurement.get("input_tokens"), measurement.get("output_tokens")]
     if "cache_tokens" in measurement:
-        counts.append(measurement["cache_tokens"])
-    if any(type(count) is not int or not 0 <= count <= 2**53 - 1 for count in counts):
-        return None
+        raw_counts.append(measurement["cache_tokens"])
+    counts: list[int] = []
+    for count in raw_counts:
+        if type(count) is not int or not 0 <= count <= 2**53 - 1:
+            return None
+        counts.append(count)
     if not (counts[0] or counts[1]) or (len(counts) == 3 and counts[2] > counts[0]):
         return None
     model = measurement.get("model")
@@ -380,16 +383,46 @@ def find_loopx_turn_key_by_instance(
     })
 
 
-def _find_turn_key(method: str, params: dict[str, Any]) -> str | None:
+def find_loopx_turn_keys_by_instance(
+    runtime_root: Path, *, goal_id: str, agent_id: str, turn_instance_ids: list[str],
+) -> dict[str, str | None]:
+    """Locate attempted and retained Turns and replans without accepting partial replies."""
+    payload = _journal_lookup("turn_journal.find_instances", {
+        "runtime_root": str(runtime_root.resolve()), "goal_id": goal_id, "agent_id": agent_id,
+        "turn_instance_ids": turn_instance_ids,
+    })
+    rows = payload.get("instances") if isinstance(payload, dict) and set(payload) == {"instances"} else None
+    if not isinstance(rows, list) or len(rows) != len(turn_instance_ids):
+        raise RuntimeError("TypeScript Turn journal lookup count mismatch")
+    matches: dict[str, str | None] = {}
+    for instance, row in zip(turn_instance_ids, rows, strict=True):
+        if (not isinstance(row, dict) or set(row) != {"turn_instance_id", "turn_key"}
+                or row["turn_instance_id"] != instance or instance in matches):
+            raise RuntimeError("TypeScript Turn journal lookup address mismatch")
+        key = _lookup_key(row["turn_key"])
+        if key is not None and key in matches.values():
+            raise RuntimeError("TypeScript Turn journal lookup key reused")
+        matches[instance] = key
+    return matches
+
+
+def _journal_lookup(method: str, params: dict[str, Any]) -> object:
     try:
-        payload = effect_runtime_result(method, params)
+        return effect_runtime_result(method, params)
     except EffectRuntimeConflict as exc:
         # Preserve the public ambiguity exception; the native owner also
         # rejects incomplete history rather than authorizing a fresh Turn.
         raise ValueError(str(exc)) from exc
+
+
+def _find_turn_key(method: str, params: dict[str, Any]) -> str | None:
+    payload = _journal_lookup(method, params)
     if not isinstance(payload, dict) or set(payload) != {"turn_key"}:
         raise RuntimeError("TypeScript Turn journal lookup shape mismatch")
-    key = payload["turn_key"]
+    return _lookup_key(payload["turn_key"])
+
+
+def _lookup_key(key: object) -> str | None:
     if key is not None and (not isinstance(key, str) or not TURN_KEY_RE.fullmatch(key)):
         raise RuntimeError("TypeScript Turn journal lookup key mismatch")
     return key

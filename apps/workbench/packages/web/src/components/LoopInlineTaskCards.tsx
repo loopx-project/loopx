@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import type { AgentInfo, StewardTaskRecord } from '../api';
+import type { AgentInfo, StewardInlineCard, StewardTaskRecord } from '../api';
 import { t } from '../i18n';
 import { cleanReadableSummary, type ClassifiedLoopTask } from '../loopx/supervision';
 import { folderName } from '../paths';
-import { AgentMark, IconCheck } from './icons';
+import { AgentMark } from './icons';
 
 const DEFAULT_VISIBLE_LIMIT = 3;
 
@@ -21,8 +21,13 @@ export interface LoopInlineTaskCardsProps {
   onOpenApprovals: () => void;
 }
 
+export function planTaskSummary(task: Extract<StewardInlineCard, { kind: 'plan_approval' }>['tasks'][number]): string {
+  const execution = [task.agent, task.model, taskPermissionLabel(task), task.cwd].filter(Boolean).join(' · ');
+  return [...new Set([task.title, task.objective, ...task.doneWhen, execution].filter(Boolean))].join('\n');
+}
+
 export function taskPermissionLabel(
-  task: Pick<StewardTaskRecord, 'readonly' | 'permissionMode'>,
+  task: Partial<Pick<StewardTaskRecord, 'readonly' | 'permissionMode'>>,
 ): string | null {
   if (task.permissionMode === 'read_only' || task.readonly === true) {
     return t('mainConv.inlineTasks.readOnly');
@@ -96,7 +101,7 @@ export function LoopInlineTaskCards({
     >
       <div className="loop-inline-tasks-list">
         {displayed.map((item) => {
-          const { task, stateKey, tone, activeGrant } = item;
+          const { task, stateKey, tone } = item;
           const agent = agents.find((a) => a.id === task.agent);
           const agentLabel = agent?.label ?? task.agent;
           const permLabel = taskPermissionLabel(task);
@@ -126,12 +131,6 @@ export function LoopInlineTaskCards({
                 </span>
                 <span className="loop-inline-task-head-right">
                   <span className={`loop-inline-task-status is-${tone}`}>{statusTextFor(item)}</span>
-                  {activeGrant && (
-                    <span className="loop-inline-task-sup-chip" data-testid="loop-inline-task-supervised">
-                      <IconCheck size={10} />
-                      <span>{t('mainConv.sup.activeShort')}</span>
-                    </span>
-                  )}
                   <span className="loop-inline-task-arrow" aria-hidden="true">↗</span>
                 </span>
               </span>

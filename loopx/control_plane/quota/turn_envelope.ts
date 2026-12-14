@@ -6,7 +6,7 @@ import { leaseEpoch } from "../work_items/task_lease_record.ts";
 import { capturedContextSelection } from "./context_selection.ts";
 import {
   contextReadSectionDigests, inlineNormalWorkOpening, pendingInboxSettlementSelectors, initialContextReadPointers, normalWorkReadContext,
-  prepareProgressiveContext, prepareProgressiveContextDelivery, progressiveContextPlan, statelessProgressiveView,
+  prepareProgressiveContext, prepareProgressiveContextDelivery, progressiveContextPlan, selectionInbox, statelessProgressiveView,
   type PreparationScopeDetail, type ReusableExactBody,
 } from "./progressive_context.ts";
 import type { LoopXTurnRouteValue } from "../turn_driver/turn_contract_generated.ts";
@@ -2084,6 +2084,7 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
     const {source_transport: _transport, ...options} = request;
     request = {...options, [field]: source};
   }
+  if (operation === "selection_inbox") return selectionInbox(request);
   if (operation === "session_plan") return turnSessionPlan(request);
   if (operation === "planning_facts") return completePlanningFacts(request);
   if (operation === "recorded_plan_lineage") {

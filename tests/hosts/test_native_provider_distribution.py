@@ -1,4 +1,5 @@
 """The snapshot installer must not carry a stale optional provider into Chat."""
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -43,6 +44,50 @@ def test_custom_or_unbound_python_does_not_bootstrap_a_provider(tmp_path, monkey
     monkeypatch.setenv("HOME", str(tmp_path))
     python = tmp_path / "custom/bin/python"
     assert distribution.pair_python(tmp_path, python) == python
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX installer")
+def test_staged_home_pairs_only_the_login_owners_provider(tmp_path, installed, monkeypatch):
+    import pwd
+    from types import SimpleNamespace
+
+    root, python, package = installed
+    owner = Path.home()
+    stage = tmp_path / "stage"
+    monkeypatch.setenv("HOME", str(stage))
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(owner)))
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert distribution.pair_python(root, python) == python
+    assert not stage.exists()
+
+    (package / "native.py").write_text("# old")
+    other = tmp_path / "other" / python.relative_to(owner)
+    assert distribution.pair_python(root, other) == other
+    with pytest.raises(RuntimeError, match="matching preinstalled"):
+        distribution.pair_python(root, python)
+    assert not stage.exists()
+
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    stage.mkdir()
+    redirect = stage / ".local"
+    redirect.symlink_to(owner / ".local", target_is_directory=True)
+    with pytest.raises(RuntimeError, match="unverified native provider destination"):
+        distribution.pair_python(root, python)
+    redirect.unlink()
+
+    built = []
+
+    def install(source, target, prefix, builder):
+        assert target["native.py"] == b"# target"
+        built.append(prefix)
+
+    monkeypatch.setattr(distribution, "_install", install)
+    candidate = distribution.pair_python(root, python)
+    assert built == [candidate.parents[1]]
+    assert candidate.parents[2] == stage / ".local/share/loopx/providers/native-accounts"
+    assert candidate.is_file()
+    assert (package / "native.py").read_text() == "# old"
+    assert list(python.parents[2].iterdir()) == [python.parents[1]]
 
 
 def test_matching_payload_does_not_require_a_builder(installed, monkeypatch):

@@ -5,6 +5,12 @@ import json
 from typing import Any
 
 PREFIX_SELECTION_SCHEMA = "context_capture_selection_v2"
+# Keep this ahead of the read. Changing the instruction inside a saved
+# selection would invalidate the digest of an existing recovery reference.
+SELECTION_DECODING_GUIDANCE = (
+    "Keep each document until decoded. Map selections by schema_version. "
+    "v1 uses {pointer,value}. v2 uses [i,suffix,value,metadata?] with pointer=pointer_prefixes[i]+suffix. Keep row metadata."
+)
 
 
 def _packed_selection_start(content: str, decoder: json.JSONDecoder) -> tuple[list[str], int] | None:

@@ -164,6 +164,33 @@ def fixture(tmp_path):
     return payload, view, model_context_reference(view)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="exercise the installed POSIX launcher")
+def test_first_read_navigation_keeps_one_self_identifying_launcher(tmp_path, monkeypatch):
+    from loopx.command_invocation import loopx_cli_argv
+
+    root = Path(__file__).resolve().parents[2]
+    launcher = str(root / "scripts" / "loopx")
+    monkeypatch.setenv("LOOPX_RELEASE_ROOT", str(root))
+    payload, machine, _ = fixture(tmp_path)
+    route = loopx_cli_argv(launcher)
+    alias = tmp_path / "alternate launcher"
+    alias.symlink_to(launcher)
+    wrapper = model_context_reference(machine, reader_argv=loopx_cli_argv(str(alias)))
+    view = model_context_reference(machine, reader_argv=route)
+    for raw in (wrapper["first_read_command"], wrapper["command"], wrapper["recovery"]["command"]):
+        assert shlex.split(raw)[:3] == loopx_cli_argv(str(alias))
+    for raw in (view["first_read_command"], view["command"], view["recovery"]["command"]):
+        command = shlex.split(raw)
+        assert command[0] == launcher and command.count(launcher) == 1
+    _, descriptor = read_context_read_reference(view["reference_file"])
+    assert descriptor["navigation"] == machine
+    page = read(view["first_read_command"])
+    assert page["eof"]
+    initial = json.loads(page["content"])
+    assert initial["schema_version"] == "context_capture_selection_v1"
+    assert {row["pointer"]: row["value"] for row in initial["selections"]}["/selected_todo"] == payload["selected_todo"]
+
+
 def test_scoped_discovery_keeps_unrelated_values_out_of_the_runtime_request(tmp_path, monkeypatch):
     from loopx.control_plane.quota import turn_envelope
 

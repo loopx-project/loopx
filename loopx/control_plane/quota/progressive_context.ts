@@ -9,6 +9,7 @@ import {exploreResultWritebackAffordance} from "../capabilities/explore_context_
 import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
 import {hasCurrentPassingVerification, matchesQuestionYardstick,
   selectOrdinaryWorkYardstick} from "../work_items/meta_goal_measurements.ts";
+import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {settlementIdentityPayload, type JsonObject} from "../effect_program.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
 import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier} from "../goals/outcome_requirements.ts";
@@ -1652,6 +1653,41 @@ function managerIncomingAttention(agenda: JsonObject | undefined): JsonObject | 
     }
   }
   return attention;
+}
+
+/** Use the same outstanding read as the Quota opening. A choice has no receipt or write authority. */
+export function selectionInbox(request: JsonObject): JsonObject {
+  const reads = request.required_reads, sources = request.sources;
+  if (!Array.isArray(reads) || !Array.isArray(sources) || typeof request.agent_id !== "string") return {};
+  const matching = sources.map(source => requiredManagerAgenda(source, reads)).filter(Boolean);
+  if (matching.length !== 1) return {};
+  const agenda = matching[0]!;
+  const attention = managerIncomingAttention(agenda);
+  if (!attention || !Array.isArray(attention.items) || !Array.isArray(agenda.items)) return {};
+  const items: JsonObject[] = [];
+  for (const raw of attention.items) {
+    const cue = jsonObject(raw)!;
+    if (cue.agent_id !== request.agent_id || typeof cue.request_id !== "string"
+        || !BARE_SHA256_PATTERN.test(cue.request_id)) continue;
+    const rows = agenda.items.map(jsonObject).filter(row =>
+      row?.direction === "incoming" && row.request_id === cue.request_id && row.agent_id === cue.agent_id);
+    const row = rows[0];
+    // Quota ranks attention separately from the visible first page. Keep
+    // the identity of omitted work without borrowing another brief.
+    const identity = {request_id: cue.request_id, request_revision: cue.request_revision, step: cue.step};
+    if (!row && typeof agenda.omitted_count === "number" && agenda.omitted_count > 0) {
+      items.push(identity);
+      continue;
+    }
+    if (!row || rows.length !== 1 || row.request_revision !== cue.request_revision || row.step !== cue.step
+        || row.decision !== cue.decision || !isDeepStrictEqual(row.goal_ref, cue.goal_ref)
+        || !isDeepStrictEqual(row.todo_ids, cue.todo_ids) || typeof row.purpose !== "string"
+        || [...row.purpose].length > 120) continue;
+    const ids = Array.isArray(cue.todo_ids)
+      ? cue.todo_ids.filter(id => typeof id === "string" && id.length <= 128).slice(0, 4) : [];
+    items.push({...identity, purpose: row.purpose, purpose_truncated: row.purpose_truncated === true, ...(ids.length ? {todo_ids: ids} : {})});
+  }
+  return items.length ? {incoming_delegations: {items, omitted_count: Number(attention.count) - items.length}} : {};
 }
 
 /** Keep only returned-result identities in the first page; full Inbox text stays on its owner read. */

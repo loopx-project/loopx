@@ -135,7 +135,7 @@ def _inspect_turn_native_journals(
         return "unknown"
 
     from ...control_plane.turn_driver.journal_store import (
-        find_loopx_turn_key_by_instance,
+        find_loopx_turn_keys_by_instance,
         load_turn_journal,
         turn_journal_path,
     )
@@ -155,21 +155,15 @@ def _inspect_turn_native_journals(
         safe_goal_id = validate_goal_id_path_segment(goal_id)
         primary_keys = list(dict.fromkeys(primary_resume_keys))
         replan_keys = list(dict.fromkeys(replan_resume_keys))
+        addresses = dict.fromkeys(key for sid in instance_ids for key in (sid, sid + ".replan"))
+        matches = find_loopx_turn_keys_by_instance(
+            runtime_root, goal_id=goal_id, agent_id=agent_id, turn_instance_ids=list(addresses),
+        )
         for inst_id in instance_ids:
-            found_primary = find_loopx_turn_key_by_instance(
-                runtime_root,
-                goal_id=goal_id,
-                agent_id=agent_id,
-                turn_instance_id=inst_id,
-            )
+            found_primary = matches[inst_id]
             if found_primary and found_primary not in primary_keys:
                 primary_keys.append(found_primary)
-            found_replan = find_loopx_turn_key_by_instance(
-                runtime_root,
-                goal_id=goal_id,
-                agent_id=agent_id,
-                turn_instance_id=inst_id + ".replan",
-            )
+            found_replan = matches[inst_id + ".replan"]
             if exact_attempt and (found_replan or (found_primary and found_primary not in primary_resume_keys)):
                 return "unknown"
             if found_replan and found_replan not in replan_keys:

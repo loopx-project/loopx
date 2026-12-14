@@ -9,6 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 import { AttachmentStore } from '../src/attachments.js';
+import { LoopxService } from '../src/adapters/loopx/service.js';
 import { PiRpcAdapter } from '../src/adapters/pi.js';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import { DshAcpAdapter } from '../src/adapters/dsh.js';
@@ -54,6 +55,50 @@ async function setup() {
   return { dir, cwd, other, store, manager, team, root, api, adapters, meta, async close() { team.dispose(); await manager.shutdown(); await new Promise<void>(r => local.close(() => r())); await new Promise<void>(r => server.close(() => r())); store.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 const spawn = (name: string, agent = 'pi', text = 'hello', extra = {}) => ({ op: 'spawn', name, agent, text, requestId: name, ...extra });
+
+test('Goal loops leave assignments to the steward, including after an ordinary lead joins a Goal', async () => {
+  const h = await setup();
+  try {
+    const { root, manager, team, store, cwd } = h;
+    const loopx = new LoopxService({ dataDir: h.dir, adapters: h.adapters, dirs: manager.dirs });
+    loopx.attach(manager);
+    manager.loopx = loopx;
+    const bind = (id: string) => loopx.bindings.set(id, {
+      goalId: 'review', goalAgentId: 'pi', managedAgentId: null, goalInstanceId: null,
+      workspace: cwd, permission: 'read_only', basis: 'workbench', source: 'join',
+    });
+    const mentions = [{ id: 'claude', kind: 'agent', task: 'verify' }];
+    const loop = await manager.createThread({ agent: 'pi', cwd });
+    bind(loop.id);
+    await assert.rejects(team.enable(loop.id), /目标管家/);
+    await assert.rejects(team.previewMentions(loop.id, 'check', mentions), /目标管家/);
+    assert.equal(team.view(loop.id), null);
+    assert.equal(await team.previewMentions(loop.id, '@claude as plain text', []), '@claude as plain text');
+
+    // A voice bridge can still target its own conversation. It does not give that loop dispatch rights.
+    const voice = await team.voiceThread(loop.id, 'claude');
+    assert.ok(team.instructions(voice, 'voice').includes(loop.id));
+    assert.equal(team.instructions(loop.id, 'work'), 'work');
+    await assert.rejects(team.command(loop.id, spawn('another')), /目标管家/);
+    await assert.rejects(team.command(loop.id, {op: 'send', target: voice, text: 'verify', requestId: 'extra'}), /目标管家/);
+    assert.equal(team.view(loop.id)!.members.length, 1);
+
+    await team.enable(root.id);
+    const previous = await team.command(root.id, spawn('proof')) as { id: string };
+    await wait(() => team.view(root.id)!.messages.some(row => row.id === previous.id && row.state === 'returned'));
+    bind(root.id);
+    assert.ok(await team.command(root.id, {op: 'result', target: previous.id}));
+    await assert.rejects(team.command(root.id, spawn('another')), /目标管家/);
+    await assert.rejects(team.previewMentions(root.id, 'check', mentions), /目标管家/);
+    assert.equal(team.view(root.id)!.members.length, 1);
+
+    const imported = await manager.createThread({ agent: 'pi', cwd });
+    store.updateThread(imported.id, { agentSessionId: 'imported-review' });
+    manager.sessionIndex = id => id === 'imported-review'
+      ? {loopx: {goalId: 'review', goalTitle: 'Review', basis: 'core', source: 'join'}} : undefined;
+    await assert.rejects(team.enable(imported.id), /目标管家/);
+  } finally { await h.close(); }
+});
 
 test('coordination preserves slash commands and their arguments while enriching ordinary messages', async () => {
   const h = await setup();

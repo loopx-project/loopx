@@ -1001,6 +1001,7 @@ test('supervision coordination: suppresses intermediate rework/transient-retry n
   try {
     const main = await hAccepted.bindMainThread('goal_sup_accept', 'Supervised Accept Goal');
     const route = { channel: 'main_conversation', goalId: 'goal_sup_accept', parentThreadId: main.id, originId: main.id };
+    hAccepted.ledger.supervision.setLoopAutoSupervision({ ...route, enabled: true });
 
     hAccepted.workerAdapter.enqueue(
       // Turn 1: transient 429 error -> supervision will auto-retry (MUST NOT wake)
@@ -1091,6 +1092,7 @@ test('supervision coordination: suppresses intermediate rework/transient-retry n
   try {
     const main = await hDefault.bindMainThread('goal_sup_default', 'Default Supervision Goal');
     const route = { channel: 'main_conversation', goalId: 'goal_sup_default', parentThreadId: main.id, originId: main.id };
+    hDefault.ledger.supervision.setLoopAutoSupervision({ ...route, enabled: true });
 
     // B1. Good closeout -> rule review yields pending_verification -> wakes main once
     hDefault.workerAdapter.enqueue(async (_input, hooks) => {
@@ -1115,7 +1117,10 @@ test('supervision coordination: suppresses intermediate rework/transient-retry n
     await sleep(50);
     assert.equal(hDefault.turnStartsFor(main.id).length, 0, 'must wait for supervision review before waking');
 
-    await hDefault.ledger.supervision.tick(hDefault.now());
+    assert.equal(hDefault.ledger.supervision.hasPendingRecovery(hDefault.ledger.dispatch.getTask(pvTask.task.id)!), true);
+    const pvTick = await hDefault.ledger.supervision.tick(hDefault.now());
+    assert.equal(pvTick.reviewsRun, 1);
+    assert.equal(hDefault.ledger.supervision.getTaskReviewState(pvTask.task.id)?.reviewStatus, 'pending_verification');
     await waitFor(() => hDefault.turnStartsFor(main.id).length === 1);
     await waitFor(() => hDefault.store.getThread(main.id)?.status === 'idle');
     assert.match(String(hDefault.turnStartsFor(main.id)[0]!.data.text ?? ''), /- status: idle/);
@@ -1651,12 +1656,46 @@ test('unavailable, archived, deleted, or unbound parentThreadId skips safely wit
   }
 });
 
+test('switching recovery off cancels the retry and returns the original failure just once', async () => {
+  const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0 });
+  try {
+    const main = await h.bindMainThread('goal_disable', 'Disable pending recovery');
+    const route = { channel: 'main_conversation', goalId: 'goal_disable', parentThreadId: main.id, originId: main.id };
+    const sup = h.ledger.supervision;
+    sup.setLoopAutoSupervision({ ...route, enabled: true });
+    h.workerAdapter.enqueue(async () => { throw new Error('HTTP 503 Service Unavailable'); });
+    const child = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn', agent: 'codex', cwd: h.ws, title: 'Read', objective: 'Read', readonly: true, returnRoute: route,
+    });
+    await waitFor(() => h.ledger.dispatch.getTask(child.task.id)?.status === 'failed');
+    assert.equal((await sup.tick(h.now())).retriesScheduled, 1);
+    assert.equal(h.turnStartsFor(main.id).length, 0);
+    h.manager.saveGeneralSettings({ startupPage: 'new-thread', supervisionEnabled: false });
+    sup.syncTimer();
+    assert.equal(sup.listScheduledRetries().length, 0);
+    await waitFor(() => h.turnStartsFor(main.id).length === 1);
+    assert.match(String(h.turnStartsFor(main.id)[0]!.data.text), /- status: failed/);
+    h.manager.saveGeneralSettings({ startupPage: 'new-thread', supervisionEnabled: true });
+    sup.syncTimer();
+    for (let i = 0; i < 2; ++i) {
+      h.advanceMs(31 * 60_000);
+      await sup.tick(h.now());
+    }
+    assert.equal(h.store.listTurns(child.threadId!).length, 1);
+    assert.equal(sup.listScheduledRetries().length, 0);
+    assert.equal(h.turnStartsFor(main.id).length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
 test('revoking grant on deferred idle task, exhausted transient retries, and no_progress loop each wake Main Conversation once', async () => {
   const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0 });
   try {
     const main = await h.bindMainThread('goal_sup_edges', 'Supervision Edges Goal');
     const route = { channel: 'main_conversation', goalId: 'goal_sup_edges', parentThreadId: main.id, originId: main.id };
 
+    h.ledger.supervision.setLoopAutoSupervision({ ...route, enabled: true });
     // 1. Revoking supervision grant while writable task is already idle & unreviewed wakes Main Conversation
     h.workerAdapter.enqueue(async (_input, hooks) => {
       hooks.emit({ type: 'message.delta', data: { text: 'Deferred idle task output.' } });
@@ -2026,7 +2065,12 @@ test('restart and staleness guards suppress historical/reconciled/interrupted ta
           NULL, NULL, ?, ?, ?, ?, NULL, NULL, 0, NULL, NULL, NULL)`,
       );
       insertTask.run('task_old_rec', 'Old Running Reconciled', '["done"]', ws, ws, wsJson, childReconciledId, 'running', 'turn-old-rec', routeJson, mainId, hoursAgoIso, hoursAgoIso, hoursAgoIso, null);
+      insertTask.run('task_queued', 'Waiting on original task', '["done"]', ws, ws, wsJson, childInterruptedId, 'running', null, routeJson, mainId, hoursAgoIso, hoursAgoIso, null, null);
+      h1.store.db.prepare("UPDATE steward_tasks SET result_summary = NULL WHERE id = 'task_queued'").run();
       insertTask.run('task_old_int', 'Restart Interrupted Task', '["done"]', ws, ws, wsJson, childInterruptedId, 'running', 'turn-old-int', routeJson, mainId, hoursAgoIso, hoursAgoIso, hoursAgoIso, null);
+      const later = new Date(Date.now() + 1000).toISOString();
+      insertTask.run('legacy_draft', 'Legacy pending draft', '["done"]', ws, ws, wsJson, childInterruptedId, 'running', 'turn-old-int', routeJson, mainId, later, later, later, null);
+      h1.store.db.prepare("UPDATE steward_tasks SET result_summary = NULL WHERE id = 'legacy_draft'").run();
       insertTask.run('task_old_idle', 'Old Idle Unwoken Task', '["done"]', ws, ws, wsJson, childPreBootIdleId, 'idle', 'turn-old-idle', routeJson, mainId, hoursAgoIso, hoursAgoIso, hoursAgoIso, hoursAgoIso);
     } finally {
       await h1.close(false);
@@ -2058,6 +2102,16 @@ test('restart and staleness guards suppress historical/reconciled/interrupted ta
       h2.manager.recoverInterrupted();
 
       // Verify ledger & status capsule records are preserved and reconciled cleanly
+      const legacy = h2.ledger.dispatch.getTask('legacy_draft')!;
+      assert.equal(legacy.status, 'failed');
+      assert.equal(legacy.lastTurnId, null);
+      assert.equal(legacy.startedAt, null);
+      assert.equal(h2.ledger.dispatch.getTask('task_old_int')?.lastTurnId, 'turn-old-int');
+      const queued = h2.ledger.dispatch.getTask('task_queued')!;
+      assert.equal(queued.status, 'failed');
+      assert.equal(queued.lastTurnId, null);
+      assert.equal(queued.startedAt, null);
+      assert.match(queued.errorMessage ?? '', /before queued turn started/);
       const recTask = h2.ledger.dispatch.getTask('task_old_rec')!;
       assert.equal(recTask.status, 'idle');
       assert.equal(recTask.settledAt, hoursAgoIso, 'reconcileOnStart must preserve historical terminal timestamp');
@@ -2075,6 +2129,7 @@ test('restart and staleness guards suppress historical/reconciled/interrupted ta
       assert.equal(h2.turnStartsFor(mainId).length, 0, 'pre-boot, reconciled, and interrupted historical tasks must never wake Main Conversation');
       assert.equal(h2.ledger.dispatch.getTask('task_old_idle')?.status, 'completed', 'ledger record remains intact');
 
+      h2.ledger.supervision.setLoopAutoSupervision({ goalId: 'goal_guards', parentThreadId: mainId, enabled: true });
       // Stale-age guard on a long-running daemon: a post-boot task whose turn finished past maxWakeStaleAgeMs must not wake
       h2.workerAdapter.enqueue(async (_input, hooks) => {
         hooks.emit({ type: 'message.delta', data: { text: 'Deferred stale work.' } });
@@ -2120,5 +2175,514 @@ test('restart and staleness guards suppress historical/reconciled/interrupted ta
     }
   } finally {
     rmSync(sharedDir, { recursive: true, force: true });
+  }
+});
+
+// Regression for a read-only continuation queued behind an in-flight tool.
+test('queued handoff records only its own result and returns the same turn on retry', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  try {
+    h.workerAdapter.enqueue(
+      async (_input, hooks) => {
+        hooks.emit({ type: 'tool.start', data: { id: 'source', title: 'Read', input: {} } });
+        await blocked;
+        hooks.emit({ type: 'tool.update', data: { id: 'source', status: 'completed' } });
+        hooks.emit({ type: 'message.delta', data: { text: 'original answer' } });
+        return { stopReason: 'end_turn' };
+      },
+      async (_input, hooks) => {
+        hooks.emit({ type: 'message.delta', data: { text: 'revised answer' } });
+        return { stopReason: 'end_turn' };
+      },
+    );
+    const dispatch = h.ledger.dispatch;
+    const first = await dispatch.sessionHandoff({
+      mode: 'spawn', agent: 'codex', cwd: h.ws, objective: 'Review the totals', readonly: true,
+    });
+    const threadId = first.threadId!;
+    await waitFor(() => h.store.listEventsOfType(threadId, 'tool.start').length === 1);
+    const correction = {
+      mode: 'continue' as const, targetKind: 'workbench_thread' as const, targetId: threadId,
+      message: 'Separate the two subtotals', expectedLastTurnId: first.turnId,
+      clientRequestId: 'revise-totals', readonly: true, queue: true,
+    };
+    const queued = await dispatch.sessionHandoff(correction);
+    assert.ok(queued.queuedId);
+    assert.equal(queued.task.lastTurnId, null);
+    assert.equal(queued.task.startedAt, null);
+    const pendingRetry = await dispatch.sessionHandoff(correction);
+    assert.equal(pendingRetry.task.id, queued.task.id);
+    assert.equal(pendingRetry.turnId, null);
+
+    // Two additional drafts behind the same turn. Withdraw one and let the
+    // other hit its stale fence once the first correction has run.
+    const withdrawn = await dispatch.sessionHandoff({
+      ...correction, clientRequestId: 'withdraw', message: 'Remove this draft',
+    });
+    assert.equal(h.manager.removeQueued(threadId, withdrawn.queuedId!).text, 'Remove this draft');
+    assert.equal(dispatch.getTask(withdrawn.task.id)?.status, 'cancelled');
+    const stale = await dispatch.sessionHandoff({
+      ...correction, clientRequestId: 'stale', message: 'Do not run after the revision',
+    });
+    release();
+    await waitFor(() => h.turnStartsFor(threadId).length === 2 && h.store.getThread(threadId)?.status === 'idle');
+    await waitFor(() => dispatch.getTask(stale.task.id)?.status === 'user_intervened');
+    assert.equal(dispatch.getTask(stale.task.id)?.lastTurnId, null);
+    assert.equal(dispatch.getTask(withdrawn.task.id)?.lastTurnId, null);
+    const revised = h.turnStartsFor(threadId)[1]!.turnId;
+    assert.ok(revised && revised !== first.turnId);
+    const retry = await dispatch.sessionHandoff(correction);
+    assert.equal(retry.reused, true);
+    assert.equal(retry.task.id, queued.task.id);
+    assert.equal(h.workerAdapter.prompts.length, 2);
+    assert.equal(dispatch.getTask(first.task.id)?.resultSummary, 'original answer');
+    const result = dispatch.getTask(queued.task.id)!;
+    assert.equal(result.resultSummary, 'revised answer', 'queued correction inherited the previous answer');
+    assert.equal(result.lastTurnId, revised);
+    assert.equal(retry.turnId, revised);
+  } finally {
+    release();
+    await h.close();
+  }
+});
+
+test('stop returns only local drafts while withdrawing a queued delegation', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+  const finish = Promise.withResolvers<void>();
+  try {
+    h.workerAdapter.enqueue(async () => { await finish.promise; return { stopReason: 'end_turn' }; });
+    const dispatch = h.ledger.dispatch;
+    const first = await dispatch.sessionHandoff({
+      mode: 'spawn', agent: 'codex', cwd: h.ws, objective: 'Read the ledger', readonly: true,
+    });
+    const id = first.threadId!;
+    await waitFor(() => h.workerAdapter.prompts.length === 1);
+    const correction = {
+      mode: 'continue' as const, targetKind: 'workbench_thread' as const, targetId: id,
+      message: 'Internal reconciliation', expectedLastTurnId: first.turnId,
+      clientRequestId: 'queued-reconciliation', readonly: true, queue: true,
+    };
+    const queued = await dispatch.sessionHandoff(correction);
+    await h.manager.startTurn(id, { text: 'My local draft', queue: true });
+    await assert.rejects(h.manager.cancelTurn(id, { authorize: () => { throw new Error('denied'); } }), /denied/);
+    assert.equal(dispatch.getTask(queued.task.id)?.status, 'running');
+    const stopped = await h.manager.cancelTurn(id);
+    assert.deepEqual(stopped.dropped, ['My local draft']);
+    assert.equal(stopped.droppedHandoffs, 1);
+    assert.equal(dispatch.getTask(queued.task.id)?.status, 'cancelled');
+    const retry = await dispatch.sessionHandoff(correction);
+    assert.equal(retry.task.id, queued.task.id);
+    assert.equal(retry.turnId, null);
+    assert.equal(h.workerAdapter.prompts.length, 1);
+  } finally {
+    finish.resolve();
+    await h.close();
+  }
+});
+
+test('stop withdraws the same-thread workspace continuation without starting it or cancelling a sibling', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  try {
+    h.workerAdapter.enqueue(async () => {
+      await blocked;
+      return { stopReason: 'end_turn' };
+    });
+    const dispatch = h.ledger.dispatch;
+    const writer = { mode: 'spawn' as const, agent: 'codex', cwd: h.ws, doneWhen: ['Totals checked'], workspace: 'existing_queue' as const, readonly: false };
+    const first = await dispatch.sessionHandoff({ ...writer, objective: 'Check totals' });
+    await waitFor(() => h.workerAdapter.prompts.length === 1);
+    const revision = {
+      mode: 'continue' as const, targetKind: 'workbench_thread' as const, targetId: first.threadId!,
+      message: 'Break down totals', expectedLastTurnId: first.turnId,
+      readonly: false, doneWhen: ['Breakdown ready'], clientRequestId: 'revise-writer',
+    };
+    const queued = await dispatch.sessionHandoff(revision);
+    const sibling = await dispatch.sessionHandoff({ ...writer, objective: 'Independent check' });
+    assert.equal(queued.task.status, 'queued_workspace');
+    assert.equal(sibling.task.status, 'queued_workspace');
+    const waiting = await dispatch.sessionHandoff(revision);
+    assert.equal(waiting.turnId, null, 'the workspace FIFO is independent of the thread queue option');
+    assert.equal(waiting.task.expectedLastTurnId, first.turnId);
+    const stopped = await dispatch.agentInterrupt(first.threadId!);
+    await waitFor(() => dispatch.getTask(sibling.task.id)?.status === 'idle');
+    assert.equal(h.turnStartsFor(first.threadId!).length, 1);
+    assert.equal(stopped.droppedQueued, 1);
+    assert.equal(stopped.taskId, first.task.id);
+    const retry = await dispatch.sessionHandoff(revision);
+    assert.equal(retry.task.id, queued.task.id);
+    assert.equal(retry.task.status, 'cancelled');
+    assert.equal(retry.task.workspaceResolved.queued, false);
+    assert.equal(retry.turnId, null);
+    assert.equal(h.workerAdapter.prompts.length, 2);
+  } finally {
+    release();
+    await h.close();
+  }
+});
+
+for (const queue of [true, false, undefined]) {
+  test(`workspace release honors the original thread queue option (${queue})`, async () => {
+    const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+    const writer = Promise.withResolvers<void>();
+    const reader = Promise.withResolvers<void>();
+    try {
+      const dispatch = h.ledger.dispatch;
+      h.workerAdapter.enqueue(
+        async () => { await writer.promise; return { stopReason: 'end_turn' }; },
+        async () => { await reader.promise; return { stopReason: 'end_turn' }; },
+      );
+      const first = await dispatch.sessionHandoff({
+        mode: 'spawn', agent: 'codex', cwd: h.ws, objective: 'Update totals',
+        readonly: false, workspace: 'existing_queue', doneWhen: ['Totals ready'],
+      });
+      await waitFor(() => h.workerAdapter.prompts.length === 1);
+      const target = await h.manager.createThread({ agent: 'codex', cwd: h.ws, title: 'Report' });
+      const prior = await h.manager.startTurn(target.id, { text: 'Read prior totals' });
+      assert.ok('turnId' in prior);
+      await waitFor(() => h.workerAdapter.prompts.length === 2);
+      const request = {
+        mode: 'continue' as const, targetKind: 'workbench_thread' as const, targetId: target.id,
+        message: 'Revise the report', expectedLastTurnId: prior.turnId, readonly: false,
+        doneWhen: ['Report ready'], clientRequestId: 'update-report', ...(queue !== undefined ? { queue } : {}),
+      };
+      const accepted = await dispatch.sessionHandoff(request);
+      assert.equal(accepted.task.status, 'queued_workspace');
+      const task = () => dispatch.getTask(accepted.task.id)!;
+      writer.resolve();
+      await waitFor(() => dispatch.getTask(first.task.id)?.status === 'idle');
+      await waitFor(() => task().status === 'failed' || h.manager.threadView(target.id).queued.length > 0);
+      assert.equal(task().status, queue ? 'running' : 'failed');
+      assert.deepEqual(h.manager.threadView(target.id).queued.map(q => q.text), queue ? [request.message] : []);
+      assert.equal((await dispatch.sessionHandoff(request)).turnId, null);
+      reader.resolve();
+      await waitFor(() => h.store.getThread(target.id)?.status === 'idle' && (!queue || task().status === 'idle'));
+      assert.equal(h.turnStartsFor(target.id).length, queue ? 2 : 1);
+      const retry = await dispatch.sessionHandoff(request);
+      assert.equal(retry.task.id, accepted.task.id);
+      assert.equal(retry.turnId, task().lastTurnId);
+      if (queue) assert.ok(retry.turnId && retry.turnId !== prior.turnId);
+    } finally {
+      writer.resolve();
+      reader.resolve();
+      await h.close();
+    }
+  });
+}
+
+for (const busy of [false, true]) {
+  test(`an approved continuation can enter a ${busy ? 'busy' : 'free'} thread only once`, async () => {
+    const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+    const release = Promise.withResolvers<void>();
+    try {
+      const dispatch = h.ledger.dispatch;
+      const target = await h.manager.createThread({ agent: 'codex', cwd: h.ws, title: 'Report' });
+      h.workerAdapter.enqueue(async () => { await release.promise; return { stopReason: 'end_turn' }; });
+      if (busy) {
+        await h.manager.startTurn(target.id, { text: 'Check prior totals' });
+        await waitFor(() => h.workerAdapter.prompts.length === 1);
+      }
+      const request = {
+        mode: 'continue' as const, targetKind: 'workbench_thread' as const, targetId: target.id,
+        message: 'Update totals once', queue: true, readonly: false, doneWhen: ['Saved'],
+        clientRequestId: 'accept-once', requireApproval: true,
+      };
+      const { task } = await dispatch.sessionHandoff(request);
+      const approvals = await Promise.allSettled([
+        dispatch.approvePlan(task.id),
+        dispatch.approvePlan(task.id, busy ? [{ taskId: task.id, readonly: true }] : undefined),
+      ]);
+      assert.equal(approvals[0].status, 'fulfilled');
+      assert.equal(approvals[1].status, 'rejected');
+      assert.equal(dispatch.getTask(task.id)?.readonly, false);
+      assert.equal(h.manager.threadView(target.id).queued.length, busy ? 1 : 0);
+      release.resolve();
+      await waitFor(() => dispatch.getTask(task.id)?.status === 'idle');
+      assert.equal(h.turnStartsFor(target.id).length, busy ? 2 : 1);
+      assert.deepEqual(h.manager.threadView(target.id).queued, []);
+      const retry = await dispatch.sessionHandoff(request);
+      assert.ok(retry.turnId && retry.turnId === dispatch.getTask(task.id)?.lastTurnId);
+    } finally {
+      release.resolve();
+      await h.close();
+    }
+  });
+}
+
+for (const readonly of [true, false]) {
+  test(`stop withdraws a ${readonly ? 'thread' : 'workspace'} handoff during async admission`, async () => {
+    const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+    const finish = Promise.withResolvers<void>();
+    const admit = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    try {
+      h.workerAdapter.enqueue(async () => { await finish.promise; return { stopReason: 'end_turn' }; });
+      const dispatch = h.ledger.dispatch;
+      const first = await dispatch.sessionHandoff({
+        mode: 'spawn', agent: 'codex', cwd: h.ws, objective: 'Check totals',
+        readonly, workspace: readonly ? 'none' : 'existing_queue', doneWhen: ['Totals ready'],
+      });
+      const id = first.threadId!;
+      await waitFor(() => h.workerAdapter.prompts.length === 1);
+      const request = {
+        mode: 'continue' as const, targetKind: 'workbench_thread' as const, targetId: id,
+        message: 'Revise totals', doneWhen: ['Updated totals'], expectedLastTurnId: first.turnId,
+        readonly, queue: true, clientRequestId: 'pending-revision',
+      };
+      const queued = await dispatch.sessionHandoff(request);
+      const original = h.loopx.requireOrdinaryTurn.bind(h.loopx);
+      h.loopx.requireOrdinaryTurn = async thread => {
+        await original(thread);
+        if (thread.id === id) { entered.resolve(); await admit.promise; }
+      };
+      finish.resolve();
+      await waitFor(() => dispatch.getTask(first.task.id)?.status === 'idle');
+      await entered.promise;
+      assert.equal(dispatch.getTask(queued.task.id)?.startedAt, null);
+      const stopped = await dispatch.agentInterrupt(id);
+      assert.equal(stopped.droppedQueued, 1);
+      assert.equal(stopped.taskId, queued.task.id);
+      admit.resolve();
+      // A fresh send waits behind the paused admission. It must still see the original fence.
+      await h.manager.startTurn(id, { text: 'New request', expectedLastTurnId: first.turnId });
+      await waitFor(() => h.store.getThread(id)?.status === 'idle');
+      const retry = await dispatch.sessionHandoff(request);
+      assert.equal(retry.task.id, queued.task.id);
+      assert.equal(retry.task.status, 'cancelled');
+      assert.equal(retry.turnId, null);
+      assert.equal(h.turnStartsFor(id).length, 2);
+      assert.deepEqual(h.manager.threadView(id).queued, []);
+    } finally {
+      finish.resolve();
+      admit.resolve();
+      await h.close();
+    }
+  });
+}
+
+test('stop during directory admission withdraws only the submitted continuation', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  try {
+    const dispatch = h.ledger.dispatch;
+    const target = await h.manager.createThread({ agent: 'codex', cwd: h.ws, title: 'Summary' });
+    const writer = await h.manager.createThread({ agent: 'codex', cwd: h.ws, title: 'Writer' });
+    const original = h.loopx.requireOrdinaryTurn.bind(h.loopx);
+    h.loopx.requireOrdinaryTurn = async thread => {
+      await original(thread);
+      if (thread.id === writer.id) { entered.resolve(); await resume.promise; }
+    };
+    const request = {
+      mode: 'continue' as const, targetKind: 'workbench_thread' as const, targetId: target.id,
+      message: 'Review summary', readonly: false, doneWhen: ['Summary ready'],
+    };
+    const approval = await dispatch.sessionHandoff({ ...request, requireApproval: true });
+    const first = dispatch.sessionHandoff({ ...request, targetId: writer.id });
+    await entered.promise;
+    const pending = dispatch.sessionHandoff({ ...request, clientRequestId: 'review-summary' });
+    const stopped = await dispatch.agentInterrupt(target.id);
+    resume.resolve();
+    const [, next] = await Promise.all([first, pending]);
+    assert.equal(stopped.droppedQueued, 1);
+    assert.equal(next.task.status, 'cancelled');
+    assert.equal(dispatch.getTask(approval.task.id)?.status, 'awaiting_approval');
+    assert.equal(h.turnStartsFor(target.id).length, 0);
+  } finally {
+    resume.resolve();
+    await h.close();
+  }
+});
+
+test('promotion during admission keeps its Goal binding after the worker is refused', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  try {
+    const dispatch = h.ledger.dispatch;
+    const thread = await h.manager.createThread({ agent: 'codex', cwd: h.ws, title: 'Summary' });
+    const original = h.loopx.requireOrdinaryTurn.bind(h.loopx);
+    h.loopx.requireOrdinaryTurn = async target => {
+      await original(target);
+      if (target.id === thread.id) { entered.resolve(); await resume.promise; }
+    };
+    const pending = dispatch.sessionHandoff({
+      mode: 'continue', targetKind: 'workbench_thread', targetId: thread.id, message: 'Review', readonly: true,
+    });
+    await entered.promise;
+    const task = dispatch.latestTaskForThread(thread.id)!;
+    const goalId = 'review-summary';
+    h.loopx.bindings.set(thread.id, {
+      goalId, goalAgentId: 'codex', managedAgentId: null, goalInstanceId: null,
+      workspace: h.ws, permission: 'read_only', goalTitle: 'Review', basis: 'workbench', source: 'promote_attach',
+    });
+    const promoted = await dispatch.promoteTaskToGoal(task.id, { mode: 'attach', goalId });
+    resume.resolve();
+    await assert.rejects(pending, /user_intervened/);
+    const final = dispatch.getTask(task.id)!;
+    assert.equal(h.turnStartsFor(thread.id).length, 0);
+    assert.equal(final.promotedGoalId, goalId);
+    assert.equal(final.promotedAt, promoted.task.promotedAt);
+    assert.equal(final.supervisionFenced, true);
+  } finally {
+    resume.resolve();
+    await h.close();
+  }
+});
+
+test('a direct continuation can be withdrawn before admission without opting in to queueing', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  try {
+    const dispatch = h.ledger.dispatch;
+    const target = await h.manager.createThread({ agent: 'codex', cwd: h.ws, title: 'Report' });
+    const prior = await h.manager.startTurn(target.id, { text: 'First draft' });
+    assert.ok('turnId' in prior);
+    await waitFor(() => h.store.getThread(target.id)?.status === 'idle');
+    const original = h.loopx.requireOrdinaryTurn.bind(h.loopx);
+    h.loopx.requireOrdinaryTurn = async thread => {
+      await original(thread);
+      if (thread.id === target.id) { entered.resolve(); await resume.promise; }
+    };
+    const request = {
+      mode: 'continue' as const, targetKind: 'workbench_thread' as const, targetId: target.id,
+      message: 'Review the draft', expectedLastTurnId: prior.turnId, readonly: true, clientRequestId: 'direct-review',
+    };
+    const pending = dispatch.sessionHandoff(request);
+    await entered.promise;
+    const stopped = await dispatch.agentInterrupt(target.id);
+    resume.resolve();
+    const outcome = await pending;
+    assert.equal(h.turnStartsFor(target.id).length, 1);
+    assert.equal(stopped.droppedQueued, 1);
+    assert.equal(stopped.taskId, outcome.task.id);
+    assert.equal(outcome.task.status, 'cancelled');
+    assert.equal((await dispatch.sessionHandoff(request)).turnId, null);
+  } finally {
+    resume.resolve();
+    await h.close();
+  }
+});
+
+for (const accepted of [true, false]) {
+  test(`terminal result during a stop is settled once the adapter ${accepted ? 'accepts' : 'refuses'} it`, async () => {
+    const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+    const finish = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    try {
+      const start = h.workerAdapter.start.bind(h.workerAdapter);
+      h.workerAdapter.start = async opts => ({
+        ...await start(opts),
+        cancel: async () => {
+          finish.resolve();
+          await release.promise;
+          if (!accepted) throw new Error('stop refused');
+        },
+      });
+      h.workerAdapter.enqueue(async (_input, hooks) => {
+        await finish.promise;
+        hooks.emit({ type: 'message.delta', data: { text: 'Draft reviewed' } });
+        return { stopReason: 'end_turn' };
+      });
+      const dispatch = h.ledger.dispatch;
+      const first = await dispatch.sessionHandoff({
+        mode: 'spawn', agent: 'codex', cwd: h.ws, objective: 'Review draft', readonly: true,
+      });
+      await waitFor(() => h.workerAdapter.prompts.length === 1);
+      const stop = dispatch.agentInterrupt(first.threadId!);
+      await waitFor(() => h.store.getThread(first.threadId!)?.status === 'idle');
+      release.resolve();
+      if (accepted) await stop;
+      else await assert.rejects(stop, /stop refused/);
+      const result = dispatch.getTask(first.task.id)!;
+      assert.equal(result.status, accepted ? 'cancelled' : 'idle');
+      assert.equal(result.resultSummary ?? null, accepted ? null : 'Draft reviewed');
+    } finally {
+      finish.resolve();
+      release.resolve();
+      await h.close();
+    }
+  });
+}
+
+for (const accepted of [true, false]) {
+  test(`a late stop refusal preserves the other ${accepted ? 'accepted' : 'refused'} decision and local draft`, async () => {
+    const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+    const finish = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let attempts = 0;
+    try {
+      const start = h.workerAdapter.start.bind(h.workerAdapter);
+      h.workerAdapter.start = async opts => ({
+        ...await start(opts),
+        cancel: async () => {
+          if (++attempts === 1) { await release.promise; throw new Error('first refused'); }
+          if (!accepted) throw new Error('second refused');
+        },
+      });
+      h.workerAdapter.enqueue(async () => { await finish.promise; return { stopReason: 'end_turn' }; });
+      const dispatch = h.ledger.dispatch;
+      const worker = await dispatch.sessionHandoff({
+        mode: 'spawn', agent: 'codex', cwd: h.ws, objective: 'Check totals', readonly: true,
+      });
+      const id = worker.threadId!;
+      await waitFor(() => h.workerAdapter.prompts.length === 1);
+      const queued = await dispatch.sessionHandoff({
+        mode: 'continue', targetKind: 'workbench_thread', targetId: id,
+        message: 'Internal correction', readonly: true, queue: true,
+      });
+      await h.manager.startTurn(id, { text: 'Local draft', queue: true });
+      const late = assert.rejects(dispatch.agentInterrupt(id), /first refused/);
+      await waitFor(() => attempts === 1);
+      if (accepted) await dispatch.agentInterrupt(id);
+      else await assert.rejects(dispatch.agentInterrupt(id), /second refused/);
+      release.resolve();
+      await late;
+      assert.equal(h.manager.activeTurnId(id), accepted ? null : worker.turnId);
+      assert.equal(dispatch.getTask(queued.task.id)?.status, 'cancelled');
+      assert.deepEqual(h.manager.threadView(id).queued.map(q => q.text), ['Local draft']);
+      finish.resolve();
+      await waitFor(() => h.store.getThread(id)?.status === 'idle');
+      assert.equal(dispatch.getTask(worker.task.id)?.status, accepted ? 'cancelled' : 'idle');
+    } finally {
+      finish.resolve();
+      release.resolve();
+      await h.close();
+    }
+  });
+}
+
+test('a rejected interrupt cannot erase a successful worker result', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+  const finish = Promise.withResolvers<void>();
+  try {
+    const start = h.workerAdapter.start.bind(h.workerAdapter);
+    h.workerAdapter.start = async opts => ({
+      ...await start(opts),
+      cancel: async () => { throw new Error('stop refused'); },
+    });
+    h.workerAdapter.enqueue(async (_input, hooks) => {
+      await finish.promise;
+      hooks.emit({ type: 'message.delta', data: { text: 'Totals checked' } });
+      return { stopReason: 'end_turn' };
+    });
+    const dispatch = h.ledger.dispatch;
+    const first = await dispatch.sessionHandoff({
+      mode: 'spawn', agent: 'codex', cwd: h.ws, objective: 'Check totals', readonly: true,
+    });
+    await waitFor(() => h.workerAdapter.prompts.length === 1);
+    await assert.rejects(dispatch.agentInterrupt(first.threadId!), /stop refused/);
+    assert.equal(h.manager.activeTurnId(first.threadId!), first.turnId);
+    finish.resolve();
+    await waitFor(() => h.store.getThread(first.threadId!)?.status === 'idle');
+    assert.equal(dispatch.getTask(first.task.id)?.status, 'idle');
+    assert.equal(dispatch.getTask(first.task.id)?.resultSummary, 'Totals checked');
+  } finally {
+    finish.resolve();
+    await h.close();
   }
 });

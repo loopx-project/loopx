@@ -56,3 +56,21 @@ export async function readTurn(token: string | undefined, goal: string, pack: Ca
   });
   return JSON.stringify({ turn_id: turn, artifact_sha256: value.artifact_sha256, events }, null, 2);
 }
+
+type CaptureSource = Pick<Capture, 'pack_id'> & { solver_usage?: Pick<NonNullable<Capture['solver_usage']>, 'artifact_sha256'> };
+
+/** Read the existing typed owner's comparison, never recompute attribution in the UI. */
+export async function readCaptureComparison(token: string | undefined, goal: string, left: CaptureSource, right: CaptureSource,
+  signal: AbortSignal, hostId: string | null): Promise<import('../../../../../../loopx/control_plane/capabilities/trajectory_usage_comparison').TrajectoryUsageComparison> {
+  const body = await read(token, goal, { pack_id: left.pack_id, compare_pack_id: right.pack_id }, signal, hostId);
+  const value = body.comparison;
+  if (value?.method !== 'trajectory_usage_comparison_v1') throw new Error('Invalid capture comparison');
+  if (value.status === 'unavailable' && typeof value.reason === 'string') return value;
+  if (value.status !== 'observed' || value.qualification !== 'descriptive_only' || !value.delta) throw new Error('Invalid capture comparison');
+  for (const [side, expected] of [[value.left, left], [value.right, right]] as const) {
+    if (!side || side.pack_id !== expected.pack_id || side.source?.scope?.goal_id !== goal
+      || !expected.solver_usage || side.source.sha256 !== expected.solver_usage.artifact_sha256
+      || !side.total || !side.input || !side.commands) throw new Error('Comparison source changed. Reload the captures.');
+  }
+  return value;
+}

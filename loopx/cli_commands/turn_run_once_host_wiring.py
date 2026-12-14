@@ -17,6 +17,7 @@ from ..control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     FirstPartyHostRuntimeRejected,
 )
+from ..control_plane.quota.error_codes import QuotaRunIndexConflict
 from ..control_plane.quota.settlement import (
     SettlementIdentity,
     SettlementStepKind,
@@ -629,9 +630,9 @@ def build_turn_settlement_callbacks(
             ),
         )
 
-    def spend(*, effect_ref: str) -> dict[str, object]:
+    def spend_once(effect_ref: str) -> dict[str, object]:
         require_effect_ref(effect_ref, SettlementStepKind.QUOTA_SPEND)
-        spent = run_once_module.spend_quota_slot(
+        return run_once_module.spend_quota_slot(
             current_status(),
             goal_id=args.goal_id,
             slots=1,
@@ -666,6 +667,16 @@ def build_turn_settlement_callbacks(
             registry_path=registry_path,
             goal_ref=goal_ref,
         )
+
+    def spend(*, effect_ref: str) -> dict[str, object]:
+        try:
+            spent = spend_once(effect_ref)
+        except QuotaRunIndexConflict as conflict:
+            # As in refresh --settle-turn, this CAS rejection proves no debit.
+            # Re-read status and run the full admission once for the same effect.
+            if conflict.settlement_identity is not None and conflict.settlement_identity != settlement_identity:
+                raise
+            spent = spend_once(effect_ref)
         if spent.get("ok") and (
             spent.get("appended")
             or spent.get("idempotent_replay")
