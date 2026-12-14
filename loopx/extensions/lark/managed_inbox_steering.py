@@ -892,13 +892,6 @@ def _reconcile_cleanup_pending_binding(
                 write_private_json_atomic(path, binding)
             except OSError:
                 pass
-    if results:
-        _sync_steering_turn_to_openviking(
-            runtime_root=runtime_root,
-            session=session,
-            turn=turn,
-            answer_text=answer_text,
-        )
     return results
 
 
@@ -1138,7 +1131,14 @@ def finalize_managed_inbox_mention_turn(
                 write_private_json_atomic(path, binding)
             except OSError:
                 pass
-        return results
+    if results:
+        _sync_steering_turn_to_openviking(
+            runtime_root=runtime_root,
+            session=session,
+            turn=turn,
+            answer_text=answer_text,
+        )
+    return results
 
 
 def cleanup_failed_managed_inbox_mention_turn(
