@@ -174,6 +174,17 @@ def _as_mapping(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {}
 
 
+def normalize_dash_goal_id(goal_id: str | None) -> str | None:
+    """Validate an explicit ``--goal-id`` selector while keeping omitted ``None`` fleet-wide."""
+
+    if goal_id is None:
+        return None
+    normalized = str(goal_id).strip()
+    if not normalized:
+        raise ValueError("--goal-id must be a non-empty goal id when provided")
+    return normalized
+
+
 def serve_dash(
     *,
     registry_path: Path,
@@ -188,10 +199,11 @@ def serve_dash(
 
     if host not in {"127.0.0.1", "localhost", "::1"}:
         raise ValueError("loopx dash only binds to a loopback host such as 127.0.0.1")
+    normalized_goal_id = normalize_dash_goal_id(goal_id)
     server = DashHTTPServer((host, port), DashRequestHandler)
     server.registry_path = registry_path
     server.runtime_root_override = runtime_root_override
-    server.goal_id = goal_id
+    server.goal_id = normalized_goal_id
     server.refresh_seconds = max(1, int(refresh_seconds))
     server.verbose = verbose
     print(f"LoopX session dash: http://{host}:{port}/", flush=True)
