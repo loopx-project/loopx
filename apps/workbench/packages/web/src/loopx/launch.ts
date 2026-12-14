@@ -54,6 +54,7 @@ export function hasLinkedReceiver(binding?: GoalBinding | null): boolean {
 export const goalOf = (thread: object | null | undefined): GoalBinding | null => (thread as { loopx?: GoalBinding | null } | null | undefined)?.loopx ?? null;
 
 export interface GoalAgentCapability {
+  goalAgentId?: string | null;
   managedLaunch?: { maxLength: number; detailOverhead: number };
   agent: string;
   available: boolean;

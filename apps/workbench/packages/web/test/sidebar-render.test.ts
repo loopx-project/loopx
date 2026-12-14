@@ -814,6 +814,22 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [bound], external, coreDirectory })); });
     assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-goals-entry' }).length, 1);
     assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 0);
+    const add = { 'data-testid': 'loop-goal-new-chat-g-managed' };
+    assert.equal(renderer.root.findAllByProps(add).length, 0, 'read-only directory');
+    const created: string[] = [];
+    const writable = { ...coreDirectory, newChat: (id: string) => created.push(id) };
+    const stopped = { ...bound, id: 'paused-thread', loopxInfo: { ...bound.loopxInfo, goalId: 'g-paused' } };
+    const groups = { ...baseProps, selectedId: null, threads: [bound, stopped], coreDirectory: writable };
+    await act(async () => renderer.update(createElement(Sidebar, groups)));
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'loop-goal-new-chat-g-paused' }).length, 0);
+    const button = renderer.root.findByProps(add);
+    assert.equal(button.props['aria-label'], t('sidebar.newInGoal', 'Release checks'));
+    let prevented = false;
+    await act(async () => button.props.onClick({ stopPropagation() { prevented = true; } }));
+    assert.equal(prevented, true);
+    assert.deepEqual(created, ['g-managed']);
+    await act(async () => renderer.update(createElement(Sidebar, { ...groups, hostDown: true })));
+    assert.equal(renderer.root.findAllByProps(add).length, 0);
 
     const renameId = { 'data-testid': 'loop-goal-rename-g-managed' };
     assert.equal(renderer.root.findAllByProps(renameId).length, 0);

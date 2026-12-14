@@ -4984,16 +4984,23 @@
 
 /* The Goal is the navigation level above loops. Status belongs to its owner. */
 .loop-goal-heading, .loop-goal-title, .loop-goal-toggle { display: flex; align-items: center; }
-.loop-goal-heading { margin: 0 4px 3px 0; flex-wrap: nowrap; }
+.loop-goal-heading { margin: 0 4px 3px 0; min-height: 32px; flex-wrap: nowrap; white-space: nowrap; gap: 2px; }
 .loop-goal-rename {
-  flex: none; display: grid; place-items: center; width: 32px; height: 32px;
+  flex: none; display: grid; place-items: center; width: 24px; height: 26px;
   border: 0; border-radius: 7px; color: var(--muted); background: transparent; cursor: pointer;
+  transition: opacity 0.12s;
 }
+.loop-goal-add { width: 24px; height: 26px; }
 .loop-goal-rename:hover { color: var(--text); background: var(--hover); }
 .loop-goal-rename:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 @media (hover: hover) and (pointer: fine) {
   .loop-goal-rename { opacity: 0; }
   .loop-goal-heading:hover .loop-goal-rename, .loop-goal-heading:focus-within .loop-goal-rename { opacity: 1; }
+}
+.loop-goal-heading:hover .loop-goal-add, .loop-goal-heading:focus-within .loop-goal-add,
+.compact .loop-goal-add, .compact .loop-goal-rename { opacity: 1; }
+@media (hover: none), (pointer: coarse) {
+  .loop-goal-add, .loop-goal-rename { width: 32px; height: 32px; opacity: 1; }
 }
 .loop-goal-toggle, .loop-goal-title {
   min-height: 32px;
@@ -5014,3 +5021,21 @@
 .compact .loop-goal-toggle { width: 36px; }
 .compact .loop-goal-toggle, .compact .loop-goal-title { min-height: 42px; font-size: 15px; }
 .compact .loop-goal-members { margin-inline-start: 17px; }
+
+.dialog.new-goal-chat { width: min(440px, 100%); min-width: 0; max-height: calc(100dvh - 32px); overflow-y: auto; font-size: 14px; }
+.new-goal-chat dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 14px; }
+.new-goal-chat dt, .new-goal-chat small { color: var(--muted); }
+.new-goal-chat dd, .new-goal-chat fieldset span { margin: 0; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.new-goal-chat fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.new-goal-chat legend { padding: 0; margin-bottom: 5px; }
+.new-goal-chat fieldset button {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 0 9px;
+  background: transparent; color: var(--text); border: 0; border-radius: var(--radius); font: inherit;
+}
+.new-goal-chat fieldset button:hover, .new-goal-chat fieldset button[aria-pressed=true] { background: var(--hover); }
+.new-goal-chat fieldset span { flex: 1; text-align: start; }
+.new-goal-chat textarea {
+  display: block; width: 100%; margin-top: 6px; padding: 10px; resize: vertical; font: inherit;
+  border: 1px solid var(--border-strong); background: var(--bg); color: var(--text); border-radius: var(--radius);
+}
+.new-goal-chat [role=alert] { overflow-wrap: anywhere; }

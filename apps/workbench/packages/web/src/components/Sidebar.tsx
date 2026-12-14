@@ -90,6 +90,7 @@ interface Props {
     openPage?: () => void;
     leave?: () => void;
     open: (goalId: string) => void;
+    newChat?: (goalId: string) => void;
   };
   onOpenSteward?: () => void;
   /** Leaves Steward back to the thread list when the user switches to Chat or loop while Steward is active. */
@@ -162,9 +163,10 @@ function below(e: MouseEvent<HTMLElement>): [number, number] {
 }
 
 /** A small "+" on a group header that starts a thread right in that group. */
-function GroupAdd({ label, onClick }: { label: string; onClick: () => void }) {
+function GroupAdd({ label, onClick, goalId }: { label: string; onClick: () => void; goalId?: string }) {
   return (
-    <button className="group-add" aria-label={label} title={label} onClick={(e) => {
+    <button type="button" className={goalId ? 'group-add loop-goal-add' : 'group-add'}
+      data-testid={goalId ? `loop-goal-new-chat-${goalId}` : undefined} aria-label={label} title={label} onClick={(e) => {
       e.stopPropagation();
       onClick();
     }}>
@@ -957,6 +959,8 @@ export function Sidebar({
     const need = !mergedModel && needsYouGoals.has(group.goalId) && !group.items.every(item => item.thread.loopxInfo?.missing);
     const machine = mergedModel && labelOf.get(group.hostId);
     const title = machine ? group.title + ' · ' + machine : group.title;
+    const canNewChat = group.available && !mergedModel && !down && directory?.newChat
+      && directory.goals.find(goal => goal.goalId === group.goalId)?.activationState === 'active';
     return (
       <section key={group.key} className="thread-group loop-goal" aria-label={title} data-loop-goal={group.goalId}>
         <div className="loop-goal-heading">
@@ -978,6 +982,8 @@ export function Sidebar({
               <IconEdit size={13} />
             </button>
           )}
+          {canNewChat && <GroupAdd goalId={group.goalId} label={t('sidebar.newInGoal', title)}
+            onClick={() => directory.newChat?.(group.goalId)} />}
         </div>
         {open && <div className="loop-goal-members">{group.items.map(item => hostedEntry(item))}</div>}
       </section>

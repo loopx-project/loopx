@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { realPath } from '../../workdirs.js';
 import { promisify } from 'node:util';
 import { compactGoalText } from './goal-title.js';
@@ -72,6 +72,49 @@ async function registeredGoals(cli: LoopxCli): Promise<{ id?: string; repo?: str
 export async function registeredGoalRoot(goalId: string, cli: LoopxCli): Promise<string | null> {
   const goal = (await registeredGoals(cli)).find(g => g?.id === goalId);
   return goal && typeof goal.repo === 'string' && goal.repo ? goal.repo : null;
+}
+
+export interface JoinCoreBindingResult {
+  status: 'recorded' | 'agent_not_registered' | 'unavailable';
+  hostSurface: 'workbench';
+  threadId: string;
+  agentId: string;
+  reason?: string;
+}
+
+/** Only Core can verify the binding in both registries. A failed bind leaves the local chat usable. */
+export async function recordWorkbenchThreadBinding(
+  cli: LoopxCli, goalId: string, threadId: string, agentId: string,
+): Promise<JoinCoreBindingResult> {
+  const identity = { hostSurface: 'workbench' as const, threadId, agentId };
+  const { registry } = cli;
+  if (!registry) return { ...identity, status: 'unavailable', reason: 'registry_unconfigured' };
+  const [exe, ...prefix] = cli.command;
+  const runtime = basename(registry) === 'registry.global.json' ? ['--runtime-root', dirname(registry)] : [];
+  const args = [
+    ...prefix, ...runtime, '--registry', registry, '--format', 'json', 'bind-agent-thread',
+    '--goal-id', goalId, '--thread-id', threadId, '--host-surface', identity.hostSurface, '--agent-id', agentId, '--execute',
+  ];
+  try {
+    // The CLI also writes a JSON refusal to stdout on exit 1.
+    const { stdout, failed } = await new Promise<{ stdout: string; failed: boolean }>(resolve => {
+      execFile(exe, args, {
+        cwd: cli.cwd, timeout: 15_000, maxBuffer: 1024 * 1024, env: { ...process.env, LOOPX_USAGE_PING: '0' },
+      }, (error, stdout) => resolve({ stdout, failed: !!error }));
+    });
+    const payload = JSON.parse(stdout);
+    const binding = payload?.binding;
+    if (!failed && payload?.ok === true && binding?.status === 'bound' && binding.host_surface === identity.hostSurface
+      && binding.thread_id === threadId && binding.agent_id === agentId
+      && payload.registration_readback?.verified === true && payload.global_sync?.ok !== false) {
+      return { ...identity, status: 'recorded' };
+    }
+    const reason = payload?.error_kind;
+    if (reason === 'agent_not_registered') return { ...identity, status: reason, reason };
+    return { ...identity, status: 'unavailable', reason: typeof reason === 'string' && reason ? reason : 'bind_failed' };
+  } catch {
+    return { ...identity, status: 'unavailable', reason: 'bind_failed' };
+  }
 }
 
 function* directoryAndParents(path: string): Generator<string> {

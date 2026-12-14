@@ -6,13 +6,14 @@ import { failureLabel, loopxFailureOf, type LoopxAttention, type LoopxGoal } fro
 import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { isGoalPaused } from '../loopx/goals-page';
 import { getLoopxHostId } from '../loopx/host-url';
-import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
+import { goalConversations, type GoalSection } from '../loopx/goal-navigation';
 import type { HomeDestination, HomeTarget } from '../loopx/goal-home';
 import { statusWord } from '../loopx/launch';
 import { hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
 import { formatDateTime, t } from '../i18n';
 import { GoalReaderMenu } from './GoalReaderMenu';
 import { goalDisplayTitle } from '../loopx/goal-summary';
+import { GoalConversationsList, type GoalConversationActions } from './GoalConversationsList';
 import { GoalTasks } from './GoalTasks';
 import { GoalControllerProfile } from './GoalControllerProfile';
 import { OriginalConversations } from './OriginalConversations';
@@ -25,7 +26,7 @@ import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalGovernance } from './GoalGovernance';
 import { Popover } from './Popover';
-import { IconAlertTriangle, IconCheck, IconChevron, IconSurface } from './icons';
+import { IconAlertTriangle, IconCheck, IconChevron, IconPlus, IconSurface } from './icons';
 
 const GoalSurfaceRenderer = lazy(() => import('./GoalSurfaceRenderer'));
 
@@ -101,6 +102,7 @@ export function mergeOverviewLiveTreeSnapshot(
 }
 
 function GoalOverviewRead({
+  children,
   token,
   goalId,
   refreshKey,
@@ -116,6 +118,7 @@ function GoalOverviewRead({
   onMutated,
   onRefresh,
 }: {
+  children?: ReactNode;
   token?: string;
   goalId: string;
   refreshKey: number;
@@ -174,7 +177,7 @@ function GoalOverviewRead({
   const home = (detail || goal?.goalId === goalId) && <GoalHome token={token} goalId={goalId} detail={detail} refreshKey={refreshKey}
     goal={goal?.goalId === goalId ? goal : undefined} tree={overviewTree} failed={!!error}
     choice={choice} draftEdits={draftEdits} onChoose={onChoose} onOpen={onOpen} onDraft={onDraft} />;
-  if (!detail) return <div className="goal-detail-overview">{home}
+  if (!detail) return <div className="goal-detail-overview">{home}{children}
     {error ? <div className="goal-failure goal-home-failure" role="alert">
       <IconAlertTriangle size={19} />
       <div><strong>{t('loopx.home.readFailed')}</strong><p>{error}</p></div>
@@ -291,6 +294,7 @@ function GoalOverviewRead({
         onOpenAcceptance={onOpenAcceptance}
       />
     )}
+    {children}
     {gateError ? <p role="alert" className="goal-failure">{gateError}</p> : null}
     <div className="goal-home-row goal-home-data">
       <button type="button" aria-expanded={progressOpen} onClick={() => setProgressOpen(!progressOpen)}>
@@ -330,7 +334,7 @@ function GoalOverviewRead({
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: {
+export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & {
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
@@ -355,7 +359,9 @@ export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenC
   /** Suppress overview lines already shown in a surrounding sidebar header/summary. */
   compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
 }) {
-  const bound = goalConversation(goalId, threads);
+  const conversations = goalConversations(goalId, threads);
+  const bound = conversations[0] ?? null;
+  const chats = { conversations, agents, onSelectConversation, onNewConversation };
   const handoffs = threads.flatMap(thread => {
     const h = thread.loopx?.handoff;
     return h?.source.goalId === goalId && h.sessionId && h.turnId ? [h] : [];
@@ -513,7 +519,9 @@ export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenC
           setProbeRefresh(v => v + 1);
           onChanged?.();
         }}
-      />
+      >
+        <GoalConversationsList goalId={goalId} goalTitle={goal?.title} {...chats} />
+      </GoalOverviewRead>
     ) },
     ...(showControllerProfile && bound?.loopx ? [{
       id: 'controller-profile' as const,
@@ -598,6 +606,12 @@ export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenC
   const tree = goal?.acceptance?.goalId === goalId ? resolveAcceptanceTreeView(goal.acceptance.contract) : null;
   const rename = machineAvailable && token && !hostId && goal?.goalId === goalId && onRenameGoal
     ? () => onRenameGoal(goalId, goalDisplayTitle(goal.title || goalId)) : undefined;
+  const newChat = (close?: () => void, menuItem?: boolean) => onNewConversation && (
+    <button type="button" className={menuItem ? 'managed-goal-more-item' : undefined} data-testid="goal-reader-new-chat"
+      onClick={() => { close?.(); onNewConversation(); }}>
+      <IconPlus size={15} />{t('loopx.goal.newChat')}
+    </button>
+  );
   const surfacePanel = showSurface && surfaceApi && <Suspense fallback={<div className="gs gs-skeleton" role="status" aria-busy="true">{t('a2ui.state.loading')}</div>}>
       <GoalSurfaceRenderer
         key={`${hostId ?? ''}:${goalId}`}
@@ -610,8 +624,9 @@ export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenC
         refreshKey={snapshot.version}
         headerSlot={headerSlot}
         onRenameGoal={rename}
+        onNewConversation={onNewConversation}
         reader={(directReader || compactOverview) && goal?.goalId === goalId
-          ? { goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl, onOpen: openFromHome } : undefined}
+          ? { ...chats, goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl, onOpen: openFromHome } : undefined}
         tools={<>{surfaceSwitch}{permission}</>}
         feedback={feedback}
         onClassic={() => switchSurface(false)}
@@ -624,7 +639,9 @@ export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenC
     </Suspense>;
 
   return <div className="goal-details" data-goal-detail={goalId}>
-    {!showSurface && headerSlot && <GoalReaderMenu headerSlot={headerSlot} onRenameGoal={rename} />}
+    {!showSurface && headerSlot && <GoalReaderMenu headerSlot={headerSlot} onRenameGoal={rename}>
+      {close => newChat(close)}
+    </GoalReaderMenu>}
     {draft && <ExplorationDraft direction={draft} objective={goal?.objective} initialEdit={draftEdits[draft.id]}
       onClose={edit => {
         if (edit !== draftEdits[draft.id]) setDraftEdits(previous => {
@@ -642,7 +659,7 @@ export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenC
           data-testid={`managed-goal-tab-${item.id}`}
           aria-current={activePanel?.id === item.id ? 'page' : undefined}
           onClick={() => selectDirectSection(item.id)}>{item.label}</button>)}
-        {orderedOverflow.length > 0 && (
+        {(orderedOverflow.length > 0 || (!headerSlot && onNewConversation)) && (
           <Popover
             label={t('loopx.goal.moreSections')}
             triggerClassName={`managed-goal-more-btn${activeOverflow ? ' is-active' : ''}`}
@@ -659,7 +676,7 @@ export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenC
               </>
             }
           >
-            {(close) => orderedOverflow.map((item, idx) => {
+            {close => <>{!headerSlot && newChat(close, true)}{orderedOverflow.map((item, idx) => {
               const selected = activePanel?.id === item.id;
               return (
                 <Fragment key={item.id}>
@@ -683,7 +700,7 @@ export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenC
                   </button>
                 </Fragment>
               );
-            })}
+            })}</>}
           </Popover>
         )}
       </nav>}
@@ -707,7 +724,9 @@ export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenC
       )}
       {!showSurface && !conversationsActive && activePanel?.body}
     </> : <>
-      {!showSurface && surfaceSwitch && <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>{surfaceSwitch}{permission}{feedback}</nav>}
+      {!showSurface && (surfaceSwitch || onNewConversation) && <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>
+        {surfaceSwitch}{newChat()}{permission}{feedback}
+      </nav>}
       {surfacePanel}
       {!showSurface && sections.map(item => <GoalDetailSection key={item.id} label={item.label} initiallyOpen={item.open}
         forceOpenSignal={item.id === 'reports' ? reportOpenNonce : sectionOpens[item.id]}>{item.body}</GoalDetailSection>)}

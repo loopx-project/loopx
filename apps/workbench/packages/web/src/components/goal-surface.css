@@ -164,6 +164,21 @@
 }
 .gs-title svg { color: var(--gs-ink-2); }
 .gs-card > .gs-title { margin-block-end: 8px; }
+.gs-card.gs-conversations { border: 1px solid var(--border); background: var(--surface); box-shadow: none; }
+.gs-conversations header, .gs-conversations button { display: flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; }
+.gs-conversations header { justify-content: space-between; margin-bottom: 4px; }
+.gs-conversations h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.gs-conversations button {
+  min-height: 32px; padding: 0 6px; border: 0; border-radius: var(--radius); background: transparent;
+  color: var(--muted); font: inherit; font-size: 13px; text-align: start;
+}
+.gs-conversations > button { width: 100%; }
+.gs-conversations button:hover { background: var(--hover); color: var(--text); }
+.gs-conversations [role=img] { display: inline-flex; }
+.gs-conversations h3, .gs-conversation-title { overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.gs-conversation-title { flex: 1; }
+.gs-conversations time { font-size: 12px; font-variant-numeric: tabular-nums; }
+.compact .gs-conversations button { min-height: 40px; }
 .gs-count { color: var(--gs-ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
 .gs-label { margin: 10px 0 4px; color: var(--gs-ink-2); font-size: 12px; font-weight: 600; }
 .gs-meta { margin-block-start: 4px; color: var(--gs-ink-2); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }

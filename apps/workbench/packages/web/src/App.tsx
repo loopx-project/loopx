@@ -1,4 +1,5 @@
-import { joinGoalConversation } from './loopx/join';
+import { joinGoalConversation, readJoinedThread, type JoinGoalResult } from './loopx/join';
+import { NewGoalChatDialog } from './components/NewGoalChatDialog';
 import { goalDisplayTitle } from './loopx/goal-summary';
 import { GoalItemActions } from './components/GoalItemActions';
 import { useGoalTurns, TurnFeedback } from './components/GoalInlineTurns';
@@ -732,6 +733,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       storedKind,
     });
   });
+  const [newChatGoalId, setNewChatGoalId] = useState<string | null>(null);
   const [goalCaps, setGoalCaps] = useState<GoalAgentCapability[]>([]);
   const [draftContinue, setDraftContinue] = useState(true);
   const [draftGoalPermission, setDraftGoalPermission] = useState<GoalPermission | null>(null);
@@ -2958,7 +2960,22 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const readerScope = useRef(readerGoalId);
   readerScope.current = readerGoalId;
   const joiningGoal = useRef<string | null>(null);
-  const joinAgent = readerGoal && !readerGoalBoundThread && readerGoal.activationState === 'active' && hostUp
+  const canNewChat = !demo && !readOnlySession && hostUp && goalCaps.some(cap => cap.available);
+  const newChatGoal = canNewChat && newChatGoalId
+    ? loopxStatus?.goals.find(goal => goal.goalId === newChatGoalId && goal.activationState === 'active') : undefined;
+  const newConversation = (goal?: LoopxGoal) => canNewChat && goal?.activationState === 'active'
+    ? () => setNewChatGoalId(goal.goalId) : undefined;
+  const showJoinedChat = (thread: Thread, joined: JoinGoalResult, prefix?: string) => {
+    if (shownApi.current !== api) return;
+    setNewChatGoalId(null);
+    goalsChanged();
+    openGoalBoundThread(joined.goalId, thread, prefix);
+    if (joined.coreBinding !== undefined && joined.coreBinding?.status !== 'recorded') {
+      const text = t(joined.coreBinding?.status === 'agent_not_registered' ? 'loopx.newChat.notRegistered' : 'loopx.newChat.unavailable');
+      setErrorState({ thread: thread.id, text });
+    }
+  };
+  const joinAgent = readerGoal && !readerGoalBoundThread && readerGoal.activationState === 'active' && canNewChat
     ? offeredAgent(agents, draftAgent, goalAgent) : '';
   const openReaderChat = async (prefix?: string) => {
     if (!readerGoalId) return;
@@ -2969,12 +2986,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     try {
       const joined = await joinGoalConversation(token, { goalId: readerGoalId, agent: joinAgent });
       if (!current()) return;
-      const thread = await api.thread(joined.threadId);
-      if (!current()) return;
-      if (joined.goalId !== readerGoalId || goalConversation(readerGoalId, [thread]) !== thread) {
-        throw new Error(t('loopx.goal.stateUnavailable'));
-      }
-      openGoalBoundThread(readerGoalId, thread, prefix);
+      const thread = await readJoinedThread(api, readerGoalId, joined);
+      if (current()) showJoinedChat(thread, joined, prefix);
     } catch (cause) {
       if (current()) setError(t('loopx.overview.openFailed', message(cause)));
     } finally {
@@ -4228,6 +4241,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             openPage: openGoalsPage,
             leave: leaveGoals,
             open: goalId => openGoalDetailReader(goalId),
+            newChat: canNewChat ? setNewChatGoalId : undefined,
           } : undefined}
           members={teamMembers}
           dispatchedChildren={dispatchedChildren}
@@ -4795,6 +4809,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 : <GoalDetails machineAvailable={hostUp && (!hostId || hostsLoaded)} token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
                     attention={loopxStatus?.attention.find(item => item.goalId === readerGoalId)}
                     section={goalRequest?.section ?? null}
+                    agents={sidebarAgents} onNewConversation={newConversation(readerGoal)}
+                    onSelectConversation={thread => openGoalBoundThread(readerGoalId, thread)}
                     directReader headerSlot={goalTools} onRenameGoal={openRenameGoal} onChanged={goalsChanged} goalTurns={goalTurns}
                     onAskSteward={draft => openGoalDetailReader(readerGoalId, 'steward', { stewardDraft: { hostId, text: draft } })}
                     cadenceThreadId={goalRequest?.cadenceContext?.api === api ? goalRequest.cadenceContext.threadId : undefined}
@@ -5426,6 +5442,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             goalTurns={goalTurns}
             title={panelTitle}
             goal={panelGoal}
+            agents={sidebarAgents}
+            onNewConversation={panelMissing ? undefined : newConversation(panelGoal)}
+            onSelectConversation={thread => { setGoalPanel(null); openGoalBoundThread(activeGoalPanel.goalId, thread); }}
             attention={panelAttention}
             missing={panelMissing}
             threads={threads}
@@ -5547,6 +5566,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         <RenameGoalDialog key={renameTarget.goalId} token={token} {...renameTarget}
           onClose={() => setRenameTarget(null)} onSaved={goalsChanged} />
       )}
+      {newChatGoal && <NewGoalChatDialog key={newChatGoal.goalId} api={api} token={token} goal={newChatGoal}
+        recent={goalConversation(newChatGoal.goalId, threads)} agents={agents} capabilities={goalCaps}
+        onCreated={showJoinedChat} onClose={() => setNewChatGoalId(null)} />}
       {pendingGoal && (
         <GoalConfirm continueGoal={ownerView && !pendingGoal.videos?.length ? draftContinue : undefined} api={api} token={token} agent={draftAgent} agentLabel={agentLabel} cwd={draftCwd} permission={draftGoalLevel} prefill={pendingGoal} text={pendingGoal.text}
           model={draftModel} effort={draftEffort} images={pendingGoal.images}
