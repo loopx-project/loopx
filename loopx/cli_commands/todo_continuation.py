@@ -149,7 +149,9 @@ def handle_todo_continuation(
         if args.action != "inspect" and getattr(args, "handoff_format", None) == "digest":
             raise ValueError("--format digest is only valid for inspect action")
         registry = load_registry(registry_path)
-        root = resolve_runtime_root(registry, runtime_root_arg)
+        root = resolve_runtime_root(
+            registry, runtime_root_arg, registry_path=registry_path
+        )
         # Nest context separately; TypeScript owns its closed semantic schema.
         request = {
             "runtime_root": str(root),

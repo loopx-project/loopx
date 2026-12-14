@@ -45,7 +45,7 @@ from ..control_plane.work_items.semantic_replan_writeback import (
     qualify_replan_writeback,
 )
 from ..history import load_index_snapshot, load_registry
-from ..paths import resolve_runtime_root
+from ..paths import effective_runtime_root, resolve_runtime_root
 from ..registry import registry_goals
 from .post_writeback import (
     PostWritebackProjectionBuilder,
@@ -404,7 +404,9 @@ def _validated_replan_successor_obligation(
             "--target-key or --explore-result-node-ref"
         )
     registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(registry, runtime_root_arg)
+    runtime_root = resolve_runtime_root(
+        registry, runtime_root_arg, registry_path=registry_path
+    )
     canonical = read_canonical_todos_if_promoted(
         runtime_root=runtime_root, goal_id=args.goal_id, include_summary=True,
     )
@@ -531,10 +533,7 @@ def reconcile_todo_complete_settlement(
     goal_ref: dict[str, str] | None,
     settlement_identity: SettlementIdentity,
 ) -> None:
-    runtime_root = resolve_runtime_root(
-        load_registry(registry_path),
-        runtime_root_arg,
-    )
+    runtime_root = effective_runtime_root(registry_path, runtime_root_arg)
     settlement_readback = read_heartbeat_settlement(
         runtime_root,
         goal_id=args.goal_id,
@@ -609,10 +608,7 @@ def dispatch_todo_complete_post_writeback(
             # The source lifetime lock keeps the journal evidence and
             # its consumers bound to the same exact Goal instance.
             observed = turn_journal_observed_capabilities(
-                resolve_runtime_root(
-                    load_registry(registry_path),
-                    runtime_root_arg,
-                ),
+                effective_runtime_root(registry_path, runtime_root_arg),
                 settlement_identity=identity,
                 goal_ref=goal_ref,
             )

@@ -54,7 +54,7 @@ from ..control_plane.todos.provider_projection import (
     project_current_canonical_todos,
 )
 from ..history import load_registry
-from ..paths import resolve_runtime_root
+from ..paths import effective_runtime_root, resolve_runtime_root
 from .post_writeback import PostWritebackProjectionBuilder
 from .todo_argument_validation import (
     validate_capability_gap_options,
@@ -267,9 +267,7 @@ def handle_todo_command(
             registry_path, runtime_root_arg = resolve_goal_command_source(
                 registry_path, runtime_root_arg, args.goal_id,
             )
-            runtime_root = resolve_runtime_root(
-                load_registry(registry_path), runtime_root_arg
-            )
+            runtime_root = effective_runtime_root(registry_path, runtime_root_arg)
             if not local_authority_is_promoted(
                 runtime_root=runtime_root, goal_id=args.goal_id
             ):
@@ -301,7 +299,9 @@ def handle_todo_command(
             registry = load_registry(registry_path)
             payload = read_completion_result(
                 registry_path=registry_path,
-                runtime_root=resolve_runtime_root(registry, runtime_root_arg),
+                runtime_root=resolve_runtime_root(
+                    registry, runtime_root_arg, registry_path=registry_path
+                ),
                 goal_id=args.goal_id,
                 todo_id=args.todo_id,
             )
@@ -311,7 +311,9 @@ def handle_todo_command(
             registry = load_registry(registry_path)
             projection = project_current_canonical_todos(
                 registry_path=registry_path,
-                runtime_root=resolve_runtime_root(registry, runtime_root_arg),
+                runtime_root=resolve_runtime_root(
+                    registry, runtime_root_arg, registry_path=registry_path
+                ),
                 goal_id=args.goal_id,
                 expected_provider_revision=args.provider_revision,
                 execute=bool(args.execute),
@@ -397,9 +399,7 @@ def handle_todo_command(
                             or "replan successor could not be validated"
                         )
                     )
-                runtime_root = resolve_runtime_root(
-                    load_registry(registry_path), runtime_root_arg
-                )
+                runtime_root = effective_runtime_root(registry_path, runtime_root_arg)
                 if successor_revision is not None:
                     require_runnable_recovered_successor(
                         preview, runtime_root=runtime_root, goal_id=args.goal_id,
@@ -462,7 +462,7 @@ def handle_todo_command(
                     )
             payload = add_todo(dry_run=bool(args.dry_run))
             if args.dry_run and successor_revision is not None and payload.get("ok"):
-                runtime_root = resolve_runtime_root(load_registry(registry_path), runtime_root_arg)
+                runtime_root = effective_runtime_root(registry_path, runtime_root_arg)
                 require_runnable_recovered_successor(
                     payload, runtime_root=runtime_root, goal_id=args.goal_id,
                 )
@@ -528,9 +528,7 @@ def handle_todo_command(
                 dry_run=bool(args.dry_run),
             )
             if payload.get("ok") and payload.get("execution_managed") and not args.dry_run:
-                runtime_root = resolve_runtime_root(
-                    load_registry(registry_path), runtime_root_arg
-                )
+                runtime_root = effective_runtime_root(registry_path, runtime_root_arg)
                 route = [
                     *loopx_cli_argv(),
                     *cli_option_args("--registry", registry_path),
@@ -683,9 +681,7 @@ def handle_todo_command(
             completion_identity_source = None
             completion_delivery_workspace = None
             if getattr(args, "turn_instance_id", None):
-                runtime_root = resolve_runtime_root(
-                    load_registry(registry_path), runtime_root_arg
-                )
+                runtime_root = effective_runtime_root(registry_path, runtime_root_arg)
                 settlement_readback = _read_todo_turn_settlement(
                     args,
                     registry_path=registry_path,
@@ -764,12 +760,10 @@ def handle_todo_command(
                 completion_turn_key = str(args.completion_identity_key)
                 completion_identity_source = "lifecycle_reentry"
             elif args.agent_id and not args.dry_run and (
-                turn_runtime_root := resolve_runtime_root(
-                    load_registry(registry_path), runtime_root_arg
-                )
+                turn_runtime_root := effective_runtime_root(registry_path, runtime_root_arg)
             ).is_absolute():
                 # Check only where the `--turn-instance-id` retry it names can
-                # resolve the same runtime; a relative root fails that path.
+                # resolve the same runtime; an unanchored relative root fails that path.
                 holding = _unsettled_turn_holding_todo(
                     args,
                     registry_path=registry_path,
@@ -869,9 +863,7 @@ def handle_todo_command(
                 _read_todo_turn_settlement(
                     args,
                     registry_path=registry_path,
-                    runtime_root=resolve_runtime_root(
-                        load_registry(registry_path), runtime_root_arg
-                    ),
+                    runtime_root=effective_runtime_root(registry_path, runtime_root_arg),
                     goal_ref=goal_ref,
                 )
                 if args.turn_instance_id
