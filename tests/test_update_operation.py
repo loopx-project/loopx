@@ -561,3 +561,59 @@ def test_detached_background_update_has_no_null_operation_stderr_spam(tmp_path):
     started = subprocess.run(command, env=env, text=True, capture_output=True, timeout=30, check=True)
     assert started.stderr == ""
     assert len(json.loads(started.stdout)["operation_id"]) == 32
+
+
+def test_read_operation_resolves_unique_short_prefix_and_rejects_ambiguous_or_invalid_ids(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("LOOPX_UPDATE_STATE_DIR", str(tmp_path / "state"))
+    root = operations.operation_root()
+    op_one = "9e6b4659" + "1" * 24
+    op_two = "9e6b4659" + "2" * 24
+    op_other = "deadbeef" + "3" * 24
+
+    for op_id, stage in ((op_one, "copy"), (op_other, "verify")):
+        folder = root / op_id
+        folder.mkdir()
+        operations.atomic_json(folder / "status.json", {
+            "operation_id": op_id, "status": "succeeded", "stage": stage, "updated_at": time.time(),
+        })
+        operations.atomic_json(folder / "result.json", {"ok": True, "changes_applied": True})
+
+    # An 8-char prefix copied from `loopx update [9e6b4659]` resolves uniquely.
+    resolved = operations.read_operation(op_one[:8])
+    assert resolved["ok"] is True
+    assert resolved["status"] == "succeeded"
+    assert resolved["operation_id"] == op_one
+
+    # Non-matching valid-format prefix behaves like an unknown full id, even if a
+    # non-canonical short-named directory exists in the update state root.
+    bogus_short = root / "11223344"
+    bogus_short.mkdir()
+    operations.atomic_json(bogus_short / "status.json", {
+        "operation_id": "11223344", "status": "succeeded", "stage": "copy", "updated_at": time.time(),
+    })
+    operations.atomic_json(bogus_short / "result.json", {"ok": True, "changes_applied": True})
+    missing = operations.read_operation("11223344")
+    assert missing == {"operation_id": "11223344", "status": "unavailable", "ok": False}
+
+    # Symlinked directories matching a prefix are never resolved.
+    (root / ("abcdef01" + "4" * 24)).symlink_to(root / op_other, target_is_directory=True)
+    assert operations.read_operation("abcdef01")["status"] == "unavailable"
+
+    # Two operations sharing an 8-char prefix fail closed until disambiguated.
+    folder_two = root / op_two
+    folder_two.mkdir()
+    operations.atomic_json(folder_two / "status.json", {
+        "operation_id": op_two, "status": "failed", "stage": "activate", "updated_at": time.time(),
+    })
+    operations.atomic_json(folder_two / "result.json", {"ok": False})
+    with pytest.raises(ValueError, match="Ambiguous update operation id prefix"):
+        operations.read_operation("9e6b4659")
+    disambiguated = operations.read_operation(op_two[:9])
+    assert disambiguated["operation_id"] == op_two and disambiguated["status"] == "failed"
+
+    # Malformed, too-short, uppercase, or traversal inputs remain rejected.
+    for bad in ("", "9e6b465", "9E6B4659", "../9e6b4659", "g" * 8, "a" * 33):
+        with pytest.raises(ValueError, match="Invalid update operation id"):
+            operations.read_operation(bad)
