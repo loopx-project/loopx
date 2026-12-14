@@ -22,7 +22,7 @@ Common environment variables:
   LOOPX_ENTRY_HOST_SURFACE=...     Bind generated $loopx to an exact host (ark-managed-agent).
   LOOPX_INSTALL_SLASH_COMMANDS=0   Skip Codex, Claude, OpenCode, and Antigravity command skills.
   LOOPX_INSTALL_OPENCODE=0         Install the OpenCode goal bridge surface.
-  LOOPX_INSTALL_DESKTOP_APP=auto   Auto-install/update macOS LoopX.app (Workbench default; 1=force, 0=skip).
+  LOOPX_INSTALL_DESKTOP_APP=auto   Keep bundled macOS Apps, install/update thin Apps (1=force thin build, 0=skip).
   LOOPX_DESKTOP_APP_DIR=/path      Destination directory for LoopX.app (default: /Applications or ~/Applications).
   CODEX_HOME=/path                 Override the Codex home directory.'
 }
@@ -832,6 +832,8 @@ if [[ "$promote_default" == "1" ]]; then
   # Preparing shared Chat assets is part of the guarded installation.
   mkdir -p "$releases_dir"
   run_under_install_guard "$@"
+  # The distribution owner also recognizes the login user's provider under a staged HOME.
+  LOOPX_PYTHON="$("$LOOPX_PYTHON" -I -B "$repo_root/loopx/hosts/native_provider_distribution.py")"
 fi
 update_stage frontend
 if [[ "${LOOPX_PREBUILT_RUNTIME:-0}" == "1" ]]; then
@@ -1096,8 +1098,8 @@ fi
 # LOOPX_INSTALL_CLAUDE=1 (installs at USER scope: MCP + /loopx command). Add
 # the optional should_run gate later with `install.py --scope <user|project>
 # --harden`. Prefer PROJECT scope:
-# `python <release>/loopx/claude_goal_mode/scripts/install.py --scope project`.
-claude_installer="$release_dir/loopx/claude_goal_mode/scripts/install.py"
+# `python <release>/loopx/hosts/claude_goal_mode/scripts/install.py --scope project`.
+claude_installer="$release_dir/loopx/hosts/claude_goal_mode/scripts/install.py"
 install_claude="${LOOPX_INSTALL_CLAUDE:-0}"
 claude_line="- loopx Claude adapter: skipped (opt-in; LOOPX_INSTALL_CLAUDE=1, or run install.py --scope project|user)"
 if [[ "$install_claude" != "0" && -f "$claude_installer" ]]; then
@@ -1158,10 +1160,13 @@ if [[ "$should_install_desktop_app" == "1" ]]; then
     if [[ -n "$desktop_app_dir" ]]; then
       desktop_args+=(--app-dir "$desktop_app_dir")
     fi
-    if desktop_json="$("${LOOPX_PYTHON:-python3}" "$desktop_installer" "${desktop_args[@]}" 2>/dev/null)"; then
+    if desktop_json="$(LOOPX_INSTALL_DESKTOP_APP="$install_desktop_app" "${LOOPX_PYTHON:-python3}" "$desktop_installer" "${desktop_args[@]}" 2>/dev/null)"; then
       desktop_app_line="$(LOOPX_DESKTOP_INSTALL_JSON="$desktop_json" "${LOOPX_PYTHON:-python3}" -c '
 import json, os
 d = json.loads(os.environ["LOOPX_DESKTOP_INSTALL_JSON"])
+if d.get("preserved"):
+    print("- desktop app: {} (bundled App preserved)".format(d["app_path"]))
+    raise SystemExit(0)
 state = "reused" if d.get("reused") else "installed"
 print(
     "- desktop app: {} ({}, default_surface={})".format(

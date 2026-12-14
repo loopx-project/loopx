@@ -775,7 +775,15 @@ def _restore_legacy_preparation_capabilities(
         if original and all(original.get(key) == action.get(key) for key in (
             "goal_id", "agent_id", "todo_id", "turn_instance_id", "authority_route",
         )):
-            return {**action, "runtime_available_capabilities": original["runtime_available_capabilities"]}
+            return {
+                **action,
+                "runtime_available_capabilities": original["runtime_available_capabilities"],
+                **(
+                    {"caller_guidance": original["caller_guidance"]}
+                    if "caller_guidance" not in action and "caller_guidance" in original
+                    else {}
+                ),
+            }
     return {**action, "readback_only": True, "runtime_capability_capture_unavailable": True}
 
 
@@ -1028,8 +1036,12 @@ def _verified_context_pages(state: dict[str, Any], pages: list[dict[str, Any]], 
         # These observations originate only below, after byte/source checks.
         page = {key: value for key, value in page.items() if key not in ("read_sections", "source_sha256")}
         source = state.get("source_recovery")
-        if isinstance(source, dict) and source.get("selection_preview") is True and page.get("ok") is True:
-            continue  # Candidate pages do not establish observed work context.
+        preview = isinstance(source, dict) and source.get("selection_preview") is True
+        if preview and page.get("ok") is True:
+            pending = state.get("pending")
+            if not isinstance(pending, dict) or not pending.get("full_read_sections") or not (
+                    "reference_file" in page or "selection_sha256" in page):
+                continue  # No eligible pinned selection. Never observe a candidate as a full input.
         if (any(key in page for key in ("selection_sha256", "selected_pointers", "list_fields", "reference_file"))
                 or isinstance(source, dict) and page.get("sha256") == source.get("sha256")
                 and page.get("sha256") != (state.get("recovery") or {}).get("sha256")):
@@ -1074,8 +1086,8 @@ def _discard_recovery(root: Path) -> None:
 
 
 def _prepare_native_read_scope(state: dict[str, Any], scope: dict[str, Any], surface: str,
-                               payload: dict[str, Any]) -> bool:
-    """Suspend observation for candidate selection, preserving only a matching work scope."""
+                               payload: dict[str, Any], *, observe: bool) -> tuple[bool, dict[str, Any]]:
+    """Keep prior work and the current preview separate until the next scope is known."""
     selected = payload.get("selected_todo")
     read_scope = {**scope, "surface": surface,
         "todo_id": selected.get("todo_id") if isinstance(selected, dict) else None}
@@ -1090,13 +1102,19 @@ def _prepare_native_read_scope(state: dict[str, Any], scope: dict[str, Any], sur
         and isinstance(previous_scope.get("todo_id"), str)
         and {**previous_scope, "todo_id": read_scope["todo_id"]} == read_scope
     )
-    # A recommendation is not a Todo switch. Suspend observation
-    # while showing candidates, then compare the actual bound scope.
+    pending = state.get("pending")
+    # Compare the actual bound scope before offering any preview evidence.
     if not retained_scope and previous_scope != read_scope:
         for key in ("consumed_pointers", "confirmed_read_sections", "section_reads", "selected_resume"):
             state.pop(key, None)
+        if isinstance(pending, dict):
+            pending.pop("preview_sections", None)
         state["read_scope"] = read_scope
-    return selection_preview
+    elif observe and not selection_preview and isinstance(pending, dict):
+        preview = pending.get("preview_sections")
+        if isinstance(preview, dict) and preview:
+            return False, {"preview_sections": preview}
+    return selection_preview, {}
 
 
 def _native_context_request(state: dict[str, Any], scope: dict[str, Any], capture_id: str) -> dict[str, Any]:
@@ -1332,13 +1350,16 @@ def _record_native_delivery(root: Path, state: dict[str, Any], result: dict[str,
             from .native_selection_layout import native_opening_prefix_threshold
 
             context = transaction["context"]
-            prefix_threshold = (native_opening_prefix_threshold(read_plan, prefix_layout_output_bytes)
-                if prefix_layout_output_bytes is not None and context.get("normal_delivery_allowed") is True else None)
+            prefix_threshold = native_opening_prefix_threshold(read_plan, prefix_layout_output_bytes)
             pinned = observed_first_read_reference(directory, result["target"], recovery,
                 context, plan, read_plan, prefix_layout_minimum_bytes=prefix_threshold)
             if pinned is not None:
                 reference, opening = pinned
                 state["pending"]["observed_first_read"] = reference
+                # The typed owner has checked the binding and the current
+                # source. Publish only proofs actually used by the pinned read.
+                state["consumed_pointers"] = {**state.get("consumed_pointers", {}), **plan["reused"]}
+                state["confirmed_read_sections"] = list(state["consumed_pointers"])
                 if opening is not None and read_plan is not None:
                     read_plan = {**read_plan, "observed_opening": opening}
         _save(root, state)
@@ -1433,7 +1454,10 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                 scope = dict(goal_id=goal_id, agent_id=agent_id, session_id=session, context_epoch=epoch)
                 if continuity_generation is not None:
                     scope["continuity_generation"] = continuity_generation
-                selection_preview = _prepare_native_read_scope(state, scope, surface, payload)
+                # Legacy direct native callers omitted the presentation option.
+                progressive = progressive_enabled is not False
+                observe = progressive and not file_backed_only
+                selection_preview, preview = _prepare_native_read_scope(state, scope, surface, payload, observe=observe)
                 request = _native_context_request(state, scope, capture_id)
                 if check_saved_source:
                     # Snapshot a file baseline, then retire implicit recovery
@@ -1460,8 +1484,6 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                     # Live and historical callers keep their original
                     # recovery checkpoint before optional planning.
                     publish_recovery(recovery)
-                # Legacy direct native callers omitted the presentation option.
-                progressive = progressive_enabled is not False
                 presentation = progressive or selection_command_args_template is not None
                 first_read_output_bytes = (
                     output_bytes
@@ -1475,6 +1497,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                         include_initial_read_plan=include_initial_read_plan and progressive, native_projection={
                             "path": recovery["path"], "sha256": recovery["sha256"],
                             "source_path": recovery["path"],
+                            **preview,
                             **({"selection_command_args_template": selection_command_args_template}
                                 if selection_command_args_template is not None else {}),
                             **({"captured_decision": captured_decision} if captured_decision is not None else {}),
@@ -1484,7 +1507,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                             "command_template": recovery["command"] + " --select '<pointer>'",
                         } if presentation else None,
                         consumed_pointers=None if selection_preview else state.get("consumed_pointers"),
-                        observe_first_read=progressive and not file_backed_only and not selection_preview,
+                        observe_first_read=observe and not selection_preview,
                         include_vision_detail=include_vision_detail,
                         include_goal_acceptance_detail=include_goal_acceptance_detail,
                         include_agent_todos_detail=include_agent_todos_detail)

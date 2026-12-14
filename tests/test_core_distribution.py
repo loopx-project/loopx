@@ -6,6 +6,7 @@ product invocation run from the installed artifact, isolated from this checkout.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import csv
 import json
@@ -94,6 +95,7 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     assert not (package / "presentation/research_analysis_api.py").exists()
     assert not (package / "presentation/runtime_workspace.py").exists()
     for name in (
+        "managed_inbox_read.py",
         "steward_turn.py",
         "steward_turn_common.py",
         "steward_turn_context.py",
@@ -338,6 +340,7 @@ def _command(python, arguments):
     # resolve to the parent test's editable source checkout.
     source = "import json,sys;from loopx.entrypoint import main;code=main(json.loads(sys.argv[1]));"
     if any(arguments[index:index + 2] == ["turn", "run-once"] for index in range(len(arguments) - 1)):
+        source += "assert 'loopx.capabilities.multi_subagent.codex_host_capacity' not in sys.modules;"
         # These task fixtures leave reward memory disabled. Check the executed
         # CLI and replay rather than inferring their closure from helper tests.
         source += ("assert 'loopx.capabilities.reward_memory.runtime_hooks' not in sys.modules;"
@@ -346,10 +349,11 @@ def _command(python, arguments):
         # must both finish without loading report scheduling or delivery.
         report_modules = tuple(
             f"loopx.capabilities.periodic_report.{module}"
-            for module in ("cadence_runtime", "pending_intent", "post_writeback_hook")
+            for module in ("cadence_runtime", "pending_intent", "post_writeback_hook", "profile", "bindings", "adapters")
         )
         source += f"loaded_report_modules = set({report_modules!r}).intersection(sys.modules);"
         source += "assert not loaded_report_modules, sorted(loaded_report_modules);"
+        source += "assert 'loopx.capabilities.change_quality.receipt' not in sys.modules;"
     return [python, "-I", "-c", source + "raise SystemExit(code)", json.dumps(arguments)]
 
 
@@ -1014,7 +1018,8 @@ def task(tmp_path, monkeypatch, core_python, request):
     return _prepare_task(tmp_path, monkeypatch, core_python, provider=request.param, claim=True)
 
 
-def _prepare_task(tmp_path, monkeypatch, core_python, *, provider, claim):
+def _prepare_task(tmp_path, monkeypatch, core_python, *, provider, claim,
+                  task_text="Produce and independently validate squares.json."):
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -1055,7 +1060,7 @@ assert result['readback_verified']
     command("configure-goal", "--goal-id", GOAL, "--registered-agent", AGENT,
         "--quota-compute", "1", "--execute")
     added = command("todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
-        "--text", "Produce and independently validate squares.json.", "--priority", "P1",
+        "--text", task_text, "--priority", "P1",
         "--task-class", "advancement_task", "--action-kind", "validate",
         "--operation-id", "core-create-task")
     if claim:
@@ -1600,10 +1605,21 @@ def test_installed_core_codex_prepares_only_an_admitted_valid_request(core_pytho
         "--owner", AGENT, "--idempotency-key", lease["idempotency_key"],
         "--expected-version", str(lease["version"])], workspace)
     binary, log = _fake_codex(tmp_path)
+    # The native Codex CLI receives the project directory as `-C <project>`
+    # (thread/start `cwd` on the app-server transport), not through any
+    # particular spawned process working directory. Honor that request here
+    # so the prompt lands in the project the host actually bound; a host
+    # that stops sending the project directory fails this test instead of
+    # writing to a stray cwd. Anchored on the prompt-capture block, which
+    # #10962 left unchanged (the former `turn_key = re.search(...)` anchor
+    # no longer matches the fake script and silently inserted nothing).
     binary.write_text(binary.read_text().replace(
-        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
-        'pathlib.Path("worker-prompt.txt").write_text(prompt, encoding="utf-8")\n'
-        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+        'if os.environ.get("FAKE_CODEX_PROMPT_CAPTURE"):\n'
+        '    pathlib.Path(os.environ["FAKE_CODEX_PROMPT_CAPTURE"]).write_text(prompt, encoding="utf-8")',
+        'if os.environ.get("FAKE_CODEX_PROMPT_CAPTURE"):\n'
+        '    pathlib.Path(os.environ["FAKE_CODEX_PROMPT_CAPTURE"]).write_text(prompt, encoding="utf-8")\n'
+        'pathlib.Path(cwd_val or ".").joinpath("worker-prompt.txt")'
+        '.write_text(prompt, encoding="utf-8")',
     ).replace(
         'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))',
         'pathlib.Path("squares.json").write_text(json.dumps([n*n for n in range(8)]))\n'
@@ -2317,3 +2333,66 @@ bootstrap.atomic_write_state_text=kill_after(bootstrap.atomic_write_state_text)
     assert replay["replayed"] and not any(replay["effects"].values())
     assert (project / "host-invocations").read_text().splitlines() == ["called"]
     assert (runtime / "goals/first-work-goal/runs/index.jsonl").read_text().count("quota_slot_spent") == 1
+
+
+@pytest.mark.skipif(os.environ.get("LOOPX_LIVE_CODEX_RECOVERY") != "1" or os.name == "nt",
+                    reason="requires explicit live Codex usage and POSIX sleep")
+def test_installed_core_live_codex_recovery(core_python, tmp_path, monkeypatch):
+    """Interrupt native execution before LoopX settlement, then resume in a new process."""
+    # Keep pytest's isolated HOME and all LoopX routes. Only the opted-in host
+    # commands receive the explicitly selected authenticated Codex profile.
+    profile = Path(os.environ.get("LOOPX_LIVE_CODEX_HOME", ""))
+    assert profile.is_absolute() and profile.is_dir(), "set LOOPX_LIVE_CODEX_HOME to an authenticated profile"
+    codex = shutil.which("codex")
+    assert codex, "install and authenticate Codex before opting in"
+    workspace, runtime, _, args = _prepare_task(
+        tmp_path, monkeypatch, core_python, provider="sqlite", claim=False,
+        task_text="Work in the current workspace only. Run sleep 20 before writing, unless this is a recovery "
+                  "attempt. Then write squares.json here containing only the JSON array of squares of integers "
+                  "0 through 7. Verify it. Report validated_completion, with artifact:squares.json evidence. "
+                  "Do not touch other files or commit. This is an interruption recovery qualification.",
+    )
+    args[args.index("generic-cli")] = "codex-cli"
+    args[args.index("--host-adapter-request-schema"):args.index("--validation-command-json")] = [
+        "--codex-bin", codex, "--codex-sandbox", "workspace-write",
+    ]
+
+    def invoke(*extra, seconds=150, expected=0):
+        proc = subprocess.run(
+            [core_python, "-I", str(Path(core_python).with_name("loopx")), *args,
+             "--timeout-seconds", str(seconds), *extra],
+            cwd=workspace, env=_environment(core_python, {"CODEX_HOME": str(profile)}),
+            capture_output=True, text=True, timeout=seconds + 60,
+        )
+        payload = json.loads(proc.stdout)
+        assert proc.returncode == expected, payload.get("reason")
+        return payload
+
+    failed = invoke(seconds=12, expected=1)
+    assert failed["reason"] == "codex_cli_timeout" and failed["effects"]["host_invoked"]
+    assert not (workspace / "squares.json").exists() and _spends(runtime) == 0
+    key = failed["resume_turn_key"]
+    goal = runtime / "goals" / GOAL
+    journal = goal / "turns" / (key.removeprefix("sha256:") + ".json")
+    before = json.loads(journal.read_text())
+    session, = (goal / "turn-sessions").glob("?" * 64 + ".json")
+    binding = json.loads(session.read_text())
+    assert binding["session_id"] and binding["todo_id"] == failed["receipt"]["lineage"]["todo_id"]
+    assert before["host_attempt_count"] == 1 and before["host_recovery"]["kind"] == "resume_session"
+    digest = hashlib.sha256(binding["session_id"].encode()).hexdigest()
+    assert before["host_recovery"]["native_session_sha256"] == digest
+
+    resume = ["--resume-turn-key", key]
+    result = invoke(*resume, "--retry-failed-turn")
+    assert result["status"] == "committed" and result["resume_turn_key"] == key
+    assert result["receipt"]["lineage"] == failed["receipt"]["lineage"]
+    assert result["validation"]["status"] == "passed" and result["effects"]["quota_spent"]
+    assert json.loads((workspace / "squares.json").read_text()) == [0, 1, 4, 9, 16, 25, 36, 49]
+    assert _spends(runtime) == 1
+    replay = invoke(*resume)
+    assert replay["replayed"] and not any(replay["effects"].values())
+    assert json.loads(session.read_text()) == binding
+    assert json.loads(journal.read_text())["host_attempt_count"] == 2 and _spends(runtime) == 1
+    readback = _run(core_python, [*args[:args.index("turn")], "todo", "list", "--goal-id", GOAL,
+                                  "--todo-id", binding["todo_id"]], workspace)
+    assert json.loads(readback.stdout)["todo"]["status"] == "done"

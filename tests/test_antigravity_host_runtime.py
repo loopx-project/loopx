@@ -81,11 +81,6 @@ def event(**changes):
         {"terminationReason": "USER_CANCELED"},
         {"terminationReason": "NO_TOOL_CALL"},
         {"terminationReason": "MAX_TOKEN_BUDGET_EXCEEDED"},
-        {"fullyIdle": False},
-        {"lastUserInput": ""},
-        {"error": "EOF"},
-        {"error": "permission denied"},
-        {"error": "quota exhausted"},
     ],
 )
 def test_unrelated_stop_and_user_stop_never_query_quota_or_continue(
@@ -97,6 +92,270 @@ def test_unrelated_stop_and_user_stop_never_query_quota_or_continue(
     monkeypatch.setattr(runtime, "_admitted", forbidden)
     assert runtime.stop_hook(bound(tmp_path), event(**change)) == {}
     assert not (tmp_path / "recovery").exists()
+
+
+@pytest.mark.parametrize(
+    ("change", "expected_skip_reason"),
+    [
+        ({"fullyIdle": False}, "not_fully_idle"),
+        ({"lastUserInput": ""}, "missing_last_user_input"),
+        ({"error": "EOF"}, "non_retryable_error"),
+        ({"error": "permission denied"}, "non_retryable_error"),
+        ({"error": "quota exhausted"}, "non_retryable_error"),
+    ],
+)
+def test_unmatched_error_stop_never_queries_quota_and_logs_private_diagnostics(
+    tmp_path, monkeypatch, change, expected_skip_reason
+):
+    def forbidden(*_, **_kwargs):
+        pytest.fail("unmatched ERROR stop must have no Core side effects")
+
+    args = bound(tmp_path)
+    monkeypatch.setattr(runtime, "_admitted", forbidden)
+    assert runtime.stop_hook(args, event(**change)) == {}
+    assert not runtime._state_path(args).exists()
+    log_path = runtime._stop_error_log_path(args)
+    assert log_path.exists()
+    lines = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 1
+    assert lines[0]["skip_reason"] == expected_skip_reason
+    assert lines[0]["termination_reason"] == "ERROR"
+    assert "Continue the authorized work" not in log_path.read_text(encoding="utf-8")
+
+
+def test_unmatched_stop_error_log_is_private_redacted_and_bounded(tmp_path):
+    args = bound(tmp_path)
+    bearer_fixture = " ".join(["Bearer", "fixture_tok_12345678"])
+    key_fixture = "".join(["api", "_key=", "fixtureval999"])
+    home_fixture = "/" + "Users/alice/private/path"
+    secret_error = {
+        "shortError": (
+            f"failed to construct executor: {bearer_fixture} "
+            f"{key_fixture} {home_fixture} " + ("x" * 400)
+        ),
+        "fullError": "stack trace should not be dumped",
+    }
+    for index in range(runtime._MAX_STOP_ERROR_LOG_ENTRIES + 5):
+        payload = event(
+            error={**secret_error, "shortError": f"err-{index} {secret_error['shortError']}"},
+            lastUserInput=f"private user prompt {index}",
+        )
+        assert runtime.stop_hook(args, payload) == {}
+    log_path = runtime._stop_error_log_path(args)
+    if os.name == "posix":
+        assert (log_path.stat().st_mode & 0o777) == 0o600
+    raw = log_path.read_text(encoding="utf-8")
+    assert "fixture_tok_12345678" not in raw
+    assert "fixtureval999" not in raw
+    assert home_fixture not in raw
+    assert "private user prompt" not in raw
+    assert args.conversation_id not in raw
+    assert "stack trace should not be dumped" not in raw
+    entries = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    assert len(entries) == runtime._MAX_STOP_ERROR_LOG_ENTRIES
+    assert entries[-1]["error_summary"].startswith(f"err-{runtime._MAX_STOP_ERROR_LOG_ENTRIES + 4}")
+    assert "[REDACTED]" in entries[-1]["error_summary"]
+    assert "~/private/path" in entries[-1]["error_summary"]
+    assert len(entries[-1]["error_summary"]) <= runtime._STOP_ERROR_SUMMARY_MAX_CHARS
+
+
+def test_watchdog_skips_active_background_task_queued_wake_and_error_tail(
+    tmp_path, monkeypatch
+):
+    from datetime import datetime, timezone
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    args = bound(tmp_path)
+    args.registry = str(tmp_path / "registry.json")
+    args.runtime_root = str(tmp_path / "runtime")
+    route = runtime._WatchdogRoute(
+        registry=Path(args.registry),
+        runtime_root=Path(args.runtime_root),
+        goal_instance_id="ginst_fixture",
+    )
+    steps: list[dict[str, object]] = []
+    sent: list[str] = []
+
+    class LanguageServer(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = self.path.rsplit("/", 1)[-1]
+            if method == "GetCascadeTrajectory":
+                body = json.dumps({"numTotalSteps": len(steps), "trajectory": {"cascadeId": args.conversation_id}}).encode()
+            elif method == "GetCascadeTrajectorySteps":
+                start, end = payload["stepOffset"], payload["endIndex"]
+                body = json.dumps({"steps": steps[start:end]}).encode()
+            elif method == "SendUserCascadeMessage":
+                sent.append(payload["items"][0]["text"])
+                body = b"{}"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    now = [1_800_000_000.0]
+    last_mod = now[0] - 5000.0
+    monkeypatch.setattr(runtime.time, "time", lambda: now[0])
+    monkeypatch.setattr(runtime, "_watchdog_route", lambda _a: route)
+    monkeypatch.setattr(runtime, "_probe_pending_inbox_attention", lambda _a, _r: Namespace(status="empty", digest=None, signal_keys=()))
+    monkeypatch.setattr(runtime, "_probe_cascade_summary", lambda *_: ("CASCADE_RUN_STATUS_IDLE", last_mod))
+    monkeypatch.setattr(runtime, "_process_start_epoch", lambda _pid: last_mod - 100.0)
+    monkeypatch.setattr(runtime, "_admitted", lambda _a: True)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), LanguageServer) as server:
+        runner = Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        monkeypatch.setattr(runtime, "_discover_endpoint", lambda: (f"http://127.0.0.1:{server.server_port}", "tok", 42))
+        try:
+            # 1. Active non-timer background task skips waking.
+            steps[:] = [
+                {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_RUNNING", "taskDetails": {"title": "pytest"}},
+                {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE"},
+            ]
+            res = runtime.heartbeat_tick(args)
+            assert res["action"] == "skipped" and res["reason"] == "active_background_task"
+            assert sent == []
+
+            # 2. Queued unexecuted LoopX wake at tail skips waking to prevent Send all (2).
+            steps[:] = [
+                {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE"},
+                {
+                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                    "status": "CORTEX_STEP_STATUS_DONE",
+                    "userInput": {"userResponse": "LoopX managed heartbeat bootstrap v2\n..."},
+                },
+            ]
+            res = runtime.heartbeat_tick(args)
+            assert res["action"] == "skipped" and res["reason"] == "queued_wake_pending"
+            assert sent == []
+
+            # 3. Recent ERROR tail skips waking during cooldown.
+            recent_iso = datetime.fromtimestamp(now[0] - 60, tz=timezone.utc).isoformat()
+            steps[:] = [
+                {
+                    "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+                    "status": "CORTEX_STEP_STATUS_DONE",
+                    "metadata": {"createdAt": recent_iso},
+                    "errorMessage": {"error": {"errorId": "err-tail-1", "shortError": "plan model not specified"}},
+                }
+            ]
+            res = runtime.heartbeat_tick(args)
+            assert res["action"] == "skipped" and res["reason"] == "recent_error_cooldown"
+            assert sent == []
+
+            # 4. Aged ERROR tail allows one recovery wake, then blocks repeat wake on same unrecovered anchor.
+            now[0] += runtime._ERROR_TAIL_COOLDOWN_SECONDS + 30
+            res = runtime.heartbeat_tick(args)
+            assert res["action"] == "woken" and len(sent) == 1
+            now[0] += runtime.DEFAULT_STALL_COOLDOWN_SECONDS + 30
+            res = runtime.heartbeat_tick(args)
+            assert res["action"] == "skipped" and res["reason"] == "error_tail_unrecovered"
+            assert len(sent) == 1
+
+            # 5. Running schedule timer must NOT block waking once conversation is healthy again.
+            steps[:] = [
+                {
+                    "type": "CORTEX_STEP_TYPE_GENERIC",
+                    "status": "CORTEX_STEP_STATUS_RUNNING",
+                    "taskDetails": {"title": "2h timer", "description": "Timer: 2h, Prompt: LoopX"},
+                },
+                {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE"},
+            ]
+            res = runtime.heartbeat_tick(args)
+            assert res["action"] == "woken" and len(sent) == 2
+
+            # 6. Cleared non-user-visible error step must NOT block waking (including with new inbox signal).
+            cleared_iso = datetime.fromtimestamp(now[0] - 60, tz=timezone.utc).isoformat()
+            steps[:] = [
+                {
+                    "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+                    "status": "CORTEX_STEP_STATUS_CLEARED",
+                    "metadata": {"createdAt": cleared_iso},
+                    "errorMessage": {"shouldShowUser": False, "error": {"errorId": "err-cleared-1"}},
+                }
+            ]
+            now[0] += runtime.DEFAULT_STALL_COOLDOWN_SECONDS + 30
+            res = runtime.heartbeat_tick(args)
+            assert res["action"] == "woken" and len(sent) == 3
+        finally:
+            server.shutdown()
+            runner.join(timeout=5)
+
+
+def test_watchdog_rolls_back_error_anchor_on_conclusively_unsent_long_idle_wake(
+    tmp_path, monkeypatch
+):
+    from datetime import datetime, timezone
+
+    args = bound(tmp_path)
+    args.registry = str(tmp_path / "registry.json")
+    args.runtime_root = str(tmp_path / "runtime")
+    route = runtime._WatchdogRoute(
+        registry=Path(args.registry),
+        runtime_root=Path(args.runtime_root),
+        goal_instance_id="ginst_fixture",
+    )
+    now = [1_800_000_000.0]
+    last_mod = now[0] - 5000.0
+    aged_iso = datetime.fromtimestamp(now[0] - 600, tz=timezone.utc).isoformat()
+    error_step = {
+        "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {"createdAt": aged_iso},
+        "errorMessage": {"error": {"errorId": "err-refused-1", "shortError": "plan model not specified"}},
+    }
+    monkeypatch.setattr(runtime.time, "time", lambda: now[0])
+    monkeypatch.setattr(runtime, "_watchdog_route", lambda _a: route)
+    monkeypatch.setattr(
+        runtime,
+        "_probe_pending_inbox_attention",
+        lambda _a, _r: Namespace(status="empty", digest=None, signal_keys=()),
+    )
+    monkeypatch.setattr(runtime, "_discover_endpoint", lambda: ("http://127.0.0.1:4242", "tok", 42))
+    monkeypatch.setattr(runtime, "_probe_cascade_summary", lambda *_: ("CASCADE_RUN_STATUS_IDLE", last_mod))
+    monkeypatch.setattr(runtime, "_process_start_epoch", lambda _pid: last_mod - 100.0)
+    monkeypatch.setattr(runtime, "_admitted", lambda _a: True)
+
+    def fake_rpc(_url: str, _token: str, method: str, _payload: dict[str, object], **_k: object) -> dict[str, object]:
+        if method == "GetCascadeTrajectory":
+            return {"numTotalSteps": 1, "trajectory": {"cascadeId": args.conversation_id}}
+        if method == "GetCascadeTrajectorySteps":
+            return {"steps": [error_step]}
+        raise AssertionError(f"unexpected rpc: {method}")
+
+    monkeypatch.setattr(runtime, "_rpc_post", fake_rpc)
+
+    attempts: list[str] = []
+
+    def flaky_send(_url: str, _token: str, _cid: str, prompt: str) -> None:
+        attempts.append(prompt)
+        if len(attempts) == 1:
+            raise ConnectionRefusedError("ls restarting")
+
+    monkeypatch.setattr(runtime, "_send_wake_message", flaky_send)
+
+    # First attempt fails conclusively before reaching server -> error anchor rolled back.
+    first = runtime.heartbeat_tick(args)
+    assert first["action"] == "send_failed" and first["reason"] == "long_idle_fallback"
+    assert "last_woken_error_anchor" not in runtime._read_state(args)
+
+    # Next attempt on healthy transport succeeds instead of hitting error_tail_unrecovered.
+    second = runtime.heartbeat_tick(args)
+    assert second["action"] == "woken" and second["reason"] == "long_idle_fallback"
+    assert len(attempts) == 2
+
+    # Once delivered, repeat wake on the same unrecovered error anchor stays blocked.
+    now[0] += runtime.DEFAULT_STALL_COOLDOWN_SECONDS + 30
+    third = runtime.heartbeat_tick(args)
+    assert third["action"] == "skipped" and third["reason"] == "error_tail_unrecovered"
+    assert len(attempts) == 2
 
 
 def test_native_retry_requires_fresh_admission_and_is_bounded_per_input(
@@ -653,3 +912,54 @@ def test_hooks_multi_session_upsert_legacy_upgrade_and_per_session_uninstall(
         == "skipped_user_owned_hooks_entry"
     )
     assert json.loads(path.read_text(encoding="utf-8")) == custom
+
+
+def test_confirmed_unsent_rollback_fenced_by_unique_wake_reservation_id(tmp_path, monkeypatch):
+    args = bound(tmp_path)
+    args.registry = str(tmp_path / "registry.json")
+    args.runtime_root = str(tmp_path / "runtime")
+    route = runtime._WatchdogRoute(
+        registry=Path(args.registry),
+        runtime_root=Path(args.runtime_root),
+        goal_instance_id="ginst_overlap",
+    )
+    now = [1_800_000_000.0]
+    last_mod = now[0] - 5000.0
+    endpoint = [("http://127.0.0.1:4242", "tok1", 101)]
+    ls_start = [last_mod - 100.0]
+    monkeypatch.setattr(runtime.time, "time", lambda: now[0])
+    monkeypatch.setattr(runtime, "_watchdog_route", lambda _a: route)
+    monkeypatch.setattr(
+        runtime,
+        "_probe_pending_inbox_attention",
+        lambda _a, _r: Namespace(status="empty", digest=None, signal_keys=()),
+    )
+    monkeypatch.setattr(runtime, "_discover_endpoint", lambda: endpoint[0])
+    monkeypatch.setattr(runtime, "_probe_cascade_summary", lambda *_: ("CASCADE_RUN_STATUS_IDLE", last_mod))
+    monkeypatch.setattr(runtime, "_process_start_epoch", lambda _pid: ls_start[0])
+    monkeypatch.setattr(runtime, "_admitted", lambda _a: True)
+    monkeypatch.setattr(runtime, "_probe_wake_blockers", lambda *_a, **_k: (None, None))
+
+    calls = {"n": 0}
+    nested_result: dict[str, object] = {}
+
+    def overlapping_send(_url: str, _token: str, _cid: str, _prompt: str) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # While the first long_idle_fallback send is failing against the old LS,
+            # a newer LS restart wake with identical prompt text succeeds.
+            endpoint[0] = ("http://127.0.0.1:4343", "tok2", 202)
+            ls_start[0] = last_mod + 500.0
+            nested_result.update(runtime.heartbeat_tick(args))
+            raise ConnectionRefusedError("old language server exited")
+
+    monkeypatch.setattr(runtime, "_send_wake_message", overlapping_send)
+
+    outer = runtime.heartbeat_tick(args)
+    assert outer["action"] == "send_failed" and outer["reason"] == "long_idle_fallback"
+    assert nested_result["action"] == "woken" and nested_result["reason"] == "ls_restarted_since_last_turn"
+
+    saved = runtime._read_state(args)
+    assert saved["last_wake_reason"] == "ls_restarted_since_last_turn"
+    assert saved["last_woken_ls_pid"] == 202
+    assert saved["last_woken_ls_start_epoch"] == last_mod + 500.0

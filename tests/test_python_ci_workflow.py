@@ -1036,3 +1036,24 @@ def test_windows_long_path_control_distinguishes_path_limit_from_permission_erro
     assert "short_baseline=OK" in out
     assert "plain_long_cwd=INDETERMINATE" in out and "winerror=5" in out
     assert "DISCRIMINATING" not in out
+
+
+def test_lint_test_suite_covers_all_loopx_packages_and_tab_indentation() -> None:
+    workflow = yaml.load(WORKFLOW, Loader=yaml.BaseLoader)
+    lint_step = next(
+        step
+        for step in workflow["jobs"]["kernel-static-checks"]["steps"]
+        if step.get("name") == "Lint test suite"
+    )
+    tokens = shlex.split(lint_step["run"])
+    assert tokens[:4] == ["python", "-m", "ruff", "check"]
+    assert "--extend-select" in tokens
+    select_index = tokens.index("--extend-select")
+    assert "W191" in tokens[select_index + 1].split(",")
+    positional = [
+        token
+        for idx, token in enumerate(tokens[4:], start=4)
+        if not token.startswith("-") and tokens[idx - 1] != "--extend-select"
+    ]
+    assert "tests" in positional
+    assert "loopx" in positional

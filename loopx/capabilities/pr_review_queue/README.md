@@ -78,14 +78,14 @@ The scheduling policy reads back the effective union. `owner_authored` is derive
 queue membership; the legacy `authenticated_developer_owned` lane id is retained.
 `author_owned` still means the author is the actual signed-in reviewer, including
 GitHub's formal self-review restriction.
-Forward visits non-owners first; reverse inverts that same whole actionable queue.
+Forward visits non-owners first; reverse inverts each repository’s reviews and readiness checks separately.
 
 默认仅当前登录的审阅账号计入 owner。可在能力中心的设备默认值或单个 Goal 中填写
 额外所有者账号，也可重复使用上面的 CLI 参数；配置一次即可，无须每轮传参。
 Goal 未配置时沿用设备列表，空列表恢复仅登录账号，清除全部 Goal 配置恢复设备继承。
 账号匹配忽略大小写并去重；排序回读显示实际账号集合。owner 分组不改变 GitHub
 身份、自审限制或审阅/合并权限，也不从仓库命名空间推断成员。降级前从 Goal 与
-设备配置移除 `owner_logins`。正向先审非 owner，反向将同一完整可执行队列倒序。
+设备配置移除 `owner_logins`。正向先审非 owner，反向在每个仓库内分别倒排实审和就绪检查。
 
 The capability also owns the review-depth contract. The shared
 `agent_response_contract.review_execution_contract` defines required evidence,
@@ -143,11 +143,27 @@ owner、默认范围及失败恢复，再决定当前 PR 交付边界。必须�
 和本阶段结果，允许可独立验证的前置阶段，不要求补完全部父级 roadmap。
 两个公开字段归一化后须有可见文字；空链接或格式符号不能代替说明，正常格式文字仍可通过。
 
+Policy revision 28 adds `mechanisms[].effect_check` for applicable architecture
+assessments. Record one material `comparison` per mechanism, concise `evidence`
+from the existing walkthrough or validation matrix, and a `verdict` of `aligned`,
+`violated` or `not_yet_proven`. Only `aligned` permits approval. For examples see
+[projection sinks](../../../docs/product/core-control-plane/state-machine.md#checking-the-boundary-between-a-view-and-an-action).
+Recheck older results against the live contract. A local-only assessment may
+still use `not_applicable` with its inspected reason and no mechanisms.
+
+策略第 28 版要求逐项对照承诺与实际效果。按改动选择关键场景，例如固定权限和
+源状态比较打开页面前后的派工结果，核对暂停或暂缓的真实回执，或检查重启后
+自动刷新仍遵守授权和预算。复用已有验证证据。已发现偏差、关键事实未证实或
+遗漏对照时不能批准。旧结果按当前规则复核。纯局部改动仍可说明检查范围和
+不适用理由，此时不列机制。
+
 The checker validates typed declarations, verdict consistency and publication;
 it cannot discover architectural insight or prove the review's truth. Paired
 architecture probes in `test_pr_review_behavior.py` exercise a coupled bundle,
 separate base/optional strategy, a legitimate opt-in, duplicate authority and
-distinct observer/required phases. They require explicit live qualification;
+distinct observer/required phases. Paired view, decision and refresh examples
+also distinguish valid host guards from changes to shared authority or user
+intent. These probes require explicit live qualification;
 offline consistency tests and skipped probes do not establish model improvement
 or justify a target rejection rate.
 
@@ -277,7 +293,7 @@ workflow or the merge-focused `loopx-pr-merge` skill.
 
 | Command | CLI reference | Intent |
 | --- | --- | --- |
-| `/loopx-pr-review` | `loopx pr-review [--repo owner/repo] [--target-exact-head NUMBER@HEAD_OID] [--state open\|merged\|all] [--review-order forward\|reverse] [--since ISO] [--fresh-audit-exact-head NUMBER@HEAD_OID]` | Review a small explicit batch with repeatable `--target-exact-head`, or list a lifecycle queue when no target is supplied. Both paths provide concrete main-regression analysis and the five-block review contract. Forward visits other authors first; reverse inverts the entire actionable queue. Saved Agent settings apply automatically. `--fresh-audit-exact-head` separately forces new evidence for an unchanged concluded head. |
+| `/loopx-pr-review` | `loopx pr-review [--repo owner/repo] [--target-exact-head NUMBER@HEAD_OID] [--state open\|merged\|all] [--review-order forward\|reverse] [--since ISO] [--fresh-audit-exact-head NUMBER@HEAD_OID]` | Review a small explicit batch with repeatable `--target-exact-head`, or list a lifecycle queue when no target is supplied. Both paths provide concrete main-regression analysis and the five-block review contract. Forward visits other authors first; reverse inverts each repository’s reviews and readiness checks separately. Saved Agent settings apply automatically. `--fresh-audit-exact-head` separately forces new evidence for an unchanged concluded head. |
 | pre-merge readback | `loopx pr-review [--goal-id GOAL] --repo owner/repo --check-merge-readiness NUMBER@HEAD_OID` | Immediately before merge, fail closed unless the remote PR is still open at the reviewed head, its standalone conclusion approves that head, all checks are successful or skipped, review-thread pagination is complete with no unresolved thread, and merge state is compatible. Standalone checks require no Goal and write no Goal state. Add `--goal-id GOAL` for existing Goal-managed work to retain its CI policy and record a compact public-safe observation; this read grants no merge authority. |
 
 The slash command must run the CLI first. Agentloop must not reconstruct the
@@ -470,8 +486,10 @@ next action; they never carry review bodies.
 1. Forward visits other-author feedback and aged backlog first, then remaining
    other-author work, then the authenticated reviewer's own actionable heads.
    Ties use review-ready time, creation time, then PR number ascending.
-2. Reverse inverts that **complete actionable forward queue**, including author
-   tiers, timestamps and PR-number ties, **before** applying the batch limit.
+2. Schedule reviews across repositories before merge-readiness checks, then
+   apply the batch limit. Both groups follow configured repository priority.
+   Reverse inverts author tiers, timestamps and PR-number ties within each
+   repository in each group. Readiness remains actionable in the backlog.
 3. Concluded, draft, merged and closed inventory retains its forward order and
    stays non-executable. Exact-head acknowledgments retain their meaning.
 
@@ -921,13 +939,13 @@ validation and merge-readiness gates remain. An explicit authorized
 coverage. No reviewer-name whitelist, new configuration or automatic write is
 introduced.
 
-When a Goal-managed reviewer has a runtime-reported model family, a complete
-open-head history needs a qualified approval from that family to skip a full
-review. An approval with missing or unrecognized model attribution leaves the
-head in the full-review queue. A review requesting changes retains its blocking
-opinion and cannot establish approval coverage. For a shared author account, a
-runtime-reported family declaration on the exact-head approval fallback can
-deduplicate model work. Drafts and completed PRs keep their lifecycle behavior.
+With a runtime-reported reviewer family and complete history, a qualified
+same-family approval covers approval work. A selected, qualified same-family
+request for changes also avoids a duplicate review of that head. It remains
+blocking and grants no approval. A new objection from a different family,
+unknown attribution or a changed head still requires review. Shared author
+accounts require a runtime-reported declaration on the qualified fallback.
+An explicit fresh audit can still request new evidence.
 
 默认队列也跳过已有独立评审覆盖的重复全文审查：完整分页的 GitHub 记录证明，
 当前提交已由非作者、非机器人且身份为 OWNER、MEMBER、COLLABORATOR 或
@@ -943,10 +961,10 @@ inventory，但不生成可执行计划或证据命令。第三方无需使用�
 和 merge-readiness 门保留。明确要求重新取证时，沿原精确头 fresh-audit 入口执行。
 不新增人名白名单、配置或自动外部写入。
 
-Goal 评审端有宿主报告的模型家族时，完整历史必须证明当前开放提交已有同家族的
-合格批准，才会跳过全文评审。缺少或无法识别模型声明的批准不会跳过评审，求改仍
-保留其阻塞意见。共用作者账号的批准评审可凭宿主报告的模型声明去重，GitHub
-独立评审和合并权限仍由原规则判定。
+宿主报告当前模型家族且历史完整时，同家族的合格批准满足批准覆盖。当前生效的
+同家族合格求改也可跳过重复实审，求改仍阻止合并，不算批准。异模型新增异议、
+来源不明或换头仍须评审。共用作者账号须有宿主报告的模型声明。显式复审仍可
+重新取证。先按仓库优先级选实审，再排就绪检查，两组分别按配置方向排序。
 
 After a published exact-head `APPROVE` is read back, the capability-owned
 `review_execution_contract.approval_closeout` requires effective-review
@@ -1421,7 +1439,7 @@ A first implementation is acceptable when:
 - live packets expose and recheck `headRefOid` so a review verdict is bound to
   the remote revision actually inspected;
 - autonomous packets honor `request.review_order` and saved Agent overrides;
-  reverse inverts the complete actionable queue before limiting, while inactive
+  reverse applies to each group within a repository before limiting, while inactive
   inventory and handled/projected exact-head acknowledgments stay non-executable;
 - `scheduling_policy` is preserved as packet authority; Todo/monitor prose and
   one-off author filters cannot replace it;

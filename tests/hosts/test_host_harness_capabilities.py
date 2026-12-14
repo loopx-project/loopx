@@ -136,7 +136,7 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     from loopx.capabilities.native_chat.codex_adapter import (
         CODEX_APP_SERVER_HOST_CAPABILITIES as CHAT_ADAPTER_CODEX_APP_SERVER_CAPABILITIES,
     )
-    from loopx.claude_goal_mode import CLAUDE_HOST_CAPABILITIES
+    from loopx.hosts.claude_goal_mode import CLAUDE_HOST_CAPABILITIES
     from loopx.codex_app_thread_activity import (
         CODEX_APP_HOST_CAPABILITIES as THREAD_ACTIVITY_CODEX_APP_CAPABILITIES,
     )
@@ -212,6 +212,7 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
         "managed_thread_resume",
         "local_file_pointer_read",
         "session_identity_binding",
+        "in_tree_span_fold",
     )
     assert CODEX_APP_SERVER_HOST_CAPABILITIES.hook_events == ()
     assert CODEX_APP_SERVER_HOST_CAPABILITIES.requires_utf8_stdio is True
@@ -249,7 +250,9 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
 
     assert DSH_HOST_CAPABILITIES.integration_tier == "in_tree_codesigned"
     assert DSH_HOST_CAPABILITIES.supported_capabilities == (
-        "local_file_pointer_read", "session_identity_binding",
+        "local_file_pointer_read",
+        "session_identity_binding",
+        "in_tree_span_fold",
     )
     assert DSH_HOST_CAPABILITIES.hook_events == ()
     assert DSH_HOST_CAPABILITIES.native_goal_primitive is False
@@ -260,8 +263,10 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     assert host_supports_capability("codex-app", "native_context_budget") is False
     assert host_supports_capability("codex-app-server", "session_fork") is True
     assert host_supports_capability("codex-app-server", "managed_thread_resume") is True
+    assert host_supports_capability("codex-app-server", "in_tree_span_fold") is True
     assert host_supports_capability("codex-cli", "epoch_reset") is True
     assert host_supports_capability("codex-cli", "fold_and_prefetch") is False
+    assert host_supports_capability("codex-cli", "in_tree_span_fold") is False
     assert host_supports_capability("codex-cli", "quiet_turn") is True
     assert host_supports_capability("codex-cli", "managed_thread_resume") is True
     assert host_supports_capability("codex-cli", "compact_hook") is False
@@ -271,12 +276,16 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     assert [
         entry.host_id for entry in list_host_capabilities(capability="fold_and_prefetch")
     ] == ["codex-cli-hooks"]
+    assert [
+        entry.host_id for entry in list_host_capabilities(capability="in_tree_span_fold")
+    ] == ["codex-app-server", "dsh"]
     assert host_supports_capability("dsh", "native_context_budget") is False
     assert host_supports_capability("dsh", "managed_thread_resume") is False
     assert host_supports_capability("agy", "quiet_turn") is False
     assert [entry.host_id for entry in list_host_capabilities()] == [
         "agy",
         "antigravity-app",
+        "ark-managed-agent",
         "claude",
         "codex-app",
         "codex-app-server",
@@ -288,7 +297,7 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     ]
     assert [
         entry.host_id for entry in list_host_capabilities(tier="boundary_cli")
-    ] == ["claude", "codex-cli", "codex-cli-hooks", "oar"]
+    ] == ["ark-managed-agent", "claude", "codex-cli", "codex-cli-hooks", "oar"]
     assert [
         entry.host_id for entry in list_host_capabilities(tier="orchestrated_app")
     ] == ["agy", "antigravity-app", "codex-app", "codex-app-server", "trae-app"]
@@ -304,6 +313,7 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     assert [entry.host_id for entry in isolated.list()] == [
         "agy",
         "antigravity-app",
+        "ark-managed-agent",
         "claude",
         "codex-app",
         "codex-app-server",
@@ -360,7 +370,7 @@ from loopx.hosts.capabilities import get_host_capabilities
 assert 'loopx.hosts.agy' not in sys.modules
 assert 'loopx.hosts.agy.host_runtime' not in sys.modules
 assert 'loopx.hosts.dsh.turn_host_adapter' not in sys.modules
-assert 'loopx.claude_goal_mode' not in sys.modules
+assert 'loopx.hosts.claude_goal_mode' not in sys.modules
 assert 'loopx.hosts.codex_capabilities' not in sys.modules
 agy = get_host_capabilities('agy')
 assert agy is not None and agy.integration_tier == 'orchestrated_app'
@@ -435,7 +445,7 @@ assert 'loopx.hosts.codex_capabilities' in sys.modules
 for mod in heavy_modules[1:]:
     assert mod not in sys.modules, f"codex descriptor lookup pulled heavy module {mod}"
 assert 'loopx.hosts.agy' not in sys.modules
-assert 'loopx.claude_goal_mode' not in sys.modules
+assert 'loopx.hosts.claude_goal_mode' not in sys.modules
 assert 'loopx.hosts.dsh.turn_host_adapter' not in sys.modules
 """
     # Subprocess coverage imports sqlite3 from a site hook before this cold probe starts.
@@ -503,7 +513,7 @@ from loopx.hosts.capabilities import (
 conflicting_claude = HostHarnessCapabilities(
     host_id='claude',
     integration_tier='boundary_cli',
-    adapter_module='loopx.claude_goal_mode',
+    adapter_module='loopx.hosts.claude_goal_mode',
     supported_capabilities=('verifier_hook',),
     hook_events=('PreToolUse',),
     requires_utf8_stdio=True,
@@ -514,12 +524,12 @@ conflicting_claude = HostHarnessCapabilities(
 with pytest.raises(ValueError, match='conflicting host capabilities registration for claude'):
     register_host_capabilities(conflicting_claude)
 
-assert 'loopx.claude_goal_mode' in sys.modules
+assert 'loopx.hosts.claude_goal_mode' in sys.modules
 assert 'loopx.hosts.agy' not in sys.modules
 assert 'loopx.hosts.agy.host_runtime' not in sys.modules
 assert 'loopx.hosts.dsh.turn_host_adapter' not in sys.modules
 
-import loopx.claude_goal_mode as claude_mod
+import loopx.hosts.claude_goal_mode as claude_mod
 assert get_host_capabilities('claude') == claude_mod.CLAUDE_HOST_CAPABILITIES
 assert register_host_capabilities(claude_mod.CLAUDE_HOST_CAPABILITIES) == claude_mod.CLAUDE_HOST_CAPABILITIES
 """
@@ -534,7 +544,7 @@ from loopx.hosts.capabilities import (
 override_claude = HostHarnessCapabilities(
     host_id='claude',
     integration_tier='boundary_cli',
-    adapter_module='loopx.claude_goal_mode',
+    adapter_module='loopx.hosts.claude_goal_mode',
     supported_capabilities=('verifier_hook',),
     hook_events=('PreToolUse',),
     requires_utf8_stdio=True,
@@ -548,7 +558,7 @@ assert 'loopx.hosts.agy' not in sys.modules
 assert 'loopx.hosts.agy.host_runtime' not in sys.modules
 assert 'loopx.hosts.dsh.turn_host_adapter' not in sys.modules
 
-import loopx.claude_goal_mode as claude_mod
+import loopx.hosts.claude_goal_mode as claude_mod
 assert claude_mod.CLAUDE_HOST_CAPABILITIES != override_claude
 assert get_host_capabilities('claude') == override_claude
 """
@@ -566,7 +576,7 @@ assert authoritative is not None
 conflicting_claude = HostHarnessCapabilities(
     host_id='claude',
     integration_tier='boundary_cli',
-    adapter_module='loopx.claude_goal_mode',
+    adapter_module='loopx.hosts.claude_goal_mode',
     supported_capabilities=('verifier_hook',),
     hook_events=('PreToolUse',),
     requires_utf8_stdio=True,
@@ -605,7 +615,7 @@ def test_concurrent_first_builtin_load_blocks_conflict_without_blocking_other_bu
     builtin_claude = HostHarnessCapabilities(
         host_id="claude",
         integration_tier="boundary_cli",
-        adapter_module="loopx.claude_goal_mode",
+        adapter_module="loopx.hosts.claude_goal_mode",
         supported_capabilities=("verifier_hook",),
         hook_events=("PreToolUse",),
         requires_utf8_stdio=True,
@@ -627,7 +637,7 @@ def test_concurrent_first_builtin_load_blocks_conflict_without_blocking_other_bu
     conflicting_claude = HostHarnessCapabilities(
         host_id="claude",
         integration_tier="boundary_cli",
-        adapter_module="loopx.claude_goal_mode",
+        adapter_module="loopx.hosts.claude_goal_mode",
         supported_capabilities=("verifier_hook",),
         hook_events=("PreToolUse",),
         requires_utf8_stdio=True,
@@ -801,7 +811,7 @@ assert isinstance(t3_error, ValueError), repr(t3_error)
 assert "conflicting host capabilities registration for dsh" in str(t3_error)
 assert "loopx.hosts.agy" not in sys.modules
 assert "loopx.hosts.agy.host_runtime" not in sys.modules
-assert "loopx.claude_goal_mode" not in sys.modules
+assert "loopx.hosts.claude_goal_mode" not in sys.modules
 """
     completed = subprocess.run(
         [sys.executable, "-c", script],
@@ -1099,7 +1109,7 @@ def test_flagship_wiring_preserves_default_runtime_behavior(tmp_path: Path) -> N
         )
         == {}
     )
-    hook_path = REPO_ROOT / "loopx" / "claude_goal_mode" / "hooks" / "goal_policy.py"
+    hook_path = REPO_ROOT / "loopx" / "hosts" / "claude_goal_mode" / "hooks" / "goal_policy.py"
     hook_result = subprocess.run(
         [sys.executable, str(hook_path)],
         cwd=tmp_path,
@@ -1126,7 +1136,7 @@ from loopx.hosts.capabilities import (
 )
 
 assert 'loopx.hosts.agy' not in sys.modules
-assert 'loopx.claude_goal_mode' not in sys.modules
+assert 'loopx.hosts.claude_goal_mode' not in sys.modules
 assert 'loopx.hosts.codex_capabilities' not in sys.modules
 assert 'loopx.hosts.dsh.turn_host_adapter' not in sys.modules
 
@@ -1135,7 +1145,7 @@ agy = isolated.get('agy')
 assert agy is not None and agy.host_id == 'agy'
 assert 'loopx.hosts.agy' in sys.modules
 assert 'loopx.hosts.agy.host_runtime' not in sys.modules
-assert 'loopx.claude_goal_mode' not in sys.modules
+assert 'loopx.hosts.claude_goal_mode' not in sys.modules
 assert 'loopx.hosts.codex_capabilities' not in sys.modules
 assert 'loopx.hosts.dsh.turn_host_adapter' not in sys.modules
 assert get_host_capabilities('agy') == agy
@@ -1143,7 +1153,7 @@ assert get_host_capabilities('agy') == agy
 conflicting_claude = HostHarnessCapabilities(
     host_id='claude',
     integration_tier='boundary_cli',
-    adapter_module='loopx.claude_goal_mode',
+    adapter_module='loopx.hosts.claude_goal_mode',
     supported_capabilities=('verifier_hook',),
     hook_events=('PreToolUse',),
     requires_utf8_stdio=True,
@@ -1158,6 +1168,7 @@ entries = isolated.list()
 assert [entry.host_id for entry in entries] == [
     'agy',
     'antigravity-app',
+    'ark-managed-agent',
     'claude',
     'codex-app',
     'codex-app-server',
@@ -1176,10 +1187,11 @@ assert 'loopx.hosts.agy.host_runtime' not in sys.modules
     warm_and_override_isolated_script = """
 import sys
 import loopx.hosts.agy as agy_mod
-import loopx.claude_goal_mode as claude_mod
+import loopx.hosts.claude_goal_mode as claude_mod
 import loopx.hosts.codex_capabilities as codex_mod
 import loopx.hosts.dsh.turn_host_adapter as dsh_mod
 import loopx.hosts.oar_capabilities as oar_mod
+import loopx.hosts.ark_ma_capabilities as ark_mod
 import loopx.hosts.trae_capabilities as trae_mod
 from loopx.hosts.capabilities import (
     BUILTIN_HOST_ADAPTER_MODULES,
@@ -1192,7 +1204,7 @@ from loopx.hosts.capabilities import (
 override_claude = HostHarnessCapabilities(
     host_id='claude',
     integration_tier='boundary_cli',
-    adapter_module='loopx.claude_goal_mode',
+    adapter_module='loopx.hosts.claude_goal_mode',
     supported_capabilities=('verifier_hook',),
     hook_events=('PreToolUse',),
     requires_utf8_stdio=True,
@@ -1215,6 +1227,7 @@ assert isolated.get('oar') == oar_mod.OAR_HOST_CAPABILITIES
 assert [entry.host_id for entry in isolated.list()] == [
     'agy',
     'antigravity-app',
+    'ark-managed-agent',
     'claude',
     'codex-app',
     'codex-app-server',
@@ -1227,6 +1240,7 @@ assert [entry.host_id for entry in isolated.list()] == [
 assert isolated.list() == (
     agy_mod.AGY_HOST_CAPABILITIES,
     agy_mod.ANTIGRAVITY_APP_HOST_CAPABILITIES,
+    ark_mod.ARK_MANAGED_AGENT_HOST_CAPABILITIES,
     claude_mod.CLAUDE_HOST_CAPABILITIES,
     codex_mod.CODEX_APP_HOST_CAPABILITIES,
     codex_mod.CODEX_APP_SERVER_HOST_CAPABILITIES,
@@ -1252,6 +1266,7 @@ assert isolated.list() == (
     assert [entry.host_id for entry in warm_isolated.list()] == [
         "agy",
         "antigravity-app",
+        "ark-managed-agent",
         "claude",
         "codex-app",
         "codex-app-server",
@@ -1274,7 +1289,7 @@ assert isolated.list() == (
     explicit_fake = HostHarnessCapabilities(
         host_id="claude",
         integration_tier="boundary_cli",
-        adapter_module="loopx.claude_goal_mode",
+        adapter_module="loopx.hosts.claude_goal_mode",
         supported_capabilities=("verifier_hook",),
         hook_events=("PreToolUse",),
         requires_utf8_stdio=True,
@@ -1325,12 +1340,15 @@ def test_dsh_output_token_budget_does_not_claim_native_context_budget() -> None:
         "hard_tool_budget_supported": False,
     }
 
+    assert [
+        entry.host_id for entry in list_host_capabilities(capability="in_tree_span_fold")
+    ] == ["codex-app-server", "dsh"]
     assert host_supports_capability("dsh", "native_context_budget") is False
     py_dsh = get_host_capabilities("dsh")
     assert py_dsh is not None
     assert host_supports_capability("dsh", "local_file_pointer_read") is True
     assert host_supports_capability("dsh", "delta_captured_file") is False
-    assert host_supports_capability("dsh", "in_tree_span_fold") is False
+    assert host_supports_capability("dsh", "in_tree_span_fold") is True
     assert (
         HostCapabilitiesRegistry(builtin_modules=BUILTIN_HOST_ADAPTER_MODULES).supports(
             "dsh", "native_context_budget"

@@ -262,7 +262,8 @@ def test_http_preparation_requires_current_preview_and_reads_original_binding(st
             "steward-delegation-followthrough",
             "steward-stalled-pr-followthrough",
         ]
-        assert all(p["default_enabled"] is True and p["enabled"] is False for p in managed_steward["presets"])
+        assert [p["default_enabled"] for p in managed_steward["presets"]] == [True, False, True]
+        assert all(p["enabled"] is False for p in managed_steward["presets"])
         assert store.messages(sid) == before_history and capture.read_bytes() == before_calls
         assert request(route, {**body, "plan_id": preview["plan"]["plan_id"]})[1]["idempotent"]
         monitor_route = route + "/monitor"

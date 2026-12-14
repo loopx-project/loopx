@@ -740,6 +740,100 @@ def test_new_material_host_result_requires_qualifying_settlement(kind: str, outc
     assert validation["result"]["delivery_outcome"] == outcome
 
 
+
+def _blocked_result(plan, **overrides):
+    observation = {
+        "schema_version": "typed_progress_observation_v0", "result_class": "blocked",
+        "work_item_id": "todo_fixture0001", "blocker_id": "dependency",
+        "evidence_ids": ["fixture:unavailable"], **overrides,
+    }
+    return {**_host_result(plan), "delivery_outcome": "outcome_gap",
+            "progress_observation_json": json.dumps(observation)}
+
+
+@pytest.mark.parametrize("changes", [
+    {"work_item_id": "other"}, {"result_class": "advanced"}, {"blocker_id": ""},
+    {"evidence_ids": []}, {"evidence_ids": [""]}, {"work_item_id": ""},
+])
+def test_blocker_requires_original_binding_and_evidence(changes) -> None:
+    plan = _plan()
+    assert not validate_loopx_turn_host_result(plan, _blocked_result(plan, **changes))["ok"]
+    completion = {**_blocked_result(plan), "result_kind": "validated_completion"}
+    assert not validate_loopx_turn_host_result(plan, completion, completion_lifecycle_configured=True)["ok"]
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "foreign", "different", "owed", "paid"])
+def test_blocked_writeback_requires_quota_closeout_before_scheduler(tmp_path: Path, fault) -> None:
+    plan = _plan()
+    result = _blocked_result(plan)
+    candidate = validate_loopx_turn_host_result(plan, result)
+    assert candidate["ok"], candidate["errors"]
+    calls = []
+    transaction = plan["transaction"]
+    identity = transaction["settlement_plan"]["identity"]
+    closeout = {
+        "effect_id": identity["effect_id"], "replay_phase": "settled",
+        "observation_fingerprint": candidate["result"]["progress_observation"]["fingerprint"],
+        "progress": {"schema_version": "quota_settlement_progress_v0", "state": "settled",
+                     "next_step": None, "closeout_kind": "typed_blocked_writeback_no_spend"},
+    }
+    if fault == "foreign":
+        closeout["effect_id"] = "unrelated"
+    if fault == "different":
+        closeout["observation_fingerprint"] = "other"
+    if fault == "owed":
+        closeout["progress"]["next_step"] = "quota_spend"
+    if fault == "paid":
+        closeout["progress"].pop("closeout_kind")
+
+    def writeback(_result):
+        calls.append("writeback")
+        return {"ok": True, "appended": True,
+                **({"quota_closeout": closeout} if fault != "missing" else {})}
+
+    def scheduler(receipt):
+        calls.append("scheduler")
+        assert receipt == closeout
+        return {"completed": calls.count("scheduler") > 1, "acknowledged": False}
+
+    def host_runner(_request):
+        calls.append("host")
+        return result
+
+    kwargs = dict(
+        host_runner=host_runner, project=tmp_path, runtime_root=tmp_path / "runtime",
+        goal_id="fixture-goal", timeout_seconds=5, execute=True, task_validator=_passing_validator,
+        writeback=writeback, spend=lambda: pytest.fail("blocked work cannot debit quota"), scheduler=scheduler,
+    )
+    first = run_loopx_turn_once(plan, **kwargs)
+    if fault:
+        assert first["status"] == "failed" and first["result_kind"] == "writeback_failed"
+        assert calls == ["host", "writeback"]
+        assert "durable_writeback" in _journal(tmp_path / "runtime")["effect_attempts"]
+        return
+    assert first["status"] == "scheduler_action_required"
+    assert first["receipt"]["next_phase"] == "scheduler_apply"
+    assert first["effects"]["state_written"] and not first["effects"]["quota_spent"]
+    settled = run_loopx_turn_once(plan, **kwargs)
+    replay = run_loopx_turn_once(plan, **kwargs)
+    for execution in (settled, replay):
+        assert execution["status"] == execution["receipt"]["status"] == "committed"
+        assert execution["receipt"]["closeout_kind"] == "typed_blocked_writeback_no_spend"
+        assert not execution["receipt"]["commit_eligibility"]["quota_spend"]
+        assert "quota_spend" not in execution["receipt"]["completed_phases"]
+        assert execution["quota_slot_spend_count"] == 0
+    assert calls == ["host", "writeback", "scheduler", "scheduler"]
+    assert replay["replayed"] is True
+    journal = _journal(tmp_path / "runtime")
+    assert "quota_spend" not in journal
+    inspected = turn_executor.inspect_loopx_turn_journal(
+        tmp_path / "runtime", goal_id="fixture-goal", agent_id="codex-fixture",
+        turn_key=transaction["turn_key"],
+    )
+    assert inspected["journal_consistent"]
+    assert inspected["recorded_effects"]["quota_spent"] is False
+
+
 def _continued_vision(*, outcome: str = "continue") -> dict[str, object]:
     return {
         "schema_version": "goal_vision_replan_contract_v0",

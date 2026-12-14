@@ -45,7 +45,6 @@ NON_HARNESS_HOST_SURFACES: frozenset[HostSurface] = frozenset(
 # surface below requires removing it from this set.
 PENDING_HOST_HARNESS_DESCRIPTOR_SURFACES: frozenset[HostSurface] = frozenset(
     {
-        HostSurface.ARK_MANAGED_AGENT,
         HostSurface.CODEX_APP_SSH,
         HostSurface.KIRO_CLI,
         HostSurface.KUNLUNCODE,

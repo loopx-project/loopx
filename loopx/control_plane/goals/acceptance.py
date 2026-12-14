@@ -53,10 +53,11 @@ _PUBLIC_ACCEPTANCE_KEYS: tuple[str, ...] = (
 class GoalAcceptanceRejected(ValueError):
     """Carry owner-qualified detail through the existing CLI error boundary."""
 
-    def __init__(self, code: str, detail: str) -> None:
+    def __init__(self, code: str, detail: str | None = None, *, status: str | None = None) -> None:
         super().__init__(code)
         self.code = code
-        self.payload = {"error_detail": detail}
+        self.status = status
+        self.payload = {"error_detail": detail} if detail else {}
 
 
 class TaskValidationUnavailable(ValueError):
@@ -130,16 +131,21 @@ def _result(method: str, request: PayloadView, *, timeout: float | None = None) 
     if not isinstance(value, dict):
         raise TypeError("Goal acceptance authority returned an invalid result")
     if value.get("status") not in _VALID_RESULT_STATUSES:
+        reason_code = value.get("reason_code")
         reason = str(
-            value.get("reason_code")
+            reason_code
             or value.get("reason")
             or "Goal acceptance authority is unavailable"
         )
         detail = value.get("error_detail")
-        if isinstance(value.get("reason_code"), str) and isinstance(detail, str) and detail:
-            # This field is emitted only for typed, fixed-rule validation.
-            # Never promote the generic reason, which can contain private IO.
-            raise GoalAcceptanceRejected(reason, detail)
+        if isinstance(reason_code, str) and reason_code:
+            # Promote only typed reason_code + optional fixed-rule error_detail;
+            # never promote generic reason prose, which can contain private IO.
+            raise GoalAcceptanceRejected(
+                reason_code,
+                detail if isinstance(detail, str) and detail else None,
+                status=str(value.get("status")) if isinstance(value.get("status"), str) else None,
+            )
         raise ValueError(reason)
     return value
 

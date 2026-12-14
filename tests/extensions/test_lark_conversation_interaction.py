@@ -683,7 +683,7 @@ def test_configure_continuation_and_advance_idle_session_multi_route(monkeypatch
     )
 
     actor = {"session_id": "sess-1", "agent_id": "codex", "goal_id": "demo"}
-    result = advance_idle_session(service, Mock(), actor)
+    result = advance_idle_session(service, actor)
     assert result == {"turn_id": "turn-from-b", "origin": "lark"}
     assert guard_routes == [("group_a", "group_b")]
     assert attempted_routes == ["group_a", "group_b"]
@@ -944,7 +944,7 @@ def test_transient_reaction_delete_failure_persists_cleanup_pending_and_recovers
     assert len(recovered_fail) == 1
     assert recovered_fail[0]["status"] == "failed_cleaned"
     assert recovered_fail[0]["reaction_cleanup_verified"] is True
-    assert runner.active_reactions.get("om_cp_1_fail", []) == []
+    assert [r["reaction_type"]["emoji_type"] for r in runner.active_reactions.get("om_cp_1_fail", [])] == ["Get"]
     assert len(runner.sent_replies) == 0
     assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id="om_cp_1_fail") is False
     assert steering.reconcile_pending_managed_inbox_deliveries(
@@ -990,7 +990,7 @@ def test_transient_reaction_delete_failure_persists_cleanup_pending_and_recovers
     assert len(recovered_acked) == 1
     assert recovered_acked[0]["status"] == "already_processed"
     assert recovered_acked[0]["reaction_cleanup_verified"] is True
-    assert runner.active_reactions.get("om_cp_2_acked", []) == []
+    assert [r["reaction_type"]["emoji_type"] for r in runner.active_reactions.get("om_cp_2_acked", [])] == ["Get"]
     assert len(runner.sent_replies) == 0
     assert steering.reconcile_pending_managed_inbox_deliveries(
         service.controller, session=session, runner=runner
@@ -1027,7 +1027,7 @@ def test_transient_reaction_delete_failure_persists_cleanup_pending_and_recovers
     assert len(recovered_deliv) == 1
     assert recovered_deliv[0]["status"] == "delivered"
     assert recovered_deliv[0]["reaction_cleanup_verified"] is True
-    assert runner.active_reactions.get("om_cp_3_delivered", []) == []
+    assert [r["reaction_type"]["emoji_type"] for r in runner.active_reactions.get("om_cp_3_delivered", [])] == ["Get"]
     assert len(runner.sent_replies) == 1  # Zero duplicate replies!
     assert steering.reconcile_pending_managed_inbox_deliveries(
         service.controller, session=session, runner=runner

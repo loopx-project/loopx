@@ -151,6 +151,89 @@ def test_manager_discovery_projection_ships_with_its_skill(checkout, tmp_path):
         assert packaged[name] == (ROOT / name).read_bytes()
 
 
+def test_handoff_fragments_policy_ships_in_root_wheel_and_restores_via_cli(
+    checkout, tmp_path
+):
+    """Root wheel package-data must ship handoff_fragments_policy.ts for installed CLI restore."""
+    from loopx.control_plane.handoff.handoff_fragments import (
+        render_handoff_transport,
+        split_handoff_text,
+    )
+
+    package_data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
+        "tool"
+    ]["setuptools"]["package-data"]
+    assert "*.ts" in package_data.get("loopx.control_plane.handoff", [])
+
+    # Build with root [tool.setuptools.package-data] (keeping lightweight chat bundle, no OAR npm).
+    pyproject_lines = [
+        '[project]\nname = "loopx-build-fixture"\nversion = "0.0.0"',
+        '[project.scripts]\nloopx = "loopx.entrypoint:main"',
+        '[tool.setuptools.packages.find]\ninclude = ["loopx*"]\nexclude = ["loopx.control_plane.oar*"]',
+        '[tool.setuptools.package-data]\n"loopx" = ["web/chat/**/*", "*.json"]',
+        *(
+            f"{json.dumps(pkg)} = {json.dumps(patterns)}"
+            for pkg, patterns in package_data.items()
+            if pkg not in {"loopx", "loopx.control_plane.oar"}
+        ),
+    ]
+    (checkout / "pyproject.toml").write_text("\n".join(pyproject_lines) + "\n", encoding="utf-8")
+    shutil.copytree(
+        ROOT / "loopx",
+        checkout / "loopx",
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "web", "node_modules", "oar"),
+    )
+
+    wheel_dir = tmp_path / "handoff-wheel"
+    packaged = wheel(checkout, wheel_dir)
+    policy_rel = "loopx/control_plane/handoff/handoff_fragments_policy.ts"
+    assert policy_rel in packaged, f"root wheel missing packaged TS owner: {policy_rel}"
+    assert packaged[policy_rel] == (ROOT / policy_rel).read_bytes()
+
+    destination = tmp_path / "installed-handoff"
+    venv.EnvBuilder(with_pip=True).create(destination)
+    python = destination / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    install = subprocess.run(
+        [str(python), "-m", "pip", "install", "--no-index", "--no-deps", str(next(wheel_dir.glob("*.whl")))],
+        check=False, text=True, capture_output=True, timeout=60,
+    )
+    assert install.returncode == 0, install.stdout + install.stderr
+
+    env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "NODE_PATH"}}
+    isolated = subprocess.run(
+        [str(python), "-I", "-c",
+         "from pathlib import Path; import sys, loopx; "
+         "assert Path(loopx.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())"],
+        cwd=tmp_path, env=env, text=True, capture_output=True, timeout=30, check=False,
+    )
+    assert isolated.returncode == 0, isolated.stdout + isolated.stderr
+
+    plain_text = "# Plain Handoff\n\nVerify installed wheel restores plain markdown.\n"
+    oversized_text = "\n".join([
+        "# Fragmented Handoff",
+        "```bash",
+        "loopx " + " ".join(f"--opt-{i}=val-{i}" for i in range(180)),
+        "```",
+        "tail-marker",
+    ])
+    shards = split_handoff_text(oversized_text)
+    assert len(shards) > 1
+    plain_file, fragmented_file = tmp_path / "plain.md", tmp_path / "fragmented.md"
+    plain_file.write_text(plain_text, encoding="utf-8")
+    fragmented_file.write_text(render_handoff_transport(oversized_text, shards), encoding="utf-8")
+
+    cli_bin = destination / ("Scripts/loopx.exe" if os.name == "nt" else "bin/loopx")
+    for fixture_file, expected_text in ((plain_file, plain_text), (fragmented_file, oversized_text)):
+        restored = subprocess.run(
+            [str(cli_bin), "handoff", "restore", "--input-format", "markdown",
+             "--format", "markdown", "--input", str(fixture_file)],
+            cwd=tmp_path, env=env, text=True, capture_output=True, timeout=30, check=False,
+        )
+        assert restored.returncode == 0, restored.stdout + restored.stderr
+        assert restored.stdout == expected_text
+
+
 def test_oar_session_host_survives_wheel_install_and_offline_sdist_rebuild(checkout, tmp_path, monkeypatch):
     """A clean install must start the real daemon without checkout npm packages."""
     if shutil.which("npm.cmd" if os.name == "nt" else "npm") is None:

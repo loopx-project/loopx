@@ -31,7 +31,10 @@ import {
 } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { hasMonitorPollTransaction } from "./monitor_poll_commit.ts";
-import { readQuotaSpendEventFromRun } from "./accounting_artifact_transaction.ts";
+import {
+  readQuotaSpendEventFromRun,
+  verifyCommittedQuotaAccountingArtifactTransaction,
+} from "./accounting_artifact_transaction.ts";
 import {
   jsonObject,
   requireJsonObject,
@@ -2064,7 +2067,7 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
     : withQuotaAccountingOwner;
   return await withOwner(
     request.owner,
-    async () => {
+    async (indexLockHeld) => {
       const matchedSpend: MatchedSpendRecords = {run: null, receipt: null};
       const result = readQuotaSettlementFromRequest(request,
         await readQuotaSettlementSnapshot(
@@ -2083,6 +2086,31 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
           matchedSpend.run, request.goal_id)
         : null;
       const ledger = {slots: retained?.slots ?? undefined, source: retained?.source ?? undefined};
+      // A delayed Turn confirmation must be at least as strict about durable
+      // artifacts as the immediate lost-reply probe. Historical index-only
+      // projections do not opt into this proof and keep their existing rules.
+      if (input.confirm_spend_ref !== undefined) {
+        // Delivery binds the original identity and its writeback. Recheck
+        // both under this lock before an existing debit can settle the Turn.
+        if (jsonObject(jsonObject(result.delivery)?.result)?.failure !== null) {
+          throw new EffectRuntimeRequestError("original writeback is unconfirmed", "malformed_settlement_state");
+        }
+        const ref = input.confirm_spend_ref;
+        const run = matchedSpend.run;
+        const metadata = jsonObject(run?.quota_spend_commit);
+        if (typeof ref !== "string" || !ref || run?.effect_ref !== ref || metadata?.effect_id !== ref
+            || typeof metadata.request_digest !== "string" || ledger.slots !== ORIGINAL_TURN_SPEND_SLOTS) {
+          throw new EffectRuntimeRequestError("original debit is unconfirmed", "malformed_settlement_state");
+        }
+        const verified = await verifyCommittedQuotaAccountingArtifactTransaction({
+          kind: "spend", runsDir: join(request.runtime_root, "goals", request.goal_id, "runs"),
+          goalRef: quotaGoalRef(request.owner) ?? undefined, indexLockHeld, effectId: ref,
+          requestDigest: metadata.request_digest,
+        });
+        if (verified.status !== "committed") {
+          throw new EffectRuntimeRequestError(verified.reason, "malformed_settlement_state");
+        }
+      }
       let conflict = spendTermsConflict(ledger, receipt);
       if (retained === null && matchedSpend.run !== null && matchedSpend.receipt !== null) {
         // An index row identifies the original debit, but does not provide its

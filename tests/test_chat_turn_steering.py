@@ -554,3 +554,81 @@ def test_http_steering_never_resends_over_a_dangling_receipt_link(conversation, 
     assert receipt_path.is_symlink(), "the existing entry is preserved"
     assert len([row for row in writes if row.get("method") == "turn/steer"]) == 1
     runtime.interrupt_turn(session_id=session_id, turn_id=turn_id)
+
+
+_IMAGE_ONE = {"name": "diagram.png", "data_url": "data:image/png;base64,AQID"}
+_IMAGE_TWO = {"name": "example.png", "data_url": "data:image/png;base64,BAUG"}
+
+
+@pytest.mark.parametrize("caption", ["Use the marked area", ""])
+def test_web_image_steering_reaches_one_exact_native_turn_and_replays(conversation, monkeypatch, caption):
+    store, runtime, session_id, start, post = conversation
+    sent = []
+    original = CodexChatAgentSession._write
+
+    def record(self, payload):
+        if payload.get("method") in {"turn/start", "turn/steer", "turn/interrupt"}:
+            sent.append(payload)
+        return original(self, payload)
+
+    monkeypatch.setattr(CodexChatAgentSession, "_write", record)
+    turn = start("task")
+    images = [_IMAGE_ONE, _IMAGE_TWO]
+    assert post(turn, text=caption, attachments=images)[0] == 200
+    assert runtime.wait_for_turn(session_id=session_id, turn_id=turn, timeout_sec=5)["status"] == "completed"
+    assert post(turn, text=caption, attachments=[{**img, "id": "regenerated"} for img in images])[1]["created"] is False
+    for changed in (images[::-1], images[1:], [{**_IMAGE_ONE, "name": "other"}, _IMAGE_TWO], []):
+        assert post(turn, text=caption, attachments=changed)[0] == 400
+    assert [row["method"] for row in sent] == ["turn/start", "turn/steer"]
+    params = sent[1]["params"]
+    assert params["expectedTurnId"] == store.load_turn(session_id, turn)["upstream_turn_id"]
+    assert params["input"] == ([{"type": "text", "text": caption}] if caption else []) + [
+        {"type": "image", "url": img["data_url"], "detail": "auto"} for img in images
+    ]
+    rows = [m for m in store.messages(session_id) if m.get("attachments")]
+    assert len(rows) == 1 and rows[0]["turn_id"] == turn and rows[0]["text"] == caption
+    assert [img["data_url"] for img in rows[0]["attachments"]] == [img["data_url"] for img in images]
+    receipt = store.steering_receipt(session_id, "adjust-one")
+    assert "data:image" not in json.dumps(receipt)
+    assert not any("data:image" in json.dumps(e) for e in store.events_after(session_id, turn, None)
+                   if e["kind"] == "turn.steered")
+
+
+def test_steering_rejects_invalid_images_before_reserving_or_sending(conversation):
+    store, _, session_id, start, post = conversation
+    turn = start("task")
+    for invalid in ([_IMAGE_ONE] * 5, [{**_IMAGE_ONE, "size": 5}], [{**_IMAGE_ONE, "name": "x" * 65000}],
+                    [{"data_url": "data:text/plain;base64,AQID"}], [{"path": "local.png"}], "bad"):
+        assert post(turn, attachments=invalid)[0] == 400
+    assert store.steering_receipt(session_id, "adjust-one") is None
+    assert post(turn, attachments=[_IMAGE_ONE])[0] == 200
+
+
+def test_steering_recovers_only_matching_image_content_after_lost_ack(conversation, monkeypatch):
+    store, runtime, session_id, start, post = conversation
+    turn = start("task")
+    adapter = runtime.adapters[session_id]
+    writes = []
+
+    def lost(*args, **kwargs):
+        writes.append((args, kwargs))
+        raise OSError("lost acknowledgement")
+
+    monkeypatch.setattr(adapter, "steer_turn", lost)
+    images = [_IMAGE_ONE, _IMAGE_TWO]
+    assert post(turn, attachments=images)[0] == 409
+    receipt = store.steering_receipt(session_id, "adjust-one")
+    native = receipt["native_steering"]
+    for subset in ([], images[::-1], images):
+        item = {"type": "userMessage", "clientId": native["client_message_id"], "content": [
+            {"type": "text", "text": receipt["message"]}, *[{"type": "image", "url": i["data_url"]} for i in subset],
+        ]}
+        monkeypatch.setattr(adapter, "steering_delivery_readback", lambda tid: [{"turnId": tid, "item": item}])
+        status, result = post(turn, attachments=images)
+        if subset == images:
+            assert status == 200 and result["created"] is False
+        else:
+            assert status == 409 and result["delivery_state"] == "unresolved"
+    assert len(writes) == 1
+    assert len([m for m in store.messages(session_id) if m.get("attachments")]) == 1
+    runtime.interrupt_turn(session_id=session_id, turn_id=turn)

@@ -397,6 +397,11 @@ def test_heartbeat_tick_real_daemon_ls_ps_lstart_and_core_quota_gate(
                     }
                 }
             }
+        if method == "GetCascadeTrajectory":
+            return {
+                "numTotalSteps": 0,
+                "trajectory": {"cascadeId": "conv-real-1"},
+            }
         if method == "SendUserCascadeMessage":
             sent_payloads.append(payload)
             return {}

@@ -112,6 +112,41 @@ def _advance_frontier(project, runtime, operation_id):
     )
 
 
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize(("context", "problem"), [
+    (["--host-surface", "codex_app"], "missing required field: scheduler_owner"),
+    (["-H", "codex_app", "-O", "none", "-M", "interactive"], "codex_app requires scheduler_owner=host_automation"),
+])
+def test_selection_recovery_reports_invalid_scheduler_before_receipt_write(
+    tmp_path, existing, context, problem,
+):
+    project, runtime, registry = _write_fixture(tmp_path)
+    _configure_selected_todo_replan_fixture(project, registry)
+    _initialize_fixture_authority(project, runtime, provider="sqlite")
+    turn = "turn-invalid-recovery-scheduler"
+    guard = ("quota", "should-run", "--goal-id", GOAL_ID,
+             "--agent-id", AGENT_ID, "--turn-instance-id", turn)
+    if existing:
+        rc, first = _run_cli(registry, runtime, *guard, "--codex-app", cwd=project)
+        assert rc == 0 and first["heartbeat_receipt"]["status"] == "committed"
+
+    choice = ("--todo-id", SELECTED_REPLAN_TODO_ID)
+    rc, refused = _run_cli(registry, runtime, *guard, *choice, *context, cwd=project)
+    assert rc == 1 and refused["should_run"] is False
+    assert refused["error_code"] == "QUOTA_VALIDATION_FAILED"
+    assert problem in refused["reason"]
+    receipt = refused["heartbeat_receipt"]
+    assert receipt["status"] == ("replayed" if existing else "not_committed")
+    if existing:
+        assert receipt["event_id"] == first["heartbeat_receipt"]["event_id"]
+    assert _heartbeat_receipt_count(runtime, turn) == int(existing)
+    assert _spend_run_count(runtime) == 0
+
+    rc, retried = _run_cli(registry, runtime, *guard, *choice, "--codex-app", cwd=project)
+    assert rc == 0 and retried["effective_action"] == "autonomous_replan_required"
+    assert _spend_run_count(runtime) == 0
+
+
 @pytest.mark.parametrize(("binding", "initial_replan"), [
     ("todo", False), ("autonomous_replan", False), ("todo", True),
 ])

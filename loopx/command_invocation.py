@@ -4,6 +4,7 @@ import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+import shlex
 import shutil
 import sys
 from typing import Iterator, Mapping, Sequence
@@ -46,6 +47,19 @@ def loopx_cli_argv(cli_bin: str | None = None) -> list[str]:
     # The executable selects this process; the option preserves that selection
     # when its returned commands start another process.
     return [program] if program == "loopx" else [program, "--cli-bin", program]
+
+
+def route_next_action_command(payload: dict[str, object], argv: Sequence[str]) -> None:
+    """Bind the existing recovery action to the invoking CLI and its source."""
+    raw = payload.get("next_action_command")
+    if not isinstance(raw, str):
+        return
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        return
+    if tokens and tokens[0] == "loopx":
+        payload["next_action_command"] = shlex.join([*argv, *tokens[1:]])
 
 
 def validate_context_reader_route(route: object) -> list[str]:
@@ -126,6 +140,52 @@ def current_loopx_cli_argv(*, preserve_override: bool = True) -> list[str]:
             return loopx_cli_argv(str(launcher))
 
     return [sys.executable, "-m", "loopx.entrypoint"]
+
+
+def compact_context_reader_route(route: list[str], *, bound: bool) -> list[str]:
+    """Keep the executable once if the next process will recover the same route."""
+    if not route or route[1:] != ["--cli-bin", route[0]] or not os.path.isabs(route[0]):
+        return route
+    implicit = current_loopx_cli_argv(preserve_override=False)
+    if implicit == route:
+        return route[:1]
+    # Only a reference with a stored route can recover the caller's exact
+    # spelling after a same-file match. Ordinary cursors must retain aliases.
+    if bound:
+        launcher = Path(__file__).resolve().parents[1] / "scripts" / "loopx"
+        if same_context_reader_route(implicit, route) or same_context_reader_route([str(launcher)], route):
+            return route[:1]
+    return route
+
+
+def candidate_discovery_argv(goal_id: str) -> list[str]:
+    """Bounded non-binding queue read shared by Quota and managed Turns."""
+    return ["todo", "list", "--goal-id", goal_id, "--role", "agent", "--status", "open", "--limit", "50"]
+
+
+def managed_todo_read(context: Mapping[str, object], goal_ref: object) -> str | None:
+    """Pin the installed CLI, agent and Goal instance to the checked local context."""
+    from .install_contract import render_host_cli_command
+
+    identity = context.get("agent_identity")
+    if not isinstance(identity, Mapping):
+        return None
+    agent, goal = identity.get("agent_id"), context.get("goal_id")
+    registry, runtime = context.get("registry"), context.get("runtime_root")
+    if not (isinstance(goal, str) and goal and isinstance(agent, str) and agent
+            and isinstance(registry, str) and Path(registry).is_absolute()
+            and isinstance(runtime, str) and Path(runtime).is_absolute()):
+        return None
+    argv = [*current_loopx_cli_argv(), "--registry", registry, "--runtime-root", runtime,
+            "--format", "json", *candidate_discovery_argv(goal), "--agent-id", agent]
+    if goal_ref is not None:
+        if not isinstance(goal_ref, Mapping) or goal_ref.get("goal_id") != goal:
+            return None
+        instance = goal_ref.get("goal_instance_id")
+        if not isinstance(instance, str) or not instance:
+            return None
+        argv.extend(["--goal-instance-id", instance])
+    return render_host_cli_command(argv)
 
 
 def resolve_command_path(
