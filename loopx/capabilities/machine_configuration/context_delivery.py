@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from .contract import MachineConfigurationNamespace
@@ -37,6 +38,19 @@ def _public_context_preferences(value: Mapping[str, Any]) -> dict[str, Any]:
     if value["schema_version"] == CONTEXT_DELIVERY_MACHINE_SCHEMA and value["mode"] == "off":
         return {**value, "delta_delivery": "off"}
     return dict(value)
+
+
+def read_context_delivery_defaults(runtime_root: Path) -> tuple[dict[str, Any], bool]:
+    """Return effective machine preferences and whether the namespace was absent."""
+    from .builtins import build_builtin_machine_configuration_registry
+    from .store import read_machine_configuration
+
+    registry = build_builtin_machine_configuration_registry()
+    config = read_machine_configuration(runtime_root, registry=registry, namespace_ids=("context_delivery",))
+    saved = (config or {}).get("namespaces", {}).get("context_delivery")
+    if saved is None:
+        return registry.resolve("context_delivery").public_descriptor()["configuration_template"], True
+    return _public_context_preferences(saved), False
 
 
 def context_delivery_machine_configuration_namespace() -> MachineConfigurationNamespace:
