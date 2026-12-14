@@ -2269,6 +2269,11 @@ def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rear
             "scheduler": {"acknowledged": True},
         },
     )
+    assert resolve_advancement_turn_id(failed_zero_store, actor, todo, now=after_cooldown) == base + ".precommit-retry"
+    assert resolve_advancement_turn_id(
+        failed_zero_store, actor, todo, now=after_cooldown,
+        controller=SimpleNamespace(coordination_runtime_root=committed_root),
+    ) is None
     assert is_exhausted_zero_write_followup_todo(
         FakeStore(wait_turn), actor, todo, now=after_cooldown, runtime_root=committed_root
     ) is False

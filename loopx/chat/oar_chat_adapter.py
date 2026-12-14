@@ -20,6 +20,7 @@ import uuid
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
 from .agent import CodexChatAgentError, CodexChatTimeoutError, _host_tool_gate
 from ..hosts.oar_client import (
+    DEFAULT_RPC_TIMEOUT_SECONDS,
     OAR_TERMINAL_SESSION_REJECTIONS,
     OarHostError,
     OarSessionClient,
@@ -333,11 +334,10 @@ class OarChatAdapter:
         selected = str(expected_turn_id or "").strip()
         if not text or not selected:
             raise ValueError("steering requires a message and expected active turn id")
-        current = self._turns.current_id()
-        if not current or current != selected:
+        if not self._turns.wait_for_prompt(selected, DEFAULT_RPC_TIMEOUT_SECONDS):
             raise _oar_chat_error(
                 self.display_name,
-                f"{self.display_name} steering target turn is no longer active.",
+                f"{self.display_name} steering target is not an active prompt.",
                 error_code="steer_turn_mismatch",
                 action="Send a new message or retry against the active turn.",
             )
@@ -416,7 +416,9 @@ class OarChatAdapter:
         def on_stream_event(event: dict[str, object]) -> None:
             nonlocal visible_delta_count
             kind = str(event.get("kind") or "")
-            if kind == "tool_call_started":
+            if kind == "turn_started" and is_oar_root_event(event, self.session_id):
+                turn.prompt_started()
+            elif kind == "tool_call_started":
                 emit("agent.phase", {"label": f"{self.display_name} 正在调用工具"})
             elif kind == "reasoning":
                 emit("agent.phase", {"label": f"{self.display_name} 正在思考"})

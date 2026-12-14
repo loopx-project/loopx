@@ -6,7 +6,7 @@ import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../a
 import { deriveGoalDispatchedAgents, filterSidebarDispatchedEntries, representedHostTurn, type DispatchedAgentEntry } from '../loopx/goal-dispatch-activity';
 import type { ManagerDelegation } from '../loopx/manager';
 import { dispatchLabel } from './GoalDispatchedAgentsStrip';
-import type { OriginalConversation } from '../loopx/original-conversations';
+import type { SidebarOriginal } from '../loopx/use-managed-sidebar';
 import type { LoopxGoal } from '../loopx/status';
 import { countSidebarNeedsYou } from '../loopx/goals-page';
 import type { AgentMarkInfo } from '../thread-cache';
@@ -23,7 +23,7 @@ import type { HostIconName } from '@calli/extension-api';
 import { HostIcon } from '../extensions/ui';
 import { AgentMark, IconAgents, IconBell, IconCheck, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer, LooMark } from './icons';
 import { LoopCycleIcon, type LoopCycleState } from './LoopCycleIcon';
-import { t } from '../i18n';
+import { formatDateTime, t } from '../i18n';
 import './fork-subchat.css';
 
 export { folderName } from '../paths';
@@ -86,9 +86,9 @@ interface Props {
   coreDirectory?: {
     active?: boolean;
     selectedGoalId?: string | null;
-    originals?: ReadonlyMap<string, readonly OriginalConversation[]>;
+    originals?: ReadonlyMap<string, readonly SidebarOriginal[]>;
     selectedOriginal?: string;
-    openOriginal?: (row: OriginalConversation) => void;
+    openOriginal?: (row: SidebarOriginal) => void;
     goals: readonly (Pick<LoopxGoal, 'goalId' | 'title' | 'activationState' | 'registeredAgents' | 'hostTurns' | 'subagentActivity' | 'hostWorkerObservations'> & { status?: string | null })[];
     delegationsByGoal?: ReadonlyMap<string, readonly ManagerDelegation[]>;
     hostSubagentsByGoal?: ReadonlyMap<string, readonly DispatchedAgentEntry[]>;
@@ -950,7 +950,7 @@ export function Sidebar({
       } : undefined, inDone)}
     </Fragment>
   );
-  const visibleOriginals = new Map<string, readonly OriginalConversation[]>();
+  const visibleOriginals = new Map<string, readonly SidebarOriginal[]>();
   directory?.originals?.forEach((rows, goalId) => {
     const shown = query ? rows.filter(row => [row.agentId, row.executorId, row.modelId, goalId]
       .some(value => value?.toLowerCase().includes(query.toLowerCase()))) : rows;
@@ -959,7 +959,7 @@ export function Sidebar({
   const goalGroups = byGoal ? groupLoopsByGoal(
     mergedModel?.groups.flatMap(group => group.items)
       ?? activityModel?.groups.flatMap(group => group.threads.map(thread => ({ thread, hostId }))) ?? [],
-    directory?.goals, new Set(visibleOriginals.keys()),
+    directory?.goals, new Map([...visibleOriginals].map(([id, rows]) => [id, rows[0]?.goalTitle ?? ''])),
   ) : [];
   const selectedGroup = directory?.selectedOriginal && goalGroups.find(group => visibleOriginals.get(group.goalId)
     ?.some(row => row.sessionId === directory.selectedOriginal))?.key || selectedId && goalGroups.find(group => group.hostId === hostId && group.items.some(({ thread }) =>
@@ -973,7 +973,7 @@ export function Sidebar({
 
   const goalsById = new Map(directory?.goals.map(goal => [goal.goalId, goal]));
   const goalSections = goalGroups.map(group => {
-    const originals = group.available ? visibleOriginals.get(group.goalId) ?? [] : [];
+    const originals = group.hasOriginals ? visibleOriginals.get(group.goalId) ?? [] : [];
     const groupThreads = group.items.map(item => item.thread);
     const dispatchSummary = !mergedModel && directory ? deriveGoalDispatchedAgents({
       goalId: group.goalId, goal: group.available ? goalsById.get(group.goalId) : null, agents, localThreads: groupThreads,
@@ -1037,6 +1037,23 @@ export function Sidebar({
           </details>}
           {sidebarDispatches.map(entry => {
             const { target, state } = entry;
+            // An unpaired host observation is not a conversation or a request to leave the current one.
+            if (entry.source === 'core_turn' && target.kind === 'overview') {
+              const at = entry.updatedAt;
+              return <details key={entry.id} className="loop-host-turn">
+                <summary className="loop-goal-dispatch-row" data-testid="sidebar-dispatched-row" data-dispatch-source={entry.source}>
+                  <IconChevron size={12} />
+                  <span className="wb-dispatch-name" title={entry.displayName}>{entry.displayName}</span>
+                  <span className="wb-dispatch-source">{t('loopx.hostTurns.externalActivity')}</span>
+                  <span className="wb-dispatch-state">{t('loopx.hostTurns.turn_open')}</span>
+                </summary>
+                <small>
+                  {entry.hostSurface && <strong>{entry.hostSurface}</strong>}
+                  {t('loopx.original.externalReadOnly')}
+                  {at && Number.isFinite(Date.parse(at)) && <time dateTime={at}>{formatDateTime(at)}</time>}
+                </small>
+              </details>;
+            }
             const icon = entry.source !== 'host_subagent' && agentById.get(entry.agentId)?.icon;
             const waiting = state === 'delivered' || state === 'read';
             return <button type="button" className="loop-goal-dispatch-row" key={entry.id}

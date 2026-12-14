@@ -11,12 +11,11 @@ from typing import Literal, NoReturn, Protocol, overload
 
 from ...chat.store import ChatSessionStore, _atomic_write_json
 from ...control_plane.runtime.time import timestamp_age_at_least
-from ...control_plane.turn_driver.transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION
 from .steward_followup_reconcile import (
-    TURN_DELIVERY_EFFECT_FIELDS as _TURN_DELIVERY_EFFECT_FIELDS,
-    has_no_turn_delivery_effects as _has_no_turn_delivery_effects,
+    classify_native_payload_effects,
     has_steward_delivery_output as _has_steward_delivery_output,
     is_reconciled_zero_write_terminal_followup_turn as _is_reconciled_zero_write_terminal_followup_turn,
+    resolve_followup_journal_runtime_root,
 )
 from .steward_monitor_scope import (
     _MONITOR_TARGET_KEY_RE as _MONITOR_TARGET_KEY_RE,
@@ -464,8 +463,7 @@ def _zero_write_advancement_response(
     nl = resp.get("native_loopx")
     if not isinstance(nl, Mapping) or nl.get("ok") is not False:
         return None
-    version = nl.get("schema_version", LOOPX_TURN_EXECUTION_SCHEMA_VERSION)
-    return nl if version == LOOPX_TURN_EXECUTION_SCHEMA_VERSION and _past_precommit_cooldown(turn, now) else None
+    return nl if _past_precommit_cooldown(turn, now) and classify_native_payload_effects(nl) == "zero_write" else None
 
 
 def _is_zero_write_wait_advancement_turn(
@@ -474,11 +472,10 @@ def _is_zero_write_wait_advancement_turn(
     """Return True when a completed follow-up Turn returned result_kind='wait' with zero writes."""
     resp = turn.get("response")
     nl = resp.get("native_loopx") if turn.get("status") == "completed" and isinstance(resp, Mapping) and not _has_steward_delivery_output(turn) else None
-    effects = nl.get("effects") if isinstance(nl, Mapping) else None
     return (
-        isinstance(nl, Mapping) and nl.get("schema_version", LOOPX_TURN_EXECUTION_SCHEMA_VERSION) == LOOPX_TURN_EXECUTION_SCHEMA_VERSION
+        isinstance(nl, Mapping)
         and _past_precommit_cooldown(turn, now) and nl.get("ok") is True and nl.get("status") == "stopped"
-        and nl.get("result_kind") == "wait" and isinstance(effects, Mapping) and _has_no_turn_delivery_effects(effects)
+        and nl.get("result_kind") == "wait" and classify_native_payload_effects(nl) == "zero_write"
     )
 
 
@@ -531,7 +528,6 @@ def _is_precommit_retryable_advancement_turn(
             nl.get("selection_required") is True and nl.get("resume_turn_key") is None
             and isinstance(choice, Mapping) and choice.get("host_invoked") is True and choice.get("todo_id") is None
             and isinstance(effects, Mapping) and effects.get("host_invoked") is True
-            and _has_no_turn_delivery_effects(effects)
         )
     if nl.get("error_code") == "turn_todo_selection_deferred":
         refusal = nl.get("selection_rejection")
@@ -539,20 +535,8 @@ def _is_precommit_retryable_advancement_turn(
             isinstance(refusal, Mapping) and refusal.get("state") == "deferred"
             and refusal.get("reason_code") == "autonomous_replan"
             and isinstance(effects, Mapping) and effects.get("host_invoked") is True
-            and _has_no_turn_delivery_effects(effects)
         )
-    if nl.get("status") != "failed" or nl.get("result_kind") not in {"validation_failed", "host_failure"}:
-        return False
-    receipt = nl.get("receipt")
-    eligibility = (receipt.get("commit_eligibility") if isinstance(receipt, Mapping) else None) or {}
-    recorded_effects = effects or {}
-    if not isinstance(eligibility, Mapping) or not isinstance(recorded_effects, Mapping):
-        return False
-    if nl.get("schema_version") == LOOPX_TURN_EXECUTION_SCHEMA_VERSION:
-        return _has_no_turn_delivery_effects(recorded_effects)
-    # Unversioned Chat records may only carry a writeback refusal or partial effects.
-    historical_refusal = eligibility.get("writeback") is False or recorded_effects.get("state_written") is False
-    return historical_refusal and not any(recorded_effects.get(key) is True for key in _TURN_DELIVERY_EFFECT_FIELDS)
+    return nl.get("status") == "failed" and nl.get("result_kind") in {"validation_failed", "host_failure"}
 
 
 def _is_zero_effect_selection_deferred_advancement_turn(
@@ -566,7 +550,6 @@ def _is_zero_effect_selection_deferred_advancement_turn(
         nl is not None and nl.get("error_code") == "turn_todo_selection_deferred"
         and isinstance(refusal, Mapping) and refusal.get("state") == "deferred"
         and isinstance(effects, Mapping) and effects.get("host_invoked") is False
-        and _has_no_turn_delivery_effects(effects)
     )
 
 
@@ -591,8 +574,16 @@ def resolve_advancement_attempt_id(
     *,
     now: float | None = None,
     cache: dict[str, Mapping[str, object] | None],
+    controller: StewardControllerProtocol | None = None,
 ) -> str | None:
     from .steward_turn import native_steward_client_id
+
+    def reconciled(token: str, turn: Mapping[str, object]) -> bool:
+        root, failed = resolve_followup_journal_runtime_root(controller, actor)
+        return not failed and _is_reconciled_zero_write_terminal_followup_turn(
+            store, actor, token, turn, runtime_root=root,
+            pre_dispatch_zero_write=_is_zero_effect_pre_dispatch_failed_turn(turn),
+        )
 
     existing = _cached_turn_lookup(
         store, actor, base, cache, native_steward_client_id
@@ -601,13 +592,15 @@ def resolve_advancement_attempt_id(
         return base
     primary_token = base
     if _is_zero_effect_selection_deferred_advancement_turn(existing, now=now):
+        if not reconciled(base, existing):
+            return None
         primary_token = base + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
         existing = _cached_turn_lookup(
             store, actor, primary_token, cache, native_steward_client_id
         )
         if existing is None:
             return primary_token
-    if not _is_precommit_retryable_advancement_turn(existing, now=now):
+    if not _is_precommit_retryable_advancement_turn(existing, now=now) or not reconciled(primary_token, existing):
         return None
     retry_token = primary_token + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
     retry_existing = _cached_turn_lookup(
@@ -617,12 +610,8 @@ def resolve_advancement_attempt_id(
         return retry_token
     if _is_zero_effect_selection_deferred_advancement_turn(retry_existing, now=now):
         retry_admission_token = retry_token + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
-        if (
-            _cached_turn_lookup(
-                store, actor, retry_admission_token, cache, native_steward_client_id
-            )
-            is None
-        ):
+        found = _cached_turn_lookup(store, actor, retry_admission_token, cache, native_steward_client_id)
+        if found is None and reconciled(retry_token, retry_existing):
             return retry_admission_token
     return None
 
@@ -632,11 +621,11 @@ def resolve_advancement_turn_id(
     actor: Mapping[str, object],
     todo: Mapping[str, object],
     *,
-    now: float | None = None,
+    now: float | None = None, controller: StewardControllerProtocol | None = None,
 ) -> str | None:
     """Resolve the active attempt id or bounded post-cooldown deferral/pre-commit retries."""
     return resolve_advancement_attempt_id(
-        store, actor, advancement_turn_id(todo), now=now, cache={}
+        store, actor, advancement_turn_id(todo), now=now, cache={}, controller=controller
     )
 
 

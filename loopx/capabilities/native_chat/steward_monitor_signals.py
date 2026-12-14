@@ -12,6 +12,7 @@ from ...chat.store import _atomic_write_json
 from ...control_plane.runtime.time import now_utc
 from ..issue_fix.github_public import _REPO_PATTERN
 from .steward_commands import NativeStewardCommandError, native_command
+from .steward_followup_reconcile import resolve_followup_journal_runtime_root
 from .steward_monitor_turns import (
     FOLLOWUP_TARGET_PREFIX,
     StewardAcquireLeaseFn,
@@ -526,29 +527,6 @@ def collect_signal_monitor(
     return observation, successor_args
 
 
-def _resolve_followup_journal_runtime_root(
-    controller: StewardControllerProtocol,
-    actor: Mapping[str, object],
-) -> tuple[Path | None, bool]:
-    """Return (runtime_root, lookup_failed) for native Turn journal reconciliation."""
-    raw_registry = getattr(controller, "registry_path", None)
-    raw_runtime_root = getattr(controller, "coordination_runtime_root", None)
-    goal_id = actor.get("goal_id")
-    if isinstance(raw_registry, Path):
-        if not isinstance(goal_id, str) or not goal_id:
-            return None, True
-        from .steward_commands import native_goal_source
-
-        try:
-            _, goal_root = native_goal_source(controller, goal_id)
-            return goal_root, False
-        except (OSError, ValueError, RuntimeError):
-            return None, True
-    if isinstance(raw_runtime_root, Path):
-        return raw_runtime_root, False
-    return None, False
-
-
 def rearm_exhausted_followup_if_needed(
     controller: StewardControllerProtocol,
     *,
@@ -573,7 +551,7 @@ def rearm_exhausted_followup_if_needed(
     )
     if followup is None:
         return False
-    journal_root, journal_root_failed = _resolve_followup_journal_runtime_root(controller, actor)
+    journal_root, journal_root_failed = resolve_followup_journal_runtime_root(controller, actor)
     if journal_root_failed:
         return False
     eligible = is_exhausted_zero_write_followup_todo(
