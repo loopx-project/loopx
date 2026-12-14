@@ -22,10 +22,28 @@ _PREFERENCE_OR_FEEDBACK_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
+_CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_QUOTED_SEGMENT_RE = re.compile(
+    r'(?:"[^"\n]{1,200}"|\'[^\'\n]{1,200}\'|“[^”\n]{1,200}”|「[^」\n]{1,200}」)'
+)
+
+
+def _strip_quoted_and_code_examples(text: str) -> str:
+    """Remove fenced code blocks, blockquotes, and quoted examples before signal matching."""
+    without_fences = _CODE_FENCE_RE.sub(" ", str(text or ""))
+    non_quoted_lines = [
+        line for line in without_fences.splitlines() if not line.lstrip().startswith(">")
+    ]
+    joined = " ".join(non_quoted_lines)
+    joined = _INLINE_CODE_RE.sub(" ", joined)
+    joined = _QUOTED_SEGMENT_RE.sub(" ", joined)
+    return " ".join(joined.split())
+
 
 def detect_preference_or_feedback_signal(text: str) -> bool:
     """Detect explicit standing-rule, style, or workflow feedback in an inbound message."""
-    cleaned = " ".join(str(text or "").split())
+    cleaned = _strip_quoted_and_code_examples(text)
     if len(cleaned) < 4:
         return False
     return any(pattern.search(cleaned) is not None for pattern in _PREFERENCE_OR_FEEDBACK_PATTERNS)

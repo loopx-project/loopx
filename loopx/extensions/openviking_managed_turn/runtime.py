@@ -97,16 +97,39 @@ def _stable_ov_session_id(
     return f"loopx-{user_space}-{digest}"
 
 
-def _load_epoch_state(path: Path, *, expected_user_space: str) -> dict[str, Any] | None:
+def _load_epoch_state(
+    path: Path, *, expected_user_space: str
+) -> tuple[str, dict[str, Any] | None]:
+    """Load epoch sync ledger, distinguishing absent files from unreadable/malformed ones."""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+        raw_text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "unreadable", None
+    try:
+        raw = json.loads(raw_text)
+    except ValueError:
+        return "unreadable", None
     if not isinstance(raw, Mapping) or raw.get("schema_version") != _EPOCH_STATE_SCHEMA:
-        return None
+        return "unreadable", None
     if str(raw.get("user_space") or "").strip() != expected_user_space:
-        return None
-    return dict(raw)
+        return "unreadable", None
+    ov_session_id = raw.get("ov_session_id")
+    if not isinstance(ov_session_id, str) or not ov_session_id.strip():
+        return "unreadable", None
+    raw_synced = raw.get("synced_turn_keys")
+    if raw_synced is not None and (
+        not isinstance(raw_synced, list) or not all(isinstance(item, str) for item in raw_synced)
+    ):
+        return "unreadable", None
+    raw_ledger = raw.get("turn_ledger")
+    if raw_ledger is not None and (
+        not isinstance(raw_ledger, Mapping)
+        or not all(isinstance(val, Mapping) for val in raw_ledger.values())
+    ):
+        return "unreadable", None
+    return "loaded", dict(raw)
 
 
 @dataclass
@@ -268,6 +291,44 @@ def _load_owner_preferences(
     return snippets
 
 
+def _hydrate_uri_only_entries(
+    client: OpenVikingManagedTurnClient,
+    entries: list[dict[str, Any]],
+    *,
+    deadline: float,
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    """Read file bodies for concrete URI-only context entries within the shared recall deadline."""
+    hydrated: list[dict[str, Any]] = []
+    reads = 0
+    for item in entries:
+        text = str(item.get("text") or "").strip()
+        uri = str(item.get("uri") or "").strip()
+        if text or not uri or reads >= limit:
+            hydrated.append(item)
+            continue
+        leaf = uri.rstrip("/").rsplit("/", 1)[-1]
+        if not leaf or leaf.startswith(".") or "." not in leaf:
+            hydrated.append(item)
+            continue
+        rem = deadline - time.monotonic()
+        if rem <= 0.15:
+            hydrated.append(item)
+            continue
+        try:
+            body = client.read_content(uri, timeout_seconds=rem)
+        except (OpenVikingTransportError, OSError, ValueError):
+            body = None
+        reads += 1
+        if body:
+            copy = dict(item)
+            copy["text"] = body
+            hydrated.append(copy)
+        else:
+            hydrated.append(item)
+    return hydrated
+
+
 def _format_recall_block(
     *,
     owner_preferences: list[str],
@@ -347,7 +408,7 @@ def recall_managed_turn_memory(
             epoch=epoch,
             namespace=namespace,
         )
-        state = _load_epoch_state(state_path, expected_user_space=user_space)
+        _, state = _load_epoch_state(state_path, expected_user_space=user_space)
         ov_session_id = (
             str(state["ov_session_id"])
             if state is not None and state.get("created") is True and state.get("ov_session_id")
@@ -369,6 +430,9 @@ def recall_managed_turn_memory(
             entries = filter_tenant_recall_entries(
                 raw_entries,
                 user_id=getattr(ov_client, "user_id", None),
+            )
+            entries = _hydrate_uri_only_entries(
+                ov_client, entries, deadline=deadline, limit=_TURN_MEMORY_MAX_ENTRIES
             )
         effective_user = str(getattr(ov_client, "user_id", None) or "").strip() or "default"
         shared_goal_lines: list[str] = []
@@ -394,12 +458,15 @@ def recall_managed_turn_memory(
                             clean_query,
                             session_id=None,
                             score_threshold=score_threshold,
-                            max_tokens=min(int(setting["recall_max_tokens"]), 400),
+                            max_tokens=min(int(setting["recall_max_tokens"]), 800),
                             dedup_turns=int(setting["dedup_turns"]),
                             timeout_seconds=rem_shared,
                         )
                         shared_entries = filter_tenant_recall_entries(
                             raw_shared, user_id=shared_user
+                        )
+                        shared_entries = _hydrate_uri_only_entries(
+                            shared_client, shared_entries, deadline=deadline, limit=3
                         )
                         for item in shared_entries[:3]:
                             compact = public_safe_compact_text(
@@ -447,6 +514,7 @@ def sync_managed_turn_memory(
     share_to_goal_scope: bool = False,
     override_user_id: str | None = None,
     client: OpenVikingManagedTurnClient | None = None,
+    _deadline: float | None = None,
 ) -> dict[str, Any]:
     """Fail-open post-turn epoch session sync limited to compact public-safe summaries."""
     setting = load_effective_openviking_managed_turn_setting(runtime_root)
@@ -466,7 +534,15 @@ def sync_managed_turn_memory(
             "external_writes_performed": False,
         }
     timeout_sec = float(setting["sync_timeout_seconds"])
-    deadline = time.monotonic() + timeout_sec
+    deadline = _deadline if _deadline is not None else time.monotonic() + timeout_sec
+    if _remaining_budget(deadline) <= 0.0:
+        return {
+            "schema_version": "openviking_managed_turn_sync_v0",
+            "status": "provider_unavailable",
+            "appended": 0,
+            "committed": False,
+            "external_writes_performed": False,
+        }
     user_space = _effective_user_space(setting)
     confirmed = _ConfirmedSyncWrites()
     ov_session_id: str | None = None
@@ -507,7 +583,17 @@ def sync_managed_turn_memory(
             operation="openviking_managed_turn_sync",
             timeout_seconds=lock_timeout,
         ):
-            state = _load_epoch_state(state_path, expected_user_space=user_space)
+            state_status, state = _load_epoch_state(
+                state_path, expected_user_space=user_space
+            )
+            if state_status == "unreadable":
+                return {
+                    "schema_version": "openviking_managed_turn_sync_v0",
+                    "status": "ledger_unreadable",
+                    "appended": 0,
+                    "committed": False,
+                    "external_writes_performed": False,
+                }
             if state is None:
                 ov_session_id = _stable_ov_session_id(
                     user_space=user_space,
@@ -748,6 +834,7 @@ def sync_managed_turn_memory(
                     commit_immediately=True,
                     share_to_goal_scope=False,
                     override_user_id=shared_user,
+                    _deadline=deadline,
                 )
                 goal_shared_synced = shared_res.get("status") in {"synced", "deduped"}
             return {

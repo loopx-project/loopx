@@ -341,11 +341,11 @@ class OpenVikingManagedTurnClient:
             "mode": "context",
             "score_threshold": score_threshold,
             "max_tokens": max_tokens,
+            "query_expansion": "off",
         }
         if session_id:
             body["session_id"] = session_id
             body["dedup_turns"] = dedup_turns
-            body["query_expansion"] = "off"
         res = self._request_json(
             "POST", "/api/v1/search/search", body=body, timeout_seconds=timeout_seconds
         )

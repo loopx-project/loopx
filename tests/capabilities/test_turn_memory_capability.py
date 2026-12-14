@@ -5,8 +5,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from loopx.capabilities.turn_memory import (
     TurnMemoryInteraction,
     TurnMemoryScope,
@@ -416,3 +414,25 @@ def test_openviking_goal_shared_memory_propagates_lark_feedback_to_peer_quota_re
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_quoted_and_code_examples_do_not_trigger_preference_signal_or_goal_sharing() -> None:
+    """Quoted phrases, inline code, blockquotes, and code fences must not falsely mark sharing."""
+    samples = [
+        'The sample prompt says "always use plain text" for demo output.',
+        "Inline token `always use` appears in the parser error message.",
+        "> From now on always use short bullet points\nPlease check if this quote is old.",
+        "Here is the test fixture:\n```text\nnever expose raw tokens\n```\nCan you run it?",
+        "文档里写了「之后必须用大白话」的示例文案，帮我看下这段测试是否过期。",
+    ]
+    for sample in samples:
+        assert detect_preference_or_feedback_signal(sample) is False, sample
+        interaction = build_turn_memory_interaction(
+            turn_key="t-quote",
+            epoch="e-quote",
+            surface="lark_steering",
+            inbound_text=sample,
+            outbound_text="Checked.",
+        )
+        assert interaction.feedback_detected is False
+        assert interaction.share_to_goal_scope is False

@@ -2191,7 +2191,7 @@ def test_uncertain_write_survives_200_subsequent_turns_without_reposting(
             length = int(self.headers.get("Content-Length") or "0")
             raw = self.rfile.read(length) if length else b"{}"
             if "/messages" in self.path:
-                idem = str(self.headers.get("Idempotency-Key") or "")
+                idem = str(self.headers.get("X-Idempotency-Key") or "")
                 posted_keys.append(idem)
                 if drop_once["key"] and drop_once["key"] in raw.decode("utf-8", errors="ignore"):
                     drop_once["key"] = ""
@@ -2231,6 +2231,7 @@ def test_uncertain_write_survives_200_subsequent_turns_without_reposting(
         assert first["status"] == "uncertain_pending"
         uncertain_posts_after_first = len(posted_keys)
         assert uncertain_posts_after_first == 1
+        assert posted_keys[0]
 
         # Immediate replay -> still uncertain_pending, no duplicate POST.
         replay0 = sync_managed_turn_memory(
@@ -2295,6 +2296,314 @@ def test_uncertain_write_survives_200_subsequent_turns_without_reposting(
         assert replay201["status"] == "uncertain_pending"
         assert replay201["appended"] == 0
         assert len(posted_keys) == posts_at_201
+        assert posted_keys.count(posted_keys[0]) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_unreadable_and_malformed_epoch_ledger_preserves_file_and_skips_repost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unreadable or malformed ledgers must stay untouched and never resend uncertain messages."""
+    posted_keys: list[str] = []
+    drop_once = {"key": "tk-corrupt-0"}
+
+    class _LedgerGuardHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            body = json.dumps({"status": "ok", "version": "0.5.8"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length else b"{}"
+            if "/messages" in self.path:
+                idem = str(self.headers.get("X-Idempotency-Key") or "")
+                posted_keys.append(idem)
+                if drop_once["key"] and drop_once["key"] in raw.decode("utf-8", errors="ignore"):
+                    drop_once["key"] = ""
+                    self.close_connection = True
+                    return
+            body = json.dumps({"status": "ok", "result": {"ok": True}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LedgerGuardHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        clear_managed_turn_memory_cache()
+        _write_machine_config(
+            tmp_path,
+            enabled=True,
+            auto_recall=False,
+            auto_sync=True,
+            sync_timeout_seconds=3,
+        )
+        _write_credentials(tmp_path, service_url=f"http://127.0.0.1:{port}")
+        first = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-corrupt",
+            agent_id="a-corrupt",
+            epoch="ep-corrupt",
+            turn_key="tk-corrupt-0",
+            inbound_summary="Marker tk-corrupt-0 initial request",
+            outbound_summary="Marker tk-corrupt-0 reply",
+        )
+        assert first["status"] == "uncertain_pending"
+        assert len(posted_keys) == 1
+        assert posted_keys[0]
+
+        state_files = list(tmp_path.rglob("epoch-*.json"))
+        assert len(state_files) == 1
+        state_file = state_files[0]
+        original_bytes = state_file.read_bytes()
+
+        # 1. Transient PermissionError while reading the ledger -> no POST, file untouched.
+        real_read_text = Path.read_text
+
+        def _fail_ledger_read(self_path: Path, *args: object, **kwargs: object) -> str:
+            if self_path == state_file:
+                raise PermissionError("simulated transient read denial")
+            return real_read_text(self_path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", _fail_ledger_read)
+        denied = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-corrupt",
+            agent_id="a-corrupt",
+            epoch="ep-corrupt",
+            turn_key="tk-corrupt-0",
+            inbound_summary="Marker tk-corrupt-0 initial request",
+            outbound_summary="Marker tk-corrupt-0 reply",
+        )
+        assert denied["status"] == "ledger_unreadable"
+        assert denied["external_writes_performed"] is False
+        assert len(posted_keys) == 1
+        assert state_file.read_bytes() == original_bytes
+
+        # Recovery replay -> still uncertain_pending, zero new POSTs!
+        monkeypatch.setattr(Path, "read_text", real_read_text)
+        recovered = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-corrupt",
+            agent_id="a-corrupt",
+            epoch="ep-corrupt",
+            turn_key="tk-corrupt-0",
+            inbound_summary="Marker tk-corrupt-0 initial request",
+            outbound_summary="Marker tk-corrupt-0 reply",
+        )
+        assert recovered["status"] == "uncertain_pending"
+        assert len(posted_keys) == 1
+
+        # 2. Truncated JSON, unknown schema, and list turn_ledger -> all preserve bytes & skip POST.
+        valid_doc = json.loads(original_bytes.decode("utf-8"))
+        malformed_payloads = [
+            b'{"schema_version": "openviking_managed_turn_epoch_v0"',
+            json.dumps({**valid_doc, "schema_version": "unknown_schema_v99"}).encode("utf-8"),
+            json.dumps({**valid_doc, "turn_ledger": ["not-a-dict"]}).encode("utf-8"),
+        ]
+        for bad_bytes in malformed_payloads:
+            state_file.write_bytes(bad_bytes)
+            bad_res = sync_managed_turn_memory(
+                runtime_root=tmp_path,
+                goal_id="g-corrupt",
+                agent_id="a-corrupt",
+                epoch="ep-corrupt",
+                turn_key="tk-corrupt-0",
+                inbound_summary="Marker tk-corrupt-0 initial request",
+                outbound_summary="Marker tk-corrupt-0 reply",
+            )
+            assert bad_res["status"] == "ledger_unreadable"
+            assert bad_res["external_writes_performed"] is False
+            assert len(posted_keys) == 1
+            assert state_file.read_bytes() == bad_bytes
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_goal_shared_sync_shares_single_outer_deadline(tmp_path: Path) -> None:
+    """Goal-shared sync must inherit the outer sync_timeout_seconds deadline without extending it."""
+    import time as _time
+
+    message_posts: list[str] = []
+    commit_posts: list[str] = []
+
+    class _SlowSyncHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            user = str(self.headers.get("X-OpenViking-User") or "default")
+            body = json.dumps({"status": "ok", "version": "0.5.8", "user_id": user}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(length) if length else b"{}"
+            user = str(self.headers.get("X-OpenViking-User") or "default")
+            if "/messages" in self.path:
+                message_posts.append(user)
+                _time.sleep(0.85)
+            elif "/commit" in self.path:
+                commit_posts.append(user)
+            body = json.dumps({"status": "ok", "result": {"ok": True}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowSyncHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        clear_managed_turn_memory_cache()
+        _write_machine_config(
+            tmp_path,
+            enabled=True,
+            auto_recall=False,
+            auto_sync=True,
+            goal_shared_memory=True,
+            sync_timeout_seconds=3,
+        )
+        _write_credentials(tmp_path, service_url=f"http://127.0.0.1:{port}")
+        t0 = _time.monotonic()
+        res = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-deadline",
+            agent_id="agent-a",
+            epoch="ep-deadline",
+            turn_key="tk-deadline-1",
+            inbound_summary="Standing rule: always use plain language in updates",
+            outbound_summary="Acknowledged plain language update rule.",
+            commit_immediately=True,
+            share_to_goal_scope=True,
+        )
+        elapsed = _time.monotonic() - t0
+        assert res["status"] == "synced"
+        assert res["committed"] is True
+        assert res["goal_shared_synced"] is False
+        assert elapsed < 3.4, f"shared sync exceeded single 3s budget: {elapsed:.2f}s"
+        assert message_posts.count("owner") == 2
+        assert commit_posts == ["owner"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_recall_hydrates_uri_only_entries_for_personal_and_goal_shared(
+    tmp_path: Path,
+) -> None:
+    """When OpenViking returns detail='uri' with empty text, recall hydrates file content."""
+    search_bodies: list[dict[str, Any]] = []
+
+    class _UriOnlyHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            user = str(self.headers.get("X-OpenViking-User") or "default")
+            if self.path.startswith("/health"):
+                payload: dict[str, Any] = {"status": "ok", "version": "0.5.8", "user_id": user}
+            elif self.path.startswith("/api/v1/fs/ls"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            elif self.path.startswith("/api/v1/content/read"):
+                if "shared-rule.md" in self.path:
+                    payload = {"status": "ok", "result": "Shared rule: explain sources plainly."}
+                else:
+                    payload = {"status": "ok", "result": "Personal note: keep summaries concise."}
+            else:
+                payload = {"status": "ok", "result": []}
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            user = str(self.headers.get("X-OpenViking-User") or "default")
+            if self.path == "/api/v1/search/search":
+                search_bodies.append(raw)
+                if user == "goal-g-uri":
+                    entries = [
+                        {
+                            "uri": "viking://user/goal-g-uri/memories/events/2026/12/14/shared-rule.md",
+                            "score": 0.78,
+                            "detail": "uri",
+                            "text": "",
+                        }
+                    ]
+                else:
+                    entries = [
+                        {
+                            "uri": f"viking://user/{user}/memories/events/2026/12/14/personal.md",
+                            "score": 0.72,
+                            "detail": "uri",
+                            "text": "",
+                        }
+                    ]
+                payload = {"status": "ok", "result": {"entries": entries}}
+            else:
+                payload = {"status": "ok", "result": {}}
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _UriOnlyHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        clear_managed_turn_memory_cache()
+        _write_machine_config(
+            tmp_path,
+            enabled=True,
+            auto_recall=True,
+            auto_sync=False,
+            goal_shared_memory=True,
+            recall_timeout_seconds=4,
+        )
+        _write_credentials(tmp_path, service_url=f"http://127.0.0.1:{port}")
+        res = recall_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-uri",
+            agent_id="agent-uri",
+            epoch="ep-uri",
+            query="plain source explanation rule",
+        )
+        assert res is not None
+        assert res["status"] == "recalled"
+        assert res["entry_count"] == 1
+        assert res["shared_goal_count"] == 1
+        assert "Shared rule: explain sources plainly." in res["prompt_block"]
+        assert "Personal note: keep summaries concise." in res["prompt_block"]
+        assert search_bodies and all(b.get("query_expansion") == "off" for b in search_bodies)
     finally:
         server.shutdown()
         server.server_close()
