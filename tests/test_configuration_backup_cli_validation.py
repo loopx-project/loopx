@@ -444,3 +444,102 @@ def test_verify_and_compare_succeed_even_with_corrupt_registry_flag(
     assert compare_res.returncode == 0, compare_res.stderr
     assert json.loads(compare_res.stdout)["ok"] is True
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ~user expansion behavior")
+def test_configuration_backup_rejects_unresolvable_tilde_user_and_broken_parent_links(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    registry = tmp_path / "registry.json"
+    registry.write_text('{"schema_version": "loopx_registry_v0", "goals": []}\n', encoding="utf-8")
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    broken_link = tmp_path / "broken-parent"
+    broken_link.symlink_to(tmp_path / "missing-target")
+    regular_file = tmp_path / "regular-parent"
+    regular_file.write_text("file\n", encoding="utf-8")
+    valid_target = tmp_path / "valid-target"
+    valid_target.mkdir()
+    valid_link = tmp_path / "valid-parent"
+    valid_link.symlink_to(valid_target)
+
+    # Unknown ~user home expansion fails closed without raw traceback.
+    proc_tilde = _run_cli(
+        "--format",
+        "json",
+        "--registry",
+        str(registry),
+        "--runtime-root",
+        str(runtime_root),
+        "configuration-backup",
+        "export",
+        "--output",
+        "~loopx-missing-account/out.json",
+        cwd=outside,
+    )
+    assert proc_tilde.returncode == 1
+    assert "Traceback" not in proc_tilde.stderr
+    payload_tilde = json.loads(proc_tilde.stdout)
+    assert payload_tilde["ok"] is False
+    assert "--output" in payload_tilde["error"]
+    assert "home directory" in payload_tilde["error"]
+
+    # Broken symlink parent and regular-file parent reject --output and --runtime-root.
+    for parent, fragment in ((broken_link, "broken symbolic link"), (regular_file, "regular file")):
+        proc_out = _run_cli(
+            "--format",
+            "json",
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime_root),
+            "configuration-backup",
+            "export",
+            "--output",
+            str(parent / "backup.json"),
+            cwd=outside,
+        )
+        assert proc_out.returncode == 1
+        payload_out = json.loads(proc_out.stdout)
+        assert payload_out["ok"] is False
+        assert "--output" in payload_out["error"]
+        assert fragment in payload_out["error"]
+
+        proc_rt = _run_cli(
+            "--format",
+            "json",
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(parent / "rt"),
+            "configuration-backup",
+            "export",
+            "--output",
+            str(tmp_path / "ok.json"),
+            cwd=outside,
+        )
+        assert proc_rt.returncode == 1
+        payload_rt = json.loads(proc_rt.stdout)
+        assert payload_rt["ok"] is False
+        assert "--runtime-root" in payload_rt["error"]
+        assert fragment in payload_rt["error"]
+
+    # Valid symlink parent remains accepted for preview export.
+    proc_ok = _run_cli(
+        "--format",
+        "json",
+        "--registry",
+        str(registry),
+        "--runtime-root",
+        str(valid_link / "rt"),
+        "configuration-backup",
+        "export",
+        "--output",
+        str(valid_link / "sub" / "backup.json"),
+        cwd=outside,
+    )
+    assert proc_ok.returncode == 0
+    assert json.loads(proc_ok.stdout)["ok"] is True
+    assert list(outside.iterdir()) == []

@@ -41,20 +41,54 @@ def render_configuration_backup(payload):
         ("ok", "status", "sha256", "goal_count", "machine_configuration_present", "written", "readback_verified", "activation_performed", "error") if key in payload]) + "\n"
 
 
-def _require_non_empty_path(value: str, flag: str) -> Path:
-    if not str(value).strip():
+def _require_non_empty_path(value: str | Path, flag: str) -> Path:
+    text = str(value)
+    if not text.strip():
         raise ValueError(f"{flag} must be a non-empty path")
-    return Path(str(value)).expanduser()
+    try:
+        return Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
+
+
+def _validate_path_ancestors(path: Path, flag: str) -> None:
+    for ancestor in path.parents:
+        if ancestor.is_symlink() and not ancestor.exists():
+            raise ValueError(f"{flag} parent must not be a broken symbolic link")
+        if ancestor.exists() and not ancestor.is_dir():
+            raise ValueError(f"{flag} parent must be a directory, not a regular file")
+
+
+def _validate_dir_candidate(path: Path, flag: str) -> Path:
+    _validate_path_ancestors(path, flag)
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"{flag} must not be a broken symbolic link")
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"{flag} must be a directory path, not a regular file")
+    return path
+
+
+def _validate_file_candidate(path: Path, flag: str) -> Path:
+    _validate_path_ancestors(path, flag)
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"{flag} must not be a broken symbolic link")
+    if path.exists() and path.is_dir():
+        raise ValueError(f"{flag} must be a file path, not a directory")
+    return path
 
 
 def _resolve_export_runtime_root(
     registry_path: Path, runtime_root_arg: str | None
 ) -> Path:
-    expanded_registry = registry_path.expanduser()
+    expanded_registry = _require_non_empty_path(registry_path, "--registry")
+    _validate_path_ancestors(expanded_registry, "--registry")
     if expanded_registry.is_symlink() and not expanded_registry.exists():
         raise FileNotFoundError(f"registry path is a broken symlink: {registry_path}")
-    if runtime_root_arg is not None and not str(runtime_root_arg).strip():
-        raise ValueError("--runtime-root must be a non-empty path")
+    if runtime_root_arg is not None:
+        _validate_dir_candidate(
+            _require_non_empty_path(runtime_root_arg, "--runtime-root"),
+            "--runtime-root",
+        )
     registry = load_registry(registry_path) if expanded_registry.exists() else {}
     if runtime_root_arg is None:
         raw_common = registry.get("common_runtime_root")
@@ -62,20 +96,23 @@ def _resolve_export_runtime_root(
             not isinstance(raw_common, str) or not raw_common.strip()
         ):
             raise ValueError("registry common_runtime_root must be a non-empty path")
-    return resolve_runtime_root(
+    resolved = resolve_runtime_root(
         registry, runtime_root_arg, registry_path=registry_path
     )
+    return _validate_dir_candidate(resolved, "--runtime-root")
 
 
 def _read_json_file(value: str, flag: str) -> Any:
-    path = _require_non_empty_path(value, flag)
+    path = _validate_file_candidate(_require_non_empty_path(value, flag), flag)
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def handle_configuration_backup(args, *, registry_path, print_payload, output_format):
     try:
         if args.configuration_backup_command == "export":
-            path = _require_non_empty_path(args.output, "--output")
+            path = _validate_file_candidate(
+                _require_non_empty_path(args.output, "--output"), "--output"
+            )
             if args.goal_id and any(not str(item).strip() for item in args.goal_id):
                 raise ValueError("--goal-id must be non-empty")
             runtime = _resolve_export_runtime_root(registry_path, args.runtime_root)
@@ -108,8 +145,9 @@ def handle_configuration_backup(args, *, registry_path, print_payload, output_fo
             if args.configuration_backup_command == "verify":
                 payload = verify_configuration_backup(backup)
             else:
-                destination = _require_non_empty_path(
-                    args.destination, "--destination"
+                destination = _validate_dir_candidate(
+                    _require_non_empty_path(args.destination, "--destination"),
+                    "--destination",
                 )
                 if not str(args.expected_sha256).strip():
                     raise ValueError("--expected-sha256 must not be empty")
