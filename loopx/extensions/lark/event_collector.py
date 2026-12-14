@@ -22,10 +22,7 @@ from .event_inbox import (
 )
 from ..process_runtime import terminate_process_tree
 from .identity_shapes import LARK_CHAT_ID_PATTERN
-from .joined_chat_speak_policy import (
-    JOINED_CHAT_MODE_OBSERVE_ALL,
-    parse_joined_chats_policy,
-)
+from .joined_chat_speak_policy import parse_joined_chats_policy
 
 CONFIG_SCHEMA_VERSION_V0 = "lark_event_collector_config_v0"
 CONFIG_SCHEMA_VERSION = "lark_event_collector_config_v1"
