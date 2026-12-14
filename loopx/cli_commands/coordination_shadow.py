@@ -249,10 +249,19 @@ def _expand_path(value: object, flag: str) -> Path:
         raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
 
 
+def _validate_path_ancestors(path: Path, flag: str) -> None:
+    for ancestor in path.parents:
+        if ancestor.is_symlink() and not ancestor.exists():
+            raise ValueError(f"{flag} parent must not be a broken symbolic link")
+        if ancestor.exists() and not ancestor.is_dir():
+            raise ValueError(f"{flag} parent must be a directory, not a regular file")
+
+
 def _resolve_file_arg(value: object, flag: str) -> Path | None:
     if value is None:
         return None
     path = _expand_path(value, flag)
+    _validate_path_ancestors(path, flag)
     if path.is_symlink() and not path.exists():
         raise ValueError(f"{flag} must not be a broken symbolic link")
     if path.exists() and path.is_dir():
@@ -264,6 +273,7 @@ def _resolve_dir_arg(value: object, flag: str) -> Path | None:
     if value is None:
         return None
     path = _expand_path(value, flag)
+    _validate_path_ancestors(path, flag)
     if path.is_symlink() and not path.exists():
         raise ValueError(f"{flag} must not be a broken symbolic link")
     if path.exists() and not path.is_dir():

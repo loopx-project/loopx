@@ -463,3 +463,72 @@ def test_coordination_shadow_expands_tilde_for_reviewed_plan_and_project_paths(
     assert payload_inspect["ok"] is False
     assert payload_inspect["error_code"] == "coordination_shadow_not_enabled"
     assert list(outside.iterdir()) == []
+
+
+def test_coordination_shadow_rejects_broken_and_file_parent_ancestors_allows_valid_symlink_parent(
+    tmp_path: Path,
+) -> None:
+    registry, runtime_root, _project = _write_registry(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    broken_link = tmp_path / "broken-parent"
+    broken_link.symlink_to(tmp_path / "missing-target")
+    regular_file = tmp_path / "regular-parent"
+    regular_file.write_text("file\n", encoding="utf-8")
+    valid_target = tmp_path / "valid-target"
+    valid_target.mkdir()
+    valid_link = tmp_path / "valid-parent"
+    valid_link.symlink_to(valid_target)
+
+    for parent, fragment in ((broken_link, "broken symbolic link"), (regular_file, "regular file")):
+        proc_proj, payload_proj = _run_cli(
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime_root),
+            "coordination-shadow",
+            "inspect",
+            "--goal-id",
+            "goal-a",
+            "--project",
+            str(parent / "new-proj"),
+            cwd=outside,
+        )
+        assert proc_proj.returncode == 1
+        assert payload_proj["ok"] is False
+        assert "--project" in payload_proj["error"]
+        assert fragment in payload_proj["error"]
+
+        proc_rt, payload_rt = _run_cli(
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(parent / "new-rt"),
+            "coordination-shadow",
+            "inspect",
+            "--goal-id",
+            "goal-a",
+            cwd=outside,
+        )
+        assert proc_rt.returncode == 1
+        assert payload_rt["ok"] is False
+        assert "--runtime-root" in payload_rt["error"]
+        assert fragment in payload_rt["error"]
+
+    proc_ok, payload_ok = _run_cli(
+        "--registry",
+        str(registry),
+        "--runtime-root",
+        str(valid_link / "new-rt"),
+        "coordination-shadow",
+        "inspect",
+        "--goal-id",
+        "goal-a",
+        "--project",
+        str(valid_link / "new-proj"),
+        cwd=outside,
+    )
+    assert proc_ok.returncode == 1
+    assert payload_ok["ok"] is False
+    assert payload_ok["error_code"] == "coordination_shadow_not_enabled"
+    assert list(outside.iterdir()) == []
