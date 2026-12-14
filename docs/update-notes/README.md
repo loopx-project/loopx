@@ -21,6 +21,28 @@ operator-only state are intentionally excluded.
 | 2026-06-14 to 2026-06-27 | [Read note](2026-06-14-to-2026-06-27.md) | LoopX rename, benchmark workflow hardening, host commands, issue-fix workflow, evented state, task graph, and scheduler reliability. |
 | 2026-05-31 to 2026-06-13 | [Read note](2026-05-31-to-2026-06-13.md) | Public scaffold, local control plane, dashboard surface, quota/heartbeat loop, review packets, and project-agent todo contracts. |
 
+## Python host imports in v2.4.2
+
+If your integration imports an AGY or DSH adapter, update the package prefix
+in Python imports and `python -m` launch commands. Keep the submodule name
+and arguments unchanged.
+
+| Deprecated prefix | Replacement | Submodules |
+| --- | --- | --- |
+| `loopx.agy_goal_mode` | `loopx.hosts.agy` | `host_runtime`, `launchd_watchdog` |
+| `loopx.dsh_goal_mode` | `loopx.hosts.dsh` | `turn_host_adapter`, `host_failure_map` |
+
+For example, replace `python -m loopx.dsh_goal_mode` with
+`python -m loopx.hosts.dsh`. To find remaining uses, run your integration
+tests with `python -W default::DeprecationWarning -m pytest`.
+
+In [v2.4.2](https://github.com/loopx-project/loopx/releases/tag/v2.4.2),
+the old packages warn on import. Use explicit imports from the replacement
+paths because wildcard imports through the old paths can omit names.
+The [wildcard fix](https://github.com/loopx-project/loopx/pull/11208)
+landed after v2.4.2. The [compatibility policy](../architecture/rfcs/monorepo-distribution-split-v0.md#invariants)
+keeps the old paths for at least one minor release after the move.
+
 ## Publication Rules
 
 - Keep each note compact and public-safe.
