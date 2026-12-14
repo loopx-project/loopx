@@ -35,6 +35,73 @@ def register_chat_endpoint_command(
     parser.add_argument("--agent-id", help="Custom Agent id used by the remove action.")
 
 
+def _require_non_empty_text(raw: str, *, flag: str) -> str:
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError(f"{flag} must not be blank")
+    return stripped
+
+
+def _expand_path(raw: str, *, flag: str) -> Path:
+    text = _require_non_empty_text(raw, flag=flag)
+    try:
+        return Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"invalid {flag}: {exc}") from exc
+
+
+def _validate_runtime_root_dir(path: Path) -> Path:
+    if path.is_symlink() and not path.is_dir():
+        raise ValueError(
+            f"runtime_root must be a directory, not a non-directory or broken symlink: {path}"
+        )
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"runtime_root must be a directory, not a file: {path}")
+    for parent in path.parents:
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"runtime_root parent must be a directory: {parent}")
+    return path
+
+
+def _resolve_chat_endpoint_runtime_root(
+    *,
+    registry_path: Path,
+    runtime_root_arg: str | None,
+) -> Path:
+    if runtime_root_arg is not None:
+        expanded = _expand_path(runtime_root_arg, flag="--runtime-root")
+        if expanded.is_symlink() and not expanded.is_dir():
+            raise ValueError(
+                f"--runtime-root must be a directory, not a non-directory or broken symlink: {expanded}"
+            )
+        resolved = resolve_runtime_root(
+            {},
+            str(expanded),
+            registry_path=registry_path,
+        )
+        return _validate_runtime_root_dir(resolved)
+
+    if registry_path.is_symlink() and not registry_path.exists():
+        raise ValueError(f"registry symlink is broken: {registry_path}")
+    registry = load_registry(registry_path) if registry_path.exists() else {}
+    raw_common = registry.get("common_runtime_root")
+    if raw_common is not None:
+        if not isinstance(raw_common, str):
+            raise ValueError("registry common_runtime_root must be a string path")
+        expanded_common = _expand_path(raw_common, flag="registry common_runtime_root")
+        if expanded_common.is_symlink() and not expanded_common.is_dir():
+            raise ValueError(
+                f"registry common_runtime_root must be a directory, not a non-directory or broken symlink: {expanded_common}"
+            )
+        registry = {**registry, "common_runtime_root": str(expanded_common)}
+    resolved = resolve_runtime_root(
+        registry,
+        None,
+        registry_path=registry_path,
+    )
+    return _validate_runtime_root_dir(resolved)
+
+
 def handle_chat_endpoint_command(
     args: argparse.Namespace,
     *,
@@ -42,19 +109,20 @@ def handle_chat_endpoint_command(
     print_payload: PrintPayload,
 ) -> int:
     try:
-        registry = load_registry(registry_path) if registry_path.exists() else {}
-        runtime_root = resolve_runtime_root(
-            registry,
-            args.runtime_root,
+        if args.action != "add" and args.config is not None:
+            raise ValueError("--config is only valid for chat-endpoint add")
+        if args.action != "remove" and args.agent_id is not None:
+            raise ValueError("--agent-id is only valid for chat-endpoint remove")
+        runtime_root = _resolve_chat_endpoint_runtime_root(
             registry_path=registry_path,
+            runtime_root_arg=args.runtime_root,
         )
         endpoints = AgentEndpointRegistry(runtime_root / "chat")
         if args.action == "add":
-            if not args.config:
+            if args.config is None:
                 raise ValueError("--config is required for chat-endpoint add")
-            definition = json.loads(
-                Path(args.config).expanduser().resolve().read_text(encoding="utf-8")
-            )
+            config_path = _expand_path(args.config, flag="--config").resolve()
+            definition = json.loads(config_path.read_text(encoding="utf-8"))
             if not isinstance(definition, dict):
                 raise ValueError("Agent endpoint config must be a JSON object")
             endpoint = endpoints.upsert(definition)
@@ -65,14 +133,15 @@ def handle_chat_endpoint_command(
                 "endpoint": endpoint.public_summary(),
             }
         elif args.action == "remove":
-            if not args.agent_id:
+            if args.agent_id is None:
                 raise ValueError("--agent-id is required for chat-endpoint remove")
-            deleted = endpoints.delete(args.agent_id)
+            agent_id = _require_non_empty_text(args.agent_id, flag="--agent-id")
+            deleted = endpoints.delete(agent_id)
             payload = {
                 "ok": deleted,
                 "schema_version": "loopx_chat_endpoint_binding_v1",
                 "action": "removed" if deleted else "not_found",
-                "agent_id": args.agent_id,
+                "agent_id": agent_id,
             }
         elif args.action == "inspect-steward":
             from ..capabilities.steward_executor import (
