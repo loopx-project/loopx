@@ -573,37 +573,6 @@ rl.on('line', (line) => {
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(result) } });
         out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }); return;
       }
-      const mainDispatchMatch = /(?:^|\n)model-dispatch\s+([^\s]+)\s+([^|]+)\|([^\n]+)/.exec(text.replace(/<loopx-context kind="loop">[\s\S]*?<\/loopx-context>\s*|<loochat-loopx>[\s\S]*?<\/loochat-loopx>\s*/g, ''));
-      if (mainDispatchMatch) {
-        const [, targetAgent, rawTitle, rawObjective] = mainDispatchMatch;
-        const binDir = process.env.LOOPX_WORKBENCH_BIN_DIR ?? process.env.LOOCHAT_BIN_DIR;
-        const cliArgs = [
-          join(binDir || '', 'loopx-context'),
-          'main-dispatch',
-          '--agent', targetAgent.trim(),
-          '--title', rawTitle.trim(),
-          '--message', rawObjective.trim(),
-          '--permission', rawObjective.includes('approve') ? 'ask' : 'auto_edit',
-        ];
-        try {
-          const rawOut = execFileSync(process.execPath, cliArgs, { encoding: 'utf8' });
-          const parsed = JSON.parse(rawOut);
-          const taskId = parsed?.result?.task?.id ?? '';
-          const childThreadId = parsed?.result?.threadId ?? '';
-          update({
-            sessionUpdate: 'agent_message_chunk',
-            content: { type: 'text', text: `dispatched:${taskId}:${childThreadId}` },
-          });
-        } catch (err) {
-          const msgText = (err && (err.stderr || err.message)) ? String(err.stderr || err.message).trim() : 'dispatch_failed';
-          update({
-            sessionUpdate: 'agent_message_chunk',
-            content: { type: 'text', text: `dispatch_error:${msgText}` },
-          });
-        }
-        out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }); return;
-      }
-
       const images = blocks.filter((p) => p.type === 'image');
       if (images.length) {
         update({

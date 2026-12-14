@@ -378,7 +378,7 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
 export async function fetchLoopxStatus(options: { url?: string; token?: string; hostId?: string | null; signal?: AbortSignal } = {}): Promise<LoopxStatus> {
   const headers: Record<string, string> = {};
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
-  const response = await fetch(options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId), { headers, signal: options.signal });
+  const response = await fetch(options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId), { headers, signal: options.signal, priority: 'low' });
   if (response.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
   if (response.status === 401) throw new LoopxStatusError('unavailable', 'the LoopX core rejected the token');
   if (response.status === 502) {

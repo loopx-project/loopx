@@ -7,7 +7,12 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from ..command_invocation import current_loopx_cli_argv, same_context_reader_route, validate_context_reader_route
+from ..command_invocation import (
+    compact_context_reader_route,
+    current_loopx_cli_argv,
+    same_context_reader_route,
+    validate_context_reader_route,
+)
 from ..control_plane.content_digest import BARE_SHA256_PATTERN
 from ..control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
 from ..control_plane.quota.error_codes import QuotaDecisionTransportError
@@ -26,10 +31,12 @@ from ..control_plane.turn_driver.decision_capture import (
     write_initial_context_read_reference,
 )
 from ..control_plane.turn_driver.native_context_profile import (
+    NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES,
     NATIVE_CONTEXT_PAGE_BYTES,
     NATIVE_CONTEXT_PAGE_OUTPUT_BYTES,
     native_context_page_budget,
 )
+from ..control_plane.turn_driver.native_selection_layout import selection_prefix_has_pointers
 from .quota_context_transport import (
     _MIN_CONTEXT_READ_OUTPUT_BYTES as _MIN_CONTEXT_READ_OUTPUT_BYTES,
     _capture_selection_transport_template as _capture_selection_transport_template,
@@ -59,6 +66,9 @@ def _capture_page(path: Path, raw: bytes, digest: str, *, offset: int, size: int
                   compact_reader: bool = False,
                   next_probe: tuple[set[str], str] | None = None) -> dict[str, Any]:
     total = len(raw)
+    # Resolve the launcher once, before fitting candidate UTF-8 prefixes.
+    if reference_file and output_limit is not None and reader_argv and not compact_reader:
+        reader_argv = compact_context_reader_route(reader_argv, bound=False)
 
     def page(text: str) -> dict[str, Any]:
         return _render_capture_page(path, text, digest, offset=offset, total=total,
@@ -459,6 +469,10 @@ def model_context_reference(view: dict[str, Any], *, reader_argv: list[str] | No
         return page_bytes, output_bytes
 
     page_bytes, output_bytes = command_budget(view["command"])
+    if view.get("first_read_reference") and reader_argv:
+        # Use the continuation spelling for commands rendered here. Keep
+        # the immutable machine recipe and forwarded commands intact.
+        reader_argv = compact_context_reader_route(reader_argv, bound=False)
 
     def reference(value: dict[str, Any], *, navigation: bool = False) -> dict[str, str]:
         path = Path(value["path"])
@@ -499,7 +513,7 @@ def model_context_reference(view: dict[str, Any], *, reader_argv: list[str] | No
             result["remaining_read_command"] = view["remaining_read_command"]
     result["instruction"] += (" Reader references keep complete digests locally; the CLI checks them on every page. "
         "A reference or digest grants no authority or freshness.")
-    if len(_native_output_bytes(result)) > min(output_bytes, 7900):
+    if not _native_navigation_fits(result, output_bytes):
         return view  # Preserve usable legacy recovery under a very small ceiling.
     return result
 
@@ -557,7 +571,7 @@ def _native_context_reference(projected: dict[str, Any], reference: dict[str, An
             "recovery.command reads current facts directly without that baseline.")
     # The reference must fit even under an explicit small caller ceiling.
     def fits() -> bool:
-        return len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= min(output_bytes, 7900)
+        return _native_navigation_fits(result, output_bytes)
     if first_read_requested or initial_read_pointers or include_vision_detail:
         overview = result.pop("overview")
         instruction = result["instruction"]
@@ -623,6 +637,14 @@ def _native_output_bytes(value: dict[str, Any]) -> bytes:
     return (json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
 
+def _native_navigation_fits(view: dict[str, Any], output_bytes: int | None) -> bool:
+    """Apply the same caller and navigation limits to the whole response."""
+    limit = 7900
+    if output_bytes is not None:
+        limit = min(limit, output_bytes)
+    return len(_native_output_bytes(view)) <= limit
+
+
 def _native_context_read_bytes(reference: dict[str, Any], raw: bytes, *,
                                page_bytes: int, output_bytes: int,
                                stop_after: int | None = None,
@@ -656,7 +678,12 @@ def _contains_ordinary_opening(content: str, document: dict[str, Any], plan: dic
     rows = plan.get("ordinary_opening_rows")
     if not rows:
         return False
-    prefix, _ = initial_context_selection_bytes(document, plan["plan"]["selections"][:rows])
+    controls = plan["plan"]["selections"][:rows]
+    if content.startswith('{"instruction":'):
+        # The alias table depends on the full pinned selection. Decode only
+        # complete top-level rows from this actual page, never a nested match.
+        return selection_prefix_has_pointers(content, {row["pointer"] for row in controls})
+    prefix, _ = initial_context_selection_bytes(document, controls)
     # The ordinary page can end inside a later row. Compare the complete
     # serialized control rows before the selection document's closing bytes.
     return content.encode("utf-8").startswith(prefix.removesuffix(b"]}\n"))
@@ -692,13 +719,14 @@ def budgeted_ready_opening(navigation: dict[str, Any], plan: dict[str, Any],
         remaining = observed_remaining_read_reference(context_directory, navigation["target"],
             capture, document, observation, plan["remaining"])
     return _bounded_initial_read(navigation, plan, page_bytes=page_bytes, output_bytes=output_bytes,
-        reader_argv=reader_argv, attach_page=False, remaining_reference=remaining, verified_capture=(path, document)) or navigation
+        reader_argv=reader_argv, attach_page=False, remaining_reference=remaining, verified_capture=(path, document),
+        prefix_threshold=NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES if context_directory is not None else None) or navigation
 
 
 def _bounded_initial_read(navigation: dict[str, Any], plan: dict[str, Any], *,
                           page_bytes: int, output_bytes: int, reader_argv: list[str] | None,
                           attach_page: bool = True, remaining_reference: Path | None = None,
-                          ordinary_page: dict[str, Any] | None = None,
+                          prefix_threshold: int | None = None, ordinary_page: dict[str, Any] | None = None,
                           verified_capture: tuple[Path, dict[str, Any]] | None = None,
                           delivery_proof: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """Try the typed opening and keep the remainder pinned to the same capture."""
@@ -720,7 +748,7 @@ def _bounded_initial_read(navigation: dict[str, Any], plan: dict[str, Any], *,
         remaining = remaining_reference
         if remaining is None:
             remaining, _ = write_initial_context_read_reference(path, digest, document, plan["remaining"]["selections"],
-                opening_context_instruction=opening_instruction)
+                opening_context_instruction=opening_instruction, prefix_layout_minimum_bytes=prefix_threshold)
 
         def command(reference: Path) -> str:
             return context_capture_read_command(path, digest, page_bytes=page_bytes,
@@ -739,7 +767,7 @@ def _bounded_initial_read(navigation: dict[str, Any], plan: dict[str, Any], *,
         if not attach_page:
             navigation["first_read_reference"] = str(opening)
             return (navigation if len(_native_output_bytes(page)) <= output_bytes
-                and len(_native_output_bytes(navigation)) <= min(output_bytes, 7900) else None)
+                and _native_navigation_fits(navigation, output_bytes) else None)
         page["read_instruction"] = (
             "EOF ends the opening. Before work, read its content and follow navigation.remaining_read_command "
             "and its next_command cursor through the remaining initial context. Both views pin the same capture. "

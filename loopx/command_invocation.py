@@ -142,6 +142,22 @@ def current_loopx_cli_argv(*, preserve_override: bool = True) -> list[str]:
     return [sys.executable, "-m", "loopx.entrypoint"]
 
 
+def compact_context_reader_route(route: list[str], *, bound: bool) -> list[str]:
+    """Keep the executable once if the next process will recover the same route."""
+    if not route or route[1:] != ["--cli-bin", route[0]] or not os.path.isabs(route[0]):
+        return route
+    implicit = current_loopx_cli_argv(preserve_override=False)
+    if implicit == route:
+        return route[:1]
+    # Only a reference with a stored route can recover the caller's exact
+    # spelling after a same-file match. Ordinary cursors must retain aliases.
+    if bound:
+        launcher = Path(__file__).resolve().parents[1] / "scripts" / "loopx"
+        if same_context_reader_route(implicit, route) or same_context_reader_route([str(launcher)], route):
+            return route[:1]
+    return route
+
+
 def candidate_discovery_argv(goal_id: str) -> list[str]:
     """Bounded non-binding queue read shared by Quota and managed Turns."""
     return ["todo", "list", "--goal-id", goal_id, "--role", "agent", "--status", "open", "--limit", "50"]

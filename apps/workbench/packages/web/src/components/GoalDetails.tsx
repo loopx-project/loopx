@@ -3,6 +3,7 @@ import type { Api, Thread } from '../api';
 import { readGoalSurfaceMode, surfaceModeStorage, writeGoalSurfaceMode } from '../a2ui/goal-surface';
 import { failureLabel, loopxFailureOf, type LoopxGoal } from '../loopx/status';
 import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
+import { isGoalPaused } from '../loopx/goals-page';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
 import { isPlaceholderGoalText } from '../loopx/goal-summary';
 import { statusWord } from '../loopx/launch';
@@ -26,7 +27,7 @@ const GoalSurfaceRenderer = lazy(() => import('./GoalSurfaceRenderer'));
 type GoalDetailTabId = GoalSection | 'controller-profile';
 
 /** High-frequency sections kept directly on the single-row reader navigation bar. */
-const DIRECT_PRIMARY_TABS: readonly GoalDetailTabId[] = ['overview', 'tasks', 'files'];
+const DIRECT_PRIMARY_TABS: readonly GoalDetailTabId[] = ['overview', 'acceptance', 'tasks'];
 
 /** Heavy readers mount only after their section is opened, and stop reading when it closes. */
 function GoalDetailSection({ label, children, initiallyOpen = false, forceOpenSignal = 0 }: { label: string; children: ReactNode; initiallyOpen?: boolean; forceOpenSignal?: number }) {
@@ -96,6 +97,7 @@ function GoalOverviewRead({
   writable = false,
   compactOverview,
   onOpenAcceptance,
+  onAskSteward,
   onOpenTasks,
   onMutated,
   onRefresh,
@@ -106,6 +108,7 @@ function GoalOverviewRead({
   writable?: boolean;
   compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
   onOpenAcceptance?: () => void;
+  onAskSteward?: (draft: string) => void;
   onOpenTasks?: () => void;
   onMutated?: () => void;
   onRefresh?: () => void;
@@ -251,6 +254,7 @@ function GoalOverviewRead({
       <AcceptanceTreeAdaptiveCard
         tree={overviewTree}
         compact
+        onAskSteward={onAskSteward}
         writable={writable}
         busy={gateBusy || treeRunning}
         onRunTree={writable ? () => void handleOverviewRunTree() : undefined}
@@ -289,7 +293,7 @@ function GoalOverviewRead({
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalId, machineAvailable = true, surfaceApi, hostId = null, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview }: {
+export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalId, machineAvailable = true, surfaceApi, hostId = null, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: {
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
@@ -303,6 +307,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
   reportId?: string | null;
   /** Called when the direct reader changes to a hash-addressable GoalSection (user click or auto-focus). */
   onSectionChange?: (section: GoalSection) => void;
+  onAskSteward?: (draft: string) => void;
   onSelectReport?: (todoId: string | null) => void;
   onChanged?: () => void;
   /** Suppress overview lines already shown in a surrounding sidebar header/summary. */
@@ -401,7 +406,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [directReader, goalId, token, registeredAgentsKey, refreshKey, localRefresh, probeRefresh]);
 
-  const goalStopped = goal?.activationState === 'stopped';
+  const goalStopped = Boolean(goal && isGoalPaused(goal));
   // A known roster supports registration even when no executor can launch.
   const canRegister = directReader && !goalStopped && goal?.registeredAgents != null;
 
@@ -428,6 +433,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
         goal={goal}
         writable={Boolean(bound) && goal?.activationState === 'active'}
         compactOverview={compactOverview}
+        onAskSteward={goalStopped ? undefined : onAskSteward}
         onOpenAcceptance={() => {
           setAcceptanceOpenNonce(n => n + 1);
           selectDirectSection('acceptance');
@@ -451,7 +457,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
       body: <GoalControllerProfile key={bound.id} token={token} goalId={goalId} threadId={bound.id} writable={bound.loopx.permission !== 'read_only'} />,
     }] : []),
     { id: 'tasks', label: t('loopx.tabTasks'), open: section === 'tasks', body: (
-      <GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
+      <GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && !goalStopped} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
       <OriginalConversations handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} />
@@ -460,7 +466,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
       <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
     ) },
     { id: 'acceptance', label: t('loopx.accept.title'), open: section === 'acceptance', body: (
-      goal ? <GoalAcceptance token={token} goal={goal} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
+      goal ? <GoalAcceptance token={token} goal={goal} readOnly={!bound} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
     ) },
     { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
       <GoalResearch machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />

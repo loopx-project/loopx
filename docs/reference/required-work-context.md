@@ -212,8 +212,8 @@ Todo `required_write_scopes` are omitted from default quota summaries,
 capability gates, action portfolios, and `selected_todo` projections so initial
 decision context stays compact without truncation pointers. Canonical Todo
 reads (`todo list`) retain the full declared scopes when explicitly inspected.
-The preference source's complete `current` view also stays in the initial read:
-corrections, retirement/expiry and empty replacements retain their provenance,
+The initial read covers the complete `current` preference view, including any
+[verified reuse](#native-preference-reuse) of unchanged items. Corrections, retirement/expiry and empty replacements retain their provenance,
 revision and advisory authority. This captured pre-work view does not replace the
 preference owner's fresh exact-scope read before a later preference-dependent
 external action, and neither delivery nor a preference grants authority.
@@ -436,7 +436,8 @@ activation defaults, saved files, Delta and full-read receipts are unchanged.
 包括较大的 scoped preferences，双方完整选中值均保留。历史和可选格式说明仍在
 同一捕获中按需展开。它是起始选读，不代表已读全部必要来源；依赖具体验收、证据或
 执行/结算契约前仍须完整读取。
-偏好来源的完整 `current` 视图也直接呈现：纠偏、退役/过期和空视图替换均保留
+首读覆盖完整的偏好 `current` 视图，可[复用已核实的不变条目](#native-preference-reuse)。
+纠偏、退役、过期和空视图替换均保留
 原来源、版本及 advisory 权限边界。本次捕获的工作前视图不能替代偏好 owner 要求的
 后续偏好相关外部动作前精确作用域新读；偏好及其交付均不授予权限。
 未知 schema 和过小引用预算保留既有路线；warm delta 的 `command` 仍读取原 wire delta，
@@ -975,6 +976,20 @@ Reuse requires complete observed tool delivery in the same task, session and
 epoch, and a matching digest of the current visible field. A revised field
 appears in full. Losing the observation restores the ordinary initial read.
 A saved delta on its own provides no evidence of model retention.
+
+<a id="native-preference-reuse"></a>
+**Native preference reuse.** A candidate preview leaves work unconfirmed.
+After a complete verified selection, the next guard may reference the exact
+advisory preference items if it binds that same Todo in that Turn. Normal work
+and replan use the same check. The registered source, scope, revision,
+instructions and active nonexpiring items must match. The guard still reads
+the provider and delivers current controls, status and settlement facts.
+Partial delivery, interruption or compaction discards the pending observation.
+
+候选预览不确认任务已读。只有完整核实选读内容后，下一次检查在同一轮绑定了
+同一任务，才可引用未变的偏好条目。普通工作和重规划共用校验，来源、范围、
+版本、指引和有效且无到期时间的条目都须匹配。仍需新读提供方并交付当前控制
+条件、状态和结算信息。缺页、中断或上下文压缩时不能沿用这份预览。
 
 A ready native Turn can use the same observation for an unchanged
 `vision_authoring` body already delivered in this task and epoch. The initial
@@ -1520,15 +1535,19 @@ Admission and accounting retain their registry/runtime route checks.
 The existing page envelope keeps the original `sha256` and adds
 `selected_pointers` and `selection_sha256`. Concatenated `content` is a
 `context_capture_selection_v1` object with `selections: [{pointer, value}]`.
-Large, unsplit native work openings can use `context_capture_selection_v2` when
-its encoding is smaller. Each selection carries a prefix index, the rest of the
-absolute pointer, its value, and any presentation metadata. The observed view
-and its same-capture fallback choose their layouts independently against the
-opening threshold. Each reference pins its own encoding and view digest.
-Explicit selections and list
-reads keep their existing formats. For a reader that cannot open the packed
-reference, use `recovery.command --select` on the original capture from offset
-zero.
+Large pinned native selections for normal work, candidate selection and replan
+can use `context_capture_selection_v2` when its encoding is smaller. This also
+applies to a linked remainder or the ordinary reader when a split cannot fit.
+Keep the assembled content until decoded. Check each document's
+`schema_version` before mapping its rows, including a linked remainder or
+a recovery read. Read v1 rows by `pointer` and `value`. For each v2 row
+`[i, suffix, value, metadata?]`, recover the pointer with
+`pointer_prefixes[i] + suffix` and preserve the optional presentation metadata.
+The observed view and its same-capture fallback choose their layouts
+independently against the opening threshold. Each reference pins its own
+encoding and view digest. Explicit selections and list reads keep their existing
+formats. For a reader that cannot open the packed reference, use
+`recovery.command --select` on the original capture from offset zero.
 Its offsets, total bytes and EOF describe only that derived view. Follow
 `next_command`, which retains both hashes and the exact selection; a nonzero
 offset requires `--selection-sha256`. The reader verifies both hashes, preserves
@@ -1604,7 +1623,13 @@ pointer 从原始摘要绑定的 capture 批量读取详情。提供已有 `--ca
 
 分页保留原始 `sha256`，新增 `selected_pointers` 与 `selection_sha256`。
 拼接 `content` 后得到带 `selections: [{pointer, value}]` 的
-`context_capture_selection_v1`；偏移、总字节数与 EOF 仅描述此派生视图。
+`context_capture_selection_v1`。普通工作、候选选择和重规划的大型原生首读
+在更短时可用 `context_capture_selection_v2`，包括拆分后的剩余内容和无法
+拆分时的原选读。解码完成前保留拼接好的内容，先检查每份文档的
+`schema_version` 再处理各行。首段、剩余内容和同一来源的恢复读取可分别
+采用不同格式。v1 按 `pointer`、`value` 取值。v2 的每行是
+`[i, suffix, value, metadata?]`，用 `pointer_prefixes[i] + suffix` 还原路径，
+保留原值和可选的呈现信息。偏移、总字节数与 EOF 仅描述此派生视图。
 沿 `next_command` 继续，它保留两个摘要及精确路径；非零偏移必须携带
 `--selection-sha256`。读取器校验两者，保留包括大整数在内的原 JSON 值，
 不准入、不结算、不查询实时 Goal。选择模式依赖已有 typed runtime；普通全量

@@ -134,6 +134,17 @@ export interface AcceptanceTreeView {
   turnGuidance?: TurnGuidanceView | null;
 }
 
+/** All Goal views count the same gate verdicts. A receipt is not a Goal completion. */
+export function gateCounts(tree: AcceptanceTreeView) {
+  let passed = 0, failed = 0;
+  for (const gate of tree.gates) {
+    if (gate.verdict === 'passed') passed++;
+    if (gate.verdict === 'failed') failed++;
+  }
+  const total = tree.gates.length;
+  return { total, passed, failed, unverified: total - passed - failed };
+}
+
 export interface Gap { reason: string | null; resolutionHint: string | null; evidenceRequired: string | null; owner: string | null; failedChecks: number }
 export interface Guard { reason: string | null; evidenceRequired: string | null; scope: string | null; todoId: string | null }
 export interface Observation {

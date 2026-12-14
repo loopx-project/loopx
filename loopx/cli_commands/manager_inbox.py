@@ -84,11 +84,18 @@ def _share_item_guidance(result: dict) -> dict:
             text = items[0].get(key)
             if isinstance(text, str) and text and all(item.get(key) == text for item in items[1:]):
                 shared[key] = text
-        advice = items[0].get("receiver_followthrough")
-        if isinstance(advice, dict) and advice:
-            encoded = json.dumps(advice)
-            if all(json.dumps(item.get("receiver_followthrough")) == encoded for item in items[1:]):
-                shared["receiver_followthrough"] = advice
+        # Share a parent only within its sibling page. Preserve JSON types
+        # (including true vs 1), revisions and every child-specific field.
+        parent = items[0].get("parent_request_id")
+        siblings = isinstance(parent, str) and parent and all(item.get("parent_request_id") == parent for item in items)
+        for key in ("receiver_followthrough", "inherited_context"):
+            if key == "inherited_context" and not siblings:
+                continue
+            value = items[0].get(key)
+            if isinstance(value, dict) and value:
+                encoded = json.dumps(value, ensure_ascii=False)
+                if all(json.dumps(item.get(key), ensure_ascii=False) == encoded for item in items[1:]):
+                    shared[key] = value
 
     if shared and "shared_item_guidance" not in result:
         return {

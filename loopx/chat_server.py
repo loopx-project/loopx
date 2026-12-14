@@ -769,15 +769,15 @@ class ChatRequestHandler(
     @effect_runtime_request_scope()
     def _session_snapshot(self, session_id: str) -> None:
         try:
-            selection = parse_chat_history_selection(parse_qs(urlparse(self.path).query, keep_blank_values=True))
             store = self.server.chat_store
+            query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            selection = parse_chat_history_selection(query, store=store, session_id=session_id)
             session = prepare_chat_history_session(store, session_id, selection,
                 recover_turn=self.server.runtime_controller.recover_exited_turn)
             media = self.server.private_media_history
             contexts = getattr(self.server.runtime_controller, "project_contexts", None)
-            bindings = getattr(contexts, "conversation_bindings", None)
             scoped = selection["turn_id"] is not None or selection["report_message_id"] is not None
-            markers = [] if scoped else media.read(store, bindings, session)
+            markers = [] if scoped else media.read(store, getattr(contexts, "conversation_bindings", None), session)
             payload = read_chat_history_selection(
                 self.server.runtime_controller.coordination_runtime_root, store, session_id,
                 registry=self.server.registry_path, selection=selection,

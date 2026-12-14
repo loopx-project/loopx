@@ -14,7 +14,7 @@ registerHooks({
   },
 });
 
-const { StewardConversation } = await import('../src/components/StewardConversation.js');
+const { StewardPage } = await import('../src/components/StewardPage.js');
 const { StewardBoard } = await import('../src/components/StewardBoard.js');
 const { buildStewardBoardModel } = await import('../src/loopx/steward-board.js');
 const {
@@ -175,7 +175,7 @@ test('StewardConversation renders inline cards, separated status dock pills, and
   try {
     await act(async () => {
       renderer = create(
-        createElement(StewardConversation, { token: 'tok', failure: null, api: fakeApi }),
+        createElement(StewardPage, { token: 'tok', failure: null, api: fakeApi }),
         { createNodeMock: () => ({ scrollIntoView() {} }) },
       );
       await tick();
@@ -358,7 +358,7 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
   try {
     await act(async () => {
       renderer = create(
-        createElement(StewardConversation, { token: 'tok', failure: null, api: fakeApi }),
+        createElement(StewardPage, { token: 'tok', failure: null, api: fakeApi }),
         { createNodeMock: () => ({ scrollIntoView() {} }) },
       );
       await tick();
@@ -529,7 +529,7 @@ test('StewardConversation consolidates cross-Goal core_action_proposal cards int
   try {
     await act(async () => {
       renderer = create(
-        createElement(StewardConversation, { token: 'tok', failure: null, api: fakeApi }),
+        createElement(StewardPage, { token: 'tok', failure: null, api: fakeApi }),
         { createNodeMock: () => ({ scrollIntoView() {} }) },
       );
       await tick();
@@ -1693,7 +1693,7 @@ test('escalation_approval works in both StewardConversation and MainConversation
   try {
     await act(async () => {
       convRenderer = create(
-        createElement(StewardConversation, {
+        createElement(StewardPage, {
           token: 'tok',
           failure: null,
           api: fakeApi,
@@ -1737,19 +1737,9 @@ test('escalation_approval works in both StewardConversation and MainConversation
       scopeKey: 'th-goal-main:g-ops',
       surface: { ...surfaceWithEsc, inlineCards: dockCards },
       tasks: [],
-      supervisionStatus: null,
-      globalSupervisionEnabled: true,
-      approvalCards: dockCards,
+      approvalCards: filterMainDockApprovalCards({ ...surfaceWithEsc, inlineCards: dockCards }, 'th-goal-main'),
       approvalThreadIds: new Set<string>(),
       classifiedTasks: [],
-      activeGrantsByTaskId: new Map(),
-      hasAnyLoopGrant: false,
-      standingIntent: null,
-      eligibleTaskCount: 0,
-      loopRecentEvents: [],
-      supervisionUi: { panelOpen: false, busy: false, error: null, receipt: null, autoGrantedCount: 0 },
-      setSupervisionPanelOpen: () => undefined,
-      runSupervision: async () => null,
       reloadNow: () => undefined,
     });
     await act(async () => {
@@ -1769,12 +1759,7 @@ test('escalation_approval works in both StewardConversation and MainConversation
           thread: goalThread,
           goalId: 'g-ops',
           agents: [],
-          threads: [goalThread],
-          goal: undefined,
-          attention: undefined,
-          refreshTick: 0,
           sharedState: makeDockState(),
-          inlineDecision: true,
           onOpenThread: (tid) => dockOpened.push(tid),
           onChanged: () => undefined,
         }),
@@ -1795,12 +1780,7 @@ test('escalation_approval works in both StewardConversation and MainConversation
           thread: goalThread,
           goalId: 'g-ops',
           agents: [],
-          threads: [goalThread],
-          goal: undefined,
-          attention: undefined,
-          refreshTick: 1,
           sharedState: makeDockState(),
-          inlineDecision: true,
           onOpenThread: (tid) => dockOpened.push(tid),
           onChanged: () => undefined,
         }),

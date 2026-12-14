@@ -1501,7 +1501,7 @@ export class ProductLoopsService {
         runnerResult = { error: errMsg(error), testStatus: 'failed' };
       }
 
-      let files: SandboxChanges['files'] = runnerResult.files ?? [];
+      let files: SandboxChanges['files'] | undefined;
       let testReport = runnerResult.testReport ?? '';
       let testStatus = runnerResult.testStatus ?? 'untested';
       let error = runnerResult.error;
@@ -1510,15 +1510,19 @@ export class ProductLoopsService {
         const changes = await this.sandbox.changes(initial.repoPath, key);
         files = changes.files;
       } catch (commitError) {
-        error ??= `Unable to read/commit sandbox changes: ${errMsg(commitError)}`;
+        // A runner's earlier success cannot authorize executing in a lost
+        // checkout or publishing files we could not verify on its branch.
+        error = [error, `Unable to read/commit sandbox changes: ${errMsg(commitError)}`].filter(Boolean).join('\n');
+        testStatus = 'failed';
       }
 
-      if (initial.testCommand?.length) {
+      if (files && initial.testCommand?.length) {
         const test = await this.executeTestCommand(sandbox.root, initial.testCommand);
         testReport = [testReport, test.report].filter(Boolean).join('\n\n');
         if (!test.ok) testStatus = 'failed';
         else testStatus = 'passed';
       }
+      files ??= [];
       if (!files.length && !error) error = 'Sandbox finished with no committed file changes';
       if (testStatus === 'failed' && !error) error = 'Verification failed; no pull request was opened';
       // A runner may report a non-fatal warning; only explicit error with no successful result fails.
