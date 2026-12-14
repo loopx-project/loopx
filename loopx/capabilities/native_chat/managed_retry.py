@@ -639,7 +639,7 @@ def held_choice_ids(
                     if exhausted and execution.get("ok") is False:
                         from .managed_progress import recovered_progress
 
-                        recovery = recovered_progress(store, turn)
+                        recovery = recovered_progress(store, turn, controller=controller)
                     stopped.append(ScheduledTurnCheck(execution, exhausted, proof, recovery))
                 break
     return {

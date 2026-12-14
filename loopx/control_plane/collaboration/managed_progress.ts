@@ -6,37 +6,11 @@ import {settlementIdentity, settlementIdentityFromPlan} from "../effect_program.
 import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
+import {preparedSpend, preparedWriteback, reachedSpend} from "../turn_driver/turn_journal_effect_readback.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 
 function observedTime(value: unknown): Date | null {
   return typeof value === "string" ? parseIsoTimestamp(value) : null;
-}
-
-function preparedWriteback(observation: JsonObject): boolean {
-  const decision = jsonObject(observation.recovery_decision);
-  const recorded = jsonObject(observation.recorded_effects);
-  return observation.journal_status === "in_progress" && observation.journal_consistent === true
-    && decision?.action === "continue" && decision.can_continue === true && decision.reinvoke_host === false
-    && decision.resume_from === "durable_writeback" && decision.reason === "resolve_prepared_effect"
-    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation"])
-    && recorded?.host_invoked === true && recorded.state_written === null
-    && recorded.quota_spent === false && recorded.scheduler_acknowledged === false;
-}
-
-function reachedSpend(observation: JsonObject): boolean {
-  const recorded = jsonObject(observation.recorded_effects);
-  const decision = jsonObject(observation.recovery_decision);
-  return observation.journal_consistent === true && decision?.reinvoke_host === false
-    && decision.resume_from === "quota_spend" && recorded?.host_invoked === true
-    && recorded.state_written === true && recorded.scheduler_acknowledged === false
-    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation", "durable_writeback"]);
-}
-
-function preparedSpend(observation: JsonObject): boolean {
-  const decision = jsonObject(observation.recovery_decision);
-  return observation.journal_status === "in_progress" && reachedSpend(observation)
-    && decision?.action === "continue" && decision.can_continue === true && decision.reason === "resolve_prepared_effect"
-    && jsonObject(observation.recorded_effects)?.quota_spent === null;
 }
 
 function rejectedSpend(failure: JsonObject, original: JsonObject): boolean {
