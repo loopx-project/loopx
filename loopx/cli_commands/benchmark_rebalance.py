@@ -1,16 +1,14 @@
 from __future__ import annotations
 
 import argparse
-import json
-import sys
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 from ..capabilities.benchmark_toolkit import (
     build_benchmark_rebalance_plan_from_inventory,
     render_benchmark_rebalance_plan_markdown,
 )
+from .benchmark_boundary import read_benchmark_json_object
 
 BENCHMARK_REBALANCE_COMMANDS = {"rebalance-plan"}
 PrintPayload = Callable[..., None]
@@ -18,7 +16,7 @@ OutputFormat = Callable[..., str]
 
 
 def register_benchmark_rebalance_commands(
-    benchmark_subparsers: argparse._SubParsersAction,
+    benchmark_subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: Callable[[argparse.ArgumentParser], None],
 ) -> None:
     parser = benchmark_subparsers.add_parser(
@@ -35,9 +33,7 @@ def register_benchmark_rebalance_commands(
 
 
 def _read_inventory(value: str) -> Any:
-    if value == "-":
-        return json.load(sys.stdin)
-    return json.loads(Path(value).expanduser().read_text(encoding="utf-8"))
+    return read_benchmark_json_object(value, "--inventory-json")
 
 
 def handle_benchmark_rebalance_command(
@@ -52,7 +48,7 @@ def handle_benchmark_rebalance_command(
         payload = build_benchmark_rebalance_plan_from_inventory(
             _read_inventory(args.inventory_json)
         )
-    except (OSError, TypeError, ValueError):
+    except (OSError, UnicodeError, TypeError, ValueError):
         args.benchmark_rebalance_parser.error("invalid benchmark rebalance inventory")
     print_payload(payload, output_format(args), render_benchmark_rebalance_plan_markdown)
     return 0

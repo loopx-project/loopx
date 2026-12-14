@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,7 @@ from ...registry import atomic_write_json
 TRAE_BENCHMARK_EVIDENCE_SCHEMA_VERSION = "benchmark_trae_evidence_capture_v0"
 BENCHMARK_MODEL_ROUTE_RECEIPT_SCHEMA_VERSION = "benchmark_model_route_receipt_v0"
 ATIF_SCHEMA_VERSION = "ATIF-v1.7"
+TRAE_MAX_JSONL_BYTES = 64 * 1024 * 1024
 
 
 
@@ -291,19 +294,49 @@ def convert_traex_events_to_atif(events: Iterable[Mapping[str, Any]]) -> dict[st
     }
 
 
-def _read_jsonl(source: Path) -> list[dict[str, Any]]:
+def _expand_traex_path(raw: str | Path, *, field: str) -> Path:
+    text = os.fspath(raw)
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError(f"{field}_empty")
+    try:
+        return Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{field}_unknown_user_home") from exc
+
+
+def _read_jsonl(source: Path, *, max_bytes: int = TRAE_MAX_JSONL_BYTES) -> list[dict[str, Any]]:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(source, flags)
+    try:
+        st = os.fstat(descriptor)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("traex_jsonl_not_regular_file")
+        if st.st_size > max_bytes:
+            raise ValueError("traex_jsonl_too_large")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("traex_jsonl_too_large")
+            chunks.append(chunk)
+    finally:
+        os.close(descriptor)
+    text = b"".join(chunks).decode("utf-8-sig")
     events: list[dict[str, Any]] = []
-    with source.open(encoding="utf-8") as stream:
-        for line_number, line in enumerate(stream, start=1):
-            if not line.strip():
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"traex_jsonl_line_invalid:{line_number}") from exc
-            if not isinstance(event, dict):
-                raise ValueError(f"traex_jsonl_event_invalid:{line_number}")
-            events.append(event)
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"traex_jsonl_line_invalid:{line_number}") from exc
+        if not isinstance(event, dict):
+            raise ValueError(f"traex_jsonl_event_invalid:{line_number}")
+        events.append(event)
     if not events:
         raise ValueError("traex_jsonl_empty")
     return events
@@ -354,15 +387,15 @@ def capture_traex_benchmark_evidence(
 ) -> dict[str, Any]:
     """Write private ATIF plus a public-safe model route receipt."""
 
-    source = Path(source_jsonl).expanduser()
+    source = _expand_traex_path(source_jsonl, field="source_jsonl")
     events = _read_jsonl(source)
     route_source = (
-        Path(route_source_jsonl).expanduser()
+        _expand_traex_path(route_source_jsonl, field="route_source_jsonl")
         if route_source_jsonl is not None
         else source
     )
-    atif = Path(atif_output).expanduser()
-    route_path = Path(route_receipt_output).expanduser()
+    atif = _expand_traex_path(atif_output, field="atif_output")
+    route_path = _expand_traex_path(route_receipt_output, field="route_receipt_output")
     inputs = {source.resolve(), route_source.resolve()}
     outputs = {atif.resolve(), route_path.resolve()}
     if len(outputs) != 2 or inputs & outputs:

@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -21,6 +22,7 @@ from ..capabilities.benchmark_toolkit import (
     BENCHMARK_TREATMENT_CONTINUATION_RECEIPT_SCHEMA_VERSION,
     BILLING_WINDOW_SELECTORS,
     INPUT_ACCOUNTING_MODES,
+    REWARD_CONTRACT_SCHEMA_VERSION,
     TRAE_BENCHMARK_EVIDENCE_SCHEMA_VERSION,
     BenchmarkCostAttributionError,
     BenchmarkEventWindowState,
@@ -66,16 +68,54 @@ _BENCHMARK_COMMANDS = (
 BENCHMARK_TOOLKIT_COMMANDS = set(_BENCHMARK_COMMANDS)
 
 
-def _read_json_object(path_text: str, label: str) -> dict[str, object]:
-    raw = (
-        sys.stdin.read()
-        if path_text == "-"
-        else Path(path_text).expanduser().read_text(encoding="utf-8")
-    )
+_MAX_BENCHMARK_JSON_BYTES = 16 * 1024 * 1024
+
+
+def read_benchmark_json_object(
+    path_text: str,
+    label: str,
+    *,
+    max_bytes: int = _MAX_BENCHMARK_JSON_BYTES,
+) -> dict[str, object]:
+    if not isinstance(path_text, str) or not path_text.strip():
+        raise ValueError(f"{label} must not be empty")
+    if path_text == "-":
+        raw = sys.stdin.read(max_bytes + 1)
+        if len(raw.encode("utf-8")) > max_bytes:
+            raise ValueError(f"{label} exceeds maximum size")
+    else:
+        try:
+            path = Path(path_text).expanduser()
+        except RuntimeError as exc:
+            raise ValueError(f"{label} refers to an unknown user home directory") from exc
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(path, flags)
+        try:
+            st = os.fstat(descriptor)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{label} must be a regular file")
+            if st.st_size > max_bytes:
+                raise ValueError(f"{label} exceeds maximum size")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(descriptor, min(65536, max_bytes - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"{label} exceeds maximum size")
+                chunks.append(chunk)
+        finally:
+            os.close(descriptor)
+        raw = b"".join(chunks).decode("utf-8-sig")
     loaded = json.loads(raw)
     if not isinstance(loaded, dict):
         raise TypeError(f"{label} must contain a JSON object")
     return loaded
+
+
+_read_json_object = read_benchmark_json_object
 
 
 def _render_artifact_filter(payload: dict[str, object]) -> str:
@@ -835,8 +875,16 @@ def handle_benchmark_boundary_command(
 
     if args.benchmark_command == "verify-verifier-reward":
         if args.reward_json == "-":
-            raise ValueError("verify-verifier-reward requires a file path")
-        payload = verify_verifier_reward_file(args.reward_json)
+            payload = {
+                "ok": False,
+                "schema_version": REWARD_CONTRACT_SCHEMA_VERSION,
+                "valid": False,
+                "reason_code": "reward_file_invalid",
+                "entry_count": 0,
+                "invalid_keys": [],
+            }
+        else:
+            payload = verify_verifier_reward_file(args.reward_json)
         print_payload(payload, output_format(args), _render_reward_contract)
         return 1 if args.require_valid and not payload.get("valid") else 0
 
@@ -851,7 +899,7 @@ def handle_benchmark_boundary_command(
                 route_source_jsonl=args.route_source_jsonl,
                 execute=args.execute,
             )
-        except (OSError, UnicodeError, TypeError, ValueError):
+        except (OSError, RuntimeError, UnicodeError, TypeError, ValueError):
             payload = _invalid_traex_evidence_input()
         print_payload(payload, output_format(args), _render_traex_evidence)
         if not payload.get("ok"):
@@ -866,6 +914,18 @@ def handle_benchmark_boundary_command(
         return 0
 
     try:
+        stdin_sources = [
+            path
+            for path in (
+                args.trajectory_json,
+                args.runtime_attestation_json,
+                args.policy_json,
+                args.restricted_access_adjudication_json,
+            )
+            if path == "-"
+        ]
+        if len(stdin_sources) > 1:
+            raise ValueError("multiple stdin streams are not allowed")
         trajectory = _read_json_object(args.trajectory_json, "--trajectory-json")
         attestation = _read_json_object(
             args.runtime_attestation_json,
@@ -873,7 +933,7 @@ def handle_benchmark_boundary_command(
         )
         policy = (
             _read_json_object(args.policy_json, "--policy-json")
-            if args.policy_json
+            if args.policy_json is not None
             else None
         )
         restricted_access_adjudication = (
@@ -881,7 +941,7 @@ def handle_benchmark_boundary_command(
                 args.restricted_access_adjudication_json,
                 "--restricted-access-adjudication-json",
             )
-            if args.restricted_access_adjudication_json
+            if args.restricted_access_adjudication_json is not None
             else None
         )
         sensitive_values: list[str] = []

@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import argparse
-import json
-import sys
 from collections.abc import Callable
-from pathlib import Path
 
 from ..capabilities.benchmark_toolkit.continuation import (
     BENCHMARK_CONTINUATION_DECISION_SCHEMA_VERSION,
     build_benchmark_continuation_decision,
 )
+from .benchmark_boundary import read_benchmark_json_object
 
 BENCHMARK_CONTINUATION_COMMANDS = {"continuation-decision"}
 
@@ -30,15 +28,7 @@ def _render_continuation_decision(payload: dict[str, object]) -> str:
 
 
 def _read_json_object(path_text: str) -> dict[str, object]:
-    raw = (
-        sys.stdin.read()
-        if path_text == "-"
-        else Path(path_text).expanduser().read_text(encoding="utf-8")
-    )
-    value = json.loads(raw)
-    if not isinstance(value, dict):
-        raise TypeError("progress JSON must contain an object")
-    return value
+    return read_benchmark_json_object(path_text, "--progress-json")
 
 
 def _invalid_continuation_decision() -> dict[str, object]:

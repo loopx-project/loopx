@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import stat
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 REWARD_CONTRACT_SCHEMA_VERSION = "verifier_reward_contract_v0"
 REWARD_MAX_ENTRIES = 64
+REWARD_MAX_FILE_BYTES = 1 * 1024 * 1024
 
 
 def _numeric(value: Any) -> bool:
@@ -71,8 +74,37 @@ def verify_verifier_reward_file(path: str | Path) -> dict[str, Any]:
     receipt. Missing or malformed JSON is reduced to a fail-closed reason code.
     """
 
+    raw_text = os.fspath(path)
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return {
+            "ok": False,
+            "schema_version": REWARD_CONTRACT_SCHEMA_VERSION,
+            "valid": False,
+            "reason_code": "reward_file_invalid",
+            "entry_count": 0,
+            "invalid_keys": [],
+        }
     try:
-        payload = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+        expanded = Path(raw_text).expanduser()
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(expanded, flags)
+        try:
+            st = os.fstat(descriptor)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > REWARD_MAX_FILE_BYTES:
+                raise ValueError("reward_file_invalid")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(descriptor, min(65536, REWARD_MAX_FILE_BYTES - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > REWARD_MAX_FILE_BYTES:
+                    raise ValueError("reward_file_invalid")
+                chunks.append(chunk)
+        finally:
+            os.close(descriptor)
+        payload = json.loads(b"".join(chunks).decode("utf-8-sig"))
     except FileNotFoundError:
         return {
             "ok": False,
@@ -82,7 +114,7 @@ def verify_verifier_reward_file(path: str | Path) -> dict[str, Any]:
             "entry_count": 0,
             "invalid_keys": [],
         }
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, RuntimeError, UnicodeDecodeError, ValueError):
         return {
             "ok": False,
             "schema_version": REWARD_CONTRACT_SCHEMA_VERSION,
