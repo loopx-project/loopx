@@ -1341,6 +1341,7 @@ function rowToExtractedRecord(r: StoredTurnRow): ExtractedTurnRecord {
 }
 
 interface RedactedSlice {
+  last: { seq: number; ts: string };
   partial: boolean;
   redactedEntries: WorkerSessionSliceResult['entries'];
   totalChars: number;
@@ -2333,8 +2334,11 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     const fixed = target.maxSeq !== undefined;
     const key = JSON.stringify([target.threadId, turnId, toolTargetId, target.maxSeq,
       fixed ? [last.seq, last.ts] : null]);
-    const prior = this.sliceReads.get(key);
-    if (prior && !('cursor' in prior)) return this.slicePage(target, turnId, opts, prior);
+    const saved = this.sliceReads.get(key);
+    if (saved && !('cursor' in saved) && saved.last.seq === last.seq && saved.last.ts === last.ts) {
+      return this.slicePage(target, turnId, opts, saved);
+    }
+    const prior = saved && 'cursor' in saved ? saved : undefined;
     this.sliceReads.delete(key);
     const reserveSlot = () => {
       if (this.sliceReads.size >= this.maxCandidateTurns) {
@@ -2461,14 +2465,15 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     let partial = false;
     // Retain a bounded prefix. Never promise a page that would require
     // replaying the turn. Individual tools remain separately addressable.
+    const reusable = fixed || isClosed;
     const limit = HARD_SLICE_MAX_CHARS * this.maxCandidateTurns;
     for (const entry of rawEntries) {
       if (!entry) continue;
-      if (fixed && (redactedEntries.length >= this.maxEventsPerSync || totalChars >= limit)) {
+      if (reusable && (redactedEntries.length >= this.maxEventsPerSync || totalChars >= limit)) {
         partial = true;
         break;
       }
-      const safe = redactRetrievalText(entry.text, fixed ? limit - totalChars : undefined);
+      const safe = redactRetrievalText(entry.text, reusable ? limit - totalChars : undefined);
       for (const r of safe.redactions) redactions.add(r);
       redactedEntries.push({ event_kind: entry.event_kind, text: safe.text });
       totalChars += safe.text.length;
@@ -2477,8 +2482,8 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         break;
       }
     }
-    const result = { redactedEntries, totalChars, partial, isClosed, redactions: [...redactions] };
-    if (fixed) {
+    const result = { last, redactedEntries, totalChars, partial, isClosed, redactions: [...redactions] };
+    if (reusable) {
       reserveSlot();
       this.sliceReads.set(key, result);
     }

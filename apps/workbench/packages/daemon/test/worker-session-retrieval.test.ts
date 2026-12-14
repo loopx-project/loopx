@@ -2152,6 +2152,29 @@ test('worker CLI preserves observed exits, verified retries and exact slice wind
       assert.equal(text, whole);
     }
     for (const size of [0, -1]) await assert.rejects(page(size), /must be positive/);
+
+    const counts: number[] = [];
+    const list = h.store.listTurnEvents.bind(h.store);
+    h.store.listTurnEvents = (...args) => {
+      const events = list(...args);
+      counts.push(events.length);
+      return events;
+    };
+    turn('job', { ask: 'build', closed: false });
+    for (let i = 0; i < 1199; i++) h.store.appendEvent('worker-budget', 'job', 'message.delta', { text: 'x' });
+    h.store.appendEvent('worker-budget', 'job', 'turn.done', { stopReason: 'end_turn' });
+    const read = async (offset: number) => (await cli('read-slice', '--event-ref', 'job:turn',
+      '--max-chars', '64', '--offset', String(offset))).context.slice;
+    for (const suffix of ['', 'changed']) {
+      if (suffix) h.store.appendEvent('worker-budget', 'job', 'message.delta', { text: suffix });
+      for (let i = 0; i < 2; i++) assert.equal(await read(0), undefined);
+      for (const offset of [0, 64, 128, 0]) {
+        const part = (await read(offset))!;
+        assert.equal(part.next_offset, offset + 64);
+        assert.equal(part.total_chars, 1204 + suffix.length);
+      }
+    }
+    assert.deepEqual(counts, [600, 600, 1, 600, 600, 2]);
   } finally {
     await h.close();
   }
