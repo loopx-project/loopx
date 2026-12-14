@@ -863,6 +863,34 @@ def _handle_turn_command_scoped(
                 print_payload(payload, output_format(args), _render_loopx_turn_plan_markdown)
                 return 0
 
+            if (
+                getattr(args, "host_hard_token_budget", None) is not None
+                and not getattr(args, "spend_ceiling_guard", False)
+            ):
+                # A per-Turn token budget is only executable through the managed
+                # spend-ceiling gate: without the gate nothing would carry the
+                # bound to the Host, so the request would launch unbounded while
+                # the command line promised a cap. Refuse before any launch.
+                payload.update(
+                    mode="run_once", status="spend_ceiling_unavailable",
+                    execute=bool(args.execute), executed=False,
+                    spend_ceiling={
+                        "error": (
+                            "--host-hard-token-budget requires --spend-ceiling-guard"
+                        ),
+                        "reason_code": "spend_ceiling_guard_required",
+                    },
+                )
+                from ..capabilities.turn_start import attach_turn_start_effects
+
+                attach_turn_start_effects(payload, turn_start_hook_dispatch)
+                project_preparation_effects(payload)
+                print_payload(
+                    payload, output_format(args),
+                    _render_loopx_turn_execution_markdown,
+                )
+                return 1
+
             spend_admission: dict[str, Any] | None = None
             spend_turn_instance_id = ""
             if (

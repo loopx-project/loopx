@@ -258,9 +258,12 @@ def register_turn_commands(
         default=None,
         help=(
             "Per-Turn token cap the chosen generic-cli adapter must enforce. "
-            "LoopX writes it into this Turn's host request and requires the "
-            "adapter to read it back before the result is accepted. Only "
-            "--host generic-cli exposes this bound today."
+            "Requires --spend-ceiling-guard: without the managed gate no "
+            "bound reaches the Host, so the Turn is refused before launch. "
+            "With the gate, LoopX writes the bound into this Turn's host "
+            "request and requires the adapter to read it back before the "
+            "result is accepted. Only --host generic-cli exposes this bound "
+            "today."
         ),
     )
     adapters.add_argument(
