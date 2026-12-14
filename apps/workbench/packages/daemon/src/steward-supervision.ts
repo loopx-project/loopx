@@ -167,6 +167,7 @@ export interface StewardReviewEscalationCard {
   id: string;
   taskId: string;
   threadId: string | null;
+  turnId: string | null;
   title: string;
   reworkCount: number;
   maxReworkRounds: number;
@@ -3019,8 +3020,18 @@ export class StewardSupervisionService {
     if (this.isTaskReviewInactive(taskId)) throw new HttpError(409, 'task_review_inactive');
   }
 
+  /** Check the displayed report before any owner action, including rework budget changes. */
+  assertReviewTurn(taskId: string, expected: unknown): void {
+    const task = this.opts.dispatch.getTask(taskId);
+    if (!task) throw new HttpError(404, 'task_not_found');
+    if (typeof expected !== 'string' || !expected || !task.threadId || task.lastTurnId !== expected ||
+        this.opts.store.latestStartedTurn(task.threadId)?.turnId !== expected) {
+      throw new HttpError(409, 'task_review_inactive');
+    }
+  }
+
   /** Owner-only bulk decisions, isolated per item and never inferred from Worker closeout prose. */
-  async reviewTasksBatch(input: { taskIds: unknown; action: unknown; reason?: unknown }): Promise<StewardBatchReviewResult> {
+  async reviewTasksBatch(input: { expectedLastTurnIds?: unknown; taskIds: unknown; action: unknown; reason?: unknown }): Promise<StewardBatchReviewResult> {
     if (input.action !== 'accept' && input.action !== 'dismiss') throw new HttpError(400, 'invalid_review_action');
     if (!Array.isArray(input.taskIds) || input.taskIds.length === 0 ||
       input.taskIds.some(id => typeof id !== 'string' || !id.trim())) {
@@ -3037,6 +3048,13 @@ export class StewardSupervisionService {
         const task = this.opts.dispatch.getTask(taskId);
         if (!task) throw new HttpError(404, 'task_not_found');
         this.assertTaskReviewActive(taskId);
+        const expected = input.expectedLastTurnIds;
+        if (expected !== undefined) {
+          if (!expected || typeof expected !== 'object' || Array.isArray(expected) || !Object.hasOwn(expected, taskId)) {
+            throw new HttpError(409, 'task_review_inactive');
+          }
+          this.assertReviewTurn(taskId, (expected as Record<string, unknown>)[taskId]);
+        }
         if (task.status !== 'idle' || task.readonly || task.doneWhen.length === 0) {
           throw new HttpError(409, `task_not_reviewable:${task.status}`);
         }
@@ -3205,7 +3223,10 @@ export class StewardSupervisionService {
       const task = this.opts.dispatch.getTask(row.task_id);
       if (!task || task.status === 'completed' || task.status === 'cancelled' || task.supervisionFenced || task.promotedGoalId !== null ||
         this.isTaskReviewInactive(task.id) || (task.threadId && this.opts.dispatch.isThreadFenced(task.threadId))) continue;
+      if (task.threadId && (row.last_reviewed_turn_id !== task.lastTurnId ||
+          this.opts.store.latestStartedTurn(task.threadId)?.turnId !== task.lastTurnId)) continue;
       out.push({
+        turnId: row.last_reviewed_turn_id,
         id: `review_escalated:${task.id}`,
         taskId: task.id,
         threadId: task.threadId,

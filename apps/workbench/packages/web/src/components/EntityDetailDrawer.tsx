@@ -122,7 +122,7 @@ export function EntityDetailDrawer({
   const [taskMissing, setTaskMissing] = useState(false);
 
   // Task verification review evidence (GET /api/steward/tasks/:id/reviews?limit=1)
-  const [reviewRecord, setReviewRecord] = useState<StewardTaskReviewRecord | null>(null);
+  const [loadedReview, setReviewRecord] = useState<StewardTaskReviewRecord | null>(null);
   const [reviewLoading, setReviewLoading] = useState(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
   const [reviewLoaded, setReviewLoaded] = useState(false);
@@ -281,6 +281,9 @@ export function EntityDetailDrawer({
       reviewingTaskIds?.has(target.id) &&
       (task ? task.status === 'idle' : Boolean(matchedSurfaceItem)),
   );
+  const expectedLastTurnId = task ? task.lastTurnId : matchedSurfaceItem?.turnId;
+  const reviewRecord = loadedReview?.taskId === target.id &&
+    (expectedLastTurnId === undefined || loadedReview.turnId === expectedLastTurnId) ? loadedReview : null;
   const shouldLoadReviews = Boolean(
     target.kind === 'task' &&
       !api.demo &&
@@ -317,7 +320,7 @@ export function EntityDetailDrawer({
       alive = false;
       ctrl.abort();
     };
-  }, [api, shouldLoadReviews, target.id, reloadNonce]);
+  }, [api, shouldLoadReviews, target.id, expectedLastTurnId, reloadNonce]);
 
   // Load per-task supervision grant so the collapsed work-details section always shows current truth.
   useEffect(() => {
@@ -607,7 +610,7 @@ export function EntityDetailDrawer({
                   onClick={() =>
                     void runAction(
                       async () => {
-                        await api.stewardReviewTask(effectiveTaskId, { action: 'accept' });
+                        await api.stewardReviewTask(effectiveTaskId, { expectedLastTurnId, action: 'accept' });
                       },
                       t('entity.drawer.reviewAccepted'),
                     )
@@ -624,7 +627,7 @@ export function EntityDetailDrawer({
                   onClick={() =>
                     void runAction(
                       async () => {
-                        await api.stewardReviewTask(effectiveTaskId, { action: 'rework' });
+                        await api.stewardReviewTask(effectiveTaskId, { expectedLastTurnId, action: 'rework' });
                       },
                       t('entity.drawer.reviewReworkRequested'),
                     )

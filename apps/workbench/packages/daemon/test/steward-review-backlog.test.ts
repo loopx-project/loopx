@@ -625,3 +625,56 @@ test('review, worker evidence and scheduled retries all belong to the current ta
     assert.notEqual(surface?.summarySource, 'worker_closeout');
   } finally { await h.cleanup(); }
 });
+
+test('a stale report cannot approve, rework or dismiss the next Turn of the same task', async () => {
+  const h = await harness();
+  try {
+    const task = await h.task();
+    const service = h.ledger.supervision;
+    const route = `/api/steward/tasks/${task.id}/review`;
+    await service.reviewTask(task.id, { verdict: 'rework', forceEscalate: true });
+    const original = (await h.surface()).inlineCards.find(c => c.kind === 'review_escalated' && c.taskId === task.id);
+    assert.ok(original?.kind === 'review_escalated');
+    assert.equal((await h.post({ action: 'rework', expectedLastTurnId: original.turnId }, route)).status, 200);
+    await waitFor(() => h.store.listTurns(task.threadId!).length === 2 && h.store.getThread(task.threadId!)?.status === 'idle');
+    const current = h.store.latestStartedTurn(task.threadId!)!.turnId;
+    assert.notEqual(current, task.lastTurnId);
+    assert.equal(service.getEscalatedReviews().some(c => c.taskId === task.id), false);
+    assert.equal(original.turnId, task.lastTurnId);
+    const pending = (await h.surface()).stewardReviewing.find(c => c.taskId === task.id);
+    assert.equal(pending?.turnId, current);
+    const before = h.row(task.id);
+    for (const body of [{ action: 'accept' }, { action: 'rework' }, { verdict: 'accepted' }, {}]) {
+      assert.equal((await h.post({ ...body, expectedLastTurnId: original.turnId }, route)).status, 409);
+    }
+    assert.deepEqual(h.row(task.id), before);
+    assert.equal(service.listTaskReviews(task.id).length, 2);
+    assert.equal(h.adapter.prompts.length, 2);
+    assert.equal(service.memory.list({ projectRoot: h.cwd }).length, 0);
+    const other = await h.task();
+    const expectedLastTurnIds = { [task.id]: original.turnId, [other.id]: other.lastTurnId };
+    const batch = await h.post({ action: 'accept', taskIds: [task.id, other.id], expectedLastTurnIds });
+    assert.deepEqual(batch.body.updated, [other.id]);
+    assert.deepEqual(batch.body.skipped, [{ taskId: task.id, reason: 'task_review_inactive' }]);
+    const dismiss = await h.post({ action: 'dismiss', taskIds: [task.id], expectedLastTurnIds: {} });
+    assert.deepEqual(dismiss.body.updated, []);
+    assert.deepEqual(h.row(task.id), before);
+    assert.equal((await h.post({ action: 'accept', expectedLastTurnId: current }, route)).status, 200);
+    assert.ok(service.listTaskReviews(task.id).some(r => r.verdict === 'accepted' && r.turnId === current));
+  } finally { await h.cleanup(); }
+});
+
+test('a separate user Turn retires an escalation without assuming ownership of the task', async () => {
+  const h = await harness();
+  try {
+    const task = await h.task();
+    await h.ledger.supervision.reviewTask(task.id, { verdict: 'rework', forceEscalate: true });
+    await h.manager.startTurn(task.threadId!, { text: 'Follow up separately' });
+    await waitFor(() => h.store.getThread(task.threadId!)?.status === 'idle');
+    assert.equal(h.ledger.supervision.getEscalatedReviews().length, 0);
+    const route = `/api/steward/tasks/${task.id}/review`;
+    for (const expectedLastTurnId of [task.lastTurnId, h.store.latestStartedTurn(task.threadId!)!.turnId, null]) {
+      assert.equal((await h.post({ action: 'accept', expectedLastTurnId }, route)).status, 409);
+    }
+  } finally { await h.cleanup(); }
+});
