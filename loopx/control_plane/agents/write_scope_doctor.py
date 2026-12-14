@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
+import shlex
 
 from ..coordination.local_authority import read_canonical_todos_if_promoted
 from ..goals.activation import GoalActivationState, goal_activation_state
@@ -19,6 +20,28 @@ def _goal_has_explicit_empty_write_scope(goal: Mapping[str, object]) -> bool:
         return False
     write_scope = coordination.get("write_scope")
     return isinstance(write_scope, list) and len(write_scope) == 0
+
+
+def _format_remediation_preview_command(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+) -> str:
+    return " ".join(
+        [
+            "loopx",
+            "--registry",
+            shlex.quote(str(registry_path.resolve())),
+            "--runtime-root",
+            shlex.quote(str(runtime_root.resolve())),
+            "configure-goal",
+            "--goal-id",
+            shlex.quote(goal_id),
+            "--write-scope",
+            shlex.quote("<allowed-write-scope>"),
+        ]
+    )
 
 
 def _inspect_open_implement_todos(runtime_root: Path, goal_id: str) -> tuple[int, bool]:
@@ -90,8 +113,10 @@ def build_autonomous_write_scope_doctor_check(
                 {
                     "goal_id": goal_id,
                     "open_implement_todo_count": implement_count,
-                    "remediation_command": (
-                        f"loopx configure-goal --goal-id {goal_id} --write-scope '**' --execute"
+                    "remediation_command": _format_remediation_preview_command(
+                        registry_path=registry_path,
+                        runtime_root=runtime_root,
+                        goal_id=goal_id,
                     ),
                 }
             )

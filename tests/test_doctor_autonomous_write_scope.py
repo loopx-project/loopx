@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shlex
 
 import pytest
 
@@ -68,7 +69,13 @@ def test_doctor_warns_when_empty_write_scope_blocks_open_implement_todos(
     assert check["required"] is False
     assert check["ok"] is False
     assert "goal-ro-block" in str(check["detail"])
-    assert "configure-goal --goal-id goal-ro-block --write-scope '**' --execute" in str(check["detail"])
+    cmd = str(check["affected_goals"][0]["remediation_command"])
+    assert cmd in str(check["detail"])
+    assert "--registry" in cmd
+    assert "--runtime-root" in cmd
+    assert "configure-goal --goal-id goal-ro-block" in cmd
+    assert "--execute" not in cmd
+    assert "'**'" not in cmd
 
     doctor_payload = collect_doctor(
         registry_path=registry_path,
@@ -218,3 +225,82 @@ def test_doctor_write_scope_guard_distinguishes_unreadable_todo_store(
     assert check["ok"] is False
     assert check["unreadable_goal_ids"] == ["goal-unreadable"]
     assert "could not read canonical Todos" in str(check["detail"])
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_doctor_remediation_preview_binds_diagnosed_registry_and_leaves_other_project_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    """Running the suggested preview command from another project cwd must target project A, not project B."""
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    project_a = tmp_path / "project a"
+    project_b = tmp_path / "project b"
+    project_a.mkdir()
+    project_b.mkdir()
+    isolate_sqlite_runtime(project_a, monkeypatch)
+
+    reg_a, rt_a, _ = promoted_create_fixture(
+        project_a,
+        provider=provider,
+        goal_id="shared-goal-id",
+        registered_agents=["worker-a"],
+    )
+    reg_b, rt_b, _ = promoted_create_fixture(
+        project_b,
+        provider=provider,
+        goal_id="shared-goal-id",
+        registered_agents=["worker-b"],
+    )
+
+    doc_a = json.loads(reg_a.read_text(encoding="utf-8"))
+    doc_a["goals"][0]["coordination"]["write_scope"] = []
+    reg_a.write_text(json.dumps(doc_a, indent=2), encoding="utf-8")
+
+    doc_b = json.loads(reg_b.read_text(encoding="utf-8"))
+    doc_b["goals"][0]["coordination"]["write_scope"] = ["docs/**"]
+    reg_b.write_text(json.dumps(doc_b, indent=2), encoding="utf-8")
+    before_b = reg_b.read_text(encoding="utf-8")
+
+    added = _run_cli_json(
+        [
+            "--format", "json",
+            "--registry", str(reg_a),
+            "--runtime-root", str(rt_a),
+            "todo", "add",
+            "--goal-id", "shared-goal-id",
+            "--role", "agent",
+            "--priority", "P0",
+            "--task-class", "advancement_task",
+            "--action-kind", "implement",
+            "--claimed-by", "worker-a",
+            "--operation-id", f"op-cross-project-{provider}",
+            "--text", "Implement fix in project A",
+        ]
+    )
+    assert added["ok"] is True
+
+    monkeypatch.chdir(project_b)
+    monkeypatch.setenv("LOOPX_REGISTRY", str(reg_b))
+    monkeypatch.setenv("LOOPX_RUNTIME_ROOT", str(rt_b))
+
+    doctor_payload = collect_doctor(
+        registry_path=reg_a,
+        runtime_root_override=str(rt_a),
+    )
+    matching = [c for c in doctor_payload["checks"] if c.get("id") == "autonomous_write_scope_guard"]
+    assert len(matching) == 1
+    check = matching[0]
+    assert check["ok"] is False
+    remediation = str(check["affected_goals"][0]["remediation_command"])
+    assert "--execute" not in remediation
+
+    tokens = shlex.split(remediation)
+    assert tokens[0] == "loopx"
+    preview_argv = ["--format", "json", *tokens[1:]]
+    preview = _run_cli_json(preview_argv)
+    assert preview["ok"] is True
+    assert preview["dry_run"] is True
+    assert preview["execute"] is False
+    assert Path(str(preview["registry"])).resolve() == reg_a.resolve()
+    assert reg_b.read_text(encoding="utf-8") == before_b
+    assert json.loads(reg_a.read_text(encoding="utf-8"))["goals"][0]["coordination"]["write_scope"] == []
