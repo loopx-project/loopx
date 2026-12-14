@@ -44,6 +44,7 @@ from ..capabilities.native_chat.model_settings import (
     session_model_settings_pending,
 )
 from ..capabilities.native_chat.rollover_history import rollover_history
+from ..capabilities.native_chat.turn_release import guard_control, guard_submission, session_owner
 from ..capabilities.native_chat.steward_managed_mode import (
     prepare_managed_session_route,
     require_managed_agent_session,
@@ -564,6 +565,7 @@ class ChatSessionLifecycleMixin:
             )
         raise ValueError(f"unknown Agent endpoint: {agent_id}")
 
+    @guard_submission
     def open_session(
         self,
         *,
@@ -874,6 +876,21 @@ class ChatSessionLifecycleMixin:
             return self._ensure_adapter_locked(session, work_dir=work_dir, objective=objective)
 
     def _ensure_adapter_locked(
+        self,
+        session: dict[str, Any],
+        *,
+        work_dir: Path,
+        objective: str,
+        interrupted_turn_id: str | None = None,
+        accepted_turn_id: str | None = None,
+        goal_commit: ManagedSessionGoalCommit | None = None,
+    ) -> ChatRuntimeAdapter:
+        with session_owner(self, str(session["session_id"])):
+            return self._prepare_owned_adapter(
+                session, work_dir=work_dir, objective=objective, interrupted_turn_id=interrupted_turn_id,
+                accepted_turn_id=accepted_turn_id, goal_commit=goal_commit)
+
+    def _prepare_owned_adapter(
         self,
         session: dict[str, Any],
         *,
@@ -1371,6 +1388,8 @@ class ChatSessionLifecycleMixin:
                 adapter.close_session()
             return True
 
+    @guard_submission
+    @guard_control
     def resume_session(self, *, session_id: str, work_dir: Path, objective: str) -> dict[str, Any]:
         goal_commit = managed_session_goal_commit(
             store=self.store, registry_path=self.registry_path, session_id=session_id,
