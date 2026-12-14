@@ -127,6 +127,12 @@ with warnings.catch_warnings(record=True) as seen:
     from loopx.chat_server import serve_chat
     from loopx.chat import server
     from loopx import chat_server
+    legacy, current = {}, {}
+    exec("from loopx.chat_server import *", {}, legacy)
+    exec("from loopx.chat.server import *", {}, current)
+    assert legacy.keys() == current.keys()
+    assert legacy["ChatHTTPServer"] is server.ChatHTTPServer
+    assert all(legacy[name] is value for name, value in current.items())
     assert serve_chat is server.serve_chat
     assert importlib.reload(chat_server).serve_chat is serve_chat
     assert pickle.loads(b"cloopx.chat_server\\nChatRequestHandler\\n.") is server.ChatRequestHandler

@@ -7,6 +7,8 @@ import warnings
 from .chat import server as _server
 from .chat.server import serve_chat as serve_chat
 
+__all__ = [name for name in vars(_server) if not name.startswith("_")]
+
 
 if not globals().get("_deprecation_warning_emitted", False):
     warnings.warn(
