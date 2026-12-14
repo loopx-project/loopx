@@ -211,9 +211,19 @@ export async function readManagedDirectory(
   return { rows, instance, history: result.history };
 }
 
+/** Registry metadata supplies names and local scope only, never access or execution state. */
+export async function managedSidebarGoals(token: string, signal: AbortSignal) {
+  const index = await get('/api/loopx/status.json?view=workspace-directory', token, signal, null, 'low');
+  if (index.schema_version !== 'loopx_workspace_directory_v1' || !Array.isArray(index.goals)) return [];
+  return index.goals.flatMap(goal => object(goal) && goal.registry_member === true && !('source_access' in goal)
+    && goal.activation_state === 'active' && typeof goal.id === 'string' && goal.id.trim()
+    && typeof goal.display_name === 'string'
+    ? [{ goalId: goal.id, title: goal.display_name, registeredAgents: undefined }] : []);
+}
+
 /** A general list is a hint only. The registered directory owns membership and incarnation. */
 export async function managedSidebarSessions(
-  goalId: string, members: readonly string[], bound: ReadonlySet<string>, token: string, signal: AbortSignal,
+  goalId: string, members: readonly string[] | undefined, bound: ReadonlySet<string>, token: string, signal: AbortSignal,
 ): Promise<OriginalConversation[]> {
   const index = await get(`${base}?${new URLSearchParams({ goal_id: goalId })}`, token, signal, null, 'low');
   if (index.schema_version !== 'loopx_chat_session_list_v1' || !Array.isArray(index.sessions)) {
@@ -221,7 +231,8 @@ export async function managedSidebarSessions(
   }
   const candidates = new Map<string, Set<string>>();
   for (const item of index.sessions) {
-    if (!object(item) || typeof item.managed_agent_id !== 'string' || !members.includes(item.managed_agent_id)
+    if (!object(item) || typeof item.managed_agent_id !== 'string' || !item.managed_agent_id.trim()
+        || (members && !members.includes(item.managed_agent_id))
         || typeof item.session_id !== 'string' || !item.session_id || bound.has(item.session_id)
         || item.goal_id !== goalId || item.session_mode !== 'managed_runtime' || item.status === 'closed') continue;
     const ids = candidates.get(item.managed_agent_id) ?? new Set<string>();
@@ -231,7 +242,9 @@ export async function managedSidebarSessions(
   const rows: OriginalConversation[] = [];
   for (const [agentId, ids] of candidates) {
     signal.throwIfAborted();
-    const current = await originalConversations(goalId, agentId, token, signal, null);
+    // A removed member may still have history in the general index.
+    const current = await originalConversations(goalId, agentId, token, signal, null).catch(() => []);
+    signal.throwIfAborted();
     for (const row of current) if (ids.delete(row.sessionId)) rows.push(row);
   }
   return rows;

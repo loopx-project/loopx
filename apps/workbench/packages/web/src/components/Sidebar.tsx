@@ -6,7 +6,7 @@ import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../a
 import { deriveGoalDispatchedAgents, filterSidebarDispatchedEntries, representedHostTurn, type DispatchedAgentEntry } from '../loopx/goal-dispatch-activity';
 import type { ManagerDelegation } from '../loopx/manager';
 import { dispatchLabel } from './GoalDispatchedAgentsStrip';
-import type { OriginalConversation } from '../loopx/original-conversations';
+import type { SidebarOriginal } from '../loopx/use-managed-sidebar';
 import type { LoopxGoal } from '../loopx/status';
 import { countSidebarNeedsYou } from '../loopx/goals-page';
 import type { AgentMarkInfo } from '../thread-cache';
@@ -86,9 +86,9 @@ interface Props {
   coreDirectory?: {
     active?: boolean;
     selectedGoalId?: string | null;
-    originals?: ReadonlyMap<string, readonly OriginalConversation[]>;
+    originals?: ReadonlyMap<string, readonly SidebarOriginal[]>;
     selectedOriginal?: string;
-    openOriginal?: (row: OriginalConversation) => void;
+    openOriginal?: (row: SidebarOriginal) => void;
     goals: readonly (Pick<LoopxGoal, 'goalId' | 'title' | 'activationState' | 'registeredAgents' | 'hostTurns' | 'subagentActivity' | 'hostWorkerObservations'> & { status?: string | null })[];
     delegationsByGoal?: ReadonlyMap<string, readonly ManagerDelegation[]>;
     hostSubagentsByGoal?: ReadonlyMap<string, readonly DispatchedAgentEntry[]>;
@@ -950,7 +950,7 @@ export function Sidebar({
       } : undefined, inDone)}
     </Fragment>
   );
-  const visibleOriginals = new Map<string, readonly OriginalConversation[]>();
+  const visibleOriginals = new Map<string, readonly SidebarOriginal[]>();
   directory?.originals?.forEach((rows, goalId) => {
     const shown = query ? rows.filter(row => [row.agentId, row.executorId, row.modelId, goalId]
       .some(value => value?.toLowerCase().includes(query.toLowerCase()))) : rows;
@@ -959,7 +959,7 @@ export function Sidebar({
   const goalGroups = byGoal ? groupLoopsByGoal(
     mergedModel?.groups.flatMap(group => group.items)
       ?? activityModel?.groups.flatMap(group => group.threads.map(thread => ({ thread, hostId }))) ?? [],
-    directory?.goals, new Set(visibleOriginals.keys()),
+    directory?.goals, new Map([...visibleOriginals].map(([id, rows]) => [id, rows[0]?.goalTitle ?? ''])),
   ) : [];
   const selectedGroup = directory?.selectedOriginal && goalGroups.find(group => visibleOriginals.get(group.goalId)
     ?.some(row => row.sessionId === directory.selectedOriginal))?.key || selectedId && goalGroups.find(group => group.hostId === hostId && group.items.some(({ thread }) =>
@@ -973,7 +973,7 @@ export function Sidebar({
 
   const goalsById = new Map(directory?.goals.map(goal => [goal.goalId, goal]));
   const goalSections = goalGroups.map(group => {
-    const originals = group.available ? visibleOriginals.get(group.goalId) ?? [] : [];
+    const originals = group.hasOriginals ? visibleOriginals.get(group.goalId) ?? [] : [];
     const groupThreads = group.items.map(item => item.thread);
     const dispatchSummary = !mergedModel && directory ? deriveGoalDispatchedAgents({
       goalId: group.goalId, goal: group.available ? goalsById.get(group.goalId) : null, agents, localThreads: groupThreads,

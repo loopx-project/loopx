@@ -601,6 +601,9 @@ test('loop groups coalesce typed bindings across workspaces but never across hos
   assert.notEqual(groups[0]?.title, groups[1]?.title);
   const live = groupLoopsByGoal([loop('a', 'one'), loop('e', 'one', null, true)], [{ goalId: 'one', title: 'Current' }]);
   assert.deepEqual(live.map(g => [g.available, g.title]), [[true, 'Current'], [false, 'Example']]);
+  const early = groupLoopsByGoal([loop('a', 'one'), loop('d', 'one', 'other'), loop('e', 'one', null, true)],
+    [], new Map([['one', 'Drafts']]));
+  assert.deepEqual(early.map(g => [g.hasOriginals, g.available]), [[true, false], [false, false], [false, false]]);
 });
 
 test('loop groups disambiguate cleaned titles without editing the suffix or appending a repeated id', () => {
