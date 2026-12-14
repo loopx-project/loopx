@@ -4,8 +4,7 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 
-from ..history import load_registry
-from ..paths import resolve_runtime_root
+from ..paths import effective_runtime_root
 from ..state_backup import (
     build_state_backup_plan,
     execute_state_backup_plan,
@@ -113,7 +112,7 @@ def handle_backup_state_command(
             Path(args.runtime_root).expanduser() if args.runtime_root else None
         )
         if runtime_root is None and registry_path.exists():
-            runtime_root = resolve_runtime_root(load_registry(registry_path))
+            runtime_root = effective_runtime_root(registry_path, None)
         payload = build_state_backup_plan(
             project=Path(args.project).expanduser(),
             runtime_root=runtime_root,

@@ -773,13 +773,13 @@ def build_upgrade_plan(
     goal_ids: list[str] | tuple[str, ...] | None = None,
 ) -> Payload:
     registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(registry, runtime_root_override)
+    runtime_root = resolve_runtime_root(registry, runtime_root_override, registry_path=registry_path)
     if not registry_path.exists():
         fallback = global_registry_path(runtime_root or select_default_runtime_root())
         if fallback.exists():
             registry_path = fallback
             registry = load_registry(registry_path)
-            runtime_root = resolve_runtime_root(registry, runtime_root_override)
+            runtime_root = resolve_runtime_root(registry, runtime_root_override, registry_path=registry_path)
 
     selected_modes = tuple(modes or DEFAULT_UPGRADE_MODES)
     selected_goal_ids = set(goal_ids or [])

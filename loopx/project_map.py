@@ -475,7 +475,7 @@ def read_only_project_map_run(
     safe_goal_id = validate_goal_id_path_segment(goal_id)
     validate_public_safe_text("classification", classification)
     registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(registry, runtime_root_override)
+    runtime_root = resolve_runtime_root(registry, runtime_root_override, registry_path=registry_path)
     projection_route, compact_projection_route = prepare_material_projection_route(
         registry_path=registry_path,
         goal_id=safe_goal_id,
