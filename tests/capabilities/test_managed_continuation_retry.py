@@ -417,3 +417,14 @@ def test_cold_codex_writer_wait_preserves_first_operation_and_rechecks_quota(tmp
     assert service.submit.call_args.args[0] == sid
     assert service.submit.call_args.kwargs["_automatic"]
     assert "retry" not in service.submit.call_args.kwargs["operation_id"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX writer contention probe")
+def test_cold_writer_skips_open_without_nonblocking_support(tmp_path, monkeypatch):
+    thread = str(UUID(int=1))
+    (tmp_path / "thread-writer-locks").mkdir()
+    row = {"adapter_kind": "codex_app_server", "upstream_thread_id": thread, "codex_home": str(tmp_path)}
+    monkeypatch.delattr(os, "O_NONBLOCK", raising=False)
+    with monkeypatch.context() as probe:
+        probe.setattr(os, "open", Mock(side_effect=AssertionError("a blocking open could hang on a FIFO")))
+        assert not continuation.cold_writer_busy(SimpleNamespace(), row)
