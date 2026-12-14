@@ -647,7 +647,7 @@ function HostsList({
                       </button>
                     </form>
                   )}
-                  {sshDiagnostic && (
+                  {sshDiagnostic && !visibleDiscoveredSsh.includes(sshDiagnostic.alias) && (
                     sshDiagnostic.remediationCommand ? (
                       <div className="host-ssh-remediate" role="alert">
                         <p className="host-ssh-remediate-title">{t('hosts.sshRemediateTitle')}</p>

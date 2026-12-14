@@ -77,6 +77,11 @@ export class HostRegistry {
   private readonly entries = new Map<string, HostEntry>();
   private readonly relays = new Map<string, RelayLink>();
   private readonly tunnels = new Map<string, SshReverseTunnelSupervisor>();
+  private readonly pendingAliases = new Set<string>();
+  private readonly pendingIds = new Set<string>();
+  private readonly pendingPorts = new Set<number>();
+  private readonly pendingTunnels = new Set<SshReverseTunnelSupervisor>();
+  private disposed = false;
   readonly relay = new RelayServer(() => this.relays.values());
   private readonly file: string | null;
   private readonly hubPort: number | null;
@@ -156,6 +161,9 @@ export class HostRegistry {
    * Hub-supervised SSH reverse tunnel (`-R`), after verifying remote prerequisites.
    */
   async addSsh(input: { alias?: unknown; label?: unknown }): Promise<HostInfo> {
+    if (this.disposed) {
+      throw new HttpError(503, 'host registry is shutting down');
+    }
     const alias = typeof input?.alias === 'string' ? input.alias.trim() : '';
     if (!isSafeSshAlias(alias)) throw new HttpError(400, 'a valid SSH host alias is required');
     if (!this.sshAliases().includes(alias)) {
@@ -164,65 +172,101 @@ export class HostRegistry {
     if (!this.hubPort) {
       throw new HttpError(503, 'SSH-bridged relay is unavailable because the hub port is not configured');
     }
+    if (this.pendingAliases.has(alias)) {
+      throw new HttpError(409, `SSH host ${alias} is already being added`);
+    }
     for (const existing of this.entries.values()) {
       if (existing.ssh?.alias === alias) {
         throw new HttpError(409, `SSH host ${alias} is already added`);
       }
     }
 
-    const probe = await probeRemoteSshHost(alias, this.sshDeps);
-    if (!probe.ok) {
-      throw new HttpError(422, probe.error || `SSH host ${alias} is not ready`, {
-        code: probe.code ?? 'ssh_failed',
-        alias,
-        ...(probe.remediationCommand ? { remediationCommand: probe.remediationCommand } : {}),
-        ...(probe.details ? { details: probe.details } : {}),
-      });
-    }
-
     const rawLabel = typeof input?.label === 'string' ? input.label.trim().slice(0, 60) : '';
     const label = rawLabel || alias;
+    // Reserve alias, id, and remote port synchronously before any await so
+    // concurrent SSH or manual joins can never collide on the same key or port.
+    this.pendingAliases.add(alias);
     const id = this.freeId(label);
-    const remotePort = this.freeRemotePort();
-    const { token, hash } = newJoinToken(id);
-    const entry: HostEntry = { id, label, tokenHash: hash, ssh: { alias, remotePort } };
-    const relay = new RelayLink(id, hash);
-    const tunnel = new SshReverseTunnelSupervisor(alias, remotePort, this.hubPort, this.sshDeps);
+    this.pendingIds.add(id);
+    let remotePort: number | null = null;
+    let tunnel: SshReverseTunnelSupervisor | null = null;
 
-    tunnel.start();
     try {
-      await tunnel.waitUntilReady();
-    } catch (err) {
-      tunnel.stop();
-      const tunnelErr = err as Error & { sshCode?: SshTunnelFailure };
-      throw new HttpError(502, tunnelErr.message, {
-        code: tunnelErr.sshCode ?? 'ssh_failed',
-        alias,
-      });
-    }
+      const probe = await probeRemoteSshHost(alias, this.sshDeps);
+      if (this.disposed) {
+        throw new HttpError(503, 'host registry is shutting down');
+      }
+      if (!probe.ok) {
+        throw new HttpError(422, probe.error || `SSH host ${alias} is not ready`, {
+          code: probe.code ?? 'ssh_failed',
+          alias,
+          ...(probe.remediationCommand ? { remediationCommand: probe.remediationCommand } : {}),
+          ...(probe.details ? { details: probe.details } : {}),
+        });
+      }
 
-    // Register before starting the remote Workbench so its first relay connect is accepted immediately.
-    this.entries.set(id, entry);
-    this.relays.set(id, relay);
-    this.tunnels.set(id, tunnel);
-    try {
-      await bootstrapRemoteWorkbenchOverSsh({ alias, remotePort, joinToken: token }, this.sshDeps);
-    } catch (err) {
-      this.entries.delete(id);
-      relay.stop();
-      this.relays.delete(id);
-      tunnel.stop();
-      this.tunnels.delete(id);
-      const bootErr = err as Error & { sshCode?: SshProbeFailure; remediationCommand?: string };
-      throw new HttpError(422, bootErr.message, {
-        code: bootErr.sshCode ?? 'ssh_failed',
-        alias,
-        ...(bootErr.remediationCommand ? { remediationCommand: bootErr.remediationCommand } : {}),
-      });
-    }
+      remotePort = this.freeRemotePort();
+      this.pendingPorts.add(remotePort);
+      const { token, hash } = newJoinToken(id);
+      const entry: HostEntry = { id, label, tokenHash: hash, ssh: { alias, remotePort } };
+      const relay = new RelayLink(id, hash);
+      tunnel = new SshReverseTunnelSupervisor(alias, remotePort, this.hubPort, this.sshDeps);
+      this.pendingTunnels.add(tunnel);
 
-    this.save();
-    return this.info(entry);
+      tunnel.start();
+      try {
+        await tunnel.waitUntilReady();
+      } catch (err) {
+        tunnel.stop();
+        const tunnelErr = err as Error & { sshCode?: SshTunnelFailure };
+        throw new HttpError(502, tunnelErr.message, {
+          code: tunnelErr.sshCode ?? 'ssh_failed',
+          alias,
+        });
+      }
+
+      if (this.disposed) {
+        tunnel.stop();
+        throw new HttpError(503, 'host registry is shutting down');
+      }
+
+      // Register before starting the remote Workbench so its first relay connect is accepted immediately.
+      this.entries.set(id, entry);
+      this.relays.set(id, relay);
+      this.tunnels.set(id, tunnel);
+      this.pendingTunnels.delete(tunnel);
+      try {
+        await bootstrapRemoteWorkbenchOverSsh({ alias, remotePort, joinToken: token }, this.sshDeps);
+      } catch (err) {
+        if (this.entries.get(id) === entry) this.entries.delete(id);
+        if (this.relays.get(id) === relay) this.relays.delete(id);
+        if (this.tunnels.get(id) === tunnel) this.tunnels.delete(id);
+        relay.stop();
+        tunnel.stop();
+        const bootErr = err as Error & { sshCode?: SshProbeFailure; remediationCommand?: string };
+        throw new HttpError(422, bootErr.message, {
+          code: bootErr.sshCode ?? 'ssh_failed',
+          alias,
+          ...(bootErr.remediationCommand ? { remediationCommand: bootErr.remediationCommand } : {}),
+        });
+      }
+
+      if (this.disposed || this.entries.get(id) !== entry) {
+        if (this.relays.get(id) === relay) this.relays.delete(id);
+        if (this.tunnels.get(id) === tunnel) this.tunnels.delete(id);
+        relay.stop();
+        tunnel.stop();
+        throw new HttpError(503, 'host registration was cancelled before completion');
+      }
+
+      this.save();
+      return this.info(entry);
+    } finally {
+      this.pendingAliases.delete(alias);
+      this.pendingIds.delete(id);
+      if (remotePort !== null) this.pendingPorts.delete(remotePort);
+      if (tunnel !== null) this.pendingTunnels.delete(tunnel);
+    }
   }
 
   remove(id: string): void {
@@ -310,8 +354,11 @@ export class HostRegistry {
   }
 
   dispose(): void {
+    this.disposed = true;
     for (const relay of this.relays.values()) relay.stop();
     for (const tunnel of this.tunnels.values()) tunnel.stop();
+    for (const tunnel of this.pendingTunnels) tunnel.stop();
+    this.pendingTunnels.clear();
   }
 
   private info(entry: HostEntry): HostInfo {
@@ -348,7 +395,7 @@ export class HostRegistry {
   }
 
   private freeRemotePort(): number {
-    const used = new Set<number>();
+    const used = new Set<number>(this.pendingPorts);
     for (const entry of this.entries.values()) {
       if (entry.ssh) used.add(entry.ssh.remotePort);
     }
@@ -362,7 +409,7 @@ export class HostRegistry {
     const raw = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'host';
     const slug = raw === 'ssh' ? 'ssh-host' : raw;
     let id = slug;
-    for (let n = 2; this.entries.has(id); n++) id = `${slug}-${n}`;
+    for (let n = 2; this.entries.has(id) || this.pendingIds.has(id); n++) id = `${slug}-${n}`;
     return id;
   }
 

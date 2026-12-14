@@ -244,6 +244,8 @@ export function isSupportedNode(raw: string): boolean {
   return true;
 }
 
+const SSH_COMMAND_ENV = { ...process.env, LC_ALL: 'C' };
+
 export async function defaultRunSshCommand(
   command: string,
   args: string[],
@@ -251,7 +253,7 @@ export async function defaultRunSshCommand(
 ): Promise<SshCommandResult> {
   if (opts.input !== undefined) {
     return await new Promise<SshCommandResult>((resolve, reject) => {
-      const child = nodeSpawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = nodeSpawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'], env: SSH_COMMAND_ENV });
       let stdout = '';
       let stderr = '';
       let settled = false;
@@ -286,6 +288,7 @@ export async function defaultRunSshCommand(
   try {
     const res = await execFileAsync(command, args, {
       encoding: 'utf8',
+      env: SSH_COMMAND_ENV,
       timeout: opts.timeoutMs ?? 20_000,
       maxBuffer: 1024 * 1024,
     });
@@ -702,7 +705,7 @@ export class SshReverseTunnelSupervisor {
 
     let child: ChildProcess;
     try {
-      child = this.spawnFn('ssh', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      child = this.spawnFn('ssh', args, { stdio: ['ignore', 'ignore', 'pipe'], env: SSH_COMMAND_ENV });
     } catch (err) {
       const error = err as NodeJS.ErrnoException;
       const code: SshTunnelFailure = error.code === 'ENOENT' ? 'no_ssh' : 'ssh_failed';

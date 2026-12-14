@@ -397,3 +397,109 @@ test('HTTP /api/hosts/ssh/* endpoints expose aliases, return 422 remediation, an
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('concurrent SSH joins with identical labels allocate distinct IDs/ports, persist both, and stop both tunnels on teardown', async () => {
+  const { createHttpServer } = await import('../src/http.js');
+  const root = mkdtempSync(join(tmpdir(), 'loopx-ssh-concurrent-'));
+  const config = makeSshConfig(root);
+  const hostsFile = join(root, 'hosts.json');
+  const children: FakeSshChild[] = [];
+  const remotePorts: string[] = [];
+
+  const hosts = new HostRegistry({
+    file: hostsFile,
+    hubPort: 8796,
+    ssh: {
+      sshConfigPath: config,
+      tunnelReadyGraceMs: 100,
+      spawn: ((_cmd: string, args: string[]) => {
+        const rIdx = args.indexOf('-R');
+        if (rIdx >= 0 && args[rIdx + 1]) remotePorts.push(args[rIdx + 1]);
+        const child = new FakeSshChild();
+        children.push(child);
+        return child as unknown as ChildProcess;
+      }) as typeof import('node:child_process').spawn,
+      runCommand: async (_cmd: string, _args: string[], opts?: { input?: string }): Promise<SshCommandResult> => {
+        if (opts?.input !== undefined) {
+          return { code: 0, stdout: '{"ok":true,"state":"running"}\n', stderr: '' };
+        }
+        return {
+          code: 0,
+          stdout: 'LOOPX_BIN=/home/user/.local/bin/loopx\nNODE_VERSION=v24.23.0\nWORKBENCH_DIR=/opt/workbench\n',
+          stderr: '',
+        };
+      },
+    },
+  });
+
+  const server = createHttpServer({
+    manager: {} as any,
+    registry: {} as any,
+    terminals: {} as any,
+    hosts,
+    token: 'test-secret',
+    webDir: null,
+    version: 'test',
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const base = `http://127.0.0.1:${addr.port}`;
+  const headers = { Authorization: 'Bearer test-secret', 'Content-Type': 'application/json' };
+
+  try {
+    const [res1, res2, dupAliasRes] = await Promise.all([
+      fetch(`${base}/api/hosts/ssh`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ alias: 'devbox', label: 'Build Box' }),
+      }),
+      fetch(`${base}/api/hosts/ssh`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ alias: 'gpu-box', label: 'Build Box' }),
+      }),
+      fetch(`${base}/api/hosts/ssh`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ alias: 'devbox', label: 'Duplicate Alias' }),
+      }),
+    ]);
+
+    assert.equal(res1.status, 201);
+    assert.equal(res2.status, 201);
+    assert.equal(dupAliasRes.status, 409);
+
+    const h1 = await res1.json() as { id: string; sshAlias: string };
+    const h2 = await res2.json() as { id: string; sshAlias: string };
+    assert.deepEqual([h1.id, h2.id].sort(), ['build-box', 'build-box-2']);
+    assert.equal(new Set(remotePorts).size, 2);
+
+    // Manual add with the same label also allocates the next unused ID.
+    const manualRes = await fetch(`${base}/api/hosts`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ label: 'Build Box' }),
+    });
+    assert.equal(manualRes.status, 201);
+    const manual = await manualRes.json() as { id: string };
+    assert.equal(manual.id, 'build-box-3');
+
+    const listed = await (await fetch(`${base}/api/hosts`, { headers })).json() as Array<{ id: string }>;
+    assert.equal(listed.length, 3);
+
+    const saved = JSON.parse(readFileSync(hostsFile, 'utf8')) as { hosts: Array<{ id: string }> };
+    assert.equal(saved.hosts.length, 3);
+    assert.deepEqual(saved.hosts.map((h) => h.id).sort(), ['build-box', 'build-box-2', 'build-box-3']);
+
+    // Removing both SSH machines and disposing stops every spawned tunnel.
+    assert.equal((await fetch(`${base}/api/hosts/${h1.id}`, { method: 'DELETE', headers })).status, 204);
+    assert.equal((await fetch(`${base}/api/hosts/${h2.id}`, { method: 'DELETE', headers })).status, 204);
+    hosts.dispose();
+    assert.equal(children.length, 2);
+    assert.deepEqual(children.map((c) => c.killed), [true, true]);
+  } finally {
+    server.close();
+    hosts.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
