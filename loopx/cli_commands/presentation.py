@@ -21,6 +21,13 @@ AddFormat = Callable[[argparse.ArgumentParser], None]
 
 def _render_markdown(payload: dict[str, object]) -> str:
     lines = ["# LoopX Static Presentation", ""]
+    if payload.get("ok") is False:
+        lines.append("- **ok**: `False`")
+        if "mode" in payload:
+            lines.append(f"- **mode**: `{payload['mode']}`")
+        if payload.get("error"):
+            lines.append(f"- **error**: {payload['error']}")
+        return "\n".join(lines) + "\n"
     for key in (
         "mode",
         "dry_run",
@@ -162,6 +169,19 @@ def register_presentation_commands(
     )
 
 
+def _require_non_empty_path(raw: str, *, flag: str) -> Path:
+    stripped = raw.strip()
+    if not stripped:
+        raise StaticSiteContractError(f"{flag} must not be blank")
+    return Path(stripped).expanduser()
+
+
+def _optional_non_empty_path(raw: str | None, *, flag: str) -> Path | None:
+    if raw is None:
+        return None
+    return _require_non_empty_path(raw, flag=flag)
+
+
 def handle_presentation_command(
     args: argparse.Namespace,
     *,
@@ -172,15 +192,18 @@ def handle_presentation_command(
         return None
     try:
         if args.presentation_command == "package":
+            base_url = args.base_url
+            if base_url is not None and not base_url.strip():
+                raise StaticSiteContractError("--base-url must not be blank")
             payload = package_static_site(
-                site_dir=Path(args.site_dir),
-                output_dir=Path(args.output_dir),
-                state_dir=Path(args.state_dir) if args.state_dir else None,
+                site_dir=_require_non_empty_path(args.site_dir, flag="--site-dir"),
+                output_dir=_require_non_empty_path(args.output_dir, flag="--output-dir"),
+                state_dir=_optional_non_empty_path(args.state_dir, flag="--state-dir"),
                 site_id=args.site_id,
                 entry_path=args.entry_path,
                 revision=args.revision,
                 publisher_kind=args.publisher,
-                base_url=args.base_url,
+                base_url=base_url,
                 desktop_visual_check=args.desktop_visual_check,
                 mobile_visual_check=args.mobile_visual_check,
                 link_check=args.link_check,
@@ -188,15 +211,15 @@ def handle_presentation_command(
             )
         elif args.presentation_command == "rollback":
             payload = rollback_static_site(
-                output_dir=Path(args.output_dir),
-                state_dir=Path(args.state_dir) if args.state_dir else None,
+                output_dir=_require_non_empty_path(args.output_dir, flag="--output-dir"),
+                state_dir=_optional_non_empty_path(args.state_dir, flag="--state-dir"),
                 revision=args.revision,
                 execute=args.execute,
             )
         elif args.presentation_command == "verify-readback":
             payload = verify_static_site_readback(
-                output_dir=Path(args.output_dir),
-                state_dir=Path(args.state_dir) if args.state_dir else None,
+                output_dir=_require_non_empty_path(args.output_dir, flag="--output-dir"),
+                state_dir=_optional_non_empty_path(args.state_dir, flag="--state-dir"),
                 receipt_url=args.receipt_url,
                 retries=args.retries,
                 retry_delay_seconds=args.retry_delay_seconds,
@@ -206,7 +229,7 @@ def handle_presentation_command(
             raise StaticSiteContractError(
                 f"unknown presentation command: {args.presentation_command}"
             )
-    except StaticSiteContractError as exc:
+    except (StaticSiteContractError, OSError) as exc:
         payload = {
             "ok": False,
             "mode": args.presentation_command,

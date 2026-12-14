@@ -3,6 +3,7 @@ from __future__ import annotations
 import codecs
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -410,6 +411,30 @@ def _default_state_dir(output_dir: Path) -> Path:
     return output_dir.parent / f".{output_dir.name}.loopx-state"
 
 
+def _validate_directory_target(path: Path, *, label: str) -> Path:
+    expanded = path.expanduser()
+    if expanded.is_symlink() and not expanded.is_dir():
+        raise StaticSiteContractError(
+            f"{label} must be a directory, not a non-directory or broken symlink: {expanded}"
+        )
+    resolved = expanded.resolve()
+    if resolved.exists() and not resolved.is_dir():
+        raise StaticSiteContractError(
+            f"{label} must be a directory, not a file: {resolved}"
+        )
+    for parent in resolved.parents:
+        if parent.exists() and not parent.is_dir():
+            raise StaticSiteContractError(
+                f"{label} parent must be a directory: {parent}"
+            )
+    return resolved
+
+
+def _resolve_state_dir(output_dir: Path, state_dir: Path | None) -> Path:
+    target = state_dir if state_dir is not None else _default_state_dir(output_dir)
+    return _validate_directory_target(target, label="state_dir")
+
+
 def _replace_output(output_dir: Path, build: Callable[[Path], None]) -> None:
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     backup = output_dir.parent / f".{output_dir.name}.loopx-backup"
@@ -452,18 +477,24 @@ def package_static_site(
     execute: bool = False,
 ) -> dict[str, object]:
     site_dir = site_dir.expanduser().resolve()
-    output_dir = output_dir.expanduser().resolve()
+    output_dir = _validate_directory_target(
+        output_dir,
+        label="output_dir",
+    )
     if _paths_overlap(site_dir, output_dir):
         raise StaticSiteContractError(
             "site_dir and output_dir must be independent directories"
         )
+    state_path = _resolve_state_dir(output_dir, state_dir)
 
     site_id = _validate_identifier(site_id, label="site_id")
     entry_path = _validate_entry_path(entry_path)
     files = _collect_site_files(site_dir, entry_path=entry_path)
     semantic_digest = _semantic_digest(files)
+    if revision is not None and not str(revision).strip():
+        raise StaticSiteContractError("revision must not be blank")
     requested_revision = _validate_identifier(
-        revision or semantic_digest.removeprefix("sha256:")[:16],
+        revision if revision is not None else semantic_digest.removeprefix("sha256:")[:16],
         label="revision",
     )
     validation = _validation_receipt(
@@ -546,11 +577,6 @@ def package_static_site(
         and existing_revision == revision_metadata
         and _read_json(output_dir / RECEIPT_FILE) == deploy_receipt
     )
-    state_path = (
-        state_dir.expanduser().resolve()
-        if state_dir
-        else _default_state_dir(output_dir)
-    )
 
     if execute and write_required:
 
@@ -617,7 +643,11 @@ def rollback_static_site(
     state_dir: Path | None = None,
     execute: bool = False,
 ) -> dict[str, object]:
-    output_dir = output_dir.expanduser().resolve()
+    output_dir = _validate_directory_target(
+        output_dir,
+        label="output_dir",
+    )
+    state_path = _resolve_state_dir(output_dir, state_dir)
     manifest = _read_json(output_dir / MANIFEST_FILE)
     if not manifest or manifest.get("schema_version") != STATIC_SITE_MANIFEST_VERSION:
         raise StaticSiteContractError(
@@ -626,8 +656,10 @@ def rollback_static_site(
     current_revision = _validate_identifier(
         str(manifest.get("active_revision") or ""), label="active_revision"
     )
+    if revision is not None and not str(revision).strip():
+        raise StaticSiteContractError("rollback revision must not be blank")
     target_revision = _validate_identifier(
-        revision or str(manifest.get("previous_revision") or ""),
+        revision if revision is not None else str(manifest.get("previous_revision") or ""),
         label="rollback revision",
     )
     if target_revision == current_revision:
@@ -698,11 +730,6 @@ def rollback_static_site(
         manifest != new_manifest
         or _read_json(output_dir / RECEIPT_FILE) != deploy_receipt
     )
-    state_path = (
-        state_dir.expanduser().resolve()
-        if state_dir
-        else _default_state_dir(output_dir)
-    )
 
     if execute and write_required:
 
@@ -757,7 +784,11 @@ def verify_static_site_readback(
     execute: bool = False,
     opener: Callable[..., Any] = urlopen,
 ) -> dict[str, object]:
-    output_dir = output_dir.expanduser().resolve()
+    output_dir = _validate_directory_target(
+        output_dir,
+        label="output_dir",
+    )
+    state_path = _resolve_state_dir(output_dir, state_dir)
     expected = _read_json(output_dir / RECEIPT_FILE)
     manifest = _read_json(output_dir / MANIFEST_FILE)
     if not expected or not manifest:
@@ -766,12 +797,18 @@ def verify_static_site_readback(
         )
     if retries < 1 or retries > 10:
         raise StaticSiteContractError("retries must be between 1 and 10")
-    if retry_delay_seconds < 0 or retry_delay_seconds > 30:
+    if (
+        not math.isfinite(retry_delay_seconds)
+        or retry_delay_seconds < 0
+        or retry_delay_seconds > 30
+    ):
         raise StaticSiteContractError("retry_delay_seconds must be between 0 and 30")
 
     publisher = (
         manifest.get("publisher") if isinstance(manifest.get("publisher"), dict) else {}
     )
+    if receipt_url is not None and not str(receipt_url).strip():
+        raise StaticSiteContractError("receipt_url must not be blank")
     target_url = str(receipt_url or "").strip()
     if not target_url:
         latest_url = str(publisher.get("latest_url") or "")
@@ -813,11 +850,6 @@ def verify_static_site_readback(
             f"remote receipt readback failed after {attempts} attempt(s): {last_error}"
         )
 
-    state_path = (
-        state_dir.expanduser().resolve()
-        if state_dir
-        else _default_state_dir(output_dir)
-    )
     if execute:
         _append_state_event(
             state_path,
