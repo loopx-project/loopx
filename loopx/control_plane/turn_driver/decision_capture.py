@@ -647,7 +647,7 @@ def capture_context_recovery(
 
 
 def capture_progressive_context(
-    payload: PayloadView, *, directory: Path, surface: str = "quota_packet",
+    payload: PayloadView, *, directory: Path, surface: str = "quota_packet", scope: PayloadView | None = None,
     selection_command_args_template: str | None = None, captured_decision: Mapping[str, str] | None = None,
     replan_reader_argv: list[str] | None = None, max_page_output_bytes: int | None = None,
     include_initial_read_plan: bool = False, initial_read: bool = False,
@@ -668,7 +668,7 @@ def capture_progressive_context(
         ("captured_decision", dict(captured_decision) if captured_decision is not None else None),
         ("replan_reader_argv", replan_reader_argv),
     ) if v is not None}
-    transaction = prepare_progressive_context(payload, surface=surface, source_reference={
+    transaction = prepare_progressive_context(payload, surface=surface, scope=scope, source_reference={
         "path": source["path"], "sha256": source["sha256"], "source_path": source["path"],
         "command_template": f"{source['command']} --select '<pointer>'", **optional,
     }, include_initial_read_plan=include_initial_read_plan, initial_read=initial_read,

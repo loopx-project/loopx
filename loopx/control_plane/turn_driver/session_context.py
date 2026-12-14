@@ -29,6 +29,7 @@ def prepare_session_file_context(
     payload: dict[str, Any], *, root: Path, host: str, session_scope: str,
     native_session: str, identity: Mapping[str, Any], surface: str, capture_id: str,
     continuity_generation: str | None = None, max_page_output_bytes: int | None = None,
+    progressive_enabled: bool = True,
     prune_root: Callable[[Path], None] | None = None,
 ) -> tuple[NativeContextPreparation, Path]:
     """Use quota's private cursor and immutable recovery for an identified host session."""
@@ -43,7 +44,7 @@ def prepare_session_file_context(
     prepared = prepare_codex_context(payload, directory=cursor, capture_directory=offer,
         goal_id=identity["goal_id"], agent_id=identity["agent_id"], surface=surface,
         capture_id=capture_id, captured_file_session=native_session, continuity_generation=continuity_generation,
-        progressive_enabled=surface != "managed_model_input",
+        progressive_enabled=progressive_enabled and surface != "managed_model_input",
         include_initial_read_plan=False, max_page_output_bytes=max_page_output_bytes)
     return prepared, offer
 
@@ -65,6 +66,7 @@ def managed_session_inbox_delivery(
     view: dict, output_bytes: int, *, root: Path, host: str, native_session: str, session_id: str,
     identity: Mapping[str, Any], policy: Mapping[str, Any], capture_id: str, epoch: str,
     goal_instance_id: str | None, prune_root: Callable[[Path], None] | None = None,
+    progressive_enabled: bool = True, delta_enabled: bool = True,
 ) -> tuple[dict, dict | None] | None:
     """Offer an exact Inbox comparison and its current recovery from a single host read."""
     from ..quota.error_codes import QuotaDecisionTransportError
@@ -75,11 +77,25 @@ def managed_session_inbox_delivery(
         return None
     # Keep both immutable files and the mutable cursor separate from model inputs.
     scope = json.dumps(["managed_inbox", session_id, native_session, goal_instance_id])
-    generation = sha256(json.dumps([epoch, policy], sort_keys=True).encode()).hexdigest()
+    generation = sha256(json.dumps([epoch, policy, progressive_enabled], sort_keys=True).encode()).hexdigest()
     try:
+        if not delta_enabled:
+            if not progressive_enabled:
+                return None
+            from .decision_capture import capture_progressive_context
+
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if prune_root is not None:
+                prune_root(root)
+            _, reference, _ = capture_progressive_context(
+                view, directory=Path(mkdtemp(prefix="context-", dir=root)), surface="managed_inbox",
+                scope={key: identity[key] for key in ("goal_id", "agent_id")},
+                max_page_output_bytes=output_bytes)
+            return reference, None
         prepared, _ = prepare_session_file_context(view, root=root, host=host,
             native_session=native_session, session_scope=scope, identity=identity, surface="managed_inbox",
             capture_id=capture_id, continuity_generation=generation, max_page_output_bytes=output_bytes,
+            progressive_enabled=progressive_enabled,
             prune_root=prune_root)
         if not prepared.published_natively:
             return None

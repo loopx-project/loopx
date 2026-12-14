@@ -1103,7 +1103,7 @@ function managedInboxPlan(context: JsonObject, scope: JsonObject, identity: Retu
       return section && !section.unavailable_count && section.scan_complete !== false && (!section.has_more || section.next_cursor);
     });
   if (!pages.every(page => complete(jsonObject(page)))) return plan;
-  const inspect = (value: unknown, parent: Path, peer: boolean) => {
+  const inspect = (value: unknown, parent: Path, peer: boolean, shared?: unknown) => {
     const row = jsonObject(value), brief = jsonObject(row?.brief);
     if (!row || typeof row.request_id !== "string" || !BARE_SHA256_PATTERN.test(row.request_id)
         || brief?.schema_version !== "collaboration_brief_v0"
@@ -1123,7 +1123,10 @@ function managedInboxPlan(context: JsonObject, scope: JsonObject, identity: Retu
       if (row.read_token !== undefined) hold(["read_token"]);
       instructions.push({path: [...parent, "purpose"], value: brief.purpose});
     } else {
-      const follow = jsonObject(row.receiver_followthrough);
+      // The Markdown reader may factor identical guidance out of sibling rows.
+      // Never combine conflicting answers or use guidance from a different page.
+      if (shared !== undefined && row.receiver_followthrough !== undefined) return;
+      const follow = jsonObject(shared === undefined ? row.receiver_followthrough : shared);
       if (!known(row, ["schema_version", "request_id", "goal_id", "agent_id", "message", "brief", "inbox_state",
         "recorded_decision", "receiver_decision_recorded", "receiver_followthrough", "remaining_work", "instruction",
         "next_action", "delivered_at", "latest_result_key", "parent_request_id", "followup_key", "inherited_context",
@@ -1146,7 +1149,8 @@ function managedInboxPlan(context: JsonObject, scope: JsonObject, identity: Retu
   pages.forEach((page, index) => {
     const base: Path = paged ? ["pages", index] : [];
     const current = page as JsonObject;
-    (current.items as unknown[]).forEach((item, i) => inspect(item, [...base, "items", i], false));
+    const follow = jsonObject(current.shared_item_guidance)?.receiver_followthrough;
+    (current.items as unknown[]).forEach((item, i) => inspect(item, [...base, "items", i], false, follow));
     const peers = jsonObject(current.peer_returns)?.items;
     if (Array.isArray(peers)) peers.forEach((item, i) => inspect(item, [...base, "peer_returns", "items", i], true));
   });

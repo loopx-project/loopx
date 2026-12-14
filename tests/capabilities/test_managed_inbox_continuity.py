@@ -166,6 +166,52 @@ def test_required_inbox_and_work_prompt_resume_independently(steward, tmp_path, 
         assert any(item["request_id"] == rid and item["recorded_decision"] is None for item in view["items"])
 
 
+@pytest.mark.parametrize("provider,version,mode,delta", [
+    ("file", 1, "off", "auto"), ("sqlite", 1, "off", "auto"),
+    ("file", 1, "on", "off"), ("sqlite", 0, "off", "auto"), ("file", 1, "off", "off"),
+])
+def test_machine_preferences_select_inbox_presentation_and_comparison_independently(
+    steward, tmp_path, monkeypatch, provider, version, mode, delta,
+):
+    from test_native_steward_turn_host import cli
+
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    service, session, actor, todo, _, capture = managed_fixture(
+        steward, tmp_path, monkeypatch, provider=provider, validator=False,
+        candidate={"result_kind": "wait", "classification": "observation",
+                   "summary": "Recorded one observation.", "next_action": "Continue observing."})
+    runtime = steward[1]
+    _deliver(runtime, actor)
+    goal, agent = actor["goal_id"], actor["agent_id"]
+    for index in range(2):
+        record = request(runtime.coordination_runtime_root, runtime.registry_path, goal, "peer", agent,
+                         f"inspect-{index}", _large_inbox()["pages"][0]["items"][0]["brief"])
+        cli(runtime, "manager-inbox", "acknowledge", "--goal-id", goal, "--agent-id", agent,
+            "--request-id", record["request_id"], "--decision", "adopt", "--reason", "Check the evidence.")
+    cfg = tmp_path / "preferences.json"
+    cfg.write_text(json.dumps({"schema_version": f"context_delivery_machine_defaults_v{version}",
+                               "mode": mode, "delta_delivery": delta}))
+    options = ["--namespace", "context_delivery", "--config-json", str(cfg)]
+    plan = cli(runtime, "machine-config", "preview", *options)
+    cli(runtime, "machine-config", "apply", *options, "--expected-plan-revision", plan["plan_revision"], "--execute")
+
+    offset = capture.stat().st_size
+    for operation in ("first", "second"):
+        turn, created = service.submit(session["session_id"], agent_id=agent, operation_id=operation, todo_id=todo)
+        assert created and finish(runtime, turn)["response"]["native_loopx"]["effects"]["host_invoked"]
+    calls = map(json.loads, capture.read_bytes()[offset:].splitlines())
+    first, second = [_document(row["params"]["input"][0]["text"])[0] for row in calls if row["method"] == "turn/start"]
+    assert ("context_details" in first) == (mode == "on")
+    assert (second.get("mode") == "delta") == (version == 1 and delta == "auto")
+    if second.get("mode") != "delta":
+        assert ("context_details" in second) == (mode == "on")
+    for row in first["items"]:
+        if row.get("recorded_decision") == "adopt":
+            assert ("message" in row) == (mode == "off")
+        else:
+            assert row["brief"]["purpose"] == "Check the retained artifact"
+
+
 def _large_inbox(note="Original source", generation=1):
     brief = {"schema_version": "collaboration_brief_v0", "purpose": "Check the receipt",
              "context": "Compare against the previous receipt. " * 100,
@@ -239,6 +285,21 @@ def test_large_delta_never_replaces_either_current_inbox_file(tmp_path):
     assert opening["pages"][0]["items"][0]["remaining_work"] == current["pages"][0]["items"][0]["remaining_work"]
     again, _ = _render(tmp_path, "another", current)
     assert again["base"]["sha256"] == recovery["sha256"]
+
+
+def test_shared_guidance_applies_to_siblings_only(tmp_path):
+    first = _large_inbox()["pages"][0]
+    row, = first["items"]
+    first["items"].append({**row, "request_id": "d" * 64})
+    second = {"ok": True, "items": [{k: v for k, v in row.items() if k != "receiver_followthrough"}]}
+    view, _ = _render(tmp_path, "one", {"pages": [first, second]})
+    page, other = view["pages"]
+    assert page["shared_item_guidance"]["receiver_followthrough"] == row["receiver_followthrough"]
+    assert all("message" not in item for item in page["items"])
+    assert other == second
+    details = view["context_details"]
+    _, _, full = _read(details["command_template"], details["sha256"])
+    assert full["pages"][0]["items"][1]["message"] == row["message"]
 
 
 def test_initial_and_uncertain_requests_keep_complete_source_on_each_page(tmp_path):

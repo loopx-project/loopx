@@ -805,11 +805,22 @@ def execute_steward_turn(
                 epoch=adapter.context_generation,
                 prune_root=maybe_prune_for_capture_location,
             )
-            if managed_policy is not None:
+            from ..machine_configuration.context_delivery import read_context_delivery_defaults
+
+            try:
+                preferences, _ = read_context_delivery_defaults(host.controller.coordination_runtime_root)
+            except (OSError, ValueError):
+                # A missing preference has a registered default. A broken one
+                # must still permit the original full read.
+                preferences = {}
+            progressive = preferences.get("mode") == "on"
+            compare = preferences.get("delta_delivery") == "auto"
+            if managed_policy is not None and compare:
                 deliver_model_input = managed_session_model_delivery(**delivery_scope, remote_sandbox=remote_only_ma)
-            if local_inbox and not remote_only_ma:
+            if local_inbox and not remote_only_ma and (progressive or compare):
                 prepare_inbox = partial(managed_session_inbox_delivery, **delivery_scope,
-                                        goal_instance_id=actor.get("goal_instance_id"))
+                                        goal_instance_id=actor.get("goal_instance_id"),
+                                        progressive_enabled=progressive, delta_enabled=compare)
         prompt = build_steward_turn_prompt(
             host,
             actor=actor,
