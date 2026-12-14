@@ -265,7 +265,7 @@ class ManagedInbox:
 def managed_inbox_read(
     *, actor: Mapping[str, object], authority: Mapping[str, object],
     registry_path: Path, runtime_root: Path, workspace: Path, receiver: ManagedInbox | None = None,
-    work_turn_key: object = None, prepare_context: InboxDelivery | None = None,
+    bulk_context_reader: bool = False, work_turn_key: object = None, prepare_context: InboxDelivery | None = None,
 ) -> str:
     if not _requires_attention_read(authority):
         return ""
@@ -299,7 +299,7 @@ def managed_inbox_read(
     history = "previously_read" in view[0]
     payload = view[0] if len(view) == 1 else {"pages": view}
     body, delivered = _read_markdown(payload, runtime_root=runtime_root, cursors_followed=True,
-                                     max_inline_output_bytes=NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES,
+                                     bulk_context_reader=bulk_context_reader, max_inline_output_bytes=NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES,
                                      prepare_context=None if history else prepare_context)
     if not delivered:
         raise ValueError("the managed Inbox capture is unavailable")
