@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from functools import partial
 import json
 from pathlib import Path
 from typing import Protocol, cast
@@ -783,21 +784,32 @@ def execute_steward_turn(
                     allow_local_capture_reader=False,
                 )
             )
+        local_inbox = managed_native and isinstance(adapter, CodexAppServerAdapter) and not adapter.uses_oar_backend
+        # A read-only review can separate two work Turns on the same thread.
+        # Bind its Inbox to the actual review policy, never the last task grant.
+        delivery_policy = observation_policy() if local_inbox and dispatch_governance else managed_policy
         deliver_model_input = None
-        if (managed_turn and managed_policy is not None and isinstance(original_thread, str) and original_thread
+        prepare_inbox = None
+        if (managed_turn and delivery_policy is not None and isinstance(original_thread, str) and original_thread
                 and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter))):
             from ...cli_commands.context_delivery_session_retention import maybe_prune_for_capture_location
-            from ...control_plane.turn_driver.session_context import managed_session_model_delivery
+            from ...control_plane.turn_driver.session_context import (
+                managed_session_inbox_delivery, managed_session_model_delivery,
+            )
 
-            deliver_model_input = managed_session_model_delivery(
+            delivery_scope = dict(
                 root=runtime_root / "context-delivery", host=str(request["host"]),
                 native_session=original_thread, session_id=session_id,
-                identity=as_mapping(authority["_work_identity"]), policy=managed_policy,
+                identity=as_mapping(authority["_work_identity"]), policy=delivery_policy,
                 capture_id=str(native_request["turn_key"]),
                 epoch=adapter.context_generation,
                 prune_root=maybe_prune_for_capture_location,
-                remote_sandbox=remote_only_ma,
             )
+            if managed_policy is not None:
+                deliver_model_input = managed_session_model_delivery(**delivery_scope, remote_sandbox=remote_only_ma)
+            if local_inbox and not remote_only_ma:
+                prepare_inbox = partial(managed_session_inbox_delivery, **delivery_scope,
+                                        goal_instance_id=actor.get("goal_instance_id"))
         prompt = build_steward_turn_prompt(
             host,
             actor=actor,
@@ -815,13 +827,14 @@ def execute_steward_turn(
             remote_only_sandbox=remote_only_ma,
         )
         receiver = None
-        if managed_native and isinstance(adapter, CodexAppServerAdapter) and not adapter.uses_oar_backend:
+        if local_inbox:
             receiver = ManagedInbox()
 
             try:
                 prompt += managed_inbox_read(actor=actor, authority=authority, registry_path=registry_path,
                                              runtime_root=runtime_root, workspace=Path(str(admitted["workspace_path"])),
-                                             receiver=receiver, work_turn_key=(native_request.get("turn_key")
+                                             prepare_context=prepare_inbox, receiver=receiver,
+                                             work_turn_key=(native_request.get("turn_key")
                                                  if managed_todo_execution and not observation_only else None))
             except (OSError, RuntimeError, ValueError):
                 # A read may already have recorded delivery. Don't retry an uncertain receipt.
