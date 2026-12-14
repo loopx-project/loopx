@@ -333,7 +333,11 @@ def handle_registry_lifecycle_command(
             # (malformed registry, both default roots holding state): report it
             # instead of failing again while building the error payload.
             try:
-                runtime_root: Path | None = resolve_runtime_root(load_registry(registry_path), args.runtime_root)
+                runtime_root: Path | None = resolve_runtime_root(
+                    load_registry(registry_path),
+                    args.runtime_root,
+                    registry_path=registry_path,
+                )
             except (OSError, ValueError):
                 runtime_root = None
             payload = {

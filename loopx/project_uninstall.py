@@ -348,7 +348,11 @@ def uninstall_project(
         raise FileNotFoundError(f"project registry does not exist: {registry_path}")
     registry_path = registry_path.resolve()
     project_registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(project_registry, runtime_root_override)
+    runtime_root = resolve_runtime_root(
+        project_registry,
+        runtime_root_override,
+        registry_path=registry_path,
+    )
     global_path = global_registry_path(runtime_root)
     if global_path.exists() and registry_path == global_path.resolve():
         raise ValueError(

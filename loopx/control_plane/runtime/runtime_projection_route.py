@@ -638,7 +638,11 @@ def _source_routes_for_registry(
         if source_payload is None or (not is_global and not source_payload.get("common_runtime_root")):
             source_runtime = runtime_root
         else:
-            source_runtime = resolve_runtime_root(source_payload, None)
+            source_runtime = resolve_runtime_root(
+                source_payload,
+                None,
+                registry_path=source_registry,
+            )
         item = (source_registry, source_runtime, current_goal_id, source_error)
         if item not in routes:
             routes.append(item)

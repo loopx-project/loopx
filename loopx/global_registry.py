@@ -454,7 +454,11 @@ def _load_sync_route(
     if not source.exists():
         raise FileNotFoundError(f"registry file does not exist: {source}")
     payload = load_registry(source)
-    runtime_root = resolve_runtime_root(payload, runtime_root_override)
+    runtime_root = resolve_runtime_root(
+        payload,
+        runtime_root_override,
+        registry_path=source,
+    )
     return source, payload, runtime_root, global_registry_path(runtime_root)
 
 
