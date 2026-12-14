@@ -1528,3 +1528,56 @@ def test_draining_listener_defers_before_any_status_restart(managed, rolling_pai
     assert checks == [(binding, 900, targets["second"][1])]
     assert not calls and not rolls
     assert plists == {p: p.read_bytes() for p in agents.glob("*.plist")}
+
+
+@pytest.mark.parametrize("drift", ["stable", "retarget", "registry", "symlink", "removed"])
+def test_full_roll_rechecks_observer_binding_after_status(
+    managed, rolling_pair, managed_with_observer, monkeypatch, drift,
+):
+    root, agents, _, loaded, calls, _ = managed
+    targets, _, rolls, _, bootstrap = rolling_pair
+    *_, observer = managed_with_observer
+    for launcher, _ in targets.values():
+        guard = launcher.parent.parent / "loopx/extensions/chat_service_guard.py"
+        guard.parent.mkdir()
+        guard.touch()
+    first, second = targets["first"][0], targets["second"][0]
+    initial = managed_runtime._retarget_observer(loaded[observer.stem], sys.executable, first)
+    loaded[observer.stem] = initial
+    observer.write_bytes(plistlib.dumps(initial))
+    status = agents / "com.loopx.status.plist"
+    before = status.read_bytes()
+    store = ChatSessionStore(root)
+    sid = store.create_session(goal_id="fixture", agent_id="fixture", adapter_kind="fake",
+                               upstream_thread_id="fixture")["session_id"]
+    pending, _ = store.create_turn(sid, client_turn_id="queued", message="Keep accepted work.")
+
+    def after_status(endpoints, expected):
+        if status not in endpoints:
+            return
+        assert expected == targets["second"][1] and not rolls
+        if drift == "retarget":
+            new = managed_runtime._retarget_observer(initial, sys.executable, second)
+            observer.write_bytes(plistlib.dumps(new))
+            loaded[observer.stem] = new
+        elif drift == "registry":
+            registry = agents.parent.parent / "registry"
+            registry.write_text(json.dumps({"goals": [], "common_runtime_root": str(agents / "other")}))
+        elif drift == "symlink":
+            saved = observer.rename(observer.with_suffix(".copy"))
+            observer.symlink_to(saved)
+        elif drift == "removed":
+            observer.unlink()
+
+    monkeypatch.setattr(managed_runtime, "_verify_services", after_status)
+    if drift == "stable":
+        assert align_managed_runtime("second")["restarted_services"] == [status.stem]
+        assert len(rolls) == 1
+    else:
+        with pytest.raises(RuntimeError, match="service_runtime_alignment_failed"):
+            align_managed_runtime("second")
+        assert not rolls and status.read_bytes() == before and loaded[status.stem] == plistlib.loads(before)
+    assert (agents / "com.loopx.chat.plist").read_bytes() == bootstrap
+    assert not (agents / ".loopx-runtime-activation.json").exists()
+    assert all(label == status.stem for _, label in calls)
+    assert store.load_turn(sid, pending["turn_id"])["status"] == "queued"
