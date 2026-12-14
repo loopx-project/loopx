@@ -232,12 +232,26 @@ def _upgrade_desktop(
     started = time.monotonic()
     last = None
     last_stage: str | None = None
+    post_restart = False
+    progress_error: OSError | None = None
 
     def emit_stage(stage: str) -> None:
-        nonlocal last_stage
+        nonlocal last_stage, progress_error
         if stage != last_stage:
             last_stage = stage
-            progress(stage)
+            if post_restart:
+                try:
+                    progress(stage)
+                except OSError as exc:
+                    if progress_error is None:
+                        progress_error = exc
+            else:
+                progress(stage)
+
+    def with_progress_error(result: dict[str, Any]) -> dict[str, Any]:
+        if progress_error is None:
+            return result
+        return {**result, "progress_error": type(progress_error).__name__}
 
     try:
         target = None
@@ -271,6 +285,7 @@ def _upgrade_desktop(
             _restart_app(app, request_id, plan["channel"], remaining)
         else:
             _restart_app(app, request_id, plan["channel"], remaining, target=target)
+        post_restart = True
         emit_stage("Verifying LoopX Desktop App services")
         while time.monotonic() - started < timeout_seconds:
             try:
@@ -294,14 +309,14 @@ def _upgrade_desktop(
                     "runtime_required",
                     "runtime_pairing_required",
                 }:
-                    return {
+                    return with_progress_error({
                         **plan,
                         "ok": False,
                         "status": "failed",
                         "readback": last,
                         "changes_applied": last.get("app_version")
                         != plan["app_version"],
-                    }
+                    })
                 if (
                     last.get("phase") == "ready"
                     and (target is None or last.get("app_version") == target)
@@ -318,22 +333,22 @@ def _upgrade_desktop(
                         and observed[0]["bundled_source_revision"]
                         == last.get("bundled_source_revision")
                     ):
-                        return {
+                        return with_progress_error({
                             **plan,
                             "ok": True,
                             "status": "ready",
                             "readback": last,
                             "changes_applied": last["app_version"]
                             != plan["app_version"],
-                        }
+                        })
             time.sleep(0.5)
-        return {
+        return with_progress_error({
             **plan,
             "ok": False,
             "status": "readback_timeout",
             "readback": last,
             "reason": "App update/readiness could not be verified. Older Apps need a build with upgrade readback; inspect Recovery & updates.",
-        }
+        })
     finally:
         receipt.unlink(missing_ok=True)
         # Only this request's disposable, signed archive; never another

@@ -976,3 +976,127 @@ def test_desktop_upgrade_reports_sanitized_phase_transitions(tmp_path: Path, mon
         "Downloading LoopX Desktop App update",
         "Installing LoopX Desktop App update",
     ]
+
+
+def test_desktop_upgrade_keeps_receipt_supervision_and_prepared_dir_on_post_restart_progress_error(
+    tmp_path: Path, monkeypatch
+):
+    import errno
+    import plistlib
+    import threading
+    import time
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+    from loopx.file_lock import exclusive_file_lock
+
+    app = tmp_path / "LoopX.app"
+    macos_dir = app / "Contents/MacOS"
+    macos_dir.mkdir(parents=True)
+    helper = macos_dir / "LoopX"
+    receipt_dir = tmp_path / "receipts"
+    receipt_dir.mkdir()
+    helper.write_text(
+        "\n".join([
+            "#!/usr/bin/env python3",
+            "import json, pathlib, sys",
+            "req = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--loopx-upgrade-request='))",
+            "channel = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--loopx-upgrade-channel='))",
+            f"prepared = pathlib.Path({str(receipt_dir)!r}) / f'{{req}}.prepared'",
+            "prepared.mkdir(parents=True, exist_ok=True)",
+            "(prepared / 'candidate.tar.gz').write_text('signed-archive', encoding='utf-8')",
+            "print(json.dumps({'ok': True, 'channel': channel, 'target': '2.4.4'}))",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    helper.chmod(0o755)
+    (app / "Contents/Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleExecutable": "LoopX"})
+    )
+
+    monkeypatch.setattr(upgrade_mod, "_receipt_directory", lambda: receipt_dir)
+    monkeypatch.setattr(
+        upgrade_mod,
+        "desktop_installation_status",
+        lambda *_a, **_kw: {"apps": [{"app_version": "2.4.4", "bundled_source_revision": "c" * 40}]},
+    )
+
+    worker_lock = tmp_path / "install.worker"
+    observed: dict[str, Any] = {}
+    reader_threads: list[threading.Thread] = []
+
+    def fake_restart(_app, request_id, channel, _timeout, *, target=None):
+        observed["request_id"] = request_id
+        observed["target"] = target
+
+        def delayed_reader() -> None:
+            time.sleep(0.35)
+            prepared_file = receipt_dir / f"{request_id}.prepared" / "candidate.tar.gz"
+            observed["prepared_exists_on_read"] = prepared_file.is_file()
+            observed["prepared_content"] = (
+                prepared_file.read_text(encoding="utf-8") if prepared_file.is_file() else None
+            )
+            try:
+                with exclusive_file_lock(worker_lock, timeout_seconds=0, operation="probe"):
+                    observed["lock_held_during_wait"] = False
+            except TimeoutError:
+                observed["lock_held_during_wait"] = True
+            (receipt_dir / f"{request_id}.json").write_text(
+                json.dumps({
+                    "request_id": request_id,
+                    "channel": channel,
+                    "phase": "ready",
+                    "app_version": "2.4.4",
+                    "bundled_source_revision": "c" * 40,
+                    "update_checked": True,
+                    "pid": os.getpid(),
+                    "runtime_identity": {"package_version": "2.4.4"},
+                }),
+                encoding="utf-8",
+            )
+
+        thread = threading.Thread(target=delayed_reader, daemon=True)
+        reader_threads.append(thread)
+        thread.start()
+
+    monkeypatch.setattr(upgrade_mod, "_restart_app", fake_restart)
+
+    def fail_on_verify(stage: str) -> None:
+        if stage == "Verifying LoopX Desktop App services":
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    plan = {
+        "application": str(app),
+        "channel": "main",
+        "app_version": "2.2.0",
+        "preparation_supported": True,
+    }
+    with exclusive_file_lock(worker_lock, timeout_seconds=0, operation="worker"):
+        result = upgrade_mod._upgrade_desktop(
+            plan, timeout_seconds=5, progress=fail_on_verify
+        )
+    for thread in reader_threads:
+        thread.join(timeout=2)
+
+    assert observed["prepared_exists_on_read"] is True
+    assert observed["prepared_content"] == "signed-archive"
+    assert observed["lock_held_during_wait"] is True
+    assert result["ok"] is True
+    assert result["status"] == "ready"
+    assert result["progress_error"] == "OSError"
+    assert not (receipt_dir / f"{observed['request_id']}.prepared").exists()
+    assert not (receipt_dir / f"{observed['request_id']}.json").exists()
+
+    # True readback timeout after a post-restart progress failure must still clean up.
+    timed_out_req: dict[str, str] = {}
+
+    def noop_restart(_app, request_id, _channel, _timeout, *, target=None):
+        timed_out_req["request_id"] = request_id
+
+    monkeypatch.setattr(upgrade_mod, "_restart_app", noop_restart)
+    timeout_result = upgrade_mod._upgrade_desktop(
+        plan, timeout_seconds=1, progress=fail_on_verify
+    )
+    assert timeout_result["ok"] is False
+    assert timeout_result["status"] == "readback_timeout"
+    assert timeout_result["progress_error"] == "OSError"
+    assert not (receipt_dir / f"{timed_out_req['request_id']}.prepared").exists()
+    assert not (receipt_dir / f"{timed_out_req['request_id']}.json").exists()
