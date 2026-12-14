@@ -156,8 +156,11 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
   };
 }
 
-async function get(path: string, token: string | undefined, signal: AbortSignal, hostId?: string | null, priority?: RequestInit['priority'], legacyPath?: string): Promise<Row> {
-  const response = await fetch(loopxApiPath(path, hostId), { priority, headers: { Authorization: `Bearer ${token ?? ''}` }, signal });
+async function get(path: string, token: string | undefined, signal: AbortSignal, hostId?: string | null, priority?: RequestInit['priority'], legacyPath?: string, openingInstance?: string | null): Promise<Row> {
+  const headers: Record<string, string> = { Authorization: `Bearer ${token ?? ''}` };
+  // Older Core versions ignore this preference and return the same verified directory.
+  if (openingInstance !== undefined) headers['X-LoopX-Managed-History'] = JSON.stringify(openingInstance);
+  const response = await fetch(loopxApiPath(path, hostId), { priority, headers, signal });
   if (response.status === 400 && legacyPath && !signal.aborted) return get(legacyPath, token, signal, hostId, priority);
   if (!response.ok) throw new OriginalConversationReadError(response.status);
   const result: unknown = await response.json();
@@ -180,12 +183,12 @@ export async function originalConversations(
 
 export async function readManagedDirectory(
   goalId: string, agentId: string, token: string | undefined, signal: AbortSignal,
-  hostId?: string | null, sessionId?: string,
+  hostId?: string | null, sessionId?: string, openingInstance?: string | null,
 ) {
   const query = new URLSearchParams({ goal_id: goalId, managed_agent_id: agentId });
   const directory = `${base}?${query}`;
   if (sessionId) query.set('session_id', sessionId);
-  const result = await get(`${base}?${query}`, token, signal, hostId, 'high', sessionId ? directory : undefined);
+  const result = await get(`${base}?${query}`, token, signal, hostId, 'high', sessionId ? directory : undefined, openingInstance);
   const instance = result.goal_instance_id;
   if (result.schema_version !== 'loopx_chat_session_list_v1' || result.goal_id !== goalId || result.managed_agent_id !== agentId
     || !(instance === null || typeof instance === 'string' && instance.length > 0) || !Array.isArray(result.sessions)) {
@@ -205,7 +208,7 @@ export async function readManagedDirectory(
     }
     return parsed;
   });
-  return { rows, instance };
+  return { rows, instance, history: result.history };
 }
 
 /** A general list is a hint only. The registered directory owns membership and incarnation. */
@@ -282,7 +285,10 @@ export async function readOriginalHistory(
 ) {
   // Registration or the Goal lifetime can change between opening the list and selecting a row.
   const endpoint = loopxApiPath(base);
-  const current = await originalConversations(target.goalId, target.agentId, token, signal, undefined, target.sessionId);
+  // An explicit executor or subscription must still be checked before requesting history.
+  const opening = previousRevision == null && !target.executorId && target.subscriptionSlot === undefined;
+  const { rows: current, history } = await readManagedDirectory(target.goalId, target.agentId, token, signal,
+    undefined, target.sessionId, opening ? target.instance : undefined);
   const row = current.find(row => row.sessionId === target.sessionId && row.instance === target.instance);
   if (!row || endpoint !== loopxApiPath(base)) throw new OriginalSessionUnavailableError('Session no longer registered');
   if ((target.executorId && target.executorId !== row.executorId)
@@ -295,8 +301,9 @@ export async function readOriginalHistory(
     if (!signal.aborted) onSession?.(row);
     return null;
   }
-  const snapshot = await get(`${base}/${encodeURIComponent(target.sessionId)}`, token, signal, undefined, 'high');
-  if (snapshot.schema_version !== 'loopx_chat_store_v1' || !matches(snapshot.session, target.goalId, target.agentId, target.instance)
+  const snapshot = opening && history !== undefined
+    ? history : await get(`${base}/${encodeURIComponent(target.sessionId)}`, token, signal, undefined, 'high');
+  if (!object(snapshot) || snapshot.ok !== true || snapshot.schema_version !== 'loopx_chat_store_v1' || !matches(snapshot.session, target.goalId, target.agentId, target.instance)
     || snapshot.session.session_id !== target.sessionId || !Array.isArray(snapshot.messages)) throw new OriginalSessionUnavailableError('Unverified conversation history');
   const snapshotRevision = parseTranscriptRevision(snapshot.session.transcript_revision);
   const observed = parseOriginalRow(snapshot.session, target.goalId, target.agentId, target.instance);

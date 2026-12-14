@@ -4,7 +4,7 @@ import { stepElapsedLabel, workSections, type WorkEntry } from '../timeline';
 import { EntityMarkdown } from './EntityMarkdown';
 import { RUN_FOLD_MIN, WorkRun, useWorkDuration } from './WorkTimeline';
 import type { ManagerTurnState } from '../loopx/manager';
-import type { ManagerWorkStep } from '../loopx/manager-steps';
+import { workActions, type ManagerWorkStep } from '../loopx/manager-steps';
 import {
   groupStewardWorkSteps,
   resolveActiveWorkSummary,
@@ -73,16 +73,18 @@ export function StewardWorkSteps({
   endedAt = null,
 }: StewardWorkStepsProps) {
   const [expanded, setExpanded] = useState<boolean>();
-  const chronological = initiallyOpen || steps.some(step => step.note);
-  const open = expanded ?? chronological;
+  const actions = useMemo(() => workActions(steps), [steps]);
+  const openByDefault = initiallyOpen || steps.some(step => step.note);
+  const chronological = openByDefault || actions.length !== steps.length;
+  const open = expanded ?? openByDefault;
   const panelId = useId();
   const isStopping = stopping || turnState === 'stopping';
 
   const headline = useMemo(
-    () => resolveStewardProgressLabel({ statusSteps, workSteps: steps, live, stopping: isStopping, turnState }),
-    [statusSteps, steps, live, isStopping, turnState],
+    () => resolveStewardProgressLabel({ statusSteps, workSteps: actions, live, stopping: isStopping, turnState }),
+    [statusSteps, actions, live, isStopping, turnState],
   );
-  const groups = useMemo(() => groupStewardWorkSteps(steps, live), [steps, live]);
+  const groups = useMemo(() => groupStewardWorkSteps(actions, live), [actions, live]);
   const { activeCount, activeTitle } = useMemo(
     () => resolveActiveWorkSummary(groups, statusSteps, live),
     [groups, statusSteps, live],
@@ -123,8 +125,8 @@ export function StewardWorkSteps({
     );
   }
 
-  const failed = steps.filter(step => step.state === 'failed').length;
-  const hasUnconfirmed = !live && steps.some(step => step.state === 'running');
+  const failed = actions.filter(step => step.state === 'failed').length;
+  const hasUnconfirmed = !live && actions.some(step => step.state === 'running');
   const showActiveSummary = live && !open && activeCount > 0 && Boolean(activeTitle);
   const showStatusHeadline = live && !open && !showActiveSummary && Boolean(activeTitle) && activeTitle !== t('loopx.workSteps.working');
 
@@ -147,8 +149,8 @@ export function StewardWorkSteps({
           startedAt={startedAt}
           endedAt={endedAt}
         />
-        {!showActiveSummary ? (
-          <span className="muted steward-work-steps-count">· {t(earlierSteps ? 'loopx.workSteps.recent' : 'view.steps', steps.length)}</span>
+        {!showActiveSummary && actions.length > 0 ? (
+          <span className="muted steward-work-steps-count">· {t(earlierSteps ? 'loopx.workSteps.recent' : 'view.steps', actions.length)}</span>
         ) : null}
         {showActiveSummary ? (
           <span className="work-active" title={activeTitle}>· {t('view.runningSteps', activeCount, activeTitle)}</span>
@@ -181,9 +183,18 @@ const WorkNote = memo(function WorkNote({ text }: { text: string }) {
 export const CoreWorkTimeline = memo(function CoreWorkTimeline({ steps, live }: { steps: readonly ManagerWorkStep[]; live: boolean }) {
   const byId = new Map(steps.map(step => [step.id, step]));
   const entries: WorkEntry[] = [];
+  const summaries = new Set<WorkEntry>();
   for (const step of steps) {
     const { id, title, state: status, note } = step;
     if (note) entries.push({ kind: 'note', key: 'note-' + id, text: note });
+    if (step.kind === 'reasoning') {
+      if (step.reasoning_summary === true && step.detail) {
+        const summary: WorkEntry = { kind: 'note', key: 'summary-' + id, text: step.detail };
+        summaries.add(summary);
+        entries.push(summary);
+      }
+      continue;
+    }
     const kind = step.kind === 'command'
       ? step.verb === 'read' || step.verb === 'search' ? step.verb : 'execute'
       : step.kind;
@@ -191,6 +202,9 @@ export const CoreWorkTimeline = memo(function CoreWorkTimeline({ steps, live }: 
   }
   const rows = (items: typeof steps) => <StepList groups={groupStewardWorkSteps(items, live)} live={live} />;
   return <>{workSections(entries).map(section => {
+    if (section.kind === 'note' && summaries.has(section)) {
+      return <div className="work-note" key={section.key} style={{ whiteSpace: 'pre-wrap' }}>{section.text}</div>;
+    }
     if (section.kind === 'note') return <WorkNote key={section.key} text={section.text} />;
     if (section.kind !== 'run') return null;
     // Split at failures and active commands so folding never reorders them.

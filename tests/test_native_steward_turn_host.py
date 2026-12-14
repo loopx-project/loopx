@@ -663,6 +663,13 @@ def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward,
     status = continuation.continuation_status(runtime, store.load_session(sid))
     assert status["state"] == "scheduled"
     assert status["next_eligible_at_ms"] == end_ms + 60_000
+
+    def preview():
+        return service.prepare_continuation(sid, agent_id=owner["agent_id"])["continuation"]
+
+    # An enrollment check must not replace a retained deadline with "eligible".
+    assert preview() == status
+    assert capture.stat().st_size == count
     _, guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))
     obligation = guard["replan_action_packet"]["obligation_id"]
     operation = pending["client_turn_id"].removeprefix("managed.")
@@ -701,6 +708,7 @@ def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward,
     status = continuation.continuation_status(runtime, store.load_session(sid))
     assert status["next_eligible_at_ms"] >= end_ms + 120_000
     now_ms = status["next_eligible_at_ms"] + 1
+    assert preview()["state"] == "eligible"
     assert continuation._pending_replan(service, actor, guard, obligation) == operation + ".review.2"
 
     # A valid last wait cannot erase an earlier conflicting effect.
@@ -711,6 +719,8 @@ def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward,
                         lambda session, client: broken if client == pending["client_turn_id"] else reader(session, client))
     assert continuation._pending_replan(service, actor, guard, obligation) is None
     assert continuation.continuation_status(runtime, store.load_session(sid))["state"] == "blocked"
+    assert preview()["state"] == "blocked"
+    assert not store.queued_turns(sid)
 
 
 def linked_goal_registry(source_controller, tmp_path):

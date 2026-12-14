@@ -780,10 +780,10 @@ class ChatRequestHandler(
         return project_private_reply_history(store, session, rows)
 
     @effect_runtime_request_scope()
-    def _session_snapshot(self, session_id: str) -> None:
+    def _session_snapshot(self, session_id: str, *, directory: dict[str, Any] | None = None) -> None:
         try:
             store = self.server.chat_store
-            query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            query = {} if directory is not None else parse_qs(urlparse(self.path).query, keep_blank_values=True)
             selection = parse_chat_history_selection(query, store=store, session_id=session_id)
             session = prepare_chat_history_session(store, session_id, selection,
                 recover_turn=self.server.runtime_controller.recover_exited_turn)
@@ -808,10 +808,28 @@ class ChatRequestHandler(
                 payload["session"] = {**payload["session"], "steering_images": True}
             if markers and "session" in payload:
                 payload["session"] = media.summary(payload["session"], markers)
+            if directory is not None:
+                # Recovery and projection may race with a new Goal lifetime or revocation.
+                from ..capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
+                current = store.load_session(session_id)
+                expected = directory["sessions"][0]
+                if (not current or current.get("session_id") != session_id
+                        or any(payload["session"].get(key) != expected.get(key) for key in
+                               ("session_id", "goal_id", "managed_agent_id", "goal_instance_id", "channel_id",
+                                "session_mode", "agent_id", "executor_endpoint_id", "subscription_slot"))
+                        or payload["session"].get("status") == "closed"):
+                    return self._send_error("Managed conversation changed.", status=409)
+                identity = registered_managed_session_identity(registry_path=self.server.registry_path,
+                    goal_id=directory["goal_id"], agent_id=directory["managed_agent_id"], session=current)
+                if identity["goal_instance_id"] != directory["goal_instance_id"]:
+                    return self._send_error("Managed conversation changed.", status=409)
+                payload = {**directory, "history": payload}
             self._send_json(payload)
         except KeyError:
             self._send_error("chat session was not found", status=404)
         except ValueError as exc:
+            if directory is not None:
+                return self._send_error("Managed conversation unavailable.", status=409)
             self._send_error(str(exc), status=400)
         except OSError as exc:
             if is_client_disconnect_error(exc):

@@ -5,6 +5,8 @@ from __future__ import annotations
 from ..hosts.agy import host_runtime as _target
 from ..hosts.agy.host_runtime import main
 
+__all__ = [name for name in vars(_target) if not name.startswith("_")]
+
 
 def __getattr__(name: str) -> object:
     return getattr(_target, name)

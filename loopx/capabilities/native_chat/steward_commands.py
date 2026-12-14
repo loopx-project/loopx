@@ -251,6 +251,10 @@ def _adopt_same_agent_claim_lease(
 _CLAIM_PREPARATION_LEASE_KEY_RE = re.compile(r"^claim-[0-9a-f]{64}$")
 
 
+def is_preparation_lease_key(key: object) -> bool:
+    return _CLAIM_PREPARATION_LEASE_KEY_RE.fullmatch(str(key or "").strip()) is not None
+
+
 def _is_adoptable_same_agent_claim_lease(
     request: Mapping[str, Any],
     observed: Mapping[str, Any],
@@ -265,9 +269,7 @@ def _is_adoptable_same_agent_claim_lease(
         return False
     if retained.get("owner") != owner:
         return False
-    return _CLAIM_PREPARATION_LEASE_KEY_RE.fullmatch(
-        str(retained.get("idempotency_key") or "").strip()
-    ) is not None
+    return is_preparation_lease_key(retained.get("idempotency_key"))
 
 
 def _has_active_unsettled_turn_for_claim(
@@ -368,7 +370,7 @@ def _bind_native_claim_lease(
         return claimed_lease
     if claim_key == target_key:
         return claimed_lease
-    if _CLAIM_PREPARATION_LEASE_KEY_RE.fullmatch(claim_key) is None:
+    if not is_preparation_lease_key(claim_key):
         raise NativeStewardCommandError({
             "ok": False,
             "error_code": "todo_lease_conflict",
