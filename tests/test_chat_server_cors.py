@@ -152,6 +152,309 @@ def test_readiness_is_independent_of_blocked_capability_discovery(monkeypatch):
     assert len(results) == 1
 
 
+def test_chat_readiness_reports_bound_scan_roots_file_and_discovers_added_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.chat_server import serve_chat
+
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    (assets_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+
+    fixed_root = tmp_path / "fixed-root"
+    fixed_root.mkdir()
+    outside_project = tmp_path / "outside-project"
+    outside_project.mkdir()
+    workdirs_file = tmp_path / "workbench-data" / "workdirs.json"
+    workdirs_file.parent.mkdir(parents=True)
+
+    observed: list[tuple[dict[str, object], set[str], set[str]]] = []
+    real_serve_forever = ChatHTTPServer.serve_forever
+
+    def probe_live_server(self: ChatHTTPServer, *_args, **_kwargs) -> None:
+        thread = threading.Thread(target=real_serve_forever, args=(self,), daemon=True)
+        thread.start()
+        try:
+            payload = json.loads(
+                _request(self.server_port, method="GET", origin=None, path="/api/chat/readiness").read()
+            )
+            before = {
+                item["workspace_path"]
+                for item in self.runtime_controller.project_contexts.available()
+            }
+            workdirs_file.write_text(json.dumps([str(outside_project)]), encoding="utf-8")
+            after = {
+                item["workspace_path"]
+                for item in self.runtime_controller.project_contexts.available()
+            }
+            observed.append((payload, before, after))
+        finally:
+            if workdirs_file.exists():
+                workdirs_file.unlink()
+            self.shutdown()
+            thread.join(5)
+
+    monkeypatch.setattr(ChatHTTPServer, "serve_forever", probe_live_server)
+    serve_chat(
+        registry_path=tmp_path / "registry.json",
+        runtime_root_override=tmp_path / "runtime-unbound",
+        scan_roots=[fixed_root],
+        host="127.0.0.1",
+        port=0,
+        assets_dir=assets_dir,
+    )
+    serve_chat(
+        registry_path=tmp_path / "registry.json",
+        runtime_root_override=tmp_path / "runtime-bound",
+        scan_roots=[fixed_root],
+        scan_roots_file=workdirs_file,
+        host="127.0.0.1",
+        port=0,
+        assets_dir=assets_dir,
+    )
+
+    (unbound_payload, unbound_before, unbound_after), (bound_payload, bound_before, bound_after) = observed
+    assert "scan_roots_file" not in unbound_payload
+    assert bound_payload["scan_roots_file"] == str(workdirs_file.resolve())
+    outside_resolved = str(outside_project.resolve())
+    assert outside_resolved not in unbound_before
+    assert outside_resolved not in unbound_after
+    assert outside_resolved not in bound_before
+    assert outside_resolved in bound_after
+
+
+def test_macos_launchagent_scan_roots_file_recovery_and_real_chat_preview(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import plistlib
+    import shlex
+    import subprocess
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("macOS LaunchAgent script test requires POSIX shell")
+
+    from loopx.chat.action_normalization import WorkspaceNotGranted
+    from loopx.chat_server import serve_chat
+
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "scripts" / "macos-dashboard-launchagent.sh"
+    home = tmp_path / "home"
+    fake_bin = tmp_path / "fake-bin"
+    static_root = tmp_path / "static-projects"
+    static_project = static_root / "existing-project"
+    outside_project = tmp_path / "outside-project"
+    unlisted_project = tmp_path / "unlisted-project"
+    runtime_root = tmp_path / "chat-runtime"
+    registry = tmp_path / "custom-registry.json"
+    workdirs_file = tmp_path / "workbench-data" / "workdirs.json"
+    assets_dir = tmp_path / "assets"
+    for path in (home, fake_bin, static_project, outside_project, unlisted_project, runtime_root, workdirs_file.parent, assets_dir):
+        path.mkdir(parents=True, exist_ok=True)
+    (static_project / "README.md").write_text("# Existing\n", encoding="utf-8")
+    (outside_project / "README.md").write_text("# Outside\n", encoding="utf-8")
+    (unlisted_project / "README.md").write_text("# Unlisted\n", encoding="utf-8")
+    (assets_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+    registry.write_text(json.dumps({"schema_version": 1, "common_runtime_root": str(runtime_root), "goals": []}), encoding="utf-8")
+    workdirs_file.write_text(json.dumps([str(outside_project)]), encoding="utf-8")
+
+    for name, body in (
+        ("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n"),
+        ("launchctl", "#!/bin/sh\nexit 0\n"),
+        (
+            "curl",
+            '#!/bin/sh\necho \'{"ok":true,"schema_version":"loopx_chat_capabilities_v1","status_contract":{"schema_version":2,"producer":"loopx status"},"runtime_identity":{"schema_version":"loopx_runtime_identity_v1","package_version":"2.4.3","release_id":"test-rel","source_revision":"test-rev"}}\'\n',
+        ),
+        ("codex", "#!/bin/sh\nexit 0\n"),
+        ("claude", "#!/bin/sh\nexit 0\n"),
+        (
+            "loopx",
+            "#!/bin/sh\n"
+            'if [ "$1" = "--format" ] && [ "$2" = "json" ] && [ "$3" = "doctor" ]; then '
+            'echo \'{"ok":true,"service_runtime_identity":{"schema_version":"loopx_runtime_identity_v1","package_version":"2.4.3","release_id":"test-rel","source_revision":"test-rev"}}\'; exit 0; fi\n'
+            "exit 0\n",
+        ),
+    ):
+        tool = fake_bin / name
+        tool.write_text(body, encoding="utf-8")
+        tool.chmod(0o755)
+
+    def run_launchagent(action: str, extra_env: dict[str, str] | None = None) -> dict[str, object]:
+        env = {
+            **os.environ,
+            "HOME": str(home),
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            "LOOPX_REPO_ROOT": str(repo_root),
+            "LOOPX_BIN_DIR": str(fake_bin),
+            "LOOPX_PYTHON": sys.executable,
+            "LOOPX_GLOBAL_REGISTRY": str(registry),
+            "LOOPX_CHAT_RUNTIME_ROOT": str(runtime_root),
+            "LOOPX_CHAT_SCAN_PATHS_JSON": json.dumps([str(static_root)]),
+            "LOOPX_CHAT_IDLE_TIMEOUT_SECONDS": "",
+            "LOOPX_CHAT_HARD_TIMEOUT_SECONDS": "",
+            "CODEX_HOME": str(tmp_path / "codex-home"),
+            "LOOPX_CHAT_CODEX_HOME": str(tmp_path / "chat-codex-home"),
+        }
+        env.pop("LOOPX_CHAT_SCAN_ROOTS_FILE", None)
+        if extra_env:
+            env.update(extra_env)
+        subprocess.run([str(script), action], cwd=repo_root, env=env, check=True, capture_output=True, text=True)
+        plist_path = home / "Library" / "LaunchAgents" / "com.loopx.chat.plist"
+        with plist_path.open("rb") as stream:
+            return plistlib.load(stream)
+
+    def parse_chat_flags(plist: dict[str, object]) -> tuple[list[Path], Path | None]:
+        program_args = plist["ProgramArguments"]
+        assert isinstance(program_args, list) and len(program_args) == 3
+        words = shlex.split(str(program_args[2]))
+        scan_paths: list[Path] = []
+        scan_roots_file: Path | None = None
+        for idx, word in enumerate(words):
+            if word == "--scan-path":
+                scan_paths.append(Path(words[idx + 1]))
+            elif word == "--scan-roots-file":
+                scan_roots_file = Path(words[idx + 1])
+        return scan_paths, scan_roots_file
+
+    # 1. Fresh install has KeepAlive + static --scan-path, no dynamic --scan-roots-file.
+    install_plist = run_launchagent("install")
+    assert install_plist["KeepAlive"] is True
+    assert install_plist["EnvironmentVariables"]["LOOPX_GLOBAL_REGISTRY"] == str(registry)
+    assert install_plist["EnvironmentVariables"]["LOOPX_CHAT_RUNTIME_ROOT"] == str(runtime_root.resolve())
+    assert install_plist["EnvironmentVariables"]["LOOPX_CHAT_SCAN_ROOTS_FILE"] == ""
+    install_scan_paths, install_roots_file = parse_chat_flags(install_plist)
+    assert install_scan_paths == [static_root.resolve()]
+    assert install_roots_file is None
+
+    # 2. Plain restart keeps original registry/runtime and does not widen access silently.
+    restart_plist = run_launchagent("restart")
+    assert restart_plist["EnvironmentVariables"]["LOOPX_GLOBAL_REGISTRY"] == str(registry)
+    assert restart_plist["EnvironmentVariables"]["LOOPX_CHAT_RUNTIME_ROOT"] == str(runtime_root.resolve())
+    assert restart_plist["EnvironmentVariables"]["LOOPX_CHAT_SCAN_ROOTS_FILE"] == ""
+    restart_scan_paths, restart_roots_file = parse_chat_flags(restart_plist)
+    assert restart_scan_paths == [static_root.resolve()]
+    assert restart_roots_file is None
+
+    # 3. Managed recovery sets LOOPX_CHAT_SCAN_ROOTS_FILE, preserves registry/store, and survives plain restart.
+    recovered_plist = run_launchagent("restart", {"LOOPX_CHAT_SCAN_ROOTS_FILE": str(workdirs_file)})
+    assert recovered_plist["EnvironmentVariables"]["LOOPX_GLOBAL_REGISTRY"] == str(registry)
+    assert recovered_plist["EnvironmentVariables"]["LOOPX_CHAT_RUNTIME_ROOT"] == str(runtime_root.resolve())
+    assert recovered_plist["EnvironmentVariables"]["LOOPX_CHAT_SCAN_ROOTS_FILE"] == str(workdirs_file.resolve())
+    preserved_plist = run_launchagent("restart")
+    assert preserved_plist["EnvironmentVariables"]["LOOPX_CHAT_SCAN_ROOTS_FILE"] == str(workdirs_file.resolve())
+    recovered_scan_paths, recovered_roots_file = parse_chat_flags(preserved_plist)
+    assert recovered_scan_paths == [static_root.resolve()]
+    assert recovered_roots_file == workdirs_file.resolve()
+
+    # Exercise real Chat readiness, existing-session continuity, and goal.create preview
+    # with both unbound and recovered plist flags against the same preserved store.
+    existing_session_id: str | None = None
+    results: list[dict[str, object]] = []
+    real_serve_forever = ChatHTTPServer.serve_forever
+
+    def probe_preview(self: ChatHTTPServer, *_args, **_kwargs) -> None:
+        nonlocal existing_session_id
+        if existing_session_id is None:
+            created = self.chat_store.create_session(
+                goal_id="existing-goal",
+                agent_id="codex",
+                adapter_kind="codex_cli",
+                upstream_thread_id="thread-existing-launchagent",
+            )
+            existing_session_id = str(created["session_id"])
+        thread = threading.Thread(target=real_serve_forever, args=(self,), daemon=True)
+        thread.start()
+        try:
+            readiness = json.loads(
+                _request(self.server_port, method="GET", origin=None, path="/api/chat/readiness").read()
+            )
+            sessions_payload = json.loads(
+                _request(self.server_port, method="GET", origin=None, path="/api/chat/sessions").read()
+            )
+            session_ids = [
+                str(item.get("session_id"))
+                for item in sessions_payload.get("sessions", [])
+                if isinstance(item, dict)
+            ]
+            def try_preview(workspace: Path, key: str) -> str:
+                try:
+                    proposal = self.action_service.preview(
+                        {
+                            "action_kind": "goal.create",
+                            "context": {"kind": "manager", "goal_id": None},
+                            "idempotency_key": key,
+                            "summary": f"Create goal in {workspace.name}",
+                            "normalized_parameters": {
+                                "goal_id": f"goal-{key}",
+                                "title": workspace.name,
+                                "objective": "Verify LaunchAgent scan roots",
+                                "agent_id": "codex",
+                                "open_session": False,
+                                "workspace_path": str(workspace),
+                            },
+                        }
+                    )
+                    return "ok" if proposal.get("proposal_id") else "missing_preview"
+                except WorkspaceNotGranted:
+                    return "denied"
+
+            results.append(
+                {
+                    "readiness": readiness,
+                    "session_ids": session_ids,
+                    "static": try_preview(static_project, "static-case"),
+                    "outside": try_preview(outside_project, "outside-case"),
+                    "unlisted": try_preview(unlisted_project, "unlisted-case"),
+                }
+            )
+        finally:
+            self.shutdown()
+            thread.join(5)
+
+    monkeypatch.setattr(ChatHTTPServer, "serve_forever", probe_preview)
+    serve_chat(
+        registry_path=registry,
+        runtime_root_override=runtime_root,
+        scan_roots=install_scan_paths,
+        scan_roots_file=install_roots_file,
+        host="127.0.0.1",
+        port=0,
+        assets_dir=assets_dir,
+    )
+    serve_chat(
+        registry_path=registry,
+        runtime_root_override=runtime_root,
+        scan_roots=recovered_scan_paths,
+        scan_roots_file=recovered_roots_file,
+        host="127.0.0.1",
+        port=0,
+        assets_dir=assets_dir,
+    )
+
+    unbound_res, recovered_res = results
+    assert existing_session_id is not None
+    assert "scan_roots_file" not in unbound_res["readiness"]
+    assert existing_session_id in unbound_res["session_ids"]
+    assert unbound_res["static"] == "ok"
+    assert unbound_res["outside"] == "denied"
+    assert unbound_res["unlisted"] == "denied"
+
+    assert recovered_res["readiness"]["scan_roots_file"] == str(workdirs_file.resolve())
+    assert existing_session_id in recovered_res["session_ids"]
+    assert recovered_res["static"] == "ok"
+    assert recovered_res["outside"] == "ok"
+    assert recovered_res["unlisted"] == "denied"
+
+    # Explicit empty env clears the persisted binding cleanly.
+    cleared_plist = run_launchagent("restart", {"LOOPX_CHAT_SCAN_ROOTS_FILE": ""})
+    assert cleared_plist["EnvironmentVariables"]["LOOPX_CHAT_SCAN_ROOTS_FILE"] == ""
+    _, cleared_roots_file = parse_chat_flags(cleared_plist)
+    assert cleared_roots_file is None
+
+
 def test_chat_keeps_its_startup_identity_after_package_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
     current = {"schema_version": "loopx_runtime_identity_v1", "package_fingerprint": "sha256:original"}
     monkeypatch.setattr("loopx.chat_server.release_runtime_identity", lambda: dict(current))

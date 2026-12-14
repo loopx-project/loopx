@@ -3,7 +3,7 @@ import { CoreError, coreJson } from './core.js';
 
 export type ManagedAddress = { goalId: string; agentId: string; goalInstanceId: string | null };
 type Pointer = { source: ManagedAddress; sessionId?: string };
-type Target = { source: ManagedAddress; model?: string; effort?: string; subscriptionSlot?: string };
+type Target = { source: ManagedAddress; unrestrictedExecutor?: string; model?: string; effort?: string; subscriptionSlot?: string };
 interface ManagedSession {
   goal_id: string;
   managed_agent_id: string;
@@ -13,8 +13,9 @@ interface ManagedSession {
   channel_id: string;
   agent_id: string;
   executor_endpoint_id: string;
-  agent_model_id: string;
-  agent_reasoning_effort: string;
+  managed_permission?: { required_mode: string; adapter_mode: string | null };
+  agent_model_id: string | null;
+  agent_reasoning_effort: string | null;
   requested_agent_model_id?: string | null;
   requested_agent_reasoning_effort?: string | null;
   agent_service_tier?: string | null;
@@ -52,7 +53,19 @@ export class ManagedSessions {
     return result;
   }
 
-  async executor() {
+  async executor(unrestrictedExecutor?: string) {
+    if (unrestrictedExecutor !== undefined) {
+      const cap = await this.request<{ adapters: Record<string, unknown>[] }>('/api/chat/capabilities');
+      const rows = cap.adapters?.filter(row => row.agent_id === unrestrictedExecutor);
+      const row = rows?.[0];
+      // Ordinary Chat is unavailable for a runtime without a read-only sandbox.
+      // Only Core's explicit managed capability can authorize this separate path.
+      this.require(rows?.length === 1 && row?.source === 'builtin_oar' && row.adapter_kind === 'oar_runtime'
+        && row.trust_scope === 'unrestricted_native' && row.managed_session_supported === true
+        && row.managed_unrestricted_available === true && row.tool_calls === true
+        && (row.available === true || (row.available === false && row.unavailable_reason === 'oar_read_only_unavailable')), 'executor');
+      return;
+    }
     const cap = await this.request<{ adapters: Array<{ agent_id: string; adapter_kind: string; available: boolean; tool_calls: boolean; trust_scope: string }> }>('/api/chat/capabilities');
     this.require(cap.adapters?.some(a => a.agent_id === 'codex' && a.adapter_kind === 'codex_app_server'
       && a.available === true && a.tool_calls === true && a.trust_scope === 'read_only'), 'executor');
@@ -83,30 +96,48 @@ export class ManagedSessions {
     return session?.last_activity_at ?? session?.updated_at;
   }
 
+  private matchesReceiver(s: ManagedSession, sessionId: string | undefined, { source, model, effort, subscriptionSlot, unrestrictedExecutor }: Target) {
+    return typeof sessionId === 'string' && /^[a-f0-9]{32}$/.test(sessionId) && s?.session_id === sessionId
+      && s.goal_id === source.goalId && s.goal_instance_id === source.goalInstanceId
+      && s.managed_agent_id === source.agentId && s.channel_id === 'agent.' + source.agentId && s.session_mode === 'managed_runtime'
+      && s.agent_id === (unrestrictedExecutor ?? 'codex') && s.executor_endpoint_id === s.agent_id && s.subscription_slot === subscriptionSlot
+      && (s.agent_model_id === null || (typeof s.agent_model_id === 'string' && s.agent_model_id.trim() !== ''))
+      && (s.agent_reasoning_effort === null || typeof s.agent_reasoning_effort === 'string')
+      && (model === undefined || s.agent_model_id === model)
+      && (s.requested_agent_model_id == null || s.requested_agent_model_id === s.agent_model_id)
+      && (effort === undefined || s.agent_reasoning_effort === effort)
+      && (s.requested_agent_reasoning_effort == null || s.requested_agent_reasoning_effort === s.agent_reasoning_effort);
+  }
+
   async create(target: Target) {
     return (await this.openReceiver(target)).session_id;
   }
 
-  private async openReceiver({ source, model, effort, subscriptionSlot }: Target) {
-    const result = await this.request<{ session_id: string; resumed: boolean; session: ManagedSession }>('/api/chat/sessions',
-      { mode: 'new', goal_id: source.goalId, managed_agent_id: source.agentId, agent_id: 'codex',
-        agent_model_id: model, agent_reasoning_effort: effort, ...(subscriptionSlot ? { subscription_slot: subscriptionSlot } : {}) });
-    this.require(result.session?.subscription_slot === subscriptionSlot, 'subscription');
-    this.require(result.resumed === false && result.session_id === result.session?.session_id && /^[a-f0-9]{32}$/.test(result.session_id), 'receiver');
-    return result.session;
+  private async openReceiver(target: Target) {
+    const { source, model, effort, subscriptionSlot } = target;
+    // Both launch and handoff require an empty directory at creation, across all executors.
+    const result = await this.request<{ schema_version: string; session_id: string; resumed: boolean; session: ManagedSession;
+      goal_id: string; agent_id: string; agent_model_id: string | null }>('/api/chat/sessions',
+      { mode: 'new', goal_id: source.goalId, managed_agent_id: source.agentId, agent_id: target.unrestrictedExecutor ?? 'codex',
+        if_no_managed_session: { goal_instance_id: source.goalInstanceId, ...(subscriptionSlot === undefined ? { subscription_slot: null } : {}) },
+        agent_model_id: model, agent_reasoning_effort: effort, subscription_slot: subscriptionSlot });
+    const s = result.session;
+    this.require(s?.subscription_slot === subscriptionSlot, 'subscription');
+    this.require(result.schema_version === 'loopx_chat_session_v1' && result.resumed === false
+      && this.matchesReceiver(s, result.session_id, target) && result.goal_id === s.goal_id
+      && result.agent_id === s.agent_id && result.agent_model_id === s.agent_model_id
+      && s.status === 'ready' && s.active_turn_id === null && !s.continue_goal, 'receiver');
+    return s;
   }
 
   async receiver(checkpoint: Target & Pointer, activating = false, clientTurnId?: string) {
-    const { source, sessionId, model, effort } = checkpoint;
+    const { sessionId } = checkpoint;
     const query = new URLSearchParams({ message_order: 'tail', message_limit: '8' });
     if (clientTurnId !== undefined) query.set('client_turn_id', clientTurnId);
     const view = await this.request<ChatView>(`/api/chat/sessions/${sessionId}?${query}`);
     const s = view.session;
-    this.require(view.schema_version === 'loopx_chat_store_v1' && s?.session_id === sessionId
-      && s.goal_id === source.goalId && (s.goal_instance_id ?? null) === source.goalInstanceId
-      && s.managed_agent_id === source.agentId && s.channel_id === 'agent.' + source.agentId && s.session_mode === 'managed_runtime'
-      && s.agent_id === 'codex' && s.executor_endpoint_id === 'codex' && (model === undefined || s.agent_model_id === model)
-      && s.subscription_slot === checkpoint.subscriptionSlot && (effort === undefined || s.agent_reasoning_effort === effort) && s.status !== 'closed'
+    this.require(view.schema_version === 'loopx_chat_store_v1' && this.matchesReceiver(s, sessionId, checkpoint)
+      && (s.status === 'ready' || s.status === 'busy')
       && (activating || s.continue_goal !== true) && Array.isArray(view.messages), 'receiver');
     return view;
   }
@@ -148,15 +179,44 @@ export class ManagedSessions {
     this.require((await this.continuation(checkpoint)).continue_goal, 'activation');
   }
 
+  private async unrestrictedReceiver(receiver: Target & Pointer) {
+    const { source, sessionId } = receiver;
+    const directory = await this.sessions(source.goalId, source.agentId, sessionId);
+    const [row] = directory.sessions;
+    this.require(directory.goal_instance_id === source.goalInstanceId && directory.sessions.length === 1
+      && row && this.matchesReceiver(row, sessionId, receiver)
+      && row.managed_permission?.required_mode === 'unrestricted_explicit'
+      && row.managed_permission.adapter_mode === row.managed_permission.required_mode, 'receiver');
+    return row;
+  }
+
+  private active(row: ManagedSession) {
+    return row.continue_goal === true && (row.status === 'ready' || row.status === 'busy');
+  }
+
+  /** A replay needs fresh permission and activity, never another activation or conversation history. */
+  async activeUnrestrictedLaunch(receiver: Target & Pointer) {
+    return this.active(await this.unrestrictedReceiver(receiver));
+  }
+
   private async launchReceiver(receiver: Target & Pointer, original?: ManagedSession, activated = false) {
     const { session, active_turn } = await this.receiver(receiver, activated);
     this.require(activated ? ['ready', 'busy'].includes(session.status)
       : session.status === 'ready' && !session.active_turn_id && !active_turn, 'receiver');
-    this.require((session.requested_agent_model_id == null || session.requested_agent_model_id === session.agent_model_id)
-      && (session.requested_agent_reasoning_effort == null || session.requested_agent_reasoning_effort === session.agent_reasoning_effort), 'receiver');
     if (original) {
       this.require(session.agent_model_id === original.agent_model_id && session.agent_reasoning_effort === original.agent_reasoning_effort
         && session.agent_service_tier === original.agent_service_tier && (activated || session.updated_at === original.updated_at), 'receiver');
+    }
+    if (receiver.unrestrictedExecutor) {
+      const row = await this.unrestrictedReceiver(receiver);
+      this.require(row.agent_model_id === session.agent_model_id && row.agent_reasoning_effort === session.agent_reasoning_effort
+        && row.agent_service_tier === session.agent_service_tier, 'receiver');
+      // This scoped permission read is newer than the session snapshot. A pause
+      // clears continue_goal, while a legitimate wake may already be busy.
+      const matchesLaunch = activated
+        ? this.active(row)
+        : row.status === 'ready' && !row.active_turn_id && !row.continue_goal && row.updated_at === session.updated_at;
+      this.require(matchesLaunch, 'activation');
     }
     return session;
   }
@@ -174,8 +234,10 @@ export class ManagedSessions {
     opened(sessionId);
     // A pause can land after creation but before the first GET. Keep the verified
     // pointer for recovery, but never use the newer read as permission to wake.
-    this.require(created.updated_at === session.updated_at, 'receiver');
+    this.require(created.updated_at === session.updated_at && created.agent_model_id === session.agent_model_id
+      && created.agent_reasoning_effort === session.agent_reasoning_effort && created.agent_service_tier === session.agent_service_tier, 'receiver');
     const guarded = await this.prepare(receiver);
+    if (target.unrestrictedExecutor) this.require(guarded === true, 'prepare');
     if (guarded) this.require(typeof created.updated_at === 'string' && created.updated_at.trim(), 'receiver');
     // Older Core versions have only readback. Never retry a guarded write without its condition.
     await this.launchReceiver(receiver, session);

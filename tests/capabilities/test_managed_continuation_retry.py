@@ -203,7 +203,8 @@ def test_retry_never_rebinds_original_request_or_bypasses_missing_evidence(monke
     monkeypatch.setattr(managed_retry, "native_goal_source", lambda *a: (None, tmp_path))
     monkeypatch.setattr(managed_retry, "_inspect_turn_native_journals", lambda *a, **kw: "absent")
     probe = managed_retry.recovery_probe(service, actor, choices=choices)
-    for history in (events[:-1], events + [{"kind": "turn.started"}], events[:3] + [
+    for history in (events[:-1], events[:-1] + [{**events[-1], "payload": {}}],
+                    events + [{"kind": "turn.started"}], events[:3] + [
             {"kind": "native_loopx.result", "payload": {}}, events[-1]]):
         store.recovery_events.return_value = history
         assert not probe(operation, prior)

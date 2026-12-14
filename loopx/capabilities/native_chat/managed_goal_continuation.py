@@ -26,7 +26,7 @@ from .managed_retry import (
     progress_after_failed_choice, recent_automatic_turns, recovery_probe, retained_choice_owner,
     retry_candidate, scheduled_followup, stopped_turn_observation, owned_choice_execution,
 )
-from .steward_commands import native_agent_todos, native_command, native_goal_source
+from .steward_commands import is_preparation_lease_key, native_agent_todos, native_command, native_goal_source
 from .steward_monitor_turns import (
     ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
     ADVANCEMENT_ATTEMPT_SUFFIXES,
@@ -496,6 +496,12 @@ def _resolve_managed_advancement_operation_id(
     )
 
 
+def _review_obligation(guard: Mapping[str, Any]) -> str | None:
+    packet = guard.get("replan_action_packet")
+    key = packet.get("obligation_id") if isinstance(packet, Mapping) else None
+    return key if isinstance(key, str) and key else None
+
+
 def _pending_replan(
     service: ManagedSessionTurn, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str,
 ) -> str | None:
@@ -731,6 +737,21 @@ def _alternative_workspace_repair(
     return None
 
 
+def workspace_repair_decision(
+    service: Any, actor: Mapping[str, Any], session: Mapping[str, Any], guard: dict[str, Any],
+    routes: Sequence[str], *, first: bool,
+) -> Mapping[str, Any] | None:
+    """Use the same repair selection before opening a thread and on continuation."""
+    eligibility = (guard.get("automation_cadence_readback") or {}).get("eligibility") or {}
+    if guard.get("should_run") is not True or eligibility.get("eligible_now") is False:
+        return None
+    if guard.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
+        return guard
+    if first and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value:
+        return _alternative_workspace_repair(service, actor, session, guard, routes)
+    return None
+
+
 def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str], *,
                        session: Mapping[str, Any] | None = None, enrolling: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Use the same admitted directory in the idle preview, binding and execution."""
@@ -751,12 +772,7 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
         if eligibility.get("eligible_now") is False:
             record_check(controller, sid, "scheduled", next_eligible_at_ms=eligibility.get("next_eligible_at_ms"))
             return actor, guard
-        repair: Mapping[str, Any] | None = None
-        if guard.get("should_run") is True:
-            if action == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
-                repair = guard
-            elif action == EffectiveAction.NORMAL_RUN.value and not attempt:
-                repair = _alternative_workspace_repair(service, actor, session or {}, guard, routes)
+        repair = workspace_repair_decision(service, actor, session or {}, guard, routes, first=not attempt)
         if repair:
             from .managed_worktree import prepare_worktree
 
@@ -766,8 +782,18 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
             actor = prepare_worktree(service, actor, dict(repair), enrolling=enrolling)
             continue
         known = action if isinstance(action, str) and action in EffectiveAction._value2member_map_ else None
-        supported = action in (EffectiveAction.NORMAL_RUN.value, EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value,
-                               EffectiveAction.LARK_INBOX_REPLY_DUE.value)
+        if guard.get("should_run") is True and action == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value:
+            # Quota requests a review, but an earlier attempt can still own it.
+            # The worker checks after the busy fence. Preview must check too,
+            # without submitting the review or the idle fallback.
+            if enrolling:
+                obligation = _review_obligation(guard)
+                if not obligation:
+                    record_check(controller, sid, "blocked", action=known)
+                elif _pending_replan(service, actor, guard, obligation):
+                    record_check(controller, sid, "eligible", action=known)
+            return actor, guard
+        supported = action in (EffectiveAction.NORMAL_RUN.value, EffectiveAction.LARK_INBOX_REPLY_DUE.value)
         record_check(controller, sid, "eligible" if guard.get("should_run") is True and supported
                      else "blocked" if guard.get("should_run") is True else "waiting", action=known)
         return actor, guard
@@ -818,8 +844,9 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         # preemption cleared, keeping the same execution context for binding.
     operation: str | None
     if action == "autonomous_replan_required":
-        obligation = (guard.get("replan_action_packet") or {}).get("obligation_id")
-        if not isinstance(obligation, str) or not obligation:
+        obligation = _review_obligation(guard)
+        if not obligation:
+            record_check(service.controller, session, "blocked", action=action)
             return None
         operation = _pending_replan(service, actor, guard, obligation)
         if not operation:
@@ -932,6 +959,18 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     if held:
         retained_wait(False)
         rows = [row for row in rows if row["todo_id"] not in held]
+    # Quota readiness identifies the agent. A live execution lease still
+    # belongs to its Turn. Do not consume a new attempt or its bounded retry
+    # while that lease is held. Settlement recovery above keeps precedence.
+    preparation = guard.get("execution_preparation") or {}
+    proof = preparation.get("lease_proof") or {}
+    if (preparation.get("todo_id") == selected_todo_id and preparation.get("agent_id") == agent
+            and preparation.get("reason_code") == "matching_active_task_lease"
+            and not is_preparation_lease_key(proof.get("idempotency_key"))):
+        record_check(service.controller, session, "waiting")
+        rows = [row for row in rows if row["todo_id"] != selected_todo_id]
+        if not rows:
+            return None
     if len(rows) > 1 and action_portfolio_requires_explicit_selection(guard):
         # Existing retained attempts stay retained. With a single remaining
         # candidate preserve the original bound continuation and retry identity.
