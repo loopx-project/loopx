@@ -514,7 +514,27 @@ test('fixed handoff slice bounds SQLite reads and resumes a tool spanning pages'
       if (added === 3600) h.store.appendEvent('source', 'job', 'turn.done', { stopReason: 'end_turn' });
       assert.deepEqual(await pages(), baseline);
     }
-    assert.deepEqual(counts, Array(9).fill(2));
+    assert.deepEqual(counts, [2]);
+    grant('long-reader');
+    counts.length = 0;
+    const long = [];
+    for (const offset of [0, 64, 128, 0]) {
+      let page = await read('long-reader', offset);
+      if (!offset && !long.length) {
+        for (let i = 0; i < 8; i++) {
+          assert.equal(page.receipt.coverage_state, 'partial');
+          assert.equal(page.context.slice, undefined);
+          page = await read('long-reader', offset);
+        }
+      }
+      assert.equal(page.context.slice?.offset, offset);
+      long.push(page.context.slice);
+    }
+    assert.deepEqual(long[0], long[3]);
+    assert.equal(long[2]?.next_offset, null);
+    assert.deepEqual(counts, [...Array(8).fill(600), 3]);
+    h.store.db.prepare('DELETE FROM context_reference_grants WHERE owner = ?').run('long-reader');
+    assert.equal((await read('long-reader', 0)).context.slice, undefined);
 
     h.store.appendEvent('source', 'next', 'turn.started', { text: 'inspect' });
     h.store.appendEvent('source', 'next', 'tool.start', { id: 'slow', name: 'shell' });

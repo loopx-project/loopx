@@ -1340,6 +1340,13 @@ function rowToExtractedRecord(r: StoredTurnRow): ExtractedTurnRecord {
   };
 }
 
+interface RedactedSlice {
+  redactedEntries: WorkerSessionSliceResult['entries'];
+  totalChars: number;
+  isClosed: boolean;
+  redactions: RedactionCategory[];
+}
+
 /**
  * Default Workbench SQLite provider combining:
  * - Opt-in lazy schema creation (never mutates baseline Workbench SQLite until an enabled read executes)
@@ -1356,7 +1363,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
   private readonly maxEventsPerSync: number;
   private readonly maxCandidateTurns: number;
   // Only reached after the caller's grants have been resolved for this read.
-  private readonly pendingSlices = new Map<string, {
+  private readonly sliceReads = new Map<string, RedactedSlice | {
     cursor: number;
     entries: Array<{ event_kind: SessionEventKind; text: string } | null>;
     assistantText: string;
@@ -2319,12 +2326,20 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     // Re-resolve the authorized range before resuming. Only decode this page.
     const ceiling = target.maxSeq ?? Number.MAX_SAFE_INTEGER;
     const last = this.store.db.prepare(
-      'SELECT seq FROM events WHERE thread_id=? AND turn_id=? AND seq<=? ORDER BY seq DESC LIMIT 1',
-    ).get(target.threadId, turnId, ceiling) as { seq: number } | undefined;
+      'SELECT seq, ts FROM events WHERE thread_id=? AND turn_id=? AND seq<=? ORDER BY seq DESC LIMIT 1',
+    ).get(target.threadId, turnId, ceiling) as { seq: number; ts: string } | undefined;
     if (!last) return missing;
-    const key = JSON.stringify([target.threadId, turnId, toolTargetId, target.maxSeq]);
-    const prior = this.pendingSlices.get(key);
-    this.pendingSlices.delete(key);
+    const fixed = target.maxSeq !== undefined;
+    const key = JSON.stringify([target.threadId, turnId, toolTargetId, target.maxSeq,
+      fixed ? [last.seq, last.ts] : null]);
+    const prior = this.sliceReads.get(key);
+    if (prior && !('cursor' in prior)) return this.slicePage(target, turnId, opts, prior);
+    this.sliceReads.delete(key);
+    const reserveSlot = () => {
+      if (this.sliceReads.size >= this.maxCandidateTurns) {
+        this.sliceReads.delete(this.sliceReads.keys().next().value!);
+      }
+    };
     const rawEvents = this.store.listTurnEvents(target.threadId, turnId,
       prior ? prior.cursor + 1 : -Infinity, last.seq, this.maxEventsPerSync);
     if (!rawEvents.length) return missing;
@@ -2424,12 +2439,10 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     if (scanned < last.seq) {
       // Later updates, replacements or redactions can change character offsets.
       // Never publish a provisional page or advance its output offset.
-      this.pendingSlices.set(key, {
+      reserveSlot();
+      this.sliceReads.set(key, {
         cursor: scanned, entries: rawEntries, assistantText, isClosed, tools: openSliceTools,
       });
-      if (this.pendingSlices.size > this.maxCandidateTurns) {
-        this.pendingSlices.delete(this.pendingSlices.keys().next().value!);
-      }
       return { ...missing, coverageState: 'partial', reasonCode: 'budget_truncated' };
     }
     for (const open of openSliceTools.values()) {
@@ -2450,6 +2463,22 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         return { event_kind: entry.event_kind, text: safe.text };
       });
     const totalChars = redactedEntries.reduce((acc, e) => acc + e.text.length, 0);
+    const result = { redactedEntries, totalChars, isClosed, redactions: [...redactions] };
+    // Only fixed snapshots are immutable. Bound retained text and entry overhead independently.
+    if (fixed && totalChars <= HARD_SLICE_MAX_CHARS * this.maxCandidateTurns &&
+        redactedEntries.length <= this.maxEventsPerSync) {
+      reserveSlot();
+      this.sliceReads.set(key, result);
+    }
+    return this.slicePage(target, turnId, opts, result);
+  }
+
+  private slicePage(
+    target: WorkerSessionBindingTarget, turnId: string,
+    opts: { eventRef: string; offset: number; maxChars: number }, result: RedactedSlice,
+  ): ReturnType<SessionRetrievalProvider['readSlice']> {
+    const { redactedEntries, totalChars, isClosed } = result;
+    const redactions = new Set(result.redactions);
     const offset = Math.max(0, Math.min(opts.offset, totalChars));
     let remaining = opts.maxChars;
     let cursor = 0;
