@@ -281,7 +281,10 @@ def _error_packet(
 def _require_non_empty_path(value: str, flag: str) -> Path:
     if not str(value).strip():
         raise ValueError(f"{flag} must be a non-empty path")
-    return Path(str(value)).expanduser()
+    try:
+        return Path(str(value)).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
 
 
 def _invalid_configuration_packet(
@@ -327,28 +330,34 @@ def _load_registry_and_runtime_root(
     registry_path: Path,
     runtime_root_arg: str | None,
 ) -> tuple[dict[str, Any], Path]:
-    if runtime_root_arg is not None:
-        if not str(runtime_root_arg).strip():
-            raise ValueError("--runtime-root must be a non-empty path")
-        if command == "target":
-            return {}, resolve_runtime_root(
-                {}, runtime_root_arg, registry_path=registry_path
+    try:
+        if runtime_root_arg is not None:
+            _require_non_empty_path(runtime_root_arg, "--runtime-root")
+            if command == "target":
+                return {}, resolve_runtime_root(
+                    {}, runtime_root_arg, registry_path=registry_path
+                )
+        expanded_registry = registry_path.expanduser()
+        if expanded_registry.is_symlink() and not expanded_registry.exists():
+            raise FileNotFoundError(
+                f"registry path is a broken symlink: {registry_path}"
             )
-    expanded_registry = registry_path.expanduser()
-    if expanded_registry.is_symlink() and not expanded_registry.exists():
-        raise FileNotFoundError(f"registry path is a broken symlink: {registry_path}")
-    registry = load_registry(registry_path)
-    if runtime_root_arg is None:
-        raw_common = registry.get("common_runtime_root")
-        if raw_common is not None and (
-            not isinstance(raw_common, str) or not raw_common.strip()
-        ):
-            raise ValueError("registry common_runtime_root must be a non-empty path")
-    runtime_root = resolve_runtime_root(
-        registry,
-        runtime_root_arg,
-        registry_path=registry_path,
-    )
+        registry = load_registry(registry_path)
+        if runtime_root_arg is None:
+            raw_common = registry.get("common_runtime_root")
+            if raw_common is not None and (
+                not isinstance(raw_common, str) or not raw_common.strip()
+            ):
+                raise ValueError(
+                    "registry common_runtime_root must be a non-empty path"
+                )
+        runtime_root = resolve_runtime_root(
+            registry,
+            runtime_root_arg,
+            registry_path=registry_path,
+        )
+    except RuntimeError as exc:
+        raise ValueError(f"could not expand home directory: {exc}") from exc
     return registry, runtime_root
 
 

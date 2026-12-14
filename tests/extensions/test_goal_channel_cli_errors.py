@@ -385,3 +385,59 @@ def test_target_list_anchors_relative_runtime_root_from_external_cwd(
     assert payload["ok"] is True
     assert payload["details"] == {"target_count": 0, "items": []}
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="POSIX ~user home lookup raises RuntimeError"
+)
+def test_missing_home_user_paths_return_structured_invalid_configuration(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    registry = tmp_path / "registry.json"
+    registry_bytes = json.dumps({"goals": []}).encode("utf-8")
+    registry.write_bytes(registry_bytes)
+
+    for cmd, operation, goal_id in (
+        (
+            [
+                "--format",
+                "json",
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                "~loopx-missing-account/runtime",
+                "goal-channel",
+                "doctor",
+                "--goal-id",
+                "goal-1",
+            ],
+            "doctor",
+            "goal-1",
+        ),
+        (
+            [
+                "--format",
+                "json",
+                "--registry",
+                str(registry),
+                "goal-channel",
+                "target",
+                "list",
+                "--target-path",
+                "~loopx-missing-account/targets.json",
+            ],
+            "target",
+            None,
+        ),
+    ):
+        result = _run_cli(*cmd, cwd=outside)
+        _assert_invalid_configuration(
+            result,
+            operation=operation,
+            goal_id=goal_id,
+            private_root=tmp_path,
+        )
+    assert registry.read_bytes() == registry_bytes
+    assert list(outside.iterdir()) == []
