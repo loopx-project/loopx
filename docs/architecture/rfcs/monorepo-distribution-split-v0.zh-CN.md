@@ -164,7 +164,7 @@ Minimal 必须执行并恢复真实的受治理任务；standard 围绕同一内
 | `loopx-capability-<name>`（位于 `packages/`） | 单个 capability 的契约、provider、CLI 子命令、文档 | CODEOWNERS 中的 capability owner | `loopx-core`；可选依赖其他 capability 包 |
 | `loopx`（meta） | 无代码 | 发布负责人 | 以上全部，钉在同一发布列车 |
 
-拆包 meta-package 同版本钉住 `loopx-cli-compat`。该过渡发行物承载现有完整 parser 和 canary 模块。Core 持有 console 入口，在调用 fallback 前核对已安装装配。裸 Core 和独立安装的配套发行物继续沿用现有安装及激活边界。
+拆包 meta-package 同版本钉住 `loopx-cli-compat`。该过渡发行物承载完整 parser、canary 命令和公开的 `loopx.control_plane.testing` 辅助模块。完整安装继续支持原导入路径和 `canary release-qualification` 命令。Core 持有 console 入口，在调用 fallback 前核对已安装装配。裸 Core 和独立安装的配套发行物继续沿用现有安装及激活边界。
 
 这是安装布局。`loopx-core` 中的 CLI handler 和宿主设施不因此进入每次启动的依赖闭包。
 可选 provider 发行物继续遵守 `packages/<package-id>/` 惯例；capability 包这一行不要求每个 provider

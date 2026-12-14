@@ -16,7 +16,14 @@ version = {file = "VERSION"}
 dependencies = {file = "requires-release.txt"}
 
 [tool.setuptools.packages.find]
-include = ["loopx", "loopx.canary", "loopx.canary.*"]
+include = [
+  "loopx",
+  "loopx.canary",
+  "loopx.canary.*",
+  "loopx.cli_commands",
+  "loopx.control_plane.testing",
+  "loopx.control_plane.testing.*",
+]
 
 [tool.setuptools.package-data]
 "*" = ["*.json", "*.md", "*.toml", "*.ts", "*.mjs", "*.js"]
