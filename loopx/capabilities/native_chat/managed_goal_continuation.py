@@ -39,6 +39,7 @@ from .steward_monitor_turns import (
 )
 
 if TYPE_CHECKING:
+    from .managed_history import ManagedHistory
     from .steward_managed_mode import ManagedSessionTurn
 
 
@@ -531,6 +532,7 @@ def _resolve_managed_advancement_operation_id(
     on_limit: Callable[[int], None] | None = None,
     recover: Recover | None = None,
     max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
+    controller: Any = None, index: ManagedHistory | None = None,
 ) -> str | None:
     """Delegate bounded validated_progress continuation to control_plane.turn_driver.loop_controller."""
     return _next_advancement(
@@ -538,6 +540,7 @@ def _resolve_managed_advancement_operation_id(
         decision_for=lambda _, turn: quota_decision if quota_decision is not None else (
             decision_builder(turn) if decision_builder is not None else None
         ), max_turns=max_turns, on_wait=on_wait, on_limit=on_limit, recover=recover,
+        controller=controller, index=index,
     )
 
 
@@ -556,7 +559,7 @@ def _pending_replan(
 def _next_advancement(
     store: Any, actor: dict[str, Any], *, base: str, todo_ids: set[str],
     on_retained: Callable[[str, Mapping[str, Any], bool, Mapping[str, Any] | None], None] | None = None,
-    controller: Any = None, choices: Mapping[str, str] | None = None,
+    controller: Any = None, choices: Mapping[str, str] | None = None, index: ManagedHistory | None = None,
     decision_for: Callable[[str, str], Mapping[str, Any] | None],
     on_wait: Callable[[bool], None] | None = None,
     on_limit: Callable[[int], None] | None = None,
@@ -625,7 +628,7 @@ def _next_advancement(
             recovered.add(tid)
         if (result.get("result_kind") == "wait" and lineage.get("agent_id") == actor.get("agent_id")
                 and lineage.get("goal_id") == actor.get("goal_id")):
-            newer = _progress_after_wait(store, actor, tid, turn, following)
+            newer = _progress_after_wait(store, actor, tid, turn, following, controller=controller, index=index)
             if newer is not None:
                 result = newer
                 recovered.add(tid)
@@ -633,8 +636,8 @@ def _next_advancement(
         selected.add(tid)
         final_todo = tid
 
-    index = len(attempts) - 1
-    previous = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{index}" if index else base
+    last_slot = len(attempts) - 1
+    previous = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{last_slot}" if last_slot else base
     final_turn = attempts[-1][1]
     proof = None
     if (controller is not None and executions[-1].get("status") == "stopped"
@@ -704,7 +707,7 @@ def current_advancement_choice(
     index = managed_history(store, actor["session_id"], original, active=active)
     revision = reviewed_revisions(store, controller, actor, original, history, index=index).get(todo_id)
     return revision is not None and revision == revisions[todo_id] and _resolve_managed_advancement_operation_id(
-        store, actor, row, revision=revision, quota_decision=decision,
+        store, actor, row, revision=revision, quota_decision=decision, controller=controller, index=index,
     ) is not None
 
 
@@ -933,7 +936,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         return _resolve_managed_advancement_operation_id(
             service.store, actor, row, revision=revisions[tid], on_wait=retained_wait, on_limit=reached_limit,
             recover=recovery_probe(service, actor, todo_id=tid) if allow_retry else None,
-            decision_builder=lambda turn_id: decision_for(tid, turn_id),
+            decision_builder=lambda turn_id: decision_for(tid, turn_id), controller=service.controller, index=index,
         )
 
     activity = session_row.get("last_activity_at")
@@ -957,7 +960,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     # no longer requires an explicit selection.
     held = held_choice_ids(
         service.store, session_row, actor, guard, revisions, controller=service.controller, history=history,
-        earlier=index.earlier_choices(service.store, session, revisions, history), explicit=index.last_explicit,
+        earlier=index.earlier_choices(service.store, session, revisions, history), index=index,
     )
     if held:
         retained_wait(False)
@@ -983,7 +986,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
                 service.store, actor, base=base, todo_ids=set(revisions),
                 decision_for=decision_for, on_wait=retained_wait, on_limit=reached_limit,
                 recover=recovery_probe(service, actor, choices=revisions),
-                on_retained=retain, controller=service.controller, choices=revisions,
+                on_retained=retain, controller=service.controller, choices=revisions, index=index,
             )
             if operation is None:
                 retained = followup.get("exclude_todo_id")

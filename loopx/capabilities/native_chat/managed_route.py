@@ -96,7 +96,7 @@ def _reviewed_work(
 
 
 def _exhausted(store: Any, controller: Any, actor: dict[str, Any], turn: dict[str, Any],
-               todo: str, revision: str) -> bool:
+               todo: str, revision: str, index: ManagedHistory) -> bool:
     """Require the existing controller's entire history, including any recovered final receipt."""
     from .managed_goal_continuation import _next_advancement
 
@@ -116,7 +116,7 @@ def _exhausted(store: Any, controller: Any, actor: dict[str, Any], turn: dict[st
 
     _next_advancement(
         store, actor, base=base, todo_ids=set(choices) if choices else {todo}, controller=controller,
-        choices=choices, on_retained=retained, decision_for=lambda *_: None,
+        choices=choices, on_retained=retained, decision_for=lambda *_: None, index=index,
     )
     return matched
 
@@ -172,7 +172,7 @@ def reviewed_revisions(
                 plans[key] = linked, completed
             targets, completed = plans[key]
             if todo in targets and (not started or completed < started):
-                return _exhausted(store, controller, actor, limit, todo, revision)
+                return _exhausted(store, controller, actor, limit, todo, revision, index)
         return False
 
     result = {}

@@ -108,3 +108,24 @@ def test_segment_requires_the_last_slot_then_a_linked_review_and_survives_paging
     assert (task, changed[task]) not in index.last
     path.write_text(json.dumps({**stop, "_automatic_continuation": False}))
     assert managed_history(store, sid, initial).earlier_choices(store, sid, changed, []) == []
+
+    # Slot reconstruction uses the last observation before that slot.
+    # A later manual stop controls only current eligibility. A request
+    # without a binding cannot supply positive evidence of manual progress.
+    def explicit(status, *, bound):
+        result = {"status": status, "receipt": {"lineage": {"todo_id": task}},
+                  "agent_selection": {"todo_id": task, "host_invoked": True}}
+        turn = save(f"explicit-{len(turns)}", result, selected=task if bound else None)
+        turn["_automatic_continuation"] = False
+        store._turn_path(sid, turn["turn_id"]).write_text(json.dumps(turn))
+        return turn
+
+    earlier = explicit("committed", bound=True)
+    boundary = explicit("committed", bound=False)
+    later = explicit("stopped", bound=False)
+    index = managed_history(store, sid, initial)
+    assert index.explicit_before(task, boundary) == earlier["turn_id"]
+    assert index.explicit_before(task, later) == earlier["turn_id"]
+    assert index.explicit_before(task, None) == later["turn_id"]
+    assert index.explicit_before(other, None) is None
+    assert index.explicit_before(task, {"created_at": "invalid"}) is None

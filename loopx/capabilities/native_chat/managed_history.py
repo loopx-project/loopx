@@ -23,12 +23,19 @@ def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(request, Mapping):
         return {}
     ref = {"id": path.stem, "client": client, "start": started}
-    if turn.get("_automatic_continuation") is False:
-        # Remember only the latest explicit request per task, including
-        # failed attempts. An older success cannot eclipse a later stop.
-        explicit = request.get("todo_id")
-        return {**ref, "explicit": explicit} if isinstance(explicit, str) else {}
     result = completed_native_execution(turn) or {}
+    if turn.get("_automatic_continuation") is False:
+        # A later manual stop shadows any earlier recovery, even when the
+        # user let the agent select the task. Selection alone cannot grant
+        # credit for an explicit advance.
+        explicit = request.get("todo_id")
+        if explicit is None and result.get("status") == "stopped":
+            selection, receipt = result.get("agent_selection"), result.get("receipt")
+            lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else None
+            if (isinstance(selection, Mapping) and selection.get("host_invoked") is True
+                    and isinstance(lineage, Mapping) and selection.get("todo_id") == lineage.get("todo_id")):
+                explicit = selection.get("todo_id")
+        return {**ref, "explicit": explicit} if isinstance(explicit, str) else {}
     choices = request.get("advancement_choices")
     if turn.get("_automatic_continuation") is not True:
         # Pre-provenance choices can retain a stop. They cannot establish
@@ -80,8 +87,18 @@ class ManagedHistory:
     first: dict[tuple[str, str], datetime] = field(default_factory=dict)
     last: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     last_choice: dict[tuple[str, str], str] = field(default_factory=dict)
-    last_explicit: dict[str, str] = field(default_factory=dict)
+    explicit: dict[str, list[tuple[datetime, str]]] = field(default_factory=dict)
     reviews: list[dict[str, Any]] = field(default_factory=list)
+
+    def explicit_before(self, todo: str, following: Mapping[str, Any] | None) -> str | None:
+        """Latest same-task observation in this interval. Never cross the next admitted slot."""
+        end = parse_timestamp(following.get("created_at")) if following is not None else None
+        if following is not None and end is None:
+            return None
+        for started, key in reversed(self.explicit.get(todo, ())):
+            if end is None or started < end:
+                return key
+        return None
 
     def earlier_choices(
         self, store: Any, session: str, revisions: Mapping[str, str], window: list[dict[str, Any]],
@@ -109,8 +126,7 @@ def managed_history(
         if item["id"] == active:
             continue
         if "explicit" in item:
-            if item["explicit"] in revisions:
-                index.last_explicit[item["explicit"]] = item["id"]
+            index.explicit.setdefault(item["explicit"], []).append((item["start"], item["id"]))
         elif "todo" not in item:
             index.reviews.append(item)
         elif item["todo"] in revisions:

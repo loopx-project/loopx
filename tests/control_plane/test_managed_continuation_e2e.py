@@ -18,7 +18,7 @@ from test_original_task_entry import (
 @pytest.mark.parametrize("mode", [
     "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
-    "selection-gap", "selection-gap-intervening", "legacy-choice-gate", "resume-changed",
+    "selection-gap", "selection-gap-intervening", "legacy-choice-gate", "resume-changed", "resume-reselected",
 ])
 def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     environment, cart_host, storage_provider, monkeypatch, mode
@@ -29,7 +29,8 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     configure, *_ = environment
     configure(storage_provider)
     actions, request, controller, _capture, project, runtime = cart_host
-    changed = mode == "resume-changed"
+    reselected = mode == "resume-reselected"
+    changed = reselected or mode == "resume-changed"
     if changed:
         mode = "resume-choice"
     legacy_gate = mode == "legacy-choice-gate"
@@ -183,7 +184,8 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         with adapter.session._launch_guard():
             dispatches.append((adapter.upstream_thread_id, policy["type"]))
         if policy["type"] == "workspaceWrite":
-            if mode == "single-after-gate" or (
+            if (reselected and sum(scope == "workspaceWrite" for _, scope in dispatches) == 5
+                    or mode == "single-after-gate") or (
                 mode == "choose-after-gate" and sum(scope == "workspaceWrite" for _, scope in dispatches) == 2
             ):
                 return {"message": json.dumps({"result_kind": "user_action_required", "classification": "missing_input",
@@ -515,12 +517,27 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
                 sibling = fresh_turn["response"]["native_loopx"]
                 assert sibling["result_kind"] == "validated_progress" and sibling["status"] == "committed"
                 assert sibling["receipt"]["lineage"]["todo_id"] == selected
-                if changed:
-                    # The earlier manual recovery on A is outside both the
-                    # latest reply window and B's new choice operation.
-                    controller.store.append_message(sid, role="agent", origin="native_loopx",
-                                                    turn_id=later["turn"]["turn_id"], text="x" * (512 * 1024))
-                    assert controller.store.previous_reply_turn(sid) is None
+                if reselected:
+                    # The user left selection to the agent. Its actual stop
+                    # on A must shadow the older explicit success on A.
+                    status, gated = request(url, {"agent_id": "codex", "operation_id": "need-terms"})
+                    assert status == 202
+                    locked = controller.wait_for_turn(session_id=sid, turn_id=gated["turn"]["turn_id"], timeout_sec=20)
+                    gate = locked["response"]["native_loopx"]
+                    assert locked["loopx_request"].get("todo_id") is None
+                    assert gate["agent_selection"]["todo_id"] == gate["receipt"]["lineage"]["todo_id"] == choices[0]
+                    assert gate["result_kind"] == "user_action_required"
+                    controller._steward_monitor_next_check.clear()
+                    independent, = pump_managed_session_monitors(controller)
+                    owner = controller.wait_for_turn(session_id=sid, turn_id=independent["turn_id"], timeout_sec=20)
+                    assert owner["loopx_request"]["todo_id"] == selected
+                    assert owner["response"]["native_loopx"]["receipt"]["lineage"]["todo_id"] == selected
+                    return
+                # The same proof must survive paging in both a continuing
+                # segment and a replacement with a smaller portfolio.
+                controller.store.append_message(sid, role="agent", origin="native_loopx",
+                                                turn_id=later["turn"]["turn_id"], text="x" * (512 * 1024))
+                assert controller.store.previous_reply_turn(sid) is None
         assert len({thread for thread, _ in dispatches}) == 1
         return
     if mode in ("ambiguous", "stale", "retained", "new-wait"):
