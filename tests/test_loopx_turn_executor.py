@@ -4004,3 +4004,34 @@ def test_optional_summary_overflow_preserves_validated_fields_and_checks_the_tai
         checked = validate_loopx_turn_host_result(plan, {**candidate, "summary": over, **change})
         assert not checked["ok"], change
     assert not validate_loopx_turn_host_result(plan, {**candidate, "summary": over}, from_journal=True)["ok"]
+
+
+def test_codex_observed_completion_requires_independent_acceptance_before_checkpoint():
+    from loopx.control_plane.turn_driver.host_recovery import _accept_codex_completion
+
+    plan = _codex_plan()
+    plan["work_contract"] = plan["turn_envelope"]
+    candidate = _host_result(plan, kind="validated_completion")
+    candidate.update(work_evidence=["artifact:result"], validation_evidence=["check:independent"])
+    journal = {"turn_key": candidate["turn_key"], "host_attempt_count": 1}
+    snapshots = []
+
+    def recover(result, digest="a" * 64, status="passed"):
+        return _accept_codex_completion(
+            journal, plan, {"candidate": result, "native_session_sha256": "a" * 64},
+            session_binding_resolver=lambda _: {"native_session_sha256": digest},
+            task_validator=lambda *_: {"status": status, "validator_kind": "fixture", "summary": "Independent artifact check."},
+            completion_lifecycle_configured=True, persist_journal=snapshots.append,
+        )
+
+    assert not recover(candidate, status="failed")
+    assert not recover(candidate, digest="b" * 64)
+    assert not recover({**candidate, "turn_key": "sha256:" + "f" * 64})
+    assert not recover({**candidate, "work_evidence": []})
+    assert not recover(_host_result(plan))
+    assert not snapshots and "host_result" not in journal
+    assert recover(candidate)
+    assert [entry["completed_phases"] for entry in snapshots] == [
+        ["host_execute", "typed_result"], ["host_execute", "typed_result", "validation"],
+    ]
+    assert journal["host_attempt_count"] == 1 and journal["task_validation"]["ok"]
