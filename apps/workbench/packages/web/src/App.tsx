@@ -139,6 +139,7 @@ import { ActivityPage } from './components/ActivityPage';
 import { ContinuationSwitch, LaunchedConversation, ManagedConversation } from './components/OriginalConversations';
 import { AttachedHistory } from './components/AttachedHistory';
 import { AgentHandoffDialog } from './components/AgentHandoffDialog';
+import { RenameGoalDialog } from './components/RenameGoalDialog';
 import { GoalDetails } from './components/GoalDetails';
 import { GoalsPage } from './components/GoalsPage';
 import {
@@ -1111,6 +1112,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     ? goalRequest.goalId
     : null;
   const onGoals = view === 'goals' && !selectedId && !readerGoalId && goalReaderAvailable;
+  const [renameTarget, setRenameTarget] = useState<{ goalId: string; title: string } | null>(null);
+  const openRenameGoal = goalReaderAvailable && !readOnlySession && hostUp && !hostId && !loopxRead.failure
+    ? (goalId: string, title: string) => setRenameTarget({ goalId, title }) : undefined;
   const [goalTools, setGoalTools] = useState<HTMLDivElement | null>(null);
   const readerGoal = readerGoalId ? loopxStatus?.goals.find(goal => goal.goalId === readerGoalId) : undefined;
   const inGoalSteward = Boolean(readerGoalId && goalRequest?.section === 'steward');
@@ -4208,6 +4212,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         {/* footerNotice: while the login came through a link, its running-out is standing
             business — pinned at the sidebar's foot above the buttons, a tap from the fix. */}
         <Sidebar
+          onRenameGoal={openRenameGoal}
           personalDirectory={personal?.directory}
           storagePrefix={showcase ? 'calli.showcase.sidebar' : undefined}
           showEmptySections={!showcase}
@@ -4790,7 +4795,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 : <GoalDetails machineAvailable={hostUp && (!hostId || hostsLoaded)} token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
                     attention={loopxStatus?.attention.find(item => item.goalId === readerGoalId)}
                     section={goalRequest?.section ?? null}
-                    directReader headerSlot={goalTools} onChanged={goalsChanged} goalTurns={goalTurns}
+                    directReader headerSlot={goalTools} onRenameGoal={openRenameGoal} onChanged={goalsChanged} goalTurns={goalTurns}
                     onAskSteward={draft => openGoalDetailReader(readerGoalId, 'steward', { stewardDraft: { hostId, text: draft } })}
                     cadenceThreadId={goalRequest?.cadenceContext?.api === api ? goalRequest.cadenceContext.threadId : undefined}
                     onOpenCadenceThread={thread => openCadenceThread(readerGoalId, thread)}
@@ -5408,6 +5413,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         return (
           <GoalItemActions.Provider value={goalItemActions(activeGoalPanel.goalId, boundThread)}>
           <GoalDetailPanel
+            onRenameGoal={openRenameGoal}
             key={`${hostId ?? ''}:${activeGoalPanel.threadId ?? 'steward'}:${activeGoalPanel.goalId}`}
             token={token}
             surfaceApi={api}
@@ -5536,6 +5542,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             setAddAgentOpen(false);
           }}
         />
+      )}
+      {renameTarget && openRenameGoal && (
+        <RenameGoalDialog key={renameTarget.goalId} token={token} {...renameTarget}
+          onClose={() => setRenameTarget(null)} onSaved={goalsChanged} />
       )}
       {pendingGoal && (
         <GoalConfirm continueGoal={ownerView && !pendingGoal.videos?.length ? draftContinue : undefined} api={api} token={token} agent={draftAgent} agentLabel={agentLabel} cwd={draftCwd} permission={draftGoalLevel} prefill={pendingGoal} text={pendingGoal.text}

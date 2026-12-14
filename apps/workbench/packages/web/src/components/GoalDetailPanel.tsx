@@ -18,6 +18,7 @@ export const GOAL_PANEL_DEFAULT_WIDTH = 448;
 export interface GoalDetailPanelProps {
   token: string | undefined;
   cadenceThreadId?: string | null;
+  onRenameGoal?: (goalId: string, title: string) => void;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
   goalTurns?: GoalTurns;
@@ -53,6 +54,7 @@ export function GoalDetailPanel({
   token,
   cadenceThreadId,
   onOpenCadenceThread,
+  onRenameGoal,
   surfaceApi,
   goalTurns,
   surfaceEvent,
@@ -224,6 +226,7 @@ export function GoalDetailPanel({
                 cadenceThreadId={cadenceThreadId}
                 onOpenCadenceThread={onOpenCadenceThread}
                 headerSlot={goalTools}
+                onRenameGoal={missing ? undefined : onRenameGoal}
                 surfaceApi={surfaceApi}
                 surfaceEvent={surfaceEvent}
                 hostId={hostId}
