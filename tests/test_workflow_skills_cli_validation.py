@@ -26,6 +26,7 @@ def _run_cli(
             "PYTHONPATH": str(REPO_ROOT),
             "LOOPX_USAGE_PING": "0",
             "HOME": str(home),
+            "USERPROFILE": str(home),
             "CODEX_HOME": str(home / ".codex"),
             "AGY_HOME": str(home / ".gemini" / "config"),
         },
