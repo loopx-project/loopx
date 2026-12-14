@@ -46,6 +46,19 @@ export function useConversationOpening(sessionId: string | null) {
   return { pending, finish };
 }
 
+// Retain the last complete activity display during a routine poll. Changes to
+// Goal actions and membership must reach readers as soon as Core responds.
+function sameDirectory(previous: LoopxStatus, next: LoopxStatus) {
+  const sameIds = (a?: string[], b?: string[]) =>
+    a === b || (a !== undefined && a.length === b?.length && a.every((id, i) => id === b[i]));
+  return previous.goals.length === next.goals.length && previous.goals.every((goal, i) => {
+    const row = next.goals[i];
+    return goal.goalId === row.goalId && goal.title === row.title && goal.status === row.status
+      && goal.activationState === row.activationState && goal.lifecyclePhase === row.lifecyclePhase
+      && sameIds(goal.agents, row.agents) && sameIds(goal.registeredAgents, row.registeredAgents);
+  });
+}
+
 /** One shared status read for the board metadata and conversation overviews. */
 export function useLoopxStatus(token: string | undefined, refreshMs = 15000, hostId: string | null = null, deferInitial = false) {
   const scope = useMemo(() => ({ token, hostId }), [token, hostId]);
@@ -60,16 +73,21 @@ export function useLoopxStatus(token: string | undefined, refreshMs = 15000, hos
     poll.current = controller;
     const { signal } = controller;
     let timer: ReturnType<typeof setTimeout>;
-    const publish = (status: LoopxStatus) => {
-      if (!signal.aborted) setRead({ scope, loading: false, status, failure: null, at: Date.now() });
+    const publish = (status: LoopxStatus, directoryOnly = false) => {
+      if (signal.aborted) return;
+      const at = Date.now();
+      setRead(previous => {
+        if (directoryOnly && previous?.scope === scope && previous.status && sameDirectory(previous.status, status)) {
+          return previous;
+        }
+        return { scope, loading: false, status, failure: null, at };
+      });
     };
-    let initial = !read.at;
     const readOnce = async () => {
       if (signal.aborted) return;
       try {
-        const status = await fetchLoopxStatus({ token, hostId, signal, onDirectory: initial ? publish : undefined });
+        const status = await fetchLoopxStatus({ token, hostId, signal, onDirectory: rows => publish(rows, true) });
         publish(status);
-        initial = false;
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') return;
         if (!signal.aborted) setRead({ scope, loading: false, status: null, failure: loopxFailureOf(error), at: Date.now() });
