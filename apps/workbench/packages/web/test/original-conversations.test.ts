@@ -854,7 +854,7 @@ test('OriginalConversations starts a managed session from empty state with chose
     session_id: 'managed-new-1', status: 'ready', updated_at: 'created',
     managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: 'unrestricted_explicit' },
     agent_id: 'agy-cli',
-    executor_endpoint_id: 'agy-cli',
+    executor_endpoint_id: 'agy-cli', agent_model_id: 'native', agent_reasoning_effort: 'high',
     transcript_revision: 'rev0',
   };
 
@@ -884,6 +884,12 @@ test('OriginalConversations starts a managed session from empty state with chose
         }, { status: 202 });
       }
     }
+    if (url === '/api/loopx/capabilities') return Response.json({ agents: [
+      { agent: 'agy', goalAgentId: 'agy-cli', reviewedLaunch: { executorId: 'agy-cli' }, available: true },
+    ] });
+    if (url === '/api/agents/agy/models?refresh=1') return Response.json([
+      { id: 'native', label: 'Native', efforts: ['medium', 'high'] },
+    ]);
     if (url === '/api/loopx/api/chat/capabilities') {
       return Response.json({
         ok: true,
@@ -940,7 +946,8 @@ test('OriginalConversations starts a managed session from empty state with chose
   const { t } = await import('../src/i18n');
   assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.original.noSandbox')));
   const { Popover } = await import('../src/components/Popover');
-  const picker = ui.root.findByType(Popover);
+  const menu = (label: string) => ui.root.findAllByType(Popover).find(p => p.props.label === label)!;
+  const picker = menu(t('loopx.original.executor'));
   const options = picker.props.children(() => {});
   assert.equal(options[0].props.disabled, true);
   assert.equal(options[1].props['aria-checked'], true);
@@ -948,6 +955,11 @@ test('OriginalConversations starts a managed session from empty state with chose
   const executor = options.find((option: React.ReactElement) => option.key === 'agy-cli');
   assert.ok(executor && !executor.props.disabled);
   await act(async () => { executor.props.onClick(); });
+  await act(async () => { menu(t('loopx.goal.model')).findByType('button').props.onClick(); });
+  const high = ui.root.findAllByProps({ role: 'menuitemradio' }).find(row =>
+    row.findAllByType('span').some(s => s.children.includes('Native · high')));
+  assert.ok(high);
+  await act(async () => high.props.onClick());
   // Toggle auto-continue OFF explicitly to verify opt-out skips continue_goal and only posts session + turn.
   const optOutSwitch = ui.root.findByProps({ 'data-managed-start-continue': 'true' });
   assert.equal(optOutSwitch.props['aria-checked'], true);
@@ -964,6 +976,7 @@ test('OriginalConversations starts a managed session from empty state with chose
   assert.equal(posts.length, 2);
   assert.equal(posts[0]!.url, '/api/loopx/api/chat/sessions');
   assert.deepEqual(posts[0]!.body, { goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'agy-cli', mode: 'new',
+    agent_model_id: 'native', agent_reasoning_effort: 'high',
     if_no_managed_session: { goal_instance_id: 'lifetime', subscription_slot: null } });
   assert.equal(posts[1]!.url, '/api/loopx/api/chat/sessions/managed-new-1/native-turn');
   assert.equal(posts[1]!.body.agent_id, 'writer');

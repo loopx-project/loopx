@@ -588,6 +588,8 @@ test('the reviewed Core launcher opens one receiver and never runs a competing l
     const [opened, replay] = await Promise.all([service.apply(input), service.apply(input)]);
     assert.equal(threads.length, 1);
     assert.equal(opened.threadId, replay.threadId);
+    await rejects(service.apply({ ...input, agent: 'agy' }), 409);
+    await rejects(service.apply({ ...input, permission: 'full_access' }), 409);
     const noWake = receiver.earlyPause || receiver.wrongInstance;
     assert.equal(receiver.enabled, !noWake);
     assert.equal(service.binding(opened.threadId)?.managedLaunch?.sessionId, receiver.wrongInstance ? undefined : sessionId);
@@ -619,8 +621,10 @@ test('Core launch cannot replace a different account, permission, or longer init
 test('reject an unavailable model before creating a managed Goal, including a change since preview', async () => {
   const manager = fakeManager();
   let offered = 'current';
+  let refreshes = 0;
   Object.assign(manager.api as object, {
-    validateThreadModel: async (agent: string, selection: { model?: string; effort?: string }) => {
+    validateThreadModel: async (agent: string, selection: { model?: string; effort?: string }, refresh = false) => {
+      if (refresh) refreshes++;
       assert.equal(agent, 'agy');
       if (selection.model !== offered || selection.effort !== 'high') throw new HttpError(400, 'unavailable choice');
     },
@@ -634,10 +638,12 @@ test('reject an unavailable model before creating a managed Goal, including a ch
   await rejects(service.preview({ ...input, effort: 'low' }, undefined, true), 400);
   assert.equal(proposals.size, prior);
   const { proposalId } = await service.preview(input, undefined, true);
+  assert.equal(refreshes, 0);
   offered = 'another';
   await rejects(service.apply({ ...input, proposalId }, true), 400);
   assert.equal(applies, before);
   assert.equal(threads.length, 0);
+  assert.equal(refreshes, 1);
 });
 
 test('only the owner can confirm a reviewed initial managed executor, without a local fallback', async () => {

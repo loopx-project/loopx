@@ -11,6 +11,7 @@ import {
   configureManagedContinuation,
   fetchManagedExecutors,
   fetchManagedModels,
+  fetchReviewedModels,
   inspectManagedTurn,
   normalizeAgentIdDraft,
   readManagedDirectory,
@@ -247,8 +248,9 @@ function ManagedLaunchPicker({ choice, disabled, subscription = false }: {
   useLayoutEffect(() => () => request.current?.abort(), [token, goalId, selected?.id, disabled]);
   if (!selected) return null;
   const automatic = subscription ? t('loopx.original.hostSubscription') : t('loopx.original.hostModel');
-  // Managed-only endpoints cannot use the ordinary Chat discovery route.
-  if (!subscription && !selected.available && !current) return <span className="original-control-reason">{automatic}</span>;
+  const native = selected.managedUnrestrictedAvailable && !getLoopxHostId();
+  if (!subscription && !selected.available && !native && !current) return <span className="original-control-reason">{automatic}</span>;
+  const picked = (item: ManagedLaunchOption) => current?.value === item.value && current.effort === item.effort;
   const prepare = async () => {
     request.current?.abort();
     const ctrl = new AbortController();
@@ -256,6 +258,7 @@ function ManagedLaunchPicker({ choice, disabled, subscription = false }: {
     try {
       const next = subscription
         ? (selected.subscriptionSupported ? await fetchManagedSubscriptions(token, ctrl.signal) : [])
+        : native ? await fetchReviewedModels(selected.id, token, ctrl.signal)
         : (selected.available ? await fetchManagedModels(goalId, selected.id, token, ctrl.signal) : null);
       ctrl.signal.throwIfAborted();
       setItems(next);
@@ -278,15 +281,15 @@ function ManagedLaunchPicker({ choice, disabled, subscription = false }: {
         ? <p role="alert" className="goal-failure">{t('loopx.original.subscriptionUnavailable')}</p> : null}
       <button type="button" className="pop-item" role="menuitemradio" aria-checked={!current}
         onClick={() => { setCurrent(undefined); close(); }}>{automatic}</button>
-      {items?.map(item => <button key={item.value} type="button" className="pop-item" role="menuitemradio"
-        aria-checked={current?.value === item.value} onClick={() => {
+      {items?.map(item => <button key={JSON.stringify([item.value, item.effort])} type="button" className="pop-item" role="menuitemradio"
+        aria-checked={picked(item)} onClick={() => {
           // Selecting a model or subscription also commits the currently suggested executor.
           choice.setId(selected.id);
           setCurrent(item);
           close();
         }}>
         <span className="pop-item-text">{item.label}</span>
-        {current?.value === item.value && <IconCheck size={14} />}
+        {picked(item) && <IconCheck size={14} />}
       </button>)}
     </>}
   </Popover>;
@@ -766,7 +769,7 @@ function AgentConversations({
       }
       const opened = await launchEmployee({
         goalId, managedAgentId: agentId, executorId: executor.id, token, signal,
-        modelId: choice.model?.value, subscriptionSlot: choice.slot?.value, expectedInstance: view.instance,
+        modelId: choice.model?.value, effort: choice.model?.effort, subscriptionSlot: choice.slot?.value, expectedInstance: view.instance,
       }, autoContinueOnStart, executor.managedUnrestrictedAvailable);
       if (signal.aborted || actionGenRef.current !== gen || !opened.session) return;
       if (getLoopxHostId() !== launchHost) throw new ManagedDirectoryChanged();
@@ -1016,7 +1019,7 @@ function AgentConversations({
       <details><summary>{t('statusPanel.sessionId')}</summary><small>{selected.sessionId}</small>
         {view.kind === 'history' && observed?.sessionId === selected.sessionId && !refreshError && <>
           <div>{t('loopx.original.executor')} · {observed.executorId ?? t('common.unknown')}</div>
-          <div>{t('loopx.goal.model')} · {observed.modelId ?? t('common.unknown')}</div>
+          <div>{t('loopx.goal.model')} · {observed.modelId ?? t('common.unknown')}{observed.effort && <> · {observed.effort}</>}</div>
           {!observed.unrestricted && <div>{t('statusPanel.permission')} · {t('common.unknown')}</div>}
           {canManage && <div>{t('loopx.original.subscription')} · {observed.subscriptionSlot ?? t('common.unknown')}</div>}
         </>}
@@ -1245,7 +1248,7 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
         try {
           nextLaunch = await launchEmployee({
             goalId, managedAgentId: registered.agentId, executorId: launcher.id, token, signal: ctrl.signal,
-            modelId: registration.model?.value, subscriptionSlot: registration.slot?.value, expectedInstance: binding?.goalInstanceId,
+            modelId: registration.model?.value, effort: registration.model?.effort, subscriptionSlot: registration.slot?.value, expectedInstance: binding?.goalInstanceId,
           }, registerContinue, launcher.managedUnrestrictedAvailable);
         } catch (error) {
           nextLaunch = {

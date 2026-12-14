@@ -5,7 +5,8 @@ import {
   type ChatImage,
   type ManagerActiveTurn,
 } from './manager';
-import { loopxApiPath } from './host-url';
+import { getLoopxHostId, loopxApiPath } from './host-url';
+import { fetchGoalCapabilities } from './launch';
 import type { HostTurnObservation } from './status';
 
 export interface OriginalConversation {
@@ -20,6 +21,7 @@ export interface OriginalConversation {
   status?: string | null;
   executorId?: string | null;
   modelId?: string;
+  effort?: string;
   subscriptionSlot?: string;
   unrestricted?: { confirmed: boolean };
   continueGoal?: boolean;
@@ -143,6 +145,7 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
     activeTurnId: typeof row.active_turn_id === 'string' && row.active_turn_id.trim() ? row.active_turn_id.trim() : null,
     status: typeof row.status === 'string' ? row.status : null,
     ...(modelValue(row.agent_model_id) ? { modelId: row.agent_model_id } : {}),
+    ...(modelValue(row.agent_reasoning_effort) ? { effort: row.agent_reasoning_effort } : {}),
     ...(validSubscriptionSlot(row.subscription_slot)
       ? { subscriptionSlot: row.subscription_slot } : {}),
     executorId: typeof row.executor_endpoint_id === 'string' && row.executor_endpoint_id.trim()
@@ -390,7 +393,34 @@ export async function registerGoalAgent(params: {
   };
 }
 
-export interface ManagedLaunchOption { value: string; label: string }
+export interface ManagedLaunchOption { value: string; label: string; effort?: string }
+
+/** Only the local owner sees the reviewed link between a native account and a Core executor. */
+export async function fetchReviewedModels(
+  executorId: string, token: string | undefined, signal: AbortSignal,
+): Promise<ManagedLaunchOption[] | null> {
+  if (getLoopxHostId()) return null;
+  const agents = await fetchGoalCapabilities(token, signal);
+  const matches = agents.filter(a => a.available && a.goalAgentId === executorId && a.reviewedLaunch?.executorId === executorId);
+  if (getLoopxHostId() || matches.length !== 1 || !modelValue(matches[0]?.agent)) return null;
+  const endpoint = '/api/agents/' + encodeURIComponent(matches[0].agent) + '/models?refresh=1';
+  const response = await fetch(endpoint, { headers: { Authorization: `Bearer ${token ?? ''}` }, signal });
+  if (!response.ok) throw new OriginalConversationReadError(response.status);
+  const models: unknown = await response.json();
+  signal.throwIfAborted();
+  if (getLoopxHostId() || !Array.isArray(models)) throw new ManagedDirectoryChanged();
+  const choices: ManagedLaunchOption[] = [];
+  for (const model of models) {
+    if (!object(model) || !modelValue(model.id)) continue;
+    const label = modelValue(model.label) ? model.label : model.id;
+    if (Array.isArray(model.efforts) && model.efforts.length) {
+      for (const effort of new Set(model.efforts)) {
+        if (modelValue(effort)) choices.push({ value: model.id, label: label + ' · ' + effort, effort });
+      }
+    } else if (!model.efforts || Array.isArray(model.efforts)) choices.push({ value: model.id, label });
+  }
+  return choices;
+}
 
 /** Discovery may open a temporary adapter. Only request it for an explicit picker action. */
 export async function fetchManagedModels(
@@ -439,6 +469,7 @@ export async function startManagedSession(params: {
   managedAgentId: string;
   executorId?: string;
   modelId?: string;
+  effort?: string;
   subscriptionSlot?: string;
   expectedInstance?: string | null;
   requireNew?: boolean;
@@ -482,6 +513,10 @@ export async function startManagedSession(params: {
   if (params.modelId !== undefined) {
     if (!body.agent_id || !modelValue(params.modelId)) throw new ManagedModelMismatchError();
     body.agent_model_id = params.modelId;
+  }
+  if (params.effort !== undefined) {
+    if (!params.modelId || !modelValue(params.effort)) throw new ManagedModelMismatchError();
+    body.agent_reasoning_effort = params.effort;
   }
   const res = await fetch(loopxApiPath(base), {
     method: 'POST',
@@ -527,6 +562,11 @@ export async function startManagedSession(params: {
     || (session.requested_agent_model_id != null && session.requested_agent_model_id !== params.modelId))) {
     throw new ManagedModelMismatchError();
   }
+  if (params.effort !== undefined && (opened.effort !== params.effort
+    || (payload.agent_reasoning_effort != null && payload.agent_reasoning_effort !== params.effort)
+    || (session.requested_agent_reasoning_effort != null && session.requested_agent_reasoning_effort !== params.effort))) {
+    throw new ManagedModelMismatchError();
+  }
   if (slot !== undefined && (res.status !== 201 || payload.resumed !== false || opened.subscriptionSlot !== slot)) {
     throw new ManagedSubscriptionError();
   }
@@ -552,7 +592,7 @@ export async function verifyManagedLaunch(
     || (activated
       ? !current.continueGoal || (current.status !== 'ready' && current.status !== 'busy')
       : current.continueGoal || current.updatedAt !== updatedAt || current.status !== 'ready' || current.activeTurnId)
-    || current.modelId !== created.modelId || current.subscriptionSlot !== created.subscriptionSlot
+    || current.modelId !== created.modelId || current.effort !== created.effort || current.subscriptionSlot !== created.subscriptionSlot
     || (unrestricted ? current.unrestricted?.confirmed !== true : !!current.unrestricted)) {
     throw new ManagedDirectoryChanged();
   }

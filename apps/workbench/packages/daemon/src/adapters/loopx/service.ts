@@ -648,8 +648,10 @@ export class LoopxService implements LoopxHooks {
     const needsOwner = this.previews.get(proposalId)?.reviewed || (bound?.managedLaunch && bound.goalAgentId === 'agy-cli');
     if (!owner && (needsOwner || input.unrestrictedExecutor !== undefined)) throw new HttpError(403, 'Owner access required');
     if (known && bound) {
-      if ((needsOwner && (input.unrestrictedExecutor !== bound.goalAgentId || input.agent !== 'agy' || input.permission !== bound.permission))
-          || (!needsOwner && input.unrestrictedExecutor !== undefined)) {
+      const replayAgent = needsOwner ? 'agy' : bound.goalAgentId;
+      if (input.unrestrictedExecutor !== (needsOwner ? bound.goalAgentId : undefined)
+          || (managed && (needsOwner || input.agent !== undefined) && input.agent !== replayAgent)
+          || (managed && (needsOwner || input.permission !== undefined) && input.permission !== bound.permission)) {
         throw new HttpError(409, 'Executor consent mismatch', { code: 'launch_owner_mismatch' });
       }
       if (managed && (input.managedAgentId ?? bound.goalAgentId) !== bound.managedAgentId) {
@@ -684,7 +686,7 @@ export class LoopxService implements LoopxHooks {
       const done = reviewed.status === 'applied' ? reviewed : await (async () => {
         if (this.allowedDir(asked.path) !== asked.path) throw new HttpError(409, '预览里的目录已不在允许的工作区范围内', { code: 'workspace_not_granted' });
         if (asked.reviewed) await this.sessions.executor(asked.reviewed.unrestrictedExecutor);
-        if (managed) await manager.validateThreadModel(asked.agent, selected);
+        await manager.validateThreadModel(asked.agent, selected, !!asked.reviewed);
         return (await applyProposal(proposalId, this.core)).proposal;
       })();
       if (done.status !== 'applied' || done.receipt?.outcome !== 'goal_created') throw new HttpError(409, '核心没有创建这个 Goal（预览可能已过期），请重新预览', { code: 'proposal_not_applied', status: done.status });
@@ -698,6 +700,11 @@ export class LoopxService implements LoopxHooks {
       if (managed) checkManagedReceipt(ids, asked.goalId, member, proposalId);
       const thread = await manager.createThread({
         agent: asked.agent, cwd: asked.path, title: String(params.title ?? goalId), ...threadMode(adapter, asked.permission), ...selected,
+      }).catch(err => {
+        // The durable Goal already exists. A changed catalog or directory after
+        // apply must not direct the user to create another Goal.
+        if (!managed) throw err;
+        throw new HttpError(409, 'Check the original Goal before retrying', { code: 'managed_launch_unconfirmed', goalId });
       });
       const defaultPrompt = `开始推进 Goal「${params.title}」。先核对目标边界和现有待办，再汇报你的计划；遇到权限边界时停下来说明。`;
       const fullObjective = asked.fullObjective?.trim();

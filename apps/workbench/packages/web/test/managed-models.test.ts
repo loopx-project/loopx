@@ -405,3 +405,48 @@ test('a new member launch rejects an occupied directory and contradictory create
   status = 201;
   assert.equal((await start('life')).sessionId, 'run');
 });
+
+test('an owner can pick a native model and effort for a member without opening an ordinary Chat', async ctx => {
+  const { fetchReviewedModels, verifyManagedLaunch } = await import('../src/loopx/original-conversations');
+  const capability = { agent: 'native', goalAgentId: 'primary', available: true, reviewedLaunch: { executorId: 'primary' } };
+  let offered = [capability];
+  let observed = 'high';
+  let reported = 'high';
+  let catalogs = 0;
+  const scoped = () => ({ ...session, agent_reasoning_effort: observed, requested_agent_reasoning_effort: 'high',
+    managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: 'unrestricted_explicit' },
+    subscription_slot: null, continue_goal: false });
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (url === '/api/loopx/capabilities') return Response.json({ agents: offered });
+    if (url === '/api/agents/native/models?refresh=1') {
+      catalogs++;
+      return Response.json([{ id: 'beta', label: 'Second', efforts: ['medium', 'high'] }]);
+    }
+    assert.ok(url.startsWith('/api/loopx/api/chat/sessions'), url);
+    if (init?.method !== 'POST') return Response.json({ ...directory, sessions: url.includes('session_id=') ? [scoped()] : [] });
+    const request = JSON.parse(String(init.body));
+    assert.equal(request.agent_id, 'primary');
+    assert.equal(request.agent_model_id, 'beta');
+    assert.equal(request.agent_reasoning_effort, 'high');
+    return Response.json({ ok: true, resumed: false, session_id: 'run',
+      session: { ...scoped(), agent_reasoning_effort: reported } }, { status: 201 });
+  });
+  const options = () => fetchReviewedModels('primary', undefined, params.signal);
+  assert.deepEqual(await options(), [
+    { value: 'beta', label: 'Second · medium', effort: 'medium' },
+    { value: 'beta', label: 'Second · high', effort: 'high' },
+  ]);
+  offered = [capability, capability];
+  assert.equal(await options(), null);
+  offered = [];
+  assert.equal(await options(), null);
+  assert.equal(catalogs, 1);
+  const start = () => startManagedSession({ ...params, requireNew: true, effort: 'high' });
+  const created = await start();
+  assert.equal(created.effort, 'high');
+  assert.equal(await verifyManagedLaunch(created, true, undefined, params.signal), 'created');
+  observed = 'medium';
+  await assert.rejects(verifyManagedLaunch(created, true, undefined, params.signal));
+  reported = 'low';
+  await assert.rejects(start());
+});

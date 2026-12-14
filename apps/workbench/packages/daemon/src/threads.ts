@@ -2770,7 +2770,10 @@ export class ThreadManager {
   }
 
   /** Use the same checks before committing a Goal as when opening its thread. */
-  async validateThreadModel(agent: string, choice: { model?: string | null; effort?: string | null }) {
+  async validateThreadModel(agent: string, choice: { model?: string | null; effort?: string | null }, refresh = false) {
+    // Confirmation may follow the preview by minutes. Refresh once, on the
+    // explicit action, even if the adapter still considers its cache fresh.
+    if (refresh && (choice.model || choice.effort)) await this.listModels(agent, true);
     const model = choice.model ? await this.validateModel(agent, choice.model) : null;
     const effort = choice.effort ? await this.validateEffort(agent, model, choice.effort) : null;
     return { model, effort };
