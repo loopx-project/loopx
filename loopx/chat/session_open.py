@@ -218,6 +218,10 @@ class ManagedSessionConflict(ValueError):
     """The observed empty member directory is no longer current."""
 
 
+def _unreadable_receiver(_path: Path, error: Exception) -> None:
+    raise ManagedSessionConflict("Could not verify existing conversations. Refresh before retrying.") from error
+
+
 def _validate_managed_launch(
     goal_id: str | None, member: str | None, executor: str, mode: str, slot: str | None,
     condition: Mapping[str, Any] | None, session_id: str | None = None,
@@ -728,7 +732,9 @@ class ChatSessionLifecycleMixin:
                 if if_no_managed_session["goal_instance_id"] != goal_instance_id or any(
                     row.get("managed_agent_id") == managed_agent_id
                     and row.get("goal_instance_id") == goal_instance_id and row.get("status") != "closed"
-                    for _, row in self.store.iter_session_metadata(goal_id=goal_id, channel_id=selected_channel)
+                    for _, row in self.store.iter_session_metadata(
+                        goal_id=goal_id, channel_id=selected_channel, on_error=_unreadable_receiver,
+                    )
                 ):
                     raise ManagedSessionConflict("Refresh the member's original conversations before starting.")
             if session_id is not None:

@@ -360,6 +360,25 @@ def test_first_agy_thread_starts_in_the_admitted_peer_checkout(
     opened, = client.opens
     assert opened["cwd"] == str(checkout) and not opened.get("resume")
     assert managed_oar_permission(runtime, session)["adapter_mode"] == "unrestricted_explicit"
+    # A transient discovery error cannot prove that the member has no receiver.
+    from loopx import chat_store
+    from loopx.chat.session_open import ManagedSessionConflict
+
+    read = chat_store._read_json
+    failures = []
+
+    def fail_once(path):
+        if path == store.sessions_root / sid / "session.json" and not failures:
+            failures.append(path)
+            raise OSError("unavailable receiver")
+        return read(path)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(chat_store, "_read_json", fail_once)
+        with pytest.raises(ManagedSessionConflict):
+            create()
+    assert failures and len(client.opens) == 1 and not client.prompts
+    assert store.load_session(sid) == session
     post = native_post(runtime, sid, member)
     assert post(prepare_continuation=True)[0] == 200
     assert post(continue_goal=True, if_session_updated_at=session["updated_at"])[0] == 200
