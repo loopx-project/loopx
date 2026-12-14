@@ -25,7 +25,7 @@ from ..control_plane.runtime.agent_evidence_history import (
     goal_history_runs,
 )
 from ..history import collect_history, load_registry
-from ..paths import resolve_runtime_root
+from ..paths import resolve_runtime_root, validate_goal_id_path_segment
 from ..rollout_event_log import load_rollout_events, rollout_event_log_path
 from ..status import collect_status
 from .support_control_registry import (
@@ -151,10 +151,12 @@ def handle_supervisor_control_command(
         return None
 
     if args.command == "supervisor-prompt":
+        goal_id = args.goal_id
         try:
+            goal_id = validate_goal_id_path_segment(args.goal_id)
             active_state, resolved_active_state, active_state_source = (
                 resolve_heartbeat_active_state(
-                    goal_id=args.goal_id,
+                    goal_id=goal_id,
                     active_state_arg=args.active_state,
                     registry_path=registry_path,
                     runtime_root_arg=args.runtime_root,
@@ -166,7 +168,7 @@ def handle_supervisor_control_command(
                 agent_registry_path = Path(active_state_source.removeprefix("registry:"))
             agent_id, supervisor = _configured_supervisor(
                 registry_path=agent_registry_path,
-                goal_id=args.goal_id,
+                goal_id=goal_id,
                 agent_id=args.agent_id,
                 disabled_message=(
                     "peer supervisor is disabled; configure it with "
@@ -174,7 +176,7 @@ def handle_supervisor_control_command(
                 ),
             )
             payload = build_supervisor_prompt(
-                goal_id=args.goal_id,
+                goal_id=goal_id,
                 active_state=str(
                     resolved_active_state
                     or active_state
@@ -186,7 +188,7 @@ def handle_supervisor_control_command(
         except Exception as exc:
             payload = {
                 "ok": False,
-                "goal_id": args.goal_id,
+                "goal_id": goal_id,
                 "agent_id": args.agent_id,
                 "error": str(exc),
             }
@@ -194,37 +196,43 @@ def handle_supervisor_control_command(
         return 0 if payload.get("ok") else 1
 
     agent_registry_path = fallback_global_registry(registry_path, args.runtime_root)
+    goal_id = args.goal_id
     try:
+        goal_id = validate_goal_id_path_segment(args.goal_id)
         agent_id, supervisor = _configured_supervisor(
             registry_path=agent_registry_path,
-            goal_id=args.goal_id,
+            goal_id=goal_id,
             agent_id=args.agent_id,
         )
         registry = load_registry(agent_registry_path)
-        runtime_root = resolve_runtime_root(registry, args.runtime_root)
+        runtime_root = resolve_runtime_root(
+            registry,
+            args.runtime_root,
+            registry_path=agent_registry_path,
+        )
         if args.command == "supervisor-observe":
             status_payload = collect_status(
                 registry_path=agent_registry_path,
                 runtime_root_override=str(runtime_root),
                 limit=5,
-                goal_id=args.goal_id,
+                goal_id=goal_id,
             )
             rollout_events = load_rollout_events(
-                rollout_event_log_path(runtime_root, args.goal_id),
+                rollout_event_log_path(runtime_root, goal_id),
                 limit=400,
             )
             history_runs = goal_history_runs(
                 collect_history(
                     registry_path=agent_registry_path,
                     runtime_root=runtime_root,
-                    goal_id=args.goal_id,
+                    goal_id=goal_id,
                     limit=80,
                 ),
-                args.goal_id,
+                goal_id,
             )
             evidence_logs = {
                 peer: build_agent_scoped_evidence_log(
-                    goal_id=args.goal_id,
+                    goal_id=goal_id,
                     agent_id=peer,
                     rollout_events=rollout_events,
                     history_runs=history_runs,
@@ -233,25 +241,25 @@ def handle_supervisor_control_command(
                 for peer in supervisor.get("supervised_agents") or []
             }
             payload = build_supervisor_observation_packet(
-                goal_id=args.goal_id,
+                goal_id=goal_id,
                 supervisor=supervisor,
                 status_payload=status_payload,
                 evidence_logs=evidence_logs,
             )
             renderer = render_supervisor_observation_markdown
         else:
-            log_path = supervisor_event_log_path(runtime_root, args.goal_id)
+            log_path = supervisor_event_log_path(runtime_root, goal_id)
             if args.supervisor_event_action == "list":
                 if args.execute or args.decision_json or args.receipt_json:
                     raise ValueError("list does not accept event JSON or --execute")
-                payload = load_supervisor_event_projection(log_path, goal_id=args.goal_id)
+                payload = load_supervisor_event_projection(log_path, goal_id=goal_id)
             elif args.supervisor_event_action == "propose":
                 if not args.decision_json or args.receipt_json:
                     raise ValueError("propose requires only --decision-json")
                 decision = json.loads(Path(args.decision_json).read_text(encoding="utf-8"))
                 payload = record_supervisor_proposal(
                     log_path=log_path,
-                    goal_id=args.goal_id,
+                    goal_id=goal_id,
                     supervisor=supervisor,
                     decision=decision,
                     execute=bool(args.execute),
@@ -262,17 +270,17 @@ def handle_supervisor_control_command(
                 receipt = json.loads(Path(args.receipt_json).read_text(encoding="utf-8"))
                 payload = record_supervisor_receipt(
                     log_path=log_path,
-                    goal_id=args.goal_id,
+                    goal_id=goal_id,
                     receipt=receipt,
                     execute=bool(args.execute),
                 )
-            payload.setdefault("goal_id", args.goal_id)
+            payload.setdefault("goal_id", goal_id)
             payload.setdefault("supervisor_agent_id", agent_id)
             renderer = render_supervisor_event_markdown
     except Exception as exc:
         payload = {
             "ok": False,
-            "goal_id": args.goal_id,
+            "goal_id": goal_id,
             "supervisor_agent_id": args.agent_id,
             "error": str(exc),
         }
