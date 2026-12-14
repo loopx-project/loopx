@@ -23,6 +23,7 @@ from typing import Any
 import uuid
 from collections.abc import Callable
 from http.client import HTTPException
+from urllib.parse import urlparse
 
 from ..capabilities.issue_fix.github_public import _REPO_PATTERN
 from ..desktop_installation import desktop_installation_status
@@ -170,6 +171,21 @@ def _running_receipt(receipt: dict[str, Any]) -> bool:
         return False
 
 
+_UPDATE_WORKER_ENV_VARS = (
+    "LOOPX_UPDATE_OPERATION_ID",
+    "LOOPX_UPDATE_STATUS_PATH",
+    "LOOPX_UPDATE_WORKER",
+)
+
+
+def _sanitized_child_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Strip background update-worker variables before launching long-lived children."""
+    cleaned = dict(os.environ if env is None else env)
+    for key in _UPDATE_WORKER_ENV_VARS:
+        cleaned.pop(key, None)
+    return cleaned
+
+
 def _restart_app(
     app: Path, request_id: str, channel: str, timeout_seconds: int,
     *, target: str | None = None,
@@ -204,6 +220,7 @@ def _restart_app(
             f"--loopx-upgrade-channel={channel}",
             *([f"--loopx-upgrade-target={target}"] if target else []),
         ],
+        env=_sanitized_child_env(),
         check=True,
         capture_output=True,
         timeout=min(timeout_seconds, 30),
@@ -664,6 +681,235 @@ def _sync_workbench_for_upgrade(
     }
 
 
+def _installed_cli_wrapper(payload: dict[str, Any]) -> Path | None:
+    release_root = _installed_release_root(payload)
+    if release_root is None:
+        return None
+    wrapper = release_root / "scripts/loopx"
+    return wrapper if wrapper.is_file() else None
+
+
+def _parse_json_object(text: str) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _read_workbench_launch_record(state_dir: str | None) -> dict[str, Any]:
+    if not isinstance(state_dir, str) or not state_dir.strip():
+        return {}
+    launch_path = Path(state_dir) / "launch.json"
+    try:
+        if launch_path.stat().st_size > 64 * 1024:
+            return {}
+        parsed = _parse_json_object(launch_path.read_text(encoding="utf-8"))
+    except OSError:
+        return {}
+    return parsed or {}
+
+
+def _path_is_within(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _managed_core_port(status: dict[str, Any]) -> int | None:
+    core = status.get("core")
+    if not isinstance(core, dict) or core.get("managed") is not True:
+        return None
+    url = core.get("url")
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        port = urlparse(url).port
+    except ValueError:
+        return None
+    return port if type(port) is int and 1 <= port <= 65535 else None
+
+
+def _query_workbench_status(
+    wrapper: Path,
+    *,
+    env: dict[str, str],
+    timeout_seconds: int,
+    state_dir: str | None = None,
+) -> dict[str, Any] | None:
+    cmd = [str(wrapper), "--format", "json", "workbench", "status"]
+    if state_dir:
+        cmd.extend(["--state-dir", state_dir])
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=max(1, min(timeout_seconds, 30)),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    parsed = _parse_json_object(proc.stdout)
+    if proc.returncode != 0 or not parsed or parsed.get("ok") is not True:
+        return None
+    return parsed
+
+
+def _refresh_running_workbench(
+    payload: dict[str, Any],
+    workbench: dict[str, Any],
+    *,
+    timeout_seconds: int,
+    progress: Callable[[str], None] = lambda _stage: None,
+) -> dict[str, Any]:
+    """Restart an idle running Workbench daemon whose build or CLI release changed.
+
+    Desktop App startup calls `loopx workbench start`, which reuses any running
+    daemon at the same `app_dir` path. Stopping and restarting an idle daemon
+    through the newly installed CLI wrapper ensures both compiled Workbench
+    assets and `launch.json` `sourceRoot` match the upgraded release without
+    ever forcing active turns (`--force` is never passed) or touching separate
+    developer checkouts.
+    """
+    if workbench.get("ok") is not True:
+        return workbench
+    upgraded_dir_raw = workbench.get("workbench_dir")
+    if not isinstance(upgraded_dir_raw, str) or not upgraded_dir_raw.strip():
+        return workbench
+    wrapper = _installed_cli_wrapper(payload)
+    release_root = _installed_release_root(payload)
+    if wrapper is None or release_root is None:
+        return workbench
+
+    child_env = _sanitized_child_env()
+    status = _query_workbench_status(wrapper, env=child_env, timeout_seconds=timeout_seconds)
+    if status is None:
+        return {**workbench, "daemon_restart": "status_unavailable"}
+    if status.get("service") != "loopx-workbench" or status.get("state") != "running":
+        return {**workbench, "daemon_restart": "not_running"}
+
+    running_app_raw = status.get("app_dir")
+    if not isinstance(running_app_raw, str) or not running_app_raw.strip():
+        return {**workbench, "daemon_restart": "status_unavailable"}
+    try:
+        running_app_dir = Path(running_app_raw).resolve()
+        upgraded_app_dir = Path(upgraded_dir_raw).resolve()
+        release_root_resolved = release_root.resolve()
+    except OSError:
+        return {**workbench, "daemon_restart": "status_unavailable"}
+
+    state_dir = status.get("state_dir") if isinstance(status.get("state_dir"), str) else None
+    launch_record = _read_workbench_launch_record(state_dir)
+    app_dir_pinned = launch_record.get("appDirPinned") is True
+    same_app_dir = running_app_dir == upgraded_app_dir
+    unpinned_bundled_transition = (
+        workbench.get("status") == "bundled"
+        and not app_dir_pinned
+        and _path_is_within(running_app_dir, release_root_resolved.parent)
+    )
+    if not (same_app_dir or unpinned_bundled_transition):
+        return {**workbench, "daemon_restart": "skipped_different_app_dir"}
+
+    saved_source_raw = launch_record.get("sourceRoot")
+    stale_source_root = False
+    if isinstance(saved_source_raw, str) and saved_source_raw.strip():
+        try:
+            stale_source_root = Path(saved_source_raw).resolve() != release_root_resolved
+        except OSError:
+            stale_source_root = True
+
+    needs_restart = (
+        workbench.get("changes_applied") is True
+        or stale_source_root
+        or not same_app_dir
+    )
+    if not needs_restart:
+        return {**workbench, "daemon_restart": "not_needed"}
+
+    running_threads = status.get("running_threads")
+    if type(running_threads) is int and running_threads > 0:
+        return {**workbench, "daemon_restart": "deferred_busy", "restart_required": True}
+
+    progress("Restarting idle LoopX Workbench daemon for updated build")
+    state_args = ["--state-dir", state_dir] if state_dir else []
+    try:
+        stop_proc = subprocess.run(
+            [str(wrapper), "--format", "json", "workbench", "stop", *state_args],
+            env=child_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=max(1, min(timeout_seconds, 30)),
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return {
+            **workbench,
+            "daemon_restart": "stop_failed",
+            "restart_required": True,
+            "restart_error": type(error).__name__,
+        }
+    stop_payload = _parse_json_object(stop_proc.stdout) or {}
+    if (
+        stop_proc.returncode != 0
+        or stop_payload.get("ok") is not True
+        or stop_payload.get("state") != "stopped"
+    ):
+        if stop_payload.get("state") == "stopping":
+            return {**workbench, "daemon_restart": "deferred_busy", "restart_required": True}
+        recheck = _query_workbench_status(
+            wrapper, env=child_env, timeout_seconds=timeout_seconds, state_dir=state_dir
+        )
+        recheck_threads = recheck.get("running_threads") if recheck else None
+        if type(recheck_threads) is int and recheck_threads > 0:
+            return {**workbench, "daemon_restart": "deferred_busy", "restart_required": True}
+        return {**workbench, "daemon_restart": "stop_failed", "restart_required": True}
+
+    start_cmd = [str(wrapper), "--format", "json", "workbench", "start", *state_args]
+    core = status.get("core")
+    if isinstance(core, dict) and core.get("managed") is True:
+        start_cmd.append("--with-core")
+        core_port = _managed_core_port(status)
+        if core_port is not None:
+            start_cmd.extend(["--core-port", str(core_port)])
+    try:
+        start_proc = subprocess.run(
+            start_cmd,
+            env=child_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=max(1, min(timeout_seconds, 60)),
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return {
+            **workbench,
+            "ok": False,
+            "status": "restart_failed",
+            "daemon_restart": "restart_failed",
+            "restart_required": True,
+            "reason": type(error).__name__,
+        }
+    start_payload = _parse_json_object(start_proc.stdout) or {}
+    if (
+        start_proc.returncode == 0
+        and start_payload.get("ok") is True
+        and start_payload.get("state") == "running"
+    ):
+        # Never persist access_url or raw CLI output in upgrade receipts.
+        return {**workbench, "daemon_restart": "restarted", "changes_applied": True}
+    return {
+        **workbench,
+        "ok": False,
+        "status": "restart_failed",
+        "daemon_restart": "restart_failed",
+        "restart_required": True,
+    }
+
+
 def finish_upgrade(
     payload: dict[str, Any],
     *,
@@ -713,6 +959,10 @@ def finish_upgrade(
             "changes_applied": False,
             "reason": type(error).__name__,
         }
+    if workbench.get("ok") is True:
+        workbench = _refresh_running_workbench(
+            payload, workbench, timeout_seconds=timeout_seconds, progress=progress
+        )
     payload["workbench_upgrade"] = workbench
     try:
         progress(
@@ -751,6 +1001,11 @@ def finish_upgrade(
             action = "Build the selected Workbench checkout without discarding local edits."
         elif workbench.get("status") == "prerequisites_missing":
             action = "Install Git, Node.js and npm for Workbench."
+        elif workbench.get("status") == "restart_failed":
+            action = (
+                "Workbench stopped for upgrade but did not restart cleanly. "
+                "Run `loopx workbench start` or inspect daemon.log."
+            )
         else:
             action = "Check the Workbench installation and build requirements."
         payload["recommended_action"] = f"{action} Then retry the same `loopx upgrade` command."
@@ -791,7 +1046,20 @@ def render_upgrade_markdown(payload: dict[str, Any]) -> str:
         ),
     ]
     if workbench := payload.get("workbench_upgrade"):
-        lines.append(f"- Workbench: {workbench.get('status', 'not checked')}")
+        wb_line = f"- Workbench: {workbench.get('status', 'not checked')}"
+        daemon_restart = workbench.get("daemon_restart")
+        if daemon_restart == "restarted":
+            wb_line += " (daemon restarted)"
+        elif daemon_restart == "deferred_busy":
+            wb_line += (
+                " (daemon restart deferred: active threads running; "
+                "run `loopx workbench stop && loopx workbench start` when idle)"
+            )
+        elif daemon_restart == "stop_failed":
+            wb_line += (
+                " (daemon restart required: run `loopx workbench stop && loopx workbench start`)"
+            )
+        lines.append(wb_line)
     if not payload.get("ok"):
         lines.append(
             f"- Next: {payload.get('recommended_action') or payload.get('error')}"

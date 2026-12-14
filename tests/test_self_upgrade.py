@@ -1164,3 +1164,410 @@ def test_desktop_upgrade_keeps_receipt_supervision_and_prepared_dir_on_post_rest
     assert timeout_result["progress_error"] == "OSError"
     assert not (receipt_dir / f"{timed_out_req['request_id']}.prepared").exists()
     assert not (receipt_dir / f"{timed_out_req['request_id']}.json").exists()
+
+
+def test_app_restart_strips_update_worker_env_vars(monkeypatch):
+    monkeypatch.setenv("LOOPX_BIN", "/synthetic/pinned/loopx")
+    monkeypatch.setenv("LOOPX_UPDATE_WORKER", "1")
+    monkeypatch.setenv("LOOPX_UPDATE_OPERATION_ID", "op-12345")
+    monkeypatch.setenv("LOOPX_UPDATE_STATUS_PATH", "/synthetic/status.json")
+    monkeypatch.setenv("LOOPX_KEEP_ME", "preserved")
+    with mock.patch("loopx.cli_commands.support_control_upgrade.subprocess.run") as run:
+        _restart_app(Path("/synthetic/LoopX.app"), "a" * 32, "main", 60)
+    launch_kwargs = run.call_args_list[1].kwargs
+    child_env = launch_kwargs["env"]
+    assert "LOOPX_UPDATE_WORKER" not in child_env
+    assert "LOOPX_UPDATE_OPERATION_ID" not in child_env
+    assert "LOOPX_UPDATE_STATUS_PATH" not in child_env
+    assert child_env["LOOPX_BIN"] == "/synthetic/pinned/loopx"
+    assert child_env["LOOPX_KEEP_ME"] == "preserved"
+
+
+def _setup_release_wrapper(tmp_path: Path, release_id: str) -> tuple[Path, Path]:
+    releases_dir = tmp_path / "releases"
+    release_root = releases_dir / release_id
+    wrapper = release_root / "scripts/loopx"
+    wrapper.parent.mkdir(parents=True, exist_ok=True)
+    wrapper.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+    return releases_dir, release_root
+
+
+def test_refresh_running_workbench_restarts_idle_rebuilt_daemon_and_redacts_access_url(
+    tmp_path: Path, monkeypatch
+):
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    releases_dir, new_release = _setup_release_wrapper(tmp_path, "20261214T042211Z")
+    old_release = releases_dir / "20261213T171903Z"
+    old_release.mkdir(parents=True, exist_ok=True)
+    wb_dir = tmp_path / "wb-home/apps/workbench"
+    _make_built_workbench(wb_dir)
+    state_dir = tmp_path / "wb state"
+    state_dir.mkdir()
+    (state_dir / "launch.json").write_text(
+        json.dumps({"appDir": str(wb_dir), "appDirPinned": False, "sourceRoot": str(old_release)}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LOOPX_RELEASES_DIR", str(releases_dir))
+    monkeypatch.setenv("LOOPX_UPDATE_WORKER", "1")
+    monkeypatch.setenv("LOOPX_UPDATE_OPERATION_ID", "op-fixture-123")
+    monkeypatch.setenv("LOOPX_UPDATE_STATUS_PATH", str(tmp_path / "status.json"))
+
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs.get("env", {})))
+        sub = cmd[4]
+        if sub == "status":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "service": "loopx-workbench",
+                        "state": "running",
+                        "app_dir": str(wb_dir),
+                        "state_dir": str(state_dir),
+                        "running_threads": 0,
+                        "core": {"url": "http://127.0.0.1:8767", "reachable": True, "managed": False},
+                    }
+                ),
+                "",
+            )
+        if sub == "stop":
+            assert "--force" not in cmd
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "state": "stopped"}), "")
+        if sub == "start":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "state": "running",
+                        "access_url": "http://127.0.0.1:8796/#access=synthetic-do-not-leak",
+                    }
+                ),
+                "",
+            )
+        raise AssertionError(f"unexpected subcommand: {cmd}")
+
+    monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
+    payload = {
+        "ok": True,
+        "execute_requested": True,
+        "execution": {
+            "installed_runtime_identity": {
+                "package_version": "2.4.3",
+                "release_id": "20261214T042211Z",
+                "source_revision": "a" * 40,
+            }
+        },
+        "desktop_upgrade": {"status": "planned"},
+    }
+    workbench = {
+        "ok": True,
+        "status": "updated",
+        "revision": "a" * 40,
+        "workbench_dir": str(wb_dir),
+        "changes_applied": True,
+    }
+    refreshed = upgrade_mod._refresh_running_workbench(payload, workbench, timeout_seconds=30)
+    assert refreshed["ok"] is True
+    assert refreshed["daemon_restart"] == "restarted"
+    assert "synthetic-do-not-leak" not in json.dumps(refreshed)
+    assert [c[0][4] for c in calls] == ["status", "stop", "start"]
+    assert calls[1][0] == [str(new_release / "scripts/loopx"), "--format", "json", "workbench", "stop", "--state-dir", str(state_dir)]
+    assert calls[2][0] == [str(new_release / "scripts/loopx"), "--format", "json", "workbench", "start", "--state-dir", str(state_dir)]
+    for _, env in calls:
+        assert "LOOPX_UPDATE_WORKER" not in env
+        assert "LOOPX_UPDATE_OPERATION_ID" not in env
+        assert "LOOPX_UPDATE_STATUS_PATH" not in env
+    md = render_upgrade_markdown({**payload, "workbench_upgrade": refreshed, "desktop_upgrade": {"status": "ready", "readback": {"app_version": "2.0.0"}}})
+    assert "- Workbench: updated (daemon restarted)" in md
+
+
+def test_refresh_running_workbench_restarts_on_stale_source_root_and_preserves_managed_core(
+    tmp_path: Path, monkeypatch
+):
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    releases_dir, new_release = _setup_release_wrapper(tmp_path, "20261214T042211Z")
+    old_release = releases_dir / "20261213T171903Z"
+    old_release.mkdir(parents=True, exist_ok=True)
+    wb_dir = tmp_path / "wb-home/apps/workbench"
+    _make_built_workbench(wb_dir)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "launch.json").write_text(
+        json.dumps({"appDir": str(wb_dir), "appDirPinned": False, "sourceRoot": str(old_release)}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LOOPX_RELEASES_DIR", str(releases_dir))
+    seen: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        seen.append(cmd)
+        sub = cmd[4]
+        if sub == "status":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "service": "loopx-workbench",
+                        "state": "running",
+                        "app_dir": str(wb_dir),
+                        "state_dir": str(state_dir),
+                        "running_threads": 0,
+                        "core": {"url": "http://127.0.0.1:8789", "reachable": True, "managed": True},
+                    }
+                ),
+                "",
+            )
+        if sub == "stop":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "state": "stopped"}), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "state": "running"}), "")
+
+    monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
+    payload = {"execution": {"installed_runtime_identity": {"release_id": "20261214T042211Z"}}}
+    workbench = {"ok": True, "status": "current", "workbench_dir": str(wb_dir), "changes_applied": False}
+    result = upgrade_mod._refresh_running_workbench(payload, workbench, timeout_seconds=30)
+    assert result["daemon_restart"] == "restarted"
+    assert result["changes_applied"] is True
+    assert seen[2] == [
+        str(new_release / "scripts/loopx"),
+        "--format",
+        "json",
+        "workbench",
+        "start",
+        "--state-dir",
+        str(state_dir),
+        "--with-core",
+        "--core-port",
+        "8789",
+    ]
+
+
+@pytest.mark.parametrize("race_busy", [False, True])
+def test_refresh_running_workbench_defers_when_threads_are_active(
+    tmp_path: Path, monkeypatch, race_busy: bool
+):
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    releases_dir, _ = _setup_release_wrapper(tmp_path, "20261214T042211Z")
+    wb_dir = tmp_path / "wb-home/apps/workbench"
+    _make_built_workbench(wb_dir)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setenv("LOOPX_RELEASES_DIR", str(releases_dir))
+    status_calls = 0
+    seen_subs: list[str] = []
+
+    def fake_run(cmd, **_kwargs):
+        nonlocal status_calls
+        sub = cmd[4]
+        seen_subs.append(sub)
+        if sub == "status":
+            status_calls += 1
+            threads = 0 if (race_busy and status_calls == 1) else 2
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "service": "loopx-workbench",
+                        "state": "running",
+                        "app_dir": str(wb_dir),
+                        "state_dir": str(state_dir),
+                        "running_threads": threads,
+                    }
+                ),
+                "",
+            )
+        if sub == "stop":
+            assert "--force" not in cmd
+            return subprocess.CompletedProcess(cmd, 1, json.dumps({"ok": False, "error": "busy"}), "")
+        raise AssertionError(f"must not call start when busy: {cmd}")
+
+    monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
+    payload = {"execution": {"installed_runtime_identity": {"release_id": "20261214T042211Z"}}}
+    workbench = {"ok": True, "status": "updated", "workbench_dir": str(wb_dir), "changes_applied": True}
+    result = upgrade_mod._refresh_running_workbench(payload, workbench, timeout_seconds=30)
+    assert result["ok"] is True
+    assert result["daemon_restart"] == "deferred_busy"
+    assert result["restart_required"] is True
+    assert "start" not in seen_subs
+    if not race_busy:
+        assert seen_subs == ["status"]
+    else:
+        assert seen_subs == ["status", "stop", "status"]
+    md = render_upgrade_markdown(
+        {
+            "ok": True,
+            "execute_requested": True,
+            "execution": {"installed_runtime_identity": {"package_version": "2.4.3", "source_revision": "a" * 40}},
+            "desktop_upgrade": {"status": "ready", "readback": {"app_version": "2.0.0"}},
+            "workbench_upgrade": result,
+        }
+    )
+    assert "daemon restart deferred" in md
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_refresh_running_workbench_respects_different_or_pinned_checkouts(
+    tmp_path: Path, monkeypatch, pinned: bool
+):
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    releases_dir, new_release = _setup_release_wrapper(tmp_path, "20261214T042211Z")
+    old_bundled = releases_dir / "20261213T171903Z/apps/workbench"
+    new_bundled = new_release / "apps/workbench"
+    _make_built_workbench(old_bundled)
+    _make_built_workbench(new_bundled)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "launch.json").write_text(
+        json.dumps({"appDir": str(old_bundled), "appDirPinned": pinned, "sourceRoot": str(releases_dir / "20261213T171903Z")}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LOOPX_RELEASES_DIR", str(releases_dir))
+    seen: list[str] = []
+
+    def fake_run(cmd, **_kwargs):
+        sub = cmd[4]
+        seen.append(sub)
+        if sub == "status":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "service": "loopx-workbench",
+                        "state": "running",
+                        "app_dir": str(old_bundled),
+                        "state_dir": str(state_dir),
+                        "running_threads": 0,
+                    }
+                ),
+                "",
+            )
+        if sub == "stop":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "state": "stopped"}), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "state": "running"}), "")
+
+    monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
+    payload = {"execution": {"installed_runtime_identity": {"release_id": "20261214T042211Z"}}}
+    workbench = {"ok": True, "status": "bundled", "workbench_dir": str(new_bundled), "changes_applied": False}
+    result = upgrade_mod._refresh_running_workbench(payload, workbench, timeout_seconds=30)
+    if pinned:
+        assert result["daemon_restart"] == "skipped_different_app_dir"
+        assert seen == ["status"]
+    else:
+        assert result["daemon_restart"] == "restarted"
+        assert seen == ["status", "stop", "start"]
+
+
+def test_finish_upgrade_fails_loudly_if_stopped_workbench_cannot_restart(tmp_path: Path, monkeypatch):
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    releases_dir, _ = _setup_release_wrapper(tmp_path, "20261214T042211Z")
+    wb_dir = tmp_path / "wb-home/apps/workbench"
+    _make_built_workbench(wb_dir)
+    monkeypatch.setenv("LOOPX_RELEASES_DIR", str(releases_dir))
+    order: list[str] = []
+
+    def fake_run(cmd, **_kwargs):
+        sub = cmd[4]
+        order.append(f"wb:{sub}")
+        if sub == "status":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({"ok": True, "service": "loopx-workbench", "state": "running", "app_dir": str(wb_dir), "running_threads": 0}),
+                "",
+            )
+        if sub == "stop":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "state": "stopped"}), "")
+        return subprocess.CompletedProcess(cmd, 1, json.dumps({"ok": False, "error": "port in use"}), "")
+
+    def fake_desktop(*_args, **_kwargs):
+        order.append("desktop")
+        return {"ok": True, "status": "ready", "readback": {"app_version": "2.0.0"}}
+
+    monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        upgrade_mod,
+        "_sync_workbench_for_upgrade",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "status": "updated",
+            "revision": "a" * 40,
+            "workbench_dir": str(wb_dir),
+            "changes_applied": True,
+        },
+    )
+    monkeypatch.setattr(upgrade_mod, "_upgrade_desktop", fake_desktop)
+
+    result = finish_upgrade(
+        {
+            "ok": True,
+            "execute_requested": True,
+            "execution": {"installed_runtime_identity": {"package_version": "2.4.3", "release_id": "20261214T042211Z"}},
+            "desktop_upgrade": {"status": "planned"},
+        },
+        timeout_seconds=10,
+    )
+    assert order == ["wb:status", "wb:stop", "wb:start", "desktop"]
+    assert result["ok"] is False
+    assert result["upgrade_complete"] is False
+    assert result["workbench_upgrade"]["status"] == "restart_failed"
+    assert result["workbench_upgrade"]["daemon_restart"] == "restart_failed"
+    assert "loopx workbench start" in result["recommended_action"]
+
+
+@pytest.mark.parametrize("daemon_state,expected", [("stopped", "not_running"), ("running", "not_needed")])
+def test_refresh_running_workbench_skips_when_stopped_or_already_current(
+    tmp_path: Path, monkeypatch, daemon_state: str, expected: str
+):
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    releases_dir, new_release = _setup_release_wrapper(tmp_path, "20261214T042211Z")
+    wb_dir = tmp_path / "wb-home/apps/workbench"
+    _make_built_workbench(wb_dir)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "launch.json").write_text(
+        json.dumps({"appDir": str(wb_dir), "appDirPinned": False, "sourceRoot": str(new_release)}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LOOPX_RELEASES_DIR", str(releases_dir))
+    seen: list[str] = []
+
+    def fake_run(cmd, **_kwargs):
+        seen.append(cmd[4])
+        body = (
+            {"ok": True, "state": "stopped"}
+            if daemon_state == "stopped"
+            else {
+                "ok": True,
+                "service": "loopx-workbench",
+                "state": "running",
+                "app_dir": str(wb_dir),
+                "state_dir": str(state_dir),
+                "running_threads": 0,
+            }
+        )
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(body), "")
+
+    monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
+    payload = {"execution": {"installed_runtime_identity": {"release_id": "20261214T042211Z"}}}
+    workbench = {"ok": True, "status": "current", "workbench_dir": str(wb_dir), "changes_applied": False}
+    result = upgrade_mod._refresh_running_workbench(payload, workbench, timeout_seconds=30)
+    assert result["ok"] is True
+    assert result["daemon_restart"] == expected
+    assert seen == ["status"]
