@@ -1,9 +1,50 @@
 # Getting Started With LoopX
 
-This guide carries the operational detail that used to live in the root
-README. The root README is now the short product landing page; this page is the
-hands-on path for installation, project connection, diagnosis, heartbeats,
-dashboard use, development checks, and command discovery.
+## Open Workbench
+
+Open **LoopX.app** to use Workbench, the default desktop workspace. Select a
+Goal to follow its main conversation, inspect a worker's steps, review a
+proposed action and check the evidence behind a report.
+
+On macOS or Linux with Node.js 24.21.0+, you can also open Workbench from the
+CLI. If you installed LoopX with pip, first [install Workbench separately](../../apps/workbench/docs/install-agent.md#用-loopx-cli-管理-workbench)
+with `--no-service`. The source installer builds it when npm is available.
+
+```bash
+loopx workbench start --with-core
+loopx workbench status
+```
+
+Open the private sign-in link printed by `start`. Check that Core is reachable.
+The command reuses a running Core or starts one if needed. The Core service's
+`managed` flag describes who started that service. It says nothing about who
+runs an Agent session. See [Workbench startup and shutdown](../../apps/workbench/README.md#统一启动命令).
+
+## Choose how work continues
+
+Suppose you want to speed up a slow test and compare timings before and after.
+
+- **Attached · LoopX Quota.** Already investigating in a live session? Keep
+  that host in control. Configure its [plugin or heartbeat](newcomer-command-path.md#choose-the-loop-driver)
+  to check `loopx quota should-run` before working. To route Chat messages to
+  the same session, [bind it explicitly](../integrations/attached-agent-session-broker.md).
+  Installing a skill alone does not bind it. If the host stops, restore it
+  there. LoopX will not silently start a replacement.
+- **Managed · LoopX Turn.** Want LoopX to start and supervise a worker?
+  Connect the project, register the Agent and give it a runnable Todo.
+  Follow the [one-turn Codex CLI example](../product/runtimes/codex-cli/loopx-turn-codex-cli-quickstart.md)
+  with a validator that checks the test result and timing evidence.
+  `loopx turn run-once` previews a turn unless you pass `--execute`.
+  Running one turn does not install a recurring schedule.
+
+Both routes use Core's quota and approval rules. Check the Todo and evidence
+before accepting the result. Opening Workbench does not start another executor.
+
+To switch an idle local Codex App or Antigravity session explicitly bound in
+Core, open the session menu under **loop** and choose [handoff to LoopX](../../apps/workbench/docs/install-agent.md#将已挂接的-agent-交给-loopx-托管).
+Check the Goal, Agent and model before confirming. The receiving runtime uses
+Codex. Automatic continuation is on by default for this handoff. You can turn
+it off before confirming.
 
 If you are new to LoopX, start with the shorter
 [Newcomer command path](newcomer-command-path.md): it reduces the product
@@ -1058,12 +1099,10 @@ See [heartbeat automation prompt](../heartbeat-automation-prompt.md) and
 
 ## Dashboard
 
-The Personal Workspace started by `loopx dashboard` is the supported
-browser/PWA entry for everyday use, as the README states: one local service
-serves the packaged UI, the status projection and Agent Chat. `loopx status`
-and the other CLI commands read the same state and remain the readback path
-for every claimed journey, for scripting and for remote hosts; neither surface
-is a preview of the other.
+For the legacy Personal Workspace in a browser or PWA, use the command below.
+For the default desktop experience, [open Workbench](#open-workbench).
+Both use LoopX state. You can also inspect it with `loopx status` from a script
+or on a remote host.
 
 Start the installed Personal Workspace with one command:
 

@@ -6,8 +6,7 @@
 
 **从一个目标开始，让长程 Agent 工作可验证。**
 
-告诉你已经在用的 Agent 想完成什么。LoopX 保存目标、进展、决策与可验证成果，
-让工作在不同会话间持续推进。<br>
+可以留在熟悉的 Agent 会话里工作，也可以把执行交给 LoopX。在 **[Workbench 工作台](apps/workbench/README.md)** 跟进对话、处理审批、查看目标的交付证据。<br>
 <sub>面向 7×24 常驻在线 Agent 的开源、Harness 中立控制面——连接 Codex、Claude Code、DeepSeek Harness 等运行时，从个人本地 SQLite 平滑延伸到多 Agent 团队协作。</sub>
 
 [![Release](https://img.shields.io/github/v/release/loopx-project/loopx?color=brightgreen)](https://github.com/loopx-project/loopx/releases/latest) [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![TypeScript core](https://img.shields.io/badge/core-TypeScript-3178C6?logo=typescript&logoColor=white)](docs/architecture/rfcs/typescript-control-plane-migration-v0.zh-CN.md) [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
@@ -36,7 +35,18 @@ python3 -m pip install --upgrade loopx && loopx workflow-skills --install
 
 [其他安装方式与升级说明](docs/guides/installing-loopx.md)
 
-**2. 告诉 Agent 你想要的结果。** 重启 Agent 宿主，打开项目，再发送一个自然语言目标：
+**2. 选择由谁运行会话。** [Workbench](docs/guides/getting-started.md#open-workbench) 是桌面端默认工作台。也可以直接使用原来的 Agent 或命令行。
+
+| 你想怎么工作 | 选择哪种方式 |
+| --- | --- |
+| 保留正在使用的会话和上下文 | **挂接式 Attached · LoopX Quota**。原宿主负责续跑，插件或心跳在继续前用 `loopx quota should-run` 检查本轮能否执行。[挂接已有会话](docs/integrations/attached-agent-session-broker.md) |
+| 交给 LoopX 启动和监督执行 | **受管式 Managed · LoopX Turn**。LoopX 调用已配置的运行时，核验结果并记录本轮结论。[试跑一轮](docs/product/runtimes/codex-cli/loopx-turn-codex-cli-quickstart.md) |
+
+两种方式共用同一套目标、待办、额度规则和证据。打开工作台不会改变会话归属。本机 Codex App 或 Antigravity 会话已在 Core 明确绑定且空闲时，可从会话旁的更多操作中选择[交接给 LoopX 托管](apps/workbench/docs/install-agent.md#将已挂接的-agent-交给-loopx-托管)。
+
+在 macOS 或 Linux 上用 pip 安装后，先[单独安装 Workbench](apps/workbench/docs/install-agent.md#用-loopx-cli-管理-workbench)，再运行 `loopx workbench start --with-core` 打开目标工作台。
+
+**在已有 Agent 里试一个任务。** 重启 Agent 宿主，打开项目，再发送一个自然语言目标：
 
 ```text
 $loopx 优化这个项目最慢的流程，对比方案并验证性能提升
@@ -194,10 +204,6 @@ LoopX 将这些长程控制状态汇入 Personal Workspace。你可以在一个�
 - 通过 typed preview、显式确认与 receipt 审阅受保护变更；浏览器只负责投影，
   LoopX state 始终是权威事实源。
 
-```bash
-loopx dashboard
-```
-
 [Workbench 工作台](apps/workbench/README.md#统一启动命令) 把 Agent 对话、审批和待办放在一起。
 `loopx workbench` 命令需要 macOS 或 Linux 和 Node.js 24.21.0+。
 本机有 npm 时，`scripts/install-local.sh` 会在安装 CLI 时一并构建工作台。
@@ -211,7 +217,7 @@ loopx dashboard
 用 `loopx workbench start --autostart` 开启登录自启，用
 `loopx workbench stop --disable-autostart` 取消。
 
-`loopx dashboard` 是受支持的浏览器 / PWA 启动方式。也可从
+如需旧版浏览器 / PWA 工作区，运行 `loopx dashboard`。也可从
 [最新 Release](https://github.com/loopx-project/loopx/releases/latest) 下载桌面预览版，
 复用同一组 loopback 服务与 Goal 状态。Apple Silicon macOS 支持签名 App 更新，
 将桌面壳与内置运行时配套升级，并提供修复与恢复入口；需要 Python 3.11+，
