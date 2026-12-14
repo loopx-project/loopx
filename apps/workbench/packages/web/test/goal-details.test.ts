@@ -4,6 +4,7 @@ import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { GoalDetails } from '../src/components/GoalDetails';
 import { GoalDetailPanel } from '../src/components/GoalDetailPanel';
+import { RenameGoalDialog } from '../src/components/RenameGoalDialog';
 import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup';
 import { StewardOverview } from '../src/components/StewardOverview';
 import { parseLoopxStatus, type LoopxGoal } from '../src/loopx/status';
@@ -71,6 +72,9 @@ test('a section a link named opens on arrival and reads only that section', asyn
 });
 
 test('Open Goal delegates to the right sidebar instead of expanding inline inside LoopxGoalGroup', async () => {
+  const saved = globalThis.fetch;
+  const paths: string[] = [];
+  globalThis.fetch = async input => { paths.push(String(input)); return Response.json(tasks); };
   let renderer: ReactTestRenderer | undefined;
   let opened = 0;
   const p = { token: undefined, thread, goal, onChanged() {}, detailOpen: false, onOpenDetail() { opened += 1; } };
@@ -86,7 +90,7 @@ test('Open Goal delegates to the right sidebar instead of expanding inline insid
     assert.equal(renderer!.root.findByProps({ 'data-testid': 'goal-overview-expand' }).props['aria-expanded'], true);
     await act(async () => renderer!.unmount());
 
-    // GoalDetailPanel mounts GoalDetails lazily inside the docked right sidebar.
+    // Opening a Goal defaults to its overview. Heavy secondary readers stay closed.
     await act(async () => {
       renderer = create(React.createElement(GoalDetailPanel, {
         token: undefined,
@@ -103,9 +107,11 @@ test('Open Goal delegates to the right sidebar instead of expanding inline insid
     assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 1);
     assert.deepEqual(
       renderer!.root.findAllByProps({ className: 'goal-detail-toggle' }).map(button => button.props['aria-expanded']),
-      [false, false, false, false, false, false, false, false],
+      [true, false, false, false, false, false, false, false],
     );
-  } finally { await act(async () => renderer?.unmount()); }
+    assert.equal(renderer!.root.findByProps({ className: 'goal-home-hero' }).findByType('h2').children[0], goal.title);
+    assert.ok(paths.length && paths.every(path => path.includes('status.json')));
+  } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
 });
 
 test('steward Goals share the same lazy details, including stopped Goals', async () => {
@@ -1092,5 +1098,106 @@ test('GoalDetails restricts Codex dual-role controller-profile entry to Codex wh
   } finally {
     globalThis.fetch = saved;
     await act(async () => renderer?.unmount());
+  }
+});
+
+test('The completed work link and the next action retain distinct task identities', async context => {
+  const open = { todo_id: 'pending', text: 'Check current links', status: 'open' };
+  const done = { todo_id: 'past', text: 'Create the guide', status: 'done' };
+  const requests: string[] = [];
+  context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
+    assert.equal(init?.method ?? 'GET', 'GET');
+    if (String(input).includes('todo/detail')) {
+      const query = new URL(String(input), 'https://example.org').searchParams;
+      requests.push([query.get('goal_id'), query.get('role'), query.get('todo_id')].join('/'));
+      return Response.json({ ...(query.get('todo_id') === 'past' ? done : open), goal_id: 'g', role: 'agent' });
+    }
+    return Response.json({ goal_filter: 'g', attention_queue: { items: [{ goal_id: 'g', agent_todos: { items: [open, done] } }] } });
+  });
+  let renderer!: ReactTestRenderer;
+  await act(async () => { renderer = create(React.createElement(GoalDetails, {
+    goalId: 'g', goal, directReader: true, section: 'overview', threads: [], onBrowseFiles() {},
+  })); });
+  try {
+    const root = renderer.root;
+    const past = root.findByProps({ className: 'goal-home-done' });
+    assert.equal(past.findByType('b').children[0], done.text);
+    assert.deepEqual(requests, []);
+    await act(async () => past.props.onClick());
+    assert.equal(root.findByProps({ 'data-inspector-todo': 'past' }).findByType('h4').children[0], done.text);
+    await act(async () => root.findByProps({ 'data-testid': 'managed-goal-tab-overview' }).props.onClick());
+    await act(async () => root.findByProps({ className: 'goal-home-primary' }).props.onClick());
+    assert.deepEqual(requests, ['g/agent/past', 'g/agent/pending']);
+  } finally { await act(async () => renderer.unmount()); }
+});
+
+test('classic Goal tabs keep one header menu and expose unavailable rename without a mutation callback', async () => {
+  const saved = globalThis.fetch;
+  globalThis.fetch = async () => Response.json(tasks);
+  Object.assign(globalThis, { document: { addEventListener() {}, removeEventListener() {} } });
+  const edits: string[][] = [];
+  const headerSlot = { nodeType: 1, children: [], createNodeMock: () => null } as unknown as HTMLElement;
+  const page = (writable: boolean) => React.createElement(GoalDetails, {
+    goalId: 'g', goal: { ...goal, title: 'Review /workspace/demo/SPEC.md' }, token: 'test', threads: [],
+    headerSlot, directReader: true, section: 'tasks', onBrowseFiles() {},
+    onRenameGoal: writable ? (id, title) => edits.push([id, title]) : undefined,
+  });
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { renderer = create(page(false)); });
+    const menu = renderer!.root.findByProps({ 'data-testid': 'goal-reader-menu' });
+    const item = () => renderer!.root.findByProps({ 'data-testid': 'goal-reader-rename' });
+    await act(async () => { menu.props.onClick(); });
+    assert.equal(item().props.disabled, true);
+    assert.equal(item().props.title, t('loopx.goal.renameUnavailable'));
+    await act(async () => { renderer!.update(page(true)); });
+    await act(async () => { item().props.onClick(); });
+    assert.deepEqual(edits, [['g', 'Review SPEC.md']]);
+    assert.equal(menu.props['aria-expanded'], false);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    Reflect.deleteProperty(globalThis, 'document');
+  }
+});
+
+test('rename dialog retains input on Core failure and requests readback only after a successful retry', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { document: { addEventListener() {}, removeEventListener() {} } });
+  let renderer: ReactTestRenderer | undefined;
+  let resolve!: (response: Response) => void;
+  let fail = true;
+  const events: string[] = [];
+  const proposal = { proposal_id: 'prop-1', action_kind: 'goal.update', normalized_parameters: { goal_id: 'g', title: 'Revised' } };
+  globalThis.fetch = async path => {
+    if (fail) return new Promise<Response>(done => { resolve = done; });
+    const status = String(path).endsWith('/preview') ? 'preview_ready' : 'applied';
+    events.push(status);
+    return Response.json({ proposal: { ...proposal, status } });
+  };
+  try {
+    await act(async () => { renderer = create(React.createElement(RenameGoalDialog, {
+      goalId: 'g', token: 'test', title: 'Current', onClose: () => events.push('closed'), onSaved: () => events.push('refresh'),
+    })); });
+    const input = () => renderer!.root.findByType('input');
+    const save = () => renderer!.root.findByProps({ className: 'primary' });
+    assert.equal(input().props.value, 'Current');
+    assert.equal(input().props.maxLength, 200);
+    await act(async () => { input().props.onChange({ target: { value: '  ' } }); });
+    assert.equal(save().props.disabled, true);
+    await act(async () => { input().props.onChange({ target: { value: 'Revised' } }); });
+    await act(async () => { save().props.onClick(); });
+    assert.equal(save().props.disabled, true);
+    await act(async () => { resolve(Response.json({ error: 'Core offline' }, { status: 502 })); });
+    assert.deepEqual(events, []);
+    assert.equal(input().props.value, 'Revised');
+    assert.match(renderer!.root.findByProps({ role: 'alert' }).children.join(''), /Core offline/);
+    fail = false;
+    await act(async () => { save().props.onClick(); });
+    assert.deepEqual(events, ['preview_ready', 'applied', 'closed', 'refresh']);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    Reflect.deleteProperty(globalThis, 'document');
   }
 });

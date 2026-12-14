@@ -67,8 +67,9 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   const registryGoal = () => JSON.parse(readFileSync(registry, 'utf8')).goals[0];
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
   const facts = { dropPreparation: '', lookup: '', preparationIds: [] as string[], selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
-    enableFailure: 0, noReadback: false, afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
-  const target = { last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
+    paused: undefined as boolean | undefined, laterTurn: false, unknownWake: false, guarded: false, conditions: [] as string[], onPrepare: undefined as (() => void) | undefined, onEnable: undefined as (() => void) | undefined,
+    enableFailure: 0, noReadback: false, afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, createConflict: '', driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
+  const target = { updated_at: 'verified', last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
     goal_instance_id: 'edition', session_mode: 'managed_runtime', agent_id: 'codex', executor_endpoint_id: 'codex',
     agent_model_id: model, agent_reasoning_effort: effort, active_turn_id: null, status: 'ready', continue_goal: false };
   const activityReads: Array<string | null> = [];
@@ -108,13 +109,16 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         }
         if (!body) return ok({ schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'writer',
           goal_instance_id: facts.instance, sessions: facts.opens ? [target] : [] });
+        if (facts.createConflict) return res.writeHead(409).end(JSON.stringify({ error_code: facts.createConflict }));
         if (facts.denySlot) return res.writeHead(424).end(JSON.stringify({ error_code: 'model_auth_unavailable' }));
         facts.opens++;
         if (body.subscription_slot) Object.assign(target, { subscription_slot: body.subscription_slot });
         assert.deepEqual(body, { goal_id: 'book', mode: 'new', managed_agent_id: 'writer', agent_id: 'codex',
+          if_no_managed_session: { goal_instance_id: 'edition', ...(facts.subscription ? {} : { subscription_slot: null }) },
           agent_model_id: model, agent_reasoning_effort: effort,
           ...(facts.subscription ? { subscription_slot: facts.subscription } : {}) });
-        return ok({ session_id: receiver, session: target, resumed: false });
+        return ok({ schema_version: 'loopx_chat_session_v1', session_id: receiver, session: target, resumed: false,
+          goal_id: 'book', agent_id: 'codex', agent_model_id: model });
       case '/api/chat/sessions/' + receiver: {
         const key = searchParams.get('client_turn_id');
         const match = key && submitted.get(key);
@@ -124,8 +128,9 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         } : undefined;
         return ok({ schema_version: 'loopx_chat_store_v1', active_turn: null, selected_turn: selected,
           messages: key ? messages.filter(m => m.turn_id === match)
-            .map(m => facts.lookup === 'edited' ? { ...m, text: 'Another message' } : m) : messages,
-          session: { ...target, ...(facts.driftSlot ? { subscription_slot: 'foreign' } : {}), managed_agent_id: facts.actor, agent_model_id: facts.changedModel ? 'substitution' : model } });
+            .map(m => facts.lookup === 'edited' ? { ...m, text: 'Another message' } : m)
+            : facts.laterTurn ? [...messages, { role: 'agent', turn_id: 'other', text: 'Next answer' }] : messages,
+          session: { ...target, continue_goal: target.continue_goal || undefined, ...(facts.driftSlot ? { subscription_slot: 'foreign' } : {}), managed_agent_id: facts.actor, agent_model_id: facts.changedModel ? 'substitution' : model } });
       }
       case '/api/chat/sessions/' + receiver + '/native-turn':
         if (released && !body && facts.noReadback) return res.writeHead(503).end();
@@ -134,17 +139,25 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
           assert.deepEqual(body, { agent_id: 'writer', prepare_continuation: true });
           assert.equal(target.continue_goal, false);
           facts.prepares++;
-          return ok({ session_id: receiver, managed_agent_id: 'writer', continuation: { state: facts.preflight } });
+          facts.onPrepare?.();
+          return ok({ ...(facts.guarded && { can_guard_launch: true }), session_id: receiver, managed_agent_id: 'writer', continuation: { state: facts.preflight } });
         }
         if (body) {
-          assert.deepEqual(body, { agent_id: 'writer', continue_goal: true });
+          facts.onEnable?.();
+          if (body.if_session_updated_at !== undefined) {
+            facts.conditions.push(body.if_session_updated_at);
+            if (!facts.guarded || target.updated_at !== body.if_session_updated_at) return res.writeHead(409).end();
+          }
+          assert.deepEqual(body, { agent_id: 'writer', continue_goal: true,
+            ...(body.if_session_updated_at !== undefined && { if_session_updated_at: target.updated_at }) });
           assert.equal(released, true);
           if (facts.enableFailure) return res.writeHead(facts.enableFailure).end();
           facts.enables++;
           target.continue_goal = true;
           if (facts.lostAck) return res.writeHead(503).end();
         }
-        return ok({ available: facts.native, can_prepare_continuation: true, session_id: receiver, managed_agent_id: 'writer', continue_goal: target.continue_goal });
+        return ok({ available: facts.native, can_prepare_continuation: true, session_id: receiver, managed_agent_id: 'writer',
+          continuation_paused: facts.paused, continue_goal: facts.unknownWake ? undefined : target.continue_goal });
       case '/api/chat/sessions/' + receiver + '/turns': {
         if (facts.dropPreparation === 'refused') {
           return res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({
@@ -153,6 +166,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         }
         const turn_id = randomUUID().replaceAll('-', '');
         facts.turns++;
+        if (facts.guarded && facts.reread) target.updated_at = 'verified-again';
         facts.preparationIds.push(turn_id);
         assert.equal(released, facts.reread ? true : undefined);
         assert.doesNotMatch(body.message, /Review chapter|Found typos|Final copy/);
@@ -567,6 +581,149 @@ test('activate the exact receiver by default, preserving a long minimum and a la
   assert.equal((await call()).cadence.minIntervalMinutes, 720);
 });
 
+
+test('a guarded handoff enables the verified receiver once and preserves a later pause', async t => {
+  const { call, selection, facts, target } = await setup(t);
+  facts.guarded = true;
+  const input = await selection();
+  const verified = target.updated_at;
+  const { handoff } = await call(input);
+  assert.equal(handoff.phase, 'completed');
+  assert.equal(handoff.autoContinue, true);
+  assert.deepEqual(facts.conditions, [verified]);
+  target.continue_goal = false;
+  target.updated_at = 'paused';
+  assert.equal((await call(input)).handoff.phase, 'completed');
+  assert.equal(target.continue_goal, false);
+  assert.equal(facts.enables, 1);
+});
+
+for (const timing of ['preparation', 'release', 'write', 'recovery']) {
+  test('a newer receiver pause wins during guarded handoff ' + timing, async t => {
+    const { call, selection, facts, target, registryGoal, thread, manager, deps } = await setup(t, 'pi');
+    const input = await selection();
+    const verified = target.updated_at;
+    facts.guarded = true;
+    const pause = () => { target.updated_at = 'paused'; };
+    if (timing === 'preparation') facts.onPrepare = pause;
+    if (timing === 'release') facts.afterReleaseRead = pause;
+    if (timing === 'write') facts.onEnable = pause;
+    if (timing === 'recovery') {
+      facts.lostAck = true;
+      assert.equal((await call(input)).status, 502);
+      assert.equal(target.continue_goal, true);
+      target.continue_goal = false;
+      pause();
+      facts.lostAck = false;
+    }
+    const recovered = timing === 'recovery' ? new LoopxService(deps) : null;
+    if (recovered) manager.loopx = recovered;
+    const { handoff } = recovered ? await recovered.handoffs.apply(manager, thread.id, input) : await call(input);
+    assert.equal(handoff?.phase, 'completed');
+    assert.equal(handoff.autoContinue, false);
+    assert.equal(target.continue_goal, false);
+    assert.equal(registryGoal().released, true);
+    assert.equal(facts.opens, 1);
+    assert.equal(facts.turns, 1);
+    assert.equal(facts.enables, timing === 'recovery' ? 1 : 0);
+    assert.deepEqual(facts.conditions, ['write', 'recovery'].includes(timing) ? [verified] : []);
+  });
+}
+
+test('a transient failure cannot drop the receiver guard or promote a pause to launch permission', async t => {
+  const { call, selection, target, facts, service, thread } = await setup(t);
+  facts.guarded = true;
+  const input = await selection();
+  facts.enableFailure = 409;
+  assert.ok((await call(input)).status >= 400);
+  assert.equal(service.binding(thread.id)?.handoff?.phase, 'activating');
+  facts.enableFailure = 0;
+  facts.guarded = false;
+  assert.equal((await call(input)).code, 'handoff_receiver');
+  assert.deepEqual(facts.conditions, ['verified']);
+  facts.guarded = true;
+  target.updated_at = 'paused';
+  assert.equal((await call(input)).handoff.autoContinue, false);
+  assert.equal(facts.enables, 0);
+});
+
+for (const paused of [true, false]) {
+  test('a fresh Pi proof keeps a separate pause across retries: ' + paused, async t => {
+    const { call, selection, facts, append, target } = await setup(t, 'pi');
+    facts.guarded = true;
+    facts.enableFailure = 503;
+    assert.ok((await call(await selection())).status >= 400);
+    if (paused) target.updated_at = 'paused';
+    facts.enableFailure = 0;
+    facts.reread = true;
+    append('Latest revision');
+    const { handoff } = await call(await selection());
+    assert.equal(handoff.phase, 'completed');
+    assert.equal(handoff.autoContinue, !paused);
+    assert.equal(target.continue_goal, !paused);
+    assert.deepEqual(facts.conditions, paused ? ['verified'] : ['verified', 'verified-again']);
+    assert.deepEqual([facts.opens, facts.turns], [1, 2]);
+  });
+}
+
+test('a guarded handoff keeps the source fenced while the wake is unknown', async t => {
+  const { call, selection, target, facts, service, thread } = await setup(t);
+  facts.guarded = true;
+  const input = await selection();
+  facts.onEnable = () => { target.updated_at = 'paused'; facts.unknownWake = true; };
+  assert.ok((await call(input)).status >= 400);
+  assert.equal(service.binding(thread.id)?.handoff?.phase, 'activating');
+  facts.unknownWake = false;
+  assert.equal((await call(input)).handoff.autoContinue, false);
+  assert.equal(facts.enables, 0);
+  assert.deepEqual(facts.conditions, ['verified']);
+});
+
+test('a guarded handoff respects a pause before the proof is visible', async t => {
+  const { call, selection, facts, target } = await setup(t);
+  facts.guarded = true;
+  facts.paused = true;
+  const result = await call(await selection());
+  assert.equal(result.handoff?.phase, 'completed');
+  assert.equal(result.handoff?.autoContinue, false);
+  assert.equal(target.continue_goal, false);
+  assert.equal(facts.enables, 0);
+});
+
+test('a guarded handoff recognizes a resumed idle receiver without a pause', async t => {
+  const { call, selection, facts, target } = await setup(t);
+  facts.guarded = true;
+  facts.paused = false;
+  facts.afterReleaseRead = () => { target.updated_at = 'restored'; };
+  assert.equal((await call(await selection())).handoff?.autoContinue, true);
+  assert.deepEqual(facts.conditions, ['restored']);
+});
+
+test('a guarded handoff recovers a lost enable followed by work and a pause', async t => {
+  const { call, selection, facts, target } = await setup(t);
+  const input = await selection();
+  facts.guarded = true;
+  facts.lostAck = true;
+  assert.equal((await call(input)).status, 502);
+  facts.laterTurn = true;
+  facts.paused = true;
+  target.continue_goal = false;
+  target.updated_at = 'paused';
+  const result = await call(input);
+  assert.equal(result.handoff?.phase, 'completed');
+  assert.equal(result.handoff?.autoContinue, false);
+  assert.equal(facts.enables, 1);
+});
+
+test('a guarded handoff refuses an undated receiver before release', async t => {
+  const { call, selection, facts, target, registryGoal } = await setup(t);
+  facts.guarded = true;
+  target.updated_at = '';
+  assert.equal((await call(await selection())).code, 'handoff_receiver');
+  assert.equal(facts.enables, 0);
+  assert.notEqual(registryGoal().released, true);
+});
+
 test('explicit opt-out still stops the source and never enables managed continuation', async t => {
   const { call, facts, target, selection, registryGoal } = await setup(t);
   const input = await selection();
@@ -770,6 +927,25 @@ test('an idle AGY thread can still hold a native timer and must acknowledge its 
   assert.equal(manager.handoffContinuation(thread.id).parked, false);
 });
 
+for (const definitive of [true, false]) {
+  test('only a pre-creation member conflict releases the creating checkpoint: ' + definitive, async t => {
+    const { call, selection, facts, registryGoal } = await setup(t);
+    const input = await selection();
+    facts.createConflict = definitive ? 'managed_session_conflict' : 'unknown_conflict';
+    const first = await call(input);
+    assert.ok(first.status >= 400);
+    if (definitive) assert.equal(first.code, 'handoff_conflict');
+    assert.equal((await call()).handoff?.phase, definitive ? undefined : 'creating');
+    assert.equal(facts.opens + facts.turns + facts.enables, 0);
+    assert.equal(registryGoal().released, undefined);
+    facts.createConflict = '';
+    const retry = await call(input);
+    if (definitive) assert.equal(retry.handoff.phase, 'completed');
+    else assert.equal(retry.code, 'handoff_conflict');
+    assert.equal(facts.opens, Number(definitive));
+  });
+}
+
 test('an explicit native subscription survives retries and must match before any read or detachment', async t => {
   const { call, selection, facts, registryGoal } = await setup(t);
   const stale = { ...await selection(), subscriptionSlot: 'worker' };
@@ -879,15 +1055,21 @@ test('a lost Pi enable acknowledgement recovers without another enable or proof 
   assert.equal(facts.enables, 1);
 });
 
-for (const failure of [409, 503]) {
-  test('refresh after an unsuccessful enable re-reads new Pi content on the same receiver: ' + failure, async t => {
+for (const [failure, paused] of [[409, false], [503, false], [503, true]] as const) {
+  test(`refresh after an unsuccessful enable re-reads new Pi content on the same receiver: ${failure}, paused=${paused}`, async t => {
     const { call, selection, facts, append, service, thread, target, manager, deps } = await setup(t, 'pi');
     const input = await selection();
+    facts.guarded = true;
+    facts.paused = false;
     facts.enableFailure = failure;
     assert.ok((await call(input)).status >= 400);
     assert.equal(service.binding(thread.id)?.handoff?.phase, 'activating');
     assert.equal(target.continue_goal, false);
     facts.enableFailure = 0;
+    if (paused) {
+      facts.paused = true;
+      target.updated_at = 'owner-paused';
+    }
     append('Latest revision');
     const restarted = new LoopxService(deps);
     manager.loopx = restarted;
@@ -904,7 +1086,9 @@ for (const failure of [409, 503]) {
     const result = await restarted.handoffs.apply(manager, thread.id, { ...input, revision: fresh.revision! });
     assert.equal(result.handoff.sessionId, receiver);
     assert.equal(result.handoff.phase, 'completed');
-    assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 2, 1]);
+    assert.equal(result.handoff.autoContinue, !paused);
+    assert.equal(target.continue_goal, !paused);
+    assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 2, paused ? 0 : 1]);
   });
 }
 

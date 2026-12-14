@@ -406,6 +406,12 @@ test('commitAll and diffText expose the exact reviewed patch without touching ma
   assert.match(diff.patch, /diff --git a\/fix\.ts b\/fix\.ts/);
   assert.match(diff.patch, /\+export const fixed = true;/);
   assert.deepEqual(diff.files.map(file => file.path), ['fix.ts']);
+  writeFileSync(join(tree.root, 'later.ts'), 'export const later = true;\n');
+  await sandbox.commitAll(dir, 'm-diff', 'A later revision');
+  assert.deepEqual(await sandbox.diffText(dir, 'm-diff', committed.sha), diff);
+  assert.deepEqual(await sandbox.changes(dir, 'm-diff', committed.sha), { files: diff.files });
+  assert.match((await sandbox.diffText(dir, 'm-diff')).patch, /later\.ts/);
+  await assert.rejects(sandbox.diffText(dir, 'm-diff', 'HEAD'));
   assert.equal(git(dir, 'rev-parse', 'main'), mainBefore);
   assert.equal(git(dir, 'status', '--porcelain'), '');
 });

@@ -2,6 +2,7 @@
 import type { Attention } from '@calli/extension-api';
 import type { AgentInfo, ExternalSession, Section, Thread } from './api';
 import { folderName } from './paths';
+import { goalDisplayTitle } from './loopx/goal-summary';
 import { goalOf } from './loopx/launch';
 import type { AgentMarkInfo } from './thread-cache';
 import { t } from './i18n';
@@ -202,12 +203,13 @@ interface LoopGoalGroup {
   goalId: string;
   hostId: string | null;
   title: string;
+  editableTitle: string;
   available: boolean;
   items: HostedLoop[];
 }
 
 /** Partition the existing activity order without joining hosts or inferring a Goal from a title or cwd. */
-export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly { goalId: string; title: string }[] = []): LoopGoalGroup[] {
+export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly { goalId: string; title: string }[] = [], managedGoals: ReadonlySet<string> = new Set()): LoopGoalGroup[] {
   const directory = new Map(goals.map(goal => [goal.goalId, goal.title.trim() || goal.goalId]));
   const groups = new Map<string, LoopGoalGroup>();
   for (const item of items) {
@@ -221,13 +223,21 @@ export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly {
     const name = !missing && directory.get(goalId);
     let group = groups.get(key);
     if (!group) {
+      const editableTitle = goalDisplayTitle(name || binding?.goalTitle?.trim() || info?.goalTitle?.trim() || goalId);
       group = {
         key, goalId, hostId, available: Boolean(name),
-        title: name || binding?.goalTitle?.trim() || info?.goalTitle?.trim() || goalId, items: [],
+        title: editableTitle, editableTitle, items: [],
       };
       groups.set(key, group);
     }
     group.items.push(item);
+  }
+  for (const goalId of managedGoals) {
+    const name = directory.get(goalId);
+    if (!name || [...groups.values()].some(group => group.available && group.goalId === goalId)) continue;
+    const key = JSON.stringify(['goal', '', goalId, false]);
+    const title = goalDisplayTitle(name);
+    groups.set(key, { key, goalId, hostId: '', available: true, title, editableTitle: title, items: [] });
   }
   const counts = new Map<string, number>();
   for (const { title } of groups.values()) counts.set(title, (counts.get(title) ?? 0) + 1);

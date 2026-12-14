@@ -6,7 +6,7 @@ interface Props {
   title: string;
   message?: string;
   /** When set, the dialog asks for text. The value is passed to onConfirm. */
-  input?: { initial: string; label: string; secret?: boolean };
+  input?: { initial: string; label: string; secret?: boolean; maxLength?: number };
   /** Optional checkboxes, off by default. Their states, in order, are the second argument to onConfirm. */
   options?: Array<{ label: string; hint?: string }>;
   confirmLabel: string;
@@ -78,6 +78,7 @@ export function Dialog({ title, message, input, options = [], confirmLabel, dang
             <span className="sr-only">{input.label}</span>
             <input
               ref={inputRef}
+              maxLength={input.maxLength}
               value={value}
               type={input.secret ? 'password' : undefined}
               autoComplete={input.secret ? 'off' : undefined}
@@ -156,9 +157,11 @@ export function ChoiceDialog({ title, choices, onPick, onCancel }: ChoiceProps) 
 }
 
 /** Shared modal surface for dialogs with custom content. */
-export function DialogSurface({ children, className = '', labelledBy, onClose, busy = false }: {
+export function DialogSurface({ children, className = '', labelledBy, onClose, busy = false, ...data }: {
   children: ReactNode;
   className?: string;
+  'data-scene'?: string;
+  'data-failed'?: boolean;
   labelledBy: string;
   onClose: () => void;
   busy?: boolean;
@@ -195,7 +198,7 @@ export function DialogSurface({ children, className = '', labelledBy, onClose, b
   }, []);
   return (
     <div className="dialog-scrim" onPointerDown={e => { pressedOutside.current = e.target === e.currentTarget; }} onClick={e => { if (!busy && pressedOutside.current && e.target === e.currentTarget) onClose(); }}>
-      <div ref={ref} tabIndex={-1} className={`dialog ${className}`} role="dialog" aria-modal="true" aria-labelledby={labelledBy}
+      <div {...data} ref={ref} tabIndex={-1} className={`dialog ${className}`} role="dialog" aria-modal="true" aria-labelledby={labelledBy}
         onClick={(e) => e.stopPropagation()}>
         {children}
       </div>

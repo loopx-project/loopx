@@ -2,17 +2,15 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
 from ...control_plane.quota.effective_action import EffectiveAction
-from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
+from ...control_plane.runtime.time import timestamp_age_at_least
 from ...control_plane.turn_driver.loop_controller import (
     DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
     ValidatedTurnReceipt,
@@ -41,52 +39,6 @@ from .steward_monitor_turns import (
 if TYPE_CHECKING:
     from .managed_history import ManagedHistory
     from .steward_managed_mode import ManagedSessionTurn
-
-
-def launching_goals(
-    store: Any, sessions: Sequence[Mapping[str, object]], *, hold_seconds: float,
-) -> set[str]:
-    """Stagger automatic starts during admission, without serializing actual model work."""
-    launching = set()
-    now = datetime.now(timezone.utc)
-    for session in sessions:
-        if not isinstance(session, Mapping):
-            continue
-        active, goal = session.get("active_turn_id"), session.get("goal_id")
-        if (session.get("continue_goal") is not True or not isinstance(goal, str)
-                or not isinstance(active, str) or not active):
-            continue
-        try:
-            turn = store.load_turn(str(session["session_id"]), active)
-            if (not turn or turn.get("origin") != "native_loopx" or turn.get("upstream_turn_id")
-                    or turn.get("status") not in {"starting", "running"}):
-                continue
-            created = parse_timestamp(turn.get("created_at"))
-            if created and 0 <= (now - created).total_seconds() < hold_seconds:
-                launching.add(goal)
-        except (OSError, KeyError, ValueError, RuntimeError, TypeError):
-            # The individual session retains its own failure handling in the pump.
-            continue
-    return launching
-
-
-def reconcile_inbox(
-    controller: Any, session_id: str, *, running: tuple[Mapping[str, Any], dict[str, Any]] | None = None,
-) -> None:
-    """Reconcile the original private reply routes for both idle and live Turns."""
-    from ...extensions.lark.managed_inbox_steering import reconcile_pending_managed_inbox_deliveries, steer_running_inbox
-
-    try:
-        # list_sessions deliberately omits the private reply route.
-        enrolled = controller.store.load_session(session_id) or {}
-        reconcile_pending_managed_inbox_deliveries(controller, session=enrolled)
-        if running is not None:
-            from .steward_managed_mode import ManagedSessionTurn
-
-            turn, observations = running
-            steer_running_inbox(ManagedSessionTurn(controller), enrolled, turn, observations)
-    except (OSError, RuntimeError, ValueError) as exc:
-        logging.getLogger(__name__).debug("Managed Inbox delivery deferred (%s)", type(exc).__name__)
 
 
 def _scoped_inbox_projector(
@@ -454,9 +406,9 @@ def should_wake_managed_continuation(turn: Mapping[str, Any]) -> bool:
     if (not result or result.get("status") != "committed" or result.get("replayed")
             or result.get("result_kind") not in ("validated_progress", "replan_required")):
         return False
-    client_id = str(turn.get("client_turn_id") or "")
-    last_step = f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1}"
-    return not (automatic_advancement(turn) and client_id.endswith(last_step))
+    # The final slot also needs an immediate review check. The operation
+    # name alone cannot establish automatic submission or extend the budget.
+    return turn.get("_automatic_continuation") is True or not automatic_advancement(turn)
 
 
 def _bound_continuation_decision(
@@ -607,7 +559,7 @@ def _next_advancement(
         result = _completed_native_execution(turn)
         if result and result.get("ok") is False:
             from .managed_progress import recovered_progress
-            result = recovered_progress(store, turn)
+            result = recovered_progress(store, turn, controller=controller)
             if i == len(attempts) - 1:
                 final_recovery = result
         substituted = result is None
@@ -618,6 +570,10 @@ def _next_advancement(
             elif len(todo_ids) == 1:
                 result = progress_after_failed_start(store, actor, next(iter(todo_ids)), key, first, turn, following)
         if result is None:
+            # A missing earlier selection in an already advanced sequence
+            # is an admission failure, not the wait of an excluded sibling.
+            if choices and controller is not None and following is not None:
+                record_check(controller, actor["session_id"], "admission_failed")
             return None
         receipt = result.get("receipt")
         lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else None
@@ -724,6 +680,15 @@ def record_check(controller: Any, session_id: str, state: str, **facts: Any) -> 
     cache[session_id] = {"state": state, "checked_at_ms": time.time_ns() // 1_000_000, **facts}
 
 
+def record_deferred_check(controller: Any, session_id: str) -> None:
+    """A staggered check doesn't supersede a known future schedule."""
+    previous = _observations(controller).get(session_id, {})
+    due = previous.get("next_eligible_at_ms")
+    if previous.get("state") == "scheduled" and isinstance(due, int) and due > time.time_ns() // 1_000_000:
+        return
+    record_check(controller, session_id, "checking")
+
+
 def continuation_status(controller: Any, row: Mapping[str, Any]) -> dict[str, Any]:
     result = _observations(controller).get(row["session_id"], {"state": "checking"})
     if row.get("active_turn_id"):
@@ -766,30 +731,42 @@ def _alternative_workspace_repair(
     return None
 
 
+def workspace_repair_decision(
+    service: Any, actor: Mapping[str, Any], session: Mapping[str, Any], guard: dict[str, Any],
+    routes: Sequence[str], *, first: bool,
+) -> Mapping[str, Any] | None:
+    """Use the same repair selection before opening a thread and on continuation."""
+    eligibility = (guard.get("automation_cadence_readback") or {}).get("eligibility") or {}
+    if guard.get("should_run") is not True or eligibility.get("eligible_now") is False:
+        return None
+    if guard.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
+        return guard
+    if first and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value:
+        return _alternative_workspace_repair(service, actor, session, guard, routes)
+    return None
+
+
 def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str], *,
                        session: Mapping[str, Any] | None = None, enrolling: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Use the same admitted directory in the idle preview, binding and execution."""
+    from .managed_route import segment_review_scope
     from .steward_managed_mode import managed_session_host_for_session
 
     controller, sid = service.controller, actor["session_id"]
     turn_host = managed_session_host_for_session(session or {})
     for attempt in range(2):
         path = actor.get("workspace_path")
-        guard = _should_run_guard(
-            controller, goal_id=actor["goal_id"], agent_id=actor["agent_id"], allowed_reply_routes=routes,
-            workspace=Path(path) if path else None, turn_host=turn_host,
-        )
+        with segment_review_scope(controller, service.store, actor, session=session or {}):
+            guard = _should_run_guard(
+                controller, goal_id=actor["goal_id"], agent_id=actor["agent_id"], allowed_reply_routes=routes,
+                workspace=Path(path) if path else None, turn_host=turn_host,
+            )
         action = guard.get("effective_action")
         eligibility = (guard.get("automation_cadence_readback") or {}).get("eligibility") or {}
         if eligibility.get("eligible_now") is False:
             record_check(controller, sid, "scheduled", next_eligible_at_ms=eligibility.get("next_eligible_at_ms"))
             return actor, guard
-        repair: Mapping[str, Any] | None = None
-        if guard.get("should_run") is True:
-            if action == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
-                repair = guard
-            elif action == EffectiveAction.NORMAL_RUN.value and not attempt:
-                repair = _alternative_workspace_repair(service, actor, session or {}, guard, routes)
+        repair = workspace_repair_decision(service, actor, session or {}, guard, routes, first=not attempt)
         if repair:
             from .managed_worktree import prepare_worktree
 

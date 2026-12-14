@@ -1159,6 +1159,37 @@ test("selected-scope replay survives candidate invalidation and rotates into the
   assert.equal(cleared.selected_resume, undefined);
 });
 
+test("a managed Inbox compares only verified files and preserves every page and fresh offer", () => {
+  const surface = "managed_inbox";
+  const evidence = "Read the complete request and assess the original result.".repeat(420);
+  const prior = {pages: [{items: [{brief: {evidence}}]},
+    {peer_returns: {items: [{text: evidence, read_token: "first"}]}}]};
+  const current = {pages: [prior.pages[0], {peer_returns: {items: [{text: evidence, read_token: "current"}]}},
+    {operation_handoffs: [{id: "later"}]}]};
+  const baseline = prepareContextDelivery({context: prior, scope, surface, capture_id: "before"});
+  const next = {context: current, scope, surface, capture_id: "after"};
+  const continuity = {basis: "captured_file", capture_bytes_verified: true, target: baseline.target};
+  const delta = prepareContextDelivery({...next, baseline, continuity});
+  const full = prepareContextDelivery(next);
+  assert.equal(delta.mode, "delta");
+  assert.match(JSON.stringify(delta.changes), /current/);
+  assert.doesNotMatch(JSON.stringify(delta.changes), /first/);
+  assert.deepEqual(restoreContextDelivery({delivery: delta, baseline, current: full}).context, current);
+  for (const change of [{changes: {}}, {continuity_basis: "native_hook_assumption"}]) {
+    const restored = restoreContextDelivery({delivery: {...delta, ...change}, baseline, current: full});
+    assert.equal(restored.mode, "full");
+    assert.deepEqual(restored.context, current);
+  }
+  for (const change of [
+    {retained: {target: baseline.target, complete: true}},
+    {continuity: {...continuity, basis: "native_hook_assumption"}},
+    {continuity: {...continuity, capture_bytes_verified: false}},
+    {continuity, scope: {...scope, agent_id: "other"}},
+    {continuity, surface: "managed_model_input"},
+    {continuity, capture_id: "before"},
+  ]) assert.equal(prepareContextDelivery({...next, baseline, ...change}).mode, "full");
+});
+
 test("managed file delta restores exactly and keeps unchanged execution controls literal", () => {
   const surface = "managed_model_input";
   const first = {instructions: "Original instruction. ".repeat(500), request: {turn_key: "first",

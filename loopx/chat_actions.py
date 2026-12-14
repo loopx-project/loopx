@@ -27,6 +27,7 @@ from .chat_action_store import (
     is_todo_create_recovery,
 )
 from .chat.goal_lifecycle_actions import ChatGoalLifecycleActionMixin
+from .chat.goal_title_actions import ChatGoalTitleActionMixin
 from .chat.monitor_actions import ChatMonitorActionMixin
 from .chat.proposal_freshness import (
     capture_monitor_config_digest,
@@ -238,6 +239,7 @@ class ChatActionService(
     GoalAcceptanceActionMixin,
     ChatActionNormalizationMixin,
     ChatGoalLifecycleActionMixin,
+    ChatGoalTitleActionMixin,
     ChatMonitorActionMixin,
     ChatTodoActionMixin,
     ChatTodoCreationMixin,
@@ -362,6 +364,16 @@ class ChatActionService(
         except OSError as exc:
             raise ValueError("the active LoopX registry is unavailable") from exc
         return hashlib.sha256(content).hexdigest()
+
+    @staticmethod
+    def _goal_creation_executor(parameters: Mapping[str, object]) -> str:
+        executor = str(parameters.get("agent_id") or "codex")
+        if parameters.get("managed_agent_id"):
+            from .capabilities.native_chat.steward_managed_mode import MANAGED_SESSION_EXECUTOR_HOSTS
+
+            if executor not in MANAGED_SESSION_EXECUTOR_HOSTS:
+                raise ValueError("Named Goal members require a supported managed executor")
+        return executor
 
     def _creation_agent_eligibility(
         self, agent_id: str, *, project: Path | None = None, host_session: bool = False
@@ -750,7 +762,7 @@ class ChatActionService(
         # The workspace is already verified. Keep its identity if the Agent
         # goes offline between preview and confirmation.
         endpoint = self._agent_eligibility(
-            str(parameters.get("agent_id") or "codex"),
+            self._goal_creation_executor(parameters),
             project=project,
             require_healthy=parameters.get("open_session") is not False,
         )
@@ -791,7 +803,9 @@ class ChatActionService(
                 },
             )
         self.store.save_checkpoint(proposal_id, step="goal_bootstrapped", receipt={"outcome": "goal_bootstrapped", "goal_id": goal_id})
-        agent_id = str(parameters.get("agent_id") or "").strip()
+        # A host-owned Session addresses a registered member independently
+        # of the executor checked above. Checkpoints, Tasks and criteria follow that member.
+        agent_id = str(parameters.get("managed_agent_id") or parameters.get("agent_id") or "").strip()
         if agent_id and not progress.get("agentId"):
             configure_goal(registry_path=self.registry_path, goal_id=goal_id, registered_agents=[agent_id], execute=True)
             self.store.save_checkpoint(
@@ -879,7 +893,7 @@ class ChatActionService(
         opening_session_id = _receipt_id({"goal_create": proposal_id, "goal_id": goal_id})
         managed_agent_raw = _as_dict(creation_plan.get("creationSession")).get("managedAgentId")
         expected_managed_agent = str(managed_agent_raw) if managed_agent_raw else None
-        if not open_session and endpoint.get("managed_unrestricted_available") is True:
+        if not open_session and (parameters.get("managed_agent_id") or endpoint.get("managed_unrestricted_available") is True):
             expected_managed_agent = agent_id
         first_turn_info = _as_dict(progress.get("firstTurn"))
         progress_session_id = str(progress.get("sessionId") or "")
@@ -1026,7 +1040,7 @@ class ChatActionService(
             "goal_id": goal_id,
             **({"goal_instance_id": str(projected["goal_instance_id"])} if projected.get("goal_instance_id") else {}),
             **({"creation_operation_id": str(projected["creation_operation_id"])} if projected.get("creation_operation_id") else {}),
-            **({"agent_id": agent_id} if agent_id else {}),
+            **({"agent_id": parameters["agent_id"]} if agent_id else {}),
             **({"todo_ids": todo_ids} if todo_ids else {}),
             **({"session_id": session_id} if session_id else {}),
             **({"managed_agent_id": session["managed_agent_id"], "channel_id": session["channel_id"],
@@ -1232,7 +1246,7 @@ class ChatActionService(
                     "context": dict(context),
                 }
             )
-            agent_id = str(normalized.get("agent_id") or "codex")
+            agent_id = self._goal_creation_executor(normalized)
             eligibility = self._creation_agent_eligibility(
                 agent_id, project=project, host_session=normalized.get("open_session") is False
             )
@@ -1288,6 +1302,13 @@ class ChatActionService(
             )
             evidence = ["The recoverable Goal and Agent Chat Session is available."]
             permission = "scoped_correction"
+        elif action_kind == "goal.update" and set(normalized) == {"goal_id", "title"}:
+            if context.get("kind") != "goal" or context.get("goal_id") != normalized["goal_id"]:
+                raise ValueError("rename context must match its Goal")
+            canonical_update_basis = self._goal_title_preview(normalized)
+            fingerprint = _digest(canonical_update_basis)
+            evidence = ["The current and proposed titles were validated against the authoritative Goal registry."]
+            permission = "durable_write"
         elif action_kind == "goal.lifecycle":
             lifecycle_preview = self._goal_lifecycle_preview(normalized)
             fingerprint = str(lifecycle_preview["state_fingerprint"])
@@ -1634,6 +1655,8 @@ class ChatActionService(
         if action_kind == "goal.update":
             if "reason" in parameters:
                 return self._apply_objective_revision(proposal_id)
+            if set(parameters) == {"goal_id", "title"} and proposal.get("canonical_update_basis"):
+                return self._apply_goal_title(proposal_id, proposal, parameters)
             raise ProtectedActionGate(
                 action_kind,
                 gate={

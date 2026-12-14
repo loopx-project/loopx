@@ -510,6 +510,9 @@ def validate_loopx_turn_host_result(
             field,
             limit=limit,
             required=material and field not in {"summary", "vision_unchanged_reason"},
+            # Fresh material results can use the existing classification fallback.
+            # Never normalize away a malformed persisted receipt.
+            omit_if_overlong=field == "summary" and material and not from_journal,
             errors=errors,
         )
         if text:

@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Every loopback service the App must reach before it opens the workspace.
+/// Loopback services required for full runtime adoption.
 pub const SERVICE_KINDS: [ServiceKind; 1] = [ServiceKind::Chat];
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -209,6 +209,7 @@ pub struct ServiceSet {
     /// True when a stale LoopX service was restarted so the running frontend
     /// was transparently moved onto the current installed release.
     pub healed: bool,
+    chat_deferred: bool,
     workspace_launch_url: Option<tauri::Url>,
     isolated_workbench_state: Option<tempfile::TempDir>,
     workbench_scan_roots_file: Option<PathBuf>,
@@ -237,7 +238,14 @@ impl ServiceSet {
         &self.runtime
     }
 
+    pub(crate) fn chat_deferred(&self) -> bool {
+        self.chat_deferred
+    }
+
     pub(crate) fn runtime_identity(&self) -> Option<&serde_json::Value> {
+        if self.chat_deferred {
+            return None;
+        }
         self.runtime.identity.as_ref()
     }
 
@@ -263,53 +271,136 @@ impl ServiceSet {
         workbench_dir: Option<&Path>,
         progress: impl Fn(&[ServiceKind]) + Sync,
     ) -> Result<Self, ServiceError> {
+        Self::prepare_runtime(runtime, endpoints)?;
+        if endpoints.surface == WorkspaceSurface::Workbench {
+            let isolated_state = if endpoints.isolated {
+                Some(tempfile::tempdir().map_err(|error| {
+                    ServiceError(format!(
+                        "could not create isolated Workbench state directory: {error}"
+                    ))
+                })?)
+            } else {
+                None
+            };
+            let (launch, mut isolated_state) =
+                start_workbench(runtime, endpoints, workbench_dir, isolated_state)?;
+            let scan_roots_file = workbench_scan_roots_file_from_launch(
+                &launch,
+                isolated_state.as_ref().map(|dir| dir.path()),
+            );
+            progress(&SERVICE_KINDS);
+            let mut services = match Self::collect(
+                [connect(
+                    ServiceKind::Chat,
+                    runtime,
+                    endpoints,
+                    scan_roots_file.as_deref(),
+                )],
+                runtime.clone(),
+            ) {
+                Ok(services) => services,
+                Err(error)
+                    if error.0 == "chat_work_pending"
+                        && !endpoints.isolated
+                        && probe_on_port(
+                            ServiceKind::Chat,
+                            endpoints.port(ServiceKind::Chat),
+                            None,
+                        ) == Probe::Matching =>
+                {
+                    let mut pending = Self::empty(runtime.clone());
+                    pending.chat_deferred = true;
+                    pending
+                }
+                Err(error) => {
+                    if let Some(state_dir) = isolated_state.take() {
+                        stop_isolated_workbench(runtime, state_dir.path());
+                    }
+                    return Err(error);
+                }
+            };
+            services.workspace_launch_url = Some(launch.url);
+            services.isolated_workbench_state = isolated_state;
+            services.workbench_scan_roots_file = scan_roots_file;
+            Ok(services)
+        } else {
+            progress(&SERVICE_KINDS);
+            Self::collect(
+                [connect(ServiceKind::Chat, runtime, endpoints, None)],
+                runtime.clone(),
+            )
+        }
+    }
+
+    pub(crate) fn start_chat(
+        runtime: &SelectedRuntime,
+        endpoints: &ServiceEndpoints,
+        progress: impl FnOnce(&[ServiceKind]),
+    ) -> Result<Self, ServiceError> {
+        Self::prepare_runtime(runtime, endpoints)?;
+        progress(&SERVICE_KINDS);
+        Self::collect(
+            [connect(ServiceKind::Chat, runtime, endpoints, None)],
+            runtime.clone(),
+        )
+    }
+
+    fn prepare_runtime(
+        runtime: &SelectedRuntime,
+        endpoints: &ServiceEndpoints,
+    ) -> Result<(), ServiceError> {
         #[cfg(target_os = "macos")]
         if !endpoints.isolated {
             align_managed_runtime(runtime, endpoints)?;
         }
-        let (workspace_launch_url, workbench_scan_roots_file, mut isolated_workbench_state) =
-            if endpoints.surface == WorkspaceSurface::Workbench {
-                let isolated_state = if endpoints.isolated {
-                    Some(tempfile::tempdir().map_err(|error| {
-                        ServiceError(format!(
-                            "could not create isolated Workbench state directory: {error}"
-                        ))
-                    })?)
-                } else {
-                    None
-                };
-                let (launch, isolated_state) =
-                    start_workbench(runtime, endpoints, workbench_dir, isolated_state)?;
-                let scan_roots_file = workbench_scan_roots_file_from_launch(
-                    &launch,
-                    isolated_state.as_ref().map(|dir| dir.path()),
-                );
-                (Some(launch.url), scan_roots_file, isolated_state)
-            } else {
-                (None, None, None)
-            };
-        progress(&SERVICE_KINDS);
-        let mut services = match Self::collect(
-            [connect(
-                ServiceKind::Chat,
-                runtime,
-                endpoints,
-                workbench_scan_roots_file.as_deref(),
-            )],
-            runtime.clone(),
-        ) {
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn open_workspace(
+        runtime: &SelectedRuntime,
+        endpoints: &ServiceEndpoints,
+        chat: Result<Self, ServiceError>,
+        launch: impl FnOnce() -> Result<(tauri::Url, Option<tempfile::TempDir>), ServiceError>,
+    ) -> Result<Self, ServiceError> {
+        let mut services = match chat {
             Ok(services) => services,
-            Err(error) => {
-                if let Some(state_dir) = isolated_workbench_state.take() {
-                    stop_isolated_workbench(runtime, state_dir.path());
-                }
-                return Err(error);
+            Err(error)
+                if error.0 == "chat_work_pending"
+                    && endpoints.surface == WorkspaceSurface::Workbench
+                    && !endpoints.isolated
+                    && probe_on_port(
+                        ServiceKind::Chat,
+                        endpoints.port(ServiceKind::Chat),
+                        None,
+                    ) == Probe::Matching =>
+            {
+                let mut pending = Self::empty(runtime.clone());
+                pending.chat_deferred = true;
+                pending
             }
+            Err(error) => return Err(error),
         };
-        services.workspace_launch_url = workspace_launch_url;
-        services.isolated_workbench_state = isolated_workbench_state;
-        services.workbench_scan_roots_file = workbench_scan_roots_file;
+        if endpoints.surface == WorkspaceSurface::Workbench {
+            let (launch_url, isolated_state) = launch()?;
+            services.workspace_launch_url = Some(launch_url);
+            services.isolated_workbench_state = isolated_state;
+        }
         Ok(services)
+    }
+
+    fn empty(runtime: SelectedRuntime) -> Self {
+        Self {
+            owned: Vec::new(),
+            runtime,
+            last_recovery_attempt: None,
+            healed: false,
+            chat_deferred: false,
+            workspace_launch_url: None,
+            isolated_workbench_state: None,
+            workbench_scan_roots_file: None,
+            scan_roots_notice: None,
+        }
     }
 
     /// Fold finished connection attempts into one owned set. Every outcome
@@ -319,16 +410,7 @@ impl ServiceSet {
         outcomes: [ServiceOutcome; N],
         runtime: SelectedRuntime,
     ) -> Result<Self, ServiceError> {
-        let mut services = Self {
-            owned: Vec::new(),
-            runtime,
-            last_recovery_attempt: None,
-            healed: false,
-            workspace_launch_url: None,
-            isolated_workbench_state: None,
-            workbench_scan_roots_file: None,
-            scan_roots_notice: None,
-        };
+        let mut services = Self::empty(runtime);
         let mut failure = None;
         for outcome in outcomes {
             services.owned.extend(outcome.owned);
@@ -663,6 +745,9 @@ fn managed_runtime_alignment_result(
         .as_str()
         .and_then(activation_error_code)
         .unwrap_or("service_runtime_alignment_failed");
+    if code == "chat_work_pending" && !(payload["ok"] == false && payload["status"] == "deferred") {
+        return Err(ServiceError("service_runtime_alignment_failed".into()));
+    }
     Err(ServiceError(code.into()))
 }
 
@@ -685,6 +770,7 @@ pub(crate) fn owned_set_for_test(children: Vec<GroupChild>) -> ServiceSet {
         },
         last_recovery_attempt: None,
         healed: false,
+        chat_deferred: false,
         workspace_launch_url: None,
         isolated_workbench_state: None,
         workbench_scan_roots_file: None,
@@ -790,12 +876,8 @@ fn connect_owned_service(
                 kind.label()
             )));
         }
-        match probe_on_port_with_scan_roots(
-            kind,
-            port,
-            runtime.identity.as_ref(),
-            scan_roots_file,
-        ) {
+        match probe_on_port_with_scan_roots(kind, port, runtime.identity.as_ref(), scan_roots_file)
+        {
             Probe::Matching => return Ok(()),
             Probe::ScanRootsMismatch(observed) => {
                 return Err(scan_roots_mismatch_error(
@@ -804,10 +886,12 @@ fn connect_owned_service(
                     observed.as_deref(),
                 ));
             }
-            Probe::Foreign | Probe::Stale => return Err(ServiceError(format!(
-                "private LoopX {} reached an unexpected listener on port {port}; retry startup",
-                kind.label()
-            ))),
+            Probe::Foreign | Probe::Stale => {
+                return Err(ServiceError(format!(
+                    "private LoopX {} reached an unexpected listener on port {port}; retry startup",
+                    kind.label()
+                )))
+            }
             Probe::Unavailable | Probe::Unresponsive => thread::sleep(Duration::from_millis(100)),
         }
     }
@@ -950,7 +1034,9 @@ fn connect_service_on_port(
     // A declared machine service owns its registry and Chat store even while
     // launchd has it unloaded. Do not replace that source with an empty default.
     #[cfg(target_os = "macos")]
-    if port == kind.port() && platform_managed_service_declared(env::var_os("HOME").as_deref(), kind) {
+    if port == kind.port()
+        && platform_managed_service_declared(env::var_os("HOME").as_deref(), kind)
+    {
         return Err(ServiceError(format!(
             "system-managed LoopX {} is configured but not loaded; restore its service and retry",
             kind.label()
@@ -2705,8 +2791,8 @@ mod tests {
             executable: "not-used-for-an-occupied-endpoint".into(),
             identity: None,
         };
-        let error = connect_owned_service(ServiceKind::Chat, port, &runtime, None, &mut owned)
-            .unwrap_err();
+        let error =
+            connect_owned_service(ServiceKind::Chat, port, &runtime, None, &mut owned).unwrap_err();
         assert!(error.to_string().contains("already occupied"));
         assert!(owned.is_none());
         assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
@@ -2898,7 +2984,10 @@ raise SystemExit(1)
         let mut services = ServiceSet::start_with_workbench(&runtime, &endpoints, None, |_| {})
             .expect("start_with_workbench should succeed");
 
-        let expected = effective_data.join("workdirs.json").to_string_lossy().into_owned();
+        let expected = effective_data
+            .join("workdirs.json")
+            .to_string_lossy()
+            .into_owned();
         let read_logged = || -> Vec<Vec<String>> {
             fs::read_to_string(&args_log)
                 .unwrap()
@@ -2960,8 +3049,11 @@ raise SystemExit(1)
                 "runtime_identity": identity,
             });
             if let Some(roots) = bound_roots {
-                payload["scan_roots_file"] =
-                    serde_json::Value::String(canonicalize_best_effort(roots).to_string_lossy().into_owned());
+                payload["scan_roots_file"] = serde_json::Value::String(
+                    canonicalize_best_effort(roots)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
             }
             let body = payload.to_string();
             let response = format!(
@@ -2989,17 +3081,28 @@ raise SystemExit(1)
                 &mut notice,
             );
             server.join().unwrap();
-            assert!(owned.is_none(), "shared reuse path must not spawn a second Chat");
-            assert!(!healed, "scan_roots_file mismatch must not terminate an external Chat");
+            assert!(
+                owned.is_none(),
+                "shared reuse path must not spawn a second Chat"
+            );
+            assert!(
+                !healed,
+                "scan_roots_file mismatch must not terminate an external Chat"
+            );
             (result, notice)
         };
 
         // 1. Existing same-version Chat without --scan-roots-file -> reuse to keep existing
         // sessions available and surface a non-blocking managed recovery notice.
         let (missing_result, missing_notice) = run_case(None);
-        missing_result.expect("matching shared Chat without scan_roots_file must not block Desktop startup");
-        let missing_notice = missing_notice.expect("missing scan_roots_file must emit a recovery notice");
-        assert!(missing_notice.contains("without `--scan-roots-file`"), "{missing_notice}");
+        missing_result
+            .expect("matching shared Chat without scan_roots_file must not block Desktop startup");
+        let missing_notice =
+            missing_notice.expect("missing scan_roots_file must emit a recovery notice");
+        assert!(
+            missing_notice.contains("without `--scan-roots-file`"),
+            "{missing_notice}"
+        );
         assert!(
             missing_notice.contains(&format!("--scan-roots-file {expected_shell_arg}")),
             "{missing_notice}"
@@ -3013,11 +3116,21 @@ raise SystemExit(1)
 
         // 2. Existing same-version Chat bound to a different workdirs.json -> reuse with notice.
         let (different_result, different_notice) = run_case(Some(&other_workdirs));
-        different_result.expect("matching shared Chat with different scan_roots_file must not block Desktop startup");
-        let different_notice = different_notice.expect("different scan_roots_file must emit a recovery notice");
-        assert!(different_notice.contains("currently bound to"), "{different_notice}");
+        different_result.expect(
+            "matching shared Chat with different scan_roots_file must not block Desktop startup",
+        );
+        let different_notice =
+            different_notice.expect("different scan_roots_file must emit a recovery notice");
         assert!(
-            different_notice.contains(canonicalize_best_effort(&other_workdirs).to_string_lossy().as_ref()),
+            different_notice.contains("currently bound to"),
+            "{different_notice}"
+        );
+        assert!(
+            different_notice.contains(
+                canonicalize_best_effort(&other_workdirs)
+                    .to_string_lossy()
+                    .as_ref()
+            ),
             "{different_notice}"
         );
         assert!(
@@ -3034,7 +3147,10 @@ raise SystemExit(1)
         // 3. Existing same-version Chat bound to the matching workdirs.json -> reused cleanly with no notice.
         let (matching_result, matching_notice) = run_case(Some(&expected_workdirs));
         matching_result.expect("matching scan_roots_file should reuse cleanly");
-        assert!(matching_notice.is_none(), "matching scan_roots_file should emit no notice: {matching_notice:?}");
+        assert!(
+            matching_notice.is_none(),
+            "matching scan_roots_file should emit no notice: {matching_notice:?}"
+        );
 
         // 4. Plain POSIX paths stay unquoted; paths with spaces or backslashes/tildes are single-quoted.
         assert_eq!(

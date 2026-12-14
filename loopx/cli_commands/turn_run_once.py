@@ -23,6 +23,8 @@ from ..control_plane.quota.execution_preparation import (
     prepared_lease_receipt_fields,
     read_active_task_lease_epoch,
 )
+from ..control_plane.effect_program import ReceiptBoundReplayPhase
+from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.quota.heartbeat_receipt import (
     ensure_turn_heartbeat_settlement_receipt as ensure_turn_heartbeat_settlement_receipt,
 )
@@ -394,6 +396,26 @@ def execute_turn_run_once(
                 ),
             )
 
+        def refresh_from_current_source(**kwargs: Any) -> dict[str, Any]:
+            try:
+                return refresh_state_run(**kwargs)
+            except StaleCanonicalQuotaSourceError:
+                # A competing member changed the guarded read. Repeat the whole
+                # admission once, never a host call or a partially committed write.
+                if native_host_runner is None or not settlement_identity.replan_obligation_id:
+                    raise
+                if not kwargs.get("dry_run"):
+                    prior = read_original_settlement(
+                        runtime_root=runtime_root, registry_path=registry_path,
+                        goal_ref=goal_ref, settlement_identity=settlement_identity,
+                    )
+                    if (prior.identity.value != settlement_identity or prior.replay_phase != ReceiptBoundReplayPhase.OPEN
+                            or any(item is not None for item in (
+                                prior.writeback_run, prior.writeback_event, prior.spend_run, prior.spend_event,
+                            ))):
+                        raise
+                return refresh_state_run(**kwargs)
+
         def refresh_candidate(
             result: dict[str, object],
             *,
@@ -404,7 +426,7 @@ def execute_turn_run_once(
         ) -> dict[str, object]:
             return refresh_turn_candidate(
                 result,
-                refresh_state_fn=refresh_state_run,
+                refresh_state_fn=refresh_from_current_source,
                 split_vision_fn=split_candidate_vision,
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
@@ -846,6 +868,7 @@ def execute_turn_run_once(
             goal_ref=goal_ref,
             delivery_workspace_path=delivery_workspace_path,
             settlement_identity=settlement_identity,
+            native_task=native_host_runner is not None,
             replan_guard_scoped=replan_guard_scoped,
             replan_obligation_id=replan_obligation_id,
             task_lease_proof=lambda: task_lease_proof,

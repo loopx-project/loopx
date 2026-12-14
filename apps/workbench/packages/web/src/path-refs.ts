@@ -78,3 +78,17 @@ export function splitAtRefs<T extends { start: number; end: number }>(text: stri
   out.push(text.slice(at));
   return out;
 }
+
+/** A web address in plain text, as a person writes it: up to the first space or closing mark. */
+const WEB_ADDRESS = /https?:\/\/[^\s<>()\[\]{}'"`，。；！？、）】》]+/gi;
+const addressRefs = (text: string): PathRef[] =>
+  [...text.matchAll(WEB_ADDRESS)].map(match => {
+    // A sentence's stop after it is not part of the address.
+    let end = match.index! + match[0].length;
+    while (end > match.index! && /[.,;:!?]/.test(text[end - 1]!)) end--;
+    return { start: match.index!, end, path: '', text: text.slice(match.index!, end) + (match[0].endsWith(')') ? ')' : ''), url: text.slice(match.index!, end) };
+  });
+
+export function findMessageRefs(text: string): PathRef[] {
+  return [...addressRefs(text), ...findPathRefs(text)].sort((a, b) => a.start - b.start || b.end - a.end);
+}

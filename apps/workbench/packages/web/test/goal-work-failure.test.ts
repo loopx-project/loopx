@@ -43,6 +43,39 @@ test('a failed Goal list stays an error until Retry reads a successful list', as
   }
 });
 
+test('a mutation refresh invalidates the previous poll before a late response can replace the roster', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending: { signal: AbortSignal; reply: (members: string[]) => void }[] = [];
+  context.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
+    if (input !== '/api/loopx/status.json') return Response.json({ goals: [] });
+    return new Promise<Response>(resolve => pending.push({
+      signal: init.signal!,
+      reply: members => resolve(Response.json({ run_history: { goals: [
+        { id: 'docs', coordination: { registered_agents: members } },
+      ] } })),
+    }));
+  });
+  function Page() {
+    const read = useLoopxStatus('test-token');
+    return createElement('button', { onClick: read.reload }, read.status?.goals[0].registeredAgents?.join());
+  }
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(createElement(Page)); });
+  context.after(async () => { await act(async () => ui.unmount()); });
+  const list = () => ui.root.findByType('button');
+  await act(async () => pending[0].reply(['editor']));
+  await act(async () => context.mock.timers.tick(15000));
+  await act(async () => {
+    list().props.onClick();
+    assert.equal(pending[1].signal.aborted, true, 'cancel at request time, before the effect cleanup');
+  });
+  await act(async () => pending[2].reply(['editor', 'writer']));
+  await act(async () => pending[1].reply(['editor']));
+  assert.deepEqual(list().children, ['editor,writer']);
+  await act(async () => context.mock.timers.tick(15000));
+  assert.equal(pending.length, 4, 'only the fresh request can schedule a new poll');
+});
+
 test('initial board reads yield to the visible conversation, with a bounded fallback and abortable polls', async context => {
   context.mock.timers.enable({ apis: ['setTimeout'] });
   const requests: RequestInit[] = [];

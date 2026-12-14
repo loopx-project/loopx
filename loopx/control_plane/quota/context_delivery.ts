@@ -173,7 +173,7 @@ function splitContext(context: JsonObject, binding: JsonObject): Split {
 
 /** The projection surface is a transport binding, never a new admission mode.
  * Keep one exact codec for quota and Turn; source-only callers use the same codec. */
-const SURFACES = ["work_context", "quota_packet", "turn_envelope", "complete_turn", "managed_model_input"] as const;
+const SURFACES = ["work_context", "quota_packet", "turn_envelope", "complete_turn", "managed_model_input", "managed_inbox"] as const;
 type Surface = typeof SURFACES[number];
 type Delta = {value: unknown} | {from: Path; edit?: Delta} | {changed?: Record<string, Delta>; values?: Record<string, unknown>; removed?: string[]}
   | {items: Record<string, Delta>; values?: Record<string, unknown>; length?: number};
@@ -692,6 +692,7 @@ export function encodeContextDelivery(request: JsonObject, legacyQuotaFields: re
   // A Host must verify its immutable base within the current context epoch.
   const fileBacked = !retained && continuity?.basis === "captured_file"
     && continuity.capture_bytes_verified === true && equal(continuity.target, binding);
+  if (surface === "managed_inbox" && !fileBacked) return fullResult("source_not_reusable");
   if (!binding || !prior || (!confirmed && !assumed && !fileBacked) || !compatible(binding, target)
       || (fileBacked && binding.capture_id === target.capture_id)
       || binding.context_digest !== digest(prior)) return fullResult("baseline_unavailable");
@@ -758,6 +759,7 @@ export function restoreContextDelivery(request: JsonObject, legacyQuotaFields: r
     const delivery = requireJsonObject(request.delivery, "delivery"), baseline = requireJsonObject(request.baseline, "baseline");
     const base = requireJsonObject(baseline.target, "baseline target"), context = requireJsonObject(baseline.context, "baseline context");
     const fileBacked = delivery.continuity_basis === "captured_file";
+    if (surface === "managed_inbox" && !fileBacked) return fallback();
     if (delivery.schema_version !== VERSION || delivery.mode !== "delta" || !equal(delivery.target, target)
         || !equal(delivery.base, base) || !compatible(base, target) || base.context_digest !== digest(context)
         || (fileBacked && base.capture_id === target.capture_id)

@@ -123,10 +123,12 @@ class ValidatedTurnReceipt:
     @classmethod
     def from_execution(
         cls, execution_payload: Mapping[str, Any], *, request_identity: SettlementIdentity | None = None,
+        interrupted: Mapping[str, Any] | None = None,
     ) -> ValidatedTurnReceipt:
         value = _controller_result("receipt", execution=(
             dict(execution_payload) if isinstance(execution_payload, Mapping) else {}
-        ), **({"request_identity": request_identity.as_dict()} if request_identity is not None else {}))
+        ), **({"request_identity": request_identity.as_dict()} if request_identity is not None else {}),
+           **_interrupted_facts(interrupted))
         return cls._from_qualified(value)
 
     @classmethod
@@ -230,9 +232,20 @@ def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     return facts
 
 
+def _interrupted_facts(failure: Mapping[str, Any] | None) -> dict[str, Any]:
+    if failure is None:
+        return {}
+    facts = _execution_facts(failure)
+    facts.update((key, failure[key]) for key in (
+        "resume_turn_key", "mode", "effects_scope", "journal_observation",
+    ) if key in failure)
+    return {"interrupted": facts}
+
+
 def reviewed_work(
     execution: Mapping[str, Any], writeback: Mapping[str, Any], *,
     actor: Mapping[str, Any], turn_instance_id: str, context: str,
+    interrupted: Mapping[str, Any] | None = None,
 ) -> set[str]:
     """Qualify one original review receipt and its settled decision with the shared owners."""
     from ..work_items.replan_context_codec import replan_evidence_rows
@@ -244,6 +257,7 @@ def reviewed_work(
     result = _controller_result(
         "reviewed_work", execution=_execution_facts(execution), actor=lane, row=rows[0],
         turn_instance_id=turn_instance_id, context=context,
+        **_interrupted_facts(interrupted),
     )
     return set(result["todo_ids"])
 
@@ -264,9 +278,10 @@ class ScheduledTurnCheck(NamedTuple):
         if self.stop_observation:
             check["stop_observation"] = self.stop_observation
         if self.watch_observation:
-            result.update({k: self.execution.get(k) for k in ("mode", "host", "host_failure", "resume_turn_key")})
-            if "admission" in self.execution:
-                result["admission"] = self.execution["admission"]
+            result.update({k: self.execution.get(k) for k in ("mode", "host", "resume_turn_key")})
+            for optional_key in ("host_failure", "validation_stage", "validation", "admission"):
+                if optional_key in self.execution:
+                    result[optional_key] = self.execution[optional_key]
             check["watch_observation"] = self.watch_observation
         if self.review_observation:
             result.update({k: self.execution.get(k) for k in ("mode", "validation_stage", "validation", "resume_turn_key")})

@@ -434,3 +434,34 @@ test('GoalTasks and GoalTodoInspector do not pre-fill or submit stale bound_agen
     globalThis.fetch = saved;
   }
 });
+
+test('a failed task list is retryable and late history pages never mix with a new search', async context => {
+  let retry = false;
+  let release!: () => void;
+  const page = new Promise<void>(resolve => { release = resolve; });
+  context.mock.method(globalThis, 'fetch', async (path: string) => {
+    const url = new URL(path, 'https://example.org');
+    if (url.pathname.endsWith('status.json')) {
+      if (!retry) { retry = true; return Response.json({}, { status: 502 }); }
+      return Response.json(baseStatus());
+    }
+    assert.ok(url.pathname.endsWith('completed-todos'));
+    const cursor = url.searchParams.get('cursor');
+    if (cursor) await page;
+    const id = cursor || url.searchParams.get('q') || 'first';
+    return Response.json({ ok: true, total: 2, next_cursor: 'late',
+      items: [{ todo_id: id, text: id, status: 'done', done: true }] });
+  });
+  let renderer!: ReactTestRenderer;
+  await act(async () => { renderer = create(React.createElement(GoalTasks, { goalId: 'g', token: undefined })); });
+  context.after(async () => { await act(async () => renderer.unmount()); });
+  const click = (label: string) => act(async () => renderer.root.find(n => n.type === 'button' && n.children.includes(label)).props.onClick());
+  await click(t('common.retry'));
+  await act(async () => renderer.root.findByProps({ className: 'goal-task-history-toggle' }).props.onClick());
+  await click(t('loopx.tasks.history.loadMore'));
+  const search = renderer.root.findByProps({ role: 'search' });
+  await act(async () => search.findByType('input').props.onChange({ target: { value: 'new' } }));
+  await act(async () => search.props.onSubmit({ preventDefault() {} }));
+  await act(async () => release());
+  assert.deepEqual(renderer.root.findAllByProps({ className: 'goal-task-history-row' }).map(n => n.props['data-history-todo']), ['new']);
+});

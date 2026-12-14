@@ -1,3 +1,4 @@
+import type { GoalInlineTurnsResponse, GateDecision, GateOutcome } from './loopx/goal-loop-turn';
 import type { GoalBinding, GoalPermission } from './loopx/launch';
 import { parseGoalDetail, type LoopxGoalDetail } from './loopx/goal-detail';
 import { LoopxStatusError } from './loopx/status';
@@ -26,7 +27,7 @@ export interface GeneralSettings {
 import type { CoreActionKind, CoreActionRiskLevel } from './loopx/actions';
 import {
   parseStitchLoop, parseStitchLoops, readGoalSurfaceAction,
-  type AllowedSurfaceActionId, type A2UISurfaceSpec, type GoalSurfaceActionResult, type GoalSurfaceEnvelope,
+  type AllowedSurfaceActionId, type A2UISurfaceSpec, type GoalSurfaceActionResult, type GoalSurfaceEnvelope, type GoalSurfaceGenerateOptions,
   type GoalSurfaceProbeSnapshot, type GoalSurfaceStage, type StitchLoop, type StitchLoopCreateInput, type StitchLoopPatch,
 } from './a2ui/goal-surface';
 
@@ -1904,13 +1905,13 @@ export function getTabVoiceOwner(): string {
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /**
- * The loop record a Stitch Loop answer carries under `loop`. Anything else is a failed read, not
+ * The loop record a monitoring loop answer carries under `loop`. Anything else is a failed read, not
  * an empty loop.
  */
 function answeredLoop(raw: unknown): StitchLoop {
-  if (isRecord(raw) && raw.ok === false) throw new ApiError('the hub refused the Stitch Loop request', raw, 502);
+  if (isRecord(raw) && raw.ok === false) throw new ApiError('the hub refused the loop request', raw, 502);
   const loop = parseStitchLoop(isRecord(raw) ? raw.loop : raw);
-  if (!loop) throw new ApiError('the hub did not send a Stitch Loop', {}, 502);
+  if (!loop) throw new ApiError('the hub did not send a loop', {}, 502);
   return loop;
 }
 
@@ -2360,7 +2361,22 @@ export class Api {
     return this.request('POST', '/api/loopx/goal-draft', input, { signal });
   }
 
-  // A2UI Goal Surfaces and Stitch Loops. The daemon owns the data; a surface is layout that binds to it.
+  goalInlineTurns(goalId: string, signal?: AbortSignal): Promise<GoalInlineTurnsResponse> {
+    return this.request('GET', `/api/loopx/goals/${encodeURIComponent(goalId)}/inline-turns`, undefined, { signal });
+  }
+
+  setGoalPermission(goalId: string, permission: GoalPermission): Promise<{
+    ok: true; goalId: string; permission: GoalPermission;
+  }> {
+    return this.request('POST', '/api/loopx/goals/' + encodeURIComponent(goalId) + '/permission', { permission });
+  }
+
+  resolveGoalGate(goalId: string, gateId: string, decision: GateDecision, answers?: Record<string, string[]>):
+    Promise<{ ok: true; gateId: string; decision: GateDecision; outcome?: GateOutcome }> {
+    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/gates/${encodeURIComponent(gateId)}/resolve`, { decision, answers });
+  }
+
+  // A2UI Goal Surfaces and monitoring loops. The daemon owns the data; a surface is layout that binds to it.
   // Every read comes back unchecked: the page runs the layout through the catalog validator
   // (`readGoalSurfaceDocument`) before anything is drawn.
 
@@ -2379,7 +2395,18 @@ export class Api {
 
   /** The surface of a Goal: the one saved for its stage, or the one the daemon made. */
   getGoalSurface(goalId: string, stage?: GoalSurfaceStage, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {
-    return this.request('GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}${stage ? `?stage=${encodeURIComponent(stage)}` : ''}`, undefined, { signal });
+    return this.request<GoalSurfaceEnvelope>('GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}${stage ? `?stage=${encodeURIComponent(stage)}` : ''}`, undefined, { signal });
+  }
+
+  getGoalSurfaceGeneration(goalId: string, stage: GoalSurfaceStage, signal: AbortSignal) {
+    return this.request<Pick<GoalSurfaceEnvelope, 'goalId' | 'stage' | 'generation'>>(
+      'GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}?stage=${stage}&generation=1`, undefined, { signal });
+  }
+
+  generateGoalSurface(goalId: string, opts: GoalSurfaceGenerateOptions = {}, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {
+    const id = encodeURIComponent(goalId);
+    const path = opts.async ? `goals/${id}/surface` : `goal-surfaces/${id}`;
+    return this.request('POST', `/api/loopx/${path}/generate`, opts, { signal });
   }
 
   /** Saves the layout of a Goal's stage (its current stage when `stage` is left out) as this person's edit. */
@@ -2398,7 +2425,7 @@ export class Api {
       payload && Object.keys(payload).length ? { actionId, payload } : { actionId }).then(readGoalSurfaceAction);
   }
 
-  /** The Stitch Loops of one Goal, or of the whole workspace. */
+  /** The monitoring loops of one Goal, or of the whole workspace. */
   listStitchLoops(goalId?: string, signal?: AbortSignal): Promise<StitchLoop[]> {
     return this.request('GET', `/api/loopx/stitch-loops${goalId ? `?goalId=${encodeURIComponent(goalId)}` : ''}`, undefined, { signal })
       .then((answer: unknown) => parseStitchLoops(answer, goalId));

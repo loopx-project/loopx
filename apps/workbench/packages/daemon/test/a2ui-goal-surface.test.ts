@@ -8,6 +8,7 @@ import {
   A2UI_COMPONENT_TYPES,
   A2UI_VERSION,
   ALLOWED_SURFACE_ACTION_IDS,
+  computeSurfaceStateHash,
   GoalSurfaceStore,
   GoalSurfaceValidationError,
   GOAL_SURFACE_STAGES,
@@ -20,8 +21,10 @@ import {
   type GoalSurfaceDataModel,
   type GoalSurfaceStage,
 } from '../src/a2ui-goal-surface.js';
+import { ProductLoopsService } from '../src/product-loops.js';
 
 const scratch = mkdtempSync(join(tmpdir(), 'loopx-a2ui-test-'));
+const loops = new ProductLoopsService({ dataDir: scratch });
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
 const dataModel: GoalSurfaceDataModel = {
@@ -76,19 +79,172 @@ function assertRejected(label: string, surface: unknown): void {
   if (!result.ok) assert.ok(result.errors.length > 0, `${label}: error details required`);
 }
 
-test('contract has exactly 15 components, 10 actions, and four stages', () => {
-  assert.equal(A2UI_COMPONENT_TYPES.length, 15);
+test('contract has exactly 22 components, 11 actions, and four stages', () => {
+  assert.equal(A2UI_COMPONENT_TYPES.length, 22);
   assert.deepEqual([...A2UI_COMPONENT_TYPES], [
-    'Stack', 'Grid', 'Section', 'StatusBanner', 'MetricCard', 'TrendChart', 'EvidenceList',
+    'Stack', 'Grid', 'Section', 'StatusBanner', 'Callout', 'MetricCard', 'TrendChart', 'EvidenceList',
     'SolutionCompare', 'VisualBeforeAfter', 'DiffPreview', 'Checklist', 'DataTable',
-    'HypothesisTree', 'MemoryList', 'ActionBar',
+    'HypothesisTree', 'MemoryList', 'AcceptanceTreeCard', 'VerifyTreeExplorer', 'DeliveryChecks', 'MilestoneTrack', 'ComparisonMatrix', 'InsightDeck', 'ActionBar',
   ]);
-  assert.equal(ALLOWED_SURFACE_ACTION_IDS.length, 10);
+  assert.equal(ALLOWED_SURFACE_ACTION_IDS.length, 11);
+  assert.ok(ALLOWED_SURFACE_ACTION_IDS.includes('regenerate_surface'));
   assert.equal(GOAL_SURFACE_STAGES.length, 4);
   assert.ok(!ALLOWED_SURFACE_ACTION_IDS.includes('merge_pr' as any));
   assert.ok(!ALLOWED_SURFACE_ACTION_IDS.includes('auto_merge' as any));
   assert.equal(nextGoalSurfaceStage('explore'), 'decide');
   assert.equal(nextGoalSurfaceStage('watch'), 'explore');
+});
+
+test('catalog validates top-level and props fields as the renderer does', () => {
+  for (const wrapped of [false, true]) {
+    const one = (type: string, fields: object) => ({
+      version: A2UI_VERSION, rootId: 'r', components: [{ id: 'r', type, ...(wrapped ? { props: fields } : fields) }],
+    });
+    const action = { actionId: 'regenerate_surface', style: 'positive' };
+    const title = { $bind: '/goal/title' };
+    assertRejected('action style', one('ActionBar', { actions: [{ ...action, style: 'danger' }] }));
+    assertRejected('misplaced action', one('Stack', { actions: [action] }));
+    assertRejected('title required', one('StatusBanner', {}));
+    assertRejected('callout title required', one('Callout', {}));
+    assertRejected('callout with actions', one('Callout', { title, actions: [action] }));
+    assertRejected('title shape', one('StatusBanner', { title: 42 }));
+    for (const columns of [4, 0, '2', null]) assertRejected('grid columns', one('Grid', { columns }));
+    assertRejected('unknown object', one('Section', { extra: { text: 'oops' } }));
+    assertRejected('unknown array', one('MetricCard', { extra: [] }));
+    for (const valid of [one('ActionBar', { actions: [action] }), one('StatusBanner', { title }), one('Callout', { title, tone: 'warning' }),
+      one('Grid', { columns: 3 }), one('Section', { extra: title }), one('TrendChart', { points: [1, null] })]) {
+      assert.equal(validateA2UISurface(valid).ok, true);
+    }
+  }
+});
+
+test('both catalogs require the exact read-only tree bindings, including in props', async () => {
+  const web = await import('../../web/src/a2ui/goal-surface.js');
+  assert.deepEqual(A2UI_COMPONENT_TYPES, web.A2UI_COMPONENT_TYPES);
+  assert.deepEqual(ALLOWED_SURFACE_ACTION_IDS, web.ALLOWED_SURFACE_ACTION_IDS);
+  for (const [type, key, path] of [
+    ['DeliveryChecks', 'checks', '/deliveryChecks'],
+    ['AcceptanceTreeCard', 'tree', '/acceptanceTree'], ['VerifyTreeExplorer', 'mounted', '/mountedVerifyTree'],
+  ]) {
+    const fields = { [key]: { $bind: path } };
+    const check = (props: object, valid: boolean) => {
+      const spec = { version: A2UI_VERSION, rootId: 'r', components: [{ id: 'r', type, ...props }] };
+      assert.equal(validateA2UISurface(spec).ok, valid, JSON.stringify(props));
+      assert.equal(web.validateA2UISurface(spec).length === 0, valid, JSON.stringify(props));
+    };
+    for (const wrapped of [false, true]) {
+      const wrap = (value: object) => wrapped ? { props: value } : value;
+      check(wrap(fields), true);
+      check(wrap({ ...fields, compact: false }), type === 'AcceptanceTreeCard');
+      for (const bad of [{}, { [key]: null }, { [key]: { gates: [] } }, { [key]: { $bind: '/goal' } },
+        { [key]: { $bind: path, extra: true } }, { ...fields, writable: true }, { ...fields, actions: [] },
+        { ...fields, compact: 'yes' }, { ...fields, compact: { $bind: '/goal' } }, { ...fields, onRunTree: 'run-tree' },
+        { ...fields, children: [] }, { ...fields, unknown: { $bind: path } }]) check(wrap(bad), false);
+    }
+    check({ ...fields, props: { [key]: { $bind: '/goal' } } }, false);
+    check({ ...fields, props: { onBindMountedPacks: true } }, false);
+  }
+});
+
+test('review binds bounded Core trees and hashes structural changes independently of live samples', () => {
+  const raw = {
+    goal_acceptance_contract: { acceptance_tree: {
+      schema_version: 'loopx_goal_acceptance_tree_v0', revision: 3, milestone_status: 'held',
+      gates: Array.from({ length: 70 }, (_, i) => ({ id: 'g' + i, verdict: i === 69 ? 'failed' : 'passed' })),
+      metrics: Array.from({ length: 10 }, (_, i) => ({ id: 'm' + i, history: Array.from({ length: 90 }, (_, value) => ({ value })) })),
+      pending_owner_gate: { gate_id: 'gate', reason: 'Review' },
+    } },
+    mounted_verify_tree: { schema_version: 'mounted_verify_tree_explorer_v0', total_external_packs: 18,
+      total_external_suites: 3600, unbound_external_pack_ids: Array.from({ length: 18 }, (_, i) => 'p' + i),
+      external_packs: Array.from({ length: 18 }, (_, i) => ({ pack_id: 'p' + i,
+        suites: Array.from({ length: 200 }, (_, j) => ({ id: 's' + j, path: 'suite/' + j })) })) },
+  };
+  const model = loops.buildGoalSurfaceDataModel('g', raw, 'review');
+  const tree = model.acceptanceTree!;
+  const mounted = model.mountedVerifyTree!;
+  assert.equal(tree.gates.length, 64);
+  assert.equal(tree.gates[0].id, 'g69');
+  assert.equal(tree.metrics.length, 8);
+  assert.equal(tree.metrics[0].history.length, 64);
+  assert.equal(tree.metrics[0].history.at(-1)?.value, 89);
+  assert.equal(mounted.externalPacks.length, 16);
+  assert.equal(mounted.externalPacks[0].suites.length, 128);
+  assert.equal(mounted.totalExternalPacks, 18);
+  assert.equal(mounted.totalExternalSuites, 3600);
+  assert.equal(mounted.unboundExternalPackIds.length, 16);
+  const review = synthesizeGoalSurface('g', 'review', model);
+  assert.equal(validateA2UISurface(review).ok, true);
+  assert.deepEqual(review.components.filter(c => c.type.includes('Tree')), [
+    { id: 'acceptance', type: 'AcceptanceTreeCard', tree: { $bind: '/acceptanceTree' } },
+    { id: 'verify', type: 'VerifyTreeExplorer', mounted: { $bind: '/mountedVerifyTree' } },
+  ]);
+  for (const stage of ['explore', 'decide', 'watch'] as const) {
+    assert.deepEqual(synthesizeGoalSurface('g', stage, model).components.filter(c => c.type === 'AcceptanceTreeCard' || c.type === 'VerifyTreeExplorer'),
+      review.components.filter(c => c.type.includes('Tree')));
+  }
+  const hash = computeSurfaceStateHash('review', model);
+  for (const change of [{ revision: 4 }, { milestoneStatus: 'passed' }, { pendingOwnerGate: null },
+    { pendingOwnerGate: { ...tree.pendingOwnerGate!, gateId: 'another' } }]) {
+    assert.notEqual(computeSurfaceStateHash('review', { ...model, acceptanceTree: { ...tree, ...change } }), hash);
+  }
+  assert.notEqual(computeSurfaceStateHash('review', { ...model, mountedVerifyTree: { ...mounted, totalExternalPacks: 19 } }), hash);
+  tree.metrics[0].history[0].value++;
+  assert.equal(computeSurfaceStateHash('review', model), hash);
+});
+
+test('review can show either tree alone and ignores a foreign nested contract', () => {
+  const tree = { schema_version: 'loopx_goal_acceptance_tree_v0', revision: 1, goal_id: 'g' };
+  const mounted = { schema_version: 'mounted_verify_tree_explorer_v0', public_pack: { pack_id: 'core' } };
+  const types = (input: object) => {
+    const model = loops.buildGoalSurfaceDataModel('g', input, 'review');
+    return synthesizeGoalSurface('g', 'review', model).components.filter(c => c.type.includes('Tree')).map(c => c.type);
+  };
+  assert.deepEqual(types({ goal_acceptance_contract: { acceptance_tree: tree } }), ['AcceptanceTreeCard']);
+  assert.deepEqual(types({ goal_acceptance_contract: { acceptance_tree: { ...tree, goal_id: 'foreign' } },
+    mounted_verify_tree: mounted }), ['VerifyTreeExplorer']);
+  assert.deepEqual(types({ goal_acceptance_contract: { acceptance_tree: {} }, mounted_verify_tree: {} }), []);
+});
+
+test('state hash tracks layout decisions and ignores bound readings, history and timestamps', () => {
+  const hash = computeSurfaceStateHash('explore', dataModel);
+  assert.match(hash, /^[0-9a-f]{16}$/);
+  const tick = structuredClone(dataModel);
+  Object.assign(tick.metric, { current: 19, history: [1, 2, 3], delta: '+18', observedAt: 'later' });
+  tick.goal.sinceDelta = 'just now';
+  tick.secondaryMetric!.current = 0;
+  tick.evidence[0].observedAt = 'now';
+  assert.equal(computeSurfaceStateHash('explore', tick), hash);
+  assert.notEqual(computeSurfaceStateHash('review', tick), hash);
+  for (const change of [
+    { evidence: [{ ...dataModel.evidence[0], severity: 'medium' as const }] }, { solutions: [] },
+    { selectedSolutionId: null }, { visual: undefined }, { pr: undefined }, { table: undefined },
+    { secondaryMetric: undefined }, { hypotheses: [] }, { memory: [] }, { checklist: [] },
+    { loop: { ...dataModel.loop!, cycleStage: 'building' } },
+  ]) assert.notEqual(computeSurfaceStateHash('explore', { ...dataModel, ...change }), hash);
+});
+
+test('override revisions survive restart and reset, notifications follow successful writes only', () => {
+  const dir = join(scratch, 'revisions');
+  const store = new GoalSurfaceStore(dir);
+  const events: string[] = [];
+  const off = store.subscribe(event => events.push(event.status));
+  const first = store.putOverride('g', 'watch', baseSurface());
+  assert.equal(first.revision, 1);
+  assert.throws(() => store.putOverride('g', 'watch', { ...baseSurface(), rootId: 'missing' }));
+  assert.equal(store.getReactiveEnabled('g'), false);
+  store.setReactiveEnabled('g', true);
+  store.setStoredStage('g', 'watch');
+  store.setChecklistItem('g', 'one', true);
+  store.deleteOverride('g', 'watch');
+  off();
+  store.setChecklistItem('g', 'one', false);
+  assert.deepEqual(events, ['ready', 'ready', 'ready', 'reset']);
+  const reloaded = new GoalSurfaceStore(dir);
+  assert.equal(reloaded.getReactiveEnabled('g'), true);
+  assert.equal(reloaded.getReactiveEnabled('other'), false);
+  assert.equal(reloaded.putOverride('g', 'watch', baseSurface()).revision, 2);
+  assert.equal(reloaded.putOverride('g', 'watch', baseSurface()).revision, 3);
+  assert.equal(reloaded.readOverride('g', 'watch').revision, 3);
 });
 
 test('every synthesized stage validates and every binding resolves against the DataModel', () => {
@@ -319,7 +475,7 @@ test('watch qualifies measured outcomes and retains current readings and history
     assert.equal(banner.tone, 'neutral');
     assert.match(String(banner.title), /not verified by fresh telemetry/);
   }
-  for (const [verdict, tone] of [['improved', 'positive'], ['regressed', 'danger'], ['neutral', 'neutral'], ['inconclusive', 'neutral']] as const) {
+  for (const [verdict, tone] of [['improved', 'success'], ['regressed', 'danger'], ['neutral', 'neutral'], ['inconclusive', 'neutral']] as const) {
     const model = structuredClone(dataModel);
     model.metric.watch!.verdict = verdict;
     model.memory[0].verdict = 'regressed'; // Historical memory is not the current decision owner.
@@ -368,7 +524,7 @@ test('watch requires current cycle lineage and ignores historical memory order',
     const model = structuredClone(dataModel);
     model.memory = structuredClone(memory);
     const surface = synthesizeGoalSurface('goal-1', 'watch', model);
-    assert.equal(surface.components.find(c => c.type === 'StatusBanner')!.tone, 'positive');
+    assert.equal(surface.components.find(c => c.type === 'StatusBanner')!.tone, 'success');
     assert.deepEqual(surface.components.find(c => c.id === 'm1')!.value, { $bind: '/metric/after' });
   }
   const unavailable = structuredClone(dataModel);
@@ -391,7 +547,7 @@ test('watch qualification uses reflection freshness independently of current met
       const banner = surface.components.find(c => c.type === 'StatusBanner')!;
       const card = surface.components.find(c => c.id === 'm1')!;
       const label = `${currentFreshness} current / ${reflectionFreshness} reflection`;
-      assert.equal(banner.tone, reflectionFreshness === 'fresh' ? 'positive' : 'neutral', label);
+      assert.equal(banner.tone, reflectionFreshness === 'fresh' ? 'success' : 'neutral', label);
       assert.deepEqual(card.value, { $bind: reflectionFreshness === 'unavailable' ? '/metric/current' : '/metric/after' }, label);
       assert.deepEqual(card.freshness, { $bind: reflectionFreshness === 'unavailable' ? '/metric/freshness' : '/metric/watch/freshness' }, label);
       if (reflectionFreshness !== 'fresh') assert.match(String(banner.title), /not verified by fresh telemetry/, label);
@@ -521,7 +677,7 @@ test('Goal state writes bound checklist items, surface bytes, and retained Goal 
     ...baseSurface(),
     components: [
       baseSurface().components[0],
-      { ...baseSurface().components[1], title: 'x'.repeat(140 * 1024) },
+      { id: 'banner', type: 'Section', title: 'x'.repeat(140 * 1024) },
     ],
   };
   assert.throws(
@@ -572,3 +728,59 @@ test('stage-specific override wins over the global default', () => {
 // Keep the stage type imported in this compile-time test module.
 const stage: GoalSurfaceStage = 'explore';
 assert.equal(stage, 'explore');
+
+test('briefing fields, live metric bindings and banner tones have identical closed schemas on both ends', async () => {
+  const web = await import('../../web/src/a2ui/goal-surface.js');
+  const check = (type: string, fields: object, ok: boolean) => {
+    for (const props of [fields, { props: fields }]) {
+      const surface = { version: A2UI_VERSION, rootId: 'r', components: [{ id: 'r', type, ...props }] };
+      assert.equal(validateA2UISurface(surface).ok, ok, JSON.stringify(surface));
+      assert.equal(web.validateA2UISurface(surface).length === 0, ok, JSON.stringify(surface));
+    }
+  };
+  const title = '发布进度';
+  const milestone = { id: 'a', title, status: 'done', summary: 'Ready', badge: 'PR #42', ref: '#42' };
+  const row = { label: 'P95', cells: ['36', '12'], highlight: 'positive', badge: '−67%' };
+  const insight = { kind: 'decision', title, detail: 'Review first', actionPrompt: 'Discuss #42', actionLabel: 'Discuss' };
+  const bind = { $bind: '/goal/title' };
+  for (const type of ['Callout', 'StatusBanner']) {
+    for (const tone of ['neutral', 'info', 'success', 'warning', 'danger']) check(type, { title, subtitle: 'Ready', tone }, true);
+    for (const tone of ['bad', 'warn', 'positive', 1]) check(type, { title, tone }, false);
+    check(type, { title: bind, subtitle: bind }, true);
+    check(type, { title, subtitle: 'x'.repeat(500) }, false);
+    check(type, { title: '<script>bad()</script>' }, false);
+  }
+  // A binding in a singular child field renders an empty disclosure and hides the checks.
+  for (const type of ['Stack', 'Grid', 'Section']) {
+    check(type, { child: { $bind: '/deliveryChecks' } }, false);
+    check(type, { child: 'checks' }, false);
+  }
+  check('MetricCard', { value: { $bind: '/executionTasks/failed' } }, true);
+  for (const fields of [{}, { value: 8 }, { value: null }, { value: { $bind: '/metric/current', fallback: 8 } }]) {
+    check('MetricCard', fields, false);
+  }
+  check('MilestoneTrack', { title: bind, subtitle: title, items: ['done', 'active', 'blocked', 'pending'].map(status => ({ ...milestone, status })) }, true);
+  check('ComparisonMatrix', { title, columns: ['Before', 'After'], rows: [row] }, true);
+  check('ComparisonMatrix', { title, columns: ['Name', 'Before', 'After'], rows: [row] }, true);
+  check('InsightDeck', { title, items: ['risk', 'decision', 'conclusion'].map(kind => ({ ...insight, kind })) }, true);
+  for (const item of [{ ...milestone, status: 'ok' }, { ...milestone, title: ' ' }, { ...milestone, ref: 'javascript:alert(1)' },
+    { ...milestone, badge: 'a'.repeat(200) }, { ...milestone, summary: '<img src=x>' }, { ...milestone, actions: [] }]) {
+    check('MilestoneTrack', { title, items: [item] }, false);
+  }
+  for (const fields of [{ columns: ['A'] }, { columns: Array(5).fill('A') }, { columns: ['A', 1] },
+    { rows: Array(9).fill(row) }, { rows: [] }, { rows: [{ ...row, highlight: 'bad' }] },
+    { rows: [{ ...row, cells: [] }] }, { rows: [{ ...row, cells: ['1', '2', '3'] }] },
+    { rows: [row, { ...row, cells: ['one'] }] }, { rows: [{ ...row, cells: [bind] }] }]) {
+    check('ComparisonMatrix', { title, columns: ['Before', 'After'], rows: [row], ...fields }, false);
+  }
+  for (const item of [{ kind: 'decision', title, actionLabel: 'Discuss' }, { ...insight, kind: 'todo' }, { ...insight, actionPrompt: bind }, { ...insight, actionId: 'start_build' },
+    { ...insight, detail: '<svg onload=run()>' }, { ...insight, actionPrompt: 'x'.repeat(500) }]) {
+    check('InsightDeck', { title, items: [item] }, false);
+  }
+  for (const [type, item, max] of [['MilestoneTrack', milestone, 8], ['InsightDeck', insight, 5]] as const) {
+    check(type, { title, items: Array(max).fill(item) }, true);
+    for (const items of [[], Array(max + 1).fill(item), bind, [null]]) check(type, { title, items }, false);
+    check(type, { title, items: [item], onClick: 'run' }, false);
+    check(type, { title, items: [item], props: { items: [] } }, false);
+  }
+});

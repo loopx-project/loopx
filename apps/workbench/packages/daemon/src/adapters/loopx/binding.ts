@@ -28,7 +28,7 @@ export const fromCorePermission = (p: unknown): LoopxPermission | null =>
  */
 export interface LoopxBinding {
   goalId: string;
-  /** The agent the Goal registered with LoopX (codex, claude-code), not this daemon's instance name. */
+  /** Core executor endpoint. The registered member may have a different identity. */
   goalAgentId: string;
   /** The core's address of this Agent's conversation channel, kept so a thread can be matched to its Goal. */
   managedAgentId: string | null;
@@ -57,6 +57,8 @@ export interface LoopxBinding {
   /** Only on live views. Retained checkpoints never hold a service restart. */
   handoffInProgress?: boolean;
   nativeHistory?: boolean;
+  /** Read projection only. Null means absent from a complete Core attachment scan. */
+  attachedAgentId?: string | null;
 }
 
 /** Bindings live in their own file, so removing this adapter leaves the thread store untouched. */
@@ -83,6 +85,11 @@ export class LoopxBindings {
 
   threadsOf(goalId: string): string[] {
     return [...this.map].filter(([, b]) => b.goalId === goalId).map(([id]) => id);
+  }
+
+  latest(goalId: string) {
+    const threadId = this.threadsOf(goalId).at(-1);
+    return threadId ? { threadId, binding: this.map.get(threadId)! } : undefined;
   }
 
   byProposal(proposalId: string): string | null {

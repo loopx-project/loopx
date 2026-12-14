@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { UserQuestion } from './adapters/types.js';
 import { mergeQuestionCompanions } from './adapters/questions.js';
+import { approvalReason, gateReason } from './adapters/loopx/inline-turns.js';
 import { coreJson } from './adapters/loopx/core.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
@@ -203,6 +204,7 @@ function parseCoreActionCard(
   return {
     id: `core_action:${proposalId}`,
     kind: 'core_action_proposal',
+    ...approvalReason(rawGate?.kind ?? r.reason, 'user_decision'),
     proposalId,
     actionKind: actionKind as CoreActionKind,
     summary: typeof r.summary === 'string' && r.summary.trim() ? r.summary.trim() : actionKind,
@@ -258,7 +260,7 @@ export interface StewardFollowupRecord {
   updatedAt: string;
 }
 
-export type StewardInlineCard =
+export type StewardInlineCard = Partial<ReturnType<typeof gateReason>> & (
   | {
       kind: 'escalation_approval';
       id: string;
@@ -398,7 +400,7 @@ export type StewardInlineCard =
       regeneratedFrom: string | null;
       createdAt: string | null;
       updatedAt: string | null;
-    };
+    });
 
 export interface StewardSurfaceItem {
   id: string;
@@ -1025,6 +1027,7 @@ export class StewardInboxService {
       status: 'pending', goalId: scopedGoalId, parentThreadId: scopedParentThreadId,
     }, nowIso) ?? []) {
       inlineCards.push({
+        ...approvalReason(proposal.reason),
         kind: 'escalation_approval', id: `escalation:${proposal.id}`, proposalId: proposal.id,
         goalId: proposal.goalId, parentThreadId: proposal.parentThreadId, reason: proposal.reason,
         title: proposal.title, goalWorkspace: proposal.goalWorkspace, requestedCwd: proposal.requestedCwd,
@@ -1094,6 +1097,7 @@ export class StewardInboxService {
         planId,
         title: tasks.length === 1 ? tasks[0]!.title : `${tasks[0]!.title} 等 ${tasks.length} 项任务`,
         ownerSteps: steps,
+        ...gateReason(steps.length ? `owner_step_${steps[0]}` : 'plan_confirmation'),
         tasks: tasks.map((t) => ({
           taskId: t.id,
           title: t.title,
@@ -1119,6 +1123,7 @@ export class StewardInboxService {
       inlineCards.push({
         id: `approval:${approval.approvalId}`,
         kind: 'thread_approval',
+        ...approvalReason(approval.kind),
         approvalId: approval.approvalId,
         threadId: approval.threadId,
         threadTitle: thread?.title ?? approval.threadId,
@@ -1136,6 +1141,7 @@ export class StewardInboxService {
       inlineCards.push({
         id: `input:${pending.inputId}`,
         kind: 'thread_input',
+        ...gateReason(pending.request.kind === 'plan' ? 'plan_confirmation' : 'user_decision'),
         inputId: pending.inputId,
         threadId: pending.threadId,
         threadTitle: thread?.title ?? pending.threadId,

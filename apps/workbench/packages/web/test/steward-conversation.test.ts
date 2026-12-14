@@ -1343,6 +1343,9 @@ test('StewardConversation loads earlier tail-paged messages on demand and preser
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   let renderer: ReactTestRenderer | undefined;
   const seenQueries: string[] = [];
+  const observations: string[][] = [];
+  const collaboration = { schema_version: 'collaboration_request_readback_v0', goal_id: 'g', agent_id: 'worker',
+    request_id: 'review', read_status: 'supplied', decision: 'adopt', brief: { purpose: 'Check /home/example/project' } };
 
   globalThis.fetch = async (input) => {
     const u = new URL(String(input), 'http://localhost');
@@ -1353,7 +1356,7 @@ test('StewardConversation loads earlier tail-paged messages on demand and preser
         return json({
           messages: [
             { message_id: 'm1', role: 'user', text: '旧问题一', turn_id: 't1' },
-            { message_id: 'm2', role: 'agent', text: '旧回复一', turn_id: 't1' },
+            { message_id: 'm2', role: 'agent', text: '旧回复一', turn_id: 't1', collaboration },
           ],
           message_page: { offset: 0, total: 4, prev_cursor: null, next_cursor: null, order: 'tail' },
         });
@@ -1361,7 +1364,8 @@ test('StewardConversation loads earlier tail-paged messages on demand and preser
       return json({
         messages: [
           { message_id: 'm3', role: 'user', text: '最新问题', turn_id: 't2' },
-          { message_id: 'm4', role: 'agent', text: '最新回复', turn_id: 't2' },
+          { message_id: 'm4', role: 'agent', text: '最新回复', turn_id: 't2',
+            collaboration: { ...collaboration, returns: [{ phase: 'conclusion', status: 'delivered' }] } },
         ],
         message_page: { offset: 2, total: 4, prev_cursor: 'cursor-prev-1', next_cursor: null, order: 'tail' },
       });
@@ -1371,7 +1375,8 @@ test('StewardConversation loads earlier tail-paged messages on demand and preser
 
   try {
     await act(async () => {
-      renderer = create(createElement(StewardPage, { token: 'paged-tok', failure: null }), {
+      renderer = create(createElement(StewardPage, { token: 'paged-tok', failure: null,
+        onDelegationsObserved: rows => observations.push(rows.map(row => row.requestId + '/' + row.returnStatus)) }), {
         createNodeMock: () => ({
           scrollIntoView() {},
           scrollHeight: 400,
@@ -1384,6 +1389,7 @@ test('StewardConversation loads earlier tail-paged messages on demand and preser
       await tick();
     });
 
+    assert.deepEqual(observations, [['review/delivered']]);
     assert.equal(seenQueries.length, 1);
     assert.match(seenQueries[0]!, /message_order=tail/);
     const loadBtn = renderer!.root.findByProps({ 'data-steward-load-earlier': 'true' });
@@ -1396,6 +1402,8 @@ test('StewardConversation loads earlier tail-paged messages on demand and preser
       await tick();
     });
 
+    assert.deepEqual(observations.at(-1), ['review/delivered'], 'an older page cannot reopen the same request');
+    assert.doesNotMatch(JSON.stringify(renderer!.toJSON()), /\/home\//);
     assert.equal(seenQueries.length, 2);
     assert.match(seenQueries[1]!, /message_cursor=cursor-prev-1/);
     const html = JSON.stringify(renderer!.toJSON());

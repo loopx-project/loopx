@@ -328,6 +328,9 @@ def handle_support_control_command(
                 enable_goal_subagent_configuration=bool(
                     args.enable_goal_subagent_configuration
                 ),
+                allow_missing_registry=bool(
+                    args.global_registry or not registry_was_supplied
+                ),
             )
         except Exception as exc:
             payload = {
