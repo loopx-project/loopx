@@ -49,14 +49,14 @@ def test_complete_and_selected_parsers_accept_the_same_operations(tmp_path):
     for action, flags in (
         ("start", ["--autostart", "--with-core", "--core-port", "8767", "--workdir", ".", "--workdir", "..", "--registry", "goals.json"]),
         ("status", []),
-        ("stop", ["--disable-autostart", "--force"]),
+        ("stop", ["--disable-autostart", "--force", "--expected-instance-id", "inst-1"]),
     ):
         argv = ["workbench", action, *flags, "--state-dir", str(tmp_path), "--format", "json"]
         full = build_parser().parse_args(argv)
         selected = _build_selected_parser("workbench").parse_args(argv)
         assert (full.workbench_action, full.state_dir, full.subcommand_format) == (
             selected.workbench_action, selected.state_dir, selected.subcommand_format)
-        for name in ("autostart", "with_core", "core_port", "workdir", "workbench_registry", "disable_autostart", "force"):
+        for name in ("autostart", "with_core", "core_port", "workdir", "workbench_registry", "disable_autostart", "force", "expected_instance_id"):
             assert getattr(full, name, None) == getattr(selected, name, None)
 
 

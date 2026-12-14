@@ -761,3 +761,83 @@ test('missing or unbuilt Workbench emits typed error_code over CLI JSON', t => {
   assert.equal(broken.ok, false);
   assert.equal(broken.error_code, 'workbench_build_required');
 });
+
+test('stop with expectedInstanceId refuses mismatch or absent daemon before side effects and binds header on match', async t => {
+  const root = mkdtempSync(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'wb-exp-inst-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const state = join(root, 'state');
+  mkdirSync(state);
+  const socketPath = join(state, 'lifecycle.sock');
+
+  // Absent daemon fails closed without side effects when expectedInstanceId is provided.
+  const absentResult = await workbench(
+    { action: 'stop', stateDir: state, sourceRoot: root, expectedInstanceId: 'inst-a' },
+    { native: fakeLinuxAutostart(state, root).native, stopTimeoutMs: 200 },
+  );
+  assert.equal(absentResult.ok, false);
+  assert.equal(absentResult.state, 'stopped');
+  assert.equal(absentResult.error_code, 'instance_mismatch');
+
+  const stopRequests: Array<{ header: string | undefined }> = [];
+  const server = createHttpServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && req.url === '/status') {
+      res.end(JSON.stringify({
+        ok: true,
+        service: 'loopx-workbench',
+        instance_id: 'inst-b',
+        state: 'running',
+        pid: process.pid,
+        parent_pid: 0,
+        url: 'http://127.0.0.1:8796',
+        app_dir: join(root, 'dev-b'),
+        running_threads: 0,
+      }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/stop') {
+      stopRequests.push({ header: req.headers['x-loopx-instance'] as string | undefined });
+      res.end(JSON.stringify({ ok: true, state: 'stopping', instance_id: 'inst-b' }));
+      res.once('finish', () => {
+        server.close();
+        rmSync(socketPath, { force: true });
+      });
+      return;
+    }
+    res.end(JSON.stringify({ ok: false }));
+  });
+  await new Promise<void>(ready => server.listen(socketPath, ready));
+  t.after(() => { try { server.close(); } catch {} });
+
+  const { native } = fakeLinuxAutostart(state, root);
+
+  // Blank expectedInstanceId fails closed before sending /stop.
+  const blankResult = await workbench(
+    { action: 'stop', stateDir: state, sourceRoot: root, expectedInstanceId: '   ' },
+    { native, stopTimeoutMs: 200 },
+  );
+  assert.equal(blankResult.ok, false);
+  assert.equal(blankResult.error_code, 'instance_mismatch');
+  assert.equal(stopRequests.length, 0);
+
+  // Mismatched expectedInstanceId never sends POST /stop to inst-b.
+  const mismatch = await workbench(
+    { action: 'stop', stateDir: state, sourceRoot: root, expectedInstanceId: 'inst-a' },
+    { native, stopTimeoutMs: 200 },
+  );
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.state, 'running');
+  assert.equal(mismatch.error_code, 'instance_mismatch');
+  assert.equal(mismatch.expected_instance_id, 'inst-a');
+  assert.equal(mismatch.observed_instance_id, 'inst-b');
+  assert.equal(stopRequests.length, 0);
+
+  // Matching expectedInstanceId sends x-loopx-instance and stops cleanly.
+  const matched = await workbench(
+    { action: 'stop', stateDir: state, sourceRoot: root, expectedInstanceId: 'inst-b' },
+    { native, stopTimeoutMs: 1000 },
+  );
+  assert.equal(matched.ok, true, JSON.stringify(matched));
+  assert.equal(matched.state, 'stopped');
+  assert.deepEqual(stopRequests, [{ header: 'inst-b' }]);
+});

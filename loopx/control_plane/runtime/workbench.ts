@@ -14,7 +14,8 @@ import { isSupportedNodeVersion } from './node_version.ts';
 export type Options = { action: 'start' | 'status' | 'stop'; stateDir?: string; appDir?: string;
   registry?: string; defaultRegistry?: string; workdirs?: string[]; discoveryCwd?: string;
   envFile?: string; port?: number; withCore?: boolean; corePort?: number; pythonExecutable?: string;
-  oarHostEnv?: NodeJS.ProcessEnv; force?: boolean; autostart?: boolean; disableAutostart?: boolean; sourceRoot: string };
+  oarHostEnv?: NodeJS.ProcessEnv; force?: boolean; autostart?: boolean; disableAutostart?: boolean;
+  expectedInstanceId?: string; sourceRoot: string };
 export type WorkbenchDeps = { native?: WorkbenchAutostart; readyTimeoutMs?: number; stopTimeoutMs?: number };
 type CoreSummary = { url: string; reachable: boolean; managed: boolean };
 type CoreRecord = { pid: number; url: string; port: number; started_at: string; log: string; managed: true };
@@ -616,15 +617,54 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
     if (!await socketAlive(socket)) return stopped;
     return { ok: false, state: 'stopping', error: 'Shutdown has not finished; retry status.', state_dir: state, log };
   };
-  const stopCurrent = async (target: Report | null): Promise<Report> => {
+  const stopCurrent = async (target: Report | null, expectedInstanceId?: string): Promise<Report> => {
     if (!target) { await legacy(); return stopped; }
     if (target.state !== 'stopping') {
-      const result = await localRequest(socket, options.force ? '/stop?force=1' : '/stop', 'POST', target.instance_id);
+      const targetInstanceId = expectedInstanceId ?? target.instance_id;
+      const result = await localRequest(socket, options.force ? '/stop?force=1' : '/stop', 'POST', targetInstanceId);
       if (!result?.ok) return result || { ok: false, error: 'Workbench disappeared before the stop request.' };
     }
     return waitUntilStopped(stopTimeoutMs);
   };
   if (options.action === 'stop') {
+    const hasExpectedInstance = options.expectedInstanceId !== undefined && options.expectedInstanceId !== null;
+    const expectedInstanceId = typeof options.expectedInstanceId === 'string' ? options.expectedInstanceId.trim() : '';
+    if (hasExpectedInstance) {
+      if (!expectedInstanceId) {
+        return withAutostart({
+          ok: false,
+          state: current?.state ?? 'stopped',
+          error_code: 'instance_mismatch',
+          error: 'Expected Workbench instance id must be non-empty; no process stopped.',
+          state_dir: state,
+          log,
+        });
+      }
+      if (!current) {
+        return withAutostart({
+          ok: false,
+          state: 'stopped',
+          error_code: 'instance_mismatch',
+          expected_instance_id: expectedInstanceId,
+          observed_instance_id: null,
+          error: 'Expected Workbench instance is not running; no process stopped.',
+          state_dir: state,
+          log,
+        });
+      }
+      if (!current.instance_id || current.instance_id !== expectedInstanceId) {
+        return withAutostart({
+          ok: false,
+          state: current.state ?? 'running',
+          error_code: 'instance_mismatch',
+          expected_instance_id: expectedInstanceId,
+          observed_instance_id: current.instance_id ?? null,
+          error: 'Workbench instance changed; no process stopped.',
+          state_dir: state,
+          log,
+        });
+      }
+    }
     const auto = await native.inspect();
     if (auto.error) return { ok: false, error: auto.error, autostart: auto };
     if (current && auto.configured && (!auto.running || auto.pid !== current.parent_pid))
@@ -634,7 +674,7 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
         ? new URL((current!.core as { url: string }).url).origin
         : null) ??
       (readCoreRecord(state) ? new URL(readCoreRecord(state)!.url).origin : null);
-    let result = await stopCurrent(current);
+    let result = await stopCurrent(current, hasExpectedInstance ? expectedInstanceId : undefined);
     if (!result.ok && result.state !== 'stopping') return withAutostart(result);
     if (native.registered()) {
       if (result.ok) {

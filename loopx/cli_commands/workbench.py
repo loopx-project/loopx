@@ -36,6 +36,7 @@ def register_workbench_command(subparsers, add_format) -> None:
         if action == "stop":
             child.add_argument("--disable-autostart", action="store_true", help="Stop and remove this instance's login-start registration; keep its data.")
             child.add_argument("--force", action="store_true", help="Also interrupt running agent turns.")
+            child.add_argument("--expected-instance-id", help="Only stop Workbench if the running instance matches this instance_id.")
         add_format(child)
 
 
@@ -94,6 +95,11 @@ def handle_workbench_command(args, *, print_payload, output_format, explicit_reg
             "force": getattr(args, "force", False),
             "autostart": getattr(args, "autostart", False),
             "disableAutostart": getattr(args, "disable_autostart", False),
+            **(
+                {"expectedInstanceId": args.expected_instance_id}
+                if getattr(args, "expected_instance_id", None) is not None
+                else {}
+            ),
             "sourceRoot": str(root),
         }
         entry = root / "loopx/control_plane/runtime/workbench.ts"
