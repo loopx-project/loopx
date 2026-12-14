@@ -3006,8 +3006,9 @@ test('approval requires the original instance after a parent is rebound', async 
   }
 });
 
-for (const workspace of [true, false]) {
-  test(`queued ${workspace ? 'writer' : 'continuation'} requires the original instance after waiting`, async () => {
+for (const wait of ['writer', 'continuation', 'continuation with rebound target']) {
+  const workspace = wait === 'writer';
+  test(`queued ${wait} requires the original instance after waiting`, async () => {
     const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
     const release = Promise.withResolvers<void>();
     try {
@@ -3031,7 +3032,8 @@ for (const workspace of [true, false]) {
       });
       if (workspace) assert.equal(task.status, 'queued_workspace');
       else assert.equal(h.manager.threadView(first.threadId!).queued.length, 1);
-      h.loopx.bindings.set(main.id, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
+      const changed = wait === 'continuation with rebound target' ? first.threadId! : main.id;
+      h.loopx.bindings.set(changed, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
       release.resolve();
       await waitFor(() => dispatch.getTask(task.id)?.status === 'failed' || h.workerAdapter.prompts.length > 1);
       assert.equal(h.workerAdapter.prompts.length, 1);
@@ -3059,7 +3061,7 @@ test('a new continuation key cannot move a child between instances of the same G
     await waitFor(() => dispatch.getTask(child.task.id)?.status === 'idle');
     const resume = () => dispatch.sessionHandoff({
       mode: 'continue', targetKind: 'workbench_thread', targetId: child.threadId!,
-      message: 'Read details', readonly: true, clientRequestId: 'next', returnRoute,
+      message: 'Read details', readonly: true, clientRequestId: 'next', requireApproval: true, returnRoute,
     });
     for (const goalInstanceId of ['ginst_' + 'b'.repeat(32), null]) {
       h.loopx.bindings.set(main.id, { ...original, goalInstanceId });
@@ -3074,11 +3076,23 @@ test('a new continuation key cannot move a child between instances of the same G
     await waitFor(() => dispatch.getTask(ordinary.task.id)?.status === 'idle');
     await assert.rejects(resume(), /parent_goal_mismatch/);
     h.loopx.bindings.set(main.id, original);
-    h.loopx.bindings.set(child.threadId!, { ...original, goalInstanceId: null });
+    const syncTarget = () => h.loopx.syncSessions([{
+      agent: 'codex', sessionId: h.workerAdapter.prompts[0].sessionId, cwd: h.ws, updatedAt: null,
+      loopx: { goalId: original.goalId, goalTitle: original.goalTitle, basis: 'core', source: 'codex-app' },
+    }]);
+    await syncTarget();
+    assert.equal(h.loopx.binding(child.threadId!)?.goalInstanceId, null);
     await assert.rejects(resume(), /parent_goal_mismatch/);
     h.loopx.bindings.delete(child.threadId!);
-    assert.equal(h.workerAdapter.prompts.length, 2);
     const next = await resume();
+    assert.equal(next.task.status, 'awaiting_approval');
+    await syncTarget();
+    assert.equal((await resume()).task.id, next.task.id);
+    await assert.rejects(dispatch.approvePlan(next.task.id), /parent_goal_mismatch/);
+    assert.equal(dispatch.getTask(next.task.id)?.status, 'awaiting_approval');
+    assert.equal(h.workerAdapter.prompts.length, 2);
+    h.loopx.bindings.delete(child.threadId!);
+    await dispatch.approvePlan(next.task.id);
     assert.equal((await resume()).task.id, next.task.id);
     await waitFor(() => h.workerAdapter.prompts.length === 3);
   } finally {
