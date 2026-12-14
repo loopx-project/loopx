@@ -21,6 +21,7 @@ from ..control_plane.goals.acceptance import (
     public_goal_acceptance,
     verify_goal_acceptance,
 )
+from ..paths import registry_project_root, validate_goal_id_path_segment
 
 
 def register_goal_acceptance_command(subparsers: Any, add_format: Any) -> None:
@@ -121,7 +122,6 @@ Owner check-scope reconciliation (configure without --agent-id):
     )
     parser.add_argument(
         "--document",
-        type=Path,
         help="Objective revision/adoption, outcome refinement or check plan; see the selected action contract.",
     )
     parser.add_argument(
@@ -142,7 +142,6 @@ Owner check-scope reconciliation (configure without --agent-id):
     )
     parser.add_argument(
         "--baseline-cwd",
-        type=Path,
         help="For run-tree, optional baseline worktree directory for paired_abba comparison.",
     )
     parser.add_argument(
@@ -258,6 +257,117 @@ def render_goal_acceptance(payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _require_non_blank_text(value: str | None, flag: str) -> str | None:
+    if value is None:
+        return None
+    stripped = str(value).strip()
+    if not stripped:
+        raise ValueError(f"{flag} must not be empty or whitespace-only")
+    return stripped
+
+
+def _expand_non_blank_path(value: str | Path | None, flag: str) -> Path | None:
+    if value is None:
+        return None
+    text = str(value)
+    if not text.strip():
+        raise ValueError(f"{flag} must not be empty or whitespace-only")
+    try:
+        return Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} home directory expansion failed") from exc
+
+
+def _resolve_runtime_root_override(
+    runtime_root_arg: str | None, *, registry_path: Path
+) -> str | None:
+    expanded = _expand_non_blank_path(runtime_root_arg, "--runtime-root")
+    if expanded is None:
+        return None
+    if expanded.is_symlink() and not expanded.exists():
+        raise ValueError("--runtime-root must not be a broken symlink")
+    if expanded.exists() and not expanded.is_dir():
+        raise ValueError("--runtime-root must be a directory")
+    resolved = (
+        expanded if expanded.is_absolute() else registry_project_root(registry_path) / expanded
+    )
+    if resolved.is_symlink() and not resolved.exists():
+        raise ValueError("--runtime-root must not be a broken symlink")
+    if resolved.exists() and not resolved.is_dir():
+        raise ValueError("--runtime-root must be a directory")
+    return str(resolved)
+
+
+def _read_document_json(
+    document_path: Path, *, require_object: bool = True, object_error: str = "acceptance document must be a JSON object"
+) -> Any:
+    if document_path.is_symlink() and not document_path.exists():
+        raise ValueError("--document must not be a broken symlink")
+    if document_path.is_dir():
+        raise ValueError("--document must be a file, not a directory")
+    parsed = json.loads(document_path.read_text(encoding="utf-8"))
+    if require_object and not isinstance(parsed, dict):
+        raise ValueError(object_error)
+    return parsed
+
+
+def _validated_inputs(
+    args: argparse.Namespace, *, registry_path: Path, runtime_root_arg: str | None
+) -> dict[str, Any]:
+    goal_id = validate_goal_id_path_segment(
+        _require_non_blank_text(getattr(args, "goal_id", None), "--goal-id") or ""
+    )
+    agent_id = _require_non_blank_text(getattr(args, "agent_id", None), "--agent-id")
+    proposal_id = _require_non_blank_text(getattr(args, "proposal_id", None), "--proposal-id")
+    operation_id = _require_non_blank_text(getattr(args, "operation_id", None), "--operation-id")
+    expected_revision = _require_non_blank_text(
+        getattr(args, "expected_provider_revision", None), "--expected-provider-revision"
+    )
+    document_path = _expand_non_blank_path(getattr(args, "document", None), "--document")
+    candidate_ref = _require_non_blank_text(getattr(args, "candidate_ref", None), "--candidate-ref")
+    baseline_cwd = _expand_non_blank_path(getattr(args, "baseline_cwd", None), "--baseline-cwd")
+    suite = _require_non_blank_text(getattr(args, "suite", None), "--suite")
+    raw_packs = getattr(args, "pack_ids", None)
+    pack_ids = (
+        [_require_non_blank_text(item, "--pack-id") or "" for item in raw_packs]
+        if raw_packs
+        else None
+    )
+    run_mounted_packs = bool(getattr(args, "run_mounted_packs", False))
+    if args.action != "run-tree" and (
+        candidate_ref is not None
+        or baseline_cwd is not None
+        or run_mounted_packs
+        or pack_ids is not None
+        or suite is not None
+    ):
+        raise ValueError(
+            "--candidate-ref, --baseline-cwd, --run-mounted-packs, --pack-id, and --suite require action run-tree"
+        )
+    if baseline_cwd is not None:
+        if baseline_cwd.is_symlink() and not baseline_cwd.exists():
+            raise ValueError("--baseline-cwd must not be a broken symlink")
+        if baseline_cwd.exists() and not baseline_cwd.is_dir():
+            raise ValueError("--baseline-cwd must be a directory")
+    resolved_runtime_root = _resolve_runtime_root_override(
+        runtime_root_arg, registry_path=registry_path
+    )
+    return {
+        "goal_id": goal_id,
+        "agent_id": agent_id,
+        "proposal_id": proposal_id,
+        "operation_id": operation_id,
+        "expected_provider_revision": expected_revision,
+        "document": document_path,
+        "candidate_ref": candidate_ref,
+        "baseline_cwd": baseline_cwd,
+        "run_mounted_packs": run_mounted_packs,
+        "pack_ids": pack_ids,
+        "suite": suite,
+        "runtime_root": resolved_runtime_root,
+    }
+
+
 def handle_goal_acceptance_command(
     args: argparse.Namespace,
     *,
@@ -269,88 +379,89 @@ def handle_goal_acceptance_command(
     if args.command != "goal-acceptance":
         return None
     try:
+        validated = _validated_inputs(
+            args, registry_path=registry_path, runtime_root_arg=runtime_root_arg
+        )
+        goal_id = validated["goal_id"]
+        proposal_id = validated["proposal_id"]
+        operation_id = validated["operation_id"]
+        expected_revision = validated["expected_provider_revision"]
+        document_path: Path | None = validated["document"]
+        resolved_runtime_root: str | None = validated["runtime_root"]
         common = {
             "registry_path": registry_path,
-            "goal_id": args.goal_id,
-            "runtime_root": runtime_root_arg,
-            "agent_id": args.agent_id,
+            "goal_id": goal_id,
+            "runtime_root": resolved_runtime_root,
+            "agent_id": validated["agent_id"],
         }
-        if args.proposal_id and args.action not in {"inspect-proposal", "apply-proposal"}:
+        if proposal_id and args.action not in {"inspect-proposal", "apply-proposal"}:
             raise ValueError("--proposal-id requires inspect-proposal or apply-proposal")
         if args.action in {"inspect-proposal", "apply-proposal"}:
             from ..control_plane.goals.goal_objective_actions import objective_revision_proposal
-            if not args.proposal_id or args.document or args.operation_id or args.expected_provider_revision:
+            if not proposal_id or document_path or operation_id or expected_revision:
                 raise ValueError("inspect-proposal/apply-proposal requires only --proposal-id, not a new document, operation or revision")
             if args.action == "inspect-proposal" and args.execute:
                 raise ValueError("inspect-proposal is read-only")
-            payload = objective_revision_proposal(**common, proposal_id=args.proposal_id,
+            payload = objective_revision_proposal(**common, proposal_id=proposal_id,
                 execute=args.action == "apply-proposal" and args.execute)
         elif args.action in {"revise-objective", "adopt-objective"}:
-            if args.document is None or not args.operation_id or not args.expected_provider_revision:
+            if document_path is None or not operation_id or not expected_revision:
                 raise ValueError("objective updates require --document, --operation-id and --expected-provider-revision from inspect")
-            document = json.loads(args.document.read_text(encoding="utf-8"))
+            document = _read_document_json(document_path, require_object=False)
             payload = public_goal_acceptance(update_goal_objective(**common, operation=args.action,
-                document=document, operation_id=args.operation_id, expected_provider_revision=args.expected_provider_revision, execute=args.execute))
+                document=document, operation_id=operation_id, expected_provider_revision=expected_revision, execute=args.execute))
         elif args.action == "prepare-objective":
             from ..control_plane.goals.goal_objective_actions import prepare_objective_revision
-            if args.document is None or not args.operation_id or args.expected_provider_revision:
+            if document_path is None or not operation_id or expected_revision:
                 raise ValueError("prepare-objective requires --document and --operation-id; it reads the current basis")
-            document = json.loads(args.document.read_text(encoding="utf-8"))
-            payload = prepare_objective_revision(**common, document=document, operation_id=args.operation_id, execute=args.execute)
+            document = _read_document_json(document_path, require_object=False)
+            payload = prepare_objective_revision(**common, document=document, operation_id=operation_id, execute=args.execute)
         elif args.action == "handoff":
-            if args.document is None or not args.operation_id or not args.expected_provider_revision:
+            if document_path is None or not operation_id or not expected_revision:
                 raise ValueError("handoff requires --document, --operation-id and --expected-provider-revision from inspect")
-            document = json.loads(args.document.read_text(encoding="utf-8"))
-            if not isinstance(document, dict):
-                raise ValueError("outcome handoff requires a selection document")
-            payload = public_goal_acceptance(handoff_goal_outcomes(**common, document=document, operation_id=args.operation_id,
-                expected_provider_revision=args.expected_provider_revision, execute=args.execute))
+            document = _read_document_json(document_path, object_error="outcome handoff requires a selection document")
+            payload = public_goal_acceptance(handoff_goal_outcomes(**common, document=document, operation_id=operation_id,
+                expected_provider_revision=expected_revision, execute=args.execute))
         elif args.action == "refine":
-            if args.document is None or not args.operation_id or not args.expected_provider_revision:
+            if document_path is None or not operation_id or not expected_revision:
                 raise ValueError("refine requires --document, --operation-id and --expected-provider-revision from inspect")
-            refinement = json.loads(args.document.read_text(encoding="utf-8"))
-            if not isinstance(refinement, dict):
-                raise ValueError("outcome refinement must be a JSON object")
+            refinement = _read_document_json(document_path, object_error="outcome refinement must be a JSON object")
             payload = public_goal_acceptance(refine_goal_outcome(**common, refinement=refinement,
-                operation_id=args.operation_id, expected_provider_revision=args.expected_provider_revision, execute=args.execute))
+                operation_id=operation_id, expected_provider_revision=expected_revision, execute=args.execute))
         elif args.action == "prepare":
             from ..control_plane.goals.acceptance_actions import prepare_acceptance_check
-            if args.document is None or not args.operation_id:
+            if document_path is None or not operation_id:
                 raise ValueError("prepare requires --document and a stable --operation-id")
-            if args.expected_provider_revision:
+            if expected_revision:
                 raise ValueError("prepare reads the current basis itself")
-            document = json.loads(args.document.read_text(encoding="utf-8"))
-            if not isinstance(document, dict):
-                raise ValueError("acceptance document must be a JSON object")
+            document = _read_document_json(document_path, object_error="acceptance document must be a JSON object")
             payload = prepare_acceptance_check(**common, document=document,
-                operation_id=args.operation_id, execute=args.execute)
+                operation_id=operation_id, execute=args.execute)
         elif args.action == "run-tree":
             from ..capabilities.machine_configuration.verify_tree_packs import run_goal_acceptance_tree
-            if not args.expected_provider_revision or not args.operation_id:
+            if not expected_revision or not operation_id:
                 raise ValueError(
                     "run-tree requires --expected-provider-revision from inspect and a stable --operation-id"
                 )
             run_opts: dict[str, Any] = (
-                json.loads(args.document.read_text(encoding="utf-8"))
-                if args.document is not None
+                _read_document_json(document_path, object_error="run-tree --document must be a JSON object")
+                if document_path is not None
                 else {}
             )
-            if not isinstance(run_opts, dict):
-                raise ValueError("run-tree --document must be a JSON object")
-            if args.candidate_ref:
-                run_opts["candidate_ref"] = args.candidate_ref
-            if args.baseline_cwd is not None:
-                run_opts["baseline_workspace_root"] = str(args.baseline_cwd)
-            if args.run_mounted_packs:
+            if validated["candidate_ref"]:
+                run_opts["candidate_ref"] = validated["candidate_ref"]
+            if validated["baseline_cwd"] is not None:
+                run_opts["baseline_workspace_root"] = str(validated["baseline_cwd"])
+            if validated["run_mounted_packs"]:
                 run_opts["run_mounted_packs"] = True
-            if args.pack_ids:
-                run_opts["pack_ids"] = list(args.pack_ids)
-            if args.suite:
-                run_opts["suite"] = args.suite
+            if validated["pack_ids"]:
+                run_opts["pack_ids"] = list(validated["pack_ids"])
+            if validated["suite"]:
+                run_opts["suite"] = validated["suite"]
             payload = run_goal_acceptance_tree(
                 **common,
-                expected_provider_revision=args.expected_provider_revision,
-                operation_id=args.operation_id,
+                expected_provider_revision=expected_revision,
+                operation_id=operation_id,
                 options=run_opts,
                 execute=args.execute,
             )
@@ -360,18 +471,16 @@ def handle_goal_acceptance_command(
             "evaluate-tree",
             "resolve-tree-gate",
         }:
-            if not args.expected_provider_revision or not args.operation_id:
+            if not expected_revision or not operation_id:
                 raise ValueError(
                     f"{args.action} requires --expected-provider-revision from inspect and a stable --operation-id"
                 )
             document = (
-                json.loads(args.document.read_text(encoding="utf-8"))
-                if args.document is not None
+                _read_document_json(document_path, object_error="AcceptanceTree document must be a JSON object")
+                if document_path is not None
                 else {}
             )
-            if not isinstance(document, dict):
-                raise ValueError("AcceptanceTree document must be a JSON object")
-            if args.action != "bootstrap-tree" and args.document is None:
+            if args.action != "bootstrap-tree" and document_path is None:
                 raise ValueError(f"{args.action} requires --document")
             tree_op_map = {
                 "bootstrap-tree": "bootstrap",
@@ -384,38 +493,36 @@ def handle_goal_acceptance_command(
                     **common,
                     tree_operation=tree_op_map[args.action],
                     document=document,
-                    expected_provider_revision=args.expected_provider_revision,
-                    operation_id=args.operation_id,
+                    expected_provider_revision=expected_revision,
+                    operation_id=operation_id,
                     execute=args.execute,
                 )
             )
         elif args.action in {"configure", "clear-checks"}:
-            if not args.expected_provider_revision:
+            if not expected_revision:
                 raise ValueError(
                     "configure/clear-checks requires --expected-provider-revision from inspect"
                 )
-            if args.action == "configure" and args.document is None:
+            if args.action == "configure" and document_path is None:
                 raise ValueError("configure requires --document")
-            if args.action == "clear-checks" and args.document is not None:
+            if args.action == "clear-checks" and document_path is not None:
                 raise ValueError("disable does not accept --document")
             document = (
-                json.loads(args.document.read_text(encoding="utf-8"))
-                if args.document
+                _read_document_json(document_path, object_error="acceptance document must be a JSON object")
+                if document_path is not None
                 else None
             )
-            if document is not None and not isinstance(document, dict):
-                raise ValueError("acceptance document must be a JSON object")
             payload = public_goal_acceptance(
                 configure_goal_acceptance(
                     **common,
                     document=document,
-                    expected_provider_revision=args.expected_provider_revision,
-                    operation_id=args.operation_id,
+                    expected_provider_revision=expected_revision,
+                    operation_id=operation_id,
                     execute=args.execute,
                 )
             )
         else:
-            if args.document or args.expected_provider_revision or args.operation_id:
+            if document_path or expected_revision or operation_id:
                 raise ValueError("configuration arguments require configure or disable")
             if args.action == "inspect":
                 if args.execute:
@@ -425,9 +532,9 @@ def handle_goal_acceptance_command(
                 payload = verify_goal_acceptance(**common, execute=args.execute)
         if (payload.get("proposal") or {}).get("action_kind") == "goal.update":
             prefix = ["loopx", "--registry", str(registry_path), "--format", "json"]
-            if runtime_root_arg:
-                prefix.extend(["--runtime-root", runtime_root_arg])
-            proposal_args = ["--goal-id", args.goal_id, "--proposal-id", payload["proposal"]["proposal_id"]]
+            if resolved_runtime_root:
+                prefix.extend(["--runtime-root", resolved_runtime_root])
+            proposal_args = ["--goal-id", goal_id, "--proposal-id", payload["proposal"]["proposal_id"]]
             payload["next_cli_actions"] = [shlex.join(prefix + ["goal-acceptance", "inspect-proposal"] + proposal_args)]
             if payload["proposal"]["status"] in {"preview_ready", "deferred", "applying"}:
                 payload["next_cli_actions"].append(shlex.join(prefix + ["goal-acceptance", "apply-proposal"] + proposal_args + ["--execute"]))
