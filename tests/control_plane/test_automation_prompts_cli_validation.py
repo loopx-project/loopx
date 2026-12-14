@@ -541,3 +541,30 @@ def test_automation_prompts_rejects_broken_and_file_parent_ancestors_allows_vali
     assert proc_ok.returncode == 0
     assert payload_ok == {"ok": True, "status": "not_installed", "entries": []}
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("rel_path", ["missing/../broken", "missing/../broken/child"])
+def test_automation_prompts_rejects_broken_link_via_missing_dotdot(
+    tmp_path: Path,
+    rel_path: str,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    registry = tmp_path / "registry.json"
+    absent = outside / "absent"
+    (outside / "broken").symlink_to(absent)
+
+    proc, payload = _run_cli(
+        "--registry",
+        str(registry),
+        "automation-prompts",
+        "sync-installed",
+        "--codex-home",
+        rel_path,
+        cwd=outside,
+    )
+    assert proc.returncode == 1
+    assert payload["ok"] is False
+    assert "--codex-home" in payload["error"]
+    assert "broken symbolic link" in payload["error"]
+    assert not absent.exists()

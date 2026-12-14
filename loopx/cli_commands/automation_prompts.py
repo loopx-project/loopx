@@ -36,12 +36,69 @@ def _expand_path(value: str | Path, flag: str) -> Path:
         raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
 
 
-def _validate_path_ancestors(path: Path, flag: str) -> None:
-    for ancestor in path.parents:
-        if ancestor.is_symlink() and not ancestor.exists():
-            raise ValueError(f"{flag} parent must not be a broken symbolic link")
-        if ancestor.exists() and not ancestor.is_dir():
-            raise ValueError(f"{flag} parent must be a directory, not a regular file")
+def _validate_resolved_path(path: Path, flag: str, *, expect_dir: bool) -> Path:
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    current = Path(absolute.anchor)
+    missing_stack: list[str] = []
+    parts = [part for part in absolute.parts[1:] if part not in ("", ".")]
+    for index, part in enumerate(parts):
+        if part == "..":
+            if missing_stack:
+                missing_stack.pop()
+            else:
+                current = current.parent
+            continue
+        if missing_stack:
+            missing_stack.append(part)
+            continue
+        is_final = index == len(parts) - 1
+        next_path = current / part
+        if next_path.is_symlink():
+            if not next_path.exists():
+                msg = (
+                    f"{flag} must not be a broken symbolic link"
+                    if is_final
+                    else f"{flag} parent must not be a broken symbolic link"
+                )
+                raise ValueError(msg)
+            target = next_path.resolve()
+            if is_final and not expect_dir:
+                if target.is_dir():
+                    raise ValueError(f"{flag} must be a file path, not a directory")
+                current = target
+            else:
+                if not target.is_dir():
+                    msg = (
+                        f"{flag} must be a directory path, not a regular file"
+                        if is_final
+                        else f"{flag} parent must be a directory, not a regular file"
+                    )
+                    raise ValueError(msg)
+                current = target
+        elif next_path.exists():
+            if is_final and not expect_dir:
+                if next_path.is_dir():
+                    raise ValueError(f"{flag} must be a file path, not a directory")
+                current = next_path
+            else:
+                if not next_path.is_dir():
+                    msg = (
+                        f"{flag} must be a directory path, not a regular file"
+                        if is_final
+                        else f"{flag} parent must be a directory, not a regular file"
+                    )
+                    raise ValueError(msg)
+                current = next_path
+        else:
+            missing_stack.append(part)
+    if not missing_stack and current.exists():
+        if expect_dir and not current.is_dir():
+            raise ValueError(f"{flag} must be a directory path, not a regular file")
+        if not expect_dir and current.is_dir():
+            raise ValueError(f"{flag} must be a file path, not a directory")
+    for part in missing_stack:
+        current = current / part
+    return current
 
 
 def _resolve_codex_home(raw: str | Path | None) -> Path:
@@ -50,22 +107,11 @@ def _resolve_codex_home(raw: str | Path | None) -> Path:
         if raw is not None
         else codex_home().expanduser()
     )
-    _validate_path_ancestors(candidate, "--codex-home")
-    if candidate.is_symlink() and not candidate.exists():
-        raise ValueError("--codex-home must not be a broken symbolic link")
-    if candidate.exists() and not candidate.is_dir():
-        raise ValueError("--codex-home must be a directory path, not a regular file")
-    return candidate.resolve()
+    return _validate_resolved_path(candidate, "--codex-home", expect_dir=True).resolve()
 
 
 def _resolve_plan_file(raw: str | Path) -> Path:
-    path = _expand_path(raw, "--plan-file")
-    _validate_path_ancestors(path, "--plan-file")
-    if path.is_symlink() and not path.exists():
-        raise ValueError("--plan-file must not be a broken symbolic link")
-    if path.exists() and path.is_dir():
-        raise ValueError("--plan-file must be a file path, not a directory")
-    return path
+    return _validate_resolved_path(_expand_path(raw, "--plan-file"), "--plan-file", expect_dir=False)
 
 
 def _load_json_object(path: Path, flag: str) -> dict[str, Any]:
@@ -93,18 +139,16 @@ def run(args: argparse.Namespace, registry: Path) -> dict[str, Any]:
     if any(not str(item).strip() for item in (args.automation_id or [])):
         raise ValueError("--automation-id must not be empty")
     if args.runtime_root is not None:
-        runtime_root_path = _expand_path(args.runtime_root, "--runtime-root")
-        _validate_path_ancestors(runtime_root_path, "--runtime-root")
-        if runtime_root_path.is_symlink() and not runtime_root_path.exists():
-            raise ValueError("--runtime-root must not be a broken symbolic link")
-        if runtime_root_path.exists() and not runtime_root_path.is_dir():
-            raise ValueError("--runtime-root must be a directory path, not a regular file")
-    expanded_registry = _expand_path(registry, "--registry")
-    _validate_path_ancestors(expanded_registry, "--registry")
-    if expanded_registry.is_symlink() and not expanded_registry.exists():
-        raise ValueError("--registry must not be a broken symbolic link")
-    if expanded_registry.exists() and expanded_registry.is_dir():
-        raise ValueError("--registry must be a file path, not a directory")
+        _validate_resolved_path(
+            _expand_path(args.runtime_root, "--runtime-root"),
+            "--runtime-root",
+            expect_dir=True,
+        )
+    expanded_registry = _validate_resolved_path(
+        _expand_path(registry, "--registry"),
+        "--registry",
+        expect_dir=False,
+    )
     home = _resolve_codex_home(args.codex_home)
     if args.action == "sync-installed":
         from loopx.control_plane.heartbeat.installed_prompt_update import reconcile, snapshot
