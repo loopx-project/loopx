@@ -11,6 +11,7 @@ from ..quota import build_quota_should_run
 from ..ready_score import (
     build_ready_score_report,
     render_ready_score_markdown,
+    scoped_contract_failed_goal_ids,
     select_ready_score_goal_id,
 )
 from ..status import collect_status
@@ -60,12 +61,18 @@ def handle_ready_score_command(
     # Readiness gaps that `status` and `quota should-run` report as typed failures
     # are scored here too, instead of aborting the whole report with a traceback.
     selected_goal_id = args.goal_id
+    unhealthy_registered_goal_count = 0
     try:
         status_payload = collect_status(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
             limit=limit,
             goal_id=args.goal_id,
+        )
+        failed_goal_ids = (
+            scoped_contract_failed_goal_ids(status_payload)
+            if not args.goal_id
+            else set()
         )
         selected_goal_id = select_ready_score_goal_id(status_payload, args.goal_id)
         if selected_goal_id and not args.goal_id:
@@ -74,6 +81,9 @@ def handle_ready_score_command(
                 runtime_root_override=runtime_root_arg,
                 limit=limit,
                 goal_id=selected_goal_id,
+            )
+            unhealthy_registered_goal_count = len(
+                failed_goal_ids - {selected_goal_id}
             )
     except LocalCoordinationAuthorityUnavailable as exc:
         status_payload = {"ok": False, "error": str(exc)}
@@ -100,6 +110,7 @@ def handle_ready_score_command(
         quota_payload=quota_payload,
         goal_id=selected_goal_id,
         agent_id=args.agent_id,
+        unhealthy_registered_goal_count=unhealthy_registered_goal_count,
     )
     print_payload(payload, output_format(args), render_ready_score_markdown)
     return 0 if payload.get("ok") else 1

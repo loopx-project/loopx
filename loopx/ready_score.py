@@ -1,8 +1,14 @@
 from __future__ import annotations
-from .control_plane.quota.effective_action import EffectiveAction
 
 from typing import Any
 from urllib.parse import quote
+
+from .control_plane.goals.activation import GoalActivationState
+from .control_plane.goals.contract_health import (
+    CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION,
+    contract_error_views,
+)
+from .control_plane.quota.effective_action import EffectiveAction
 
 
 READY_SCORE_SCHEMA_VERSION = "loopx_ready_score_report_v0"
@@ -33,32 +39,132 @@ def _first_attention_item(status_payload: dict[str, Any], *, goal_id: str | None
     return {}
 
 
-def select_ready_score_goal_id(status_payload: dict[str, Any], requested_goal_id: str | None = None) -> str | None:
-    if requested_goal_id:
-        return requested_goal_id
+def _history_goal_sets(status_payload: dict[str, Any]) -> tuple[list[str], list[str]]:
     history = _as_dict(status_payload.get("run_history"))
-    goal_ids = [
-        str(goal.get("id"))
+    history_goals = [
+        goal
         for goal in _as_list(history.get("goals"))
         if isinstance(goal, dict) and goal.get("id")
     ]
-    known_goal_ids = set(goal_ids)
+    all_goal_ids = [str(goal["id"]) for goal in history_goals]
+    has_membership_flag = any("registry_member" in goal for goal in history_goals)
+    if has_membership_flag:
+        registered_goal_ids = [
+            str(goal["id"])
+            for goal in history_goals
+            if goal.get("registry_member") is True
+        ]
+    else:
+        registered_goal_ids = list(all_goal_ids)
+    return all_goal_ids, registered_goal_ids
+
+
+def scoped_contract_failed_goal_ids(status_payload: dict[str, Any]) -> set[str]:
+    """Return registered goal ids with strictly typed per-goal contract failures.
+
+    Fail closed (empty set) when global contract errors exist, diagnostics are
+    malformed/incomplete, or diagnostics reference goals outside the registry.
+    """
+    contract = _as_dict(status_payload.get("contract"))
+    if contract.get("ok") is not False or contract.get("global_errors"):
+        return set()
+    diagnostics = contract.get("error_diagnostics")
+    if (
+        not isinstance(diagnostics, list)
+        or not diagnostics
+        or not all(
+            isinstance(row, dict)
+            and row.get("schema_version") == CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION
+            for row in diagnostics
+        )
+    ):
+        return set()
+    views = contract_error_views(diagnostics)
+    if (
+        views["global_errors"]
+        or views["errors"] != contract.get("errors")
+        or len(views["error_diagnostics"]) != len(diagnostics)
+    ):
+        return set()
+    failed_goals = set(views["goal_errors"])
+    if not failed_goals:
+        return set()
+    _all_goal_ids, registered_goal_ids = _history_goal_sets(status_payload)
+    if not registered_goal_ids or not failed_goals <= set(registered_goal_ids):
+        return set()
+    return failed_goals
+
+
+def _first_matching_attention_goal_id(
+    items: list[dict[str, Any]],
+    allowed_goal_ids: set[str],
+    *,
+    require_asset: bool = False,
+    active_only: bool = False,
+) -> str | None:
+    for item in items:
+        item_goal_id = str(item.get("goal_id") or "")
+        if item_goal_id not in allowed_goal_ids:
+            continue
+        if require_asset and not isinstance(item.get("project_asset"), dict):
+            continue
+        if (
+            active_only
+            and str(item.get("activation_state") or "").strip().lower()
+            == GoalActivationState.STOPPED.value
+        ):
+            continue
+        return item_goal_id
+    return None
+
+
+def select_ready_score_goal_id(status_payload: dict[str, Any], requested_goal_id: str | None = None) -> str | None:
+    if requested_goal_id:
+        return requested_goal_id
+    all_goal_ids, registered_goal_ids = _history_goal_sets(status_payload)
+    registered_set = set(registered_goal_ids)
+    known_goal_ids = set(all_goal_ids)
+    failed_goal_ids = scoped_contract_failed_goal_ids(status_payload)
+    healthy_registered = registered_set - failed_goal_ids
     queue = _as_dict(status_payload.get("attention_queue"))
     items = [
         item
         for item in _as_list(queue.get("items"))
         if isinstance(item, dict)
     ]
-    for item in items:
-        item_goal_id = str(item.get("goal_id") or "")
-        if item_goal_id in known_goal_ids and isinstance(item.get("project_asset"), dict):
-            return item_goal_id
-    for item in items:
-        item_goal_id = str(item.get("goal_id") or "")
-        if item_goal_id in known_goal_ids:
-            return item_goal_id
-    if goal_ids:
-        return goal_ids[0]
+    if healthy_registered:
+        for require_asset, active_only in (
+            (True, True),
+            (True, False),
+            (False, True),
+            (False, False),
+        ):
+            selected = _first_matching_attention_goal_id(
+                items,
+                healthy_registered,
+                require_asset=require_asset,
+                active_only=active_only,
+            )
+            if selected:
+                return selected
+        for goal_id in registered_goal_ids:
+            if goal_id in healthy_registered:
+                return goal_id
+    for allowed_set in (registered_set, known_goal_ids):
+        if not allowed_set:
+            continue
+        for require_asset in (True, False):
+            selected = _first_matching_attention_goal_id(
+                items,
+                allowed_set,
+                require_asset=require_asset,
+            )
+            if selected:
+                return selected
+    if registered_goal_ids:
+        return registered_goal_ids[0]
+    if all_goal_ids:
+        return all_goal_ids[0]
     goal_filter = status_payload.get("goal_filter")
     return str(goal_filter) if goal_filter else None
 
@@ -140,6 +246,7 @@ def build_ready_score_report(
     quota_payload: dict[str, Any] | None = None,
     goal_id: str | None = None,
     agent_id: str | None = None,
+    unhealthy_registered_goal_count: int = 0,
 ) -> dict[str, Any]:
     selected_goal_id = select_ready_score_goal_id(status_payload, goal_id)
     item = _first_attention_item(status_payload, goal_id=selected_goal_id)
@@ -332,6 +439,7 @@ def build_ready_score_report(
         action=None if evidence_points >= 8 else "run one validated LoopX state refresh or smoke so readiness is grounded in fresh evidence",
     )
 
+    unhealthy_count = max(0, _int(unhealthy_registered_goal_count))
     global_registry = _as_dict(status_payload.get("global_registry"))
     global_summary = _as_dict(global_registry.get("summary"))
     high_findings = _int(global_summary.get("high"))
@@ -339,10 +447,32 @@ def build_ready_score_report(
     global_points = 0
     if global_registry.get("ok") and high_findings == 0:
         global_points += 4
-    if action_findings == 0:
+    if action_findings == 0 and unhealthy_count == 0:
         global_points += 2
-    elif action_findings <= 5:
+    elif action_findings <= 5 and unhealthy_count == 0:
         global_points += 1
+    hygiene_detail = (
+        f"global_ok={bool(global_registry.get('ok'))}, high={high_findings}, action={action_findings}"
+    )
+    if unhealthy_count > 0:
+        hygiene_detail = f"{hygiene_detail}, unhealthy_goals={unhealthy_count}"
+    if global_points >= 6:
+        hygiene_action = None
+    elif (
+        unhealthy_count > 0
+        and bool(global_registry.get("ok"))
+        and high_findings == 0
+        and action_findings == 0
+    ):
+        hygiene_action = (
+            "run loopx global-risks and migrate or archive registered goals with contract errors"
+        )
+    elif unhealthy_count > 0:
+        hygiene_action = (
+            "run loopx global-risks to migrate or archive unhealthy registered goals and resolve registry findings"
+        )
+    else:
+        hygiene_action = "archive or reconnect obsolete global registry entries when convenient"
     _check(
         checks,
         check_id="registry_hygiene",
@@ -350,8 +480,8 @@ def build_ready_score_report(
         points=global_points,
         max_points=6,
         status="pass" if global_points >= 6 else "warn" if global_points > 0 else "fail",
-        detail=f"global_ok={bool(global_registry.get('ok'))}, high={high_findings}, action={action_findings}",
-        action=None if global_points >= 6 else "archive or reconnect obsolete global registry entries when convenient",
+        detail=hygiene_detail,
+        action=hygiene_action,
     )
 
     score = int(round(sum(check["points"] for check in checks) * 100 / sum(check["max_points"] for check in checks)))
