@@ -33,6 +33,26 @@ Count complete reports across all message parts.
 The native adapter uses SQLite and synthetic model and message transports.
 Run it with `uv run --extra test python -m pytest tests/test_native_steward_reports.py -k partial_read_coverage`.
 
+## Steward report recovery
+
+[The four recovery cases](steward_report_recovery.json) use a daily schedule
+and a synthetic host. Keep the original request and report window fixed across
+recovery. An idle poll after recovery must produce no further calls or sends.
+
+- For `quota`, refuse the first local report before any work takes effect.
+  Keep the allowance unavailable for one poll, then restore it and accept or
+  refuse the retry. Count both attempts on the same thread. After success,
+  the next day starts a fresh report without a recovery request.
+- For `replan`, deliver the first day's report, then defer the next report
+  before model execution. Count model calls from that refusal onward.
+  A supported plan commits once and allows one report to reach the original
+  audience. With evidence references removed, validation must fail before
+  writing state or spending quota. Keep the Todo open and the first report
+  intact. Publications count whole reports across all message parts.
+
+Run the SQLite adapter with
+`uv run --extra test python -m pytest tests/test_native_steward_reports.py -k 'report_quota_failure or report_pump_replans'`.
+
 ## Running as an Ordinary External Contributor
 
 No private repository access is required to run the public VerifyTree suite:
