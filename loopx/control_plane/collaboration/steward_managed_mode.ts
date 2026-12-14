@@ -45,6 +45,11 @@ export {projectStewardMonitorPresets, STEWARD_STANDARD_MONITOR_PRESETS};
  * still checks ownership, deadline, permissions and user work. */
 const WORKER_EXITED_ERROR =
   "The LoopX Chat execution worker exited before this turn finished. Your conversation is saved; execution may have occurred. This turn was not retried automatically.";
+// Frozen Chat encoding for the old missing-lane refusal only. The same
+// diagnostic code also covers user gates. A new poll still needs fresh Quota admission.
+const MISSING_MONITOR_LANE =
+  "the native steward operation was not committed: monitor_poll_admission_rejected: "
+  + "monitor-poll requires monitor_quiet_skip, due monitor todo, external monitor observation, or exact blocked successor wait";
 const FILE_LOCK_TIMEOUT_ERROR_PATTERN =
   /^file lock acquisition timed out \((?:recorded holder pid [1-9]\d*|lock busy, current holder unknown)\)$/;
 const READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_PATTERN =
@@ -150,6 +155,8 @@ function admitMonitorRestartRecovery(
     || original.error_code === "lock_acquire_timeout"
     || original.error_code === "runtime_error" && (
       original.error === "steward monitor external signal source temporarily unavailable"
+      || (original.error === MISSING_MONITOR_LANE
+        && isDeepStrictEqual(events, ["turn.queued", "agent.phase", "manager.context", "turn.failed"]))
       || original.error === "the portfolio scope changed after observation"
       || original.error === "disk I/O error"
       || original.error === WORKER_EXITED_ERROR
