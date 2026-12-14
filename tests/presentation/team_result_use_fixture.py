@@ -13,7 +13,7 @@ from test_local_delegation import service
 from test_delegation_result_use import accepted_chain
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 
 
 def main():

@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from loopx.chat.runtime import ChatRuntimeController  # noqa: E402
-from loopx.chat_store import ChatSessionStore  # noqa: E402
+from loopx.chat.store import ChatSessionStore  # noqa: E402
 
 
 FAKE_CODEX = r'''#!/usr/bin/env python3

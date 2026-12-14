@@ -62,7 +62,7 @@ from ..file_lock import (
     _lock_id, lock_holder_liveness, lock_holder_matches_local_machine, process_is_alive, try_exclusive_file_lock,
 )
 from ..hosts.kiro_cli import KIRO_CLI_BIN
-from ..chat_store import (
+from .store import (
     CHAT_SESSION_MODE_ATTACHED,
     CHAT_SESSION_MODE_MANAGED,
     TERMINAL_TURN_STATES,

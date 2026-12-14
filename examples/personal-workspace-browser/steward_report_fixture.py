@@ -213,7 +213,7 @@ def main() -> None:
                     from loopx.chat.actions import ChatActionService
                     from loopx.control_plane.collaboration.action_store import ChatActionStore
                     from loopx.chat.runtime import ChatRuntimeController
-                    from loopx.chat_store import ChatSessionStore
+                    from loopx.chat.store import ChatSessionStore
                     from loopx.extensions.lark.private_conversations import LarkPrivateConversations
                     history, prior_session = store.messages(sid), store.load_session(sid)
                     prior_calls, prior_writes = capture.read_bytes(), list(provider.writes)

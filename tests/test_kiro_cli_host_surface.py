@@ -30,7 +30,7 @@ from loopx.capabilities.project_skill_delivery import (
 from loopx.chat.actions import ChatActionService
 from loopx.chat.endpoints import RESERVED_AGENT_IDS, AgentEndpointRegistry
 from loopx.chat.runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.cli_commands._host_thread import (
     HOST_THREAD_ID_ENV,
     current_host_thread_id,

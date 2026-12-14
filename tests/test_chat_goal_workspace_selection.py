@@ -185,7 +185,7 @@ def test_project_list_survives_unreadable_goal_registry_while_creation_refuses(t
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
     from loopx.chat.actions import goal_workspace_ref
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     fixture = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/loopx-chat-actions-smoke.py"))
     registry, _ = fixture["write_registry_fixture"](tmp_path / "source")
@@ -282,7 +282,7 @@ def test_first_creation_persists_under_the_serving_chat_runtime_root(tmp_path, m
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
     from loopx.chat.actions import goal_workspace_ref
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     implicit_default = tmp_path / "implicit-default"
     monkeypatch.setattr(paths, "select_default_runtime_root", lambda: implicit_default)
@@ -374,7 +374,7 @@ def test_first_goal_preview_refuses_an_unavailable_agent_as_a_typed_gate(tmp_pat
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
     from loopx.chat.actions import goal_workspace_ref
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     fixture = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/loopx-chat-actions-smoke.py"))
     runtime = tmp_path / "runtime"
@@ -491,7 +491,7 @@ def test_available_first_agent_retains_its_real_eligibility_refusal(tmp_path, re
     from loopx.chat.endpoints import AgentEndpointRegistry
     from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     project = tmp_path / "project"
     project.mkdir()
@@ -569,7 +569,7 @@ def test_goal_create_without_a_session_returns_the_managed_agent_address(tmp_pat
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
     from loopx.chat.actions import goal_workspace_ref
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     monkeypatch.setattr(paths, "select_default_runtime_root", lambda: tmp_path / "implicit-default")
     selected = tmp_path / "selected-runtime"
@@ -756,7 +756,7 @@ def test_goal_create_preview_keeps_reselection_gate_when_workspace_vanishes_mid_
     from loopx import paths
     from loopx.chat.actions import goal_workspace_ref
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     monkeypatch.setattr(paths, "select_default_runtime_root", lambda: tmp_path / "implicit-default")
     selected = tmp_path / "selected-runtime"

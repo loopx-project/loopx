@@ -183,7 +183,7 @@ def finalize_private_steward_lane(
     is_control_or_mention: bool,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Upgrade a fresh top-level Steward capture to a Topic Lane when Lobby is busy."""
-    from ...chat_store import _atomic_write_json
+    from ...chat.store import _atomic_write_json
 
     if not fresh_capture or (transport.core.root / f"{request_ref}.json").exists() or current_source != base_source:
         return current_source, selected

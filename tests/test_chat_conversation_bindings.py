@@ -407,7 +407,7 @@ def test_recorded_continuation_returns_original_worker_result_once_and_rejects_t
     from datetime import datetime, timedelta, timezone
     from loopx.capabilities.manager_context import acknowledge
     from loopx.capabilities.manager_context.roundtrip import drain, report, reply_status
-    from loopx.chat_store import ChatSessionStore, _atomic_write_json, _read_json
+    from loopx.chat.store import ChatSessionStore, _atomic_write_json, _read_json
 
     sender, session, turn, route, row, provider, transport, replies = recorded_return_continuation
     controller = transport.core.controller
@@ -1042,7 +1042,7 @@ def test_calendar_review_delivers_to_default_steward_and_advances_original_windo
     bindings.select_app_steward(binding["binding_id"], expected_revision=bindings.read()["revision"])
     before = capture.read_bytes(), store.messages(sid)
     delivery_time = "2026-07-20T00:51:00Z"
-    monkeypatch.setattr("loopx.chat_store.utc_now", lambda: delivery_time)
+    monkeypatch.setattr("loopx.chat.store.utc_now", lambda: delivery_time)
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.registry_path = runtime.registry_path
@@ -1868,7 +1868,7 @@ def _bound_project(fixture):
 
 def test_bound_history_http_utc_ordering_and_key_reordered_continuation(ordinary, monkeypatch):  # noqa: F811
     from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
-    from loopx.chat_store import _atomic_write_json
+    from loopx.chat.store import _atomic_write_json
 
     store, runtime, contexts, request, capture, _fake, workspace = ordinary
     observation = {"transport_ref": "notes-app", "provider_ref": "c" * 24,
@@ -1885,7 +1885,7 @@ def test_bound_history_http_utc_ordering_and_key_reordered_continuation(ordinary
 
     with closing(runtime):
         with monkeypatch.context() as clock:
-            clock.setattr("loopx.chat_store.utc_now", lambda: "2026-02-03T10:00:00Z")
+            clock.setattr("loopx.chat.store.utc_now", lambda: "2026-02-03T10:00:00Z")
             older, _ = runtime.open_session(
                 goal_id=None, agent_id="codex", work_dir=workspace, objective="",
                 mode="resume_latest", conversation_binding_id=binding["binding_id"],
@@ -1897,7 +1897,7 @@ def test_bound_history_http_utc_ordering_and_key_reordered_continuation(ordinary
             ("session-later", "2026-02-03T10:00:00.000001Z"),
         ):
             with monkeypatch.context() as clock:
-                clock.setattr("loopx.chat_store.utc_now", lambda: timestamp)
+                clock.setattr("loopx.chat.store.utc_now", lambda: timestamp)
                 store.create_session(
                     goal_id=None, agent_id="codex", adapter_kind="codex_app_server",
                     upstream_thread_id=f"fixture-{session_id}", session_id=session_id,
@@ -2217,7 +2217,7 @@ def test_revocation_in_attached_host_drops_only_its_work_and_reports_unavailable
 
 def test_explicit_project_write_reaches_native_host_and_resume_without_goal_and_revokes_old_session(ordinary):  # noqa: F811
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     store, runtime, contexts, _, capture, fake, workspace = ordinary
     observations = {profile: {"transport_ref": profile, "provider_ref": provider * 24,
@@ -2445,7 +2445,7 @@ def test_read_only_bound_project_rejects_write_scoped_executor_before_session_cr
 
 def test_external_transport_preserves_native_request_identity_and_session(ordinary, monkeypatch):  # noqa: F811
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
     store, runtime, contexts, _, capture, fake, workspace = ordinary
     observation = {"transport_ref": "external-owner", "provider_ref": "c" * 24,

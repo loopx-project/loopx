@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import loopx.chat_server as chat_server
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 
 
 @pytest.fixture

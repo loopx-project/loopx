@@ -734,7 +734,7 @@ def test_antigravity_reconnect_grace_fails_once_grace_expires_on_persistent_canc
 
 
 def test_chat_store_reexports_preserve_caller_imports_and_mypy_contracts() -> None:
-    from loopx import chat_store
+    from loopx.chat import store as chat_store
     from loopx.control_plane.collaboration import source_chat_observation
 
     for symbol in (
@@ -764,7 +764,7 @@ def test_chat_store_reexports_preserve_caller_imports_and_mypy_contracts() -> No
     for caller in caller_paths:
         reexport_errors = [
             err for err in errors_by_file[caller]
-            if 'Module "loopx.chat_store" does not explicitly export attribute' in err
+            if 'Module "loopx.chat.store" does not explicitly export attribute' in err
         ]
         assert reexport_errors == [], f"{caller} hit implicit re-export error: {reexport_errors}"
     assert (

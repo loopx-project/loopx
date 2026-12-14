@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 import logging
 from pathlib import Path
 
-from ...chat_store import TERMINAL_TURN_STATES
+from ...chat.store import TERMINAL_TURN_STATES
 from ...file_lock import exclusive_file_lock
 from .conversation_binding_contracts import (
     BindingControllerProtocol,

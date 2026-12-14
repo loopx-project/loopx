@@ -1080,7 +1080,7 @@ def test_heartbeat_chain_routes_leave_unselected_capabilities_unloaded(
             "loopx.cli",
             "loopx.chat.manager",
             "loopx.chat.agent",
-            "loopx.chat_store",
+            "loopx.chat.store",
             "loopx.capabilities.issue_fix.pr_wait_reconcile",
             "loopx.capabilities.explore.result_log",
             "loopx.capabilities.progress_review.receipt",

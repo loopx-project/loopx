@@ -26,7 +26,7 @@ from loopx.chat.manager import (
     open_manager_session,
 )
 from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.extensions.lark.conversation_identity import identity_ref
 
 

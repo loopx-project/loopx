@@ -12,7 +12,7 @@ import pytest
 
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.control_plane.effect_runtime import EffectRuntimeStartupError
 from loopx.file_lock import LOCK_HOLDER_DEAD, lock_holder_liveness, try_exclusive_file_lock

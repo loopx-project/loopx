@@ -12,7 +12,7 @@ import pytest
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 
 
 @pytest.fixture

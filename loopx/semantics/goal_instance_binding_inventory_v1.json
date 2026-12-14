@@ -20,7 +20,7 @@
       "producer_sites": [
         "loopx/attached_session.py::bind_attached_agent_session",
         "loopx/attached_session.py::enqueue_attached_agent_turn",
-        "loopx/chat_store.py::ChatSessionStore.create_session",
+        "loopx/chat/store.py::ChatSessionStore.create_session",
         "loopx/control_plane/goals/chat_session_lifecycle.ts::decideChatSessionLifecycle"
       ],
       "consumer_sites": [

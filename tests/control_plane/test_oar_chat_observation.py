@@ -6,7 +6,7 @@ import threading
 from loopx import chat_server
 from loopx.chat.oar_chat_adapter import OarChatAdapter
 from loopx.chat.runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.hosts.oar_client import OarSessionClient
 
 

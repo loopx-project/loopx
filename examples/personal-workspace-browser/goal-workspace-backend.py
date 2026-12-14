@@ -11,7 +11,7 @@ from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.chat.actions import ChatActionService, goal_workspace_ref
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 
 

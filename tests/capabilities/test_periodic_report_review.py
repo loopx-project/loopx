@@ -261,7 +261,7 @@ def test_arbitrary_html_and_corrupt_or_foreign_material_fail_without_accepting(r
 
 
 def test_foreign_feedback_session_cannot_be_bound_to_report(review_goal):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     foreign = ChatSessionStore(review_goal["runtime_root"]).create_session(goal_id="research", agent_id="codex",
         managed_agent_id="peer", managed_workspace_path=str(review_goal["runtime_root"].parent),
         channel_id="agent.peer", adapter_kind="codex", upstream_thread_id="synthetic-peer")
@@ -271,7 +271,7 @@ def test_foreign_feedback_session_cannot_be_bound_to_report(review_goal):
 
 
 def test_original_chat_store_can_be_separate_from_goal_authority(review_goal):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     store = ChatSessionStore(review_goal["runtime_root"].parent / "separate-history")
     session = store.create_session(goal_id="research", goal_instance_id="review-instance", agent_id="codex",
         managed_agent_id="researcher", managed_workspace_path=str(review_goal["runtime_root"].parent),

@@ -139,7 +139,7 @@ class TurnDiscoveryCacheMixin:
         session_id: str,
         client_turn_id: str,
     ) -> dict[str, object] | None:
-        from ..chat_store import CHAT_TURN_SCHEMA_VERSION, _read_json
+        from .store import CHAT_TURN_SCHEMA_VERSION, _read_json
 
         hint_path = self._lookup_client_turn_hint(session_id, client_turn_id)
         if hint_path is None:
@@ -167,7 +167,7 @@ def turn_discovery_rows(
     read: Callable[[Path], dict[str, object]],
 ) -> Iterator[tuple[Path, dict[str, object], dict[str, object] | None]]:
     """Iterate cached terminal observations or freshly parsed Chat Turn rows."""
-    from ..chat_store import TERMINAL_TURN_STATES, _read_json
+    from .store import TERMINAL_TURN_STATES, _read_json
     from ..control_plane.collaboration.source_chat_observation import CHAT_TURN_SCHEMA_VERSION
 
     def terminal(path: Path, payload: Mapping[str, object]) -> dict[str, object] | None:
@@ -249,7 +249,7 @@ def turn_discovery_rows(
 
 
 def read_strict_turn_state(path: Path, *, session_id: str) -> dict[str, object]:
-    from ..chat_store import CHAT_TURN_SCHEMA_VERSION, TERMINAL_TURN_STATES
+    from .store import CHAT_TURN_SCHEMA_VERSION, TERMINAL_TURN_STATES
 
     try:
         payload: object = json.loads(path.read_text(encoding="utf-8"))

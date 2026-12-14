@@ -181,7 +181,7 @@ facts, not a qualification of every installed Host.
 
 | Boundary | Current behavior |
 | --- | --- |
-| Mode vocabulary | [`loopx/chat_store.py`](../../../loopx/chat_store.py) defines `managed_runtime` and `attached_host`, rejects any other value, and defaults a new session to `managed_runtime`. |
+| Mode vocabulary | [`loopx/chat/store.py`](../../../loopx/chat/store.py) defines `managed_runtime` and `attached_host`, rejects any other value, and defaults a new session to `managed_runtime`. |
 | Binding fields | Session creation accepts `session_mode`, `executor_endpoint_id`, `host_surface`, and `attached_capabilities`. An attached binding requires a non-empty `host_surface`; a managed Codex home cannot be attached. |
 | Capability keys | Attached capabilities are filtered to the closed set `live_steering`, `session_queue`, `claim_wait`, and `reply_readback`; unknown keys are dropped. |
 | Public projection | `public_session()` returns mode, executor endpoint, host surface, attached capabilities, and the manager-runtime readback. It does not return the host session id or message bodies, and attached capabilities are blanked for managed sessions. |
@@ -869,8 +869,8 @@ No other decision is approved. Recommendations in Section 13 remain proposals.
 
 | Evidence id | Claim | Baseline / environment | Artifact or command | Result | Privacy / validity boundary |
 | --- | --- | --- | --- | --- | --- |
-| E1 | The mode vocabulary is closed and attached bindings require a host surface | `6c3da75ca`, source audit | `loopx/chat_store.py` session creation and mode validation | pass (source) | Source inspection only; not a live host qualification |
-| E2 | The public session projection hides host session identity and blanks attached capabilities for managed sessions | `6c3da75ca`, source audit | `loopx/chat_store.py` public session projection | pass (source) | Does not prove absence of host ids in host-local logs |
+| E1 | The mode vocabulary is closed and attached bindings require a host surface | `6c3da75ca`, source audit | `loopx/chat/store.py` session creation and mode validation | pass (source) | Source inspection only; not a live host qualification |
+| E2 | The public session projection hides host session identity and blanks attached capabilities for managed sessions | `6c3da75ca`, source audit | `loopx/chat/store.py` public session projection | pass (source) | Does not prove absence of host ids in host-local logs |
 | E3 | The attached broker bounds claim waits and never starts a runtime | `6c3da75ca`, source audit | `loopx/attached_session.py` bind, claim, and complete | pass (source) | Bounds are reviewed as constants; no soak evidence |
 | E4 | Attached sessions never start a managed adapter and fail closed with typed errors | `6c3da75ca`, focused test | `tests/test_chat_codex_home.py::test_attached_session_uses_existing_host_not_managed_adapter`, `loopx/chat/runtime.py` | pass (focused test) | Covers the described fence, not every delivery path |
 | E5 | Bind, claim, and complete are reachable through the CLI | `6c3da75ca`, focused test | `tests/test_attached_session_cli.py`, `loopx/cli_commands/worker_bridge.py` | pass (focused test) | Synthetic host fixtures, not a real external host |

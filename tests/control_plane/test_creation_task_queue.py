@@ -383,7 +383,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from loopx.control_plane.collaboration.action_store import ChatActionStore
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.native_chat.creation_queue import consume_creation_request, resume_creation_requests
 store = ChatSessionStore(Path(sys.argv[1]), startup_maintenance=False)
 actions = ChatActionStore(Path(sys.argv[2]))

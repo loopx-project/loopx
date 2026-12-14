@@ -19,7 +19,7 @@ def conversation_check(acceptance_goal):
     """An admitted conversation tool over disposable, real File/SQLite owners."""
     from loopx.chat.loopx_mode import TOOL
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     project, document, cli, _ = acceptance_goal
     root, registry = project.parent / "runtime", project.parent / "registry.json"

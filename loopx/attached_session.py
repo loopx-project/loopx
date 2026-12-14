@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .chat import normalize_agent_response
-from .chat_store import (
+from .chat.store import (
     CHAT_SESSION_MODE_ATTACHED,
     CHAT_SESSION_MODE_MANAGED,
     ChatSessionStore,

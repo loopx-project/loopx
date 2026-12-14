@@ -1153,7 +1153,7 @@ def test_query_bounds_registry_loads_and_lifecycle_rpcs_across_many_entries(tmp_
 def test_query_preserves_unreadable_and_lifecycle_rejection_parity_in_batches(tmp_path, monkeypatch):
     from loopx.capabilities.manager_context import tracking
     from loopx.capabilities.manager_context.roundtrip import report
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane.collaboration import goal_instance_scope as gis
     from loopx.control_plane.collaboration.request_control_source import execute_request_control
 

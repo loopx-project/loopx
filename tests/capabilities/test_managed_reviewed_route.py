@@ -8,7 +8,7 @@ import pytest
 from loopx.capabilities.native_chat import managed_route as routes
 from loopx.capabilities.native_chat.managed_history import managed_history
 from loopx.capabilities.native_chat.managed_retry import choice_operation
-from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
+from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
 from test_managed_goal_continuation import _qualified_progress_execution
 
 

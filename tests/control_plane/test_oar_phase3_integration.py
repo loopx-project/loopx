@@ -943,7 +943,7 @@ def test_project_codex_chat_routes_its_bound_account_on_open_and_resume(tmp_path
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
     from loopx.capabilities.steward_memory.runtime import OPENVIKING_SCRUB_ENV_KEYS
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     workspace = tmp_path / "notes"
     workspace.mkdir()

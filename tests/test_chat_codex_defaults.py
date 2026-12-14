@@ -19,7 +19,7 @@ from loopx.capabilities.native_chat.machine_defaults import (
     normalize_codex_chat_defaults,
 )
 from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 
 
 def configure(root, **fields):

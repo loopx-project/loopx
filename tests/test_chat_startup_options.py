@@ -14,7 +14,7 @@ from loopx.chat_server import serve_chat
 from loopx.cli import build_parser
 from loopx.cli_commands import support_control
 from loopx.cli_commands.support_control_chat import chat_server_options
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx import dashboard_launcher, runtime_activation
 
 

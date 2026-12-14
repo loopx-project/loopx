@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from ...chat.runtime import ChatRuntimeAdapter
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
 
 from ...control_plane.goals.activation import goal_is_stopped
 from ...file_lock import exclusive_file_lock

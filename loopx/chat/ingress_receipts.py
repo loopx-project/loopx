@@ -17,7 +17,7 @@ def strict_ingress_receipt(
     ingress_id: str,
 ) -> dict[str, object] | None:
     """Absent is ``None``; any other unreadable receipt fails closed."""
-    from ..chat_store import CHAT_INGRESS_SCHEMA_VERSION
+    from .store import CHAT_INGRESS_SCHEMA_VERSION
     from ..control_plane.collaboration.source_chat_observation import _opaque_id
 
     # The receipt is stored under the normalized id, so a replay that repeats
@@ -72,7 +72,7 @@ def create_ingress_receipt(
 ) -> tuple[dict[str, object], bool]:
     """Reserve one idempotent external ingress before provider delivery."""
     from ..chat import require_matching_replay
-    from ..chat_store import (
+    from .store import (
         CHAT_INGRESS_SCHEMA_VERSION,
         _atomic_write_json,
         utc_now,
@@ -141,7 +141,7 @@ def update_ingress_receipt(
     **changes: object,
 ) -> dict[str, object]:
     """Update allowed fields on an existing Chat ingress receipt under its file lock."""
-    from ..chat_store import (
+    from .store import (
         CHAT_INGRESS_SCHEMA_VERSION,
         _atomic_write_json,
         utc_now,

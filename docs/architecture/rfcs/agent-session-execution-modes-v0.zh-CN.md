@@ -139,7 +139,7 @@ LoopX 启动，另一种已经属于其他宿主。当绑定没有说明自己�
 
 | 边界 | 当前行为 |
 | --- | --- |
-| 模式词表 | [`loopx/chat_store.py`](../../../loopx/chat_store.py) 定义 `managed_runtime` 与 `attached_host`，拒绝其他取值，且新会话默认 `managed_runtime`。 |
+| 模式词表 | [`loopx/chat/store.py`](../../../loopx/chat/store.py) 定义 `managed_runtime` 与 `attached_host`，拒绝其他取值，且新会话默认 `managed_runtime`。 |
 | 绑定字段 | 会话创建接受 `session_mode`、`executor_endpoint_id`、`host_surface`、`attached_capabilities`。挂接绑定要求非空 `host_surface`；托管 Codex home 不能被挂接。 |
 | 能力键 | 挂接能力被过滤到封闭集合 `live_steering`、`session_queue`、`claim_wait`、`reply_readback`；未知键被丢弃。 |
 | 公开投影 | `public_session()` 返回模式、执行器端点、宿主面、挂接能力与管家运行时回读。它不返回宿主会话 id 或消息体，且托管会话的挂接能力被置空。 |
@@ -685,8 +685,8 @@ M3 不得成为第二个模式事实来源。
 
 | 证据 id | 主张 | 基线 / 环境 | 产物或命令 | 结果 | 隐私 / 有效性边界 |
 |---|---|---|---|---|---|
-| E1 | 模式词表是封闭的，且挂接绑定要求宿主面 | `6c3da75ca`，源码审计 | `loopx/chat_store.py` 会话创建与模式校验 | pass（源码） | 仅源码检查；不是真实宿主资格认定 |
-| E2 | 公开会话投影隐藏宿主会话身份，并对托管会话置空挂接能力 | `6c3da75ca`，源码审计 | `loopx/chat_store.py` 公开会话投影 | pass（源码） | 不能证明宿主本地日志中不存在宿主 id |
+| E1 | 模式词表是封闭的，且挂接绑定要求宿主面 | `6c3da75ca`，源码审计 | `loopx/chat/store.py` 会话创建与模式校验 | pass（源码） | 仅源码检查；不是真实宿主资格认定 |
+| E2 | 公开会话投影隐藏宿主会话身份，并对托管会话置空挂接能力 | `6c3da75ca`，源码审计 | `loopx/chat/store.py` 公开会话投影 | pass（源码） | 不能证明宿主本地日志中不存在宿主 id |
 | E3 | 挂接 broker 有界等待 claim，且绝不启动运行时 | `6c3da75ca`，源码审计 | `loopx/attached_session.py` 的 bind、claim、complete | pass（源码） | 边界作为常量评审；无长稳证据 |
 | E4 | 挂接会话绝不启动托管适配器，并以类型化错误失败关闭 | `6c3da75ca`，聚焦测试 | `tests/test_chat_codex_home.py::test_attached_session_uses_existing_host_not_managed_adapter`、`loopx/chat/runtime.py` | pass（聚焦测试） | 覆盖所述围栏，不覆盖每条投递路径 |
 | E5 | bind、claim、complete 可通过 CLI 触达 | `6c3da75ca`，聚焦测试 | `tests/test_attached_session_cli.py`、`loopx/cli_commands/worker_bridge.py` | pass（聚焦测试） | 合成宿主夹具，不是真实外部宿主 |

@@ -34,7 +34,7 @@ from .proposal_freshness import (
     list_proposals_with_freshness,
     project_proposal_freshness,
 )
-from ..chat_store import ChatSessionStore, TERMINAL_TURN_STATES
+from .store import ChatSessionStore, TERMINAL_TURN_STATES
 from .todo_actions import ChatTodoActionMixin
 from .todo_creation import ChatTodoCreationMixin
 from .todo_source import resolve_chat_todo_source

@@ -64,7 +64,7 @@ def configured_local_report(steward, tmp_path, monkeypatch, provider="sqlite", s
 @pytest.mark.parametrize("lost_after_commit", [True])
 def test_review_ready_recovers_after_queue_failure_without_repeating_original_model(steward, tmp_path, monkeypatch, provider, lost_after_commit):
     from loopx.capabilities.periodic_report import review
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.chat.runtime import ChatRuntimeController
     from loopx.configure_goal import configure_goal
     session, reports, config, _ = configured_local_report(steward, tmp_path, monkeypatch, provider, review_required=True)
@@ -221,7 +221,7 @@ def test_local_report_restart_reads_back_unknown_publication_without_model_or_du
     steward, tmp_path, monkeypatch, provider, lost_after_commit, linked, request,
 ):
     from loopx.capabilities.periodic_report import incremental
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.chat.runtime import ChatRuntimeController
     from test_native_steward_turn_host import linked_goal_registry
     from tests.control_plane.test_quota_settlement_cli import _spend_run_count
@@ -1215,7 +1215,7 @@ def _setup_missed_report_failure(steward, tmp_path, monkeypatch, provider, local
 
 def _restart_steward_runtime(store, runtime):
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     runtime.close()
     restarted = ChatRuntimeController(

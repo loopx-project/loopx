@@ -8,7 +8,7 @@ from loopx.capabilities.manager_context.execution import handoff_response
 from loopx.capabilities.manager_context.inspection import ManagerInspection, TOOL_NAME
 from loopx.capabilities.manager_context import POLICY_SCHEMA, _root, _write, acknowledge, register_ingress
 from loopx.capabilities.manager_context.roundtrip import drain, report, project_chat_session_snapshot
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.collaboration.peers import read_inbox
 
 

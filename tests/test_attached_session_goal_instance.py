@@ -21,7 +21,7 @@ from loopx.chat.runtime import (
     ChatRuntimeController,
     CodexAppServerAdapter,
 )
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.goals.source_session_recreation import (
     RecreateGoalRequest,
     recreate_goal_instance,

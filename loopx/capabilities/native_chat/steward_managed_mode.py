@@ -14,7 +14,7 @@ import re
 from typing import Any
 
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from ...chat_store import _atomic_write_json, public_chat_turn
+from ...chat.store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
 from ...file_lock import exclusive_file_lock
 from .managed_worktree import observed_worktree

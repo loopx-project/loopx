@@ -4,7 +4,7 @@ from functools import partial
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from ...chat_store import CHAT_STORE_SCHEMA_VERSION, public_chat_turn
+from ...chat.store import CHAT_STORE_SCHEMA_VERSION, public_chat_turn
 from ...status_server import is_loopback_host
 from .queued_admission import unbound_input_source_denial
 

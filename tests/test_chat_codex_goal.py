@@ -12,7 +12,7 @@ from loopx.chat.codex_goal import (
     validate_goal_chat,
 )
 from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 
 
 class Host:

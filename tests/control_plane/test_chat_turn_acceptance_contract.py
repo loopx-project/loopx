@@ -8,7 +8,7 @@ from pathlib import Path
 from types import MappingProxyType
 import pytest
 
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane import chat_turn_acceptance as cta
 
 

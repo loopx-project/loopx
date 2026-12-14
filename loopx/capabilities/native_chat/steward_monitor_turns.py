@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from typing import Literal, NoReturn, Protocol, overload
 
-from ...chat_store import ChatSessionStore, _atomic_write_json
+from ...chat.store import ChatSessionStore, _atomic_write_json
 from ...control_plane.runtime.time import timestamp_age_at_least
 from ...control_plane.turn_driver.transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION
 from .steward_followup_reconcile import (
@@ -343,7 +343,7 @@ def ensure_steward_background_session(
     binding_id: str,
     parent_session: Mapping[str, object],
 ) -> dict[str, object]:
-    from ...chat_store import utc_now
+    from ...chat.store import utc_now
 
     saved = parent_session.get("steward_context")
     if not isinstance(saved, Mapping):

@@ -470,7 +470,7 @@ def test_the_owner_channel_projects_an_admitted_preview_onto_the_action_surface(
     from loopx.capabilities.manager_context.team_plan import (
         offer_team_plan_confirmation,
     )
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     store = ChatSessionStore(tmp_path / "runtime")
     preview = {"goal_id": "authorized-goal", "lanes": [{"lane_id": "lane-alpha"}]}

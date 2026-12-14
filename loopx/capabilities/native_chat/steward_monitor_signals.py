@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 from typing import Protocol, cast
 
-from ...chat_store import _atomic_write_json
+from ...chat.store import _atomic_write_json
 from ...control_plane.runtime.time import now_utc
 from ..issue_fix.github_public import _REPO_PATTERN
 from .steward_commands import NativeStewardCommandError, native_command

@@ -11,7 +11,7 @@ from loopx.chat import providers
 from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.providers import DirectModelAdapter, direct_model_from_environment
 from loopx.chat.runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 
 
 PROVIDERS = (

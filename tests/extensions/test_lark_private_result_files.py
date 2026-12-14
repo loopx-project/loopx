@@ -88,7 +88,7 @@ def test_remapped_message_resource_recovers_without_upload_or_send(file_return):
     assert reply_status(sender.root, route)[0]["status"] == "verification_required"
     state["download_available"] = True
     # Reload the real store; recovery must use the saved message's resource key.
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from datetime import datetime, timedelta, timezone
     recovered = ChatSessionStore(transport.core.controller.store.root.parent)
     drain(sender.root, sender.server.registry_path, recovered, sender,

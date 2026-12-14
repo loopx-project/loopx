@@ -46,7 +46,7 @@ from loopx.chat.manager import (
 )
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.turn_driver import host_binding
 from loopx.extensions.lark.cli_resolution import LarkCliResolution
 

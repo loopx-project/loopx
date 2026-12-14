@@ -156,7 +156,7 @@ def _route(root, row, *, scope=None):
             raise ValueError("exact context return route unavailable")
         # Legacy opt-in only when the receiver actually publishes a reply. Recover
         # exact trusted Chat receipts, never infer a destination from Goal alone.
-        from ...chat_store import ChatSessionStore
+        from ...chat.store import ChatSessionStore
 
         store = ChatSessionStore(root)
         matches = []
@@ -524,7 +524,7 @@ def project_chat_session_snapshot(root, store, session_id, *, registry,
         snapshot["report_message_id"] = report_message_id
         snapshot["active_turn"] = None
     elif turn is not None:
-        from ...chat_store import TERMINAL_TURN_STATES
+        from ...chat.store import TERMINAL_TURN_STATES
 
         status = turn["status"]
         snapshot["selected_turn"] = {"turn_id": turn_id, "status": status, "terminal": status in TERMINAL_TURN_STATES}

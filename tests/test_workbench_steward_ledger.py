@@ -306,7 +306,7 @@ def test_steward_local_session_tools_and_instructions_follow_core_session_scope(
         manager_workspace,
     )
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane.collaboration import conversation_scope
 
     runtime_root = tmp_path / "runtime"

@@ -7,7 +7,7 @@ import pytest
 from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.status_api import ChatStatusRequestMixin
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

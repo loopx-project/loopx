@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ...chat_store import CHAT_SESSION_MODE_ATTACHED, TERMINAL_TURN_STATES
+from ...chat.store import CHAT_SESSION_MODE_ATTACHED, TERMINAL_TURN_STATES
 from ...chat.codex_goal import UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE
 
 

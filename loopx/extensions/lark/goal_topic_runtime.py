@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, overload
 
 from ...chat.manager import MANAGER_AGENT_OBJECTIVE
-from ...chat_store import attached_live_steering_unavailable
+from ...chat.store import attached_live_steering_unavailable
 from ...control_plane.collaboration import conversation_reply_context
 from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...file_lock import exclusive_file_lock

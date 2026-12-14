@@ -8,7 +8,7 @@ import pytest
 from test_native_steward_private import steward, finish  # noqa: F401
 
 from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
-from loopx.chat_store import _atomic_write_json, _read_json
+from loopx.chat.store import _atomic_write_json, _read_json
 from loopx.extensions.lark.conversation_identity import identity_ref
 from loopx.extensions.lark.private_conversations import LarkPrivateConversations
 from loopx.extensions.lark.private_progress import legacy_recovery_repairs

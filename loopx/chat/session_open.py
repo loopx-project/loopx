@@ -64,7 +64,7 @@ from .manager import (
     steward_machine_defaults,
 )
 from .providers import ClaudeCodeAdapter, direct_model_from_environment
-from ..chat_store import (
+from .store import (
     CHAT_SESSION_MODE_ATTACHED,
     TERMINAL_TURN_STATES,
     _opaque_id,
@@ -82,7 +82,7 @@ if TYPE_CHECKING:
     from ..attached_session import ManagedSessionGoalCommit
     from ..control_plane.collaboration.action_store import ChatActionStore
     from .runtime import AttachmentPayload, ChatRuntimeAdapter, ChatRuntimeController, _TurnEventBuffer
-    from ..chat_store import ChatSessionStore
+    from .store import ChatSessionStore
 
 # The executor a Goal-scoped session runs on when the caller makes no explicit
 # pick. The steward channel does not use this: it resolves its own default.
@@ -187,7 +187,7 @@ def read_exact_original_session(
 ) -> dict[str, Any] | None:
     """Read one exact opening under the caller's existing Session opening lock."""
     from ..capabilities.native_chat.steward_managed_mode import require_managed_agent_session
-    from ..chat_store import CHAT_SESSION_MODE_MANAGED, RESUMABLE_SESSION_STATES
+    from .store import CHAT_SESSION_MODE_MANAGED, RESUMABLE_SESSION_STATES
     from ..control_plane.collaboration import conversation_scope
 
     require_regular_session_paths(controller.store, session_id)

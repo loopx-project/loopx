@@ -950,7 +950,7 @@ def test_manager_runtime_installs_tool_and_records_real_subprocess_read(
     monkeypatch, tmp_path, read_view
 ):
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     import loopx.chat.manager_context as context
 
     (tmp_path / "registry.json").write_text(json.dumps({"goals": [

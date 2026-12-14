@@ -75,7 +75,9 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert "loopx/chat/runtime.py" in workspace_zip.namelist()
         assert "loopx/chat/runtime.py" not in core_zip.namelist()
         assert "loopx/chat_runtime.py" not in set(core_zip.namelist()) | set(workspace_zip.namelist())
-        assert "loopx/chat_store.py" not in core_zip.namelist()
+        assert "loopx/chat/store.py" in workspace_zip.namelist()
+        assert "loopx/chat/store.py" not in core_zip.namelist()
+        assert "loopx/chat_store.py" not in set(core_zip.namelist()) | set(workspace_zip.namelist())
         receipt_store = "loopx/control_plane/collaboration/action_store.py"
         assert receipt_store in core_zip.namelist()
         assert receipt_store not in workspace_zip.namelist()
@@ -136,7 +138,7 @@ from loopx.entrypoint import main
 
 assert main(json.loads(sys.argv[1])) == 0
 assert "loopx.capabilities.manager_context" not in sys.modules
-assert "loopx.chat_store" not in sys.modules
+assert "loopx.chat.store" not in sys.modules
 '''
     for agent in (AGENT, source):
         arguments = [*route, "quota", "should-run", "--goal-id", GOAL, "--agent-id", agent, "--dry-run"]
@@ -192,7 +194,7 @@ def test_core_forwards_source_backed_peer_context_without_workspace(core_python,
     before = source_records()
     assert not _python_json(core_python, tmp_path, """
 import importlib.util, json
-print(json.dumps(importlib.util.find_spec("loopx.chat_store") is not None))
+print(json.dumps(importlib.util.find_spec("loopx.chat") is not None and importlib.util.find_spec("loopx.chat.store") is not None))
 """)
     assert inbox("read", "agent-a")["items"][0]["request_id"] == receipt["request_id"]
     # The third agent is registered to the same Goal but outside the original audience grant.
@@ -287,7 +289,7 @@ def test_workspace_attached_session_broker_uses_core_entrypoint(core_python, tas
 import json
 from pathlib import Path
 from loopx.attached_session import enqueue_attached_agent_turn
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 assert importlib.util.find_spec("loopx.cli") is None
 turn, created = enqueue_attached_agent_turn(
     store=ChatSessionStore(Path({str(runtime)!r})), registry_path=Path({str(registry)!r}),
@@ -320,7 +322,7 @@ print(json.dumps(turn["turn_id"]))
     assert [session["session_id"] for session in sessions["sessions"]] == [session_id]
     status = _python_json(core_python, workspace, f"""import json
 from pathlib import Path
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 turn = ChatSessionStore(Path({str(runtime)!r})).load_turn({session_id!r}, {queued!r})
 print(json.dumps(turn["status"]))
 """)
@@ -381,12 +383,12 @@ with contextlib.redirect_stdout(io.StringIO()):
     assert main(["commands", "--format", "json"]) == 0
 assert "loopx.chat" not in sys.modules
 assert "loopx.chat_server" not in sys.modules
-assert "loopx.chat_store" not in sys.modules
+assert "loopx.chat.store" not in sys.modules
 assert "loopx.dashboard_launcher" not in sys.modules
 analysis = "loopx/capabilities/benchmark_toolkit/trajectory_assessment_store.py"
 print(json.dumps({
     "module": str(Path(owner.locate_file("loopx/dashboard_launcher.py"))),
-    "chat_store": str(Path(owner.locate_file("loopx/chat_store.py"))),
+    "chat_store": str(Path(owner.locate_file("loopx/chat/store.py"))),
     "record": str(next(item.locate() for item in owner.files if item.name == "RECORD")),
     "loopx_mode": str(Path(owner.locate_file("loopx/chat/loopx_mode.py"))),
     "bundle_manifest": str(Path(owner.locate_file("loopx/web/chat/bundle-manifest.json"))),
@@ -401,6 +403,7 @@ print(json.dumps({
             b"loopx/chat/agent.py,",
             b"loopx/chat/manager.py,",
             b"loopx/chat/runtime.py,",
+            b"loopx/chat/store.py,",
         ):
             reduced = b"".join(row for row in original_record.splitlines(keepends=True)
                                if not row.startswith(resource))

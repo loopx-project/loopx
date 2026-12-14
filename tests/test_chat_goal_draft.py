@@ -3,7 +3,7 @@ from copy import deepcopy
 import pytest
 
 from loopx.chat import normalize_agent_response
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 
 
 DRAFT = {

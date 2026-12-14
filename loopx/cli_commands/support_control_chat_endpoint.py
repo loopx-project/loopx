@@ -79,7 +79,7 @@ def handle_chat_endpoint_command(
                 load_effective_steward_executor_defaults,
             )
             from ..chat.manager import manager_channel_binding, manager_channel_session
-            from ..chat_store import ChatSessionStore
+            from ..chat.store import ChatSessionStore
             from ..control_plane.operator_provider import (
                 operator_credential_source,
                 operator_provider_environ,

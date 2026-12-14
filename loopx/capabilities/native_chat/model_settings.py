@@ -53,7 +53,7 @@ def session_model_settings_supported(session: dict[str, Any]) -> bool:
     """
     from ...chat.coordination import PROJECT_CONTEXT_VERSION
     from ...chat.manager import is_manager_channel
-    from ...chat_store import CHAT_SESSION_MODE_MANAGED
+    from ...chat.store import CHAT_SESSION_MODE_MANAGED
 
     return bool(
         session.get("agent_id") == "codex"

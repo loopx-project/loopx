@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import re
 
-from ...chat_store import _atomic_write_json
+from ...chat.store import _atomic_write_json
 from ...control_plane.effect_runtime import effect_runtime_result
 from ...file_lock import exclusive_file_lock
 

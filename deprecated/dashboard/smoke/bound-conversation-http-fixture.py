@@ -105,7 +105,7 @@ class SyntheticPrivateSource:
         if "--reply-context" in sys.argv:
             from loopx.control_plane.collaboration import conversation_reply_context
             from loopx.extensions.lark.conversation_identity import identity_ref
-            from loopx.chat_store import _atomic_write_json
+            from loopx.chat.store import _atomic_write_json
             event = self.reply_event()
             parent = "\n\n".join([
                 "原要求：保留已有结果和失败记录。Original requirement: retain results and failed attempts.",

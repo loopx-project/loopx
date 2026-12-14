@@ -119,7 +119,7 @@ def _apply_queued_input_message_patch(
     lock_fn: LockFileFn,
     allow_missing_transcript: bool = False,
 ) -> None:
-    from ..chat_store import _read_jsonl
+    from .store import _read_jsonl
     from ..file_lock import write_bytes_atomic
 
     with lock_fn(messages_path, agent_id="loopx-chat", operation="update_queued_input"):
@@ -166,7 +166,7 @@ def mutate_queued_input(
     lock_fn: LockFileFn,
 ) -> dict[str, object]:
     """Execute the TS owner's recoverable input plan under the consumer fences."""
-    from ..chat_store import _atomic_write_json, utc_now
+    from .store import _atomic_write_json, utc_now
     from ..control_plane.chat_turn_acceptance import plan_queued_chat_mutation
 
     with host.queue_steering_lock(session_id, turn_id):
@@ -251,7 +251,7 @@ def write_queue_steering(
     plan: Mapping[str, object],
 ) -> dict[str, object]:
     """Persist the typed plan while the caller holds both queue fences."""
-    from ..chat_store import _atomic_write_json, utc_now
+    from .store import _atomic_write_json, utc_now
 
     if plan["action"] not in {"dispatch", "complete", "release"}:
         return turn
@@ -319,7 +319,7 @@ def complete_recovered_terminalization(
     finish only its missing writes under the caller's execution fence (or
     under the Turn write lock for pre-execution queued-attachment quarantine).
     """
-    from ..chat_store import CHAT_SESSION_MODE_MANAGED, utc_now
+    from .store import CHAT_SESSION_MODE_MANAGED, utc_now
 
     if session is None or turn is None or turn.get("status") != "failed":
         return
@@ -431,7 +431,7 @@ def create_queued_turn(
     source revalidation and Stop remain independent bounds.
     """
     from ..chat import require_matching_replay
-    from ..chat_store import CHAT_TURN_SCHEMA_VERSION, _atomic_write_json, utc_now
+    from .store import CHAT_TURN_SCHEMA_VERSION, _atomic_write_json, utc_now
     from ..control_plane.chat_turn_acceptance import queued_chat_turn_ids
     from ..control_plane.collaboration.source_chat_observation import (
         _opaque_id,
@@ -579,7 +579,7 @@ def recover_queued_turn_input(
     Recovery uses the saved request, never a retry's replacement text.
     """
     from ..chat import require_matching_message_replay
-    from ..chat_store import _read_jsonl
+    from .store import _read_jsonl
 
     if "_acceptance" in turn:
         raise ValueError("managed Turn acceptance must finish before queue dispatch")
@@ -640,7 +640,7 @@ def fail_unrecoverable_queued_turn(
     lock_fn: LockFileFn,
 ) -> dict[str, object] | None:
     """Quarantine one unrecoverable queued Turn while preserving its raw payload."""
-    from ..chat_store import _atomic_write_json, utc_now
+    from .store import _atomic_write_json, utc_now
 
     path = host._turn_path(session_id, turn_id)
     with lock_fn(path, agent_id="loopx-chat", operation="fail_unrecoverable_queued_chat_turn"):

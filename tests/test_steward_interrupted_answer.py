@@ -683,7 +683,7 @@ def test_user_visible_cleared_native_error_keeps_failure(tmp_path, language_serv
 
 def test_settled_native_error_releases_core_for_independent_input(tmp_path, language_server):
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     store = ChatSessionStore(tmp_path / "runtime")
     controller = ChatRuntimeController(store=store, codex_bin="unused-codex")

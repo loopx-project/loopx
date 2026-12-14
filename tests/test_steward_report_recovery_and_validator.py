@@ -2551,7 +2551,7 @@ def test_followup_rearm_fails_closed_on_transient_goal_route_failure_with_separa
     )
     from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
     from loopx.capabilities.native_chat.steward_turn import native_steward_client_id
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane.effect_program import SettlementIdentity
 
     goal_id = "steward-agent-splitroute0000000000000000"

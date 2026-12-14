@@ -19,7 +19,7 @@ from loopx.chat.manager import (
 )
 from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.machine_configuration.builtins import (
     build_builtin_machine_configuration_registry,
 )

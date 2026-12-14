@@ -6,10 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
-import loopx.chat_store as chat_store
+import loopx.chat.store as chat_store
 from loopx.chat.loopx_mode import TOOL
 from loopx.chat.runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from test_chat_project_coordination import project  # noqa: F401
 

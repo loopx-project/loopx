@@ -520,7 +520,7 @@ def _directory_fixture(tmp_path, registered, state_text: str, provider: str = "s
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_cli_directory_preserves_live_claim_evidence(tmp_path, provider) -> None:
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     state = (
         "# Goal\n\n## Agent Todo\n\n- [ ] [P0] Check delivery.\n"
@@ -929,7 +929,7 @@ def test_collect_agent_execution_facts_filters_by_goal_before_capping_unrelated_
 
 @pytest.mark.parametrize("status", ["queued", "running"])
 def test_only_work_in_the_claim_goal_clears_a_stale_hint(tmp_path, status) -> None:
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane.agents.execution_facts import collect_agent_execution_facts
 
     store = ChatSessionStore(tmp_path)

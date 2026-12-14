@@ -11,7 +11,7 @@ import pytest
 
 from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 
 
 class Adapter:
@@ -58,7 +58,7 @@ def test_chat_lists_and_resumes_sessions_by_scoped_update_time(tmp_path, monkeyp
 
     def add(session_id, stamp, **scope_override):
         with monkeypatch.context() as clock:
-            clock.setattr("loopx.chat_store.utc_now", lambda: stamp)
+            clock.setattr("loopx.chat.store.utc_now", lambda: stamp)
             return store.create_session(
                 **{**scope, **scope_override}, session_id=session_id,
                 upstream_thread_id="fixture-thread", adapter_kind="codex_app_server",
@@ -70,7 +70,7 @@ def test_chat_lists_and_resumes_sessions_by_scoped_update_time(tmp_path, monkeyp
     later = add("session-later", "2026-02-03T10:00:00.000001Z")
     closed = add("session-closed", "2026-02-03T13:00:00Z")
     with monkeypatch.context() as clock:
-        clock.setattr("loopx.chat_store.utc_now", lambda: "2026-02-03T13:00:00Z")
+        clock.setattr("loopx.chat.store.utc_now", lambda: "2026-02-03T13:00:00Z")
         store.update_session(closed["session_id"], status="closed")
     add("other-goal", "2026-02-03T23:00:00Z", goal_id="other")
     add("other-agent", "2026-02-03T23:00:00Z", agent_id="other")

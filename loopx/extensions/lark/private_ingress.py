@@ -19,7 +19,7 @@ from typing import Any, cast
 
 from ...capabilities.native_chat.file_discovery import FileChatDiscovery
 from ...file_lock import try_exclusive_file_lock
-from ...chat_store import _read_json
+from ...chat.store import _read_json
 from .conversation_identity import identity_ref
 from .private_topic_lanes import expected_private_source
 from .goal_channel_transport import call, json_payload, lark_args

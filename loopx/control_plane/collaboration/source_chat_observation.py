@@ -13,7 +13,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
 
 
 CHAT_SESSION_SCHEMA_VERSION = "loopx_chat_session_state_v1"
@@ -57,7 +57,7 @@ def _source_session_dir(coordination_root: Path, route: dict[str, Any]) -> Path:
 
 def original_return_message_anchor(coordination_root: Path, route: dict[str, Any]) -> str | None:
     """Observe a committed source message before first exposing the request."""
-    from ...chat_store import CHAT_MESSAGE_SCHEMA_VERSION, _read_jsonl
+    from ...chat.store import CHAT_MESSAGE_SCHEMA_VERSION, _read_jsonl
 
     turn_id = _opaque_id(route["turn_id"], field="turn_id")
     journal = _source_session_dir(coordination_root, route) / "messages.jsonl"

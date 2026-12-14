@@ -19,7 +19,7 @@ def queue_input_body(action="edit", revision=0, operation="input-1", message="Co
 def test_http_replay_read_failure_preserves_one_dispatch(ordinary, monkeypatch, delivery, warm):  # noqa: F811
     import errno
     from loopx.chat import ingress_discovery
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     store, runtime, contexts, request, capture, *_ = ordinary
     sid = request("/api/chat/sessions", {"context_kind": "project",
@@ -111,8 +111,8 @@ def test_edit_cancel_and_admission_retries_keep_exact_input_history_and_active_t
 
 
 def test_partial_edit_is_reserved_and_recovers_the_same_operation_after_reopening(ordinary, monkeypatch):  # noqa: F811
-    import loopx.chat_store as store_io
-    from loopx.chat_store import ChatSessionStore
+    import loopx.chat.store as store_io
+    from loopx.chat.store import ChatSessionStore
     store, runtime, contexts, request, capture, *_ = ordinary
     sid, active, queued, _ = held_queue(ordinary)
     path = f"/api/chat/sessions/{sid}/queue/{queued}/input"
@@ -142,7 +142,7 @@ def test_partial_edit_is_reserved_and_recovers_the_same_operation_after_reopenin
 def test_input_change_and_queue_claim_have_both_serial_orders(ordinary, monkeypatch, action):  # noqa: F811
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    import loopx.chat_store as store_io
+    import loopx.chat.store as store_io
     store, runtime, contexts, request, capture, *_ = ordinary
     monkeypatch.setattr(runtime, "resume_session_queue", lambda **_: None)
     sid, active, queued, _ = held_queue(ordinary)
@@ -398,7 +398,7 @@ def test_unknown_native_delivery_stays_reserved_across_reload_retry_and_queue_cl
     assert request(f"/api/chat/sessions/{sid}/turns", {
         "message": "No capacity escape", "client_turn_id": "over-capacity", "delivery": "queue"})[0] == 429
     # A fresh store instance sees the same durable pending input and reservation.
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     fresh = ChatSessionStore(store.root.parent)
     assert fresh.queued_turns(sid) == []
     held = fresh.queued_turns(sid, include_reserved=True)

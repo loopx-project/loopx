@@ -151,7 +151,7 @@ def test_close_does_not_wait_for_real_queue_file_read(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     store = ChatSessionStore(tmp_path)
     session = store.create_session(
@@ -235,7 +235,7 @@ def test_queue_worker_admission_is_io_free_and_close_fences_late_session_read(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     store = ChatSessionStore(tmp_path)
     session = store.create_session(

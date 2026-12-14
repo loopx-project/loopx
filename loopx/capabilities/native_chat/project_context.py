@@ -16,7 +16,7 @@ from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtim
 from ...presentation.answer_instruction import conversation_answer_instruction
 
 if TYPE_CHECKING:
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
 
 
 PROJECT_CONVERSATION_OBJECTIVE = (

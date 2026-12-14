@@ -42,7 +42,7 @@ from loopx.chat.manager import (  # noqa: E402
     steward_machine_defaults,
 )
 from loopx.chat.runtime import ChatRuntimeController  # noqa: E402
-from loopx.chat_store import ChatSessionStore  # noqa: E402
+from loopx.chat.store import ChatSessionStore  # noqa: E402
 from loopx.control_plane.turn_driver import host_binding  # noqa: E402
 
 

@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-from loopx import chat_store
+from loopx.chat import store as chat_store
 from loopx.capabilities.native_chat import (
     conversation_binding_agents,
     conversation_binding_contracts,
@@ -50,7 +50,7 @@ from loopx.capabilities.native_chat.original_conversation_execution import (
 from loopx.capabilities.native_chat.original_conversation_views import (
     original_management_view_flow,
 )
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.collaboration import inbox
 from loopx.control_plane.collaboration.goal_instance_scope import CollaborationGoalScope
 

@@ -37,7 +37,7 @@ from .manager import (
     open_manager_session,
     steward_machine_defaults,
 )
-from ..chat_store import RESUMABLE_SESSION_STATES, attached_live_steering_unavailable
+from .store import RESUMABLE_SESSION_STATES, attached_live_steering_unavailable
 from ..extensions.lark.goal_channel_contracts import binding_for_goal, goal_from_registry
 from ..extensions.lark.goal_channel_targets import goal_channel_target_for_name
 from ..history import load_registry

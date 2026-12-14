@@ -229,7 +229,7 @@ def test_persisted_codex_session_keeps_consistent_model_in_capabilities_under_ag
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     import loopx.chat.manager as chat_manager
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     caps = [
         {"agent_id": "codex", "available": True},

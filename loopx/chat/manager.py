@@ -52,7 +52,7 @@ from . import (
     WORK_RESULT_VERIFICATION_INSTRUCTION,
 )
 from ..hosts.errors import CodexChatAgentError
-from ..chat_store import (
+from .store import (
     CHAT_SESSION_MODES,
     RESUMABLE_SESSION_STATES,
 )

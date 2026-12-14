@@ -644,7 +644,7 @@ def test_steward_dsh_deadline_persists_timed_out_without_committing_partial_answ
     tmp_path: Path, turn_behavior: str, acknowledge_cancel: bool,
 ) -> None:
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     binary = _write_fake_oar_dsh_binary(
         tmp_path / "dsh", turn_behavior=turn_behavior, acknowledge_cancel=acknowledge_cancel,

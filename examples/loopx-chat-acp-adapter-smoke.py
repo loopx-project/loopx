@@ -18,7 +18,7 @@ from loopx.chat.acp import ACPStdioAdapter  # noqa: E402
 from loopx.chat.agent import CodexChatAgentError  # noqa: E402
 from loopx.chat.endpoints import AgentEndpointRegistry  # noqa: E402
 from loopx.chat.runtime import ChatRuntimeController  # noqa: E402
-from loopx.chat_store import ChatSessionStore  # noqa: E402
+from loopx.chat.store import ChatSessionStore  # noqa: E402
 from loopx.hosts.kiro_cli import KIRO_CLI_CHAT_AGENT_ID  # noqa: E402
 
 

@@ -429,7 +429,7 @@ def test_existing_busy_pause_reenters_new_readonly_preflight(native, tmp_path):
 
 @pytest.mark.parametrize("status", ["queued", "starting", "running", "completing", "interrupting", "invalid"])
 def test_native_restart_uses_real_accepted_work_fence_before_app_quit(native, monkeypatch, tmp_path, status):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     host_module = importlib.import_module("loopx_codex_provider_routing.native_host")
     # Model the macOS client on every POSIX test host, as client_host does.
     monkeypatch.setattr(host_module.sys, "platform", "darwin")

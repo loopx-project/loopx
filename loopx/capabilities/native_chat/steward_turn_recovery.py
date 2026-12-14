@@ -77,7 +77,7 @@ def monitor_restart_basis(
     recovery = as_optional_dict(request.get("monitor_restart_recovery"))
     if recovery is None:
         return {}
-    from ...chat_store import _read_jsonl
+    from ...chat.store import _read_jsonl
     from ...control_plane.quota.monitor_poll import _monitor_poll_effect_id, _monitor_poll_receipt_path
     from .steward_commands import native_command
     from .steward_monitor import TARGET

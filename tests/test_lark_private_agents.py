@@ -10,7 +10,7 @@ from test_attached_session_broker import _registry, GOAL_ID, AGENT_ID, HOST_SURF
 
 from loopx.attached_session import bind_attached_agent_session, claim_attached_agent_turn, complete_attached_agent_turn
 from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
-from loopx.chat_store import _read_json
+from loopx.chat.store import _read_json
 from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.extensions.lark.private_conversation_api import PrivateConversationRequestMixin
 from loopx.presentation.renderers.conversation_status_markdown import (

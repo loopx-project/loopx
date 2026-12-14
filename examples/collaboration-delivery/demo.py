@@ -14,7 +14,7 @@ import sys
 from loopx.capabilities.manager_context import deliver, pending
 from loopx.control_plane.collaboration.peers import returns
 from loopx.capabilities.manager_context.roundtrip import drain
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.coordination.goal_storage_initialization import (
     initialize_goal_storage_target,
 )

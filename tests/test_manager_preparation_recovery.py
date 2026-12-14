@@ -6,7 +6,7 @@ import pytest
 
 from test_antigravity_steward_adapter import language_server  # noqa: F401
 from test_native_steward_private import steward, finish  # noqa: F401
-from loopx.chat_store import _read_json
+from loopx.chat.store import _read_json
 from loopx.chat.manager_context import unavailable_manager_context
 
 

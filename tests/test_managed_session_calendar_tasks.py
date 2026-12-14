@@ -455,7 +455,7 @@ def _resume_calendar_process(request):
     """A fresh OS process opens only the supplied disposable physical store."""
     import os
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
     import loopx.capabilities.native_chat.session_calendar_tasks as calendar
 
@@ -558,7 +558,7 @@ def test_calendar_physical_state_survives_independent_processes(steward, tmp_pat
 def test_calendar_completion_requires_complete_unambiguous_original_return(
         steward, tmp_path, monkeypatch, provider, fault):
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     session, actor, _, capture, workspace, config = setup_task(steward, tmp_path, monkeypatch, provider)
     point = fixed_clock(monkeypatch)

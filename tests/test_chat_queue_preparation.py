@@ -17,7 +17,7 @@ from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.coordination import PROJECT_CONTEXT_VERSION
 from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.extensions.lark.goal_topic_runtime import (
     LarkGoalTopicTurnFailed, answer_lark_goal_topic,
 )
@@ -176,7 +176,7 @@ def test_queue_replay_leaves_prepared_managed_input_with_its_owner(tmp_path, mon
 
 def test_queue_claim_cannot_dispatch_prepared_managed_acceptance(tmp_path, monkeypatch):
     """A crash before activation still requires the original acceptance owner."""
-    import loopx.chat_store as chat_store
+    import loopx.chat.store as chat_store
 
     store, sid, _ = session_runtime(tmp_path)
     write = chat_store._atomic_write_json
@@ -352,7 +352,7 @@ def test_queue_claim_cannot_overtake_input_publication(tmp_path, monkeypatch):
             # A second process has no shared Python locks or event cache.
             script = '''import json,sys
 from pathlib import Path
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 store=ChatSessionStore(Path(sys.argv[1])); sid=sys.argv[2]
 print("claiming",flush=True)
 turn=store.claim_next_queued_turn(sid,host_claim_id="original-host")

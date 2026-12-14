@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 from ...capabilities.manager_context import authority
 from ...capabilities.manager_context.roundtrip import ReturnResolutionBlocked, ReturnTransportUnavailable
-from ...chat_store import _atomic_write_json
+from ...chat.store import _atomic_write_json
 from ...file_lock import exclusive_file_lock
 from .conversation_identity import identity_ref
 from .event_inbox import _load_processed, load_lark_event_inbox_config
@@ -36,7 +36,7 @@ SnapshotProvider = Callable[[], PayloadView]
 
 if TYPE_CHECKING:
     from ...capabilities.manager_context.roundtrip import ReturnService
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
 
     class _ControllerProtocol(Protocol):
         store: ChatSessionStore

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from loopx.chat_store import ChatSessionStore, _atomic_write_json
+from loopx.chat.store import ChatSessionStore, _atomic_write_json
 from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
 from loopx.capabilities.native_chat.file_discovery import FileChatDiscovery
 from loopx.extensions.lark.private_delivery_discovery import PrivateDeliveryDiscovery
@@ -366,7 +366,7 @@ def test_create_queued_turn_single_pass_and_closed_replay(original_store, monkey
 
 
 def test_messages_reuses_paged_cache_and_preserves_strict_semantics(original_store, monkeypatch):
-    import loopx.chat_store as chat_store_mod
+    import loopx.chat.store as chat_store_mod
 
     store, sid = original_store
     m1 = store.append_message(sid, role="user", text="Hello", turn_id="t1")

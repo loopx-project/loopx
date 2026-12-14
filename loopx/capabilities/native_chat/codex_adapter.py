@@ -181,7 +181,7 @@ def _history_digest(value: object, *, compact: bool = False) -> str:
 def validate_native_working_update(payload: JsonMap, changes: JsonMap, *,
                                    expected_thread: str | None, active: JsonMap | None) -> None:
     """Check the adapter-specific checkpoint fields under the Session store lock."""
-    from ...chat_store import CHAT_SESSION_MODE_MANAGED
+    from ...chat.store import CHAT_SESSION_MODE_MANAGED
 
     def valid_affinity(value: JsonMap) -> bool:
         return _is_valid_provider(value.get("provider")) and _is_bare_sha256(value.get("affinity_sha256"))
@@ -348,7 +348,7 @@ class NativeHistoryRestoration:
         }
 
     def _working_suffix(self, stored: list[JsonDict], parked: JsonMap) -> list[dict[str, str]] | None:
-        from ...chat_store import TERMINAL_TURN_STATES
+        from ...chat.store import TERMINAL_TURN_STATES
         count, raw_reviews = parked.get("prefix_count"), parked.get("review_turn_ids")
         if (not _is_int(count) or count > len(stored) or _history_digest(stored[:count]) != parked.get("prefix_sha256")
                 or not isinstance(raw_reviews, list) or not all(isinstance(tid, str) for tid in raw_reviews)):

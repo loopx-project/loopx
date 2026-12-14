@@ -25,7 +25,7 @@ from ...chat.ingress import (
     resolve_external_admission_source,
 )
 from ...chat.ingress_common import as_mapping as _as_mapping
-from ...chat_store import (
+from ...chat.store import (
     ChatSessionStore,
     _atomic_write_json as _atomic_write_json,
     _read_json as _read_json,

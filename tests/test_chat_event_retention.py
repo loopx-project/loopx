@@ -10,8 +10,8 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-import loopx.chat_store as chat_store
-from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
+import loopx.chat.store as chat_store
+from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
 
 
 def _write_completed_turn(root: Path, *, with_events: bool = True) -> tuple[Path, Path]:

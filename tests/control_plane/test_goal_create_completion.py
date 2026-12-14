@@ -185,7 +185,7 @@ def test_creation_does_not_rebase_a_conflicted_completion_write(environment, app
 def test_managed_creation_retains_requirements_before_one_host_dispatch(environment, app, monkeypatch, provider, fault):
     import runpy
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
     from loopx.control_plane.goals import acceptance
     from loopx import status as status_owner
@@ -300,7 +300,7 @@ def test_confirmed_task_start_recovers_the_same_claim_and_dispatch(environment, 
 
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 
     configure, _, _, project, runtime = environment

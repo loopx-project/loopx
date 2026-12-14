@@ -13,7 +13,7 @@ from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.providers import codex_model_options
 from loopx.chat.endpoints import AgentEndpointRegistry
 from loopx.chat.runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from test_chat_ordinary_project import ordinary  # noqa: F401
 
 

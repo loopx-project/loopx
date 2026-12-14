@@ -118,7 +118,7 @@ def synthesize_goal_notice(
 ) -> str:
     from ...chat.manager import MANAGER_AGENT_OBJECTIVE, open_manager_session
     from ...chat.runtime import ChatRuntimeController
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
 
     def revision() -> str:
         return current_notice_revision(registry_path=registry_path, runtime_root=runtime_root,

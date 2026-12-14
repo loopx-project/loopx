@@ -58,7 +58,7 @@ def main():
         from loopx.chat.runtime import ChatRuntimeController
         from loopx.control_plane.collaboration.action_store import ChatActionStore
         from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
-        from loopx.chat_store import ChatSessionStore
+        from loopx.chat.store import ChatSessionStore
         from loopx.cli import main as cli
         from loopx.control_plane.collaboration.inbox import _root
         from loopx.extensions.lark.cli_resolution import LarkCliResolution

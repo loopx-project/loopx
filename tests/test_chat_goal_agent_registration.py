@@ -8,7 +8,7 @@ import threading
 import pytest
 
 import loopx.chat_server as chat_server
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.global_registry import sync_project_registry_to_global
 from loopx.history import load_registry
 from loopx.registry import registry_goals

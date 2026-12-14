@@ -22,7 +22,7 @@ from ...capabilities.native_chat.external_conversations import (
     ChatExternalConversations, QUOTA_BACKLOG_BATCH_SIZE, STEWARD_BINDING_ADOPTION_PENDING,
 )
 from ...capabilities.native_chat.file_discovery import FileChatDiscovery
-from ...chat_store import TERMINAL_TURN_STATES, ChatSessionStore, _atomic_write_json, _read_json
+from ...chat.store import TERMINAL_TURN_STATES, ChatSessionStore, _atomic_write_json, _read_json
 from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...file_lock import exclusive_file_lock
 from . import private_mention_topics, private_steward_triage as triage

@@ -25,7 +25,7 @@ from loopx.capabilities.native_chat.steward_turn_common import (
 )
 from loopx.capabilities.native_chat.steward_turn_context import build_steward_turn_prompt
 from loopx.chat.runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.extensions.lark.owner_attention import LarkOwnerAttention
 from loopx.extensions.lark.private_conversations import LarkPrivateConversations
 from loopx.extensions.lark.steward_reports import (
@@ -194,7 +194,7 @@ def test_real_controller_protocol_and_four_callers_mypy_contract(tmp_path: Path)
             "    StewardStoreProtocol,",
             ")",
             "from loopx.chat.runtime import ChatRuntimeController",
-            "from loopx.chat_store import ChatSessionStore",
+            "from loopx.chat.store import ChatSessionStore",
             "",
             "def bind_host(ctrl: ChatRuntimeController) -> StewardTurnHost:",
             "    return StewardTurnHost(ctrl)",
@@ -282,7 +282,7 @@ def test_real_lark_transport_protocol_and_callers_mypy_contract(tmp_path: Path) 
     owner_non_reexport_errors = [
         err
         for err in owner_errors
-        if 'Module "loopx.chat_store" does not explicitly export' not in err
+        if 'Module "loopx.chat.store" does not explicitly export' not in err
     ]
     assert len(owner_non_reexport_errors) <= 3, owner_errors
     assert len(private_errors) + len(owner_non_reexport_errors) <= 22

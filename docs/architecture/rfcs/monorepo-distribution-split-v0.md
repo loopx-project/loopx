@@ -750,9 +750,10 @@ changes no current default.
 The public `loopx.chat` entry stays in place. Repository callers moved together
 and the old internal paths have no shims. The store now sits beside its operation and
 review-card helpers, so Core packaging needs no exception for a Chat module.
-Workspace also owns session orchestration at `loopx.chat.runtime`. Discovery
-checks the file and its RECORD entry without loading the runtime. Together with
-the manager and agent moves, the top-level Python module budget drops from 110 to 105. The action lifecycle smoke checks
+Workspace owns session orchestration at `loopx.chat.runtime` and session state
+at `loopx.chat.store`. Discovery checks both files and their RECORD entries
+without loading the runtime or store. Together with
+the manager and agent moves, the top-level Python module budget drops from 110 to 104. The action lifecycle smoke checks
 confirmation, rejection, durable readback and replay through the HTTP boundary.
 
 **M1 chat agent.** Workspace owns `loopx.chat.agent` and its session implementation.

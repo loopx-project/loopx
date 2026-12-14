@@ -3375,7 +3375,7 @@ def test_quoted_reply_reaches_real_chat_store_and_protocol_turn(
     import stat
 
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.extensions.lark.event_collector_runtime import enrich_lark_event_reply_context
     from loopx.extensions.lark.goal_topic_runtime import answer_lark_goal_topic, process_lark_goal_topic_event
 
@@ -3518,7 +3518,7 @@ def test_native_mention_reaches_the_running_topic_before_its_ordinary_reply(
 
     from loopx.chat.manager import manager_channel
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.extensions.lark.event_inbox import ingest_lark_event_inbox
     from loopx.extensions.lark.goal_topic_runtime import (
         answer_lark_goal_topic,

@@ -14,7 +14,7 @@ from loopx.capabilities.manager_context import (
 )
 from loopx.capabilities.manager_context import execution
 from loopx.chat import _turn_prompt, normalize_agent_response
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.manager_context.inspection import manager_index
 from loopx.control_plane.goals.activation import build_goal_activation
 from loopx.history import load_registry

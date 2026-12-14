@@ -20,7 +20,7 @@ from loopx.chat.endpoint_catalog import oar_chat_endpoints
 from loopx.chat.oar_chat_adapter import OarChatAdapter
 from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
 from loopx.hosts.oar_client import OarHostError
 
