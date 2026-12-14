@@ -410,6 +410,24 @@ def test_ordinary_non_at_group_message_flows_through_native_turn_inbox_hook(
     assert not any(call.get("method") == "turn/steer" for call in calls)
 
 
+def _settle_replan_before_inbox_recovery(employee, actor, controller, monkeypatch):
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_goal_continuation
+    from loopx.control_plane.runtime.time import parse_timestamp
+
+    # Exercise Inbox retries inside the initial quiet interval even on a slow
+    # machine. The material review cooldown has its own clock in these tests.
+    initial = advance_idle_session(employee, actor)
+    if initial is not None:
+        result = controller.wait_for_turn(
+            session_id=actor["session_id"], turn_id=initial["turn_id"], timeout_sec=20,
+        )
+        ended = parse_timestamp(result["completed_at"])
+        now_ns = int(ended.timestamp() * 1_000_000_000)
+        monkeypatch.setattr(managed_goal_continuation, "time", SimpleNamespace(time_ns=lambda: now_ns))
+    assert advance_idle_session(employee, actor) is None
+
+
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 def test_idle_managed_employee_runs_native_material_review_work_lane_and_deduplicates(
     environment, cart_host, storage_provider, monkeypatch
@@ -455,10 +473,7 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
     actor = employee._request(sid, "codex", "read")["actor"]
     config = configure_inbox(controller, runtime, project, actor["goal_id"])
     # Drain any initial replan turn triggered by closing the last Todo so the employee is truly idle.
-    replan_turn = advance_idle_session(employee, actor)
-    if replan_turn is not None:
-        controller.wait_for_turn(session_id=sid, turn_id=replan_turn["turn_id"], timeout_sec=20)
-    assert advance_idle_session(employee, actor) is None
+    _settle_replan_before_inbox_recovery(employee, actor, controller, monkeypatch)
 
     assert (
         ingest_lark_event_inbox(
@@ -684,10 +699,7 @@ def test_production_idle_pump_recovers_second_attempt_and_projects_exhausted_ack
     employee = ManagedSessionTurn(controller)
     actor = employee._request(sid, "codex", "read")["actor"]
     config = configure_inbox(controller, runtime, project, actor["goal_id"])
-    replan_turn = advance_idle_session(employee, actor)
-    if replan_turn is not None:
-        controller.wait_for_turn(session_id=sid, turn_id=replan_turn["turn_id"], timeout_sec=20)
-    assert advance_idle_session(employee, actor) is None
+    _settle_replan_before_inbox_recovery(employee, actor, controller, monkeypatch)
 
     def _clear_pump_throttle():
         for attr in (

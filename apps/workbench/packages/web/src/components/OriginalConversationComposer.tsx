@@ -57,6 +57,7 @@ export function OriginalConversationComposer({
   target,
   token,
   activeTurn = null,
+  messageReadOnly = false,
   imagesEnabled = false,
   onHistory,
   onTurnStarted,
@@ -65,6 +66,7 @@ export function OriginalConversationComposer({
   target: OriginalConversation;
   token?: string;
   activeTurn?: ManagerActiveTurn | null;
+  messageReadOnly?: boolean;
   imagesEnabled?: boolean;
   onHistory: (history: ManagerMessage[]) => void;
   onTurnStarted?: (turn: ManagerActiveTurn, input: ManagerMessage) => void;
@@ -238,7 +240,8 @@ export function OriginalConversationComposer({
       onChange={e => { setDraft(e.target.value); setSteeredNotice(null); }}
     />
     <button type="submit" className="ghost" disabled={disabled}>
-      {busy ? t('composer.sendingEllipsis') : accepted ? t('loopx.goal.refresh') : retry ? t('common.retry') : steeringActive ? t('loopx.original.steer') : t('common.send')}
+      {busy ? t('composer.sendingEllipsis') : accepted ? t('loopx.goal.refresh') : retry ? t('common.retry') : steeringActive ? t('loopx.original.steer')
+        : messageReadOnly ? t('loopx.original.askReadOnly') : t('common.send')}
     </button>
     {retry && !busy && !accepted && <button type="button" className="ghost" onClick={forgetAttempt}>
       {t('loopx.original.discardAttempt')}

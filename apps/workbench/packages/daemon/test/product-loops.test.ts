@@ -1,7 +1,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -736,6 +736,32 @@ test('a running build rejects solution changes, dismissal, and PR linking before
   assert.equal(built.activeCycle?.selectedSolutionId, 'targeted-remediation');
   assert.equal(built.loop.memory.some(entry => entry.lesson.startsWith('Dismissed:')), false);
   assert.equal(built.activeCycle?.build?.prNumber, 42);
+});
+
+test('losing the build checkout prevents test execution and publication even after reported success', async () => {
+  let marker = '';
+  const h = harness({
+    build: async ({ sandbox }) => {
+      writeFileSync(join(sandbox.root, 'fix.ts'), 'export const fixed = true;\n');
+      git(sandbox.root, 'add', 'fix.ts');
+      git(sandbox.root, 'commit', '--quiet', '-m', 'candidate');
+      git(sandbox.root, 'switch', '--quiet', '-c', 'personal-work');
+      marker = join(sandbox.root, 'test-ran');
+      return { files: [{ path: 'fix.ts', additions: 1, deletions: 0 }], testStatus: 'passed' };
+    },
+  });
+  const loop = await createLoop(h, {
+    testCommand: [process.execPath, '-e', 'require("node:fs").writeFileSync("test-ran", "unexpected")'],
+  });
+  const observed = await h.service.runProbe(loop.id);
+  const built = await h.service.buildCycle(loop.id, observed.activeCycle!.id);
+  assert.ok(marker);
+  assert.equal(existsSync(marker), false);
+  assert.equal(built.activeCycle?.stage, 'failed');
+  assert.equal(built.activeCycle?.build?.testStatus, 'failed');
+  assert.match(built.activeCycle?.build?.error ?? '', /分支/);
+  assert.deepEqual(built.activeCycle?.build?.files, []);
+  assert.deepEqual(h.prCommands, []);
 });
 
 test('failed verification or empty sandbox work never opens a PR', async () => {

@@ -1,8 +1,10 @@
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 
-from loopx.capabilities.native_chat.codex_context import codex_home, disable_mcp_servers, process_environment, public_source_reader, public_source_read_context, shared_chatgpt_transport
+from loopx.capabilities.native_chat.codex_context import cold_writer_busy, codex_home, disable_mcp_servers, process_environment, public_source_reader, public_source_read_context, shared_chatgpt_transport
 
 
 def test_default_host_preserves_environment_and_native_store(tmp_path, monkeypatch):
@@ -115,3 +117,37 @@ def test_compatibility_catalog_probe_keeps_private_process_environment(tmp_path,
         assert launched[0]["HOME"] == env["HOME"]
         assert launched[0]["CODEX_HOME"] != env["CODEX_HOME"]
     assert env["CODEX_HOME"] == str(tmp_path / "private" / ".codex")
+
+
+def test_cold_resume_only_waits_on_the_original_native_writer(tmp_path):
+    fcntl = pytest.importorskip("fcntl")
+    thread = str(UUID(int=1))
+    row = {"session_id": "s", "adapter_kind": "codex_app_server",
+           "upstream_thread_id": thread, "codex_home": str(tmp_path)}
+    controller = SimpleNamespace(adapters={})
+    path = tmp_path / "thread-writer-locks" / (thread + ".lock")
+    assert not cold_writer_busy(controller, row)
+    assert not path.parent.exists()
+    path.parent.mkdir()
+    with path.open("xb") as owner:
+        fcntl.flock(owner, fcntl.LOCK_SH)
+        assert not cold_writer_busy(controller, row)
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert cold_writer_busy(controller, row)
+        for override in ({"adapter_kind": "other"}, {"codex_home": "."},
+                         {"upstream_thread_id": "../thread-writer-locks/" + thread}):
+            assert not cold_writer_busy(controller, {**row, **override})
+        warm = SimpleNamespace(upstream_thread_id=thread, healthcheck=lambda: True)
+        controller.adapters["s"] = warm
+        assert not cold_writer_busy(controller, row)
+        warm.upstream_thread_id = "other"
+        assert cold_writer_busy(controller, row)
+        warm.upstream_thread_id, warm.healthcheck = thread, lambda: False
+        assert cold_writer_busy(controller, row)
+        moved = path.rename(tmp_path / "foreign")
+        path.symlink_to(moved)
+        assert not cold_writer_busy(controller, row)
+        path.unlink()
+        path.hardlink_to(moved)
+        assert not cold_writer_busy(controller, row)
+    assert not cold_writer_busy(controller, row)

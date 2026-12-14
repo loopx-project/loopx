@@ -1,6 +1,8 @@
 import hashlib
 from unittest.mock import Mock
 
+import pytest
+
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation
 from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
 
@@ -93,7 +95,12 @@ def test_idle_employee_skips_blocked_or_dependent_fallback_todos(monkeypatch):
     service = Mock()
     service.controller.registry_path = None
     service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": None}
-    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [primary, summary_blocked, dep_blocked])
+    # Summary lanes are bounded. These two rows are visible only in the full source.
+    awaiting = {**primary, "todo_id": "fourth", "resume_when": "todo_done:first"}
+    restricted = {**primary, "todo_id": "fifth", "goal_acceptance_guard": {"allowed": False}}
+    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [
+        primary, summary_blocked, dep_blocked, awaiting, restricted,
+    ])
     recorded = {"managed." + advancement_turn_id(primary)}
     service.store.turn_for_client.side_effect = lambda sid, key: {} if key in recorded else None
 
@@ -383,8 +390,9 @@ def test_idle_employee_submits_native_material_review_and_deduplicates_page(monk
 
     def fake_guard(
         _controller, *, goal_id, agent_id, allowed_reply_routes,
-        defer_material_review_preemption=True, workspace=None,
+        defer_material_review_preemption=True, workspace=None, turn_host=None,
     ):
+        assert turn_host == "codex-app-server"
         calls.append(
             {
                 "goal_id": goal_id,
@@ -463,8 +471,9 @@ def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligibl
 
     def fake_guard(
         _controller, *, goal_id, agent_id, allowed_reply_routes,
-        defer_material_review_preemption=True, workspace=None,
+        defer_material_review_preemption=True, workspace=None, turn_host=None,
     ):
+        assert turn_host == "codex-app-server"
         if defer_material_review_preemption:
             return {
                 "should_run": True,
@@ -1043,6 +1052,179 @@ def _qualified_progress_execution(
     return payload
 
 
+def test_final_automatic_progress_is_distinct_from_an_empty_queue(monkeypatch):
+    service = Mock()
+    service.controller._managed_continuation_checks = {}
+    service.controller.registry_path = None
+    service.store.load_session.return_value = {"continue_goal": True}
+    actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "g1",
+             "agent_id": "worker", "session_id": "original"}
+    task = {"todo_id": "todo_1", "claimed_by": "worker", "task_class": "advancement_task", "status": "open"}
+    rows = [task]
+    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: rows)
+    guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": task,
+             "action_portfolio": {"selection_policy": {"requires_explicit_turn_binding": True}}}
+    monkeypatch.setattr(continuation, "_should_run_guard", lambda *_a, **_kw: guard)
+    limit = continuation.DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
+    for choice in (False, True):
+        if choice:
+            rows.append({**task, "todo_id": "todo_2"})
+        # The neutral choice can settle a different Todo from the one suggested by quota.
+        selected = rows[-1]["todo_id"]
+        config = {"todo_id": selected}
+
+        def previous(session, client):
+            assert session == actor["session_id"]
+            if choice and not client.startswith("managed.advancement.choice."):
+                return None
+            success = _qualified_progress_execution(turn_key=client, effect_id="settled." + client, **config)
+            return {"status": "completed", "response": {"native_loopx": success}}
+
+        service.store.turn_for_client.side_effect = previous
+        assert continuation.advance_idle_session(service, actor) is None
+        observed = continuation.continuation_status(service.controller, actor)
+        assert observed["state"] == "turn_limit" and observed["max_turns"] == limit
+        assert "todo_id" not in observed
+        running = continuation.continuation_status(service.controller, {**actor, "active_turn_id": "live"})
+        assert running["state"] == "running" and "max_turns" not in running
+        for invalid in ({"agent_id": "foreign"}, {"goal_id": "foreign"}, {"todo_id": "other"},
+                        {"include_settlement": False}, {"scheduler_completed": False}):
+            config = {"todo_id": selected, **invalid}
+            assert continuation.advance_idle_session(service, actor) is None
+            assert continuation.continuation_status(service.controller, actor)["state"] != "turn_limit"
+    service.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("middle", ["todo_1", "todo_2"])
+def test_limit_requires_the_whole_progress_history_without_another_quota_read(middle):
+    actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "g1",
+             "agent_id": "worker", "session_id": "original"}
+    base = "advancement.case"
+    ids = ["todo_1", middle, "todo_1"]
+    turns = {}
+    for step, tid in enumerate(ids):
+        op = f"{base}.progress.{step}" if step else base
+        result = _qualified_progress_execution(todo_id=tid, effect_id=f"effect-{step}",
+            turn_key="sha256:" + str(step) * 64, replayed=step == 1)
+        turns["managed." + op] = {"status": "completed", "response": {"native_loopx": result}}
+
+    store = Mock()
+    store.turn_for_client.side_effect = lambda _, client: turns.get(client)
+
+    def check():
+        limits = []
+        retained = []
+        assert continuation._next_advancement(
+            store, actor, base=base, todo_ids=set(ids), max_turns=3, on_limit=limits.append,
+            on_retained=lambda op, _, full, proof: retained.append((op, full)),
+            decision_for=lambda *_: pytest.fail("A full history must never request new work"),
+        ) is None
+        assert retained == [(base + ".progress.2", True)] * len(limits)
+        return limits
+
+    assert check() == [3]
+    # The newest receipt is intact. An older unverified settlement or a
+    # different owner must prevent the claim that this was all progress.
+    for change in ({"include_settlement": False}, {"agent_id": "another"}, {"scheduler_completed": False}):
+        turns["managed." + base + ".progress.1"]["response"]["native_loopx"] = _qualified_progress_execution(
+            todo_id=middle, **change,
+        )
+        assert check() == []
+
+
+@pytest.mark.parametrize("middle", ["todo_1", "todo_2"])
+def test_distinct_receipts_across_choices_before_quota_or_budget(middle, monkeypatch):
+    from loopx.control_plane.turn_driver import loop_controller as controller
+
+    ids = ["todo_1", middle, "todo_1"]
+    actor = {"schema_version": "loopx_managed_session_actor_v0",
+             "session_id": "s1", "agent_id": "worker", "goal_id": "g1"}
+    base = "advancement.case"
+    clients = ["managed." + base, "managed." + base + ".progress.1", "managed." + base + ".progress.2"]
+    runs = [_qualified_progress_execution(todo_id=tid, turn_key=f"turn-{index}", effect_id=f"settled-{index}")
+            for index, tid in enumerate(ids)]
+    store = Mock()
+    store.turn_for_client.side_effect = lambda _, client: (
+        {"status": "completed", "response": {"native_loopx": runs[clients.index(client)]}}
+        if client in clients else None
+    )
+    requests = []
+    transport = controller.effect_runtime_projection_result
+
+    def observe(method, params):
+        if method == "turn.controller":
+            requests.append(params["operation"])
+        return transport(method, params)
+
+    monkeypatch.setattr(controller, "effect_runtime_projection_result", observe)
+
+    def check(limit):
+        observed = []
+        requests.clear()
+        op = continuation._next_advancement(
+            store, actor, base=base, todo_ids=set(ids), max_turns=limit,
+            decision_for=lambda tid, _: observed.append(tid), on_limit=observed.append, on_wait=observed.append,
+        )
+        assert requests == ["progress_history"]
+        return op, observed
+
+    assert check(3) == (None, [3])
+    assert check(4) == (base + ".progress.3", list(dict.fromkeys(ids)))
+    for key, effect in (("turn-0", "settled-0"), ("turn-0", "settled-1"), ("turn-1", "settled-0")):
+        runs[1] = _qualified_progress_execution(todo_id=middle, turn_key=key, effect_id=effect, replayed=True)
+        assert check(3) == (None, [])
+        assert check(4) == (None, [])
+    runs[1] = _qualified_progress_execution(todo_id=middle, include_settlement=False)
+    assert check(4) == (None, [])
+    wait = {
+        "schema_version": "loopx_turn_execution_v0", "ok": True, "execution_mode": "isolated-headless",
+        "dry_run": False, "replayed": False, "status": "stopped", "result_kind": "wait", "quota_slot_spend_count": 0,
+        "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
+        "receipt": {
+            "schema_version": "loopx_turn_receipt_validation_v0", "turn_key": "wait-1", "ok": True,
+            "result_kind": "wait", "status": "stopped",
+            "commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False},
+            "lineage": {"goal_id": "g1", "agent_id": "worker", "todo_id": middle},
+        },
+    }
+    runs[1] = wait
+    assert check(3) == (None, [])
+    assert check(4) == (None, [])
+    runs[1], runs[2] = runs[2], wait
+    assert check(3) == (None, [False])
+    assert check(4) == (None, [False])
+
+
+def test_progress_history_batches_receipts_and_checks_provenance_before_quota(monkeypatch):
+    from loopx.control_plane.turn_driver import loop_controller as controller
+
+    runs = [{**_qualified_progress_execution(effect_id=f"slot-{i}", turn_key=f"turn-{i}"),
+             "response": "private provider output"} for i in range(3)]
+    seen = []
+    transport = controller.effect_runtime_projection_result
+
+    def observe(method, params):
+        if method == "turn.controller":
+            seen.append(params["operation"])
+            assert "private provider output" not in str(params)
+        return transport(method, params)
+
+    monkeypatch.setattr(controller, "effect_runtime_projection_result", observe)
+    reads = []
+
+    def check():
+        return controller.resolve_validated_progress_continuation_step(
+            prior_executions=runs, max_turns=4, lineage=runs[0]["receipt"]["lineage"],
+            decision_builder=lambda: reads.append(True),
+        )
+
+    assert check() == 3
+    assert seen == ["progress_history"] and reads == [True]
+    runs[0]["host_failure"] = None
+    assert check() is None
+    assert reads == [True]
+
+
 def test_managed_continuation_delegates_validated_progress_chain_to_loop_controller():
     from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
     from loopx.capabilities.native_chat.steward_turn_common import native_steward_client_id
@@ -1387,7 +1569,7 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
     monkeypatch.setattr(
         mod,
         "resolve_validated_progress_continuation_step",
-        lambda **kwargs: 1 if (kwargs.get("quota_decision") or {}).get("effective_action") == "normal_run" else None,
+        lambda **kwargs: 1 if kwargs["decision_builder"]()["effective_action"] == "normal_run" else None,
     )
 
     accepted = mod.advance_idle_session(_Service(), actor)

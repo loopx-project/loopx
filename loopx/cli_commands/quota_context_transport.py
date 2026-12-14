@@ -213,10 +213,9 @@ def _render_capture_page(path: Path, text: str, digest: str, *, offset: int, tot
         for key in ("sha256", "selection_sha256", "selected_pointers"):
             result.pop(key, None)
         result["reference_file"] = str(reference_file)
-        result["read_instruction"] = ("Selected detail only. Follow next_command for contiguous bytes; "
-            "the immutable reference pins both complete digests, which the CLI verifies on every page. "
-            "Offsets and EOF describe only this selected view. "
-            "EOF is not full-context retention, authority or freshness.")
+        result["read_instruction"] = ("Use next_command without gaps. The CLI checks both full digests in the immutable "
+            "reference per page. Offsets/EOF cover this selection only. "
+            "EOF cannot prove full-context retention, authority or freshness.")
     if compact_reader:
         result.pop("reference_file", None)  # The cursor already locates the immutable selection.
     if cursor < total:

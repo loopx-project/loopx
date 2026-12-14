@@ -23,6 +23,7 @@ from loopx.control_plane.testing.release_commit_qualification import (
     REQUIRED_QUALIFICATION_IDS,
     build_exact_release_commit_qualification,
 )
+from tests.control_plane.release_verify_tree_fixture import verify_tree_fields
 from loopx.control_plane.testing.release_evaluation_gate import (
     HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA_VERSION,
     classify_semver_transition,
@@ -156,8 +157,8 @@ def _valid_manifest_for_source(source: dict[str, object]) -> dict[str, object]:
             "result_schema_version": EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION[qid],
             "completed_at": "2026-11-22T06:00:00+00:00",
             "source": dict(source),
-            "result_digest": DIGEST,
-            "summary": summaries[qid],
+            **(verify_tree_fields(str(source["git_commit"])) if qid == "verify_tree"
+               else {"result_digest": DIGEST, "summary": summaries[qid]}),
         }
         for qid in REQUIRED_QUALIFICATION_IDS
     }

@@ -44,6 +44,7 @@ from .quota_context_reader import (
     bind_capture_selection_transport as bind_capture_selection_transport,
     _native_context_read_bytes as _native_context_read_bytes,
     _native_context_reference,
+    _native_navigation_fits,
     _native_output_bytes,
     model_context_reference as model_context_reference,
     read_context_capture as read_context_capture,
@@ -194,20 +195,17 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
                 field_index = _context_index_fields(current_document, navigation_plan["selections"][0]["children"])
                 initial_read_pointers = navigation_plan.get("initial_read_pointers")
 
+    # A possible split does not mean the opening fits. Pin the cheapest
+    # ordinary layout first, including for selection and replan decisions.
+    prefix_threshold = native_opening_prefix_threshold(initial_read_plan, first_output_bytes
+        if context_directory is not None and include_work_opening and not page_attached and not include_vision_detail
+        else None)
     if progressive_enabled and initial_read_plan is not None:
         try:
             initial, plan = initial_read_plan["initial"], initial_read_plan["plan"]
             if initial:
-                # A linked opening compares the literal flat control rows and
-                # keeps its existing encoding, as do explicit and stateless reads.
-                use_prefix_layout = (
-                    context_directory is not None and include_work_opening and not page_attached
-                    and current_document.get("normal_delivery_allowed") is True
-                    and not include_vision_detail
-                )
                 pin_initial_selection(plan, opening_context_instruction=initial_read_plan.get("opening_context_instruction"),
-                    prefix_layout_minimum_bytes=native_opening_prefix_threshold(initial_read_plan, first_output_bytes)
-                    if use_prefix_layout else None)
+                    prefix_layout_minimum_bytes=prefix_threshold)
             else:
                 field_index = _context_index_fields(current_document, plan["selections"][0]["children"])
         except (EffectRuntimeRemoteError, EffectRuntimeStartupError):
@@ -485,8 +483,16 @@ def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespa
         include_work_opening=getattr(args, "quota_command", None) == "should-run",
         include_vision_detail=progressive_enabled and "vision" in detail_sections,
         max_page_output_bytes=max_output_bytes, reader_argv=reader_argv)
-    return _present_work_opening(view, reader_argv=reader_argv,
-        output_limit=max_output_bytes)
+    readable = _present_work_opening(view, reader_argv=reader_argv, output_limit=max_output_bytes)
+    if progressive_enabled and captured_file_host is None and directory is not None and view.get("first_read_reference"):
+        from ..control_plane.turn_driver.native_selection_layout import SELECTION_DECODING_GUIDANCE
+
+        # A reader may choose its decoder before seeing the first page. Add
+        # the hint last so it never displaces an opening or settlement step.
+        candidate = {**readable, "instruction": readable["instruction"] + " " + SELECTION_DECODING_GUIDANCE}
+        if _native_navigation_fits(candidate, max_output_bytes):
+            return candidate
+    return readable
 
 
 def progressive_context_or_current(payload: dict[str, Any], args: argparse.Namespace, *,

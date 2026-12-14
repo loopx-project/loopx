@@ -430,8 +430,10 @@ existing request and return views; no new screen or setting is introduced.
 The progressive quota hook's required command requests the Inbox Markdown view.
 When every item on a page has the same `instruction`, `next_action` or
 `receiver_followthrough`, apply that exact field from `shared_item_guidance`
-to each item on that page. Differing values and all request bodies, current state, read receipts, warnings, and
-cursors are delivered in full. If a Markdown page exceeds the 12,000-byte tool
+to each item on that page. The same applies to identical `inherited_context`
+when every item has the same nonempty `parent_request_id`. Apply the complete
+inherited source to each sibling independently. Differing values, individual
+request bodies, current state, read receipts, warnings and cursors stay intact. If a Markdown page exceeds the 12,000-byte tool
 output budget, the command returns a private, digest-checked reader for that
 exact Inbox result. Compare each page's digest with the opening and use its
 direct recovery command if the reference is unavailable. Read the captured
@@ -446,7 +448,8 @@ delivery is explicitly off.
 
 渐进 quota 的必读命令使用 Inbox Markdown 视图。当前页每条的 `instruction`、
 `next_action` 或 `receiver_followthrough` 完全相同时，从 `shared_item_guidance`
-读取原值并应用到本页每条。
+读取原值并应用到本页每条。若本页所有请求的 `parent_request_id` 相同且非空，
+完全一致的 `inherited_context` 也按此规则共享，逐条评估时仍须应用完整上文。
 不同指引、请求全文、当前状态、读回执、警告和游标均完整交付。Markdown 页超出
 12,000 字节工具输出预算时，命令给出绑定原 Inbox 结果摘要的私有 reader。逐页与开场
 摘要核对，引用不可用时使用直接恢复命令。先按字节偏移

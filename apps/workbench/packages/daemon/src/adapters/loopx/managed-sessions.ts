@@ -26,6 +26,7 @@ interface ChatView {
   schema_version: string;
   session: ManagedSession;
   active_turn: unknown;
+  selected_turn?: { turn_id: string; terminal: boolean };
   messages: Array<{ turn_id: string; role: string; text: string }>;
 }
 
@@ -88,9 +89,11 @@ export class ManagedSessions {
     return result.session_id;
   }
 
-  async receiver(checkpoint: Target & Pointer, activating = false) {
+  async receiver(checkpoint: Target & Pointer, activating = false, clientTurnId?: string) {
     const { source, sessionId, model, effort } = checkpoint;
-    const view = await this.request<ChatView>(`/api/chat/sessions/${sessionId}?message_order=tail&message_limit=8`);
+    const query = new URLSearchParams({ message_order: 'tail', message_limit: '8' });
+    if (clientTurnId !== undefined) query.set('client_turn_id', clientTurnId);
+    const view = await this.request<ChatView>(`/api/chat/sessions/${sessionId}?${query}`);
     const s = view.session;
     this.require(view.schema_version === 'loopx_chat_store_v1' && s?.session_id === sessionId
       && s.goal_id === source.goalId && (s.goal_instance_id ?? null) === source.goalInstanceId

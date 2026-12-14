@@ -14,7 +14,7 @@ import {
 } from '../loopx/goals-page';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import { timeAgo } from '../sessions';
-import { IconClose, IconInfo, IconPlus, IconSearch, IconTarget } from './icons';
+import { IconClose, IconPlus, IconSearch, IconTarget } from './icons';
 
 export interface GoalsPageProps {
   goals: readonly LoopxGoal[];
@@ -28,10 +28,10 @@ export interface GoalsPageProps {
   onQueryChange?: (next: string) => void;
   onRetry: () => void;
   onNewGoal?: () => void;
-  /** Primary row click: opens bound local main chat when present, otherwise opens Goal details. */
+  /** The title opens the Goal overview even when several worker loops are bound. */
   onOpenGoal: (item: GoalsDirectoryItem) => void;
-  /** Lightweight trailing action: always opens the Goal details reader directly. */
-  onOpenGoalDetail: (item: GoalsDirectoryItem) => void;
+  /** Open this Goal’s coordinator, preserving the portfolio and worker conversations. */
+  onOpenGoalSteward: (item: GoalsDirectoryItem) => void;
 }
 
 const FILTER_LABELS: Record<GoalsPageFilter, 'loopx.goalsPage.filterAll' | 'loopx.goalsPage.filterNeedsYou' | 'loopx.goalsPage.filterActive' | 'loopx.goalsPage.filterPaused'> = {
@@ -59,7 +59,7 @@ export function GoalsPage({
   onRetry,
   onNewGoal,
   onOpenGoal,
-  onOpenGoalDetail,
+  onOpenGoalSteward,
 }: GoalsPageProps) {
   const [localFilter, setLocalFilter] = useState<GoalsPageFilter>('all');
   const [localQuery, setLocalQuery] = useState('');
@@ -298,16 +298,12 @@ export function GoalsPage({
                   </button>
                   <button
                     type="button"
-                    className="icon-btn goals-row-detail-btn"
-                    data-testid={`goals-row-detail-${item.goal.goalId}`}
-                    title={t('loopx.goalsPage.openDetail')}
-                    aria-label={t('loopx.goalsPage.openDetailAria', item.title)}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpenGoalDetail(item);
-                    }}
+                    className="goals-row-steward"
+                    data-testid={`goals-row-steward-${item.goal.goalId}`}
+                    aria-label={t('loopx.goalSteward.openFor', item.title)}
+                    onClick={() => onOpenGoalSteward(item)}
                   >
-                    <IconInfo size={15} />
+                    {t('loopx.goalSteward.title')}
                   </button>
                 </div>
               </li>

@@ -34,6 +34,18 @@ loopx extension install --manifest "$PROVIDER_MANIFEST" --execute
 loopx extension doctor loopx-native-account-provider --execute
 ```
 
+On POSIX, an archive update using an existing provider environment directly
+under `~/.local/share/loopx/providers/native-accounts/` tracks the provider
+in the target revision. This applies to source and prebuilt snapshots. The
+installer reuses a matching package. If Python, TypeScript or manifest files
+differ, even at the same version, it builds a separate environment with
+`uv` in offline mode. The build backend must already be cached. If unavailable,
+prepare a matching reviewed environment and supply its `LOOPX_PYTHON` when
+retrying. The previous snapshot keeps its original environment. When staging with a
+temporary `HOME`, an explicitly selected provider under the login user's managed
+directory is still checked. Any replacement is built under the staging home.
+Other environments remain operator-managed. A Core-only install does not enable accounts.
+
 Keep the existing runtime root, private native-account state, key store and relay
 credentials outside this installation. Preserve original session storage, source
 bindings, grants, limits and LaunchAgent identity. Use Core's normal host installer
@@ -130,24 +142,36 @@ from that list. For example, with a configured slot named `secondary` use
 {"goal_id":"example","managed_agent_id":"editor","agent_id":"codex","mode":"new","subscription_slot":"secondary"}
 ```
 
-Omit the field for the existing host route. An explicit choice is fixed for
+Omit the field for the existing host route. By default an explicit choice is fixed for
 that conversation. Resuming keeps the same native thread, workspace and
 subscription. App settings and desktop login remain unchanged. The provider
 retains renewal authority and supplies model access to a fresh ephemeral
 app-server over its private stdio channel. Chat stores only a local label and
 a private identity check. Readback returns the label.
 
-If the account is replaced, disabled, stale or exhausted, new model work
-stops. Restore the same subscription in account settings and let the observer
-confirm availability. The selected route never falls back to another account
-or a paid API. Retry only after checking the last accepted Turn. To roll back,
-stop continuation on pinned conversations first. Restore a matching Chat and
-provider together before continuing them. Older hosts do not enforce pins.
+### Continuing on another subscription
 
-本机可为每个新建的托管 Codex 会话选择已获准且可用的订阅。留空时沿用本机设置。
-指定订阅后，续跑和重启都会复核同一账号。订阅暂不可用时，先恢复原账号并等待
-观察器确认，再检查最近一轮。此功能不会切换桌面登录，也不会自动改用付费 API。
-回退旧版前请先停止相关会话的续跑，旧版无法识别订阅绑定。
+With provider 0.15.12, set `managed_subscription_failover: true` in the
+existing `loopx-codex-accounts configure` JSON request to opt in for this
+owner's managed Codex conversations. Supply the current `expected_revision`,
+`enabled` and approved `slots` from `status`. Omission preserves the setting.
+Check `policy.managed_subscription_failover` and observer health after saving.
+Set the field to `false` to restore strict pins.
+
+A fresh exhaustion observation before its reset permits a saved conversation
+to use the approved subscription with the most remaining allowance on its
+next input. The saved label stays the preference. The original identity is
+checked every time and is preferred again when available. A disabled,
+replaced or unverified account stops work. No desktop login change, API
+fallback, in-flight switch or automatic replay is authorized by this setting.
+Check the last accepted Turn before retrying. Stop continuation before
+rolling back to an older Chat host that cannot enforce pins.
+
+托管 Codex 会话默认固定使用选定订阅。可通过本机账号配置
+`managed_subscription_failover: true` 开启自动切换。仅当近期观测确认首选订阅
+额度耗尽且尚未重置时，下一轮才借用获准且余量最多的订阅。原绑定保持不变，
+恢复后优先使用原订阅。认证异常、账号替换或额度不明时停止。此选项不会切换
+桌面登录、启用付费 API 或重放已执行的请求。设为 false 可恢复固定订阅。
 
 ## The user task
 

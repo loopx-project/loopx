@@ -28,6 +28,7 @@ from xml.parsers.expat import ExpatError
 from ..file_lock import exclusive_file_lock, write_bytes_atomic, write_json_atomic
 from ..release_manifest import RUNTIME_IDENTITY_SCHEMA_VERSION
 from .. import runtime_activation as activation
+from .native_provider_distribution import provider_pinned as _provider_pinned
 
 
 _OBSERVER_LABEL = "com.loopx.codex-native-accounts"
@@ -226,14 +227,6 @@ def _retarget_observer(payload: dict, python: str, core: Path) -> dict:
             "ProgramArguments": [python, *payload["ProgramArguments"][1:]]}
 
 
-def _provider_pinned(python: str) -> bool:
-    # A generic Core update must not take over an independently installed
-    # observer. Only a Core explicitly pinned to a venv's own provider can
-    # adopt that observer. A venv's inherited system package does not qualify.
-    bin_dir = Path(python).parent
-    return (bin_dir.parent / "pyvenv.cfg").is_file() and (bin_dir / "loopx-native-account-provider").is_file()
-
-
 def _observer_source(path: Path, pinned: bool) -> tuple[bytes, dict] | None:
     try:
         if path.is_symlink():
@@ -261,7 +254,12 @@ def _native_package(python: str):
     prefix = Path(python).parent.parent.resolve()
     if not module.__file__ or not Path(module.__file__).resolve().is_relative_to(prefix):
         raise ValueError("native_observer_route_unverified")
-    if not callable(getattr(module, "observer_build_identity", None)):
+    # A healthy observer can predate the APIs Chat uses to list and resume
+    # subscriptions. Check the candidate before stopping either service.
+    accounts = getattr(module, "NativeAccounts", None)
+    if (not callable(getattr(module, "observer_build_identity", None))
+            or not callable(getattr(accounts, "conversation_subscriptions", None))
+            or not callable(getattr(accounts, "conversation_subscription", None))):
         raise activation.RuntimeActivationDeferred("native_observer_provider_upgrade_required", [_OBSERVER_LABEL])
     return module
 

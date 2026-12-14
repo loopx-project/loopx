@@ -558,6 +558,7 @@ class ManagedSessionTurn:
               selection_recovery: dict[str, Any] | None = None,
               frozen_contract_recovery: dict[str, Any] | None = None,
               repair: dict[str, Any] | None = None,
+              progress_settlement: dict[str, Any] | None = None,
               continuation_retry: dict[str, Any] | None = None) -> dict[str, Any]:
         from .conversation_bindings import ChatConversationBindings
         from .steward_commands import native_goal_source
@@ -603,11 +604,14 @@ class ManagedSessionTurn:
                 raise ValueError("the original creation request source is unavailable")
             creation = {"creation_proposal": facts["proposal"],
                 "current_original_task": facts["current_original_task"]}
-        checkout = observed_worktree(self.store, session or {})
+        # A missing checkout permits only the typed restore preview, never normal delivery.
+        restoring = repair is not None and "missing_worktree" in repair
+        checkout = None if restoring else observed_worktree(self.store, session or {})
         return ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
             "session": session, "request": request, "turn": turn,
             **({"observed_worktree": str(checkout)} if checkout else {}),
             **(repair or {}),
+            **({"progress_settlement": progress_settlement} if progress_settlement is not None else {}),
             **({"continuation_retry": continuation_retry} if continuation_retry is not None else {}),
             "goal": _registered_goal_identity(goal),
             "goal_active": bool(goal and goal.get("status") == "active" and not goal_is_stopped(goal)),
@@ -630,7 +634,7 @@ class ManagedSessionTurn:
         row = self.store.load_session(session_id)
         if not row or row.get("active_turn_id") or self.store.queued_turns(session_id):
             raise ValueError("the original managed conversation must be idle")
-        check_continuation(self, request["actor"], authorized_continuation_reply_routes(row), enrolling=True)
+        check_continuation(self, request["actor"], authorized_continuation_reply_routes(row), session=row, enrolling=True)
         self.admit(self._request(session_id, agent_id, "preview"))
         return {"ok": True, "session_id": session_id, "managed_agent_id": agent_id,
                 "continuation": continuation_status(self.controller, self.store.load_session(session_id))}
@@ -711,6 +715,12 @@ class ManagedSessionTurn:
             "managed_agent_id": session.get("managed_agent_id"), "available": False, "turn": None}
         if session.get("managed_agent_id") and agent_id == session.get("managed_agent_id"):
             from .managed_goal_continuation import continuation_status
+            # Codex starts ordinary managed messages with the read-only default.
+            # Leased native tasks and steering have their own admission policy.
+            if (session.get("adapter_kind") == "codex_app_server"
+                    and session.get("session_mode") == "managed_runtime" and session.get("upstream_mode") == "chat"
+                    and not session.get("loopx_tools") and not (session.get("loopx_mode") or {}).get("enabled")):
+                result["message_read_only"] = True
             result["can_prepare_continuation"] = True
             result["continue_goal"] = session.get("continue_goal") is True
             if result["continue_goal"]:

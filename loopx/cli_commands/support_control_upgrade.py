@@ -25,7 +25,8 @@ from http.client import HTTPException
 from ..capabilities.issue_fix.github_public import _REPO_PATTERN
 from ..desktop_installation import desktop_installation_status
 from ..self_update import UpdateAction, build_update_plan, collect_doctor
-from .update_artifact import read_update_bytes
+from .update_artifact import atomic_json, read_update_bytes
+from .workbench_build import RECEIPT, standalone_evidence, standalone_matches
 
 APP_IDENTIFIER = "io.loopx.control-plane"
 
@@ -325,6 +326,13 @@ def _workbench_ready(app_dir: Path) -> bool:
     )
 
 
+def _checkout_revision(home: Path) -> str:
+    return subprocess.run(
+        ["git", "-C", str(home), "rev-parse", "HEAD"], check=True,
+        capture_output=True, text=True, encoding="utf-8", timeout=15,
+    ).stdout.strip()
+
+
 def _workbench_home() -> Path:
     configured = os.environ.get("LOOPX_WORKBENCH_HOME", "").strip()
     if configured:
@@ -386,22 +394,23 @@ def _sync_workbench_for_upgrade(
     home = _workbench_home()
     app_dir = home / "apps/workbench"
     if app_dir.is_dir() and (home / ".git").exists():
-        head = subprocess.run(
-            ["git", "-C", str(home), "rev-parse", "HEAD"],
-            capture_output=True, text=True, encoding="utf-8", timeout=15,
-        )
         dirty = subprocess.run(
             ["git", "-C", str(home), "status", "--porcelain"],
             capture_output=True, text=True, encoding="utf-8", timeout=15,
         )
-        if dirty.returncode == 0 and dirty.stdout.strip():
+        dirty.check_returncode()
+        # A previous installer may have switched Git before npm failed.
+        # Preserve edits without letting their presence vouch for stale files.
+        verified = (_checkout_revision(home) == revision and _workbench_ready(app_dir)
+                    and standalone_matches(app_dir, revision))
+        if dirty.stdout.strip():
             return {
-                "ok": _workbench_ready(app_dir),
+                "ok": verified,
                 "status": "preserved_local_edits",
                 "workbench_dir": str(app_dir),
                 "changes_applied": False,
             }
-        if head.returncode == 0 and head.stdout.strip() == revision and _workbench_ready(app_dir):
+        if verified:
             return {
                 "ok": True,
                 "status": "current",
@@ -429,13 +438,15 @@ def _sync_workbench_for_upgrade(
             "LOOPX_WORKBENCH_HOME": str(home),
             "LOOPX_WORKBENCH_REPO": f"https://github.com/{repo}.git",
             "LOOPX_WORKBENCH_REF": revision,
+            "LOOPX_WORKBENCH_RELEASE_BUILD": "1",
         }
         result = subprocess.run(
             ["bash", str(installer_path), "--no-service"],
             env=env, capture_output=True, text=True, encoding="utf-8",
             timeout=timeout_seconds,
         )
-    if result.returncode != 0 or not _workbench_ready(app_dir):
+    if (result.returncode != 0 or not _workbench_ready(app_dir)
+            or not (home / ".git").is_dir() or _checkout_revision(home) != revision):
         return {
             "ok": False,
             "status": "failed",
@@ -444,6 +455,12 @@ def _sync_workbench_for_upgrade(
             "changes_applied": False,
             "returncode": result.returncode,
         }
+    # The installer records the checkout revision before npm runs to protect
+    # local commits. Only a completed build can supply a reusable receipt.
+    evidence = standalone_evidence(app_dir, revision)
+    if _checkout_revision(home) != revision:
+        raise ValueError("Workbench checkout changed during build verification")
+    atomic_json(home / ".git" / RECEIPT, evidence)
     return {
         "ok": True,
         "status": "updated",
@@ -519,21 +536,39 @@ def finish_upgrade(
     payload["changes_applied"] = bool(
         payload.get("changes_applied") or workbench.get("changes_applied") or desktop.get("changes_applied")
     )
-    payload["upgrade_complete"] = (
-        payload.get("upgrade_complete", payload.get("ok")) and desktop["ok"]
-    )
+    previous_complete = payload.get("upgrade_complete", payload.get("ok")) is True
+    workbench_ready = workbench.get("ok") is True
+    payload["upgrade_complete"] = previous_complete and workbench_ready and desktop["ok"] is True
     payload["ok"] = bool(payload.get("ok") and payload["upgrade_complete"])
+    if not previous_complete and payload.get("next_action"):
+        # A pending host prompt or runtime decision still owns recovery even
+        # when both downstream surfaces fail. Keep their individual readbacks.
+        return payload
     if not desktop["ok"]:
         payload["recommended_action"] = (
-            "CLI installation completed; App upgrade is incomplete. Inspect Recovery & updates, then retry `loopx upgrade`."
+            "CLI installation completed. App upgrade is incomplete. Inspect Recovery & updates, then retry `loopx upgrade`."
         )
-        payload["next_action"] = {
-            "kind": "review_or_rollback",
-            "command": "loopx upgrade",
-            "mutating": True,
-            "requires_explicit_approval": True,
-            "reason": payload["recommended_action"],
-        }
+    elif previous_complete and not workbench_ready:
+        # Keep an earlier prompt or runtime recovery action when more than one stage failed.
+        if workbench.get("status") == "preserved_local_edits":
+            action = ("Save your Workbench edits and restore a clean checkout, "
+                      "or set LOOPX_WORKBENCH_DIR to an intentionally built local copy.")
+        elif workbench.get("status") == "explicit_unbuilt":
+            action = "Build the selected Workbench checkout without discarding local edits."
+        elif workbench.get("status") == "prerequisites_missing":
+            action = "Install Git, Node.js and npm for Workbench."
+        else:
+            action = "Check the Workbench installation and build requirements."
+        payload["recommended_action"] = f"{action} Then retry the same `loopx upgrade` command."
+    else:
+        return payload
+    payload["next_action"] = {
+        "kind": "review_or_rollback",
+        "command": "loopx upgrade",
+        "mutating": True,
+        "requires_explicit_approval": True,
+        "reason": payload["recommended_action"],
+    }
     return payload
 
 
@@ -561,6 +596,8 @@ def render_upgrade_markdown(payload: dict[str, Any]) -> str:
             else ""
         ),
     ]
+    if workbench := payload.get("workbench_upgrade"):
+        lines.append(f"- Workbench: {workbench.get('status', 'not checked')}")
     if not payload.get("ok"):
         lines.append(
             f"- Next: {payload.get('recommended_action') or payload.get('error')}"

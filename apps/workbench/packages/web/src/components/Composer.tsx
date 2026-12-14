@@ -222,6 +222,8 @@ const SAVE_DELAY_MS = 400;
 
 interface Props {
   referenceSource?: ReferenceSource;
+  /** Goal loops use explicit context attachment and keep inline @ text literal. */
+  referenceOnMention?: boolean;
   reference?: ReferenceAction | null;
   onReferenceConsumed?: (id?: string) => void;
   /**
@@ -287,12 +289,6 @@ interface Props {
   right: ReactNode;
   /** Host-owned extension actions stay reachable when the phone composer is collapsed. */
   composerActions?: ReactNode;
-  /** Manual dispatch entry housed inside the bottom-left '+' popover menu. */
-  onManualDispatch?: (draftText: string) => void;
-  /** Default dispatch preset settings entry housed inside the bottom-left '+' popover menu. */
-  onOpenDispatchPresets?: () => void;
-  /** Compact subtitle summarizing the active default dispatch preset inside the '+' menu. */
-  dispatchPresetHint?: string | null;
   voiceControls?: ReactNode;
   /** The agent's own slash commands. */
   commands: SlashCommand[];
@@ -386,9 +382,6 @@ export function Composer({
   left,
   right,
   composerActions,
-  onManualDispatch,
-  onOpenDispatchPresets,
-  dispatchPresetHint,
   voiceControls,
   commands,
   goal,
@@ -421,6 +414,7 @@ export function Composer({
   mentionIcon,
   mentionExtra,
   referenceSource,
+  referenceOnMention = true,
   reference,
   onReferenceConsumed,
 }: Props) {
@@ -582,13 +576,13 @@ export function Composer({
   useEffect(() => {
     const previous = referenceMention.current;
     if (previous && (previous.scope !== scope || !text.startsWith(previous.prefix))) referenceMention.current = null;
-    if (!referenceSource || !mentionMatch || addOpen || text !== draftRef.current.text) return;
+    if (!referenceOnMention || !referenceSource || !mentionMatch || addOpen || text !== draftRef.current.text) return;
     const prefix = text.slice(0, mentionMatch.start + 1);
     // Closing a picker dismisses this @ even if focus/caret events or a parent refresh arrive later.
     if (referenceMention.current?.prefix === prefix) return;
     referenceMention.current = { scope, prefix };
     openReferences(mentionMatch.query);
-  }, [referenceSource, text, scope, mentionMatch?.start, mentionMatch?.query, addOpen]);
+  }, [referenceSource, referenceOnMention, text, scope, mentionMatch?.start, mentionMatch?.query, addOpen]);
   const pickerPending = useRef(false);
   const [pickingReference, setPickingReference] = useState(false);
   const setPickerPending = (value: boolean) => { pickerPending.current = value; setPickingReference(value); };
@@ -1687,13 +1681,10 @@ export function Composer({
                 collaboration={collaboration ? { active: !!collaborationActive, open: () => setCollaborationSignal(value => value + 1) } : undefined}
                 attachDisabled={Boolean(attachmentsBlocked)}
                 attachTitle={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('composer.attachHint')}
-                onManualDispatch={onManualDispatch ? () => onManualDispatch(draftRef.current.text.trim()) : undefined}
-                onOpenDispatchPresets={onOpenDispatchPresets}
-                dispatchPresetHint={dispatchPresetHint}
                 onReference={referenceSource ? () => openReferences() : undefined}
                 onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} onBrowse={browse} />}
             </Popover>}
-            {referenceSource && !surfaceClean && <Popover key={scope} label={t('references.add')} triggerLabel={t('references.add')} triggerClassName="tool-btn icon-only"
+            {referenceSource && <Popover key={scope} anchorRef={surfaceClean ? addRef : undefined} label={t('references.add')} triggerLabel={t('references.add')} triggerClassName="tool-btn icon-only"
               trigger={<span aria-hidden="true">@</span>} openSignal={referenceSignal} panelClassName="context-picker-panel" disabled={disabled || busy}>
               {close => <ReferencePicker source={referenceSource} scope={scope} initialQuery={referenceQuery} agents={mentionOptions.filter(m => !mentions.some(v => v.id === m.id && v.kind === m.kind))}
                 onPending={value => { if (scopeRef.current === scope) setPickerPending(value); }}

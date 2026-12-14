@@ -325,6 +325,8 @@ def handle_update_command(
 
                     payload = finish_upgrade(payload, timeout_seconds=args.timeout_seconds, progress=progress.report)
     except Exception as exc:
+        from .update_operation import ActiveUpdateConflict
+
         payload = {
             "ok": False,
             "schema_version": "loopx_update_plan_v0",
@@ -335,7 +337,8 @@ def handle_update_command(
             "execute_requested": update_action is UpdateAction.APPLY,
             "changes_applied": False,
             "error": str(exc),
-            "recommended_action": "fix update planning or installation before retrying",
+            "recommended_action": (str(exc) if isinstance(exc, ActiveUpdateConflict)
+                                   else "fix update planning or installation before retrying"),
         }
     finally:
         progress.stop()

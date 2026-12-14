@@ -11,6 +11,7 @@ export interface AgentHandoff {
   source: { goalId: string; agentId: string; goalInstanceId: string | null };
   sessionId?: string;
   turnId?: string;
+  priorPreparationTurnIds?: string[];
   model: string;
   effort: string;
 }
@@ -46,6 +47,16 @@ export interface GoalBinding {
   goalInstanceId: string | null;
   workspace: string;
   permission: GoalPermission;
+}
+
+/** Link views can open a bound receiver, never a directory or an unconfirmed replacement. */
+export function hasLinkedReceiver(binding?: GoalBinding | null): boolean {
+  if (!binding) return false;
+  const { handoff, managedLaunch } = binding;
+  if (handoff) return Boolean(handoff.phase === 'completed' && handoff.sessionId?.trim()
+    && handoff.source.agentId && handoff.source.goalId === binding.goalId
+    && handoff.source.goalInstanceId === binding.goalInstanceId);
+  return Boolean(binding.managedAgentId && managedLaunch?.sessionId?.trim());
 }
 
 /** The binding a thread carries when it is a Goal conversation; absent on an ordinary thread. */
@@ -278,11 +289,10 @@ export function defaultGoalPermission(cap: GoalAgentCapability | undefined): Goa
  */
 export const permissionCopy = (p: GoalPermission, cap?: GoalAgentCapability): { label: string; hint: string } => {
   if (p === 'full_access') return { label: t('loopx.goal.perm.full_access'), hint: t('loopx.goal.perm.full_access.hint') };
-  const dispatchHint = cap?.permissions.find(row => row.id === p)?.dispatchUnavailable ? ' ' + t('loopx.goal.dispatchUnavailable') : '';
-  if (p === 'read_only') return { label: t('loopx.goal.perm.read_only'), hint: t('loopx.goal.perm.read_only.hint') + dispatchHint };
+  if (p === 'read_only') return { label: t('loopx.goal.perm.read_only'), hint: t('loopx.goal.perm.read_only.hint') };
   const sandboxed = cap?.permissions.find((row) => row.id === 'workspace_auto')?.sandboxed === true;
   return sandboxed
-    ? { label: t('loopx.goal.perm.workspace_auto'), hint: t('loopx.goal.perm.workspace_auto.hint') + dispatchHint }
+    ? { label: t('loopx.goal.perm.workspace_auto'), hint: t('loopx.goal.perm.workspace_auto.hint') }
     : { label: t('loopx.goal.perm.workspace_open'), hint: t('loopx.goal.perm.workspace_open.hint') };
 };
 
