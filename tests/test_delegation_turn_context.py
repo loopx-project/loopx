@@ -363,12 +363,16 @@ raise SystemExit(main())
     else:
         assert inbox_turn_id == TURN_ID
 
-    def inbox_items(*extra, cwd=workspace, argv=inbox_argv):
+    def inbox_view(*extra, cwd=workspace, argv=inbox_argv):
         markdown = run_generated(shlex.join([*argv, *extra]), cwd=cwd)
         delivery = json.loads(markdown.split("```json\n", 1)[1].split("\n```", 1)[0])
         if delivery.get("read_complete") is False:
             delivery = json.loads(read_capture(delivery["command"], cwd=cwd))
-        return delivery.get("peer_returns", {}).get("items", [])
+        return delivery
+
+    def inbox_items(*extra, **options):
+        view = inbox_view(*extra, **options)
+        return [item for page in view.get("pages", [view]) for item in page.get("peer_returns", {}).get("items", [])]
 
     def inbox(*extra, cwd=workspace, request_id=rid, argv=inbox_argv):
         return next(row for row in inbox_items(*extra, cwd=cwd, argv=argv) if row["request_id"] == request_id)
@@ -425,6 +429,25 @@ raise SystemExit(main())
         receipt = read_generated(shlex.join(ack))
         assert receipt["status"] == "consumed" and receipt.get("replay", False) is replay, receipt
     assert not any(row["request_id"] == rid for row in inbox_items())
+
+    # The native Markdown opening must preserve a result whose delivery
+    # still needs verification, even after consuming an unrelated peer reply.
+    from loopx.chat_store import ChatSessionStore
+
+    store = ChatSessionStore(runtime)
+    parent = store.create_session(goal_id="loopx-manager", agent_id="codex",
+        adapter_kind="codex_app_server", upstream_thread_id="original", channel_id="manager")
+    message, _ = store.create_turn(parent["session_id"], client_turn_id="a", message="Check source.", origin="web")
+    pending = deliver(runtime, registry, session=parent, turn=message, source_store=store,
+        request={"goal_id": GOAL_ID, "agent_id": AGENT_ID, "brief": brief})["request_id"]
+    acknowledge(runtime, GOAL_ID, AGENT_ID, pending, "adopt", "Review source", registry=registry)
+    report(runtime, GOAL_ID, AGENT_ID, pending, "conclusion", "Checked result.", registry=registry)
+    path = _root(runtime) / "replies" / pending / "conclusion.delivery.json"
+    path.write_text(json.dumps({"status": "verification_required", "error": "provider_delivery_unverified"}))
+    view = inbox_view()
+    item, = [row for page in view.get("pages", [view]) for row in page["items"] if row["request_id"] == pending]
+    assert item["inbox_state"] == "settled"
+    assert [reply["status"] for reply in item["return_replies"]] == ["verification_required"]
 
     lease("release", *owner, "--expected-version", str(renewed["version"]))
     second = deliver_review("fixture-review-after-release")

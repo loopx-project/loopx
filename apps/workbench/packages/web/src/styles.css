@@ -4076,6 +4076,19 @@ a.pop-item {
 .attached-history .row .ghost { align-self: flex-start; margin-top: 8px; }
 .attached-history .row.user .ghost { align-self: flex-end; }
 .attached-history .original-messages { grid-template-columns: minmax(0, 1fr); margin-top: 0; }
+.receiver-reply-slot:empty { display: none; }
+.receiver-reply-slot .original-composer { margin: 0; max-height: 42dvh; overflow-y: auto; }
+.receiver-reply-slot .original-composer textarea { font-size: 16px; }
+.original-reply-access {
+  padding-block: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
 .attached-history > .ghost { align-self: center; }
 .handoff-details summary,
 .original-prior-error summary { cursor: pointer; font-size: 13px; }
