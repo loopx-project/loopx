@@ -5,6 +5,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..workflow_skill_install import (
+    WORKFLOW_SKILL_INSTALL_SCHEMA_VERSION,
     render_workflow_skill_install_markdown,
     workflow_skill_install,
 )
@@ -70,6 +71,21 @@ def register_workflow_skills_command(
     )
 
 
+def _require_non_empty_path(value: object, flag: str) -> Path:
+    text = str(value)
+    if not text.strip():
+        raise ValueError(f"{flag} must be a non-empty path")
+    return Path(text).expanduser()
+
+
+def _require_directory_candidate(path: Path, flag: str) -> Path:
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"{flag} must not be a broken symbolic link")
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"{flag} must be a directory path, not a regular file")
+    return path
+
+
 def handle_workflow_skills_command(
     args: argparse.Namespace,
     *,
@@ -78,14 +94,52 @@ def handle_workflow_skills_command(
 ) -> int | None:
     if args.command != "workflow-skills":
         return None
-    payload = workflow_skill_install(
-        skills_dir=Path(args.skills_dir) if args.skills_dir else None,
-        execute=bool((args.install or args.uninstall) and not args.dry_run),
-        uninstall=bool(args.uninstall),
-        cli_bin=args.cli_bin,
-        host_surface=args.host_surface,
-        agy_home=getattr(args, "agy_home", None),
+    execute = bool((args.install or args.uninstall) and not args.dry_run)
+    uninstall = bool(args.uninstall)
+    operation = (
+        ("uninstall" if execute else "uninstall_preview")
+        if uninstall
+        else ("install" if execute else "inspect")
     )
+    resolved_skills_dir: Path | None = None
+    try:
+        if args.skills_dir is not None:
+            resolved_skills_dir = _require_directory_candidate(
+                _require_non_empty_path(args.skills_dir, "--skills-dir"),
+                "--skills-dir",
+            )
+        raw_agy_home = getattr(args, "agy_home", None)
+        agy_home: str | None = None
+        if raw_agy_home is not None:
+            agy_home = str(
+                _require_directory_candidate(
+                    _require_non_empty_path(raw_agy_home, "--agy-home"),
+                    "--agy-home",
+                )
+            )
+        cli_bin: str | None = None
+        if args.cli_bin is not None:
+            if not str(args.cli_bin).strip():
+                raise ValueError("--cli-bin must not be empty")
+            cli_bin = str(args.cli_bin)
+        payload = workflow_skill_install(
+            skills_dir=resolved_skills_dir,
+            execute=execute,
+            uninstall=uninstall,
+            cli_bin=cli_bin,
+            host_surface=args.host_surface,
+            agy_home=agy_home,
+        )
+    except (ValueError, OSError) as exc:
+        payload = {
+            "ok": False,
+            "schema_version": WORKFLOW_SKILL_INSTALL_SCHEMA_VERSION,
+            "operation": operation,
+            "skills_dir": (
+                str(resolved_skills_dir) if resolved_skills_dir is not None else None
+            ),
+            "reason": str(exc),
+        }
     print_payload(
         payload,
         output_format(args),
