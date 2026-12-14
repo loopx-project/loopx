@@ -4,6 +4,7 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 
+from ..command_invocation import validate_cli_bin
 from ..host_mode_planner import (
     SUPPORTED_HOST_CAPABILITIES,
     SUPPORTED_INTENTS,
@@ -12,6 +13,86 @@ from ..host_mode_planner import (
     build_host_mode_plan,
     render_host_mode_plan_markdown,
 )
+from ..paths import validate_goal_id_path_segment
+
+
+def _require_directory_candidate(path: Path, *, flag: str, field: str) -> Path:
+    if path.is_symlink() and not path.exists():
+        raise HostModePlanError(
+            field=field, reason=f"{flag} must not be a broken symbolic link"
+        )
+    if path.exists() and not path.is_dir():
+        raise HostModePlanError(
+            field=field, reason=f"{flag} must be a directory path, not a regular file"
+        )
+    for parent in path.parents:
+        if parent.is_symlink() and not parent.exists():
+            raise HostModePlanError(
+                field=field,
+                reason=f"{flag} must not traverse a broken symbolic link",
+            )
+        if parent.exists():
+            if not parent.is_dir():
+                raise HostModePlanError(
+                    field=field,
+                    reason=f"{flag} parent must be a directory path, not a regular file",
+                )
+            break
+    return path
+
+
+def _validate_host_mode_plan_cli_inputs(
+    args: argparse.Namespace,
+    *,
+    runtime_root: str | None,
+) -> tuple[str, str | None]:
+    raw_registry = getattr(args, "registry", None)
+    if raw_registry is not None and not str(raw_registry).strip():
+        raise HostModePlanError(
+            field="registry", reason="--registry must be a non-empty path"
+        )
+    try:
+        goal_id = validate_goal_id_path_segment(args.goal_id)
+    except ValueError as exc:
+        raise HostModePlanError(field="goal_id", reason=str(exc)) from exc
+    try:
+        validate_cli_bin(str(args.cli_bin))
+    except ValueError as exc:
+        raise HostModePlanError(field="cli_bin", reason=str(exc)) from exc
+    if args.agent_id is not None and not str(args.agent_id).strip():
+        raise HostModePlanError(
+            field="agent_id", reason="--agent-id must not be empty"
+        )
+    for item in args.registered_agents or []:
+        if not str(item).strip():
+            raise HostModePlanError(
+                field="registered_agents",
+                reason="--registered-agent must not be empty",
+            )
+    for item in args.available_capabilities or []:
+        if not str(item).strip():
+            raise HostModePlanError(
+                field="available_capabilities",
+                reason="--available-capability must not be empty",
+            )
+    validated_runtime_root: str | None = None
+    if runtime_root is not None:
+        if not str(runtime_root).strip():
+            raise HostModePlanError(
+                field="runtime_root", reason="--runtime-root must be a non-empty path"
+            )
+        try:
+            expanded = Path(str(runtime_root)).expanduser()
+        except RuntimeError as exc:
+            raise HostModePlanError(
+                field="runtime_root",
+                reason="--runtime-root home directory could not be resolved",
+            ) from exc
+        _require_directory_candidate(
+            expanded, flag="--runtime-root", field="runtime_root"
+        )
+        validated_runtime_root = str(expanded)
+    return goal_id, validated_runtime_root
 
 
 PrintPayload = Callable[
@@ -100,8 +181,11 @@ def handle_host_mode_plan_command(
     if args.command != "host-mode-plan":
         return None
     try:
+        goal_id, validated_runtime_root = _validate_host_mode_plan_cli_inputs(
+            args, runtime_root=runtime_root
+        )
         payload = build_host_mode_plan(
-            goal_id=args.goal_id,
+            goal_id=goal_id,
             user_intent=args.user_intent,
             host_capabilities=args.host_capabilities,
             agent_id=args.agent_id,
@@ -110,9 +194,11 @@ def handle_host_mode_plan_command(
             available_capabilities=args.available_capabilities or None,
             host_identity=args.host_identity,
             registry_path=registry_path,
-            runtime_root=runtime_root,
+            runtime_root=validated_runtime_root,
         )
     except HostModePlanError as exc:
         payload = exc.to_payload()
+    except (ValueError, OSError, RuntimeError) as exc:
+        payload = HostModePlanError(field="cli_input", reason=str(exc)).to_payload()
     print_payload(payload, output_format(args), render_host_mode_plan_markdown)
     return 0 if payload.get("ok") else 1
