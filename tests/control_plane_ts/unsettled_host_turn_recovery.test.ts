@@ -1226,3 +1226,29 @@ test("candidate bindings are revalidated before any verdict", async () => {
     /autonomous replan binding is malformed/,
   );
 });
+
+test("same-address dispatch blocks archival only within the admitted Goal instance", async () => {
+  const current = "ginst_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const retired = "ginst_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  for (const instance of [retired, current]) {
+    const binding = closeoutRequired("shared-turn", "todo_current");
+    const runtime = await runtimeWith([
+      receipt("shared-turn", {...binding, host_dispatch_turn_key: "sha256:" + "b".repeat(64)}, {
+        event_id: "first-guard", goal_ref: {goal_id: GOAL, goal_instance_id: instance},
+      }),
+      receipt("shared-turn", binding, {goal_ref: {goal_id: GOAL, goal_instance_id: current}}),
+    ]);
+    try {
+      const result = await withSourceAdmission(runtime.root, current, async source =>
+        preflightPriorHostTurnCloseout({
+          schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
+          runtime_root: runtime.root, goal_id: GOAL, agent_id: AGENT,
+          exclude_turn_instance_id: "later", ...source,
+        }));
+      assert.equal(candidateFrom(result).prior_turn_instance_id, "shared-turn");
+      assert.equal((result.archival_eligibility as JsonObject).side_effect_free, instance === retired);
+    } finally {
+      await runtime.close();
+    }
+  }
+});
