@@ -3067,6 +3067,7 @@ export const zh = {
   'loopx.delegation.to': '委派给',
   'loopx.delegation.returned': '已回传',
   'loopx.delegation.returning': '待回传',
+  'loopx.delegation.cancelled': '已取消',
   'loopx.delegation.unknown': '状态待核实',
   'loopx.delegation.adopted': '已采纳',
   'loopx.delegation.deferred': '已暂缓',

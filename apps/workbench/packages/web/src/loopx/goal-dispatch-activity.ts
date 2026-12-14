@@ -47,6 +47,8 @@ function safe(value: unknown, limit = 160) {
 }
 
 export function delegationState(row: ManagerDelegation) {
+  // Cancellation ends the request without erasing its earlier decisions and replies.
+  if (row.requestCancelled) return 'cancelled';
   if (row.returnStatus === 'delivered' && !row.hasRemainingWork) return 'returned';
   if (row.returnStatus === 'queued') return 'returning';
   if ((row.returnStatus != null && row.returnStatus !== 'delivered') || row.decision === 'unavailable') return 'unknown';

@@ -3065,6 +3065,7 @@ export const ja: Messages = {
   'loopx.delegation.to': '依頼先',
   'loopx.delegation.returned': '返答済み',
   'loopx.delegation.returning': '返答待ち',
+  'loopx.delegation.cancelled': 'キャンセル済み',
   'loopx.delegation.unknown': '要確認',
   'loopx.delegation.adopted': '採用済み',
   'loopx.delegation.deferred': '保留',

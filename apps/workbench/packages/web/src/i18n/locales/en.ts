@@ -3069,6 +3069,7 @@ export const en: Messages = {
   'loopx.delegation.to': 'Delegate to',
   'loopx.delegation.returned': 'Returned',
   'loopx.delegation.returning': 'Awaiting return',
+  'loopx.delegation.cancelled': 'Cancelled',
   'loopx.delegation.unknown': 'Unverified',
   'loopx.delegation.adopted': 'Adopted',
   'loopx.delegation.deferred': 'Deferred',

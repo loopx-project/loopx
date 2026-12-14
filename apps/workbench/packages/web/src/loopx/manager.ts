@@ -36,6 +36,7 @@ export interface ManagerDelegation {
   decision: string;
   returnStatus: string | null;
   hasRemainingWork?: boolean;
+  requestCancelled?: boolean;
 }
 
 function objectRow(value: unknown): Record<string, unknown> {
@@ -52,6 +53,10 @@ function readDelegations(message: Record<string, unknown>, goalId?: string): Man
       || typeof row.agent_id !== 'string' || !row.agent_id
       || typeof row.goal_id !== 'string' || !row.goal_id || (goalId && row.goal_id !== goalId)) continue;
     const purpose = objectRow(row.brief).purpose;
+    const control = objectRow(row.request_control);
+    const cancelled = control.control_state === 'cancelled' && control.request_id === row.request_id
+      && typeof row.request_revision === 'number' && Number.isSafeInteger(row.request_revision)
+      && row.request_revision > 0 && control.revision === row.request_revision;
     const returns = Array.isArray(row.returns) ? row.returns.map(objectRow) : [];
     const conclusion = returns.filter(reply => reply.phase === 'conclusion'
       && (row.request_revision === undefined
@@ -62,6 +67,7 @@ function readDelegations(message: Record<string, unknown>, goalId?: string): Man
       purpose: typeof purpose === 'string' ? purpose : '',
       readStatus: typeof row.read_status === 'string' ? row.read_status : 'unavailable',
       decision: typeof row.decision === 'string' ? row.decision : 'unavailable',
+      ...(cancelled ? { requestCancelled: true } : {}),
       ...(conclusion?.has_remaining_work === true && !conclusion.error ? { hasRemainingWork: true } : {}),
       returnStatus: conclusion && !conclusion.error && typeof conclusion.status === 'string'
         ? conclusion.status : conclusion ? 'unavailable' : null,
@@ -112,7 +118,7 @@ export const DEFAULT_MANAGER_HISTORY_LIMIT = 30;
 export function hasPendingGoalReturns(messages: readonly ManagerMessage[] | null, goalId: string): boolean {
   if (!messages) return false;
   return messages.slice(-DEFAULT_MANAGER_HISTORY_LIMIT).some(message => message.delegations?.some(item => {
-    if (item.goalId !== goalId) return false;
+    if (item.goalId !== goalId || item.requestCancelled) return false;
     if (item.returnStatus !== null) return item.returnStatus === 'queued'
       || (item.returnStatus === 'delivered' && item.hasRemainingWork === true);
     return item.decision === 'pending' || item.decision === 'not_recorded'
