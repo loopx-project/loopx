@@ -83,6 +83,7 @@ from .host_failure import (
     bind_recovery_native_session,
 )
 from .host_process_transport import HostRequestFinalizer
+from .session_recovery import HostResultWithStoredSession
 from .subagent_execution_topology import (
     child_execution_receipts_json_schema,
 )
@@ -1406,7 +1407,7 @@ def run_codex_cli_host(
         return dispatch(source, on_usage_observed=observed[-1].update if on_usage_observed else None, **options)
 
     try:
-        return invoke(
+        result = invoke(
             request,
             session_id=session_id,
             mcp_server=mcp_server,
@@ -1422,5 +1423,8 @@ def run_codex_cli_host(
             finalize_request=finalize_for_dispatch if finalize_request is not None else None,
             input_text=initial_prompt if finalize_request is None else None,
         )
+        if written_doc is not None and not fresh_iteration and oar_runtime_id == "codex":
+            return HostResultWithStoredSession(result, written_doc["session_id"])
+        return result
     finally:
         observe_codex_attempt(observed, on_usage_observed)

@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Every loopback service the App must reach before it opens the workspace.
+/// Loopback services required for full runtime adoption.
 pub const SERVICE_KINDS: [ServiceKind; 1] = [ServiceKind::Chat];
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -175,6 +175,7 @@ pub struct ServiceSet {
     /// True when a stale LoopX service was restarted so the running frontend
     /// was transparently moved onto the current installed release.
     pub healed: bool,
+    chat_deferred: bool,
     workspace_launch_url: Option<tauri::Url>,
     isolated_workbench_state: Option<tempfile::TempDir>,
 }
@@ -201,7 +202,14 @@ impl ServiceSet {
         &self.runtime
     }
 
+    pub(crate) fn chat_deferred(&self) -> bool {
+        self.chat_deferred
+    }
+
     pub(crate) fn runtime_identity(&self) -> Option<&serde_json::Value> {
+        if self.chat_deferred {
+            return None;
+        }
         self.runtime.identity.as_ref()
     }
 
@@ -223,28 +231,74 @@ impl ServiceSet {
         workbench_dir: Option<&Path>,
         progress: impl Fn(&[ServiceKind]) + Sync,
     ) -> Result<Self, ServiceError> {
+        let chat = Self::start_chat(runtime, endpoints, progress);
+        Self::open_workspace(runtime, endpoints, chat, || {
+            start_workbench(runtime, endpoints, workbench_dir)
+        })
+    }
+
+    pub(crate) fn start_chat(
+        runtime: &SelectedRuntime,
+        endpoints: &ServiceEndpoints,
+        progress: impl FnOnce(&[ServiceKind]),
+    ) -> Result<Self, ServiceError> {
         #[cfg(target_os = "macos")]
         if !endpoints.isolated {
             align_managed_runtime(runtime, endpoints)?;
         }
         progress(&SERVICE_KINDS);
-        let mut services = Self::collect(
+        Self::collect(
             [connect(ServiceKind::Chat, runtime, endpoints)],
             runtime.clone(),
-        )?;
-        if endpoints.surface == WorkspaceSurface::Workbench {
-            match start_workbench(runtime, endpoints, workbench_dir) {
-                Ok((launch_url, isolated_state)) => {
-                    services.workspace_launch_url = Some(launch_url);
-                    services.isolated_workbench_state = isolated_state;
-                }
-                Err(error) => {
-                    services.stop();
-                    return Err(error);
-                }
+        )
+    }
+
+    fn open_workspace(
+        runtime: &SelectedRuntime,
+        endpoints: &ServiceEndpoints,
+        chat: Result<Self, ServiceError>,
+        launch: impl FnOnce() -> Result<(tauri::Url, Option<tempfile::TempDir>), ServiceError>,
+    ) -> Result<Self, ServiceError> {
+        let mut services = match chat {
+            Ok(services) => services,
+            // Core deferred a managed switch. Check the existing listener is
+            // still Chat without certifying it as the selected release. The
+            // independent Workbench start never asks to spawn another Core.
+            Err(error)
+                if error.0 == "chat_work_pending"
+                    && endpoints.surface == WorkspaceSurface::Workbench
+                    && !endpoints.isolated
+                    && probe_on_port(
+                        ServiceKind::Chat,
+                        endpoints.port(ServiceKind::Chat),
+                        None,
+                    ) == Probe::Matching =>
+            {
+                let mut pending = Self::empty(runtime.clone());
+                pending.chat_deferred = true;
+                pending
             }
+            Err(error) => return Err(error),
+        };
+        if endpoints.surface == WorkspaceSurface::Workbench {
+            // Drop reclaims the set's own children on a failed launch.
+            let (launch_url, isolated_state) = launch()?;
+            services.workspace_launch_url = Some(launch_url);
+            services.isolated_workbench_state = isolated_state;
         }
         Ok(services)
+    }
+
+    fn empty(runtime: SelectedRuntime) -> Self {
+        Self {
+            owned: Vec::new(),
+            runtime,
+            last_recovery_attempt: None,
+            healed: false,
+            chat_deferred: false,
+            workspace_launch_url: None,
+            isolated_workbench_state: None,
+        }
     }
 
     /// Fold finished connection attempts into one owned set. Every outcome
@@ -254,14 +308,7 @@ impl ServiceSet {
         outcomes: [ServiceOutcome; N],
         runtime: SelectedRuntime,
     ) -> Result<Self, ServiceError> {
-        let mut services = Self {
-            owned: Vec::new(),
-            runtime,
-            last_recovery_attempt: None,
-            healed: false,
-            workspace_launch_url: None,
-            isolated_workbench_state: None,
-        };
+        let mut services = Self::empty(runtime);
         let mut failure = None;
         for outcome in outcomes {
             services.owned.extend(outcome.owned);
@@ -500,6 +547,9 @@ fn managed_runtime_alignment_result(
         .as_str()
         .and_then(activation_error_code)
         .unwrap_or("service_runtime_alignment_failed");
+    if code == "chat_work_pending" && !(payload["ok"] == false && payload["status"] == "deferred") {
+        return Err(ServiceError("service_runtime_alignment_failed".into()));
+    }
     Err(ServiceError(code.into()))
 }
 
@@ -522,6 +572,7 @@ pub(crate) fn owned_set_for_test(children: Vec<GroupChild>) -> ServiceSet {
         },
         last_recovery_attempt: None,
         healed: false,
+        chat_deferred: false,
         workspace_launch_url: None,
         isolated_workbench_state: None,
     }

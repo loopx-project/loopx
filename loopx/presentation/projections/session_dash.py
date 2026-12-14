@@ -186,6 +186,28 @@ def _todo_tally(
     }
 
 
+def _is_missing_placeholder_goal(
+    run_goal: Mapping[str, Any],
+    status_item: Mapping[str, Any],
+) -> bool:
+    """True for a synthetic placeholder emitted for an unknown ``goal_id``.
+
+    ``collect_status(..., goal_id=unknown)`` synthesizes one ``run_history``
+    placeholder with ``registry_member=False``, ``index_exists=False``, zero
+    runs, and no attention item. Filtering it keeps missing-goal queries
+    fail-closed while preserving real registered goals (even with zero runs)
+    and real legacy runtime goals that have recorded runs or attention items.
+    """
+
+    return (
+        run_goal.get("registry_member") is False
+        and run_goal.get("index_exists") is False
+        and not run_goal.get("latest_runs")
+        and _int(run_goal.get("unique_runs")) == 0
+        and not status_item
+    )
+
+
 def _goal_entry(
     *,
     goal_id: str,
@@ -273,6 +295,10 @@ def build_session_dash_projection(
     when omitted the whole fleet is projected.
     """
 
+    focus_goal_id = (
+        str(focus_goal_id).strip() or None if focus_goal_id is not None else None
+    )
+
     status_map = _as_mapping(status_payload)
     history = _as_mapping(run_history)
     todo_map = _as_mapping(todo_index)
@@ -283,7 +309,15 @@ def build_session_dash_projection(
     status_by_goal = {str(item.get("goal_id") or ""): item for item in attention_items}
 
     goals = _as_mappings(history.get("goals"))
-    goals_by_id = {str(goal.get("id") or ""): goal for goal in goals if goal.get("id")}
+    goals_by_id = {
+        str(goal.get("id") or ""): goal
+        for goal in goals
+        if goal.get("id")
+        and not _is_missing_placeholder_goal(
+            goal,
+            status_by_goal.get(str(goal.get("id") or ""), {}),
+        )
+    }
 
     todo_items = _as_mappings(todo_map.get("items"))
 
@@ -295,13 +329,17 @@ def build_session_dash_projection(
         session_id = _text(agent.get("agent_id"), limit=120)
         if not session_id:
             continue
-        goal_ids = [
-            str(goal_id)
-            for goal_id in (agent.get("goal_ids") or [])
-            if goal_id and str(goal_id) in goals_by_id
-        ]
-        if focus_goal_id and focus_goal_id not in goal_ids:
-            continue
+        seen_goal_ids: set[str] = set()
+        goal_ids: list[str] = []
+        for raw_goal_id in agent.get("goal_ids") or []:
+            goal_id = str(raw_goal_id or "")
+            if goal_id and goal_id in goals_by_id and goal_id not in seen_goal_ids:
+                seen_goal_ids.add(goal_id)
+                goal_ids.append(goal_id)
+        if focus_goal_id:
+            if focus_goal_id not in seen_goal_ids:
+                continue
+            goal_ids = [focus_goal_id]
         goal_entries: list[dict[str, Any]] = []
         for goal_id in goal_ids:
             run_goal = goals_by_id[goal_id]
@@ -330,20 +368,26 @@ def build_session_dash_projection(
     sessions.sort(key=lambda session: session["session_id"].lower())
 
     # Goals that no session declares land in an explicit unassigned bucket so
-    # nothing silently disappears from the operator's view.
+    # nothing silently disappears from the operator's view, including when
+    # focusing on an unscoped/unassigned goal.
+    if focus_goal_id:
+        candidate_unassigned_ids = (
+            [focus_goal_id] if focus_goal_id in goals_by_id else []
+        )
+    else:
+        candidate_unassigned_ids = sorted(goals_by_id)
     unassigned: list[dict[str, Any]] = []
-    if not focus_goal_id:
-        for goal_id in sorted(goals_by_id):
-            if goal_id in assigned_goal_ids:
-                continue
-            unassigned.append(
-                _goal_entry(
-                    goal_id=goal_id,
-                    status_item=status_by_goal.get(goal_id, {}),
-                    run_goal=goals_by_id[goal_id],
-                    todo_items=todo_items,
-                )
+    for goal_id in candidate_unassigned_ids:
+        if goal_id in assigned_goal_ids:
+            continue
+        unassigned.append(
+            _goal_entry(
+                goal_id=goal_id,
+                status_item=status_by_goal.get(goal_id, {}),
+                run_goal=goals_by_id[goal_id],
+                todo_items=todo_items,
             )
+        )
 
     all_goal_ids = list(goals_by_id) if not focus_goal_id else [
         goal_id for goal_id in goals_by_id if goal_id == focus_goal_id

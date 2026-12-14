@@ -29,11 +29,17 @@ def _peer_checkout(steward, tmp_path, monkeypatch, provider, *, candidate=None):
     )
     sid = session["session_id"]
     row = store.load_session(sid)
-    agent, repo = row["managed_agent_id"], original.parent
+    agent = row["managed_agent_id"]
     # Plain conversation input and a leased Todo have different host policies.
     assert service.inspect(sid, agent_id=agent)["message_read_only"] is True
     assert "message_read_only" not in service.inspect(sid, agent_id="other")
     assert Path(row["codex_home"]).is_relative_to(tmp_path)
+    prepare_peer_repository(runtime, row["goal_id"], original)
+    return service, row, agent, todo, original, capture
+
+
+def prepare_peer_repository(runtime, goal_id, original):
+    repo = original.parent
     git(repo, "init", "-b", "main")
     git(repo, "add", original.name)
     git(repo, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
@@ -42,14 +48,13 @@ def _peer_checkout(steward, tmp_path, monkeypatch, provider, *, candidate=None):
     git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
     original.write_text("local edit")
     registry = json.loads(runtime.registry_path.read_text())
-    goal = next(g for g in registry["goals"] if g["id"] == row["goal_id"])
+    goal = next(g for g in registry["goals"] if g["id"] == goal_id)
     goal["coordination"]["registered_agents"].append("peer")
     # Pre-existing workspace ownership is sufficient, even if a later approval
     # only records one additional path. No second repository grant is required.
     goal["coordination"]["write_scope"] = [repo.resolve().as_posix() + "/**"]
     goal["coordination"].pop("checkpointed_boundary_authority", None)
     runtime.registry_path.write_text(json.dumps(registry))
-    return service, row, agent, todo, original, capture
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -83,7 +88,7 @@ def test_implicit_progress_uses_the_checkout_that_can_settle(steward, tmp_path, 
     assert original.read_text() == "local edit"
 
 
-def _prior_choice_timeout(service, runtime, sid, agent, actor, todos):
+def _prior_choice_timeout(service, runtime, sid, agent, actor, todos, *, missing_response=False):
     # A retained pre-isolation attempt. Both the transcript and the native
     # events predate the independent checkout and must stay unchanged.
     rows = continuation.native_agent_todos(runtime, actor)
@@ -100,10 +105,15 @@ def _prior_choice_timeout(service, runtime, sid, agent, actor, todos):
               "effects": {"host_invoked": False, "state_written": False, "scheduler_acknowledged": False,
                           "quota_spent": False}}
     for kind, payload in (("agent.phase", {"phase": "manager_context"}), ("manager.context", {}),
-                          ("native_loopx.result", native), ("turn.completed", {})):
+                          ("native_loopx.result", native)):
         store.append_event(sid, tid, kind=kind, payload=payload)
+    response = {"native_loopx": native}
+    if missing_response:
+        store.append_event(sid, tid, kind="turn.completed", payload={})
+    else:
+        store.append_completed_response_events(sid, tid, response=response)
     store.update_turn(sid, tid, status="completed", completed_at="2020-01-01T00:00:00Z", delta_count=0,
-                      response={"native_loopx": native})
+                      response=response)
     store.update_session(sid, active_turn_id=None)
     return store.load_turn(sid, tid)
 
@@ -113,6 +123,7 @@ def _prior_choice_timeout(service, runtime, sid, agent, actor, todos):
     ("implement", False, False), ("validate", False, False),
     pytest.param("validate", True, False, id="after-migration"),
     pytest.param("validate", True, True, id="after-migration-auth"),
+    pytest.param("validate", "incomplete", False, id="after-migration-missing-response"),
 ])
 def test_choice_can_pick_repository_work_under_one_long_interval(
     steward, tmp_path, monkeypatch, provider, action, migrated, auth,
@@ -136,7 +147,9 @@ def test_choice_can_pick_repository_work_under_one_long_interval(
     guard = continuation._should_run_guard(runtime, goal_id=goal, agent_id=agent, allowed_reply_routes=(),
         workspace=original.parent, turn_host="codex-app-server")
     assert guard["effective_action"] == "normal_run" and guard["selected_todo"]["todo_id"] == first
-    prior = _prior_choice_timeout(service, runtime, sid, agent, actor, {first, second}) if migrated else None
+    prior = _prior_choice_timeout(
+        service, runtime, sid, agent, actor, {first, second}, missing_response=migrated == "incomplete",
+    ) if migrated else None
     launches = []
     invoke = CodexAppServerAdapter.start_native_task_turn
 
@@ -155,6 +168,11 @@ def test_choice_can_pick_repository_work_under_one_long_interval(
         assert prepared["continuation"]["independent_worktree"] is True
         assert launches == [] and not store.load_session(sid).get("continue_goal")
     service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    if migrated == "incomplete":
+        assert not pump_managed_session_monitors(runtime)
+        assert not launches and store.load_turn(sid, prior["turn_id"]) == prior
+        assert store.turn_for_client(sid, prior["client_turn_id"] + ".precommit-retry") is None
+        return
     if auth:
         from unittest.mock import Mock
         from loopx.capabilities.native_chat.steward_monitor_pump import clear_steward_monitor_check_hints
