@@ -7,6 +7,7 @@ from .core import (
     PROJECT_SKILL_SURFACES,
     install_project_skill,
     inspect_project_skill,
+    resolve_project_root,
     uninstall_project_skill,
 )
 
@@ -110,33 +111,34 @@ def handle_project_skill_command(
         return None
     surfaces = tuple(getattr(args, "surface", None) or ("codex",))
     try:
+        project_root = resolve_project_root(args.project, require_exists=True)
         if args.project_skill_command == "sync":
             from .worktrees import sync_repository_skills
 
-            payload = sync_repository_skills(args.project, execute=args.execute)
+            payload = sync_repository_skills(project_root, execute=args.execute)
         elif args.all_worktrees:
             from .worktrees import manage_repository_skill
 
             payload = manage_repository_skill(
-                args.project, args.skill, operation=args.project_skill_command,
+                project_root, args.skill, operation=args.project_skill_command,
                 surfaces=surfaces, execute=getattr(args, "execute", False),
             )
         elif args.project_skill_command == "status":
             payload = inspect_project_skill(
-                args.project,
+                project_root,
                 args.skill,
                 surfaces=surfaces,
             )
         elif args.project_skill_command == "install":
             payload = install_project_skill(
-                args.project,
+                project_root,
                 args.skill,
                 surfaces=surfaces,
                 execute=args.execute,
             )
         else:
             payload = uninstall_project_skill(
-                args.project,
+                project_root,
                 args.skill,
                 surfaces=surfaces,
                 execute=args.execute,

@@ -59,6 +59,36 @@ def canonical_project_skill_source(skill_id: str) -> Path:
     raise ValueError(str(source["reason"]))
 
 
+def resolve_project_root(
+    project: str | Path,
+    *,
+    require_exists: bool = False,
+) -> Path:
+    raw = os.fspath(project)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("--project must be a non-empty path")
+    if "\x00" in raw:
+        raise ValueError("--project cannot contain NUL bytes")
+    try:
+        expanded = Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(
+            f"--project home directory could not be expanded: {raw}"
+        ) from exc
+    if expanded.is_symlink() and not expanded.exists():
+        raise ValueError(f"--project target is a dangling symlink: {expanded}")
+    if expanded.exists() and not expanded.is_dir():
+        raise ValueError(f"--project target must be a directory: {expanded}")
+    for parent in expanded.parents:
+        if parent.is_symlink() and not parent.exists():
+            raise ValueError(f"--project parent is a dangling symlink: {parent}")
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"--project parent must be a directory: {parent}")
+    if require_exists and not expanded.is_dir():
+        raise ValueError(f"--project directory does not exist: {expanded}")
+    return expanded.resolve()
+
+
 def project_skill_target(
     project: str | Path,
     skill_id: str,
@@ -67,7 +97,7 @@ def project_skill_target(
     normalized = _normalize_skill_id(skill_id)
     canonical_surface = _normalize_surfaces((surface,))[0]
     return (
-        Path(project).expanduser().resolve()
+        resolve_project_root(project)
         / PROJECT_SKILL_SURFACE_ROOTS[canonical_surface]
         / normalized
     )
@@ -269,7 +299,7 @@ def inspect_project_skill(
 ) -> dict[str, Any]:
     normalized_skill_id = _normalize_skill_id(skill_id)
     normalized_surfaces = _normalize_surfaces(surfaces)
-    project_root = Path(project).expanduser().resolve()
+    project_root = resolve_project_root(project)
     source = (
         source_root or canonical_project_skill_source(normalized_skill_id)
     ).resolve()

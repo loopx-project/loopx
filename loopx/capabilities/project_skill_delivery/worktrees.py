@@ -32,6 +32,7 @@ from .core import (
     inspect_project_skill,
     project_skill_digest,
     project_skill_target,
+    resolve_project_root,
 )
 
 
@@ -349,7 +350,8 @@ def manage_repository_skill(
 ) -> dict[str, Any]:
     if operation not in {"status", "install", "uninstall"}:
         raise ValueError("unsupported repository skill operation")
-    context = resolve_repository_context(project)
+    project_root = resolve_project_root(project, require_exists=True)
+    context = resolve_repository_context(project_root)
     store = _store(context.common_dir)
     if execute:
         with exclusive_file_lock(store, operation="shared-project-skill"):
@@ -449,7 +451,8 @@ def sync_repository_skills(
     *,
     execute: bool = False,
 ) -> dict[str, Any]:
-    context = resolve_repository_context(project)
+    project_root = resolve_project_root(project, require_exists=True)
+    context = resolve_repository_context(project_root)
     store = _store(context.common_dir)
     if execute:
         with exclusive_file_lock(store, operation="shared-project-skill"):

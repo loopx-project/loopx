@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from loopx.capabilities.project_skill_delivery import PROJECT_SKILL_SURFACES
+from loopx.capabilities.project_skill_delivery.core import resolve_project_root
 
 from ._validation import check_record_keys
 from .architecture import build_material_lifecycle_architecture_packet
@@ -45,12 +46,37 @@ def _collection_size(value: object) -> int:
     return 0
 
 
+def _read_wave_rerank_input_text(input_spec: str) -> str:
+    if not isinstance(input_spec, str) or not input_spec.strip():
+        raise ValueError("--input must be a non-empty file path or '-' for stdin")
+    if "\x00" in input_spec:
+        raise ValueError("--input cannot contain NUL bytes")
+    if input_spec == "-":
+        return sys.stdin.read()
+    try:
+        input_path = Path(input_spec).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(
+            f"--input home directory could not be expanded: {input_spec}"
+        ) from exc
+    if input_path.is_symlink() and not input_path.exists():
+        raise ValueError(f"--input is a dangling symlink: {input_path}")
+    for parent in input_path.parents:
+        if parent.is_symlink() and not parent.exists():
+            raise ValueError(f"--input parent is a dangling symlink: {parent}")
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"--input parent must be a directory: {parent}")
+    if not input_path.exists():
+        raise ValueError(f"--input file does not exist: {input_path}")
+    if input_path.is_dir():
+        raise ValueError(
+            f"--input must be a readable file, not a directory: {input_path}"
+        )
+    return input_path.read_text(encoding="utf-8")
+
+
 def _load_wave_rerank_cli_payload(input_spec: str) -> dict[str, object]:
-    raw_text = (
-        sys.stdin.read()
-        if input_spec == "-"
-        else Path(input_spec).expanduser().read_text(encoding="utf-8")
-    )
+    raw_text = _read_wave_rerank_input_text(input_spec)
     decoded: Any = json.loads(raw_text)
     if not isinstance(decoded, Mapping):
         raise ValueError("wave rerank input must be a JSON object")
@@ -227,19 +253,22 @@ def handle_material_lifecycle_command(
         elif args.material_lifecycle_command == "plan-wave-rerank":
             payload = _load_wave_rerank_cli_payload(args.input)
         elif args.material_lifecycle_command == "skill-status":
+            project_root = resolve_project_root(args.project, require_exists=True)
             payload = inspect_project_material_skill(
-                args.project,
+                project_root,
                 surfaces=tuple(args.surface or ("codex",)),
             )
         elif args.material_lifecycle_command == "install-skill":
+            project_root = resolve_project_root(args.project, require_exists=True)
             payload = install_project_material_skill(
-                args.project,
+                project_root,
                 surfaces=tuple(args.surface or ("codex",)),
                 execute=args.execute,
             )
         else:
+            project_root = resolve_project_root(args.project, require_exists=True)
             payload = uninstall_project_material_skill(
-                args.project,
+                project_root,
                 surfaces=tuple(args.surface or ("codex",)),
                 execute=args.execute,
             )
