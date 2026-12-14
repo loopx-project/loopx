@@ -616,6 +616,13 @@ def _apply_unreadable_ledger_fail_closed(
     return blocked
 
 
+def _is_health_blocker_attention(item: Mapping[str, object]) -> bool:
+    return (
+        str(item.get("severity") or "") == "high"
+        or str(item.get("todo_source") or "") == "unavailable"
+    )
+
+
 def _quota_plan_goal_quota(
     *,
     attention: Mapping[str, object],
@@ -626,9 +633,10 @@ def _quota_plan_goal_quota(
     lifecycle_flags: object,
     status: object,
 ) -> dict[str, object]:
+    health_blocked = _is_health_blocker_attention(attention)
     project_asset_quota = _as_dict(project_asset.get("quota"))
     raw_quota = _as_dict_or_none(attention.get("quota"))
-    if raw_quota is None:
+    if raw_quota is None and not health_blocked:
         raw_quota = _as_dict_or_none(goal.get("quota"))
     if not goal_is_stopped(goal) and project_asset_quota:
         quota: dict[str, object] = {**(raw_quota or {}), **project_asset_quota}
@@ -638,11 +646,12 @@ def _quota_plan_goal_quota(
             lifecycle_flags=lifecycle_flags, status=status,
         )
     else:
-        # Stopped Goals intentionally have no attention-queue row. Re-derive
-        # the hard pause from run-history state before any legacy quota fallback
-        # can treat the Goal as waiting or eligible.
+        # Stopped Goals have no attention-queue row, and high-severity or
+        # unavailable-authority health blockers omit attention.quota. Re-derive
+        # quota state instead of reusing run_history's contextless waiting row.
+        severity = "high" if health_blocked else str(attention.get("severity") or "")
         quota = quota_status(
-            goal, waiting_on=waiting_on, severity=str(attention.get("severity") or ""),
+            goal, waiting_on=waiting_on, severity=severity,
             lifecycle_phase=lifecycle_phase, lifecycle_flags=lifecycle_flags, status=status,
         )
     quota = quota_with_handoff_outcome_floor(
@@ -656,7 +665,15 @@ def build_quota_plan(
     status_payload: Mapping[str, object], *, mode: str = "status",
 ) -> dict[str, object]:
     queue_items = _dict_items(_as_dict(status_payload.get("attention_queue")).get("items"))
-    queue_by_goal = {str(item.get("goal_id")): item for item in queue_items if item.get("goal_id")}
+    queue_by_goal: dict[str, dict[str, object]] = {}
+    for queue_item in queue_items:
+        item_goal_id = str(queue_item.get("goal_id") or "")
+        if not item_goal_id:
+            continue
+        existing = queue_by_goal.get(item_goal_id)
+        if existing is not None and _is_health_blocker_attention(existing) and not _is_health_blocker_attention(queue_item):
+            continue
+        queue_by_goal[item_goal_id] = queue_item
     health_items = [item for item in queue_items if not isinstance(item.get("quota"), dict)]
     run_goals = _dict_items(_as_dict(status_payload.get("run_history")).get("goals"))
     status_goal_by_id = {
