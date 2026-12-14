@@ -10,7 +10,7 @@ from ...domain_packs.issue_fix import (
     default_issue_fix_feasibility_ledger_path,
 )
 from ...history import load_index_snapshot, load_registry
-from ...paths import resolve_runtime_root
+from ...paths import resolve_runtime_root, validate_goal_id_path_segment
 from ...rollout_event_log import load_rollout_events, rollout_event_log_path
 from .metrics_supplement import build_issue_fix_metrics_supplement
 
@@ -89,17 +89,21 @@ def build_issue_fix_metrics_supplement_from_args(
     if stdin_input_count > 1:
         raise ValueError("only one metrics supplement input may read from stdin")
 
+    goal_id = validate_goal_id_path_segment(args.goal_id)
     run_history_rows: list[dict[str, Any]] = []
     rollout_event_rows: list[dict[str, Any]] = []
     if registry_path is not None:
-        registry = load_registry(registry_path)
-        runtime_root = resolve_runtime_root(registry, runtime_root_arg)
+        expanded_registry = registry_path.expanduser()
+        registry = load_registry(expanded_registry)
+        runtime_root = resolve_runtime_root(
+            registry, runtime_root_arg, registry_path=expanded_registry
+        )
         run_history_rows = load_index_snapshot(
-            runtime_root / "goals" / args.goal_id / "runs" / "index.jsonl",
+            runtime_root / "goals" / goal_id / "runs" / "index.jsonl",
             include_artifact_status=False,
         ).records
         rollout_event_rows = load_rollout_events(
-            rollout_event_log_path(runtime_root, args.goal_id)
+            rollout_event_log_path(runtime_root, goal_id)
         )
     project = Path(args.project).expanduser()
     return build_issue_fix_metrics_supplement(
@@ -108,12 +112,12 @@ def build_issue_fix_metrics_supplement_from_args(
         period_end=args.period_end,
         feasibility_rows=load_jsonl_rows(
             default_issue_fix_feasibility_ledger_path(
-                project=project, goal_id=args.goal_id
+                project=project, goal_id=goal_id
             )
         ),
         pr_lifecycle_rows=load_jsonl_rows(
             default_issue_fix_domain_state_ledger_path(
-                project=project, goal_id=args.goal_id
+                project=project, goal_id=goal_id
             )
         ),
         event_batch=load_json_object(args.event_json) if args.event_json else None,

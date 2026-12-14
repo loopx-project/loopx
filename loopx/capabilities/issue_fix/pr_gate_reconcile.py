@@ -380,11 +380,13 @@ def reconcile_acknowledged_issue_fix_pr_reviews(
 ) -> dict[str, Any]:
     """Reconcile current review todos from their persisted acknowledgement bindings."""
 
-    runtime_root = (
-        Path(runtime_root_arg).expanduser()
-        if runtime_root_arg
-        else resolve_runtime_root(load_registry(registry_path.expanduser()), None)
-    )
+    if runtime_root_arg:
+        runtime_root = Path(runtime_root_arg).expanduser()
+    else:
+        expanded_registry = registry_path.expanduser()
+        runtime_root = resolve_runtime_root(
+            load_registry(expanded_registry), None, registry_path=expanded_registry
+        )
     receipts = load_issue_fix_pr_review_ack_receipts(
         runtime_root=runtime_root,
         goal_id=goal_id,

@@ -34,9 +34,11 @@ def append_pr_merge_rollout_event(
     if runtime_root_arg:
         runtime_root = Path(runtime_root_arg).expanduser()
     elif registry_path is not None and registry_path.expanduser().exists():
+        expanded_registry = registry_path.expanduser()
         runtime_root = resolve_runtime_root(
-            load_registry(registry_path.expanduser()),
+            load_registry(expanded_registry),
             None,
+            registry_path=expanded_registry,
         )
     else:
         return {

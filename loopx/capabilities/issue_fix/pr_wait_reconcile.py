@@ -24,6 +24,17 @@ from ...control_plane.todos.list_readback import list_goal_todos
 from .pr_lifecycle_rollout import append_pr_merge_rollout_event
 
 
+def _resolve_runtime_root(
+    registry_path: Path, runtime_root_arg: str | None
+) -> Path:
+    if runtime_root_arg:
+        return Path(runtime_root_arg).expanduser()
+    expanded_registry = registry_path.expanduser()
+    return resolve_runtime_root(
+        load_registry(expanded_registry), None, registry_path=expanded_registry
+    )
+
+
 def reconcile_pr_wait_dependencies(
     *, registry_path: Path, runtime_root_arg: str | None, goal_id: str,
     agent_id: str, fetch_timeout_seconds: int = 10,
@@ -31,8 +42,7 @@ def reconcile_pr_wait_dependencies(
 ) -> dict[str, Any]:
     if agent_id not in registered_agent_ids_from_registry(registry_path, goal_id):
         raise ValueError("PR dependency observation requires a registered agent")
-    runtime = (Path(runtime_root_arg).expanduser() if runtime_root_arg
-               else resolve_runtime_root(load_registry(registry_path), None))
+    runtime = _resolve_runtime_root(registry_path, runtime_root_arg)
     log = rollout_event_log_path(runtime, goal_id)
     # All entrypoints share this Goal-local single flight and the existing
     # durable cadence. The lock is coordination, never a second fact ledger.
@@ -54,8 +64,7 @@ def _reconcile_locked(
     agent_id: str, fetch_timeout_seconds: int,
     shared_agent_todos_loader: Callable[[], Sequence[Mapping[str, Any]] | None] | None = None,
 ) -> dict[str, Any]:
-    runtime = (Path(runtime_root_arg).expanduser() if runtime_root_arg
-               else resolve_runtime_root(load_registry(registry_path), None))
+    runtime = _resolve_runtime_root(registry_path, runtime_root_arg)
     # Deliberately omit list --agent-id and display limits. The typed owner must
     # see archived/deferred/claimed facts before choosing this actor's subjects.
     prefetched = shared_agent_todos_loader() if shared_agent_todos_loader is not None else None

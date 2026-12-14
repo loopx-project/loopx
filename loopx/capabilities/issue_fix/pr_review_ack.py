@@ -202,7 +202,10 @@ def _runtime_root(
 ) -> Path:
     if runtime_root_arg:
         return Path(runtime_root_arg).expanduser()
-    return resolve_runtime_root(load_registry(registry_path.expanduser()), None)
+    expanded_registry = registry_path.expanduser()
+    return resolve_runtime_root(
+        load_registry(expanded_registry), None, registry_path=expanded_registry
+    )
 
 
 def issue_fix_pr_review_ack_receipt_from_event(
