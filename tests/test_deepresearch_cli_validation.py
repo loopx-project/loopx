@@ -1,0 +1,261 @@
+"""CLI validation and error-boundary tests for `loopx deepresearch`."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _run_cli(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "loopx.cli", *args],
+        cwd=cwd,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(REPO_ROOT),
+            "LOOPX_USAGE_PING": "0",
+        },
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+
+
+def _assert_cli_error(
+    result: subprocess.CompletedProcess[str],
+    *,
+    action: str,
+    error_substring: str | None = None,
+) -> dict[str, object]:
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    assert "Traceback" not in result.stdout
+    payload = json.loads(result.stdout)
+    assert isinstance(payload, dict)
+    assert payload["ok"] is False
+    assert payload["action"] == action
+    if error_substring is not None:
+        assert error_substring in str(payload.get("error") or "")
+    return payload
+
+
+@pytest.mark.parametrize(
+    ("action", "extra_args"),
+    [
+        ("start", ["--question", "test question"]),
+        ("status", []),
+        ("report", []),
+        ("close", []),
+    ],
+)
+@pytest.mark.parametrize("blank_project", ["", "   "])
+def test_blank_project_fails_closed_without_mutating_cwd(
+    tmp_path: Path,
+    action: str,
+    extra_args: list[str],
+    blank_project: str,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    result = _run_cli(
+        "--format",
+        "json",
+        "deepresearch",
+        action,
+        "--project",
+        blank_project,
+        *extra_args,
+        cwd=outside,
+    )
+    _assert_cli_error(
+        result,
+        action=action,
+        error_substring="--project must be a non-empty directory path",
+    )
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("action", "extra_args"),
+    [
+        ("start", ["--question", "test question"]),
+        ("status", []),
+        ("report", []),
+        ("close", []),
+    ],
+)
+def test_regular_file_project_fails_closed_without_traceback(
+    tmp_path: Path,
+    action: str,
+    extra_args: list[str],
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = tmp_path / "not-a-dir"
+    target.write_text("occupied\n", encoding="utf-8")
+
+    result = _run_cli(
+        "--format",
+        "json",
+        "deepresearch",
+        action,
+        "--project",
+        str(target),
+        *extra_args,
+        cwd=outside,
+    )
+    _assert_cli_error(
+        result,
+        action=action,
+        error_substring="--project must be a directory path, not a regular file",
+    )
+    assert target.read_text(encoding="utf-8") == "occupied\n"
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("action", "extra_args"),
+    [
+        ("start", ["--question", "test question"]),
+        ("status", []),
+        ("report", []),
+    ],
+)
+def test_broken_symlink_project_fails_closed_without_materializing_target(
+    tmp_path: Path,
+    action: str,
+    extra_args: list[str],
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    missing_target = tmp_path / "missing-target"
+    broken_link = tmp_path / "broken-project"
+    broken_link.symlink_to(missing_target)
+
+    result = _run_cli(
+        "--format",
+        "json",
+        "deepresearch",
+        action,
+        "--project",
+        str(broken_link),
+        *extra_args,
+        cwd=outside,
+    )
+    _assert_cli_error(
+        result,
+        action=action,
+        error_substring="--project must not be a broken symbolic link",
+    )
+    assert not missing_target.exists()
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("action", ["status", "report"])
+def test_directory_state_file_returns_structured_os_error(
+    tmp_path: Path,
+    action: str,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    project = tmp_path / "project"
+    (project / ".loopx" / "deepresearch" / "research.json").mkdir(parents=True)
+
+    result = _run_cli(
+        "--format",
+        "json",
+        "deepresearch",
+        action,
+        "--project",
+        str(project),
+        cwd=outside,
+    )
+    _assert_cli_error(result, action=action)
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("blank_claims", ["", "   "])
+def test_add_source_blank_claims_json_fails_closed(
+    tmp_path: Path,
+    blank_claims: str,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+
+    started = _run_cli(
+        "--format",
+        "json",
+        "deepresearch",
+        "start",
+        "--project",
+        str(project),
+        "--question",
+        "Does validation hold?",
+        cwd=outside,
+    )
+    assert started.returncode == 0, started.stderr
+
+    added = _run_cli(
+        "--format",
+        "json",
+        "deepresearch",
+        "add-source",
+        "--project",
+        str(project),
+        "--url-or-path",
+        "https://example.invalid/doc",
+        "--claims-json",
+        blank_claims,
+        cwd=outside,
+    )
+    _assert_cli_error(
+        added,
+        action="add-source",
+        error_substring="--claims-json must be a JSON array",
+    )
+
+    status = _run_cli(
+        "--format",
+        "json",
+        "deepresearch",
+        "status",
+        "--project",
+        str(project),
+        cwd=outside,
+    )
+    assert status.returncode == 0, status.stderr
+    assert json.loads(status.stdout)["packet"]["ledger_summary"]["sources"] == 0
+    assert list(outside.iterdir()) == []
+
+
+def test_markdown_error_output_for_invalid_project(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    result = _run_cli(
+        "--format",
+        "markdown",
+        "deepresearch",
+        "start",
+        "--project",
+        "   ",
+        "--question",
+        "test",
+        cwd=outside,
+    )
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    assert "# LoopX Deepresearch" in result.stdout
+    assert "--project must be a non-empty directory path" in result.stdout
+    assert list(outside.iterdir()) == []
