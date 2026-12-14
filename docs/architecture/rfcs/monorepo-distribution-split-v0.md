@@ -352,9 +352,10 @@ supervisor. The public `loopx.file_lock` API remains the owner of private
 provider-state locking and atomic writes. Neither import grants work authority.
 
 Ark and MemT use these two public modules for their host integration. The
-import ratchet records both edges for each host. Finance and JEV still have
-private imports tracked as migration debt. Candidate construction,
-acceptance, process lifetime and locking stay with their existing owners.
+import ratchet records both edges for each host. Finance uses the public
+`loopx.extensions.presentation` interface for projection and validation.
+The existing owners retain responsibility for candidate construction,
+acceptance, process lifetime and locking.
 
 The independently installed Codex provider-routing host uses
 `loopx.extensions.chat_service_guard` for its existing authorized restart of
@@ -372,6 +373,17 @@ exists. A pending ingress receipt reserves external input before the provider
 delivers it, so it is not a Turn, and the guard does not read the ingress
 receipt ledger. A pending `loopx_queue` or `loopx_inbox` receipt therefore
 passes through, while a queued Turn is refused with `chat_work_pending`.
+
+JEV declares the `loopx` distribution as its installation dependency.
+Its review adapter uses the supported `loopx.extensions.progress_review`
+API for typed triggers, receipt writing, completion requirements, criterion
+basis and evidence scope. Core retains the existing receipt and TypeScript
+decision owners. Observation grants no authority to settle a Turn or acknowledge
+an obligation. JEV may use the seven pinned private imports in
+`loopx_jev._review` only for a Core without the public API. If the active
+Core or monolithic wheel lists the API in RECORD but its file is missing,
+import fails, just as it does for an incomplete API. Retire those pins
+when support for pre-API releases ends.
 
 The stdio relay cancels its owned process group on parent EOF, SIGTERM or
 SIGINT and waits for the existing supervisor's cleanup before exiting. POSIX
@@ -766,7 +778,7 @@ write access to the temporary workspace.
 | Kernel-only install without Node | Install only the Core wheel. With Node unavailable and no running Effect runtime, run `loopx --help` and `loopx status --format json` in a fresh project and with a valid empty registry | Help and status exit 0. Status reports zero goals, `node_unavailable` and no projection envelope | Full Goal status and projection cache operations still require the Effect runtime |
 | Effectful command without Node fails typed | Same runtime conditions, using `loopx --format json connect --project . --no-global-sync` in a clean project | `node_unavailable` diagnostic, non-zero exit, and no registry creation | A prompt-only command can complete without entering the Effect runtime |
 | Absent capability package = off state | install `loopx-core` only; `loopx capability list` | capability reported unavailable, core commands unaffected | — |
-| No kernel truth duplicated | import-boundary tests + review of `packages/*/src` for kernel-private imports; interim guard: `tests/architecture/test_package_kernel_import_ratchet.py` pins every `loopx.*` import under `packages/*/src`, fails on an unreviewed new edge, and requires a retired edge to lower the pin in the same PR | zero private-kernel violations | Static imports only. Ark and MemT use the supported public host interfaces. Finance and JEV retain pinned migration debt. Acceptance requires retiring private imports alongside a passing ratchet |
+| No kernel truth duplicated | import-boundary tests + review of `packages/*/src` for kernel-private imports; interim guard: `tests/architecture/test_package_kernel_import_ratchet.py` pins every `loopx.*` import under `packages/*/src`, fails on an unreviewed new edge, and requires a retired edge to lower the pin in the same PR | zero private-kernel violations | Static imports only. Ark and MemT use the supported public host interfaces. Finance uses the public presentation API. Seven private JEV imports remain for pre-API Core releases. Acceptance requires retiring private imports alongside a passing ratchet |
 | Meta-package parity | `pip install loopx` then existing full smoke | identical to pre-split smoke | — |
 
 On `3ddee5c862`, both unfiltered status reads in the [installed Core regression](../../../tests/test_core_distribution.py)

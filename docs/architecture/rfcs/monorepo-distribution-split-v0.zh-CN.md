@@ -245,8 +245,8 @@ Minimal 是可执行装配，不是在 standard 完成全部初始化后加开�
 已有 TypeScript 进程监督器的原始 stdio relay。公开 `loopx.file_lock` API
 继续负责 provider 私有状态的锁与原子写入。两种 import 都不授予工作权限。
 
-Ark 和 MemT 通过这两个公开模块接入，import ratchet 分别记录两条依赖。Finance 和 JEV
-仍有已记录的私有依赖待迁移。候选构造、验收、进程生命周期和文件锁由各自现有的 owner 负责。
+Ark 和 MemT 通过这两个公开模块接入，import ratchet 分别记录两条依赖。Finance 通过公开的
+`loopx.extensions.presentation` 接口进行投影和校验。候选构造、验收、进程生命周期和文件锁由各自现有的 owner 负责。
 
 独立安装的 Codex provider-routing host 通过
 `loopx.extensions.chat_service_guard` 接入其已有、已获授权的托管 Chat consumer
@@ -260,6 +260,14 @@ import ratchet 只记录这一条受支持公开边；它不授予停止服务�
 拒绝继续。待处理的入口收据是在 provider 投递之前预留的外部输入，因此还不是
 Turn，而该栅栏也不读取入口收据账本。于是只有一条待处理的 `loopx_queue` 或
 `loopx_inbox` 收据会被放行，而 queued Turn 会以 `chat_work_pending` 被拒绝。
+
+JEV 声明的安装依赖是 `loopx` 发行包。其评审适配器通过公开的 `loopx.extensions.progress_review` 接口调用类型化
+触发判断、写入回执、读取完成要求、查询验收标准依据并校验证据范围。Core
+保留既有回执和 TypeScript 决策职责。观察行为不授予结算 Turn 或确认义务的
+权限。仅当 Core 尚未提供公开接口时，JEV 才能使用集中在 `loopx_jev._review`
+的七项已登记私有导入。当前 Core 或单体安装的 RECORD 已登记接口但文件缺失时，
+与接口不完整时一样，导入失败。停止支持接口引入前的版本后，
+同步移除这些私有导入及其登记。
 
 stdio relay 在父进程 EOF、SIGTERM 或 SIGINT 时取消所持进程组，并等待已有
 监督器完成回收再退出。POSIX 进程组行为与 Windows 尽力而为的进程树回收仍沿用
@@ -543,7 +551,7 @@ Todo 的内置 Codex 执行超时，尚未写入产物或消耗额度槽。新�
 | 无 Node 的仅内核安装 | 只安装 Core wheel。Node 不可用且无运行中的 Effect runtime 时，在新项目和有效空 registry 下执行 `loopx --help` 和 `loopx status --format json` | help 和 status 均以 0 退出。status 报告零个 Goal、`node_unavailable`，没有投影签封 | 完整 Goal 状态和投影缓存操作仍需 Effect runtime |
 | 无 Node 的有副作用命令类型化失败 | 在同样的运行时条件下，对干净项目运行 `loopx --format json connect --project . --no-global-sync` | 返回 `node_unavailable` 诊断，非零退出，且未创建 registry | 只生成提示词的命令可以在无需 Effect runtime 的情况下完成 |
 | 缺失 capability 包 = off state | 仅安装 `loopx-core`；`loopx capability list` | capability 报告不可用，核心命令不受影响 | — |
-| 无内核真相重复 | import 边界测试 + 审查 `packages/*/src` 是否 import 内核私有模块；过渡守卫：`tests/architecture/test_package_kernel_import_ratchet.py` 钉住每一个 `loopx.*` import，未经评审的新边失败，退役的边必须在同一 PR 降低 pin | 零内核私有违规 | 仅静态 import。Ark 和 MemT 使用受支持的公开宿主接口。Finance 和 JEV 仍有已记录的迁移积压。验收要求清理私有依赖，并通过 import ratchet |
+| 无内核真相重复 | import 边界测试 + 审查 `packages/*/src` 是否 import 内核私有模块；过渡守卫：`tests/architecture/test_package_kernel_import_ratchet.py` 钉住每一个 `loopx.*` import，未经评审的新边失败，退役的边必须在同一 PR 降低 pin | 零内核私有违规 | 仅静态 import。Ark 和 MemT 使用受支持的公开宿主接口。Finance 使用公开的展示接口。JEV 为兼容尚无公开接口的旧版 Core，仍保留七项私有导入。验收要求清理私有依赖，并通过 import ratchet |
 | meta-package 一致性 | `pip install loopx` 后跑现有完整 smoke | 与拆分前 smoke 一致 | — |
 
 在 `3ddee5c862` 上，从重建的 Core wheel 运行[实装回归](../../../tests/test_core_distribution.py)，
