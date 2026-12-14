@@ -300,6 +300,7 @@ export function createEffectRuntimeHandlers(
     ["turn_journal.controller_input.project", lazyHandler(() => import("./turn_driver/controller_input.ts"), ({projectControllerInput}) => projectControllerInput)],
     ["turn_journal.find_settlement", lazyHandler(() => import("./turn_driver/turn_journal_query.ts"), ({findTurnJournalBySettlement}) => findTurnJournalBySettlement)],
     ["turn_journal.find_instance", lazyHandler(() => import("./turn_driver/turn_journal_query.ts"), ({findTurnJournalByInstance}) => findTurnJournalByInstance)],
+    ["turn_journal.find_instances", lazyHandler(() => import("./turn_driver/turn_journal_query.ts"), ({findTurnJournalsByInstance}) => findTurnJournalsByInstance)],
     ["turn_journal.observed_capabilities", lazyHandler(() => import("./turn_driver/turn_journal_query.ts"), ({readTurnJournalCapabilities}) => readTurnJournalCapabilities)],
     ["todo.priority.plan", lazyHandler(() => import("./todos/priority.ts"), ({evaluateTodoPriority}) => evaluateTodoPriority)],
     ["todo.read", lazyHandler(() => import("./todos/read_transport.ts"), ({readTodoRuntime}) => readTodoRuntime)],
@@ -962,6 +963,10 @@ export function createEffectRuntimeHandlers(
     [
       "work_item.progress_observation.evaluate",
       lazyHandler(() => import("./work_items/progress_observation_policy.ts"), ({evaluateProgressObservationPolicy}) => evaluateProgressObservationPolicy),
+    ],
+    [
+      "verify_tree.release",
+      lazyHandler(() => import("./verify_tree/release.ts"), ({releaseVerifyTree}) => releaseVerifyTree),
     ],
     [
       "verify_tree.frontier.project",

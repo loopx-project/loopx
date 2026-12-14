@@ -137,6 +137,7 @@ def native_command(
     *,
     operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
     guard_workspace: Path | None = None,
+    guard_turn_host: str | None = None,
     claim_expected_provider_revision: str | None = None,
     claim_expected_registry_sha256: str | None = None,
 ) -> dict[str, Any]:
@@ -192,6 +193,12 @@ def native_command(
             claim_expected_registry_sha256=claim_expected_registry_sha256,
         )
     elif args.command == "quota":
+        if guard_turn_host is not None:
+            from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
+
+            args._turn_scheduler_context = scheduler_execution_context_for_turn(
+                host=guard_turn_host, execution_mode="isolated-headless",
+            )
         code = handle_quota_command(
             args,
             guard_workspace=guard_workspace,
@@ -232,8 +239,6 @@ def _adopt_same_agent_claim_lease(
             owner,
             "--new-idempotency-key",
             new_idempotency_key,
-            "--ttl-seconds",
-            "3600",
             "--expected-version",
             str(retained["version"]),
         ],
@@ -450,6 +455,7 @@ def acquire_steward_task_lease(
     recovery: bool,
     admission_retry: bool,
     claim_args: list[str] | None,
+    recovery_binding: tuple[Mapping[str, object], str] | None = None,
 ) -> dict[str, Any]:
     """Use the original claim or lease for native Steward work."""
     actor = request["actor"]
@@ -467,6 +473,14 @@ def acquire_steward_task_lease(
 
     observed = native_command(controller, ["task-lease", "inspect", *todo_args])
     retained = observed.get("lease")
+    if recovery_binding is not None:
+        expected, key = recovery_binding
+        if not recovery or not key or not isinstance(retained, dict) or retained != expected:
+            raise ValueError("the original task lease changed during settlement recovery")
+        if observed.get("active") is not False:
+            if observed.get("active") is True and retained.get("idempotency_key") == key:
+                return retained
+            raise ValueError("another execution holds the task lease")
     if request.get("resume_turn_key") and not recovery:
         # The launch guard independently verifies the original generation.
         if (observed.get("active") is not True or not isinstance(retained, dict)
@@ -496,7 +510,7 @@ def acquire_steward_task_lease(
     version = retained["version"] if retained else 0
     suffix = (".validation-recovery." + str(version) if recovery else
         ".admission-retry." + turn_id if admission_retry else "")
-    idempotency_key = request["turn_instance_id"] + suffix
+    idempotency_key = recovery_binding[1] if recovery_binding else request["turn_instance_id"] + suffix
     if (
         not suffix
         and observed.get("active") is not True
@@ -517,8 +531,6 @@ def acquire_steward_task_lease(
                 actor["agent_id"],
                 "--idempotency-key",
                 key,
-                "--ttl-seconds",
-                "3600",
                 "--expected-version",
                 str(version),
             ],

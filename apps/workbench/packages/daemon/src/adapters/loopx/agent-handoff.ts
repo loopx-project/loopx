@@ -16,6 +16,15 @@ import type { LoopxCli } from './status.js';
 
 const promptDigest = (text: string) => createHash('sha256').update(text).digest('hex');
 
+/** Preserve presentation IDs across rereads. Only the current turn can prove adoption. */
+function nextReading(checkpoint: HandoffCheckpoint): HandoffCheckpoint {
+  const prior = checkpoint.priorPreparationTurnIds ?? [];
+  return {
+    ...checkpoint, clientTurnId: randomUUID(), turnId: undefined, promptDigest: undefined,
+    priorPreparationTurnIds: checkpoint.turnId ? [...prior, checkpoint.turnId] : prior,
+  };
+}
+
 function readingInstructions(checkpoint: HandoffCheckpoint, index: Awaited<ReturnType<typeof pinSession>>) {
   const tool = fileURLToPath(new URL('../../../bin/loopx-context', import.meta.url));
   const command = [process.execPath, tool, 'session', index.ref].map(quoteArg).join(' ');
@@ -165,7 +174,17 @@ export class AgentHandoff {
       // Releasing is also the durable fence. Refresh proof on this same receiver
       // without returning to reading, even if the previous unbind already committed.
       if (checkpoint.revision !== revision) {
-        checkpoint = save({ ...checkpoint, revision, sourceUpdatedAt: native.updatedAt, clientTurnId: randomUUID(), turnId: undefined, promptDigest: undefined });
+        if (checkpoint.promptDigest && !checkpoint.turnId) {
+          // A dropped acknowledgement may hide a committed turn. Never POST the obsolete prompt to find out.
+          const view = await this.core.receiver(checkpoint, false, checkpoint.clientTurnId);
+          const selected = view.selected_turn;
+          const questions = view.messages.filter(m => m.role === 'user');
+          requireHandoff(selected?.terminal === true && /^[a-f0-9]{32}$/.test(selected.turn_id)
+            && questions.length === 1 && questions[0].turn_id === selected.turn_id
+            && promptDigest(questions[0].text) === checkpoint.promptDigest, 'pending');
+          checkpoint = { ...checkpoint, turnId: selected.turn_id };
+        }
+        checkpoint = save({ ...nextReading(checkpoint), revision, sourceUpdatedAt: native.updatedAt });
       }
       requireHandoff(checkpoint.sessionId && revision === checkpoint.revision, 'changed');
       const index = await pinSession(join(this.deps.dataDir, 'agent-handoffs'), prepared, checkpoint.sessionId);
@@ -174,8 +193,21 @@ export class AgentHandoff {
         const view = await this.core.receiver(checkpoint);
         if (!checkpoint.turnId) {
           requireHandoff(!view.active_turn && !view.session.active_turn_id || view.messages.some(m => m.role === 'user' && m.text === command), 'busy');
+          const firstAttempt = checkpoint.promptDigest === undefined;
           checkpoint = save({ ...checkpoint, promptDigest: promptDigest(command) });
-          const turnId = await this.core.submit(checkpoint, command);
+          let turnId: string;
+          try {
+            turnId = await this.core.submit(checkpoint, command);
+          } catch (err) {
+            // A retry refusal cannot disprove a previous delivery with the same client ID.
+            const body = err instanceof CoreError ? err.body : null;
+            if (firstAttempt && body && typeof body === 'object'
+              && 'turn_replay_safe' in body && body.turn_replay_safe === true
+              && 'delivery_state' in body && body.delivery_state === 'not_delivered') {
+              save({ ...checkpoint, promptDigest: undefined });
+            }
+            throw err;
+          }
           checkpoint = save({ ...checkpoint, turnId });
         }
         await this.waitForReading(checkpoint);
@@ -191,7 +223,7 @@ export class AgentHandoff {
         && promptDigest(question.text) === (checkpoint.promptDigest ?? promptDigest(command))
         && answer?.role === 'agent' && answer.turn_id === checkpoint.turnId, 'receiver');
       if (!receipt.read_ref || !answer.text.trim().endsWith('\nHANDOFF_READ ' + receipt.read_ref)) {
-        save({ ...checkpoint, clientTurnId: randomUUID(), turnId: undefined, promptDigest: undefined });
+        save(nextReading(checkpoint));
         requireHandoff(false, 'unread');
       }
       if (autoContinue) await this.core.prepare(checkpoint);

@@ -104,6 +104,16 @@ def scheduler_execution_context_from_args(
         if antigravity_app
         else runtime_profile
     )
+    # Only an in-process Turn driver owns an app-server context. A CLI field
+    # or a deserialized scheduler projection must not acquire that authority.
+    turn_context = getattr(args, "_turn_scheduler_context", None)
+    if turn_context is not None:
+        if (not isinstance(turn_context, SchedulerExecutionContextResolution)
+                or not turn_context.turn_driver_owned or not turn_context.ok
+                or effective_runtime_profile or any(explicit_scheduler_fields)
+                or args.quota_command != "should-run" or not args.dry_run):
+            raise QuotaCommandValidationError("invalid managed Turn scheduler context")
+        return turn_context
     if effective_runtime_profile:
         return scheduler_execution_context_for_runtime_profile(
             effective_runtime_profile

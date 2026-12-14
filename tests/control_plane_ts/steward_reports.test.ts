@@ -945,6 +945,44 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
     assert.equal(check({prior: {...interrupted, ...patch}}), false);
   }
   assert.equal(check({prior: interrupted, journal: "zero_write"}), false);
+
+  // A pre-execution timeout can predate automatic worktree isolation.
+  // Retain the old actor for proof only. The new request uses the observed directory.
+  const path = "/worktrees/chapter";
+  const moved = {...session, managed_worktree: path, managed_worktree_registration: "a".repeat(64)};
+  const revisions = {todo_a: "advancement." + "a".repeat(40), todo_b: "advancement." + "b".repeat(40)};
+  const digest = createHash("sha256").update(Object.values(revisions).sort().join("|")).digest("hex").slice(0, 40);
+  const choice = "advancement.choice." + digest;
+  const original = {...request, advancement_choices: revisions, turn_instance_id: "managed-session." + choice};
+  const before = {...prior, client_turn_id: "managed." + choice, loopx_request: original, automatic_advancement: true};
+  const migrated = (priorChange = {}, change = {}, sessionChange = {}) => admitManagedSessionTurn({
+    goal, session: {...moved, ...sessionChange}, goal_active: true, queued_turn_count: 0, observed_worktree: path,
+    request: {...original, actor: {...actor, workspace_path: path}},
+    continuation_retry: {prior: {...before, ...priorChange}, cooled: true, before_start: true, journal: "absent", ...change},
+  }).retry_allowed;
+  assert.equal(migrated(), true);
+  // Only automatic submission can carry a validated set of choices. A
+  // caller can pick a similar operation ID for an explicit single Todo.
+  assert.equal(migrated({automatic_advancement: undefined}), true);
+  const single = {...request, todo_id: "todo_a", turn_instance_id: "managed-session." + revisions.todo_a};
+  const movedSingle = (source: unknown) => admitManagedSessionTurn({
+    goal, session: moved, goal_active: true, queued_turn_count: 0, observed_worktree: path,
+    request: {...single, actor: {...actor, workspace_path: path}},
+    continuation_retry: {prior: {...before, loopx_request: single, automatic_advancement: source,
+      client_turn_id: "managed." + revisions.todo_a}, cooled: true, before_start: true, journal: "absent"},
+  }).retry_allowed;
+  assert.equal(movedSingle(true), true);
+  for (const source of [false, null, 0, "true", undefined]) assert.equal(movedSingle(source), false);
+  assert.equal(migrated({}, {}, {managed_worktree_registration: "bad"}), false);
+  assert.equal(migrated({}, {journal: "zero_write"}), false);
+  assert.equal(migrated({}, {obligation: "due"}), false);
+  for (const patch of [
+    {automatic_advancement: false}, {automatic_advancement: 0}, {upstream_turn_id: "already-started"},
+    {loopx_request: {...original, advancement_choices: {...revisions, todo_b: revisions.todo_a}}},
+    ...[{goal_instance_id: "old"}, {agent_id: "other"}, {workspace_path: "/other"}].map(change =>
+      ({loopx_request: {...original, actor: {...actor, ...change}}})),
+    {response: {native_loopx: {...lock, agent_selection: {host_invoked: true}}}},
+  ]) assert.equal(migrated(patch), false);
   for (const change of [{journal: "committed"}, {journal: "unknown"}, {cooled: false}, {before_start: false},
     ...[{session_id: "d".repeat(32)}, {loopx_request: {...request, todo_id: "todo_other"}},
       {client_turn_id: prior.client_turn_id + ".precommit-retry"}, {upstream_turn_id: "started"},

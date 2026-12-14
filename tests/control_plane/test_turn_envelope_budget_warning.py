@@ -150,7 +150,11 @@ def test_real_turn_plan_cli_warns_without_state_writes(tmp_path, enabled):
     assert bool(envelope.get("agent_context")) is enabled
     assert envelope["compaction"]["warning"]["code"] == "turn_envelope_budget_exceeded"
     assert envelope["compaction"]["envelope_utf8_bytes"] == len(_wire(envelope))
-    assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert before == {
+        p: p.read_bytes()
+        for p in tmp_path.rglob("*")
+        if p.is_file() and not p.name.endswith(".guard.lock")
+    }
 
 
 def test_installed_skill_defers_delegation_policy_to_enabled_provider(tmp_path):

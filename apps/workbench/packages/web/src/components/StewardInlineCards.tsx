@@ -1,3 +1,4 @@
+import { planTaskSummary } from './LoopInlineTaskCards';
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import { normalizeUserQuestions } from '../user-questions';
@@ -1192,10 +1193,7 @@ export function StewardInlineCards({
               <div className="steward-card-title">{card.title}</div>
               <ul className="steward-card-list">
                 {card.tasks.map((task) => (
-                  <li key={task.taskId}>
-                    <strong>{task.title}</strong>
-                    {task.doneWhen.length > 0 ? ` — ${task.doneWhen.join(' · ')}` : ''}
-                  </li>
+                  <li key={task.taskId} style={{ whiteSpace: 'pre-wrap' }}>{planTaskSummary(task)}</li>
                 ))}
               </ul>
               {err && <p className="steward-card-err" role="alert">{err}</p>}
@@ -2037,7 +2035,7 @@ export function StewardStatusDock({
     );
 
   const canShowTaskSupervision = (item: StewardSurfaceSnapshot['inProgress'][number]) =>
-    Boolean(item.taskId && api && (api.stewardGrantTaskSupervision || api.stewardRevokeTaskSupervision || item.supervisionGrant));
+    Boolean(item.taskId && api && (globalSupervisionOn || item.supervisionGrant?.revokedAt === null));
 
   const renderTaskSupervisionToggle = (item: StewardSurfaceSnapshot['inProgress'][number]) => {
     if (!canShowTaskSupervision(item)) return null;
@@ -2103,7 +2101,7 @@ export function StewardStatusDock({
             {t('loopx.stewardSupervision.revoke')}
           </button>
         )}
-        {!activeGrant && api?.stewardGrantTaskSupervision && (
+        {globalSupervisionOn && !activeGrant && api?.stewardGrantTaskSupervision && (
           <button
             type="button"
             className="steward-tray-stop"
@@ -2111,10 +2109,7 @@ export function StewardStatusDock({
             disabled={isBusy}
             onClick={() =>
               void runTrayAction(item.id, () =>
-                api.stewardGrantTaskSupervision(item.taskId!, {
-                  actions: ['retry', 'review', 'rework'],
-                  scopeCwd: item.cwd,
-                }),
+                api.stewardGrantTaskSupervision(item.taskId!, { scopeCwd: item.cwd }),
               )
             }
           >
