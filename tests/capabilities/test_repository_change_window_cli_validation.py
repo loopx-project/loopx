@@ -467,3 +467,297 @@ def test_entrypoint_nul_byte_flag_fails_closed(
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is False
     assert "NUL" in payload["error"]
+
+
+def test_record_and_resolve_near_ledger_limit_preserve_readback_and_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _init_repo(tmp_path / "repo", tmp_path, monkeypatch)
+    (repo / "tracked.txt").write_text("dirty-v1\n", encoding="utf-8")
+    runtime_root = tmp_path / "runtime"
+    decision = {
+        "schema_version": "repository_change_window_decision_v0",
+        "allowed": False,
+        "reason": "inside_blocked_window",
+        "observed_at": "2026-08-18T04:00:00Z",
+        "next_eligible_at": "2026-08-18T13:00:00Z",
+    }
+
+    first = record_pending_change(
+        runtime_root=runtime_root,
+        repo_path=repo,
+        decision=decision,
+        source="budget_test",
+        change_id="change_budget_01",
+        pr_ref="pr/1",
+        execute=True,
+    )
+    assert first["ok"] is True
+
+    events_path = runtime_root / "repository-change-window" / "pending-change-events.jsonl"
+    locators_path = runtime_root / "repository-change-window" / "pending-change-locators.json"
+    initial_events_bytes = events_path.read_bytes()
+    initial_locators_bytes = locators_path.read_bytes()
+
+    # Reject a refreshing `record` that would cross MAX_LEDGER_FILE_BYTES without mutating either file.
+    tight_limit = len(initial_events_bytes) + 10
+    monkeypatch.setattr(change_window_ledger, "MAX_LEDGER_FILE_BYTES", tight_limit)
+    with pytest.raises(RepositoryChangeWindowError, match="would exceed maximum size"):
+        record_pending_change(
+            runtime_root=runtime_root,
+            repo_path=repo,
+            decision=decision,
+            source="budget_test",
+            change_id="change_budget_01",
+            pr_ref="pr/2",
+            execute=True,
+        )
+    assert events_path.read_bytes() == initial_events_bytes
+    assert locators_path.read_bytes() == initial_locators_bytes
+    assert list_pending_changes(runtime_root=runtime_root, state="all")["count"] == 1
+    assert verify_pending_change(runtime_root=runtime_root, change_id="change_budget_01")["ok"] is True
+
+    # Reject a `resolve` that would cross MAX_LEDGER_FILE_BYTES without mutating ledger or locator.
+    with pytest.raises(RepositoryChangeWindowError, match="would exceed maximum size"):
+        change_window_ledger.resolve_pending_change(
+            runtime_root=runtime_root,
+            change_id="change_budget_01",
+            resolution="merged",
+            evidence="pr/1",
+            execute=True,
+        )
+    assert events_path.read_bytes() == initial_events_bytes
+    assert locators_path.read_bytes() == initial_locators_bytes
+    listed_after_reject = list_pending_changes(runtime_root=runtime_root, state="all")
+    assert listed_after_reject["count"] == 1
+    assert listed_after_reject["changes"][0]["state"] == "open"
+    assert verify_pending_change(runtime_root=runtime_root, change_id="change_budget_01")["ok"] is True
+
+    # Allow a `record` that fits at the exact budget, then verify readback and idempotent replay.
+    monkeypatch.setattr(change_window_ledger, "MAX_LEDGER_FILE_BYTES", 16 * 1024 * 1024)
+    refreshed = record_pending_change(
+        runtime_root=runtime_root,
+        repo_path=repo,
+        decision=decision,
+        source="budget_test",
+        change_id="change_budget_01",
+        pr_ref="pr/2",
+        execute=True,
+    )
+    assert refreshed["ok"] is True and refreshed["changed"] is True
+    exact_record_limit = events_path.stat().st_size
+    monkeypatch.setattr(change_window_ledger, "MAX_LEDGER_FILE_BYTES", exact_record_limit)
+    listed_refreshed = list_pending_changes(runtime_root=runtime_root, state="all")
+    assert listed_refreshed["count"] == 1
+    assert listed_refreshed["changes"][0]["pr_ref"] == "pr/2"
+    replay_record = record_pending_change(
+        runtime_root=runtime_root,
+        repo_path=repo,
+        decision=decision,
+        source="budget_test",
+        change_id="change_budget_01",
+        pr_ref="pr/2",
+        execute=True,
+    )
+    assert replay_record["ok"] is True
+    assert replay_record["duplicate"] is True
+    assert replay_record["changed"] is False
+    assert events_path.stat().st_size == exact_record_limit
+
+    # Allow a `resolve` that fits at the exact budget, then verify readback and idempotent replay.
+    monkeypatch.setattr(change_window_ledger, "MAX_LEDGER_FILE_BYTES", exact_record_limit + 512)
+    resolved = change_window_ledger.resolve_pending_change(
+        runtime_root=runtime_root,
+        change_id="change_budget_01",
+        resolution="merged",
+        evidence="pr/2",
+        execute=True,
+    )
+    assert resolved["ok"] is True and resolved["changed"] is True
+    exact_resolve_limit = events_path.stat().st_size
+    monkeypatch.setattr(change_window_ledger, "MAX_LEDGER_FILE_BYTES", exact_resolve_limit)
+    listed_resolved = list_pending_changes(runtime_root=runtime_root, state="all")
+    assert listed_resolved["count"] == 1
+    assert listed_resolved["changes"][0]["state"] == "resolved"
+    replay_resolve = change_window_ledger.resolve_pending_change(
+        runtime_root=runtime_root,
+        change_id="change_budget_01",
+        resolution="merged",
+        evidence="pr/2",
+        execute=True,
+    )
+    assert replay_resolve["ok"] is True
+    assert replay_resolve["duplicate"] is True
+    assert replay_resolve["changed"] is False
+    assert events_path.stat().st_size == exact_resolve_limit
+
+
+def test_record_rejects_oversized_locator_before_mutating_ledger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _init_repo(tmp_path / "repo", tmp_path, monkeypatch)
+    (repo / "tracked.txt").write_text("dirty-v1\n", encoding="utf-8")
+    runtime_root = tmp_path / "runtime"
+    decision = {
+        "schema_version": "repository_change_window_decision_v0",
+        "allowed": False,
+        "reason": "inside_blocked_window",
+        "observed_at": "2026-08-18T04:00:00Z",
+        "next_eligible_at": "2026-08-18T13:00:00Z",
+    }
+    first = record_pending_change(
+        runtime_root=runtime_root,
+        repo_path=repo,
+        decision=decision,
+        source="locator_budget_test",
+        change_id="change_loc_01",
+        execute=True,
+    )
+    assert first["ok"] is True
+    events_path = runtime_root / "repository-change-window" / "pending-change-events.jsonl"
+    locators_path = runtime_root / "repository-change-window" / "pending-change-locators.json"
+    before_events = events_path.read_bytes()
+    before_locators = locators_path.read_bytes()
+
+    monkeypatch.setattr(
+        change_window_ledger, "MAX_LOCATOR_FILE_BYTES", len(before_locators)
+    )
+    with pytest.raises(RepositoryChangeWindowError, match="locator state would exceed maximum size"):
+        record_pending_change(
+            runtime_root=runtime_root,
+            repo_path=repo,
+            decision=decision,
+            source="locator_budget_test",
+            change_id="change_loc_02",
+            execute=True,
+        )
+    assert events_path.read_bytes() == before_events
+    assert locators_path.read_bytes() == before_locators
+    assert list_pending_changes(runtime_root=runtime_root, state="all")["count"] == 1
+
+
+def test_cli_near_16mib_ledger_rejects_crossing_record_and_resolve_atomically(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _init_repo(tmp_path / "repo", tmp_path, monkeypatch)
+    (repo / "tracked.txt").write_text("dirty-cli\n", encoding="utf-8")
+    runtime_root = tmp_path / "runtime"
+
+    recorded = _run_cli(
+        [
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            "change-window",
+            "record",
+            "--repo-path",
+            str(repo),
+            "--change-id",
+            "change_cli_cap_01",
+            "--pr-ref",
+            "pr/1",
+            "--execute",
+        ],
+        cwd=tmp_path,
+    )
+    assert recorded.returncode == 0, recorded.stderr.decode("utf-8", errors="replace")
+
+    events_path = runtime_root / "repository-change-window" / "pending-change-events.jsonl"
+    locators_path = runtime_root / "repository-change-window" / "pending-change-locators.json"
+    original_line = events_path.read_bytes()
+    pad_len = (16 * 1024 * 1024 - 1) - len(original_line)
+    assert pad_len > 0
+    padded_events = (b" " * pad_len) + original_line
+    events_path.write_bytes(padded_events)
+    assert events_path.stat().st_size == 16 * 1024 * 1024 - 1
+    before_locators = locators_path.read_bytes()
+
+    # Readable before the rejected writes.
+    listed_before = _run_cli(
+        [
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            "change-window",
+            "list",
+            "--state",
+            "all",
+        ],
+        cwd=tmp_path,
+    )
+    assert listed_before.returncode == 0
+    assert json.loads(listed_before.stdout)["count"] == 1
+
+    # Crossing `record --execute` fails closed and preserves both files byte-for-byte.
+    cross_record = _run_cli(
+        [
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            "change-window",
+            "record",
+            "--repo-path",
+            str(repo),
+            "--change-id",
+            "change_cli_cap_01",
+            "--pr-ref",
+            "pr/2",
+            "--execute",
+        ],
+        cwd=tmp_path,
+    )
+    assert cross_record.returncode == 1
+    assert json.loads(cross_record.stdout)["ok"] is False
+    assert "exceed maximum size" in json.loads(cross_record.stdout)["error"]
+    assert events_path.stat().st_size == 16 * 1024 * 1024 - 1
+    assert locators_path.read_bytes() == before_locators
+
+    # Crossing `resolve --execute` fails closed and preserves both files byte-for-byte.
+    cross_resolve = _run_cli(
+        [
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            "change-window",
+            "resolve",
+            "--change-id",
+            "change_cli_cap_01",
+            "--resolution",
+            "merged",
+            "--evidence",
+            "pr/1",
+            "--execute",
+        ],
+        cwd=tmp_path,
+    )
+    assert cross_resolve.returncode == 1
+    assert json.loads(cross_resolve.stdout)["ok"] is False
+    assert "exceed maximum size" in json.loads(cross_resolve.stdout)["error"]
+    assert events_path.stat().st_size == 16 * 1024 * 1024 - 1
+    assert locators_path.read_bytes() == before_locators
+
+    # Ledger remains readable and unchanged after both rejected mutations.
+    listed_after = _run_cli(
+        [
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            "change-window",
+            "list",
+            "--state",
+            "all",
+        ],
+        cwd=tmp_path,
+    )
+    assert listed_after.returncode == 0
+    after_payload = json.loads(listed_after.stdout)
+    assert after_payload["count"] == 1
+    assert after_payload["changes"][0]["state"] == "open"

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 from typing import Any
 
 from ...file_lock import exclusive_file_lock
@@ -206,16 +207,61 @@ def _project(events: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
     return projection
 
 
-def _append_event(path: Path, event: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.parent.chmod(0o700)
-    encoded = (
+def _encode_event(event: Mapping[str, Any]) -> bytes:
+    return (
         json.dumps(event, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
         + "\n"
     ).encode("utf-8")
+
+
+def _current_regular_file_size(path: Path, *, field: str) -> int:
+    try:
+        lstat_result = os.lstat(path)
+    except FileNotFoundError:
+        return 0
+    except NotADirectoryError as exc:
+        raise RepositoryChangeWindowError(
+            f"{field} has a non-directory parent path"
+        ) from exc
+    except OSError as exc:
+        raise RepositoryChangeWindowError(f"{field} cannot be accessed") from exc
+
+    if stat.S_ISLNK(lstat_result.st_mode):
+        try:
+            target_stat = os.stat(path)
+        except FileNotFoundError as exc:
+            raise RepositoryChangeWindowError(f"{field} is a dangling symlink") from exc
+        except OSError as exc:
+            raise RepositoryChangeWindowError(f"{field} cannot be accessed") from exc
+        if not stat.S_ISREG(target_stat.st_mode):
+            raise RepositoryChangeWindowError(f"{field} must be a regular file")
+        return target_stat.st_size
+    if not stat.S_ISREG(lstat_result.st_mode):
+        raise RepositoryChangeWindowError(f"{field} must be a regular file")
+    return lstat_result.st_size
+
+
+def _ensure_event_append_within_budget(path: Path, encoded: bytes) -> None:
+    current_size = _current_regular_file_size(path, field="pending-change ledger")
+    if current_size + len(encoded) > MAX_LEDGER_FILE_BYTES:
+        raise RepositoryChangeWindowError(
+            f"pending-change ledger would exceed maximum size of {MAX_LEDGER_FILE_BYTES} bytes"
+        )
+
+
+def _append_event(
+    path: Path,
+    event: Mapping[str, Any],
+    *,
+    encoded: bytes | None = None,
+) -> None:
+    payload_bytes = _encode_event(event) if encoded is None else encoded
+    _ensure_event_append_within_budget(path, payload_bytes)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
     descriptor = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
     try:
-        os.write(descriptor, encoded)
+        os.write(descriptor, payload_bytes)
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
@@ -256,6 +302,68 @@ def _read_locators(path: Path) -> dict[str, Any]:
     return raw
 
 
+def _ensure_locator_payload_within_budget(payload: Mapping[str, Any]) -> None:
+    encoded_size = len(
+        (json.dumps(dict(payload), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    )
+    if encoded_size > MAX_LOCATOR_FILE_BYTES:
+        raise RepositoryChangeWindowError(
+            f"pending-change locator state would exceed maximum size of {MAX_LOCATOR_FILE_BYTES} bytes"
+        )
+
+
+def _prepare_locator_write(
+    runtime_root: Path,
+    *,
+    change_id: str,
+    repository_id: str,
+    repo_path: Path,
+    checkout_kind: str,
+    checkout_id: str,
+    head_oid: str,
+    changed_paths: Sequence[str],
+    recorded_at: str,
+) -> tuple[Path, dict[str, Any]]:
+    path = _locator_path(runtime_root)
+    payload = _read_locators(path)
+    changes = dict(payload["changes"])
+    changes[change_id] = {
+        "repository_id": repository_id,
+        "worktree_path": str(repo_path),
+        "checkout_kind": checkout_kind,
+        "checkout_id": checkout_id,
+        "head_oid": head_oid,
+        "changed_paths": list(changed_paths),
+        "updated_at": recorded_at,
+    }
+    updated = {**payload, "changes": changes}
+    _ensure_locator_payload_within_budget(updated)
+    return path, updated
+
+
+def _prepare_locator_removal(
+    runtime_root: Path, *, change_id: str
+) -> tuple[Path, dict[str, Any]] | None:
+    path = _locator_path(runtime_root)
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return None
+    payload = _read_locators(path)
+    changes = dict(payload["changes"])
+    changes.pop(change_id, None)
+    updated = {**payload, "changes": changes}
+    _ensure_locator_payload_within_budget(updated)
+    return path, updated
+
+
+def _commit_locator_payload(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    atomic_write_json(path, payload)
+    os.chmod(path, 0o600)
+
+
 def _write_locator(
     runtime_root: Path,
     *,
@@ -268,35 +376,26 @@ def _write_locator(
     changed_paths: Sequence[str],
     recorded_at: str,
 ) -> None:
-    path = _locator_path(runtime_root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.parent.chmod(0o700)
-    payload = _read_locators(path)
-    changes = dict(payload["changes"])
-    changes[change_id] = {
-        "repository_id": repository_id,
-        "worktree_path": str(repo_path),
-        "checkout_kind": checkout_kind,
-        "checkout_id": checkout_id,
-        "head_oid": head_oid,
-        "changed_paths": list(changed_paths),
-        "updated_at": recorded_at,
-    }
-    atomic_write_json(path, {**payload, "changes": changes})
-    os.chmod(path, 0o600)
+    path, updated = _prepare_locator_write(
+        runtime_root,
+        change_id=change_id,
+        repository_id=repository_id,
+        repo_path=repo_path,
+        checkout_kind=checkout_kind,
+        checkout_id=checkout_id,
+        head_oid=head_oid,
+        changed_paths=changed_paths,
+        recorded_at=recorded_at,
+    )
+    _commit_locator_payload(path, updated)
 
 
 def _remove_locator(runtime_root: Path, *, change_id: str) -> None:
-    path = _locator_path(runtime_root)
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
+    prepared = _prepare_locator_removal(runtime_root, change_id=change_id)
+    if prepared is None:
         return
-    payload = _read_locators(path)
-    changes = dict(payload["changes"])
-    changes.pop(change_id, None)
-    atomic_write_json(path, {**payload, "changes": changes})
-    os.chmod(path, 0o600)
+    path, updated = prepared
+    _commit_locator_payload(path, updated)
 
 
 def _derived_change_id(
@@ -444,10 +543,11 @@ def record_pending_change(
             "record": record,
         }
         event["event_id"] = _event_id(event)
-        if execute and not duplicate:
-            _append_event(path, event)
         if execute:
-            _write_locator(
+            encoded = _encode_event(event) if not duplicate else None
+            if encoded is not None:
+                _ensure_event_append_within_budget(path, encoded)
+            locator_path, updated_locators = _prepare_locator_write(
                 runtime_root,
                 change_id=stable_id,
                 repository_id=context.repository_id,
@@ -458,6 +558,9 @@ def record_pending_change(
                 changed_paths=changed_paths,
                 recorded_at=recorded_at,
             )
+            if encoded is not None:
+                _append_event(path, event, encoded=encoded)
+            _commit_locator_payload(locator_path, updated_locators)
     return {
         "ok": True,
         "schema_version": "repository_pending_change_record_v0",
@@ -687,10 +790,18 @@ def resolve_pending_change(
             "superseded_by": normalized_successor,
         }
         event["event_id"] = _event_id(event)
-        if execute and not duplicate:
-            _append_event(path, event)
         if execute:
-            _remove_locator(runtime_root, change_id=change_id)
+            encoded = _encode_event(event) if not duplicate else None
+            if encoded is not None:
+                _ensure_event_append_within_budget(path, encoded)
+            prepared_locator = _prepare_locator_removal(
+                runtime_root, change_id=change_id
+            )
+            if encoded is not None:
+                _append_event(path, event, encoded=encoded)
+            if prepared_locator is not None:
+                locator_path, updated_locators = prepared_locator
+                _commit_locator_payload(locator_path, updated_locators)
     return {
         "ok": True,
         "schema_version": "repository_pending_change_resolution_v0",
