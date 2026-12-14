@@ -420,6 +420,21 @@ def _apply_selected_todo_guards(
         # a repair for a different, unselected Todo.
         return route
     summary = prepared.agent_todo_summary or {}
+    no_executable_work = not selected_todo and not any(
+        summary.get(field) for field in (
+            "first_executable_items", "executable_backlog_items", "monitor_due_items",
+        )
+    )
+    if (
+        summary.get("all_advancement_held") is True and no_executable_work
+        and (route.normal_delivery_allowed or route.recovery_allowed)
+        and not prepared.inbox_priority_due and prepared.receipt_bound_todo_id is None
+    ):
+        # Do not replace the last occupied offer with untargeted Goal work.
+        prepared.normal_delivery_allowed = False
+        prepared.recovery_allowed = False
+        prepared.reason = "All eligible tasks have active execution leases. Recheck after release or expiry."
+        return _resolve_quota_should_run_route(prepared)
     acceptance = summary.get("goal_acceptance_contract")
     if isinstance(acceptance, dict) and configured_checks(acceptance) is not None:
         # The typed owner retains completed/archived work. A failed preflight
@@ -427,11 +442,6 @@ def _apply_selected_todo_guards(
         # preserve its initial planning. A currently accepted result can still
         # suppress redundant empty delivery without declaring the Goal complete.
         has_existing_work_basis = bool(acceptance.get("tasks")) or acceptance.get("status") == "accepted"
-        no_executable_work = not selected_todo and not any(
-            summary.get(field) for field in (
-                "first_executable_items", "executable_backlog_items", "monitor_due_items",
-            )
-        )
         if (
             route.normal_delivery_allowed
             and not route.recovery_allowed

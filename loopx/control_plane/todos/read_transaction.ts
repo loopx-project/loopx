@@ -13,6 +13,7 @@ import {projectTodoContextPage, SUMMARY_SOURCES, PLANNING_SOURCES} from "./conte
 import {SOURCE_KEYS as RESUME_SOURCES} from "./resume_planning.ts";
 import {sealProjectionEnvelope, PROJECTION_ENVELOPE_SEAL_REQUEST} from "../projection_envelope.ts";
 import {canonicalAuthoritySha256, canonicalAuthorityJson, requireAuthorityStoreId} from "../coordination/authority_store_codec.ts";
+import {indexCoordinationProjection} from "../coordination/coordination_projection.ts";
 import {decodeTodoReadSource} from "./read_codec.ts";
 import {projectTodoQuotaPlanning} from "./quota_selection.ts";
 import {matchesObservedLeaseWorkspace, observeLeaseWorktree} from "../work_items/task_lease_workspace.ts";
@@ -190,7 +191,7 @@ async function loadCanonicalAuthorityHeadWitness(
   rawRuntimeRoot: unknown,
   rawGoalId: unknown,
   dependencies: LocalAuthorityProviderDependencies = {},
-): Promise<{ok: true; goalId: string; head: JsonObject} | {ok: false; canonical: JsonObject}> {
+): Promise<{ok: true; goalId: string; head: JsonObject; snapshot: JsonObject} | {ok: false; canonical: JsonObject}> {
   let sourceAuthority = "file_v0";
   try {
     const root = runtimeRoot(rawRuntimeRoot);
@@ -212,6 +213,7 @@ async function loadCanonicalAuthorityHeadWitness(
     return {
       ok: true,
       goalId,
+      snapshot: authority.head,
       head: {
         status: "loaded",
         source_authority: sourceAuthority,
@@ -288,7 +290,13 @@ export async function projectCanonicalQuotaBatch(
   if (!Array.isArray(input.authority_checks) || !input.authority_checks.length || input.authority_checks.length > 2) {
     throw new EffectRuntimeRequestError("quota planning batch requires explicit authority checks");
   }
-  const verified = new Set<string>();
+  if (input.requests.some(observesExecutionHolds) && input.requests.length !== input.authority_checks.length) {
+    throw new EffectRuntimeRequestError("each quota request must have its own authority check");
+  }
+  // Retain only this request's checked heads. The user and agent summaries
+  // commonly share one provider revision and one receipt-log witness.
+  const verified = new Map<string, JsonObject>();
+  const snapshots: JsonObject[] = [];
   for (const rawCheck of input.authority_checks) {
     const check = requireJsonObject(rawCheck, "quota authority check");
     const read = requireJsonObject(check.read, "quota source read");
@@ -301,7 +309,11 @@ export async function projectCanonicalQuotaBatch(
       runtime_root: source.runtime_root, goal_id: source.goal_id, expected,
       rollout_log_stat: check.rollout_log_stat ?? null,
     }));
-    if (verified.has(dedupeKey)) continue;
+    const prior = verified.get(dedupeKey);
+    if (prior) {
+      snapshots.push(prior);
+      continue;
+    }
     const live = await loadCanonicalAuthorityHeadWitness(source.runtime_root, source.goal_id, dependencies);
     if (!live.ok) return {schema_version: TODO_READ_RESULT, canonical: live.canonical};
     validateCanonicalSource(live.head, expected);
@@ -312,10 +324,24 @@ export async function projectCanonicalQuotaBatch(
     if (!receiptLogStatsEqual(currentStat, check.rollout_log_stat)) {
       throw new EffectRuntimeRequestError("quota canonical source changed; restart the complete guarded read", "quota_canonical_source_changed");
     }
-    verified.add(dedupeKey);
+    verified.set(dedupeKey, live.snapshot);
+    snapshots.push(live.snapshot);
   }
-  const wires = input.requests.map(request => projectTodoQuotaPlanning(request));
+  const wires = input.requests.map((value, index) => {
+    const request = requireJsonObject(value, "quota planning request");
+    if (!observesExecutionHolds(request)) return projectTodoQuotaPlanning(request);
+    const head = snapshots[index];
+    if (!head) throw new EffectRuntimeRequestError("quota selection requires its checked source");
+    if (head.handoff_mode === "hard_lease") indexCoordinationProjection(head, requireNonEmptyString(head.goal_id, "goal id"));
+    return projectTodoQuotaPlanning(request, head);
+  });
   return {schema_version: "todo_quota_planning_batch_result_v0", quota_wires: wires};
+}
+
+function observesExecutionHolds(request: unknown): boolean {
+  const input = requireJsonObject(request, "quota request");
+  return input.summary_request != null &&
+    requireJsonObject(input.summary_request, "quota summary").include_execution_holds === true;
 }
 
 /** Resolve complete source differences against one freshly validated provider
@@ -326,8 +352,10 @@ export async function readCanonicalQuotaProjection(input: JsonObject, dependenci
   }
   const reads = new Map<string, JsonObject>();
   const wires: JsonObject[] = [];
+  const needsLeases = input.requests.some(observesExecutionHolds);
   for (const value of input.requests) {
     let request = requireJsonObject(value, "quota projection request");
+    let snapshot: JsonObject | undefined;
     const summary = requireJsonObject(request.summary_request, "quota summary request");
     if (summary.source_reference !== undefined) {
       const reference = requireJsonObject(summary.source_reference, "quota source reference");
@@ -339,11 +367,21 @@ export async function readCanonicalQuotaProjection(input: JsonObject, dependenci
       const key = JSON.stringify(canonicalAuthorityJson({read, expected}));
       let projected = reads.get(key);
       if (projected === undefined) {
-        projected = await readCanonicalTodoProjection(read, dependencies);
+        const source = requireJsonObject(read.source, "quota source");
+        projected = await readCanonicalTodoProjection(
+          needsLeases ? {...read, source: {...source, include_leases: true}} : read, dependencies);
         const canonical = requireJsonObject(projected.canonical, "quota canonical source");
-        if (canonical.status !== "loaded" || projected.rejection) return {...projected, schema_version: TODO_READ_RESULT};
+        if (canonical.status !== "loaded" || projected.rejection) {
+          const {leases: _, ...metadata} = canonical;
+          return {...projected, canonical: metadata, schema_version: TODO_READ_RESULT};
+        }
         validateCanonicalSource(canonical, expected);
         reads.set(key, projected);
+      }
+      if (observesExecutionHolds(request)) {
+        const canonical = requireJsonObject(projected.canonical, "quota canonical source");
+        snapshot = {goal_id: requireJsonObject(read.source, "quota source").goal_id,
+          handoff_mode: canonical.handoff_mode, leases: canonical.leases};
       }
       // These digests were produced with these fields by the fresh read above;
       // no caller-supplied digest or field survives between requests.
@@ -353,7 +391,10 @@ export async function readCanonicalQuotaProjection(input: JsonObject, dependenci
         python_values: reference.python_values ?? []};
       request = {...request, summary_request: {...summary, source}};
     }
-    wires.push(projectTodoQuotaPlanning(request));
+    if (observesExecutionHolds(request) && !snapshot) {
+      throw new EffectRuntimeRequestError("quota execution holds require a canonical reference");
+    }
+    wires.push(projectTodoQuotaPlanning(request, snapshot));
   }
   return {schema_version: TODO_READ_RESULT, quota_wires: wires};
 }
