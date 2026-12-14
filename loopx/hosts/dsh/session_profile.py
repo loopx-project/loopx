@@ -64,9 +64,9 @@ def has_unbound_sdk_history(arguments: Mapping[str, Any]) -> bool:
             directory /= part
             if not stat.S_ISDIR(directory.lstat().st_mode):
                 return True
-        for generation in (3, 4):
+        for filename in ("session.v3.jsonl", "session.v3.jsonl.zstd", "session.v4.jsonl", "session.v4.jsonl.zstd"):
             try:
-                (directory / f"session.v{generation}.jsonl.zstd").lstat()
+                (directory / filename).lstat()
             except FileNotFoundError:
                 continue
             return True

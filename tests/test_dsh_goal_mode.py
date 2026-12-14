@@ -312,9 +312,10 @@ def test_turn_runner_projects_only_the_resolved_operator_provider_pair(
     assert dict(captured[0].env or {}) == expected
 
 
+@pytest.mark.parametrize("suffix", [".jsonl", ".jsonl.zstd"])
 @pytest.mark.parametrize("generation", [3, 4])
 @pytest.mark.parametrize("lineage_version", [1, 2])
-def test_unbound_dsh_resume_refuses_only_matching_sdk_history(tmp_path, generation, lineage_version):
+def test_unbound_dsh_resume_refuses_only_matching_sdk_history(tmp_path, generation, lineage_version, suffix):
     lineage = {"goal_id": "goal", "agent_id": "agent", "todo_id": "todo"}
     context = {"mode": "resume"}
     request = {"work_contract": {}, "session": {"action": "start_new", "context_policy": context}}
@@ -323,7 +324,7 @@ def test_unbound_dsh_resume_refuses_only_matching_sdk_history(tmp_path, generati
     args = dict(provider="deepseek-official", model="m", reasoning_effort="high", max_tokens=2048,
                 workspace="/project/a b/🚀", session_root=home, env={}, session_id=native_id)
     project = home / "sessions" / "--project-a~0020b-~D83D~DE80--"
-    history = project / native_id / f"session.v{generation}.jsonl.zstd"
+    history = project / native_id / f"session.v{generation}{suffix}"
     history.parent.mkdir(parents=True)
     history.with_name("session.lock").touch()
     other = project / ("dsh-lineage-v1-" + "b" * 64)
