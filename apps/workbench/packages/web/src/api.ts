@@ -2851,10 +2851,10 @@ export class Api {
   }
 
   async changeGoalPermission(id: string, expectedPermission: GoalPermission, permission: GoalPermission,
-    goalInstanceId?: string | null): Promise<Thread> {
+    goalInstanceId: string | null, goalId: string): Promise<Thread> {
     try {
       await this.request('POST', `/api/loopx/goal/${encodeURIComponent(id)}/permission`, {
-        expectedPermission, permission, ...(goalInstanceId !== undefined ? { goalInstanceId } : {}),
+        expectedPermission, permission, goalInstanceId, goalId,
       });
     } catch (error) {
       if (error instanceof ApiError && error.message === 'goal_permission_changed') throw new Error(t('loopx.goal.permissionUnconfirmed'));
@@ -2862,7 +2862,8 @@ export class Api {
       throw error;
     }
     const thread = await this.thread(id);
-    if (thread.loopx?.permission !== permission) throw new Error(t('loopx.goal.permissionUnconfirmed'));
+    if (thread.id !== id || thread.loopx?.goalId !== goalId || (thread.loopx.goalInstanceId ?? null) !== goalInstanceId
+      || thread.loopx.permission !== permission) throw new Error(t('loopx.goal.permissionUnconfirmed'));
     return thread;
   }
 

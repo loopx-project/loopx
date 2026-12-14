@@ -80,6 +80,7 @@ export interface GoalInlineTurnsCoverage {
 export interface GoalInlineTurnsResponse {
   ok: true;
   goalId: string;
+  parentThreadId?: string | null;
   permissions?: GoalPermissions;
   budget: GoalQuotaBudgetSnapshot;
   turns: GoalInlineTurnItem[];
@@ -160,11 +161,14 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string, parentThr
       const result = await api.goalInlineTurns(goalId, { parentThreadId, signal });
       if (signal.aborted) return;
       if (!result?.ok || result.goalId !== goalId
+        || (parentThreadId && result.parentThreadId !== parentThreadId)
         || !result.budget || !Array.isArray(result.turns)) throw new Error();
       // Older daemons expose the stored cancellation only in phase.
-      const turns = result.turns.map(item => item.status === 'paused' && item.phase === 'cancelled'
+      const turns = result.turns.filter(item => !parentThreadId || item.source !== 'co_create'
+        || item.parentThreadId === parentThreadId).map(item => item.status === 'paused' && item.phase === 'cancelled'
         ? { ...item, status: 'cancelled' as const } : item);
-      accept({ ...result, turns });
+      const permissions = parentThreadId && result.permissions?.threadId !== parentThreadId ? undefined : result.permissions;
+      accept({ ...result, permissions, turns });
     } catch (cause) {
       if (signal.aborted) return;
       if (!(cause instanceof ApiError && cause.status === 404)) {
@@ -175,7 +179,7 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string, parentThr
         api.getGoalDetail(goalId, signal).catch(() => null),
         api.stewardTasks({ goalId, ...(parentThreadId ? { parentThreadId } : {}) }, signal)
           .then(res => Array.isArray(res.tasks) ? res.tasks : []).catch(() => []),
-        Promise.all(agents.map(agent => originalConversations(goalId, agent, token, signal, api.host).catch(() => []))),
+        parentThreadId ? [] : Promise.all(agents.map(agent => originalConversations(goalId, agent, token, signal, api.host).catch(() => []))),
       ]);
       if (!signal.aborted) {
         const scoped = tasks.filter(task => task?.returnRoute?.goalId === goalId && task.createdAt
@@ -233,7 +237,7 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string, parentThr
       const current = state.snapshot?.permissions;
       if (!current || state.permissionUnavailable || !current.permission
         || current.permission === permission || !current.availablePermissions?.includes(permission)) return;
-      const targetThreadId = current.threadId ?? parentThreadId ?? null;
+      const targetThreadId = current.threadId;
       if (!targetThreadId) {
         update({ error: t('loopx.goal.permissionUnconfirmed') });
         return;
@@ -243,15 +247,17 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string, parentThr
           permission, threadId: targetThreadId, expectedPermission: current.permission,
           goalInstanceId: current.goalInstanceId ?? null,
         });
-        if (!result.ok || result.goalId !== goalId || result.threadId !== targetThreadId || result.permission !== permission) throw new Error();
+        if (!result.ok || result.goalId !== goalId || result.threadId !== targetThreadId
+          || (result.goalInstanceId ?? null) !== (current.goalInstanceId ?? null) || result.permission !== permission) throw new Error();
         if (state.snapshot) accept({ ...state.snapshot, permissions: { ...current, permission } });
       });
     },
     resolve: async (gateId: string, decision: GateDecision, answers?: Record<string, string[]>) => {
-      const gate = state.snapshot?.turns.find(t => t.gate?.gateId === gateId)?.gate;
+      const item = state.snapshot?.turns.find(t => t.gate?.gateId === gateId);
+      const gate = item?.gate;
       if (!gate || state.receipt?.gateId === gateId || (gate.supportedActions && !gate.supportedActions.includes(decision))) return;
       return write(decision, async () => {
-        const result = await api.resolveGoalGate(goalId, gateId, decision, answers, parentThreadId);
+        const result = await api.resolveGoalGate(goalId, gateId, decision, answers, parentThreadId ?? item?.parentThreadId);
         if (!result.ok || result.gateId !== gateId || result.decision !== decision) throw new Error();
         const outcome = result.outcome ?? (!gate.supportedActions &&
           (decision === 'approve' ? 'approved' : decision === 'defer' && gate.kind === 'task' ? 'deferred' : undefined));

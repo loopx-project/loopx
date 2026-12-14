@@ -138,6 +138,12 @@ test('link tokens default to read-only, reject invalid scopes, and report scope 
     context: { kind: 'goal', goal_id: 'demo' }, summary: 'Rename goal', idempotency_key: 'rename-demo',
   }) })).status, 403);
   assert.equal((await req('/api/loopx/api/actions/prop-1/apply', issued.token, { method: 'POST', body: '{}' })).status, 403);
+  for (const path of ['/api/loopx/goals/demo/gates/task%3Aa/resolve', '/api/loopx/goal/parent/permission']) {
+    assert.equal((await req(path, issued.token, { method: 'POST', body: JSON.stringify({
+      decision: 'approve', parentThreadId: 'parent', goalId: 'demo', goalInstanceId: null,
+      expectedPermission: 'read_only', permission: 'full_access',
+    }) })).status, 403);
+  }
   assert.equal((await req('/api/loopx/goals/demo/permission', issued.token, { method: 'POST', body: JSON.stringify({ permission: 'full_access' }) })).status, 403);
   assert.equal((await req('/api/auth/link-tokens', issued.token)).status, 403);
   assert.equal((await req('/api/auth/link-tokens', issued.token, { method: 'POST', body: '{}' })).status, 403);

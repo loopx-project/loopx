@@ -39,7 +39,7 @@ function conversation(parentThreadId?: string | null) {
   const permissions: Record<string, unknown> = {};
   const budget = { completedTodos: 3, totalTodos: 7, autoTurnCount: 2, coCreateRoundCount: 1,
     tokensUsed: null, tokenBudget: null, budgetRatio: null, stopConditions: ['上限时停止'], quotaAvailable: false };
-  const data = { ok: true, goalId: 'g', permissions, budget, turns: [] as GoalInlineTurnItem[] };
+  const data = { ok: true, goalId: 'g', parentThreadId, permissions, budget, turns: [] as GoalInlineTurnItem[] };
   const posts: { path: string; body: Record<string, string> }[] = [];
   const readPaths: string[] = [];
   let view: ReactTestRenderer, control: GoalTurns;
@@ -259,6 +259,20 @@ test('a stale pinned permission refreshes the persisted tier and an unpinned pro
   });
 });
 
+test('a scoped reader rejects aggregate replies and sibling permission controls', async () => {
+  await withConversation(async c => {
+    Object.assign(c.permissions, { threadId: 'b', permission: 'read_only', availablePermissions: ['workspace_auto'] });
+    await c.refresh();
+    await c.control.feed.setPermission('workspace_auto');
+    assert.equal(c.posts.length, 0);
+    c.data.parentThreadId = null;
+    c.data.turns = [turn(1, { title: 'Unscoped private turn' })];
+    await c.refresh();
+    assert.ok(c.control.readFailed);
+    assert.doesNotMatch(c.text, /Unscoped private turn/);
+  }, 'a');
+});
+
 test('conversation feed scopes reads, timeline turns, and gate writes to the selected parent', async () => {
   await withConversation(async c => {
     c.data.turns = [
@@ -272,6 +286,8 @@ test('conversation feed scopes reads, timeline turns, and gate writes to the sel
     await c.refresh();
     assert.ok(c.readPaths.some(path => path.endsWith('/inline-turns?parentThreadId=parent-a')));
     assert.match(c.text, /Plan A/);
+    await c.control.feed.resolve('task:plan-b', 'approve');
+    assert.equal(c.posts.length, 0);
     assert.doesNotMatch(c.text, /Plan B|Legacy plan/);
     await c.control.feed.resolve('task:plan-a', 'approve');
     assert.equal(c.posts.at(-1)?.body.parentThreadId, 'parent-a');

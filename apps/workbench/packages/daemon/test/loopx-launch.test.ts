@@ -304,6 +304,22 @@ test('a missing registry blocks workspace verification, but losing Core after cr
   }
 });
 
+test('a permission update remains pinned to an earlier joined conversation after a newer session opens', async () => {
+  const { service } = harness('none', { global: true });
+  const sessionA = await service.join({ goalId: 'g-a', agent: 'codex' });
+  await service.setGoalPermission('g-a', { permission: 'workspace_auto', threadId: sessionA.threadId,
+    expectedPermission: 'read_only', goalInstanceId: null });
+  const sessionB = await service.join({ goalId: 'g-a', agent: 'codex' });
+  assert.equal(service.binding(sessionB.threadId)?.permission, 'workspace_auto');
+  await service.setGoalPermission('g-a', { permission: 'read_only', threadId: sessionA.threadId,
+    expectedPermission: 'workspace_auto', goalInstanceId: null });
+  assert.equal(service.binding(sessionA.threadId)?.permission, 'read_only');
+  assert.equal(service.binding(sessionB.threadId)?.permission, 'workspace_auto');
+  // The newest sibling is still writable. It cannot override the shared read-only ceiling.
+  await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'workspace_auto' }), 409, 'permission_mismatch');
+  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex' })).permission, 'read_only');
+});
+
 test('joining a Goal works in its registered root, read-only unless the Goal was created writable here', async () => {
   const { service, threads } = harness();
   await rejects(service.join({ goalId: 'g-a', agent: 'codex', cwd: other, permission: 'read_only' }), 409, 'workspace_mismatch');
@@ -323,19 +339,6 @@ test('joining a Goal works in its registered root, read-only unless the Goal was
   assert.equal(threads.at(-1)!.permissionMode, 'ask');
   assert.equal((await service.join({ goalId: 'g-a', agent: 'codex', permission: 'read_only' })).permission, 'read_only');
   await rejects(service.join({ goalId: 'g-unknown', agent: 'codex' }), 409, 'goal_root_unknown');
-});
-
-test('a permission update remains pinned to an earlier joined conversation after a newer session opens', async () => {
-  const { service } = harness('none', { global: true });
-  const sessionA = await service.join({ goalId: 'g-a', agent: 'codex' });
-  await service.setGoalPermission('g-a', { permission: 'workspace_auto', threadId: sessionA.threadId,
-    expectedPermission: 'read_only', goalInstanceId: null });
-  const sessionB = await service.join({ goalId: 'g-a', agent: 'codex' });
-  assert.equal(service.binding(sessionB.threadId)?.permission, 'workspace_auto');
-  await service.setGoalPermission('g-a', { permission: 'read_only', threadId: sessionA.threadId,
-    expectedPermission: 'workspace_auto', goalInstanceId: null });
-  assert.equal(service.binding(sessionA.threadId)?.permission, 'read_only');
-  assert.equal(service.binding(sessionB.threadId)?.permission, 'workspace_auto');
 });
 
 test('Controller profile checks use the bound Goal without granting execution or widening the validator scope', async () => {

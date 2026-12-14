@@ -285,6 +285,16 @@ const typesOf = (surface: A2UISurfaceSpec): string[] => {
   return walk(surface.rootId).filter(type => type !== 'Stack');
 };
 
+test('dispatch counts cannot replace Goal status or Todo progress in a generated layout', () => {
+  const goal = detail({ status: 'completed' });
+  const baseline = synthesizeLocalGoalSurface(goal, 'watch').dataModel;
+  const observed = synthesizeLocalGoalSurface(goal, 'watch', null, { ...baseline,
+    executionTasks: { total: 7, completed: 6, awaitingReview: 0, failed: 1, running: 0, updatedAt: 'now', items: [] },
+  }).dataModel;
+  assert.equal(observed.goal.status, baseline.goal.status);
+  assert.equal(observed.goal.todoProgress, baseline.goal.todoProgress);
+});
+
 test('the default layout is a valid surface for every stage, built only from what the Goal says', () => {
   const expected: Record<GoalSurfaceStage, string[]> = {
     explore: ['StatusBanner', 'Grid', 'MetricCard', 'MetricCard', 'EvidenceList', 'Checklist', 'DataTable', 'ActionBar'],

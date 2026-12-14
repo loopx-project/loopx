@@ -1535,12 +1535,13 @@ export class StewardDispatchService {
     return { where, args };
   }
   goalTasks(goalId: string, opts?: { parentThreadId?: string | null }): StewardTaskRecord[] {
-    const { where, args } = opts?.parentThreadId
-      ? this.taskScopeFilter({ goalId, parentThreadId: opts.parentThreadId })
-      : { where: ['parent_goal_id = ?'], args: [goalId] };
-    const rows = this.deps.store.db.prepare(`SELECT * FROM steward_tasks WHERE ${where.join(' AND ')} ORDER BY created_at, rowid`)
-      .all(...args) as unknown as StewardTaskRow[];
-    return rows.map(rowToTask);
+    const parentThreadId = opts?.parentThreadId ?? undefined;
+    const parent = parentThreadId === undefined ? '' : ' AND parent_thread_id = ?';
+    const rows = this.deps.store.db.prepare(`SELECT * FROM steward_tasks WHERE parent_goal_id = ?
+      AND supervision_fenced = 0 AND promoted_goal_id IS NULL${parent} ORDER BY created_at, rowid`)
+      .all(goalId, ...(parent ? [parentThreadId!] : [])) as unknown as StewardTaskRow[];
+    return rows.map(rowToTask).filter((task, index) => task.returnRoute?.goalId === goalId
+      && (task.returnRoute.parentThreadId ?? null) === rows[index].parent_thread_id);
   }
 
   taskTokens({ threadId, lastTurnId }: StewardTaskRecord): number | null {

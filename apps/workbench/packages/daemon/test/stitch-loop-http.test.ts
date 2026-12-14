@@ -160,7 +160,7 @@ test('live progress reads scoped dispatches and the bound answer with no Core ac
   add('03', 'idle', 'g', null);
   add('04', 'running', 'g', null);
   add('05', 'failed', 'g', null);
-  add('06', 'failed', 'other', null);
+  add('06', 'failed', 'other', 'main');
   let prompt = '';
   const { api, service } = await startApi(undefined, async (_agent, input) => {
     prompt = String(input);

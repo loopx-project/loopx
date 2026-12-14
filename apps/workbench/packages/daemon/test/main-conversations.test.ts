@@ -374,7 +374,9 @@ test('Goal permission is read from its binding, switched live, persisted and bro
 
     const limited = await h.manager.createThread({ agent: 'pi', cwd: h.wsA, title: 'Limited' });
     h.loopx.bindings.set(limited.id, { ...h.loopx.binding(h.parent.id)!, goalAgentId: 'pi', permission: 'workspace_auto' });
-    assert.deepEqual((await read()).availablePermissions, ['workspace_auto']);
+    assert.equal(await read(), undefined);
+    const scoped = await h.call('inline-turns?parentThreadId=' + encodeURIComponent(limited.id));
+    assert.deepEqual(scoped.permissions.availablePermissions, ['workspace_auto']);
     const unsupported = await h.call('permission', { permission: 'full_access', threadId: limited.id,
       expectedPermission: 'workspace_auto', goalInstanceId: null }, 409);
     assert.ok(unsupported.ok === false && unsupported.code && unsupported.error);
@@ -420,12 +422,19 @@ test('permission writes stay pinned to one conversation and reject stale Goal an
       assert.equal(h.loopx.binding(a.id)?.permission, 'workspace_auto');
       assert.equal(h.loopx.binding(b.id)?.permission, 'workspace_auto');
     }
+    for (const input of [{ goalId: 'other', goalInstanceId: 'instance-a' }, { goalId: 'g' }]) {
+      const response = await fetch(h.httpBase + '/api/loopx/goal/' + a.id + '/permission', {
+        method: 'POST', headers: h.headers, body: JSON.stringify({ ...input, expectedPermission: 'workspace_auto', permission: 'full_access' }),
+      });
+      assert.equal(response.status, 409);
+      assert.equal(h.loopx.binding(a.id)?.permission, 'workspace_auto');
+    }
     const changed = await post('g', payload(a.id), 200);
     assert.deepEqual([changed.threadId, changed.goalInstanceId, changed.permission], [a.id, 'instance-a', 'read_only']);
     assert.equal(h.loopx.binding(a.id)?.permission, 'read_only');
     assert.equal(h.loopx.binding(b.id)?.permission, 'workspace_auto');
     const overview = await h.call('inline-turns');
-    assert.equal(overview.permissions.threadId, b.id);
+    assert.equal(overview.permissions, undefined);
     const scoped = await h.call('inline-turns?parentThreadId=' + encodeURIComponent(a.id));
     assert.equal(scoped.permissions.threadId, a.id);
     assert.equal(scoped.permissions.permission, 'read_only');
@@ -446,6 +455,13 @@ test('inline turns and approval gates are strictly scoped to the requesting pare
     const planB = await planFor(b.id, 'Plan B');
     const routeA = 'inline-turns?parentThreadId=' + encodeURIComponent(a.id);
     const routeB = 'inline-turns?parentThreadId=' + encodeURIComponent(b.id);
+    const detached = await planFor(a.id, 'Parent only');
+    h.store.db.prepare('UPDATE steward_tasks SET parent_goal_id = NULL WHERE id = ?').run(detached.tasks[0].id);
+    const fenced = await planFor(a.id, 'Fenced');
+    h.store.db.prepare('UPDATE steward_tasks SET supervision_fenced = 1 WHERE id = ?').run(fenced.tasks[0].id);
+    for (const plan of [detached, fenced]) {
+      await h.call('gates/task%3A' + plan.tasks[0].id + '/resolve', { decision: 'approve', parentThreadId: a.id }, 409);
+    }
     const scopedA = await h.call(routeA);
     const scopedB = await h.call(routeB);
     const tasksA = scopedA.turns.filter((turn: any) => turn.source === 'co_create');
@@ -462,6 +478,7 @@ test('inline turns and approval gates are strictly scoped to the requesting pare
 
     const gateA = tasksA[0].gate.gateId;
     const gateB = tasksB[0].gate.gateId;
+    await h.call('gates/' + encodeURIComponent(gateB) + '/resolve', { decision: 'approve' }, 409);
     await h.call('gates/' + encodeURIComponent(gateB) + '/resolve', { decision: 'approve', parentThreadId: a.id }, 409);
     assert.equal(h.ledger.dispatch.getTask(planB.tasks[0].id)?.status, 'awaiting_approval');
     assert.equal((await h.call('gates/' + encodeURIComponent(gateA) + '/resolve',
@@ -472,6 +489,40 @@ test('inline turns and approval gates are strictly scoped to the requesting pare
     assert.equal(h.ledger.dispatch.getTask(planB.tasks[0].id)?.status, 'awaiting_approval');
     await h.call('inline-turns?parentThreadId=', undefined, 400);
     await h.call('inline-turns?limit=201', undefined, 400);
+  } finally { await h.close(); }
+});
+
+test('conversation history and pending actions follow only the bound Core receiver', async () => {
+  const h = await inlineHarness();
+  try {
+    const parentThreadId = h.parent.id;
+    const route = 'inline-turns?parentThreadId=' + encodeURIComponent(parentThreadId);
+    const resolve = 'gates/action%3Aproposal/resolve';
+    const decision = { parentThreadId, decision: 'approve' };
+    await h.call('inline-turns?parentThreadId=missing', undefined, 409);
+    const attached = await h.call(route);
+    assert.equal(attached.parentThreadId, parentThreadId);
+    assert.deepEqual(attached.turns, []);
+    await h.call(resolve, decision, 409);
+    assert.ok(!h.core.history.some(r => r.path.startsWith('/api/')));
+    h.loopx.bindings.update(parentThreadId, { managedLaunch: { sessionId: 'original', confirmed: true },
+      goalInstanceId: 'instance', managedAgentId: 'claude-code' });
+    h.core.sessions.push({ ...h.core.session, session_id: 'sibling', updated_at: '2026-05-01T00:00:00Z' });
+    h.core.session.message_page = { prev_cursor: 'older' };
+    h.core.session.pages = { tail: [], past: [{ turn_id: 'past', role: 'user', origin: 'native_loopx',
+      created_at: '2026-01-02T00:00:00Z' }] };
+    h.core.proposal.context.session_id = 'sibling';
+    await h.call(resolve, decision, 409);
+    assert.equal(h.core.proposal.status, 'preview_ready');
+    h.core.proposal.context.session_id = 'original';
+    const read = await h.call(route);
+    assert.equal(read.coverage.truncated, true);
+    assert.equal(read.coverage.sessionsInspected, 1);
+    assert.equal(read.turns[0].gate.gateId, 'action:proposal');
+    assert.ok(h.core.history.some(r => r.path.endsWith('/original?message_order=tail&message_limit=80')));
+    assert.ok(h.core.history.some(r => r.path.endsWith('/original?turn_id=past&message_limit=24')));
+    assert.ok(!h.core.history.some(r => r.path.includes('/sessions/sibling')));
+    assert.equal((await h.call(resolve, decision)).outcome, 'applied');
   } finally { await h.close(); }
 });
 
@@ -517,8 +568,8 @@ test('ManagedGoals bounds per-session receipts and caches quota reads without sp
     const managed = new ManagedGoals(h.coreUrl!, { command: [process.execPath, '-e', cliScript, marker], cwd: h.dir },
       h.loopx.bindings, { maxSessions: 2, maxTurns: 2, now: () => now });
     managed.dispatch = h.ledger.dispatch;
-    const read = await managed.read('g', h.manager, { parentThreadId: h.parent.id, limit: 2 });
-    assert.deepEqual(read.coverage, { scope: 'conversation', bounded: true, sessionsInspected: 2,
+    const read = await managed.read('g', h.manager, { limit: 2 });
+    assert.deepEqual(read.coverage, { scope: 'goal', bounded: true, sessionsInspected: 2,
       sessionsTotal: 6, turnsReturned: 2, truncated: true });
     assert.equal(read.budget.tokensUsed, 17);
     assert.equal(existsSync(marker), false, 'Core quota projection prevents the CLI subprocess');
@@ -638,11 +689,11 @@ test('a rejected child approval uses only the one-time option and sends the inli
     assert.equal(gate.kind, 'tool_approval');
     assert.deepEqual(gate.supportedActions, ['approve', 'reject']);
     const path = 'gates/' + encodeURIComponent(gate.gateId) + '/resolve';
-    await h.call(path, { decision: 'defer' }, 400);
+    await h.call(path, { parentThreadId: h.parent.id, decision: 'defer' }, 400);
     assert.equal(h.manager.listPendingApprovals().length, 1);
-    assert.equal((await h.call(path, { decision: 'reject' })).outcome, 'rejected');
+    assert.equal((await h.call(path, { parentThreadId: h.parent.id, decision: 'reject' })).outcome, 'rejected');
     assert.equal(h.manager.listPendingApprovals().length, 0);
-    await h.call(path, { decision: 'reject' }, 409);
+    await h.call(path, { parentThreadId: h.parent.id, decision: 'reject' }, 409);
     let data = '';
     while (!data.includes('event: goal_inline_turns.updated')) data += (await reader.read()).value;
     assert.match(data, /"goalId":"g"/);
@@ -810,7 +861,7 @@ test('a user can change a live Goal binding and a failed provider change retains
     const headers = { Authorization: `Bearer ${h.token}`, 'Content-Type': 'application/json' };
     const change = (expectedPermission: LoopxPermission, permission: LoopxPermission) =>
       fetch(`${h.httpBase}/api/loopx/goal/${main.id}/permission`, {
-        method: 'POST', headers, body: JSON.stringify({ expectedPermission, permission }),
+        method: 'POST', headers, body: JSON.stringify({ goalId: 'switch', expectedPermission, permission }),
       });
     const read = () => new LoopxBindings(join(h.dir, 'data', 'loopx-threads.json')).get(main.id)?.permission;
     await h.manager.startTurn(main.id, { text: 'hello' });
@@ -1612,18 +1663,18 @@ for (const variant of ['option', 'text', 'cancel']) test('inline input ' + varia
     assert.deepEqual(gate.questions, pending.request.questions);
     assert.deepEqual(gate.supportedActions, ['answer', 'cancel']);
     const path = 'gates/' + encodeURIComponent(gate.gateId) + '/resolve';
-    await h.call(path, { decision: 'defer' }, 400);
-    await h.call(path, { decision: 'answer', answers: { unknown: ['x'] } }, 400);
+    await h.call(path, { parentThreadId: h.parent.id, decision: 'defer' }, 400);
+    await h.call(path, { parentThreadId: h.parent.id, decision: 'answer', answers: { unknown: ['x'] } }, 400);
     await assert.rejects(h.loopx.inlineTurns.resolve('other', gate.gateId, { decision: 'cancel' }, h.manager),
       (e: any) => e.status === 409);
     assert.equal(h.manager.inputs.listPending().length, 1);
     const answers = variant === 'text' ? { reason: ['verified'] } : { branch: ['main'] };
     const body = variant === 'cancel' ? { decision: 'cancel' } : { decision: 'answer', answers };
-    assert.equal((await h.call(path, body)).outcome, variant === 'cancel' ? 'cancelled' : 'answered');
+    assert.equal((await h.call(path, { ...body, parentThreadId: h.parent.id })).outcome, variant === 'cancel' ? 'cancelled' : 'answered');
     assert.equal(h.manager.inputs.listPending().length, 0);
     const event = h.store.listEvents(child.threadId!).find(e => e.type === 'input.resolved');
     assert.deepEqual(event?.data.answer, variant === 'cancel' ? { cancelled: true } : { answers });
-    await h.call(path, body, 409);
+    await h.call(path, { ...body, parentThreadId: h.parent.id }, 409);
   } finally { await h.close(); }
 });
 
@@ -1653,9 +1704,9 @@ test('a read-only tool gate never grants execution and explicit rejection retire
     const gate = (await h.call('inline-turns')).turns.at(-1).gate;
     assert.deepEqual(gate.supportedActions, ['reject']);
     const path = 'gates/' + encodeURIComponent(gate.gateId) + '/resolve';
-    await h.call(path, { decision: 'approve' }, 400);
+    await h.call(path, { parentThreadId: h.parent.id, decision: 'approve' }, 400);
     assert.equal(h.manager.listPendingApprovals().length, 1);
-    assert.equal((await h.call(path, { decision: 'reject' })).outcome, 'rejected');
+    assert.equal((await h.call(path, { parentThreadId: h.parent.id, decision: 'reject' })).outcome, 'rejected');
     assert.equal(h.manager.listPendingApprovals().length, 0);
   } finally { await h.close(); }
 });

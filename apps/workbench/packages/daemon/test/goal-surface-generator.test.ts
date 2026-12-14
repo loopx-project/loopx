@@ -184,7 +184,7 @@ test('resolution preserves agent/model pairs and falls back through visible avai
   ]);
 });
 
-test('the latest bound conversation supplies its instance and model without a loop, subject to visibility', async () => {
+test('a uniquely bound conversation supplies its instance and model without a loop, subject to visibility', async () => {
   const { generator, loops, bindings, threads, agents, calls, personal } = harness();
   assert.equal(loops.latestLoopForGoal('g'), null);
   for (const id of ['old', 'latest']) {
@@ -192,6 +192,10 @@ test('the latest bound conversation supplies its instance and model without a lo
       workspace: '.', permission: 'read_only' });
   }
   agents.push({ id: 'codex-team', available: true });
+  threads.set('latest', { agent: 'codex-team', model: 'thread-model' });
+  await generator.generate('g');
+  assert.equal(calls.shift()![0], 'personal');
+  bindings.delete('old');
   for (const agent of ['codex-team', 'hidden', 'missing', 'unregistered']) {
     threads.set('latest', { agent, model: 'thread-model' });
     await generator.generate('g');
@@ -611,7 +615,7 @@ test('the default layout request exposes live Goal pointers and never renews on 
   assert.equal(calls.length, 1);
 });
 
-test('generation alone sees eight indexed, redacted assistant highlights scoped to the latest binding', async t => {
+test('generation alone sees eight indexed, redacted assistant highlights scoped to a unique binding', async t => {
   const { dataDir, manager, bindings } = harness();
   const store = new Store(dataDir);
   t.after(() => store.close());
@@ -632,6 +636,11 @@ test('generation alone sees eight indexed, redacted assistant highlights scoped 
       agentTodos: { items: [{ id: 't', text: 'Review release', status: 'open' }] } }));
     return JSON.parse(prompt.split('\nData: ')[1]);
   };
+  const ambiguous = await read();
+  assert.equal(ambiguous.recentTurns, undefined);
+  assert.equal(ambiguous.latestProgress, undefined);
+  assert.doesNotMatch(prompt, /foreign|user-only|CPU 36%/);
+  bindings.delete('old');
   const data = await read();
   assert.equal(data.recentTurns.length, 8);
   assert.ok(Buffer.byteLength(JSON.stringify({ recentTurns: data.recentTurns })) <= 4096);
