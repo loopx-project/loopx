@@ -65,7 +65,10 @@ def _render(payload: dict[str, object]) -> str:
 def _require_non_empty_path(value: str, flag: str) -> Path:
     if not str(value).strip():
         raise ValueError(f"{flag} must be a non-empty path")
-    return Path(str(value)).expanduser()
+    try:
+        return Path(str(value)).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
 
 
 def _state_file(
@@ -77,11 +80,22 @@ def _state_file(
     if runtime_root_arg is not None:
         if not str(runtime_root_arg).strip():
             raise ValueError("--runtime-root must be a non-empty path")
-        resolved_root = resolve_runtime_root(
-            {}, runtime_root_arg, registry_path=registry_path
-        )
+        try:
+            resolved_root = resolve_runtime_root(
+                {}, runtime_root_arg, registry_path=registry_path
+            )
+        except RuntimeError as exc:
+            raise ValueError(
+                f"--runtime-root could not expand home directory: {exc}"
+            ) from exc
         return default_extension_state_file(resolved_root)
-    return default_extension_state_file(effective_runtime_root(registry_path, None))
+    try:
+        resolved_root = effective_runtime_root(registry_path, None)
+    except RuntimeError as exc:
+        raise ValueError(
+            f"common_runtime_root could not expand home directory: {exc}"
+        ) from exc
+    return default_extension_state_file(resolved_root)
 
 
 def _add_common(
@@ -226,11 +240,14 @@ def handle_extension_command(
         return None
     try:
         if args.extension_command == "init":
-            if args.destination is not None and not str(args.destination).strip():
-                raise ValueError("--destination must be a non-empty path")
+            destination = (
+                str(_require_non_empty_path(args.destination, "--destination"))
+                if args.destination is not None
+                else None
+            )
             payload = scaffold_extension(
                 args.extension_id,
-                destination=args.destination,
+                destination=destination,
                 version=args.version,
                 execute=args.execute,
             )
