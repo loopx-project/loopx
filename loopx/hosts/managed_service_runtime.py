@@ -761,6 +761,10 @@ def _align_managed_runtime(
     stopped, written, restarted = [], [], []
     domain = f"gui/{os.getuid()}"
     check_listener()
+    if rolling:
+        # Avoid restarting Status when a previous Chat worker still owns
+        # sessions. The listener checks again at the actual switch.
+        chat_rollout.check_roll(rolling[0], rolling[1], identity)
     with _alignment_guard([] if rolling else chat, None if rolling else observer_root) as owner:
         # Fence all participating services before the first signal or write.
         for plist in updates:
