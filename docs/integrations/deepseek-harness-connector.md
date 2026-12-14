@@ -147,6 +147,14 @@ and output limit. A changed binding or missing native history refuses the
 resume. A legacy SDK digest cannot authorize an OAR resume. `fresh` opens a
 separate session. Operation tools keep a separate binding for the same Todo.
 
+When a Todo has no saved binding, the built-in host checks the legacy SDK
+location for that workspace and lineage before starting a new session in
+`resume` mode. A v3 or v4 log or an inaccessible location stops dispatch
+with `dsh_session_binding_missing`. No prompt is sent. The directory name
+can collide and cannot establish ownership. Keep the old history for
+recovery. Use `--iteration-context fresh` only when the task can proceed
+without the previous conversation.
+
 托管续接保存已确认的原生会话 ID 和 OAR 启动配置摘要。发送输入前核对 Goal、Agent、适用的
 Todo 和启动配置。绑定变化或历史缺失时拒绝续接，旧 SDK 摘要不能授权 OAR 续接。
 `fresh` 使用独立会话，同一 Todo 的操作工具另存绑定。
