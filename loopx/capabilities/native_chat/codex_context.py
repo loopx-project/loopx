@@ -116,6 +116,11 @@ def cold_writer_busy(controller: Any, row: Mapping[str, Any]) -> bool:
 
 
 def _writer_locked(home: Path, thread: str) -> bool:
+    # Opening a FIFO can block before the descriptor's regular-file check.
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    if not nonblock:
+        return False
+
     import fcntl
 
     from ...file_lock import _open_lock_descriptor
@@ -127,9 +132,7 @@ def _writer_locked(home: Path, thread: str) -> bool:
         if str(UUID(thread)) != thread or directory.resolve(strict=True) != directory:
             return False
         path = directory / (thread + ".lock")
-        descriptor = _open_lock_descriptor(
-            path, flags=os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-        )
+        descriptor = _open_lock_descriptor(path, flags=os.O_RDONLY | nonblock)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
