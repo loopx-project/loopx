@@ -18,8 +18,7 @@ from ..control_plane.post_writeback_composition_retry import (
     composition_retry_receipt_ref,
     settle_composition_retry_receipt,
 )
-from ..history import load_registry
-from ..paths import resolve_runtime_root
+from ..paths import effective_runtime_root
 
 
 PostWritebackProjectionBuilder = Callable[..., Mapping[str, object]]
@@ -167,8 +166,8 @@ def dispatch_committed_cli_post_writeback_hooks(
     """
 
     try:
-        runtime_root = resolve_runtime_root(
-            load_registry(registry_path), runtime_root_arg
+        runtime_root = effective_runtime_root(
+            registry_path, runtime_root_arg
         )
         journal_path = composition_retry_receipt_log_path(runtime_root, goal_id)
         composition_retry_receipt_id(

@@ -14,8 +14,7 @@ from ..extensions.runtime import (
     default_extension_state_file,
     resolve_extension_activation,
 )
-from ..history import load_registry
-from ..paths import resolve_runtime_root
+from ..paths import effective_runtime_root
 
 
 def lark_explore_graph_syncer(
@@ -23,8 +22,8 @@ def lark_explore_graph_syncer(
     *,
     registry_path: Path,
 ) -> Callable[..., Mapping[str, object]]:
-    extension_runtime_root = resolve_runtime_root(
-        load_registry(registry_path), runtime_root_arg
+    extension_runtime_root = effective_runtime_root(
+        registry_path, runtime_root_arg
     )
 
     def sync(**kwargs: object) -> Mapping[str, object]:

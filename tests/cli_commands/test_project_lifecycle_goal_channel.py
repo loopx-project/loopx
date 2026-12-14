@@ -426,6 +426,7 @@ def test_refresh_state_dispatches_and_replays_post_writeback_sidecar(
         lambda *args, **kwargs: SimpleNamespace(
             identity=SimpleNamespace(value=None),
             delivery=SimpleNamespace(failure=None),
+            heartbeat_receipt=None,
             progress={
                 "schema_version": "quota_settlement_progress_v0",
                 "state": "settled",
@@ -441,7 +442,7 @@ def test_refresh_state_dispatches_and_replays_post_writeback_sidecar(
     )
     monkeypatch.setattr(
         project_lifecycle_refresh_state,
-        "resolve_runtime_root",
+        "effective_runtime_root",
         lambda *args, **kwargs: runtime_root,
     )
     monkeypatch.setattr(

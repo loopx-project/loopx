@@ -29,10 +29,9 @@ def test_local_only_explore_projection_does_not_require_optional_extension(
     )
     monkeypatch.setattr(
         project_lifecycle_sinks,
-        "resolve_runtime_root",
-        lambda registry, runtime_root_arg: tmp_path,
+        "effective_runtime_root",
+        lambda registry_path, runtime_root_arg: tmp_path,
     )
-    monkeypatch.setattr(project_lifecycle_sinks, "load_registry", lambda path: {})
 
     def unexpected_activation(*args: Any, **kwargs: Any) -> dict[str, Any]:
         raise AssertionError("local-only projection must not activate a sink provider")
@@ -83,10 +82,9 @@ def test_external_explore_projection_activates_provider_before_write(
     monkeypatch.setattr(project_lifecycle_sinks, "import_module", import_fake)
     monkeypatch.setattr(
         project_lifecycle_sinks,
-        "resolve_runtime_root",
-        lambda registry, runtime_root_arg: tmp_path,
+        "effective_runtime_root",
+        lambda registry_path, runtime_root_arg: tmp_path,
     )
-    monkeypatch.setattr(project_lifecycle_sinks, "load_registry", lambda path: {})
 
     def activate(*args: Any, **kwargs: Any) -> dict[str, Any]:
         events.append("activate")
