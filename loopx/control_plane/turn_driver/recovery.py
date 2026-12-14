@@ -421,6 +421,8 @@ def host_result_contract_retry_remediation(
         if autonomous_replan:
             if not (isinstance(plan, Mapping) and is_todoless_autonomous_replan_plan(plan)):
                 return None
+            from ..quota.execution_prompt_rules import MATERIAL_REPLAN_OUTCOME_RULE
+
             successor = (
                 "Supply replan_successor_json with mode='create_successor' "
                 f"(text <= {REPLAN_SUCCESSOR_TEXT_MAX_CHARS} chars) when useful work remains. "
@@ -431,10 +433,10 @@ def host_result_contract_retry_remediation(
             )
             return (
                 f"Prior host_result_contract failed on a Todo-less autonomous_replan Turn{detail}. "
-                f"For material results set result_kind='replan_required'. {successor}"
-                "When supplying agent_vision_json leave vision_unchanged_reason='' and omit unsupported "
-                "previous_review fields. For an unchanged path without a new vision, leave "
-                "agent_vision_json='' and set vision_unchanged_reason."
+                f"For material results set result_kind='replan_required'. {successor}{MATERIAL_REPLAN_OUTCOME_RULE} "
+                "With agent_vision_json leave vision_unchanged_reason='' and omit unsupported previous_review "
+                "fields. For an unchanged path without new vision, leave agent_vision_json='' and set "
+                "vision_unchanged_reason."
             )
         return (
             f"Prior host_result_contract failed{detail}. "
