@@ -2,7 +2,7 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,7 +21,7 @@ import type { SurfaceChange } from '../src/a2ui-goal-surface.js';
 import { ProductLoopsService, type ProbeResult } from '../src/product-loops.js';
 import type { ThreadManager } from '../src/threads.js';
 
-const scratch = mkdtempSync(join(tmpdir(), 'loopx-stitch-http-test-'));
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'loopx-stitch-http-test-')));
 writeFileSync(join(scratch, 'gitconfig'), '');
 process.env.GIT_CONFIG_GLOBAL = join(scratch, 'gitconfig');
 process.env.GIT_CONFIG_NOSYSTEM = '1';
@@ -1457,4 +1457,77 @@ test('HTTP POST /generate rejects explicit reactive:false onto an in-flight omit
   await firstOff;
   assert.equal(calls.length, 4);
   assert.equal(service.surfaceStore.getReactiveEnabled('off-demo'), false);
+});
+
+test('HTTP cross-stage A -> B -> A reactive re-authorization recovers on the same data hash without poisoning failedHash', async t => {
+  const readReactiveDb = (dataDir: string, goalId: string) => {
+    const db = new DatabaseSync(join(dataDir, 'goal-surfaces', 'reactive.db'), { readOnly: true });
+    try {
+      const grant = db.prepare('SELECT agent, model FROM grants WHERE goal = ?').get(goalId) as
+        | { agent: string; model: string }
+        | undefined;
+      const attempts = db.prepare('SELECT at FROM attempts WHERE goal = ? ORDER BY at').all(goalId) as
+        Array<{ at: number }>;
+      return { grant: grant ? { agent: grant.agent, model: grant.model } : null, attempts: attempts.length };
+    } finally {
+      db.close();
+    }
+  };
+
+  const calls: Array<[string, string | null | undefined]> = [];
+  const { api, base, service, dataDir, clock, generator } = await startApi(undefined, async (agent, _, opts) => {
+    calls.push([agent, opts?.model]);
+    return JSON.stringify(surface);
+  });
+  const loop = await service.create({ goalId: 'recover-demo', template: 'custom', runInitialProbe: false });
+  const path = '/api/loopx/goal-surfaces/recover-demo';
+  const ingest = `/api/loopx/stitch-loops/${loop.id}/ingest`;
+
+  // 1. Explore authorizes alpha/a (rev 1), review switches Goal grant to beta/b (rev 2).
+  const exploreV1 = await api(path + '/generate', {
+    body: { stage: 'explore', agent: 'alpha', model: 'a', reactive: true },
+  });
+  assert.equal(exploreV1.revision, 1);
+  assert.deepEqual(readReactiveDb(dataDir, 'recover-demo'), { grant: { agent: 'alpha', model: 'a' }, attempts: 0 });
+
+  const reviewB = await api(path + '/generate', {
+    body: { stage: 'review', agent: 'beta', model: 'b', reactive: true },
+  });
+  assert.equal(reviewB.revision, 2);
+  assert.deepEqual(readReactiveDb(dataDir, 'recover-demo'), { grant: { agent: 'beta', model: 'b' }, attempts: 0 });
+
+  // 2. Keep a live viewer on explore and emit a new signal -> pre-flight mismatch rejects with 0 reactive calls.
+  const stream = await readSurfaces(base, 'recover-demo');
+  t.after(() => stream.close());
+  await api(ingest, { body: { title: 'signal-mismatch' } });
+  const rejected = await api(path + '?stage=explore');
+  assert.equal(rejected.revision, 1);
+  assert.equal(rejected.generation.status, 'failed');
+  assert.equal(rejected.generation.error, 'reactive_authorization_changed');
+  assert.equal(calls.length, 2);
+  assert.deepEqual(readReactiveDb(dataDir, 'recover-demo'), { grant: { agent: 'beta', model: 'b' }, attempts: 0 });
+
+  // 3. Re-authorize alpha/a via review (rev 3), advance 1h + 1ms, and trigger reactive check on the same data hash.
+  const reviewA = await api(path + '/generate', {
+    body: { stage: 'review', agent: 'alpha', model: 'a', reactive: true },
+  });
+  assert.equal(reviewA.revision, 3);
+  assert.deepEqual(readReactiveDb(dataDir, 'recover-demo'), { grant: { agent: 'alpha', model: 'a' }, attempts: 0 });
+
+  clock.now += 3_600_001;
+  await generator!.maybeGenerateReactive('recover-demo', () => 1);
+  const recovered = await api(path + '?stage=explore');
+  assert.equal(recovered.revision, 4);
+  assert.equal(recovered.generation.status, 'ready');
+  assert.equal(recovered.generation.error, undefined);
+  assert.equal(calls.length, 4);
+  assert.deepEqual(calls.at(-1), ['alpha', 'a']);
+  assert.deepEqual(readReactiveDb(dataDir, 'recover-demo'), { grant: { agent: 'alpha', model: 'a' }, attempts: 1 });
+
+  // 4. Triggering again with the same unchanged data hash does not spend another model call.
+  clock.now += 60_000;
+  await generator!.maybeGenerateReactive('recover-demo', () => 1);
+  assert.equal((await api(path + '?stage=explore')).revision, 4);
+  assert.equal(calls.length, 4);
+  assert.deepEqual(readReactiveDb(dataDir, 'recover-demo'), { grant: { agent: 'alpha', model: 'a' }, attempts: 1 });
 });

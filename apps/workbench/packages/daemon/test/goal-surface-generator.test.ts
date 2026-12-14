@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
@@ -16,7 +16,7 @@ import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 import { Workdirs } from '../src/workdirs.js';
 
-const scratch = mkdtempSync(join(tmpdir(), 'surface-generation-'));
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'surface-generation-')));
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
 const valid = JSON.stringify({
@@ -903,5 +903,119 @@ test('cross-stage reactive enable cannot swallow explicit reactive: false onto a
     assert.equal((await syncJoined).deduped, true);
     assert.equal(h.calls.length, 2);
     assert.equal(h.store.getReactiveEnabled('demo'), false);
+  }
+});
+
+test('pre-flight reactive rejections (authorization change or temporary unavailability) never poison failedHash on recovery', async () => {
+  const readReactiveDb = (dataDir: string, goalId: string) => {
+    const db = new DatabaseSync(join(dataDir, 'goal-surfaces', 'reactive.db'), { readOnly: true });
+    try {
+      const grant = db.prepare('SELECT agent, model FROM grants WHERE goal = ?').get(goalId) as
+        | { agent: string; model: string }
+        | undefined;
+      const attempts = db.prepare('SELECT at FROM attempts WHERE goal = ? ORDER BY at').all(goalId) as
+        Array<{ at: number }>;
+      return { grant: grant ? { agent: grant.agent, model: grant.model } : null, attempts: attempts.length };
+    } finally {
+      db.close();
+    }
+  };
+
+  function setup() {
+    const h = harness();
+    h.agents.push({ id: 'alpha', available: true }, { id: 'beta', available: true });
+    h.manager.listModels = async (agent: string) => (agent === 'alpha'
+      ? [{ id: 'a', label: 'A', isDefault: true }]
+      : agent === 'beta'
+        ? [{ id: 'b', label: 'B', isDefault: true }]
+        : []);
+    return h;
+  }
+
+  // 1. Cross-stage A -> B -> A recovery on the same data hash (same generator instance).
+  {
+    const h = setup();
+    const loop = await h.loops.create({ goalId: 'demo', template: 'custom', runInitialProbe: false });
+    await h.generator.generate('demo', { stage: 'explore', agent: 'alpha', model: 'a', reactive: true });
+    assert.equal(h.store.readOverride('demo', 'explore').revision, 1);
+    assert.deepEqual(readReactiveDb(h.dataDir, 'demo'), { grant: { agent: 'alpha', model: 'a' }, attempts: 0 });
+
+    await h.generator.generate('demo', { stage: 'review', agent: 'beta', model: 'b', reactive: true });
+    assert.equal(h.store.readOverride('demo', 'review').revision, 2);
+    assert.deepEqual(readReactiveDb(h.dataDir, 'demo'), { grant: { agent: 'beta', model: 'b' }, attempts: 0 });
+
+    await h.loops.ingestSignal(loop.id, { title: 'signal-mismatch' });
+    const eventsBefore = h.events.length;
+    await h.generator.maybeGenerateReactive('demo');
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.store.readOverride('demo', 'explore').revision, 1);
+    assert.equal(h.generator.statusOf('demo', 'explore').error, 'reactive_authorization_changed');
+    assert.deepEqual(readReactiveDb(h.dataDir, 'demo'), { grant: { agent: 'beta', model: 'b' }, attempts: 0 });
+    assert.equal(h.events.slice(eventsBefore).filter(e => e.status === 'failed').length, 1);
+
+    // Repeating the pre-flight check while still unauthorized makes 0 model calls and emits no duplicate failed event.
+    const eventsAfterFirstReject = h.events.length;
+    await h.generator.maybeGenerateReactive('demo');
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.events.length, eventsAfterFirstReject);
+    assert.deepEqual(readReactiveDb(h.dataDir, 'demo'), { grant: { agent: 'beta', model: 'b' }, attempts: 0 });
+
+    // Re-authorize alpha/a from review, advance 1h + 1ms, and trigger explore with the exact same data hash.
+    await h.generator.generate('demo', { stage: 'review', agent: 'alpha', model: 'a', reactive: true });
+    assert.equal(h.store.readOverride('demo', 'review').revision, 3);
+    assert.deepEqual(readReactiveDb(h.dataDir, 'demo'), { grant: { agent: 'alpha', model: 'a' }, attempts: 0 });
+
+    h.env.now += 3_600_001;
+    await h.generator.maybeGenerateReactive('demo');
+    assert.equal(h.calls.length, 4);
+    assert.deepEqual(h.calls.at(-1)?.[0], 'alpha');
+    assert.equal(h.calls.at(-1)?.[2]?.model, 'a');
+    assert.equal(h.store.readOverride('demo', 'explore').revision, 4);
+    assert.equal(h.generator.statusOf('demo', 'explore').status, 'ready');
+    assert.equal(h.generator.statusOf('demo', 'explore').error, undefined);
+    assert.deepEqual(readReactiveDb(h.dataDir, 'demo'), { grant: { agent: 'alpha', model: 'a' }, attempts: 1 });
+
+    // Triggering again with the same unchanged data hash is idempotent (0 additional calls).
+    h.env.now += 60_000;
+    await h.generator.maybeGenerateReactive('demo');
+    assert.equal(h.calls.length, 4);
+    assert.equal(h.store.readOverride('demo', 'explore').revision, 4);
+    assert.deepEqual(readReactiveDb(h.dataDir, 'demo'), { grant: { agent: 'alpha', model: 'a' }, attempts: 1 });
+  }
+
+  // 2. External grant restoration (another generator writing to the same SQLite DB) and temporary agent unavailability both recover on the same hash.
+  {
+    const h = setup();
+    const loop = await h.loops.create({ goalId: 'demo', template: 'custom', runInitialProbe: false });
+    await h.generator.generate('demo', { stage: 'explore', agent: 'alpha', model: 'a', reactive: true });
+    await h.generator.generate('demo', { stage: 'review', agent: 'beta', model: 'b', reactive: true });
+    await h.loops.ingestSignal(loop.id, { title: 'signal-external' });
+    await h.generator.maybeGenerateReactive('demo');
+    assert.equal(h.generator.statusOf('demo', 'explore').error, 'reactive_authorization_changed');
+
+    // Another generator restores alpha/a in the shared SQLite store without touching h.generator's in-memory status map.
+    const external = new GoalSurfaceGenerator({
+      loops: h.loops, manager: h.manager, now: () => h.env.now, ask: async () => valid,
+    });
+    await external.generate('demo', { stage: 'review', agent: 'alpha', model: 'a', reactive: true });
+    h.env.now += 3_600_001;
+    await h.generator.maybeGenerateReactive('demo');
+    assert.equal(h.calls.length, 3);
+    assert.equal(h.store.readOverride('demo', 'explore').revision, 4);
+    assert.equal(h.generator.statusOf('demo', 'explore').status, 'ready');
+
+    // Temporary agent unavailability on a new signal must also recover once available again, without poisoning failedHash.
+    await h.loops.ingestSignal(loop.id, { title: 'signal-unavail' });
+    h.env.now += 60_000;
+    const alphaEntry = h.agents.find(a => a.id === 'alpha')!;
+    alphaEntry.available = false;
+    await h.generator.maybeGenerateReactive('demo');
+    assert.equal(h.calls.length, 3);
+    assert.equal(h.generator.statusOf('demo', 'explore').error, 'reactive_agent_unavailable');
+    alphaEntry.available = true;
+    await h.generator.maybeGenerateReactive('demo');
+    assert.equal(h.calls.length, 4);
+    assert.equal(h.store.readOverride('demo', 'explore').revision, 5);
+    assert.equal(h.generator.statusOf('demo', 'explore').status, 'ready');
   }
 });

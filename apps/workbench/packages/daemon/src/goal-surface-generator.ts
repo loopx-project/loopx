@@ -195,7 +195,12 @@ function generationError(cause: unknown, agent?: string): HttpError {
 
 export class GoalSurfaceGenerator {
   private readonly flights = new Map<string, { identity: Promise<GenerationIdentity>; promise: Promise<void> }>();
-  private readonly statuses = new Map<string, { revision: number; value: GenerationStatus; failedHash?: string }>();
+  private readonly statuses = new Map<string, {
+    revision: number;
+    value: GenerationStatus;
+    failedHash?: string;
+    preflight?: { error: string; hash: string };
+  }>();
   private readonly listeners = new Set<SurfaceListener>();
   private readonly now: () => number;
 
@@ -305,8 +310,11 @@ export class GoalSurfaceGenerator {
     if (!override.surface || !stillWatching()) return;
     const data = loops.buildGoalSurfaceDataModel(goalId, detail, stage);
     const hash = computeSurfaceStateHash(stage, data);
-    if (hash === override.stateHash || hash === this.statuses.get(key)?.failedHash) return;
+    const revision = override.revision ?? 0;
+    const previous = this.statuses.get(key);
     const { generatorAgent: agent, generatorModel: model } = override;
+    if (hash === override.stateHash || (previous?.revision === revision && hash === previous.failedHash
+      && previous.value.agent === agent && previous.value.model === model)) return;
     const { manager } = this.options;
     const unavailable = (cause: unknown) => { logFailure({ agent, model }, cause); return []; };
     const available = agent && (await manager.listAgents().catch(unavailable))
@@ -319,7 +327,10 @@ export class GoalSurfaceGenerator {
     else if (!validModel) error = 'reactive_model_unavailable';
     else {
       const result = reserveReactiveAttempt(loops.dataDir, goalId, agent, model, this.now(), override.trigger === 'user_generate');
-      if (result === 'limited') return;
+      if (result === 'limited') {
+        if (this.statuses.get(key)?.preflight) this.statuses.delete(key);
+        return;
+      }
       if (result === 'reserved') {
         const identity = Promise.resolve<GenerationIdentity>({
           candidates: [{ agent, model }],
@@ -331,10 +342,15 @@ export class GoalSurfaceGenerator {
       }
       error = result;
     }
-    const revision = override.revision ?? 0;
-    this.statuses.set(key, { revision, failedHash: hash, value: {
-      status: 'failed', agent, model, error, code: error, finishedAt: new Date(this.now()).toISOString(),
-    } });
+    const latest = this.statuses.get(key);
+    if (latest?.revision === revision && latest.preflight?.error === error && latest.preflight.hash === hash
+      && latest.value.agent === agent && latest.value.model === model) return;
+    // Pre-flight rejections never attempted generation and must not poison failedHash.
+    this.statuses.set(key, {
+      revision,
+      preflight: { error, hash },
+      value: { status: 'failed', agent, model, error, code: error, finishedAt: new Date(this.now()).toISOString() },
+    });
     this.publish({ goalId, stage, status: 'failed', source: override.source, revision,
       authoredBy: override.authoredBy, stateHash: hash, error });
   }
@@ -441,6 +457,15 @@ export class GoalSurfaceGenerator {
         stateHash, generatorAgent: agent, generatorModel: model, trigger: reactiveData ? 'reactive' : 'user_generate',
       });
       const saved = reactive && model ? authorizeReactivePair(loops.dataDir, goalId, agent, model, save) : save();
+      if (reactive && model) {
+        const prefix = `${goalId}\0`;
+        for (const [entryKey, entry] of this.statuses) {
+          if (entryKey.startsWith(prefix) && entry.preflight?.error === 'reactive_authorization_changed'
+            && entry.value.agent === agent && entry.value.model === model) {
+            this.statuses.delete(entryKey);
+          }
+        }
+      }
       this.statuses.set(key, { revision: saved.revision!, value: {
         ...status, status: 'ready', finishedAt: new Date(this.now()).toISOString(),
       } });
