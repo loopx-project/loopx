@@ -36,6 +36,7 @@ from loopx.control_plane.testing.release_commit_qualification import (  # noqa: 
     collect_release_source_identity,
     validate_release_verify_tree,
 )
+from loopx.control_plane.testing.release_metadata import read_release_json  # noqa: E402
 from loopx.file_lock import LockAcquireTimeoutError, exclusive_file_lock, write_bytes_atomic  # noqa: E402
 
 PYTEST_SUMMARY_SCHEMA_VERSION = EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["pytest"]
@@ -444,7 +445,14 @@ def _junit_report(
             tests, failures, errors, skips = (
                 int(suite.attrib[key]) for key in ("tests", "failures", "errors", "skipped")
             )
-            if min(failures, errors, skips, tests - failures - errors - skips) < 0:
+            # Check pytest's totals against the same case records on fresh runs and resume.
+            if (
+                tests < failures + errors + skips
+                or tests != len(suite.findall("testcase"))
+                or failures != len(suite.findall("testcase/failure"))
+                or errors != len(suite.findall("testcase/error"))
+                or skips != len(suite.findall("testcase/skipped"))
+            ):
                 return None
             passed += tests - failures - errors - skips
             failed += failures + errors
@@ -471,7 +479,7 @@ def _reusable_shard(
 ) -> dict[str, Any] | None:
     """A group and its JUnit output must come from the same successful run."""
     try:
-        data = json.loads(summary_path.read_bytes())
+        data = read_release_json(summary_path)
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or expected_source.get("git_dirty") is not False:
@@ -479,12 +487,13 @@ def _reusable_shard(
     for key, expected in (("exit_code", 0), ("group", group), ("groups", groups)):
         if type(data.get(key)) is not int or data[key] != expected:
             return None
-    if (
-        data.get("selection_fingerprint") != selection_fingerprint
-        or data.get("source") != expected_source
-        or data.get("current_source") != expected_source
-    ):
+    if data.get("selection_fingerprint") != selection_fingerprint or data.get("operator_state_used") is not False:
         return None
+    for key in ("source", "current_source"):
+        source = data.get(key)
+        # Dict equality alone accepts numeric zero in place of JSON false.
+        if not isinstance(source, dict) or source.get("git_dirty") is not False or source != expected_source:
+            return None
     report = _junit_report(xml_path)
     if not report or report[0] != data.get("junit_sha256") or report[1]["failed_count"]:
         return None

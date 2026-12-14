@@ -1,10 +1,27 @@
-"""Static source identity without bootstrapping the candidate package."""
+"""Read release inputs without bootstrapping the candidate package."""
 
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 import tomllib
+
+
+def read_release_json(path: Path) -> object:
+    """Reject duplicate keys at every depth before evidence is hashed or reduced."""
+
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate release evidence field")
+        return fields
+
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    except (ValueError, RecursionError) as exc:
+        # Do not include input keys, values or paths in public diagnostics.
+        raise json.JSONDecodeError("invalid release evidence", "", 0) from exc
 
 
 def checkout_release_metadata(project_root: Path) -> dict[str, str]:

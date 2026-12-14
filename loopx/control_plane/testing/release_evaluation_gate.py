@@ -13,7 +13,7 @@ from pathlib import Path
 from ...public_safe_text import find_private_text_match, find_public_safe_local_path
 from ..content_digest import BARE_SHA256_PATTERN
 from ..runtime.public_safety import validate_public_safe_value
-from .release_metadata import checkout_release_metadata
+from .release_metadata import checkout_release_metadata, read_release_json
 
 
 HORIZON_SCHEMA_VERSION = "loopx_commander_horizon_v0"
@@ -118,12 +118,12 @@ def _load_json_object(path: Path, *, label: str) -> dict[str, object]:
     if not path.is_file():
         raise ValueError(f"missing required {label} file: {path.name}")
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        loaded = read_release_json(path)
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"unreadable {label} JSON in {path.name}") from exc
     if not isinstance(loaded, dict):
         raise ValueError(f"{label} must be a JSON object")
-    return {str(k): v for k, v in loaded.items()}
+    return loaded
 
 
 def _as_float(value: object, *, field: str) -> float:
