@@ -23,6 +23,7 @@ import {
 } from "./monitor_poll_codec.ts";
 import {
   QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
+  indexedEvents,
   readQuotaSettlementForAdmittedOwnerFromSnapshot,
   readQuotaSettlementSnapshot,
 } from "./settlement_readback.ts";
@@ -84,6 +85,21 @@ function dueMonitorAllowed(
   return facts.reason_codes.has("due_monitor_context") && registryAllowed;
 }
 
+function independentReplanPoll(request: MonitorRequest, facts: MonitorLaneFacts): boolean {
+  const { decision, observation } = request;
+  const monitor = decision.registry_due_monitor;
+  // The heartbeat owns replan. A separate leased observation must match both
+  // agent-scoped due work and the current explicit registry target.
+  return decision.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED &&
+    decision.should_run && !decision.requires_user_action && !facts.has_work_lane &&
+    !!observation.lease_proof &&
+    observation.settlement_todo_id === null && !!observation.todo_id && !!observation.target_key &&
+    !!decision.agent_id && decision.agent_id === observation.actor_agent_id &&
+    monitor.due === true && monitor.todo_id_explicit === true && monitor.claimed_by === decision.agent_id &&
+    candidateMatches(monitor, observation) &&
+    decision.due_monitor_candidates.some(item => candidateMatches(item, observation));
+}
+
 function monitorGateAllowsObservation(decision: MonitorDecision): boolean {
   if (!decision.requires_user_action) return true;
   const gateScope = decision.auxiliary_gate_scope;
@@ -97,13 +113,17 @@ function monitorGateAllowsObservation(decision: MonitorDecision): boolean {
 }
 
 export async function readMonitorSettlement(request: MonitorRequest): Promise<JsonObject | null> {
+  return (await readMonitorTurn(request))?.settlement ?? null;
+}
+
+async function readMonitorTurn(request: MonitorRequest) {
   const todoId = request.observation.settlement_todo_id ?? request.observation.todo_id;
   // The Turn/effect and run record belong to the decision Agent; provider actor
   // metadata cannot select a different historical settlement to evade its fence.
   const agentId = request.decision.agent_id;
   if (!request.runtime_root || !request.turn_instance_id || !agentId || !todoId) return null;
   const snapshot = await readQuotaSettlementSnapshot(request.runtime_root, request.goal_id);
-  return readQuotaSettlementForAdmittedOwnerFromSnapshot({
+  const settlement = readQuotaSettlementForAdmittedOwnerFromSnapshot({
     schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
     runtime_root: request.runtime_root,
     goal_id: request.goal_id,
@@ -114,6 +134,8 @@ export async function readMonitorSettlement(request: MonitorRequest): Promise<Js
     infer_turn_instance_id: false,
     allow_unbound_binding: false,
   }, request.owner, snapshot);
+  const events = indexedEvents(snapshot, request.goal_id, agentId, request.turn_instance_id);
+  return { settlement, hasTurnEvents: events.length > 0 };
 }
 
 async function auxiliaryMonitorAllowed(
@@ -173,8 +195,11 @@ export async function admission(
 ): Promise<Admission> {
   const observation = request.observation;
   const settlementTodo = observation.settlement_todo_id ?? observation.todo_id;
+  let independentTurn = false;
   if (settlementTodo && (!observation.todo_id || settlementTodo === observation.todo_id)) {
-    const settlement = await readMonitorSettlement(request);
+    const turn = await readMonitorTurn(request);
+    independentTurn = turn?.hasTurnEvents === false;
+    const settlement = turn?.settlement;
     // The readback owner verifies admission, exact identity and durable blocked
     // evidence. A late observation cannot replace that frozen no-spend outcome.
     // Durable poll replay returns before admission; independent auxiliary
@@ -193,7 +218,8 @@ export async function admission(
   const blocked = blockedSuccessorAllowed(request.decision);
   const external = externalMonitorAllowed(request.decision, laneFacts);
   const auxiliary = await auxiliaryMonitorAllowed(request, historicalAdmission);
-  const due = auxiliary ?? dueMonitorAllowed(request.decision, observation, laneFacts, historicalAdmission);
+  const due = auxiliary ?? (dueMonitorAllowed(request.decision, observation, laneFacts, historicalAdmission) ||
+    (independentTurn && independentReplanPoll(request, laneFacts)));
   if (auxiliary === false) {
     throw new EffectRuntimeRequestError(
       "auxiliary monitor-poll requires its own due Monitor target", "monitor_poll_admission_rejected",

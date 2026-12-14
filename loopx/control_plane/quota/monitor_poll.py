@@ -22,6 +22,7 @@ from ..todos.external_wait_contract import (
 from ..todos.todo_semantics import todo_item_task_class
 from .accounting_admission import quota_accounting_admission
 from .decision_summary import compact_quota_decision, quota_decision_agent_id
+from .effective_action import EffectiveAction
 from .monitor_poll_lease_transport import (
     Payload as Payload,
     PayloadView as PayloadView,
@@ -81,6 +82,10 @@ def _monitor_candidate(value: object) -> Payload | None:
 
 def _due_monitor_candidates(before: PayloadView) -> list[Payload]:
     contract = _mapping(before.get("work_lane_contract"))
+    if not contract and before.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value:
+        # Project due facts for independent observations only. The heartbeat
+        # still carries the replan obligation and no monitor instruction.
+        return _summary_due_monitors(before)
     if contract.get("must_attempt_work") is not True:
         return []
     if contract.get("obligation") == "attempt_due_monitor":
@@ -98,6 +103,10 @@ def _due_monitor_candidates(before: PayloadView) -> list[Payload]:
     reason_codes = contract.get("reason_codes")
     if not isinstance(reason_codes, list) or "due_monitor_context" not in reason_codes:
         return []
+    return _summary_due_monitors(before)
+
+
+def _summary_due_monitors(before: PayloadView) -> list[Payload]:
     summary = _mapping(before.get("agent_todo_summary"))
     candidates: list[Payload] = []
     for value in _list_items(summary.get("monitor_due_items")):
