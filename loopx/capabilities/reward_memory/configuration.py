@@ -18,7 +18,7 @@ from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtim
 from ...agent_registry import normalize_registered_agents
 from . import reward_memory_automatic_ingest_for_agent as reward_memory_automatic_ingest_for_agent
 from .experiment import (
-    load_reward_memory_experiment_config,
+    load_reward_memory_config_snapshot,
     preflight_reward_memory_experiment_config,
     resolve_goal_reward_memory_experiment,
 )
@@ -204,19 +204,16 @@ def plan_reward_memory_goal_configuration(
     policy: dict[str, Any] | None = None
     if change_requested and not clear:
         project = Path(str(goal.get("repo") or "")).expanduser()
-        config = load_reward_memory_experiment_config(
+        config, config_digest = load_reward_memory_config_snapshot(
             project=project,
             config_path=config_path,
         )
-        config_digest = local_private_config_digest(
-            project=project,
-            config_path=config_path,
-        )
-        if not config_digest:
-            raise ValueError(
-                "Reward Memory config must remain readable through its exact "
-                "repo-relative pointer during enablement"
-            )
+
+        def require_current_config() -> None:
+            if local_private_config_digest(project=project, config_path=config_path) != config_digest:
+                raise ValueError("Reward Memory config changed during enablement. Retry with the current config.")
+
+        require_current_config()
         preflight = preflight_reward_memory_experiment_config(
             config,
             goal_id=goal_id,
@@ -237,6 +234,7 @@ def plan_reward_memory_goal_configuration(
                 "Reward Memory enablement requires a verified provider write and "
                 f"exact readback: {detail}"
             )
+        require_current_config()
         policy = {
             "enabled": True,
             "experimental": True,

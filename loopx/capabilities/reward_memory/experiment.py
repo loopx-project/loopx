@@ -16,7 +16,10 @@ from ...control_plane.reward_memory import (
     reward_memory_goal_policy,
     reward_memory_host_coverage,
 )
-from ...control_plane.operator_inbox_binding import local_private_config_digest
+from ...control_plane.operator_inbox_binding import (
+    local_private_config_digest,
+    local_private_config_snapshot,
+)
 from ...control_plane.todos.contract import normalize_todo_claimed_by
 from ..context_providers import build_context_provider
 from ..context_providers.base import ContextProvider
@@ -89,9 +92,8 @@ def canonical_reward_memory_actor_peer_id(*, goal_id: str, agent_id: str) -> str
     )
 
 
-def _read_json_object(path: Path) -> dict[str, Any]:
-    with path.open(encoding="utf-8") as handle:
-        payload = json.load(handle)
+def _decode_json_object(content: bytes) -> dict[str, Any]:
+    payload = json.loads(content.decode("utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("JSON root must be an object")
     return payload
@@ -726,16 +728,25 @@ def _normalize_v1(raw: Mapping[str, Any]) -> dict[str, Any]:
 def load_reward_memory_experiment_config(
     *, project: Path, config_path: str
 ) -> dict[str, Any]:
-    path = project / config_path
+    return load_reward_memory_config_snapshot(project=project, config_path=config_path)[0]
+
+
+def load_reward_memory_config_snapshot(
+    *, project: Path, config_path: str
+) -> tuple[dict[str, Any], str]:
+    snapshot = local_private_config_snapshot(project=project, config_path=config_path)
+    if snapshot is None:
+        raise ValueError("reward-memory experiment config is unavailable")
+    content, digest = snapshot
     try:
-        raw = _read_json_object(path)
-    except (OSError, ValueError) as exc:
+        raw = _decode_json_object(content)
+    except ValueError as exc:
         raise ValueError("reward-memory experiment config is unavailable") from exc
     if raw.get("schema_version") != REWARD_MEMORY_EXPERIMENT_SCHEMA_VERSION:
         raise ValueError(
             "reward-memory experiment config must use reward_memory_experiment_config_v1"
         )
-    return _normalize_v1(raw)
+    return _normalize_v1(raw), digest
 
 
 def resolve_reward_memory_surface_config(
@@ -853,7 +864,7 @@ def resolve_reward_memory_experiment(
     normalized_agent = normalize_todo_claimed_by(agent_id)
     if not normalized_agent:
         raise ValueError("agent_id must be a public-safe registered agent id")
-    registry = _read_json_object(registry_path)
+    registry = _decode_json_object(registry_path.read_bytes())
     goals = cast(list[Any], registry.get("goals")) if isinstance(registry.get("goals"), list) else []
     goal = next(
         (
@@ -931,7 +942,7 @@ def resolve_goal_reward_memory_experiment(
         return base | {"status": "config_missing", "available": False}, None
     project = Path(str(goal.get("repo") or "")).expanduser()
     try:
-        config = load_reward_memory_experiment_config(
+        config, loaded_digest = load_reward_memory_config_snapshot(
             project=project,
             config_path=policy["config_path"],
         )
@@ -962,7 +973,7 @@ def resolve_goal_reward_memory_experiment(
         config_path=policy["config_path"],
     )
     receipt = policy["enablement_receipts"].get(normalized_agent) or {}
-    digest_matches = bool(actual_digest) and all(
+    digest_matches = loaded_digest == actual_digest and all(
         value == actual_digest
         for value in (policy["config_digest"], receipt.get("config_digest"))
     )
