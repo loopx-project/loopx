@@ -167,6 +167,7 @@ enum Probe {
     Unresponsive,
     Foreign,
     Stale,
+    ScanRootsMismatch(Option<String>),
 }
 
 #[derive(Debug)]
@@ -578,6 +579,7 @@ pub(crate) fn parse_workbench_launch(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn parse_workbench_launch_url(
     stdout: &str,
     expected_port: u16,
@@ -768,8 +770,20 @@ fn connect_owned_service(
                 kind.label()
             )));
         }
-        match probe_on_port(kind, port, runtime.identity.as_ref()) {
+        match probe_on_port_with_scan_roots(
+            kind,
+            port,
+            runtime.identity.as_ref(),
+            scan_roots_file,
+        ) {
             Probe::Matching => return Ok(()),
+            Probe::ScanRootsMismatch(observed) => {
+                return Err(scan_roots_mismatch_error(
+                    port,
+                    scan_roots_file,
+                    observed.as_deref(),
+                ));
+            }
             Probe::Foreign | Probe::Stale => return Err(ServiceError(format!(
                 "private LoopX {} reached an unexpected listener on port {port}; retry startup",
                 kind.label()
@@ -790,16 +804,38 @@ fn connect_service(
     owned: &mut Option<OwnedService>,
     healed: &mut bool,
 ) -> Result<(), ServiceError> {
+    connect_service_on_port(kind, kind.port(), runtime, scan_roots_file, owned, healed)
+}
+
+fn connect_service_on_port(
+    kind: ServiceKind,
+    port: u16,
+    runtime: &SelectedRuntime,
+    scan_roots_file: Option<&Path>,
+    owned: &mut Option<OwnedService>,
+    healed: &mut bool,
+) -> Result<(), ServiceError> {
     let executable = &runtime.executable;
     let expected_runtime_identity = &runtime.identity;
     let stale_deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
-        match probe(kind, expected_runtime_identity.as_ref()) {
+        match probe_on_port_with_scan_roots(
+            kind,
+            port,
+            expected_runtime_identity.as_ref(),
+            scan_roots_file,
+        ) {
             Probe::Matching => return Ok(()),
+            Probe::ScanRootsMismatch(observed) => {
+                return Err(scan_roots_mismatch_error(
+                    port,
+                    scan_roots_file,
+                    observed.as_deref(),
+                ));
+            }
             Probe::Foreign => {
                 return Err(ServiceError(format!(
-                    "port {} is occupied by a service that is not LoopX {}",
-                    kind.port(),
+                    "port {port} is occupied by a service that is not LoopX {}",
                     kind.label()
                 )));
             }
@@ -811,12 +847,11 @@ fn connect_service(
                 // service (KeepAlive + throttle) has time to restart on the
                 // current release; unknown (Foreign) processes keep the
                 // hard error.
-                terminate_verified_listener(kind, executable, kind.port())?;
+                terminate_verified_listener(kind, executable, port)?;
                 *healed = true;
                 if Instant::now() >= stale_deadline {
                     return Err(ServiceError(format!(
-                            "port {} is serving LoopX {} from a different installed runtime and could not be restarted",
-                            kind.port(),
+                            "port {port} is serving LoopX {} from a different installed runtime and could not be restarted",
                             kind.label()
                         )));
                 }
@@ -830,7 +865,7 @@ fn connect_service(
                     thread::sleep(Duration::from_millis(100));
                     continue;
                 }
-                terminate_verified_listener(kind, executable, kind.port())?;
+                terminate_verified_listener(kind, executable, port)?;
                 *healed = true;
                 break;
             }
@@ -838,20 +873,31 @@ fn connect_service(
         }
     }
 
-    if request_platform_managed_start(kind) {
+    if port == kind.port() && request_platform_managed_start(kind) {
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         while Instant::now() < deadline {
-            match probe(kind, expected_runtime_identity.as_ref()) {
+            match probe_on_port_with_scan_roots(
+                kind,
+                port,
+                expected_runtime_identity.as_ref(),
+                scan_roots_file,
+            ) {
                 Probe::Matching => return Ok(()),
+                Probe::ScanRootsMismatch(observed) => {
+                    return Err(scan_roots_mismatch_error(
+                        port,
+                        scan_roots_file,
+                        observed.as_deref(),
+                    ));
+                }
                 Probe::Foreign => {
                     return Err(ServiceError(format!(
-                        "LoopX {} startup reached an unexpected service on port {}",
-                        kind.label(),
-                        kind.port()
+                        "LoopX {} startup reached an unexpected service on port {port}",
+                        kind.label()
                     )));
                 }
                 Probe::Stale => {
-                    terminate_verified_listener(kind, executable, kind.port())?;
+                    terminate_verified_listener(kind, executable, port)?;
                     *healed = true;
                     request_platform_managed_start(kind);
                 }
@@ -860,16 +906,15 @@ fn connect_service(
             thread::sleep(Duration::from_millis(100));
         }
         return Err(ServiceError(format!(
-            "system-managed LoopX {} did not become ready on port {}",
-            kind.label(),
-            kind.port()
+            "system-managed LoopX {} did not become ready on port {port}",
+            kind.label()
         )));
     }
 
     // A declared machine service owns its registry and Chat store even while
     // launchd has it unloaded. Do not replace that source with an empty default.
     #[cfg(target_os = "macos")]
-    if platform_managed_service_declared(env::var_os("HOME").as_deref(), kind) {
+    if port == kind.port() && platform_managed_service_declared(env::var_os("HOME").as_deref(), kind) {
         return Err(ServiceError(format!(
             "system-managed LoopX {} is configured but not loaded; restore its service and retry",
             kind.label()
@@ -886,7 +931,7 @@ fn connect_service(
         );
     }
     command
-        .args(kind.command_args_for_launch(kind.port(), scan_roots_file))
+        .args(kind.command_args_for_launch(port, scan_roots_file))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -900,17 +945,28 @@ fn connect_service(
 
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     while Instant::now() < deadline {
-        match probe(kind, expected_runtime_identity.as_ref()) {
+        match probe_on_port_with_scan_roots(
+            kind,
+            port,
+            expected_runtime_identity.as_ref(),
+            scan_roots_file,
+        ) {
             Probe::Matching => return Ok(()),
+            Probe::ScanRootsMismatch(observed) => {
+                return Err(scan_roots_mismatch_error(
+                    port,
+                    scan_roots_file,
+                    observed.as_deref(),
+                ));
+            }
             Probe::Foreign => {
                 return Err(ServiceError(format!(
-                    "LoopX {} startup reached an unexpected service on port {}",
-                    kind.label(),
-                    kind.port()
+                    "LoopX {} startup reached an unexpected service on port {port}",
+                    kind.label()
                 )));
             }
             Probe::Stale => {
-                terminate_verified_listener(kind, executable, kind.port())?;
+                terminate_verified_listener(kind, executable, port)?;
                 *healed = true;
                 thread::sleep(Duration::from_millis(200));
             }
@@ -918,9 +974,8 @@ fn connect_service(
         }
     }
     Err(ServiceError(format!(
-        "LoopX {} did not become ready on port {}",
-        kind.label(),
-        kind.port()
+        "LoopX {} did not become ready on port {port}",
+        kind.label()
     )))
 }
 
@@ -2280,14 +2335,63 @@ pub(crate) fn is_owned_package_identity(identity: &serde_json::Value) -> bool {
             })
 }
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return resolved;
+    }
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    while let Some(name) = cursor.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if let Ok(resolved_parent) = fs::canonicalize(parent) {
+            let mut joined = resolved_parent;
+            for part in suffix.into_iter().rev() {
+                joined.push(part);
+            }
+            return joined;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
+}
+
+fn scan_roots_mismatch_error(
+    port: u16,
+    expected: Option<&Path>,
+    observed: Option<&str>,
+) -> ServiceError {
+    let expected_display = expected
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let bound_detail = match observed {
+        Some(current) => format!("currently bound to `{current}`"),
+        None => "currently running without `--scan-roots-file`".to_string(),
+    };
+    ServiceError(format!(
+        "LoopX Chat on port {port} is already running ({bound_detail}) and will not discover Workbench directories from `{expected_display}`; restart that Chat service with `--scan-roots-file {expected_display}` or stop it so Desktop can start Chat with Workbench directory discovery"
+    ))
+}
+
 fn probe(kind: ServiceKind, expected_runtime_identity: Option<&serde_json::Value>) -> Probe {
-    probe_on_port(kind, kind.port(), expected_runtime_identity)
+    probe_on_port_with_scan_roots(kind, kind.port(), expected_runtime_identity, None)
 }
 
 fn probe_on_port(
     kind: ServiceKind,
     port: u16,
     expected_runtime_identity: Option<&serde_json::Value>,
+) -> Probe {
+    probe_on_port_with_scan_roots(kind, port, expected_runtime_identity, None)
+}
+
+fn probe_on_port_with_scan_roots(
+    kind: ServiceKind,
+    port: u16,
+    expected_runtime_identity: Option<&serde_json::Value>,
+    expected_scan_roots_file: Option<&Path>,
 ) -> Probe {
     // This budget covers the whole observation, including any legacy request.
     let deadline = Instant::now() + PROBE_TIMEOUT;
@@ -2309,7 +2413,12 @@ fn probe_on_port(
             Err(probe) => return probe,
         };
     }
-    classify_response(kind, &response, expected_runtime_identity)
+    classify_response_with_scan_roots(
+        kind,
+        &response,
+        expected_runtime_identity,
+        expected_scan_roots_file,
+    )
 }
 
 fn probe_time_left(deadline: Instant) -> Result<Duration, Probe> {
@@ -2362,10 +2471,20 @@ fn read_probe_response(port: u16, path: &str, deadline: Instant) -> Result<Strin
     String::from_utf8(response).map_err(|_| Probe::Unresponsive)
 }
 
+#[cfg(test)]
 fn classify_response(
     kind: ServiceKind,
     response: &str,
     expected_runtime_identity: Option<&serde_json::Value>,
+) -> Probe {
+    classify_response_with_scan_roots(kind, response, expected_runtime_identity, None)
+}
+
+fn classify_response_with_scan_roots(
+    kind: ServiceKind,
+    response: &str,
+    expected_runtime_identity: Option<&serde_json::Value>,
+    expected_scan_roots_file: Option<&Path>,
 ) -> Probe {
     let Some((headers, body)) = response.split_once("\r\n\r\n") else {
         return Probe::Foreign;
@@ -2387,13 +2506,24 @@ fn classify_response(
         if payload["ok"] != true || payload["state"] != "ready" {
             return Probe::Foreign;
         }
-        return if expected_runtime_identity
+        if expected_runtime_identity
             .is_some_and(|expected| payload.get("runtime_identity") != Some(expected))
         {
-            Probe::Stale
-        } else {
-            Probe::Matching
-        };
+            return Probe::Stale;
+        }
+        if let Some(expected_roots) = expected_scan_roots_file {
+            let observed = payload
+                .get("scan_roots_file")
+                .and_then(serde_json::Value::as_str);
+            let matches = observed.is_some_and(|current| {
+                canonicalize_best_effort(Path::new(current))
+                    == canonicalize_best_effort(expected_roots)
+            });
+            if !matches {
+                return Probe::ScanRootsMismatch(observed.map(str::to_string));
+            }
+        }
+        return Probe::Matching;
     }
     let (field, expected) = kind.expected_fingerprint();
     if payload
@@ -2405,6 +2535,20 @@ fn classify_response(
         if let Some(expected) = expected_runtime_identity {
             if payload.get("runtime_identity") != Some(expected) {
                 return Probe::Stale;
+            }
+        }
+        if kind == ServiceKind::Chat {
+            if let Some(expected_roots) = expected_scan_roots_file {
+                let observed = payload
+                    .get("scan_roots_file")
+                    .and_then(serde_json::Value::as_str);
+                let matches = observed.is_some_and(|current| {
+                    canonicalize_best_effort(Path::new(current))
+                        == canonicalize_best_effort(expected_roots)
+                });
+                if !matches {
+                    return Probe::ScanRootsMismatch(observed.map(str::to_string));
+                }
             }
         }
         return Probe::Matching;
@@ -2649,12 +2793,15 @@ if "chat" in args:
     with open({args_log:?}, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(args) + "\n")
     pathlib.Path({pid_file:?}).write_text(str(os.getpid()), encoding="utf-8")
-    body = json.dumps({{
+    readiness = {{
         "schema_version": "loopx_chat_readiness_v1",
         "ok": True,
         "state": "ready",
         "runtime_identity": {identity_str},
-    }}).encode("utf-8")
+    }}
+    if "--scan-roots-file" in args:
+        readiness["scan_roots_file"] = str(pathlib.Path(args[args.index("--scan-roots-file") + 1]).resolve())
+    body = json.dumps(readiness).encode("utf-8")
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)
@@ -2715,6 +2862,101 @@ raise SystemExit(1)
             .windows(2)
             .any(|pair| pair == ["--scan-roots-file", expected.as_str()]));
         services.stop();
+    }
+
+    #[test]
+    fn shared_chat_reuse_verifies_scan_roots_file_binding_without_terminating_existing_listener() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let expected_workdirs = dir.path().join("workbench-data/workdirs.json");
+        let other_workdirs = dir.path().join("other-data/workdirs.json");
+        fs::create_dir_all(expected_workdirs.parent().unwrap()).unwrap();
+        fs::create_dir_all(other_workdirs.parent().unwrap()).unwrap();
+
+        let identity = serde_json::json!({
+            "package_version": "2.4.3",
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        });
+        let runtime = SelectedRuntime {
+            executable: "/nonexistent/loopx".to_string(),
+            identity: Some(identity.clone()),
+        };
+
+        let run_case = |bound_roots: Option<&Path>| -> Result<(), ServiceError> {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mut payload = serde_json::json!({
+                "ok": true,
+                "schema_version": "loopx_chat_readiness_v1",
+                "state": "ready",
+                "runtime_identity": identity,
+            });
+            if let Some(roots) = bound_roots {
+                payload["scan_roots_file"] =
+                    serde_json::Value::String(canonicalize_best_effort(roots).to_string_lossy().into_owned());
+            }
+            let body = payload.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let server = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req = [0u8; 512];
+                    let _ = stream.read(&mut req);
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+
+            let mut owned = None;
+            let mut healed = false;
+            let result = connect_service_on_port(
+                ServiceKind::Chat,
+                port,
+                &runtime,
+                Some(&expected_workdirs),
+                &mut owned,
+                &mut healed,
+            );
+            server.join().unwrap();
+            assert!(owned.is_none(), "shared reuse path must not spawn a second Chat");
+            assert!(!healed, "scan_roots_file mismatch must not terminate an external Chat");
+            result
+        };
+
+        // 1. Existing same-version Chat without --scan-roots-file -> actionable error, no takeover.
+        let missing_err = run_case(None).unwrap_err();
+        assert!(missing_err.0.contains("without `--scan-roots-file`"), "{}", missing_err.0);
+        assert!(
+            missing_err
+                .0
+                .contains(&format!("--scan-roots-file {}", expected_workdirs.display())),
+            "{}",
+            missing_err.0
+        );
+
+        // 2. Existing same-version Chat bound to a different workdirs.json -> actionable error.
+        let different_err = run_case(Some(&other_workdirs)).unwrap_err();
+        assert!(different_err.0.contains("currently bound to"), "{}", different_err.0);
+        assert!(
+            different_err
+                .0
+                .contains(canonicalize_best_effort(&other_workdirs).to_string_lossy().as_ref()),
+            "{}",
+            different_err.0
+        );
+        assert!(
+            different_err
+                .0
+                .contains(&format!("--scan-roots-file {}", expected_workdirs.display())),
+            "{}",
+            different_err.0
+        );
+
+        // 3. Existing same-version Chat bound to the matching workdirs.json -> reused cleanly.
+        run_case(Some(&expected_workdirs)).expect("matching scan_roots_file should reuse cleanly");
     }
 
     #[test]

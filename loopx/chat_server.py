@@ -1593,8 +1593,15 @@ class ChatRequestHandler(
             # Readiness pairs the frontend with this loaded service artifact.
             # Model/provider availability and original-conversation grants are
             # separate fresh reads, never prerequisites for this cheap probe.
-            self._send_json({"ok": True, "schema_version": "loopx_chat_readiness_v1",
-                "state": "ready", "runtime_identity": self.server.runtime_identity})
+            readiness: dict[str, object] = {
+                "ok": True,
+                "schema_version": "loopx_chat_readiness_v1",
+                "state": "ready",
+                "runtime_identity": self.server.runtime_identity,
+            }
+            if getattr(self.server, "scan_roots_file", None):
+                readiness["scan_roots_file"] = self.server.scan_roots_file
+            self._send_json(readiness)
             return
         if path == CHAT_CAPABILITIES_PATH:
             # The channel and adapter rows share one fresh endpoint observation;
@@ -1899,6 +1906,11 @@ def serve_chat(
     manager_scope = manager_source_scope_resolver(server,
         registry_path=resolved_registry_path, executor_runtime_root=runtime_root)
 
+    server.scan_roots_file = (
+        str(scan_roots_file.expanduser().resolve())
+        if scan_roots_file is not None
+        else None
+    )
     server.runtime_controller = ChatRuntimeController(
         store=server.chat_store,
         registry_path=resolved_registry_path,

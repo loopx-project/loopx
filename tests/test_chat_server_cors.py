@@ -152,6 +152,78 @@ def test_readiness_is_independent_of_blocked_capability_discovery(monkeypatch):
     assert len(results) == 1
 
 
+def test_chat_readiness_reports_bound_scan_roots_file_and_discovers_added_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.chat_server import serve_chat
+
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    (assets_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+
+    fixed_root = tmp_path / "fixed-root"
+    fixed_root.mkdir()
+    outside_project = tmp_path / "outside-project"
+    outside_project.mkdir()
+    workdirs_file = tmp_path / "workbench-data" / "workdirs.json"
+    workdirs_file.parent.mkdir(parents=True)
+
+    observed: list[tuple[dict[str, object], set[str], set[str]]] = []
+    real_serve_forever = ChatHTTPServer.serve_forever
+
+    def probe_live_server(self: ChatHTTPServer, *_args, **_kwargs) -> None:
+        thread = threading.Thread(target=real_serve_forever, args=(self,), daemon=True)
+        thread.start()
+        try:
+            payload = json.loads(
+                _request(self.server_port, method="GET", origin=None, path="/api/chat/readiness").read()
+            )
+            before = {
+                item["workspace_path"]
+                for item in self.runtime_controller.project_contexts.available()
+            }
+            workdirs_file.write_text(json.dumps([str(outside_project)]), encoding="utf-8")
+            after = {
+                item["workspace_path"]
+                for item in self.runtime_controller.project_contexts.available()
+            }
+            observed.append((payload, before, after))
+        finally:
+            if workdirs_file.exists():
+                workdirs_file.unlink()
+            self.shutdown()
+            thread.join(5)
+
+    monkeypatch.setattr(ChatHTTPServer, "serve_forever", probe_live_server)
+    serve_chat(
+        registry_path=tmp_path / "registry.json",
+        runtime_root_override=tmp_path / "runtime-unbound",
+        scan_roots=[fixed_root],
+        host="127.0.0.1",
+        port=0,
+        assets_dir=assets_dir,
+    )
+    serve_chat(
+        registry_path=tmp_path / "registry.json",
+        runtime_root_override=tmp_path / "runtime-bound",
+        scan_roots=[fixed_root],
+        scan_roots_file=workdirs_file,
+        host="127.0.0.1",
+        port=0,
+        assets_dir=assets_dir,
+    )
+
+    (unbound_payload, unbound_before, unbound_after), (bound_payload, bound_before, bound_after) = observed
+    assert "scan_roots_file" not in unbound_payload
+    assert bound_payload["scan_roots_file"] == str(workdirs_file.resolve())
+    outside_resolved = str(outside_project.resolve())
+    assert outside_resolved not in unbound_before
+    assert outside_resolved not in unbound_after
+    assert outside_resolved not in bound_before
+    assert outside_resolved in bound_after
+
+
 def test_chat_keeps_its_startup_identity_after_package_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
     current = {"schema_version": "loopx_runtime_identity_v1", "package_fingerprint": "sha256:original"}
     monkeypatch.setattr("loopx.chat_server.release_runtime_identity", lambda: dict(current))
