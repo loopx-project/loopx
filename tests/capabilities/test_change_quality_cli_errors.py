@@ -311,3 +311,57 @@ def test_prepare_anchors_relative_runtime_root_from_external_cwd(
     assert payload["ok"] is True
     assert payload["goal_id"] == "goal-1"
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="POSIX ~user home lookup raises RuntimeError"
+)
+def test_missing_home_user_paths_return_structured_change_quality_error(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    registry = tmp_path / "registry.json"
+    registry_bytes = json.dumps({"goals": []}).encode("utf-8")
+    registry.write_bytes(registry_bytes)
+
+    for cmd, expected_flag in (
+        (
+            [
+                "--format",
+                "json",
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                "~loopx-missing-account/runtime",
+                "change-quality",
+                "prepare",
+                "--goal-id",
+                "goal-1",
+            ],
+            "--runtime-root could not expand home directory",
+        ),
+        (
+            [
+                "--format",
+                "json",
+                "--registry",
+                str(registry),
+                "change-quality",
+                "prepare",
+                "--goal-id",
+                "goal-1",
+                "--repo-path",
+                "~loopx-missing-account/repo",
+            ],
+            "--repo-path could not expand home directory",
+        ),
+    ):
+        result = _run_cli(*cmd, cwd=outside)
+        _assert_change_quality_error(
+            result,
+            goal_id="goal-1",
+            error_substring=expected_flag,
+        )
+    assert registry.read_bytes() == registry_bytes
+    assert list(outside.iterdir()) == []

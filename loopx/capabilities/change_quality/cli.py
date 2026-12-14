@@ -130,29 +130,39 @@ def _require_non_empty_path(value: str | Path, flag: str) -> Path:
     text = str(value)
     if not text.strip():
         raise ValueError(f"{flag} must be a non-empty path")
-    return Path(text).expanduser()
+    try:
+        return Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
 
 
 def _resolve_change_quality_runtime_root(
     registry_path: Path, runtime_root_arg: str | None
 ) -> Path:
-    expanded_registry = registry_path.expanduser()
-    if expanded_registry.is_symlink() and not expanded_registry.exists():
-        raise FileNotFoundError(f"registry path is a broken symlink: {registry_path}")
-    if runtime_root_arg is not None and not str(runtime_root_arg).strip():
-        raise ValueError("--runtime-root must be a non-empty path")
-    registry = load_registry(registry_path)
-    if runtime_root_arg is None:
-        raw_common = registry.get("common_runtime_root")
-        if raw_common is not None and (
-            not isinstance(raw_common, str) or not raw_common.strip()
-        ):
-            raise ValueError("registry common_runtime_root must be a non-empty path")
-    return resolve_runtime_root(
-        registry,
-        runtime_root_arg,
-        registry_path=registry_path,
-    )
+    try:
+        expanded_registry = registry_path.expanduser()
+        if expanded_registry.is_symlink() and not expanded_registry.exists():
+            raise FileNotFoundError(
+                f"registry path is a broken symlink: {registry_path}"
+            )
+        if runtime_root_arg is not None:
+            _require_non_empty_path(runtime_root_arg, "--runtime-root")
+        registry = load_registry(registry_path)
+        if runtime_root_arg is None:
+            raw_common = registry.get("common_runtime_root")
+            if raw_common is not None and (
+                not isinstance(raw_common, str) or not raw_common.strip()
+            ):
+                raise ValueError(
+                    "registry common_runtime_root must be a non-empty path"
+                )
+        return resolve_runtime_root(
+            registry,
+            runtime_root_arg,
+            registry_path=registry_path,
+        )
+    except RuntimeError as exc:
+        raise ValueError(f"could not expand home directory: {exc}") from exc
 
 
 def handle_change_quality_command(
