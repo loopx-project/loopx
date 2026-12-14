@@ -4656,11 +4656,9 @@ def test_admitted_replan_reviews_a_bounded_scope_of_unconditioned_blocked_work(
     assert _spend_run_count(runtime) == 0
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("candidate_count", [1, 8])
-def test_blocked_backlog_reviews_once_per_candidate_revision(
-    tmp_path: Path, provider: str, candidate_count: int, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _blocked_backlog_fixture(
+    tmp_path: Path, provider: str, candidate_count: int,
+) -> tuple[Path, Path, Path, list[dict[str, Any]]]:
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     body = state.read_text().replace("status: active-read-only", "status: active").replace(
@@ -4681,6 +4679,15 @@ def test_blocked_backlog_reviews_once_per_candidate_revision(
     config["goals"][0]["quota"]["allowed_slots"] = 6
     registry.write_text(json.dumps(config))
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+    return project, runtime, registry, source_rows
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("candidate_count", [1, 8])
+def test_blocked_backlog_reviews_once_per_candidate_revision(
+    tmp_path: Path, provider: str, candidate_count: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, runtime, registry, source_rows = _blocked_backlog_fixture(tmp_path, provider, candidate_count)
     turn = "stale-blocked-review"
     rc, guard = _check_codex_quota(registry, runtime, turn)
     assert rc == 0 and guard["effective_action"] == "autonomous_replan_required", guard.get("reason")
@@ -4788,8 +4795,8 @@ def test_blocked_backlog_reviews_once_per_candidate_revision(
             goal_id=GOAL_ID, agent_lane_id=AGENT_ID, include_presentation_projections=False,
         )
         assert isinstance(status["run_history"], codec.ReplanRunHistory)
-        assert status["run_history"].blocked_review.rows
-        assert "blocked_review" not in json.loads(json.dumps(status["run_history"]))
+        assert status["run_history"].scoped_index.entries
+        assert "scoped_index" not in json.loads(json.dumps(status["run_history"]))
         reads: list[str] = []
         original_history = codec.replan_history_from_status
 
