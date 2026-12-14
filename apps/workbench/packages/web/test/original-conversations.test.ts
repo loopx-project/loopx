@@ -3,7 +3,7 @@ import test from 'node:test';
 import {
   OriginalSessionUnavailableError,
   OriginalTaskDeclined,
-  originalConversations,
+  originalConversations, managedSidebarSessions,
   originalHistory,
   probeOriginalConversations,
   readOriginalHistory,
@@ -1662,4 +1662,22 @@ test('OriginalConversations handles register validation, server 409, partial lau
   } finally {
     await act(async () => ui?.unmount());
   }
+});
+
+test('the sidebar projects only verified unrepresented receivers and reads no transcripts', async t => {
+  const requests: string[] = [];
+  const index = { ...directory, sessions: [
+    ...directory.sessions, { ...session, session_id: 'old', goal_instance_id: 'stale' },
+    { ...session, session_id: 'closed', status: 'closed', managed_agent_id: 'reader' },
+    { ...session, managed_agent_id: 'unknown' }, { ...session, goal_id: 'other' },
+  ] };
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(init.method ?? 'GET', 'GET');
+    requests.push(url);
+    return Response.json(requests.length === 1 ? index : directory);
+  });
+  const rows = await managedSidebarSessions('goal', ['reader', 'writer'], new Set(['first']), 'owner', signal);
+  assert.deepEqual(rows.map(row => [row.sessionId, row.agentId, row.instance]), [['second', 'writer', 'lifetime']]);
+  assert.deepEqual(requests, ['/api/loopx/api/chat/sessions?goal_id=goal',
+    '/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer']);
 });

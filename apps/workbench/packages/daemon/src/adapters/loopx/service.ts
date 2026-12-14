@@ -202,6 +202,8 @@ export class LoopxService implements LoopxHooks {
     // Preview resolves that key through the adapter and checks the live Core binding.
     const candidate = host === 'pi' ? !!sessionId : !this.attachments || !sessionId || listed;
     return { ...binding, ...(host === 'pi' ? {} : { nativeHistory: true }),
+      ...(host !== 'pi' && sessionId && this.attachments && this.managedUpstreamComplete
+        ? { attachedAgentId: listed || null } : {}),
       ...(this.handoffs.inProgress(threadId) ? { handoffInProgress: true } : {}),
       canHandoff: Boolean(binding.handoff || (!binding.goalMissing && candidate)) };
   }

@@ -2235,6 +2235,7 @@ export const ja: Messages = {
   'sidebar.threadsByActivity': 'スレッド（最近順）',
   'sidebar.threads': 'スレッド',
   'sidebar.pinned': 'ピン留め',
+  'sidebar.previousConversations': '過去の会話',
   'sidebar.done': '完了',
   'sidebar.sections': 'セクション',
   'sidebar.newSection': '新しいセクション',

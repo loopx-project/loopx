@@ -2239,6 +2239,7 @@ export const en: Messages = {
   'sidebar.threadsByActivity': 'Threads, most recent first',
   'sidebar.threads': 'Threads',
   'sidebar.pinned': 'Pinned',
+  'sidebar.previousConversations': 'Previous conversations',
   'sidebar.done': 'Done',
   'sidebar.sections': 'Sections',
   'sidebar.newSection': 'New section',

@@ -2237,6 +2237,7 @@ export const zh = {
   'sidebar.threadsByActivity': '对话，按最近',
   'sidebar.threads': '对话',
   'sidebar.pinned': '置顶',
+  'sidebar.previousConversations': '历史会话',
   'sidebar.done': '已完成',
   'sidebar.sections': '分区',
   'sidebar.newSection': '新建分区',

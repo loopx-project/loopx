@@ -190,7 +190,14 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
     }
     // An agent alone cannot disambiguate simultaneous host lanes or several local conversations.
     const unique = turns?.threads.filter(th => th.agent === row.agent && th.state === 'turn_open').length === 1;
-    const matches = localThreads.filter(th => threadMatches(th, goalId) && (th.loopx?.goalAgentId ?? th.agent) === row.agent);
+    const matches = localThreads.filter(th => {
+      if (!threadMatches(th, goalId)) return false;
+      const binding = th.loopx;
+      if (binding?.nativeHistory) {
+        return !binding.handoff && binding.attachedAgentId === row.agent && binding.source === row.host;
+      }
+      return (binding?.managedAgentId ?? binding?.goalAgentId ?? th.agent) === row.agent;
+    });
     const activeTasks = workbenchTasks.filter(t => t.status === 'running' && t.threadId && t.agent === row.agent);
     const threadId = unique && (matches.length === 1 ? matches[0].id
       : !matches.length && activeTasks.length === 1 ? activeTasks[0].threadId : null);
@@ -222,8 +229,16 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
 }
 
 export function filterSidebarDispatchedEntries(summary: GoalDispatchedActivitySummary, localThreads: readonly Thread[]) {
-  return summary.activeEntries.filter(entry => entry.source === 'host_subagent' || !localThreads.some(th =>
-    threadMatches(th, entry.goalId) && (th.status === 'running' || th.waiting) && (th.agent === entry.agentId || th.loopx?.goalAgentId === entry.agentId)));
+  return summary.activeEntries.filter(entry => !representedHostTurn(entry, localThreads) && (entry.source === 'host_subagent' || !localThreads.some(th =>
+    threadMatches(th, entry.goalId) && (th.status === 'running' || th.waiting) && (th.agent === entry.agentId || th.loopx?.goalAgentId === entry.agentId))));
+}
+
+/** Never merge parallel lanes or use an executor name to claim a native source. */
+export function representedHostTurn(entry: DispatchedAgentEntry, threads: readonly Thread[]) {
+  const target = entry.target;
+  return entry.source === 'core_turn' && target.kind === 'thread' && threads.some(thread =>
+    thread.id === target.threadId && threadMatches(thread, entry.goalId) && !thread.loopx?.handoff
+    && thread.loopx?.attachedAgentId === entry.agentId && thread.loopx.source === entry.hostSurface);
 }
 
 export function filterDockDispatchedEntries(summary: GoalDispatchedActivitySummary, workbenchTasks: readonly StewardTaskRecord[]) {

@@ -1153,7 +1153,7 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
   </section>;
 }
 
-export function OriginalConversations({ handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged }: { handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void }) {
+export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void }) {
   const [chosen, choose] = useState<string | null>(null);
   const host = getLoopxHostId();
   // A verified write bridges only the current snapshot. The next read owns the full list.
@@ -1175,7 +1175,7 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
 
   // Invalidate the next write before a late response can start a session or arm continuation.
   useLayoutEffect(() => {
-    choose(null);
+    choose(original?.goalId === goalId ? original.agentId : null);
     setReceipt(null);
     setRosterCheck(null);
     setRegisterOpen(false);
@@ -1184,7 +1184,7 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
     setRegisterBusy(null);
     setRegisterError(null);
     setInitialLaunch(null);
-  }, [canRegister, goalId, token, host, binding?.goalInstanceId]);
+  }, [canRegister, goalId, token, host, binding?.goalInstanceId, original]);
 
   const registration = useManagedExecutor(registerOpen && canRegister && active, goalId, token);
   const launcher = registration.launcher;
@@ -1417,7 +1417,8 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
     </div>
     {registerPanel}
     {agent && !registering && <AgentConversations
-      key={JSON.stringify([host, goalId, binding?.goalInstanceId, agent, token])}
+      initial={original?.goalId === goalId && original.agentId === agent ? original : undefined}
+      key={JSON.stringify([host, goalId, binding?.goalInstanceId, agent, token, original?.sessionId])}
       handoffs={handoffs} directReader={directReader} goalStopped={goalStopped} active={active} binding={binding}
       goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}
   </>;
