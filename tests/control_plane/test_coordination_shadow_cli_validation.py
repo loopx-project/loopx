@@ -420,7 +420,7 @@ def test_coordination_shadow_expands_tilde_for_reviewed_plan_and_project_paths(
     plan_in_home.write_text("[]", encoding="utf-8")
     outside = tmp_path / "outside"
     outside.mkdir()
-    env = {"HOME": str(fake_home)}
+    env = {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}
 
     # Expanding ~/reviewed-plan.json reaches JSON object validation instead of FileNotFoundError.
     proc_plan, payload_plan = _run_cli(
