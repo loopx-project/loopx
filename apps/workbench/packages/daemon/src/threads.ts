@@ -103,7 +103,7 @@ export interface GeneralSettings {
   autoImportLocal: boolean;
   /** Include non-Goal Workbench threads and local sessions in the Steward read-only open-work ledger. */
   ledgerCapture: boolean;
-  /** Enable automatic Steward supervision (transient retries and automatic review/rework). Defaults to true. */
+  /** Enable automatic Steward supervision (transient retries and automatic review/rework). Defaults to false. */
   supervisionEnabled: boolean;
 }
 
@@ -1593,7 +1593,7 @@ export class ThreadManager {
       autoArchiveDays: storedAutoArchiveDays(value?.autoArchiveDays),
       autoImportLocal: value?.autoImportLocal !== false,
       ledgerCapture: value?.ledgerCapture !== false,
-      supervisionEnabled: value?.supervisionEnabled !== false,
+      supervisionEnabled: value?.supervisionEnabled === true,
     };
   }
 
@@ -1870,6 +1870,11 @@ export class ThreadManager {
   private sessionInfo(thread: ThreadRecord): Pick<ThreadView, 'loopxInfo' | 'origin'> {
     const scanned = thread.agentSessionId ? this.sessionIndex?.(thread.agentSessionId) : undefined;
     return { loopxInfo: this.loopx?.info(thread.id, scanned?.loopx) ?? scanned?.loopx ?? null, origin: scanned?.origin ?? null };
+  }
+
+  /** Use the same binding and imported-session facts as the loop list. */
+  isLoopxThread(id: string): boolean {
+    return Boolean(this.sessionInfo(this.getThread(id)).loopxInfo);
   }
 
   private goalSessionMode(adapter: GoalAdapter, permission: LoopxPermission): PermissionMode | undefined {
@@ -4337,7 +4342,7 @@ export class ThreadManager {
         authorize();
         if (provider !== this.getThread(threadId).agent) {
           nativeThreadId = await this.coordination!.voiceThread(threadId, provider);
-        } else if (this.coordination && !this.coordination.metadata(threadId) && !this.running.has(threadId)) {
+        } else if (this.coordination && !this.coordination.metadata(threadId) && !this.running.has(threadId) && !this.isLoopxThread(threadId)) {
           await this.coordination.enable(threadId, { permission: this.getThread(threadId).permissionMode });
         }
         if (ended) throw new Error('voice_session_ended');
@@ -4352,7 +4357,7 @@ export class ThreadManager {
         if (this.voiceProvider(threadId, provider).providerId !== provider || this.adapters.get(provider) !== adapter) {
           throw new Error('voice_provider_changed');
         }
-        let instructions = this.coordination?.metadata(nativeThreadId)
+        let instructions = this.coordination?.metadata(nativeThreadId) && !this.isLoopxThread(nativeThreadId)
           ? this.coordination.instructions(nativeThreadId, '你在处理实时语音委托。普通聊天不派发任务。用户指定其他智能体时使用协作命令；先查现有成员，后续修改继续同一成员。派发立即返回，不等待任务结束、不轮询。结果自动交回后按真实状态简短汇报，失败或待处理要明确说出。不能把已派发或本轮已返回当作需求已完成。停止播报、结束语音和停止工作是不同动作，指代不清时先澄清。')
           : undefined;
         if (instructions && nativeThreadId !== threadId) {

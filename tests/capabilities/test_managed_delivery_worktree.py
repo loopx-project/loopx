@@ -20,15 +20,19 @@ def git(root, *args):
         env=workspace_git_environment(), capture_output=True, text=True).stdout.strip()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward, tmp_path, monkeypatch, provider):  # noqa: F811
+def _peer_checkout(steward, tmp_path, monkeypatch, provider, *, candidate=None):
     store, runtime, *_ = steward
     runtime.codex_home = tmp_path / "profile"
     runtime.codex_home.mkdir()
-    service, session, _, todo, original, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    service, session, _, todo, original, capture = managed_fixture(
+        steward, tmp_path, monkeypatch, provider, candidate=candidate,
+    )
     sid = session["session_id"]
     row = store.load_session(sid)
     agent, repo = row["managed_agent_id"], original.parent
+    # Plain conversation input and a leased Todo have different host policies.
+    assert service.inspect(sid, agent_id=agent)["message_read_only"] is True
+    assert "message_read_only" not in service.inspect(sid, agent_id="other")
     assert Path(row["codex_home"]).is_relative_to(tmp_path)
     git(repo, "init", "-b", "main")
     git(repo, "add", original.name)
@@ -45,11 +49,186 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward,
     goal["coordination"]["write_scope"] = [repo.resolve().as_posix() + "/**"]
     goal["coordination"].pop("checkpointed_boundary_authority", None)
     runtime.registry_path.write_text(json.dumps(registry))
+    return service, row, agent, todo, original, capture
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_implicit_progress_uses_the_checkout_that_can_settle(steward, tmp_path, monkeypatch, provider):
+    candidate = {
+        "result_kind": "validated_progress", "classification": "implementation",
+        "summary": "Checked the readiness source.", "next_action": "Verify the remaining cases.",
+        "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
+        "vision_unchanged_reason": "The goal still needs the remaining cases.",
+        "work_evidence": ["Read managed-source.txt"],
+        "validation_evidence": ["The checkout contains the original readiness signal"],
+    }
+    service, row, agent, _, original, _ = _peer_checkout(
+        steward, tmp_path, monkeypatch, provider, candidate=candidate,
+    )
+    store, runtime, *_ = steward
+    sid = row["session_id"]
+    todo = cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
+        "--priority", "P0", "--task-class", "advancement_task", "--action-kind", "validate",
+        "--text", "Check the readiness signal and record progress.", "--execute")["todo_id"]
+    service.prepare_continuation(sid, agent_id=agent)
+    checkout = observed_worktree(store, store.load_session(sid))
+    assert checkout and (checkout / original.name).read_text() == "ready"
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    accepted, created = service.submit(sid, agent_id=agent, operation_id="progress", todo_id=todo, _automatic=True)
+    assert created and accepted["loopx_request"]["actor"]["workspace_path"] == str(checkout)
+    result = finish(runtime, accepted)["response"]["native_loopx"]
+    assert result["status"] == "committed" and result["result_kind"] == "validated_progress", result.get("reason")
+    assert result["receipt"]["lineage"]["todo_id"] == todo
+    assert result["effects"]["state_written"] and result["quota_slot_spend_count"] == 1
+    assert original.read_text() == "local edit"
+
+
+def _prior_choice_timeout(service, runtime, sid, agent, actor, todos):
+    # A retained pre-isolation attempt. Both the transcript and the native
+    # events predate the independent checkout and must stay unchanged.
+    rows = continuation.native_agent_todos(runtime, actor)
+    choices = {r["todo_id"]: continuation.advancement_turn_id(r) for r in rows if r["todo_id"] in todos}
+    operation = continuation.choice_operation(choices)
+    request = {**service._request(sid, agent, operation), "advancement_choices": choices}
+    store = service.store
+    before = store.accept_managed_turn(sid, client_turn_id="managed." + operation, message="Select a task.",
+                                       origin="native_loopx", loopx_execution=True, loopx_request=request)
+    tid = before.turn["turn_id"]
+    native = {"ok": False, "schema_version": "loopx_turn_execution_v0", "mode": "run_once",
+              "error_code": "lock_acquire_timeout", "effects_scope": "current_invocation",
+              "agent_selection": {"host_invoked": False, "todo_id": None},
+              "effects": {"host_invoked": False, "state_written": False, "scheduler_acknowledged": False,
+                          "quota_spent": False}}
+    for kind, payload in (("agent.phase", {"phase": "manager_context"}), ("manager.context", {}),
+                          ("native_loopx.result", native), ("turn.completed", {})):
+        store.append_event(sid, tid, kind=kind, payload=payload)
+    store.update_turn(sid, tid, status="completed", completed_at="2020-01-01T00:00:00Z", delta_count=0,
+                      response={"native_loopx": native})
+    store.update_session(sid, active_turn_id=None)
+    return store.load_turn(sid, tid)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize(("action", "migrated", "auth"), [
+    ("implement", False, False), ("validate", False, False),
+    pytest.param("validate", True, False, id="after-migration"),
+    pytest.param("validate", True, True, id="after-migration-auth"),
+])
+def test_choice_can_pick_repository_work_under_one_long_interval(
+    steward, tmp_path, monkeypatch, provider, action, migrated, auth,
+):
+    from loopx.capabilities.native_chat import managed_retry
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
+
+    service, row, agent, first, original, _ = _peer_checkout(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    sid, goal = row["session_id"], row["goal_id"]
+    second = cli(runtime, "todo", "add", "--goal-id", goal, "--role", "agent", "--claimed-by", agent,
+        "--priority", "P2", "--task-class", "advancement_task", "--text", "Update the repository.",
+        "--action-kind", action, "--task-domain", "code",
+        "--validation-command-json", json.dumps([sys.executable, "-c",
+            "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]),
+        "--execute")["todo_id"]
+    cli(runtime, "automation-cadence", "--goal-id", goal, "--agent-id", agent, "--min-interval-minutes", "720",
+        "--expected-revision", "0", "--owner-reference", "fixture-owner", "--execute")
+    actor = service._request(sid, agent, "preview")["actor"]
+    guard = continuation._should_run_guard(runtime, goal_id=goal, agent_id=agent, allowed_reply_routes=(),
+        workspace=original.parent, turn_host="codex-app-server")
+    assert guard["effective_action"] == "normal_run" and guard["selected_todo"]["todo_id"] == first
+    prior = _prior_choice_timeout(service, runtime, sid, agent, actor, {first, second}) if migrated else None
+    launches = []
+    invoke = CodexAppServerAdapter.start_native_task_turn
+
+    def choose(adapter, prompt, sink, policy, **kwargs):
+        launches.append((policy["type"], adapter.upstream_thread_id))
+        assert ("permit ordinary in-scope edits" in prompt) == (policy["type"] == "workspaceWrite")
+        if policy["type"] == "readOnly":
+            with adapter.session._launch_guard():
+                assert set(json.loads(prompt.split("\n", 1)[1])["automatic_todo_ids"]) == {first, second}
+                return {"message": json.dumps({"todo_id": second})}
+        return invoke(adapter, prompt, sink, policy, **kwargs)
+
+    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", choose)
+    if provider == "file":
+        prepared = service.prepare_continuation(sid, agent_id=agent)
+        assert prepared["continuation"]["independent_worktree"] is True
+        assert launches == [] and not store.load_session(sid).get("continue_goal")
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    if auth:
+        from unittest.mock import Mock
+        from loopx.capabilities.native_chat.steward_monitor_pump import clear_steward_monitor_check_hints
+        from loopx.hosts.errors import CodexChatAgentError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "_ensure_adapter_locked", Mock(side_effect=CodexChatAgentError(
+                "Account owner starting", error_code="model_auth_unavailable", gate=None)))
+            assert not pump_managed_session_monitors(runtime)
+        refused = store.turn_for_client(sid, prior["client_turn_id"] + ".precommit-retry")
+        assert not launches and refused["status"] == "failed" and refused["started_at"] is None
+        check = managed_retry.recovery_probe(service, refused["loopx_request"]["actor"],
+            choices=prior["loopx_request"]["advancement_choices"])
+        operation = prior["client_turn_id"].removeprefix("managed.")
+        assert check(operation, prior)  # older automatic choice set predates the marker
+        for source in (False, None, 0, "yes"):
+            assert not check(operation, {**prior, "_automatic_continuation": source})
+        clear_steward_monitor_check_hints(runtime, sid)
+        monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **kw: True)
+    accepted, = pump_managed_session_monitors(runtime)
+    settled = finish(runtime, accepted)["response"]["native_loopx"]
+    assert settled.get("status") == "committed", settled.get("error") or settled.get("reason")
+    assert settled["quota_slot_spend_count"] == 1 and settled["receipt"]["lineage"]["todo_id"] == second
+    if prior:
+        suffix = ".precommit-retry.admission-retry" if auth else ".precommit-retry"
+        assert accepted["client_turn_id"] == prior["client_turn_id"] + suffix
+        assert store.load_turn(sid, prior["turn_id"]) == prior
+        if auth:
+            assert store.load_turn(sid, refused["turn_id"]) == refused
+        # Re-read the same revision after restart, before the 12h cadence can
+        # mask a broken association between the old and new workspace.
+        base = prior["client_turn_id"].removeprefix("managed.")
+        active = accepted["loopx_request"]["actor"]
+        candidate, latest = managed_retry.retry_candidate(store, active, base, prior, None)
+        assert candidate is None and latest["turn_id"] == accepted["turn_id"]
+        for field in ("goal_instance_id", "agent_id", "workspace_path"):
+            changed = {**prior["loopx_request"], "actor": {**actor, field: "foreign"}}
+            with pytest.raises(ValueError, match="different original request"):
+                managed_retry.retry_candidate(store, active, base, {**prior, "loopx_request": changed}, None)
+    checkout = observed_worktree(store, store.load_session(sid))
+    assert checkout and str(checkout) == accepted["loopx_request"]["actor"]["workspace_path"]
+    assert original.read_text() == "local edit" and str(original.parent) == actor["workspace_path"]
+    current = accepted["loopx_request"]["actor"]
+    bound = store.load_session(sid)
+    previous = {"loopx_request": {"actor": actor}}
+    assert continuation.retained_choice_owner(store, bound, current, previous) == actor
+    for field in ("goal_instance_id", "agent_id", "session_id", "workspace_path"):
+        foreign = {"loopx_request": {"actor": {**actor, field: "unrelated"}}}
+        assert continuation.retained_choice_owner(store, bound, current, foreign) == current
+    with pytest.raises(ValueError, match="binding"):
+        continuation.retained_choice_owner(store, {**bound, "managed_worktree_registration": None}, current, previous)
+    assert launches == [(policy, row["upstream_thread_id"]) for policy in ("readOnly", "workspaceWrite")]
+    runtime._steward_monitor_next_check.clear()
+    assert not pump_managed_session_monitors(runtime)
+    assert continuation.continuation_status(runtime, store.load_session(sid))["state"] == "scheduled"
+    assert len(launches) == 2
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("explicit_repository", [True, False], ids=["repository", "implicit"])
+def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(
+    steward, tmp_path, monkeypatch, provider, explicit_repository,
+):
+    store, runtime, *_ = steward
+    service, row, agent, _, original, capture = _peer_checkout(steward, tmp_path, monkeypatch, provider)
+    sid, repo = row["session_id"], original.parent
     command = [sys.executable, "-c", "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]
+    # Validation with no declared write contract can still produce accountable progress.
+    contract = (["--action-kind", "implement", "--task-domain", "code",
+                 "--task-repository", "git:example.invalid/team/project"]
+                if explicit_repository else ["--action-kind", "validate"])
     todo = cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
         "--priority", "P0", "--task-class", "advancement_task", "--text", "Ship a tested independent change.",
-        "--action-kind", "implement", "--task-domain", "code", "--task-repository", "git:example.invalid/team/project",
-        "--validation-command-json", json.dumps(command), "--execute")["todo_id"]
+        *contract, "--validation-command-json", json.dumps(command), "--execute")["todo_id"]
     paths = []
     native = continuation.native_command
 
@@ -72,6 +251,7 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward,
     assert not current.get("continue_goal") and current.get("active_turn_id") is None
     assert "managed_worktree" not in store.public_session(current)
     assert "managed_worktree_registration" not in store.public_session(current)
+    assert "managed_worktree_source" not in store.public_session(current)
     with pytest.raises(ValueError, match="worktree"):
         observed_worktree(store, {**current, "managed_worktree_registration": None})
     assert str(checkout) not in json.dumps(result) and before == capture.read_bytes()
@@ -109,7 +289,10 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward,
     assert created
     finished = finish(runtime, accepted)
     assert finished["status"] == "completed"
-    assert finished["response"]["native_loopx"]["ok"] is True, finished["response"]["native_loopx"].get("reason")
+    result = finished["response"]["native_loopx"]
+    assert result["ok"] is True, result.get("reason")
+    assert result["receipt"]["lineage"]["todo_id"] == todo
+    assert result["effects"]["state_written"] and result["quota_slot_spend_count"] == 1
     assert original.read_text() == "local edit"
     calls = [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()]
     assert any(r.get("method") == "thread/resume" and r["params"]["cwd"] == str(checkout)
@@ -198,8 +381,17 @@ def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(
     guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": task,
              "action_portfolio": {"selection_policy": {"requires_explicit_turn_binding": True}}}
     monkeypatch.setattr(continuation, "_should_run_guard", lambda *_a, **_kw: guard)
-    prior = {"status": "stopped", "result_kind": "wait", "effects": {"state_written": False},
-             "receipt": {"lineage": {"goal_id": "example", "agent_id": "worker", "todo_id": "todo_b"}}}
+    prior = {
+        "schema_version": "loopx_turn_execution_v0", "ok": True, "execution_mode": "isolated-headless",
+        "dry_run": False, "replayed": False, "status": "stopped", "result_kind": "wait", "quota_slot_spend_count": 0,
+        "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
+        "receipt": {
+            "schema_version": "loopx_turn_receipt_validation_v0", "turn_key": "wait-1", "ok": True,
+            "result_kind": "wait", "status": "stopped",
+            "commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False},
+            "lineage": {"goal_id": "example", "agent_id": "worker", "todo_id": "todo_b"},
+        },
+    }
     service.store.turn_for_client.side_effect = lambda _, token: (
         {"status": "completed", "response": {"native_loopx": prior}}
         if token.startswith("managed.advancement.choice.") and not token.endswith(".progress.1") else None)
@@ -209,7 +401,96 @@ def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(
     prior["task_read_only"] = True
     assert continuation.advance_idle_session(service, actor) is None
     assert continuation.continuation_status(service.controller, actor)["task_read_only"] is True
+    for target, key, value in (
+        (prior["receipt"], "ok", False),
+        (prior["receipt"], "status", "committed"),
+        (prior["effects"], "quota_spent", True),
+        (prior, "replayed", True),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setitem(target, key, value)
+            assert continuation.advance_idle_session(service, actor) is None
+            assert continuation.continuation_status(service.controller, actor)["state"] != "retained_wait"
     prior["receipt"]["lineage"]["agent_id"] = "other"
     assert continuation.advance_idle_session(service, actor) is None
     assert continuation.continuation_status(service.controller, actor)["state"] != "retained_wait"
     service.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_enrolled_checkout_can_be_recreated_only_when_absent(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat.managed_worktree import (
+        _legacy_branch_matches, admit_idle_request, restore_missing_worktree,
+    )
+    from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
+
+    service, row, agent, _, original, capture = _peer_checkout(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    sid, repo = row["session_id"], original.parent
+    cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
+        "--priority", "P0", "--task-class", "advancement_task", "--text", "Keep a separate delivery directory.",
+        "--action-kind", "implement", "--task-domain", "code", "--task-repository", "git:example.invalid/team/project",
+        "--execute")
+    service.prepare_continuation(sid, agent_id=agent)
+    bound = store.load_session(sid)
+    checkout = observed_worktree(store, bound)
+    assert checkout
+    branch = git(checkout, "symbolic-ref", "--short", "HEAD")
+    head = git(checkout, "rev-parse", "HEAD")
+    before = capture.read_bytes()
+    git(repo, "worktree", "remove", str(checkout))
+    restore_missing_worktree(service, bound)
+    assert not checkout.exists()
+    store.update_session(sid, continue_goal=True)
+    enrolled = store.load_session(sid)
+    with pytest.raises(ValueError):
+        admit_idle_request(service, sid, "peer")
+    assert not checkout.exists() and store.load_session(sid) == enrolled
+
+    # Old Sessions have neither a source digest nor permission to infer one
+    # from a name alone. Earlier use and a dated default-ref observation must agree.
+    request = service._request(sid, agent, "preview")
+    ref = "refs/heads/" + branch
+    with monkeypatch.context() as patch:
+        previous = {"origin": "native_loopx", "loopx_execution": True, "status": "completed",
+                    "loopx_request": request, "created_at": "2000-01-01T00:00:00Z"}
+        patch.setattr(store, "previous_reply_turn", lambda _: previous)
+        assert not _legacy_branch_matches(service, request, repo, ref, head)
+        previous["created_at"] = "2100-01-01T00:00:00Z"
+        assert _legacy_branch_matches(service, request, repo, ref, head)
+        assert not _legacy_branch_matches(service, request, repo, ref, "0" * 40)
+
+    # Restore as part of the production tick. Keep model scheduling under its usual owner.
+    monkeypatch.setattr(continuation, "advance_idle_session", lambda *_: None)
+    pump_managed_session_monitors(runtime)
+    current = store.load_session(sid)
+    assert observed_worktree(store, current) == checkout
+    assert git(checkout, "symbolic-ref", "--short", "HEAD") == branch
+    assert git(checkout, "rev-parse", "HEAD") == head
+    assert current["upstream_thread_id"] == enrolled["upstream_thread_id"]
+    assert original.read_text() == "local edit"
+    assert not current.get("active_turn_id")
+    assert before == capture.read_bytes()
+
+    # A replacement at the original path, even on the original branch, is not ours.
+    git(repo, "worktree", "remove", str(checkout))
+    git(repo, "worktree", "add", str(checkout), branch)
+    restore_missing_worktree(service, current)
+    with pytest.raises(ValueError, match="worktree"):
+        observed_worktree(store, current)
+    git(checkout, "-c", "user.name=Fixture", "-c", "user.email=fixture", "-c", "commit.gpgSign=false",
+        "commit", "--allow-empty", "-m", "local progress")
+    local = git(checkout, "rev-parse", "HEAD")
+    git(repo, "worktree", "remove", str(checkout))
+    with pytest.raises(ValueError, match="branch"):
+        restore_missing_worktree(service, current)
+    assert not checkout.exists() and git(repo, "rev-parse", branch) == local
+    # Even one reflog entry at an already merged commit can be a different branch.
+    git(repo, "branch", "-m", branch, "saved-local-work")
+    git(repo, "update-ref", "refs/remotes/origin/main", local)
+    git(repo, "branch", branch, local)
+    assert git(repo, "reflog", "show", "-2", "--format=%H", branch) == local
+    with pytest.raises(ValueError, match="original source"):
+        restore_missing_worktree(service, current)
+    assert not checkout.exists() and git(repo, "rev-parse", branch) == local
+    assert store.load_session(sid) == current

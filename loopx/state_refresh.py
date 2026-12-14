@@ -406,6 +406,7 @@ def refresh_state_run(
     task_lease_proof: Mapping[str, object] | None = None,
     allow_same_generation_lease_renewal: bool = False,
     validation_recovery_turn_instance_id: str | None = None,
+    expected_writeback_source: str | None = None,
     staged_replan_successor_todo_id: str | None = None,
 ) -> dict[str, object]:
     """Validate, qualify, and persist (or preview) one ``refresh-state`` run."""
@@ -761,6 +762,7 @@ def refresh_state_run(
                             locked_goal=current_goal if normalized_next_action else None,
                             allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
                             validation_recovery_turn_instance_id=validation_recovery_turn_instance_id,
+                            expected_writeback_source=expected_writeback_source,
                         )
                     )
                 if admission.settlement_readback is not None:

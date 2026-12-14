@@ -30,6 +30,11 @@ test('Goal navigation reuses a live conversation and never chooses deleted or ar
   assert.equal(goalConversation('g', [handedOff]), null);
   assert.equal(goalConversation('g', [bound('gone', { loopxInfo: { goalId: 'g', goalTitle: 'Proposal', missing: true } as Thread['loopxInfo'] }), bound('archived', { archivedAt: 'date' }), live]), live);
   assert.equal(goalConversation('missing', [live]), null);
+  const sibling = bound('sibling');
+  assert.equal(goalConversation('g', [sibling, live], 'live'), live);
+  assert.equal(goalConversation('g', [sibling], 'live'), null);
+  assert.equal(goalConversation('g', [sibling, bound('live', { archivedAt: 'date' })], 'live'), null);
+  assert.equal(goalConversation('g', [sibling, bound('live', { loopxInfo: {goalId: 'other'} as Thread['loopxInfo'] })], 'live'), null);
 });
 
 test('bookmarks select a bound conversation, an unbound Core Goal reader, or the full inventory', () => {

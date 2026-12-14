@@ -19,6 +19,7 @@ export interface HandoffCheckpoint extends HandoffTarget {
   /** Binds a reply across restarts even when the installed reader's path has changed. */
   promptDigest?: string;
   turnId?: string;
+  priorPreparationTurnIds?: string[];
 }
 
 interface Attachment { host_surface: string; session_id: string; goal_id: string; agent_id: string }

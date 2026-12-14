@@ -1,0 +1,208 @@
+"""Re-evaluate an interrupted automatic review only after a real change in Quota evidence."""
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from loopx.capabilities.native_chat import managed_goal_continuation as continuation, steward_turn_execution
+from loopx.capabilities.native_chat.managed_retry import _journal_observation, next_replan_attempt
+from loopx.capabilities.native_chat.steward_turn_context import _review_deferred
+from loopx.control_plane.turn_driver.loop_controller import ScheduledTurnCheck, scheduled_turn_followups
+from loopx.configure_goal import configure_goal
+from loopx.control_plane.runtime.time import parse_timestamp
+from test_native_steward_private import finish, steward as steward_fixture
+from test_native_steward_turn_host import cli, managed_fixture
+
+steward = steward_fixture
+
+
+def _decision(context):
+    review = context["review"]
+    overdue = review.get("current_agent_overdue_ready_deferred_todo_ids", [])
+    evidence = review["recent_evidence"][0]["evidence_ref"]
+    vision = {
+        "schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed",
+        "vision_patch": {"acceptance_summary": "Verify readiness and the outstanding follow-up."},
+        "path_delta": {
+            "schema_version": "goal_path_delta_v0", "outcome": "replan",
+            "prior_assumption": "We can inspect readiness independently.",
+            "observed_reality": "The source is ready and the second check remains open.",
+            "retained": ["Validate the follow-up."], "evidence_refs": [evidence],
+        },
+        "stride_decision": context["writeback"]["stride_control"]["minimal_example"],
+    }
+    if overdue:
+        vision["todo_delta"] = [f"retain:{item}" for item in overdue]
+    return {
+        "result_kind": "replan_required", "classification": "periodic_review",
+        "summary": "Keep the second check after the readiness validation.",
+        "next_action": "Check the follow-up in a fresh Turn.",
+        "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
+        "work_evidence": ["The first source was ready."], "validation_evidence": ["The readiness test passed."],
+        "path_delta_mode": "material_replan", "agent_vision_json": json.dumps(vision),
+    }
+
+
+def test_only_complete_current_actor_obligations_are_projected():
+    def project(ids, count, agent="runner"):
+        return _review_deferred({"todo_backlog_hygiene": {
+            "agent_id": agent, "counts_by_finding": {"current_agent_overdue_ready_deferred": count},
+            "current_agent_overdue_ready_deferred_todo_ids": ids,
+            "findings": [{"todo_id": "another-owner"}],
+        }}, "runner")
+
+    ids = [f"work-{index}" for index in range(9)]
+    key = "current_agent_overdue_ready_deferred_todo_ids"
+    assert project(ids[:8], 8)[key] == ids[:8]
+    assert project(ids, 9)[key] == []
+    assert project(ids[:1], 2)[key] == []
+    assert project(ids[:1] * 2, 2)[key] == []
+    assert project(ids, 9, "another") == {}
+    assert project([], 0) == {}
+
+
+def _assert_review_boundaries(runtime, actor, done, previous, current):
+    failed = done["response"]["native_loopx"]
+    obligation = previous["replan_action_packet"]["obligation_id"]
+    proof = _journal_observation(runtime, actor, done, failed, review=True)
+    assert proof
+    original = ScheduledTurnCheck(failed, review_observation=proof)
+
+    def follow(snapshot, checks, **changes):
+        identity = {"actor": actor, "obligation": obligation, "wait_count": 1}
+        return scheduled_turn_followups(snapshot, checks, **{**identity, **changes})
+
+    assert follow(previous, [original]) == [{}]
+    assert follow(current, [original], obligation="different") == [{}]
+    assert not any(follow(current, [original], actor={**actor, "agent_id": "different"}))
+    assert follow(current, [original], wait_count=3) == [{"recheck_after_seconds": 240}]
+    assert follow(current, [original], wait_count=25) == [{"recheck_after_seconds": 3600}]
+
+    def change(**facts):
+        return original._replace(review_observation={**proof, **facts})
+
+    refused = [
+        ScheduledTurnCheck(failed), change(automatic=False), change(cited="invented"),
+        change(delivered="invented"), change(cited_obligation="different"), change(request_instance="other"),
+        change(recovery={**proof["recovery"], "can_continue": False}),
+        change(inspection={**proof["inspection"], "journal_consistent": False}),
+        change(inspection={**proof["inspection"], "recorded_effects": {
+            **proof["inspection"]["recorded_effects"], "state_written": True}}),
+        change(validation={**failed["validation"], "recovery_kind": "repair_required"}),
+        original._replace(execution={**failed, "quota_slot_spend_count": 1}),
+        original._replace(execution={**failed, "effects": {**failed["effects"], "quota_spent": True}}),
+        original._replace(execution={**failed, "replayed": True}),
+    ]
+    for change_to_validation in ({"status": "unavailable"}, {"recovery_kind": "repair_required"}, {"ok": True}):
+        invalid = {**failed["validation"], **change_to_validation}
+        refused.append(change(validation=invalid)._replace(execution={**failed, "validation": invalid}))
+    assert follow(current, refused) == [{}] * len(refused)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, monkeypatch, provider):
+    service, row, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    sid, agent = row["session_id"], owner["agent_id"]
+    assert configure_goal(registry_path=runtime.registry_path, goal_id=owner["goal_id"],
+                          execution_replan_after_turns=1, execute=True)["ok"]
+    first, _ = service.submit(sid, agent_id=agent, operation_id="first", todo_id=task)
+    assert finish(runtime, first)["response"]["native_loopx"]["status"] == "committed"
+
+    def add(text, *args):
+        return cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
+                   "--text", text, "--action-kind", "validate", "--claimed-by", agent, *args, "--execute")
+
+    add("Check the follow-up.")
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+
+    def current():
+        return continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+
+    guard = current()
+    previous = guard["replan_action_packet"]
+    finalize = steward_turn_execution._finalize_candidate_and_build_result
+    calls = []
+
+    def answer(host, **kwargs):
+        assert kwargs["governance_work"]
+        starts = [c["params"] for c in map(json.loads, capture.read_bytes().splitlines()) if c["method"] == "turn/start"]
+        assert starts[-1]["sandboxPolicy"]["type"] == "readOnly"
+        prompt = starts[-1]["input"][0]["text"].split("Steward governance replan context (data):\n", 1)[1]
+        context, _ = json.JSONDecoder().raw_decode(prompt)
+        calls.append(context)
+        response = _decision(context)
+        if len(calls) == 1:
+            add("Recheck an overdue dependency.", "--status", "deferred", "--resume-when", "resume_at:2000-01-01T00:00:00Z")
+        return finalize(host, **{**kwargs, "response": {"message": json.dumps(response)}})
+
+    monkeypatch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", answer)
+    pending = continuation.advance_idle_session(service, actor)
+    assert pending and pending["client_turn_id"].startswith("managed.replan.")
+    done = finish(runtime, pending)
+    failure = done["response"]["native_loopx"]
+    assert failure["result_kind"] == "validation_failed" and failure["quota_slot_spend_count"] == 0
+    assert failure["validation"]["recovery_kind"] == "replan_required"
+    before = capture.stat().st_size
+    snapshot = current()
+    fresh = snapshot["replan_action_packet"]
+    assert fresh["obligation_id"] == previous["obligation_id"]
+    assert fresh["stride_control"]["reference_context_id"] != previous["stride_control"]["reference_context_id"]
+    _assert_review_boundaries(runtime, actor, done, guard, snapshot)
+    end = int(parse_timestamp(done["completed_at"]).timestamp() * 1000)
+    now_ms = end + 59_999
+    monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: now_ms * 1_000_000))
+    assert continuation.advance_idle_session(service, actor) is None
+    assert capture.stat().st_size == before
+    assert continuation.continuation_status(runtime, store.load_session(sid))["next_eligible_at_ms"] == end + 60_000
+    now_ms += 1
+    retry = continuation.advance_idle_session(service, actor)
+    assert retry and retry["client_turn_id"] == pending["client_turn_id"] + ".review.1"
+    reviewed = finish(runtime, retry)
+    result = reviewed["response"]["native_loopx"]
+    assert result["result_kind"] == "replan_required" and result["status"] == "committed"
+    assert result["quota_slot_spend_count"] == 1
+    # A quiet wait, failed review or unlinked description must never become
+    # a new budget. Exercise the real journal, original writeback and spend.
+    from loopx.capabilities.native_chat import managed_route
+
+    captured = {}
+    qualify = managed_route.reviewed_work
+
+    def inspect(execution, writeback, **binding):
+        captured.update(execution=execution, writeback=writeback, **binding)
+        return qualify(**captured)
+
+    monkeypatch.setattr(managed_route, "reviewed_work", inspect)
+    expected = set(calls[1]["review"]["current_agent_overdue_ready_deferred_todo_ids"])
+    assert managed_route._reviewed_work(runtime, actor, reviewed) == expected
+    assert not managed_route._reviewed_work(runtime, actor, done)
+    assert not managed_route._reviewed_work(runtime, actor, {**reviewed, "_automatic_continuation": False})
+    assert not managed_route._reviewed_work(runtime, {**actor, "agent_id": "other"}, reviewed)
+    assert not managed_route._reviewed_work(runtime, actor, reviewed, target="todo_other")
+    assert not qualify(**{**captured, "context": "another"})
+    assert not qualify(**{**captured, "turn_instance_id": "another"})
+    for facts in ({"replayed": True}, {"quota_slot_spend_count": 0}, {"quota_slot_spend_count": True}):
+        assert not qualify(**{**captured, "execution": {**result, **facts}})
+    row = captured["writeback"]
+    vision, ack = row["agent_vision"], row["autonomous_replan_ack"]
+    for change in (
+        {"agent_vision": {**vision, "todo_delta": ["Retain the previous work."]}},
+        {"agent_vision": {**vision, "path_delta": {**vision["path_delta"], "outcome": "no_change"}}},
+        {"agent_vision": {**vision, "path_delta": {**vision["path_delta"], "evidence_refs": []}}},
+        {"autonomous_replan_ack": {**ack, "recorded": False}},
+        {"autonomous_replan_ack": {**ack, "delta_contract": {"accepted_without_delta": True}}},
+        {"replan_obligation_id": "another"},
+    ):
+        assert not qualify(**{**captured, "writeback": {**row, **change}})
+    assert len(calls) == 2
+    assert calls[0]["review"]["context_id"] == previous["stride_control"]["reference_context_id"]
+    assert calls[1]["review"]["context_id"] == fresh["stride_control"]["reference_context_id"]
+    assert len(calls[1]["review"]["current_agent_overdue_ready_deferred_todo_ids"]) == 1
+    repeated = store.turn_for_client(sid, pending["client_turn_id"])
+    assert repeated["response"]["native_loopx"]["receipt"] == failure["receipt"]
+    assert next_replan_attempt(service, actor, snapshot, fresh["obligation_id"], now_ms=end + 7_200_000) == (None, None)
+    assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes()[before:].splitlines()) == 1

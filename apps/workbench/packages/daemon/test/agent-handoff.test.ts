@@ -66,13 +66,14 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   writeFileSync(registry, JSON.stringify({ goals: [{ id: 'book', repo: dir, attachment: row }] }));
   const registryGoal = () => JSON.parse(readFileSync(registry, 'utf8')).goals[0];
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
-  const facts = { selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
+  const facts = { dropPreparation: '', lookup: '', preparationIds: [] as string[], selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
     enableFailure: 0, noReadback: false, afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
   const target = { last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
     goal_instance_id: 'edition', session_mode: 'managed_runtime', agent_id: 'codex', executor_endpoint_id: 'codex',
     agent_model_id: model, agent_reasoning_effort: effort, active_turn_id: null, status: 'ready', continue_goal: false };
   const activityReads: Array<string | null> = [];
-  let messages: object[] = [];
+  const submitted = new Map<string, string>();
+  const messages: { turn_id: string; role: string; text: string }[] = [];
   const core = createServer(async (req, res) => {
     const { pathname: path, searchParams } = new URL(req.url!, 'http://localhost');
     const ok = (result: object) => res.end(JSON.stringify({ ok: true, ...result }));
@@ -114,9 +115,18 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
           agent_model_id: model, agent_reasoning_effort: effort,
           ...(facts.subscription ? { subscription_slot: facts.subscription } : {}) });
         return ok({ session_id: receiver, session: target, resumed: false });
-      case '/api/chat/sessions/' + receiver:
-        return ok({ schema_version: 'loopx_chat_store_v1', active_turn: null, messages,
+      case '/api/chat/sessions/' + receiver: {
+        const key = searchParams.get('client_turn_id');
+        const match = key && submitted.get(key);
+        if (key && !match) return res.writeHead(400).end();
+        const selected = match && facts.lookup !== 'missing' ? {
+          turn_id: facts.lookup === 'mismatch' ? '0'.repeat(32) : match, terminal: facts.lookup !== 'running',
+        } : undefined;
+        return ok({ schema_version: 'loopx_chat_store_v1', active_turn: null, selected_turn: selected,
+          messages: key ? messages.filter(m => m.turn_id === match)
+            .map(m => facts.lookup === 'edited' ? { ...m, text: 'Another message' } : m) : messages,
           session: { ...target, ...(facts.driftSlot ? { subscription_slot: 'foreign' } : {}), managed_agent_id: facts.actor, agent_model_id: facts.changedModel ? 'substitution' : model } });
+      }
       case '/api/chat/sessions/' + receiver + '/native-turn':
         if (released && !body && facts.noReadback) return res.writeHead(503).end();
         if (released && !body) facts.afterReleaseRead?.();
@@ -136,8 +146,14 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         }
         return ok({ available: facts.native, can_prepare_continuation: true, session_id: receiver, managed_agent_id: 'writer', continue_goal: target.continue_goal });
       case '/api/chat/sessions/' + receiver + '/turns': {
+        if (facts.dropPreparation === 'refused') {
+          return res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+            error: 'Goal temporarily unavailable', turn_replay_safe: true, delivery_state: 'not_delivered',
+          }));
+        }
         const turn_id = randomUUID().replaceAll('-', '');
         facts.turns++;
+        facts.preparationIds.push(turn_id);
         assert.equal(released, facts.reread ? true : undefined);
         assert.doesNotMatch(body.message, /Review chapter|Found typos|Final copy/);
         const match = /'session' '([^']+)' read_slice (\d+)\n/.exec(body.message)!;
@@ -152,7 +168,10 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
           if (facts.repause) pause({ generation: 9 });
         }
         const text = facts.read ? 'Read it\nHANDOFF_READ ' + page.read_ref : 'I promise I read it';
-        messages = [{ turn_id, role: 'user', text: body.message }, { turn_id, role: 'agent', text }];
+        submitted.set(body.client_turn_id, turn_id);
+        messages.push({ turn_id, role: 'user', text: body.message }, { turn_id, role: 'agent', text });
+        if (facts.dropPreparation === 'disconnect') return res.destroy();
+        if (facts.dropPreparation === 'unavailable') return res.writeHead(503).end();
         if (facts.late) append('Final copy');
         return ok({ session_id: receiver, turn_id });
       }
@@ -406,6 +425,62 @@ test('an archived peer becoming live at cutover blocks activation without creati
   assert.equal(facts.enables, 1);
 });
 
+test('a refused preparation allows a newer source revision on the same receiver', async t => {
+  const { call, selection, append, service, thread, facts, registryGoal, manager, deps } = await setup(t);
+  const original = await selection();
+  facts.dropPreparation = 'refused';
+  assert.equal((await call(original)).status, 502);
+  assert.equal(registryGoal().released, undefined);
+  const pending = service.binding(thread.id)!.handoff!;
+  assert.equal(pending.turnId, undefined);
+  assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 0, 0]);
+  append('New source revision');
+  facts.dropPreparation = '';
+  const restarted = new LoopxService(deps);
+  manager.loopx = restarted;
+  const revision = (await restarted.handoffs.preview(manager, thread.id)).revision!;
+  assert.notEqual(revision, original.revision);
+  const { handoff } = await restarted.handoffs.apply(manager, thread.id, { ...original, revision });
+  assert.equal(handoff.sessionId, pending.sessionId);
+  assert.equal(handoff.phase, 'completed');
+  assert.equal(handoff.turnId, facts.preparationIds[0]);
+  assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 1, 1]);
+});
+
+for (const loss of ['disconnect', 'unavailable']) {
+  test('reconcile an unacknowledged preparation before replacing its client ID after restart: ' + loss, async t => {
+    const { call, selection, append, manager, service, thread, deps, facts, registryGoal } = await setup(t);
+    facts.dropPreparation = loss;
+    const original = await selection();
+    assert.equal((await call(original)).status, 502);
+    const pending = service.binding(thread.id)!.handoff!;
+    assert.equal(pending.turnId, undefined);
+    assert.ok(pending.promptDigest);
+    // A refusal on retry says nothing about the earlier lost response.
+    facts.dropPreparation = 'refused';
+    assert.equal((await call(original)).status, 502);
+    assert.equal(service.binding(thread.id)?.handoff?.promptDigest, pending.promptDigest);
+    facts.dropPreparation = '';
+    append('New source revision');
+    const restarted = new LoopxService(deps);
+    manager.loopx = restarted;
+    const fresh = { ...original, revision: (await restarted.handoffs.preview(manager, thread.id)).revision! };
+    assert.notEqual(fresh.revision, original.revision);
+    for (const hold of ['missing', 'running', 'mismatch', 'edited']) {
+      facts.lookup = hold;
+      await assert.rejects(restarted.handoffs.apply(manager, thread.id, fresh), /pending/);
+      assert.equal(restarted.binding(thread.id)?.handoff?.clientTurnId, pending.clientTurnId);
+      assert.equal(facts.turns, 1);
+      assert.equal(registryGoal().released, undefined);
+    }
+    facts.lookup = '';
+    const { handoff } = await restarted.handoffs.apply(manager, thread.id, fresh);
+    assert.deepEqual(handoff.priorPreparationTurnIds, [facts.preparationIds[0]]);
+    assert.equal(handoff.turnId, facts.preparationIds[1]);
+    assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 2, 1]);
+  });
+}
+
 test('read proof, native eligibility and fresh source are required before retiring the exact writer', async t => {
   const { call, selection, facts, registryGoal, manager, thread, deps } = await setup(t);
   const first = await selection();
@@ -581,6 +656,9 @@ for (const kind of ['PLANNER_RESPONSE', 'TOOL_RESULT']) {
     assert.equal(result.handoff.phase, 'completed');
     assert.equal(result.handoff.sessionId, receiver);
     assert.equal(result.handoff.revision, fresh.revision);
+    assert.deepEqual(result.handoff.priorPreparationTurnIds, facts.preparationIds.slice(0, 2));
+    assert.equal(result.handoff.turnId, facts.preparationIds[2]);
+    assert.deepEqual(new LoopxService(deps).binding(thread.id)?.handoff?.priorPreparationTurnIds, facts.preparationIds.slice(0, 2));
     assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 3, 1]);
     // Replay checks host cleanup again (including a loaded watchdog), but cannot remove a binding twice.
     assert.deepEqual([registryGoal().calls, registryGoal().writes], [2, 1]);

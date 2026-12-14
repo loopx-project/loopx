@@ -185,6 +185,7 @@ export function continuationNotice(
   if (check.state === 'waiting' && check.loginPending) return note(t('loopx.handoff.loginWait'), true);
   if (check.state === 'admission_failed') return note(t('loopx.handoff.admissionError'), true);
   if (check.state === 'retained_wait') return note(t(check.taskReadOnly ? 'loopx.handoff.readOnlyWait' : 'loopx.handoff.retainedWait'));
+  if (check.state === 'turn_limit' && check.maxTurns) return note(t('loopx.handoff.turnLimit', check.maxTurns));
   if (check.state === 'no_new_work') return note(t('loopx.handoff.noWork'));
   if (check.state === 'checking' || check.state === 'eligible' || check.state === 'submitted') {
     return note(t('loopx.handoff.checkContinuation'));
@@ -249,12 +250,14 @@ async function launchEmployee(
 }
 
 function AgentConversations({
-  handoffs, initial, source, goalId, agentId, token, binding, directReader, active = true, externalThreads = [], initialLaunch = null,
+  handoffs, initial, onOpened, source, goalId, agentId, token, binding, directReader, readOnly = false, active = true, externalThreads = [], initialLaunch = null,
 }: {
   handoffs?: AgentHandoff[];
   initial?: OriginalConversation;
-  source?: { cadence: HandoffCadence | null; onSource: () => void };
+  onOpened?: () => void;
+  source?: { cadence: HandoffCadence | null; onSource?: () => void };
   directReader?: boolean;
+  readOnly?: boolean;
   active?: boolean;
   binding?: GoalBinding | null;
   goalId: string;
@@ -266,6 +269,9 @@ function AgentConversations({
   const matchedLaunch = initialLaunch && initialLaunch.agentId === agentId ? initialLaunch : null;
   const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
   const [view, setView] = useState<View>({ kind: 'loading' });
+  useEffect(() => {
+    if (active && (view.kind === 'history' || view.kind === 'error')) onOpened?.();
+  }, [active, view.kind, onOpened]);
   const [refreshError, setRefreshError] = useState(false);
   const [showList, setShowList] = useState(false);
   const recoveryInstance = directReader && binding?.managedLaunch && !initial ? binding.goalInstanceId ?? null : undefined;
@@ -321,9 +327,12 @@ function AgentConversations({
       && binding.managedAgentId === (selected?.agentId ?? agentId)
       && (!selected || binding.goalInstanceId === selected.instance),
   );
-  const canManage = Boolean(directReader || isWritableBinding);
+  const canManage = !readOnly && Boolean(directReader || isWritableBinding);
+  const canInspect = canManage || Boolean(readOnly && initial && view.kind === 'history');
   const handoff = selected && handoffs?.find(h => h.sessionId === selected.sessionId && h.source.goalId === goalId
     && h.source.agentId === agentId && h.source.goalInstanceId === selected.instance);
+  const preparationIds = new Set(handoff?.priorPreparationTurnIds);
+  if (handoff?.turnId) preparationIds.add(handoff.turnId);
 
   // Main directory & idle-history polling effect (pauses automatically while SSE streams an active turn).
   useEffect(() => {
@@ -519,7 +528,7 @@ function AgentConversations({
       setControlError(curr => (curr && curr.sessionId === nextSessionId ? curr : null));
       setStartContinueError(curr => (curr && curr.sessionId === nextSessionId ? curr : null));
     }
-    if (!selected || !canManage || !active) {
+    if (!selected || !canInspect || !active) {
       setControl(null);
       return;
     }
@@ -535,7 +544,8 @@ function AgentConversations({
           setStartContinueError(curr => (curr && curr.sessionId === selected.sessionId ? null : curr));
         }
         if (next && next.replyRoutes.length > 0) preservedRoutesRef.current = next.replyRoutes;
-        if (next?.continuation && !activeTurn) timer = setTimeout(inspect, 30_000);
+        // A link has no local switch event when the owner enables continuation.
+        if ((next?.continuation || readOnly) && !activeTurn) timer = setTimeout(inspect, 30_000);
       } catch {
         if (!ctrl.signal.aborted) {
           setControl(null);
@@ -545,7 +555,7 @@ function AgentConversations({
     };
     void inspect();
     return () => { ctrl.abort(); clearTimeout(timer); };
-  }, [selected, canManage, active, token, activeTurn?.turnId, suspendObservation]);
+  }, [selected, canManage, canInspect, readOnly, active, token, activeTurn?.turnId, suspendObservation]);
 
   // Discover Core executors lazily ONLY when launching a new managed session from an empty list.
   useEffect(() => {
@@ -671,6 +681,7 @@ function AgentConversations({
       }
       setControl(prev => ({
         canPrepare: prev?.canPrepare,
+        messageReadOnly: prev?.messageReadOnly,
         available: prev?.available ?? updated.available,
         reason: prev?.reason ?? updated.reason,
         continueGoal: updated.continueGoal,
@@ -755,21 +766,29 @@ function AgentConversations({
   const showCadenceTime = !activeTurn && (!control || (control.continueGoal && !control.continuation));
   const statusNote = notice && <div className="original-continuation-note" role="status">
     <span>{notice.text}</span>
-    {notice.retry && <button type="button" className="ghost" disabled={controlBusy}
+    {canManage && notice.retry && <button type="button" className="ghost" disabled={controlBusy}
       onClick={() => void handleToggleContinue(true)}>{t('loopx.handoff.recheck')}</button>}
   </div>;
   const sourceTools = handoff && source && (
     <>
       <span className="managed-route">
         <span>{handoff.model} · {handoff.effort}</span>
-        {handoff.subscriptionSlot && <span>{t('loopx.handoff.subscription')} {handoff.subscriptionSlot}</span>}
+        {!readOnly && handoff.subscriptionSlot && <span>{t('loopx.handoff.subscription')} {handoff.subscriptionSlot}</span>}
         {source.cadence && source.cadence.minIntervalMinutes > 0 &&
           <span className="agent-handoff-cadence">{cadenceLabel(source.cadence, { showNext: showCadenceTime })}</span>}
       </span>
-      <button className="ghost" type="button" onClick={source.onSource}>{t('loopx.attached.source')}</button>
+      {source.onSource && <button className="ghost" type="button" onClick={source.onSource}>{t('loopx.attached.source')}</button>}
     </>
   );
-  const controls = view.kind === 'history' && selected && canManage && control && (
+  const controls = readOnly && initial ? (
+    <div className="original-managed-bar">
+      <div className="original-managed-actions">
+        <span>{t('loopx.handoff.linkReadOnly')}</span>
+        {activeTurn ? <span role="status">{t('status.running')}</span>
+          : statusNote ?? (control && <span>{t(control.continueGoal ? 'loopx.handoff.enabled' : 'loopx.handoff.disabled')}</span>)}
+      </div>
+    </div>
+  ) : view.kind === 'history' && selected && canManage && control && (
     <div className="original-managed-bar" data-managed-controls="true">
       <div className="original-managed-actions">
         {initial && continuationSwitch}
@@ -874,13 +893,13 @@ function AgentConversations({
         {message.role === 'user' ? <div className="bubble">
           <ConversationImages images={message.images} />
           {message.origin === 'native_loopx' && <span className="term-chip">LoopX</span>}
-          {handoff?.turnId && message.turnId === handoff.turnId
-            ? <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff.model} · {handoff.effort}</>}</summary>
+          {handoff && message.turnId && preparationIds.has(message.turnId)
+            ? readOnly ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff.model} · {handoff.effort}</>}</summary>
                 <pre>{message.text}</pre></details>
             : <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>}
         </div> : message.role === 'error'
           ? turnError(message, index < lastAnswer ? view.messages[lastAnswer] : undefined)
-          : handoff?.phase === 'completed' && handoff.turnId && message.turnId === handoff.turnId
+          : handoff?.phase === 'completed' && message.turnId && preparationIds.has(message.turnId)
             ? <EntityMarkdown className="markdown original-answer" text={message.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')} />
           : <TurnResultMessage text={message.text}><EntityMarkdown className="markdown original-answer" text={message.text} /></TurnResultMessage>}
         {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
@@ -888,7 +907,7 @@ function AgentConversations({
       </li>)}</ol>
       : !liveBubble && <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
     {(!directReader || initial) && liveBubble}
-    {view.kind === 'history' && selected && <OarSessionStatus key={selected.sessionId} source="core" target={selected} token={token} />}
+    {!readOnly && view.kind === 'history' && selected && <OarSessionStatus key={selected.sessionId} source="core" target={selected} token={token} />}
     {view.kind === 'history' && selected && canManage && <>
       <OriginalConversationComposer
         key={selected.sessionId}
@@ -896,6 +915,7 @@ function AgentConversations({
         target={selected}
         activeTurn={activeTurn}
         imagesEnabled={view.imagesEnabled}
+        messageReadOnly={control?.messageReadOnly}
         onHistory={messages => { setRefreshError(false); setView({ ...view, messages }); }}
         onTurnStarted={(turn, input) => {
           setRefreshError(false);
@@ -916,27 +936,30 @@ function AgentConversations({
 }
 
 // If Core lost the first reply, expose its session chooser without automatically resubmitting.
-export function LaunchedConversation({ binding, token, active }: {
-  binding: GoalBinding; token: string; active: boolean;
+export function LaunchedConversation({ binding, token, active, onOpened, readOnly = false }: {
+  onOpened?: () => void;
+  binding: GoalBinding; token: string; active: boolean; readOnly?: boolean;
 }) {
   const { goalId, goalInstanceId: instance, managedAgentId: agentId, managedLaunch } = binding;
   const sessionId = managedLaunch?.sessionId;
-  if (!agentId) return null;
+  if (!agentId || readOnly && !sessionId?.trim()) return null;
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
-    <AgentConversations key={JSON.stringify([goalId, instance, agentId, sessionId])} binding={binding} directReader active={active} goalId={goalId} agentId={agentId} token={token}
+    <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, instance, agentId, sessionId])} binding={binding} readOnly={readOnly} directReader active={active} goalId={goalId} agentId={agentId} token={token}
       initial={sessionId ? { goalId, agentId, instance, sessionId, updatedAt: null } : undefined} />
   </section>;
 }
 
 /** A completed handoff opens the exact Core session in its existing thread slot. */
-export function ManagedConversation({ handoff, threadId, token, active, onSource }: {
+export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, readOnly = false }: {
+  onOpened?: () => void;
   threadId?: string;
-  handoff: AgentHandoff; token: string; active: boolean; onSource: () => void;
+  readOnly?: boolean;
+  handoff: AgentHandoff; token: string; active: boolean; onSource?: () => void;
 }) {
   const { goalId, agentId, goalInstanceId } = handoff.source;
   const [cadence, setCadence] = useState<HandoffCadence | null>(null);
   useEffect(() => {
-    if (!threadId || !active) return;
+    if (readOnly || !threadId || !active) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const refresh = async () => {
@@ -948,11 +971,11 @@ export function ManagedConversation({ handoff, threadId, token, active, onSource
     };
     void refresh();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [token, threadId, active, handoff.sessionId]);
+  }, [token, threadId, active, handoff.sessionId, readOnly]);
   if (!handoff.sessionId || handoff.phase !== 'completed') return null;
   const initial = { goalId, agentId, instance: goalInstanceId, sessionId: handoff.sessionId, updatedAt: null };
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
-    <AgentConversations key={handoff.sessionId} initial={initial} source={{ cadence, onSource }} handoffs={[handoff]} directReader active={active}
+    <AgentConversations onOpened={onOpened} key={handoff.sessionId} initial={initial} readOnly={readOnly} source={{ cadence: readOnly ? null : cadence, onSource }} handoffs={[handoff]} directReader active={active}
       goalId={goalId} agentId={agentId} token={token} />
   </section>;
 }

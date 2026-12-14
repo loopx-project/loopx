@@ -565,9 +565,7 @@ export function resolvePersistedDispatchPreset(
 }
 
 /**
- * Determines whether the given thread (or global settings) already has a remembered
- * auto-dispatch default preset so writable `main-dispatch` requests without explicit `--agent`
- * can start directly without pausing on the inline Plan Card.
+ * Checks for a remembered host preset when resuming local work.
  */
 export function hasRememberedAutoDispatchPreset(
   settings: DispatchPresetSettings,

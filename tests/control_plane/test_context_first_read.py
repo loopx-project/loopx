@@ -2604,17 +2604,26 @@ def test_native_first_read_reuses_requirement_bodies_after_canonical_correction(
     assert selected_context_values("".join(page["content"] for page in next_read))[prefix + "/revision"] == 2
 
 
+@pytest.mark.parametrize(("replan", "linked"), [(False, False), (True, False), (False, True), (True, True)])
 def test_native_observed_opening_uses_same_pointer_layout_as_fallback(
-    tmp_path, monkeypatch, navigated_decision,
+    tmp_path, monkeypatch, navigated_decision, replan, linked,
 ):
-    work_opening = True
     from test_codex_context_lifecycle import deliver, setup
+    from loopx.cli_commands.quota_capture import project_native_quota_context
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
 
     event = setup(tmp_path, monkeypatch)
     source = navigated_decision
-    source.update(effective_action="normal_run", should_run=True, normal_delivery_allowed=True)
-    source["interaction_contract"]["agent_channel"]["delivery_allowed"] = True
+    source.update(effective_action="autonomous_replan_required" if replan else "normal_run",
+                  should_run=True, normal_delivery_allowed=not replan)
+    source["interaction_contract"]["agent_channel"]["delivery_allowed"] = not replan
+    if replan:
+        source["replan_action_packet"] = {"schema_version": "replan_action_packet_v0", "decision": "replan_required",
+            "review": "Read the pinned review.", "guidance": "Resolve the current gap before writing back."}
+    if linked:
+        source["goal_boundary"]["checkpointed_boundary_authority"] = {
+            "schema_version": "checkpointed_boundary_authority_v0", "active_count": 1, "inactive_count": 0,
+            "active_write_scope": ["docs/**"], "entries": [{"gate": "Publish only after approval."}]}
     source["goal_boundary"]["stop_condition"] = "Preserve every cancellation condition. " * 220
     work = source["interaction_contract"]["agent_channel"]["work_context"]
     outcomes = work["sources"][0]["content"]["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
@@ -2627,13 +2636,17 @@ def test_native_observed_opening_uses_same_pointer_layout_as_fallback(
     def capture(name):
         directory = tmp_path / name
         directory.mkdir(mode=0o700)
-        prepared = codex_context.prepare_codex_context(source, directory=str(tmp_path),
-            capture_directory=directory, goal_id="fixture", agent_id="author", surface="quota_packet",
-            capture_id=name, include_work_opening=work_opening, progressive_enabled=True,
-            max_page_output_bytes=8000)
-        return model_context_reference(native_context_capture_view(prepared.delivery, directory,
-            context_directory=str(tmp_path), initial_read_plan=prepared.initial_read_plan,
-            include_work_opening=work_opening, max_page_output_bytes=8000))
+        view = project_native_quota_context(source,
+            Namespace(codex_context_dir=str(tmp_path), quota_command="should-run", begin_turn=True),
+            capture_directory=directory, decision_identity=("fixture", "author"), capture_id=name,
+            progressive_enabled=True, reader_argv=None, max_page_output_bytes=8000)
+        # A code-mode reader chooses its decoder before fetching any content.
+        # A v1-only object map silently loses every packed row.
+        assert len(json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= 7900
+        assert "schema_version" in view["instruction"]
+        assert "{pointer,value}" in view["instruction"] and "[i,suffix,value" in view["instruction"]
+        assert "pointer_prefixes[i]+suffix" in view["instruction"]
+        return view
 
     def read(command):
         pages = []
@@ -2647,6 +2660,13 @@ def test_native_observed_opening_uses_same_pointer_layout_as_fallback(
 
     cold, cold_facts = read(capture("cold")["first_read_command"])
     assert cold_facts[stable] == outcomes[0] and cold_facts[changed] == outcomes[1]
+    content = "".join(page["content"] for page in cold)
+    flat = json.dumps({"schema_version": "context_capture_selection_v1", "selections": selected_context_rows(content)},
+                      ensure_ascii=False, separators=(",", ":"))
+    assert len(content.encode()) < len(flat.encode())
+    assert cold_facts["/normal_delivery_allowed"] is (not replan)
+    if replan:
+        assert cold_facts["/replan_action_packet/review"] == source["replan_action_packet"]["review"]
     deliver(tmp_path, event, cold)
     outcomes[1]["requirements"][0]["description"] += " Read the newly required evidence."
     view = capture("warm")
@@ -2657,12 +2677,15 @@ def test_native_observed_opening_uses_same_pointer_layout_as_fallback(
 
     _, metadata = read_context_read_reference(warm[0]["reference_file"])
     addresses = metadata["selection_paths"]
-    assert (isinstance(addresses, dict) and addresses["schema_version"] == "context_capture_selection_v2") is work_opening
+    assert isinstance(addresses, dict) and addresses["schema_version"] == "context_capture_selection_v2"
     codex_context.codex_context_hook(str(tmp_path), {**event, "hook_event_name": "PostCompact"})
     restored, exact = read(view["first_read_command"])
     assert "previously_delivered_fields" not in restored[0]
     assert exact[stable] == outcomes[0] and exact[changed] == outcomes[1]
     assert exact["/goal_boundary"] == source["goal_boundary"]
+    assert exact["/normal_delivery_allowed"] is (not replan)
+    if replan:
+        assert exact["/replan_action_packet/guidance"] == source["replan_action_packet"]["guidance"]
 
 
 @pytest.mark.parametrize(
@@ -3547,3 +3570,165 @@ def test_native_first_read_reuses_only_the_observed_selected_todo_note(
     else:
         assert pointer not in warm[0].get("previously_delivered_fields", [])
         assert facts[pointer] == restored[pointer] == warm_note
+
+
+@pytest.fixture
+def preference_decision(decision):
+    decision.update(registry="registry", runtime_root="runtime", agent_identity={"agent_id": "agent"})
+    items = [{"key": f"fixture-{i}", "state": "active", "source_kind": "user_instruction",
+              "statement": "Check the current evidence. " * 32, "source_ref": "fixture",
+              "source_quote": "Check first.", "operation_id": str(i), "recorded_at": "2030-01-01T00:00:00Z",
+              "expires_at": None, "supersedes_operation_id": None} for i in range(10)]
+    current = {"schema_version": "agent_preferences_v1", "revision": "r1", "authority": "advisory_only",
+               "instructions": "Read again before dependent effects.", "items": items}
+    source = {"source": "turn_start_capability_hook", "kind": "agent_preferences", "ordering": "before_work",
+              "capability_id": "semantic-preference", "hook_id": "semantic_preference.agent_context",
+              "content": {"ok": True, "status": "read", "current": current}}
+    decision["interaction_contract"]["agent_channel"]["work_context"]["sources"].insert(0, source)
+    return decision, source, current, items
+
+
+def test_native_registered_preference_reuse_requires_complete_current_evidence(tmp_path, monkeypatch, preference_decision):
+    from test_codex_context_lifecycle import deliver, setup
+
+    event = setup(tmp_path, monkeypatch)
+    decision, source, current, items = preference_decision
+    prefix = "/interaction_contract/agent_channel/work_context/sources/0/content"
+    address = prefix + "/current/items"
+
+    def capture(name):
+        directory = tmp_path / name
+        directory.mkdir(mode=0o700)
+        prepared = codex_context.prepare_codex_context(decision, directory=str(tmp_path), capture_directory=directory,
+            goal_id="fixture", agent_id="agent", surface="quota_packet", capture_id=name)
+        view = native_context_capture_view(prepared.delivery, directory, context_directory=str(tmp_path),
+            initial_read_plan=prepared.initial_read_plan)
+        return view["first_read_command"]
+
+    page, cold = read_selection(capture("cold"))
+    assert cold[address] == items
+    deliver(tmp_path, event, [{**page, "content": page["content"][:-1]}])
+    assert read_selection(capture("unobserved"))[1][address] == items
+    page, _ = read_selection(capture("observed"))
+    deliver(tmp_path, event, [page])
+    command = capture("warm")
+    warm, values = read_selection(command)
+    assert address in warm.get("previously_delivered_fields", []) and address not in values
+    assert values[prefix + "/status"] == "read"
+    for key in ("revision", "instructions", "authority"):
+        assert values[prefix + "/current/" + key] == current[key]
+    assert len(page["content"]) - len(warm["content"]) > 8000
+    codex_context.codex_context_hook(str(tmp_path), {**event, "hook_event_name": "PostCompact"})
+    assert read_selection(command)[1][address] == items
+    for name, row, key, change in (
+        ("corrected", items[0], "statement", "Use the new scope."),
+        ("expired", items[0], "state", "expired"),
+        ("revision", current, "revision", "r2"),
+        ("unregistered", source, "hook_id", "other"),
+        ("rerouted", decision, "registry", "another"),
+    ):
+        page, _ = read_selection(capture(name + "-prior"))
+        deliver(tmp_path, event, [page])
+        with monkeypatch.context() as patch:
+            patch.setitem(row, key, change)
+            assert read_selection(capture(name))[1][address] == items
+
+    for name, key, change in (("temporary", "expires_at", "2099-01-01T00:00:00Z"),
+                              ("future", "future_control", True)):
+        with monkeypatch.context() as patch:
+            patch.setitem(items[0], key, change)
+            page, _ = read_selection(capture(name + "-prior"))
+            deliver(tmp_path, event, [page])
+            assert read_selection(capture(name))[1][address] == items
+
+
+@pytest.mark.parametrize("case", ["normal", "replan", "revised", "other_todo", "other_turn", "wrong_effect", "wrong_plan",
+                                  "partial", "gap", "unrelated", "compact", "interrupt", "generation", "unbound"])
+def test_selection_reuses_only_observed_preferences_after_matching_binding(
+    tmp_path, monkeypatch, preference_decision, case,
+):
+    from test_codex_context_lifecycle import deliver, setup
+
+    event = setup(tmp_path, monkeypatch)
+    decision, _, current, items = preference_decision
+    replan = case == "replan"
+    decision.update(should_run=True, effective_action="autonomous_replan_required" if replan else "normal_run",
+                    normal_delivery_allowed=not replan)
+    contract = decision["interaction_contract"]
+    receipt = {"schema_version": "heartbeat_quota_receipt_v0", "turn_instance_id": "original", "status": "committed"}
+    decision["heartbeat_receipt"] = {**receipt, "selection_required": True, "settlement_binding_owed": True}
+    contract["agent_channel"]["delivery_allowed"] = False
+    contract["cli_channel"] = {"selection_required": True, "spend_allowed_now": False, "spend_after_validation": False,
+        "selection_command": {"schema_version": "action_selection_cli_command_v1", "command_args_template": "select"}}
+    address = "/interaction_contract/agent_channel/work_context/sources/0/content/current/items"
+
+    def capture(name, generation="a"):
+        directory = tmp_path / name
+        directory.mkdir(mode=0o700)
+        prepared = codex_context.prepare_codex_context(decision, directory=str(tmp_path), capture_directory=directory,
+            goal_id="fixture", agent_id="agent", surface="quota_packet", capture_id=name,
+            continuity_generation=generation, include_work_opening=True, progressive_enabled=True)
+        view = native_context_capture_view(prepared.delivery, directory, context_directory=str(tmp_path),
+            initial_read_plan=prepared.initial_read_plan, include_work_opening=True)
+        return model_context_reference(view)
+
+    preview = capture("preview")
+    first, facts = read_selection(preview["first_read_command"])
+    assert facts[address] == items
+    if case == "unrelated":
+        first, _ = read_selection(preview["recovery"]["command"] + " --select /selected_todo")
+    if case in ("gap", "replan"):
+        words = shlex.split(preview["first_read_command"])
+        reference = words[words.index("--reference-file") + 1]
+        parts, offset = [], 0
+        while True:
+            part = read_context_capture(Namespace(format="json", reference_file=reference,
+                offset=offset, page_bytes=3500, max_page_output_bytes=4500))
+            assert part["ok"] and part["offset"] == offset
+            parts.append(part)
+            if part["eof"]:
+                break
+            offset = part["next_offset"]
+        assert len(parts) >= 3
+        deliver(tmp_path, event, [parts[0], *parts[2:]])
+        if case == "replan":
+            deliver(tmp_path, event, [parts[1]])
+    else:
+        deliver(tmp_path, event, [{**first, "content": first["content"][:-1]} if case == "partial" else first])
+    journal = codex_context._state(tmp_path)
+    assert not journal.get("consumed_pointers") and not journal.get("candidate")
+    if case in {"compact", "interrupt"}:
+        codex_context.codex_context_hook(str(tmp_path), {**event,
+            "hook_event_name": "PreCompact" if case == "compact" else "Interrupt"})
+    if case == "revised":
+        items[-1]["statement"] = "Apply the correction before acting."
+    if case == "other_todo":
+        decision["selected_todo"]["todo_id"] = "todo_alternative"
+    todo = decision["selected_todo"]["todo_id"]
+    turn = "different" if case == "other_turn" else "original"
+    identity = {"schema_version": "quota_settlement_identity_v0", "goal_id": "fixture", "agent_id": "agent",
+                "todo_id": todo, "turn_instance_id": turn,
+                "effect_id": "mismatch" if case == "wrong_effect" else f"fixture:agent:{todo}:{turn}"}
+    if case != "unbound":
+        decision["heartbeat_receipt"] = {**receipt, "turn_instance_id": turn, "settlement_identity": identity, "status": "upgraded"}
+        contract["cli_channel"] = {"spend_allowed_now": False, "next_cli_actions": ["validate first"]}
+        if replan:
+            contract["cli_channel"]["settlement_identity"] = identity
+        else:
+            contract["cli_channel"]["settlement_plan"] = {"schema_version": "quota_settlement_plan_v1",
+                "identity": {**identity, "agent_id": "another"} if case == "wrong_plan" else identity,
+                "ordered_steps": [{"kind": "durable_writeback", "precondition": "Check first."}]}
+        contract["agent_channel"]["delivery_allowed"] = not replan
+    decision["goal_boundary"]["stop_condition"] = "Stop at the newly published boundary."
+    command = capture("next", "b" if case == "generation" else "a")["first_read_command"]
+    page, values = read_selection(command)
+    assert values["/heartbeat_receipt"] == decision["heartbeat_receipt"]
+    assert values["/goal_boundary"] == decision["goal_boundary"]
+    assert values["/selected_todo"] == decision["selected_todo"]
+    if case in ("normal", "replan"):
+        assert page.get("previously_delivered_fields") == [address] and address not in values
+        assert values[address.removesuffix("items") + "revision"] == current["revision"]
+        codex_context.codex_context_hook(str(tmp_path), {**event, "hook_event_name": "PostCompact"})
+        assert read_selection(command)[1][address] == items
+    else:
+        assert not page.get("previously_delivered_fields") and values[address] == items

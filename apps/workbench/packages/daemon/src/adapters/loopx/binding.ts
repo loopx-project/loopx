@@ -157,7 +157,7 @@ export function permissionAvailable(adapter: GoalAdapter, permission: LoopxPermi
   return { ok: false, reason: 'read_only_unavailable' };
 }
 
-export const goalDispatchUnavailable = (adapterId: string, permission: LoopxPermission): boolean =>
+export const goalSocketUnavailable = (adapterId: string, permission: LoopxPermission): boolean =>
   process.platform === 'linux' && adapterId === 'codex' && permission !== 'full_access';
 
 /** Whether this agent's writing is held to the workspace by a sandbox (Codex), or only by what it is told. */

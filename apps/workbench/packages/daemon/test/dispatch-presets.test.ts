@@ -1,11 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { createServer } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { promisify } from 'node:util';
+import { join } from 'node:path';
 import {
   applyDispatchPresetPatch,
   buildBuiltinDispatchPresets,
@@ -23,7 +20,6 @@ import { Store } from '../src/store.js';
 import { StewardDispatchService } from '../src/steward-dispatch.js';
 import type { ThreadManager } from '../src/threads.js';
 
-const execFileAsync = promisify(execFile);
 
 test('buildBuiltinDispatchPresets filters unavailable agents and derives models/efforts dynamically', () => {
   const builtins = buildBuiltinDispatchPresets(
@@ -125,7 +121,7 @@ test('supportedDispatchPermissionModes and normalizeDispatchPermissionForAgent a
   assert.equal(normalizeDispatchPermissionForAgent('read_only', pi), 'auto_edit');
 });
 
-test('first-time writable main-dispatch without preset pauses on awaiting_approval, rememberScope enables direct dispatch, and high-risk ownerStep still blocks', async () => {
+test('first-time writable host handoff without preset pauses on awaiting_approval, rememberScope enables direct dispatch, and high-risk ownerStep still blocks', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-auto-remember-'));
   const store = new Store(join(dir, 'hub.db'));
   try {
@@ -244,7 +240,7 @@ test('first-time writable main-dispatch without preset pauses on awaiting_approv
     assert.equal(checkA.scope, 'thread');
     assert.equal(checkA.preset?.agent, 'agy');
 
-    // 6. Second main-dispatch on main-A without --agent now starts directly using remembered thread preset!
+    // 6. Second host handoff on main-A without --agent now starts directly using remembered thread preset!
     const secondA = await dispatch.sessionHandoff({
       mode: 'spawn',
       cwd: dir,
@@ -406,48 +402,6 @@ test('StewardDispatchService resolves thread preset -> global preset -> fallback
     assert.equal(resExplicit.task.effort, 'low');
   } finally {
     store.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('bin/loopx-context main-dispatch forwards --effort to steward_session_handoff RPC', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'loopx-cli-effort-'));
-  const sockPath = join(dir, 'main.sock');
-  let captured: Record<string, unknown> | null = null;
-  const server = createServer((req, res) => {
-    let raw = '';
-    req.setEncoding('utf8');
-    req.on('data', (chunk) => { raw += chunk; });
-    req.on('end', () => {
-      captured = JSON.parse(raw) as Record<string, unknown>;
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
-    });
-  });
-
-  await new Promise<void>((res) => server.listen(sockPath, res));
-  try {
-    const cliPath = resolve(process.cwd(), 'bin/loopx-context');
-    const { stdout } = await execFileAsync(
-      process.execPath,
-      [cliPath, 'main-dispatch', '--agent', 'agy', '--model', 'gemini-4-neon', '--effort', 'high', '--title', 'Effort test', '--message', 'Run check'],
-      {
-        env: {
-          ...process.env,
-          LOOPX_WORKBENCH_MAIN_SOCKET: sockPath,
-          LOOPX_WORKBENCH_MAIN_TOKEN: 'tok-test',
-        },
-      },
-    );
-    assert.ok(stdout.includes('"ok":true'));
-    assert.equal(captured?.method, 'steward_session_handoff');
-    const params = captured?.params as Record<string, unknown>;
-    assert.equal(params.agent, 'agy');
-    assert.equal(params.model, 'gemini-4-neon');
-    assert.equal(params.effort, 'high');
-    assert.equal(params.objective, 'Run check');
-  } finally {
-    await new Promise<void>((res) => server.close(() => res()));
     rmSync(dir, { recursive: true, force: true });
   }
 });

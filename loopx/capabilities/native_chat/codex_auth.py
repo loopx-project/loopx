@@ -6,6 +6,7 @@ seeded into the project store, tool environment or model context.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import queue
@@ -320,15 +321,32 @@ def authenticate_isolated(session, home: Path, isolated: Path, binary: str, *, a
             "Restore the host account and retry this same Session.") from None
 
 
-def conversation_account_epoch(runtime_root: Path, home: Path, **consumer) -> tuple[str, str] | None:
+def conversation_account_epoch(runtime_root: Path, home: Path, *, managed: bool = False, **consumer) -> tuple[str, str] | None:
     try:
         from loopx_codex_provider_routing.native import NativeAccounts
-        owner = NativeAccounts(runtime_root)
-        return owner.conversation_epoch(codex_home=home,
-            **(consumer if callable(getattr(owner, 'model_transport', None)) else {}))
-    except ImportError:
+    except ImportError as exc:
+        if managed and not (isinstance(exc, ModuleNotFoundError) and exc.name == "loopx_codex_provider_routing"):
+            raise _unverified_login() from None
         return None
+    try:
+        owner = NativeAccounts(runtime_root)
+        epoch = owner.conversation_epoch
+        # Optional providers can predate both consumer routing and strict verification.
+        params = inspect.signature(epoch).parameters
+        options = {key: value for key, value in consumer.items() if key in params}
+        if managed and "require_verified" in params:
+            options["require_verified"] = True
+        return epoch(codex_home=home, **options)
     except Exception as exc:
+        if managed:
+            raise _unverified_login() from None
         import logging
         logging.getLogger(__name__).warning("Native account epoch observation held (%s)", type(exc).__name__)
         return None
+
+
+def _unverified_login():
+    from ...chat_agent import CodexChatAgentError
+    return CodexChatAgentError(
+        "Cannot verify the native login. Check the account service and retry this turn.",
+        error_code="model_auth_unavailable", gate=None)
