@@ -672,6 +672,17 @@ test('a separate user Turn retires an escalation without assuming ownership of t
     await h.manager.startTurn(task.threadId!, { text: 'Follow up separately' });
     await waitFor(() => h.store.getThread(task.threadId!)?.status === 'idle');
     assert.equal(h.ledger.supervision.getEscalatedReviews().length, 0);
+    const current = await h.task();
+    const surface = await h.surface();
+    assert.deepEqual(surface.stewardReviewing.map(row => row.taskId), [current.id]);
+    assert.equal(surface.counts.stewardReviewing, 1);
+    assert.equal((await h.post({ action: 'accept', expectedLastTurnId: current.lastTurnId },
+      `/api/steward/tasks/${current.id}/review`)).status, 200);
+    h.store.setThreadProgress(task.threadId!, { report: { stage: 'review', note: 'Separate question', at: new Date(h.now).toISOString() } });
+    fillTaskWindow(h.store, current.id);
+    assert.ok(h.ledger.dispatch.listTasks({ limit: 200 }).every(row => row.id !== task.id));
+    assert.equal((await h.surface()).counts.stewardReviewing, 0);
+    assert.ok(h.store.getThread(task.threadId!));
     const route = `/api/steward/tasks/${task.id}/review`;
     for (const expectedLastTurnId of [task.lastTurnId, h.store.latestStartedTurn(task.threadId!)!.turnId, null]) {
       assert.equal((await h.post({ action: 'accept', expectedLastTurnId }, route)).status, 409);

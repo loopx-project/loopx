@@ -3027,8 +3027,7 @@ export class StewardSupervisionService {
   assertReviewTurn(taskId: string, expected: unknown): void {
     const task = this.opts.dispatch.getTask(taskId);
     if (!task) throw new HttpError(404, 'task_not_found');
-    if (typeof expected !== 'string' || !expected || !task.threadId || task.lastTurnId !== expected ||
-        this.opts.store.latestStartedTurn(task.threadId)?.turnId !== expected) {
+    if (!this.opts.dispatch.isCurrentReviewTurn(task, expected)) {
       throw new HttpError(409, 'task_review_inactive');
     }
   }
@@ -3218,8 +3217,7 @@ export class StewardSupervisionService {
       const task = this.opts.dispatch.getTask(row.task_id);
       if (!task || task.status === 'completed' || task.status === 'cancelled' || task.supervisionFenced || task.promotedGoalId !== null ||
         this.isTaskReviewInactive(task.id) || (task.threadId && this.opts.dispatch.isThreadFenced(task.threadId))) continue;
-      if (task.threadId && (row.last_reviewed_turn_id !== task.lastTurnId ||
-          this.opts.store.latestStartedTurn(task.threadId)?.turnId !== task.lastTurnId)) continue;
+      if (task.threadId && !this.opts.dispatch.isCurrentReviewTurn(task, row.last_reviewed_turn_id)) continue;
       out.push({
         turnId: row.last_reviewed_turn_id,
         id: `review_escalated:${task.id}`,

@@ -1304,6 +1304,7 @@ export class StewardInboxService {
         task.promotedGoalId === null &&
         task.doneWhen.length > 0 &&
         !escalatedTaskIds.has(task.id) &&
+        this.deps.dispatch.isCurrentReviewTurn(task, task.lastTurnId) &&
         !(task.threadId && supervisionThreadsInNeedsYou.has(task.threadId))
       ) {
         const thread = task.threadId ? this.deps.store.getThread(task.threadId) : null;
@@ -1374,6 +1375,7 @@ export class StewardInboxService {
           updatedAt: thread.updatedAt,
         });
       } else if (thread.report?.stage === 'review' && !thread.doneAt && !thread.archivedAt) {
+        if (linked && !this.deps.dispatch.isCurrentReviewTurn(linked, linked.lastTurnId)) continue;
         const reviewState = linked ? this.deps.supervision?.currentTaskEvidence(linked)?.review : null;
         stewardReviewing.push({
           id: `thread:${thread.id}`,
