@@ -147,18 +147,22 @@ def _read_markdown(
     runtime_root: Path,
     max_inline_output_bytes: int | None = None,
     cursors_followed: bool = False,
+    bulk_context_reader: bool = False,
     prepare_context: "InboxDelivery | None" = None,
 ) -> tuple[str, bool]:
     """Deliver the already-recorded scoped read without repeating its effects."""
     from ..control_plane.turn_driver.native_context_profile import (
-        NATIVE_CONTEXT_OUTPUT_ENV,
+        NATIVE_CONTEXT_OUTPUT_ENV, NATIVE_CONTEXT_OUTPUT_GUIDANCE,
         NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES,
         native_context_page_budget,
     )
 
     limit = NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES
     page_bytes, output_bytes = native_context_page_budget()
-    if os.environ.get(NATIVE_CONTEXT_OUTPUT_ENV) != str(output_bytes):
+    # The Chat Core process did not start in the worker shell. Only a
+    # qualified local reader may supply the missing native declaration.
+    declared = os.environ.get(NATIVE_CONTEXT_OUTPUT_ENV)
+    if declared != str(output_bytes) and not (declared is None and bulk_context_reader):
         page_bytes = output_bytes = limit
 
     view = ({"pages": [_share_item_guidance(page) for page in result["pages"]]}
@@ -213,6 +217,7 @@ def _read_markdown(
                     "page's content length against its offsets, and complete coverage through total_bytes. "
                     "If output is missing or truncated, reread that range of the same capture with smaller "
                     "--page-bytes and --max-page-output-bytes. "
+                    + (NATIVE_CONTEXT_OUTPUT_GUIDANCE if output_bytes > limit else "")
                     + CONTEXT_CAPTURE_CODE_MODE_GUIDANCE
                     + "Apply any shared_item_guidance to the items on its own page. "
                     + ("The host already followed the Inbox cursors. " if cursors_followed else
