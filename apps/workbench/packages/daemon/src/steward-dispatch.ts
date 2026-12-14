@@ -511,7 +511,8 @@ function rowToTask(row: StewardTaskRow): StewardTaskRecord {
     workspaceResolved: JSON.parse(row.workspace_resolved_json) as StewardWorkspaceResolved,
     threadId: row.thread_id,
     status: row.status as StewardTaskStatus,
-    lastTurnId: row.last_turn_id,
+    // Older queues stored the previous turn here even before admission.
+    lastTurnId: row.status === 'queued_workspace' || row.status === 'awaiting_approval' ? null : row.last_turn_id,
     ...(row.has_expected_last_turn_id === 1 ? { expectedLastTurnId: row.expected_last_turn_id } : {}),
     returnRoute,
     ...(row.client_request_id ? { clientRequestId: row.client_request_id } : {}),
@@ -531,6 +532,13 @@ function rowToTask(row: StewardTaskRow): StewardTaskRecord {
   };
 }
 
+interface WorkerInterrupt {
+  turnId: string | null;
+  requests: number;
+  accepted: boolean;
+  terminal?: StoredEvent;
+}
+
 /**
  * Headless Super Agent execution kernel for Workbench Steward (Slice 1):
  * - Multi-task `task_plan` with main-chat direct start and 3 red-line `owner_step` gates.
@@ -539,8 +547,11 @@ function rowToTask(row: StewardTaskRow): StewardTaskRecord {
  */
 export class StewardDispatchService {
   private readonly dirMutexes = new Map<string, Promise<void>>();
+  // Submitted continuations may be waiting for the directory mutex while
+  // their durable row still shares the status of a real approval request.
+  private readonly resolvingContinuations = new Set<string>();
   /** Tracks tasks whose interrupt was requested while their Turn is still winding down. */
-  private readonly pendingInterrupts = new Map<string, string | null>();
+  private readonly pendingInterrupts = new Map<string, WorkerInterrupt>();
   /** Tracks in-process promoteTaskToGoal calls to reject true concurrent promotions without blocking crash recovery. */
   private readonly activePromotions = new Set<string>();
   /** Tracks in-flight startup/background promotion reconciliations per task. */
@@ -2039,9 +2050,8 @@ export class StewardDispatchService {
       task.resolvedCwd = thread.cwd;
       task.status = 'running';
       // Reserve the workspace now, but only claim a result inside turn admission.
-      const bindOnStart = !!targetThreadId && (opts.queueIfThreadBusy === true || opts.wasQueued === true);
-      if (bindOnStart) task.lastTurnId = null;
-      task.startedAt = bindOnStart ? null : now;
+      task.lastTurnId = null;
+      task.startedAt = null;
       task.updatedAt = now;
       task.settledAt = null;
       task.errorMessage = null;
@@ -2063,7 +2073,7 @@ export class StewardDispatchService {
         text: promptText,
         queue: opts.queueIfThreadBusy === true,
         ...(task.expectedLastTurnId !== undefined ? { expectedLastTurnId: task.expectedLastTurnId } : {}),
-      }, undefined, false, undefined, bindOnStart ? {
+      }, undefined, false, undefined, {
         beforeStart: (id) => {
           const at = new Date().toISOString();
           const bound = this.deps.store.db.prepare(
@@ -2086,15 +2096,13 @@ export class StewardDispatchService {
           this.mainWake.cancelPendingTask(pending.id);
           if (pending.lockDir) void this.drainWorkspaceQueue(pending.lockDir).catch(() => undefined);
         },
-      } : undefined);
-      const turnId = 'turnId' in started ? started.turnId : null;
-      const queuedId = 'queued' in started ? started.id : null;
-      const live = this.getTask(task.id);
-      if (live && (bindOnStart || live.status !== 'running')) return { task: live, turnId, queuedId };
-      task.lastTurnId = turnId ?? task.lastTurnId;
-      task.updatedAt = new Date().toISOString();
-      this.updateTask(task);
-      return { task, turnId, queuedId };
+      });
+      // The admission transaction or an immediate terminal event has the latest state.
+      return {
+        task: this.getTask(task.id) ?? task,
+        turnId: 'turnId' in started ? started.turnId : null,
+        queuedId: 'queued' in started ? started.id : null,
+      };
     } catch (err) {
       // Stop may have withdrawn the reservation during asynchronous admission.
       const settled = this.getTask(task.id);
@@ -2137,9 +2145,13 @@ export class StewardDispatchService {
       try {
         ws = await this.resolveWorkspaceForTask(task.sourceCwd, task.workspacePolicy, task.readonly);
       } catch (err) {
+        const current = task.threadId ? this.getTask(task.id) : null;
+        if (current?.status === 'cancelled') return { task: current, turnId: null, queuedId: null };
         this.failTaskLaunch(task, err, true);
         throw err;
       }
+      const current = task.threadId ? this.getTask(task.id) : null;
+      if (current?.status === 'cancelled') return { task: current, turnId: null, queuedId: null };
       task.workspacePolicy = ws.effectivePolicy;
       task.lockDir = ws.lockDir;
 
@@ -2171,7 +2183,13 @@ export class StewardDispatchService {
     };
 
     const lockKey = task.readonly ? `ro:${task.id}` : (task.lockDir ?? canonicalPath(task.sourceCwd));
-    return this.withDirMutex(lockKey, run);
+    if (!task.threadId || task.planId) return this.withDirMutex(lockKey, run);
+    this.resolvingContinuations.add(task.id);
+    try {
+      return await this.withDirMutex(lockKey, run);
+    } finally {
+      this.resolvingContinuations.delete(task.id);
+    }
   }
 
   /**
@@ -2708,8 +2726,8 @@ export class StewardDispatchService {
         },
         threadId: thread.id,
         status: 'awaiting_approval',
-        // A retry during queue admission must not return the predecessor's turn.
-        lastTurnId: input.queue === true ? null : actualLastTurnId,
+        // The predecessor is a fence, never the result of this request.
+        lastTurnId: null,
         ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}),
         returnRoute,
         ...(clientRequestId ? { clientRequestId } : {}),
@@ -2842,12 +2860,36 @@ export class StewardDispatchService {
        SET status = 'cancelled', settled_at = ?, updated_at = ?, last_turn_id = NULL,
            workspace_resolved_json = json_set(workspace_resolved_json,
              '$.queued', json('false'), '$.queuedBehindTaskId', NULL, '$.queuePosition', NULL)
-       WHERE thread_id = ? AND plan_id IS NULL AND status = 'queued_workspace'
+       WHERE thread_id = ? AND plan_id IS NULL AND supervision_fenced = 0 AND promoted_goal_id IS NULL
+         AND (status = 'queued_workspace' OR
+             (status = 'awaiting_approval' AND id IN (SELECT value FROM json_each(?))))
        RETURNING id`,
-    ).all(now, now, threadId) as Array<{ id: string }>;
+    ).all(now, now, threadId, JSON.stringify([...this.resolvingContinuations])) as Array<{ id: string }>;
     for (const row of rows) this.mainWake.cancelPendingTask(row.id);
     return rows.length;
   };
+
+  // Resolving a local approval can finish the prompt before the adapter
+  // acknowledges Stop. Hold that result until we know whether to cancel it.
+  private async interruptWorker(threadId: string, task: StewardTaskRecord | null) {
+    if (!task || task.status !== 'running') return this.deps.manager.cancelTurn(threadId);
+    const turnId = task.lastTurnId ?? this.deps.store.listTurns(threadId).at(-1)?.turnId ?? null;
+    const current = this.pendingInterrupts.get(task.id);
+    const stop: WorkerInterrupt = current?.turnId === turnId ? current : { turnId, requests: 0, accepted: false };
+    stop.requests++;
+    this.pendingInterrupts.set(task.id, stop);
+    try {
+      const result = await this.deps.manager.cancelTurn(threadId);
+      stop.accepted = true;
+      return result;
+    } finally {
+      stop.requests--;
+      if (this.pendingInterrupts.get(task.id) === stop && (stop.accepted || !stop.requests)) {
+        if (!stop.accepted) this.pendingInterrupts.delete(task.id);
+        if (stop.terminal) this.onThreadEvent(stop.terminal);
+      }
+    }
+  }
 
   /**
    * Interrupt a running turn on a Workbench thread.
@@ -2870,13 +2912,7 @@ export class StewardDispatchService {
     const target = row ? rowToTask(row) : null;
     const activeTask = target?.startedAt || target?.lastTurnId ? target : null;
     const lockDir = activeTask?.status === 'running' ? activeTask.lockDir : null;
-    const activeTurnId = activeTask?.lastTurnId ?? this.deps.store.listTurns(threadId).at(-1)?.turnId ?? null;
-    const cancelled = await this.deps.manager.cancelTurn(threadId);
-    // Only an acknowledged stop can override a later terminal event. A prompt
-    // that finished before acknowledgement already has an authoritative result.
-    if (activeTask?.status === 'running' && this.getTask(activeTask.id)?.status === 'running') {
-      this.pendingInterrupts.set(activeTask.id, activeTurnId);
-    }
+    const cancelled = await this.interruptWorker(threadId, activeTask);
     // Allow immediate-stop adapters' prompt() microtasks to run turn.done + finally before inspecting state.
     await Promise.resolve();
     await Promise.resolve();
@@ -2995,11 +3031,13 @@ export class StewardDispatchService {
       // Only settle and release directory occupancy on the SAME Turn's terminal event.
       if (row.last_turn_id && ev.turnId && row.last_turn_id !== ev.turnId) continue;
 
-      const hasPendingInterrupt = this.pendingInterrupts.has(row.id);
-      const interruptedTurnId = this.pendingInterrupts.get(row.id) ?? null;
-      const interruptMatches =
-        hasPendingInterrupt && (!interruptedTurnId || !ev.turnId || interruptedTurnId === ev.turnId);
+      const stop = this.pendingInterrupts.get(row.id);
+      const interruptMatches = stop && (!stop.turnId || !ev.turnId || stop.turnId === ev.turnId);
       if (interruptMatches) {
+        if (!stop.accepted) {
+          stop.terminal ??= ev;
+          continue;
+        }
         this.pendingInterrupts.delete(row.id);
       }
 

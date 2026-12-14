@@ -434,8 +434,8 @@ export class ThreadManager {
     root => [...this.running.keys(), ...this.startingTurns.keys()].some(id => gitWorktreeRoot(this.getThread(id).cwd) === root),
   );
 
-  /** Turns in flight. `cancelRequested` covers cancels that arrive before the agent session exists. */
-  private readonly running = new Map<string, { turnId: string; cancelRequested: boolean; since: string; fromQueue?: boolean }>();
+  /** Count pending or accepted stops on this turn, including before a session exists. */
+  private readonly running = new Map<string, { turnId: string; stopRequests: number; since: string; fromQueue?: boolean }>();
   readonly inputs = new UserInputs(
     (thread, turn, type, data) => this.emitThreadEvent(thread, turn, type, data),
     submission => this.acceptInput(submission),
@@ -3586,7 +3586,7 @@ export class ThreadManager {
           const now = this.store.getThread(threadId)?.writing;
           if (now) this.store.setThreadWriting(threadId, { stage: now.stage, file: now.file });
         }
-        this.running.set(threadId, { turnId, fromQueue, cancelRequested: false, since: new Date().toISOString() });
+        this.running.set(threadId, { turnId, fromQueue, stopRequests: 0, since: new Date().toISOString() });
         this.modelQueues.delete(threadId);
         this.store.updateThread(threadId, { status: 'running', workMode: thread.workMode ?? 'execute', hubTurnAt: new Date().toISOString() }, { touch: !input.childTaskReport });
         if (thread.title === 'New thread' && !input.voiceSummary && !input.childTaskReport) {
@@ -3887,7 +3887,7 @@ export class ThreadManager {
         await this.steerQueued(thread, chosen, run.turnId, session).then(images => {
           if (!this.store.getThread(threadId)) return;
           if (!images) {
-            if (run.cancelRequested) this.restoreQueueError(threadId, chosen, new Error('Turn stopped before delivery'));
+            if (run.stopRequests) this.restoreQueueError(threadId, chosen, new Error('Turn stopped before delivery'));
             else this.prioritizeQueued(threadId, chosen, this.queues.get(threadId) ?? []);
             return;
           }
@@ -3993,7 +3993,7 @@ export class ThreadManager {
   /** A cancelled round cannot authorize new work while its process is still stopping. */
   activeTurnId(threadId: string): string | null {
     const run = this.running.get(threadId);
-    return run && !run.cancelRequested ? run.turnId : null;
+    return run && !run.stopRequests ? run.turnId : null;
   }
 
   /**
@@ -4023,6 +4023,11 @@ export class ThreadManager {
         droppedHandoffs++;
       }
     }
+    // Once authorized, withdraw every delegation before stopping the active
+    // worker. A failed stop can only return local drafts to the composer.
+    const drafts = waiting.filter(item => !item.handoff);
+    for (const item of waiting) item.handoff?.onDiscard();
+    droppedHandoffs += waiting.length - drafts.length;
     // Transfer ownership to Stop before publishing an empty queue. A native
     // host may have settled while Workbench is still collecting usage.
     const stopped = this.stopTurn(threadId, !opts.keepQueue && (this.running.has(threadId) || waiting.length > 0));
@@ -4032,16 +4037,11 @@ export class ThreadManager {
     } catch (error) {
       // The caller cannot receive a draft from a failed request. Restore
       // unacknowledged messages for manual recovery, never withdrawn signals.
-      for (const item of [...waiting].reverse()) {
+      for (const item of [...drafts].reverse()) {
         if (!item[subscribedSignal] && !item.routerSignalKeys?.length) this.restoreQueueError(threadId, item, error);
       }
       throw error;
     }
-    // The composer and channel adapters can echo returned drafts. A delegated
-    // message belongs to the task ledger, including its mentions.
-    const drafts = waiting.filter(item => !item.handoff);
-    for (const item of waiting) item.handoff?.onDiscard();
-    droppedHandoffs += waiting.length - drafts.length;
     const mentions = drafts.flatMap(q => q.mentions ?? []);
     const dropped = drafts.map(q => q.displayText ?? q.text).filter(Boolean);
     return { dropped, ...(mentions.length ? { mentions } : {}), ...(droppedHandoffs ? { droppedHandoffs } : {}) };
@@ -4049,17 +4049,23 @@ export class ThreadManager {
 
   private async stopTurn(threadId: string, stopContinuation = false): Promise<void> {
     const run = this.running.get(threadId);
-    if (run) run.cancelRequested = true;
+    if (run) run.stopRequests++;
     this.inputs.cancel(threadId, undefined, true);
     this.cancelApprovals(threadId);
     const session = this.sessions.get(threadId);
-    if (session) await session.cancel({ stopContinuation });
+    try {
+      if (session) await session.cancel({ stopContinuation });
+    } catch (error) {
+      // A refused stop must not suppress further input on the same live turn.
+      if (run) run.stopRequests--;
+      throw error;
+    }
   }
 
   private approvalTurnIsCurrent(threadId: string, turnId: string): boolean {
     const run = this.running.get(threadId);
     const native = [...(this.nativeTurns.get(threadId)?.values() ?? [])].includes(turnId);
-    return this.approvalTurns.get(turnId) === threadId && !run?.cancelRequested && (run?.turnId === turnId || native);
+    return this.approvalTurns.get(turnId) === threadId && !run?.stopRequests && (run?.turnId === turnId || native);
   }
 
   /**
@@ -4210,7 +4216,7 @@ export class ThreadManager {
       const session = await this.ensureSession(thread);
       hooks.emit({ type: 'turn.phase', data: { phase: 'session_ready' } });
       while (this.nativeTurns.get(thread.id)?.size) await this.nextNativeIdle(thread.id);
-      if (this.running.get(thread.id)?.cancelRequested || this.closing) {
+      if (this.running.get(thread.id)?.stopRequests || this.closing) {
         // Cancelled while the agent was starting: never send the prompt.
         unread = false;
         this.emitThreadEvent(thread.id, turnId, 'turn.done', { stopReason: 'cancelled' });
@@ -4274,7 +4280,7 @@ export class ThreadManager {
       this.clearModelQueue(thread.id, turnId);
       const nativeTurn = this.nativeTurns.get(thread.id)?.values().next().value;
       if (nativeTurn && !this.running.has(thread.id)) {
-        this.running.set(thread.id, { turnId: nativeTurn, cancelRequested: false, since: new Date().toISOString() });
+        this.running.set(thread.id, { turnId: nativeTurn, stopRequests: 0, since: new Date().toISOString() });
         finalStatus = 'running';
       }
       // A model/effort/speed change arrived while this turn ran: now that nothing runs in the
@@ -4613,7 +4619,7 @@ export class ThreadManager {
         this.nativeTurns.set(thread.id, turns);
         // The native engine serializes turns. Keep its work visible and block queued prompts.
         if (!this.running.has(thread.id)) this.running.set(thread.id, {
-          turnId, cancelRequested: false, since: new Date().toISOString(),
+          turnId, stopRequests: 0, since: new Date().toISOString(),
         });
         this.store.updateThread(thread.id, { status: 'running', hubTurnAt: new Date().toISOString() }, { touch: true });
         this.emitThreadEvent(thread.id, turnId, 'turn.started', { text: '', source: opts?.background ? 'background' : 'voice', nativeTurnId: nativeId });
@@ -4642,7 +4648,7 @@ export class ThreadManager {
             ? { unread: true }
             : {};
           if (nextNativeTurn) {
-            this.running.set(thread.id, { turnId: nextNativeTurn, cancelRequested: false, since: new Date().toISOString() });
+            this.running.set(thread.id, { turnId: nextNativeTurn, stopRequests: 0, since: new Date().toISOString() });
             this.store.updateThread(thread.id, { status: 'running', ...unreadPatch }, { touch: true });
             this.emitThreadEvent(thread.id, null, 'thread.updated', {});
             void this.refreshGoal(thread.id);
@@ -4804,7 +4810,7 @@ export class ThreadManager {
           this.emitThreadEvent(threadId, null, 'thread.updated', {});
         }
       },
-      requestInput: req => this.running.get(threadId)?.cancelRequested
+      requestInput: req => this.running.get(threadId)?.stopRequests
         ? Promise.resolve({ cancelled: true }) : this.inputs.request(threadId, turnId, req),
       cancelInput: id => this.inputs.cancel(threadId, id, true),
       requestApproval: (req: ApprovalRequest) => {
