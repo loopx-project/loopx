@@ -1,3 +1,4 @@
+import { errorHttpStatus } from '../errors.js';
 import type { JsonRpcPeer } from './jsonrpc.js';
 import type { VoiceContext } from '../voice-sessions.js';
 
@@ -153,8 +154,9 @@ export function classifyRealtimeError(error: unknown): RealtimeFailure {
   if (/text realtime output modality requires realtime v2/i.test(text)) return 'text_requires_v2';
   if (/requires.*webrtc|webrtc.*required/i.test(text)) return 'webrtc_required';
   if (/not supported|unsupported|method not found/i.test(text)) return 'unsupported';
-  if (/401|unauthorized|authentication|not authenticated/i.test(text)) return 'authentication_failed';
-  if (/403|forbidden|not entitled|access denied/i.test(text)) return 'access_denied';
+  const status = errorHttpStatus(text, (error as { status?: unknown } | null)?.status);
+  if (status === 401 || /unauthorized|authentication|not authenticated/i.test(text)) return 'authentication_failed';
+  if (status === 403 || /forbidden|not entitled|access denied/i.test(text)) return 'access_denied';
   if (/timeout|timed out/i.test(text)) return 'timeout';
   return 'native_error';
 }

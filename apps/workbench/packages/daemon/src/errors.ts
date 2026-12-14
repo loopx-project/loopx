@@ -1,3 +1,5 @@
+import { STATUS_CODES } from 'node:http';
+
 /** An error that maps to an HTTP status. Thrown anywhere below the HTTP layer. */
 export class HttpError extends Error {
   constructor(
@@ -8,4 +10,17 @@ export class HttpError extends Error {
   ) {
     super(message);
   }
+}
+
+/** Prefer a transport status. In prose, require a status position, never a duration or request ID. */
+export function errorHttpStatus(message: string, status?: unknown): number | undefined {
+  const explicit = String(status ?? '').trim();
+  if (/^[45]\d{2}$/.test(explicit)) return Number(explicit);
+  const match = /(?:^\s*|\b(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|error|response|returned)(?:\s*[:=]\s*|\s+))([45]\d{2})\b(?!\.\d|\s*(?:ms|milliseconds?|seconds?|s|bytes?)\b)/i.exec(message);
+  if (match) return Number(match[1]);
+  // A parenthesized number alone may be an ID. Require the HTTP reason phrase.
+  for (const [, code, reason] of message.matchAll(/\(\s*([45]\d{2})\s+([^()]+)\)/g)) {
+    if (STATUS_CODES[code!]?.toLowerCase() === reason!.trim().toLowerCase()) return Number(code);
+  }
+  return undefined;
 }
