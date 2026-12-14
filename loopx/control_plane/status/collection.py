@@ -33,7 +33,7 @@ from ..projection_envelope_facts import seal_projection_envelope, source_fact
 from ..quota.blocked_retry import overlay_status_turn_retries
 from ..runtime.time import now_utc_iso, parse_timestamp, utc_isoformat
 from ..todos.todo_index import MAX_TODO_INDEX_ROLLOUT_EVENTS_PER_GOAL
-from ..work_items.replan_context_codec import BlockedReviewHistory, ReplanRunHistory
+from ..work_items.replan_context_codec import ReplanRunHistory, ScopedReplanIndex
 
 
 StatusCallback = Callable[..., Any]
@@ -134,14 +134,14 @@ def collect_status(
     )
     global_registry_read_at = now_utc_iso()
     include_runtime_goals = bool(global_registry.get("current_registry_is_global"))
-    blocked_review_history: BlockedReviewHistory | None = None
+    scoped_index: ScopedReplanIndex | None = None
 
     def observe_goal_index(
         current_goal_id: str, path: Path, revision: RunIndexSourceRevision, snapshot: RunIndexSnapshot,
     ) -> None:
-        nonlocal blocked_review_history
+        nonlocal scoped_index
         if current_goal_id == goal_filter and agent_lane_id:
-            blocked_review_history = BlockedReviewHistory.from_index(
+            scoped_index = ScopedReplanIndex.from_index(
                 current_goal_id, agent_lane_id, path, revision, snapshot,
             )
 
@@ -230,9 +230,9 @@ def collect_status(
         ),
         events_for_goal=rollout_events.events_for_goal,
     )
-    if blocked_review_history is not None:
+    if scoped_index is not None:
         runtime_summaries["run_history"] = ReplanRunHistory(
-            runtime_summaries["run_history"], blocked_review_history,
+            runtime_summaries["run_history"], scoped_index,
         )
     promotion_gate = (
         context.build_promotion_gate(
@@ -464,7 +464,8 @@ def _status_coverage(
         and (goal.get("registry_member") is True or (goal_filter is not None and goal.get("index_exists") is True))
     }
     missing = sorted(expected_ids - projected)
-    items = queue.get("items") if isinstance(queue.get("items"), list) else []
+    items = queue.get("items")
+    shown = len(items) if isinstance(items, list) else 0
     item_count = queue.get("item_count")
     return {
         "scope": scope,
@@ -475,6 +476,6 @@ def _status_coverage(
             if missing
             else []
         ),
-        "shown_count": len(items),
-        "available_count": item_count if isinstance(item_count, int) and item_count >= 0 else len(items),
+        "shown_count": shown,
+        "available_count": item_count if isinstance(item_count, int) and item_count >= 0 else shown,
     }

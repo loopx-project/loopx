@@ -355,3 +355,73 @@ def test_status_ledger_uses_monitor_observation_facts(
     for window in ("24h", "7d"):
         assert goal[f"by_class_{window}"] == expected
         assert ledger["totals"][f"by_class_{window}"] == expected
+
+
+def test_replan_reads_one_live_index_and_keeps_original_evidence_positions(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from loopx.control_plane.work_items import replan_history_codec
+    from loopx.control_plane.work_items.replan_context_codec import project_replan_context
+
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
+
+    registry, root = _write_fixture(tmp_path)
+    goal = REGISTERED_GOAL_ID
+    initialize_canonical_source_fixture(root, goal, state_path=registry.parent.parent / f"{goal}.md")
+    path = root / "goals" / goal / "runs" / "index.jsonl"
+    rows = [
+        {"generated_at": f"2026-09-17T00:00:0{i}Z", "agent_id": agent,
+         "classification": "bounded_probe", "health_check": f"probe {i}"}
+        for i, agent in enumerate(("agent-a", "agent-b", "agent-b", "agent-a"))
+    ]
+    # A duplicate overlay updates position 3 in place, not at the end.
+    _write_run_index(root, goal, [*rows, {**rows[-1], "health_check": "updated", "agent_vision": None}])
+    load = history_module.load_index_snapshot
+    reads, positions = [], []
+    project = replan_history_codec.project_replan_request
+
+    def count_reads(index, **kwargs):
+        reads.append(index)
+        return load(index, **kwargs)
+
+    def observe(request, **kwargs):
+        positions.append([row["_source_facts"]["history_position"] for row in request["rows"]
+                          if "_source_facts" in row])
+        return project(request, **kwargs)
+
+    def context(payload, agent="agent-a", **kwargs):
+        return project_replan_context(
+            goal_id=goal, agent_id=agent, runs=(), source_status=payload, **kwargs,
+        )
+
+    monkeypatch.setattr(history_module, "load_index_snapshot", count_reads)
+    status = collect_status(
+        registry_path=registry, runtime_root_override=str(root), limit=1, goal_id=goal,
+        agent_lane_id="agent-a", include_presentation_projections=False,
+    )
+    assert reads == [path]
+    monkeypatch.setattr(replan_history_codec, "project_replan_request", observe)
+    current = context(status)
+    assert current == context(deepcopy(status))
+    bad = deepcopy(status)
+    bad["run_history"]["ok"] = False
+    with pytest.raises(ValueError, match="history source failed"):
+        context(bad)
+    assert current["evidence_count"] == 2 and positions == [[3], [3]]
+    assert "probe 1" not in json.dumps(current)
+    assert reads == [path]
+
+    # JSON callers can't inherit the in-process read. Both paths must agree.
+    plain = json.loads(json.dumps(status))
+    assert current == context(plain)
+    assert context(status, "agent-b")["evidence_count"] == 2
+    assert reads == [path] * 3
+    old_ref = current["evidence"][0]["evidence_ref"]
+    with path.open("a") as stream:
+        stream.write(json.dumps({**rows[0], "generated_at": "2026-09-17T00:01:00Z"}) + "\n")
+    assert context(status)["evidence_count"] == 3
+    assert reads == [path] * 4
+    path.write_text("")
+    with pytest.raises(ValueError, match="unavailable"):
+        context(status, evidence_ref=old_ref)
+    assert reads == [path] * 5
