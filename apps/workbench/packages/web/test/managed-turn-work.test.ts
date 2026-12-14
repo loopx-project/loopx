@@ -234,6 +234,13 @@ test('a long replay keeps a bounded live preview separate from progressively ren
   assert.match(text(), /Last batch.*Check 390/);
   assert.doesNotMatch(text(), /继续加载/);
   assert.equal(reads, 1);
+
+  await act(async () => ui.update(stored('review', 'second')));
+  assert.equal(reads, 1);
+  await press(ui.root.findByType('button'));
+  assert.equal(reads, 2);
+  assert.match(text(), /391 步.*已运行 80 条命令.*继续加载/);
+  assert.doesNotMatch(text(), /Next batch|Last batch/);
 });
 
 test('failure and active rows stay visible in order between adjacent command summaries', async t => {

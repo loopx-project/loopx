@@ -1899,6 +1899,18 @@ test('a live steward answer follows the tail without pulling a reader out of an 
   });
   const scroller = { scrollTop: 0, scrollHeight: 3200, clientHeight: 500 };
   const anchor = { scrollIntoView() { scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight; } };
+  const replay = {};
+  const observer = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
+  let resize: (() => void) | undefined;
+  Object.assign(globalThis, { ResizeObserver: class {
+    constructor(private notify: () => void) {}
+    observe(node: unknown) { if (node === replay) resize = this.notify; }
+    disconnect() { if (resize === this.notify) resize = undefined; }
+  } });
+  t.after(() => {
+    if (observer) Object.defineProperty(globalThis, 'ResizeObserver', observer);
+    else Reflect.deleteProperty(globalThis, 'ResizeObserver');
+  });
   let stream!: ReadableStreamDefaultController<Uint8Array>;
   const frame = (kind: string, payload = {}) => `event: ${kind}\ndata: ${JSON.stringify({ payload })}\n\n`;
   t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
@@ -1909,15 +1921,20 @@ test('a live steward answer follows the tail without pulling a reader out of an 
       messages: [{ role: 'agent', turn_id: 'past', message_id: 'past-answer', text: 'Previous answer' }],
     });
     if (path.endsWith('/live/events')) return new Response(new ReadableStream({ start(c) { stream = c; } }));
-    if (path.endsWith('/past/events')) return new Response(frame('agent.phase', {
-      step: { id: 'earlier', kind: 'command', state: 'completed', title: 'Earlier work' },
-    }) + frame('turn.completed'));
+    if (path.endsWith('/past/events')) {
+      await tick();
+      scroller.scrollHeight += 1200; // The loaded disclosure grows without a scroll event.
+      return new Response(frame('agent.phase', {
+        step: { id: 'earlier', kind: 'command', state: 'completed', title: 'Earlier work' },
+      }) + frame('turn.completed'));
+    }
     throw new Error('Unexpected request');
   });
   let ui!: ReactTestRenderer;
   await act(async () => {
     ui = create(createElement(StewardPage, { token: 'fixture', failure: null }), {
-      createNodeMock: element => element.props.className === 'steward-messages' ? scroller : anchor,
+      createNodeMock: element => element.props.className === 'steward-messages' ? scroller
+        : element.props.className === 'work-body core-work-timeline' ? replay : anchor,
     });
     await tick();
   });
@@ -1929,12 +1946,25 @@ test('a live steward answer follows the tail without pulling a reader out of an 
   });
   assert.equal(scroller.scrollTop, 2700);
   const toggle = () => ui.root.findByProps({ 'data-stored-turn-work': 'past' });
-  await act(async () => { toggle().props.onClick(); await tick(); });
-  scroller.scrollTop = 200;
-  await add('Fresh activity');
+  await act(async () => { toggle().props.onClick(); await tick(); await tick(); });
   assert.equal(toggle().props['aria-expanded'], true);
+  assert.equal(scroller.scrollHeight, 4400);
+  await add('Fresh activity');
+  assert.equal(scroller.scrollTop, 2700, 'async history growth detached the reader from the old bottom');
+  scroller.scrollTop = 2860;
+  await add(' while reading');
+  assert.equal(scroller.scrollTop, 2860);
+  scroller.scrollTop = 200;
+  await add(' above the last turn');
   assert.equal(scroller.scrollTop, 200);
   scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
   await add(' still following');
-  assert.equal(scroller.scrollTop, 2900);
+  assert.equal(scroller.scrollTop, 4300);
+  scroller.scrollHeight += 500;
+  assert.ok(resize);
+  resize(); // An inner action group expands independently of the response.
+  await add(' after expansion');
+  assert.equal(scroller.scrollTop, 4300);
+  await act(async () => { toggle().props.onClick(); });
+  assert.equal(resize, undefined);
 });

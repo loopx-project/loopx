@@ -594,22 +594,28 @@ export function StewardConversation({
     const delta = container.scrollHeight - restore.scrollHeight;
     if (delta > 0) container.scrollTop = restore.scrollTop + delta;
   }, [messages?.length]);
+  // A stored turn can expand independently of the live answer. Its old bottom
+  // is no longer a signal to follow the next delta, even without a scroll event.
+  const recordScrollEnd = React.useCallback(() => {
+    const container = messagesRef.current;
+    if (!container) return 0;
+    const top = Math.max(0, container.scrollHeight - container.clientHeight);
+    previousEnd.current = { sessionId, top };
+    return top;
+  }, [sessionId]);
   useEffect(() => {
     measureComposerClearance();
     const container = messagesRef.current;
     if (!container) return;
-    // Compare with the end *before* this delta grew the answer. A reader of an
-    // older turn resumes following by scrolling back to the bottom.
     const prior = previousEnd.current;
-    const top = Math.max(0, container.scrollHeight - container.clientHeight);
-    previousEnd.current = { sessionId, top };
+    const top = recordScrollEnd();
     if (suppressNextBottomScrollRef.current) {
       suppressNextBottomScrollRef.current = false;
       return;
     }
     if (prior?.sessionId === sessionId && container.scrollTop < Math.min(prior.top, top) - 4) return;
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
-  }, [sessionId, messages?.length, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount]);
+  }, [sessionId, messages?.length, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount, recordScrollEnd]);
   useEffect(() => {
     measureComposerClearance();
   }, [collapsed, notes.length, draft]);
@@ -1171,7 +1177,7 @@ export function StewardConversation({
   const hasInlineCards = streamCards.length > 0 || retainedEscalationReceipts.length > 0;
   const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
   const groupedMessages = messages ? groupStewardMessages(messages) : null;
-  const processFor = storedTurnWork(messages, token, sessionId, turn?.turnId);
+  const processFor = storedTurnWork(messages, token, sessionId, turn?.turnId, recordScrollEnd);
   const handleEntityOpen = (target: EntityTarget) => {
     if (onOpenEntity) {
       onOpenEntity(target);
@@ -1219,7 +1225,7 @@ export function StewardConversation({
         ))}
       </div>}
     </div> : null}
-    <div className="steward-messages" ref={messagesRef} data-note-target={noteTargetKey} hidden={empty} {...gestures}>
+    <div className="steward-messages" ref={messagesRef} data-note-target={noteTargetKey} hidden={empty} {...gestures} onScroll={recordScrollEnd}>
       {groupedMessages !== null && historyPage?.prevCursor ? (
         <div className="steward-history-more">
           <button
