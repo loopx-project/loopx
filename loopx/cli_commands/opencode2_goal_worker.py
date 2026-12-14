@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import socketserver
@@ -29,6 +30,7 @@ from ..control_plane.runtime.private_permissions import (
     require_private_path,
 )
 from ..hosts.opencode2 import worker_source
+from ..paths import validate_goal_id_path_segment
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -202,6 +204,50 @@ class _GoalQuotaLoopbackHandler(socketserver.StreamRequestHandler):
             agent_id = parsed.get("agent_id")
             registry_path = parsed.get("registry_path")
             raw_caps = parsed.get("available_capabilities")
+            if directory is not None and (not isinstance(directory, str) or not directory.strip()):
+                self._write_frame(
+                    {
+                        "ok": False,
+                        "request_id": request_id,
+                        "error": {
+                            "code": "invalid_request",
+                            "message": "quota bridge request directory must be a non-blank string",
+                        },
+                    }
+                )
+                if parsed.get("keep_alive") is not True:
+                    return
+                continue
+            if registry_path is not None and (
+                not isinstance(registry_path, str) or not registry_path.strip()
+            ):
+                self._write_frame(
+                    {
+                        "ok": False,
+                        "request_id": request_id,
+                        "error": {
+                            "code": "invalid_request",
+                            "message": "quota bridge request registry_path must be a non-blank string",
+                        },
+                    }
+                )
+                if parsed.get("keep_alive") is not True:
+                    return
+                continue
+            if agent_id is not None and (not isinstance(agent_id, str) or not agent_id.strip()):
+                self._write_frame(
+                    {
+                        "ok": False,
+                        "request_id": request_id,
+                        "error": {
+                            "code": "invalid_request",
+                            "message": "quota bridge request agent_id must be a non-blank string",
+                        },
+                    }
+                )
+                if parsed.get("keep_alive") is not True:
+                    return
+                continue
             capabilities = (
                 [cap for cap in raw_caps if isinstance(cap, str) and cap.strip()]
                 if isinstance(raw_caps, list)
@@ -210,13 +256,9 @@ class _GoalQuotaLoopbackHandler(socketserver.StreamRequestHandler):
             try:
                 decision = self.server.evaluator(
                     goal_id=goal_id,
-                    directory=directory if isinstance(directory, str) and directory.strip() else None,
-                    agent_id=agent_id if isinstance(agent_id, str) and agent_id.strip() else None,
-                    registry_path=(
-                        registry_path
-                        if isinstance(registry_path, str) and registry_path.strip()
-                        else None
-                    ),
+                    directory=directory,
+                    agent_id=agent_id.strip() if isinstance(agent_id, str) else None,
+                    registry_path=registry_path,
                     available_capabilities=capabilities,
                 )
             except Exception as exc:  # noqa: BLE001 - isolate evaluator error to wire reply
@@ -428,20 +470,203 @@ def _oar_goal_worker_script() -> Path:
     return Path(__file__).resolve().parents[1] / "control_plane" / "oar" / "goal_worker.ts"
 
 
+def _expand_non_blank_path(raw: object, flag: str) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{flag} must not be blank.")
+    if "\x00" in raw:
+        raise ValueError(f"{flag} must not contain NUL bytes.")
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} home directory could not be expanded.") from exc
+
+
+def _validate_existing_directory_flag(raw: object, flag: str) -> str:
+    path = _expand_non_blank_path(raw, flag)
+    try:
+        if path.is_symlink() and not path.exists():
+            raise ValueError(
+                f"{flag} must be an existing directory, not a broken symbolic link."
+            )
+        if not path.exists():
+            raise ValueError(f"{flag} must be an existing directory.")
+        if not path.is_dir():
+            raise ValueError(f"{flag} must be an existing directory, not a file.")
+    except OSError as exc:
+        raise ValueError(f"{flag} is not an accessible directory.") from exc
+    return str(path)
+
+
+def _validate_parent_directories(path: Path, flag: str) -> None:
+    for parent in path.parents:
+        if parent.is_symlink() and not parent.is_dir():
+            raise ValueError(
+                f"{flag} parent path must be a directory, not a broken or non-directory symbolic link."
+            )
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"{flag} parent path must be a directory, not a file.")
+
+
+def _validate_directory_target_flag(raw: object, flag: str) -> str:
+    path = _expand_non_blank_path(raw, flag)
+    try:
+        if path.is_symlink() and not path.is_dir():
+            raise ValueError(
+                f"{flag} must be a directory path, not a broken or non-directory symbolic link."
+            )
+        if path.exists() and not path.is_dir():
+            raise ValueError(f"{flag} must be a directory path, not a file.")
+        _validate_parent_directories(path, flag)
+    except OSError as exc:
+        raise ValueError(f"{flag} is not a valid directory path.") from exc
+    return str(path)
+
+
+def _validate_file_target_flag(raw: object, flag: str) -> str:
+    path = _expand_non_blank_path(raw, flag)
+    try:
+        if path.is_symlink() and not path.exists():
+            raise ValueError(f"{flag} must be a file path, not a broken symbolic link.")
+        if path.is_dir():
+            raise ValueError(f"{flag} must be a file path, not a directory.")
+        _validate_parent_directories(path, flag)
+    except OSError as exc:
+        raise ValueError(f"{flag} is not a valid file path.") from exc
+    return str(path)
+
+
+def _validate_optional_text_flag(
+    raw: object, flag: str, *, preserve_whitespace: bool = False
+) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{flag} must not be blank.")
+    if "\x00" in raw:
+        raise ValueError(f"{flag} must not contain NUL bytes.")
+    return raw if preserve_whitespace else raw.strip()
+
+
+def _validate_worker_args(args: argparse.Namespace) -> dict[str, object]:
+    raw_engine = getattr(args, "engine", "api")
+    engine = "api" if raw_engine is None else str(raw_engine).strip().lower()
+    if engine not in {"api", "oar"}:
+        raise ValueError("--engine must be 'api' or 'oar'.")
+
+    discard_uncertain = bool(getattr(args, "discard_uncertain_dispatch", False))
+    raw_runtime = getattr(args, "runtime", None)
+    raw_model = getattr(args, "model", None)
+    raw_reasoning_effort = getattr(args, "reasoning_effort", None)
+    if engine != "oar":
+        if discard_uncertain:
+            raise ValueError("--discard-uncertain-dispatch is only supported with --engine oar.")
+        if raw_runtime is not None:
+            raise ValueError("--runtime is only supported with --engine oar.")
+        if raw_model is not None:
+            raise ValueError("--model is only supported with --engine oar.")
+        if raw_reasoning_effort is not None:
+            raise ValueError("--reasoning-effort is only supported with --engine oar.")
+
+    raw_goal_id = getattr(args, "goal_id", "")
+    if isinstance(raw_goal_id, str) and "\x00" in raw_goal_id:
+        raise ValueError("--goal-id must not contain NUL bytes.")
+    goal_id = validate_goal_id_path_segment(str(raw_goal_id or ""))
+    directory = _validate_existing_directory_flag(getattr(args, "directory", None), "--directory")
+    raw_registry = getattr(args, "registry", None)
+    registry = (
+        _validate_file_target_flag(raw_registry, "--registry")
+        if raw_registry is not None
+        else None
+    )
+    raw_state_dir = getattr(args, "state_dir", None)
+    state_dir = (
+        _validate_directory_target_flag(raw_state_dir, "--state-dir")
+        if raw_state_dir is not None
+        else None
+    )
+    agent_id = _validate_optional_text_flag(getattr(args, "agent_id", None), "--agent-id")
+    session_id = _validate_optional_text_flag(getattr(args, "session_id", None), "--session-id")
+    task_body = _validate_optional_text_flag(
+        getattr(args, "task_body", None), "--task-body", preserve_whitespace=True
+    )
+    runtime = _validate_optional_text_flag(raw_runtime, "--runtime")
+    model = _validate_optional_text_flag(raw_model, "--model")
+    reasoning_effort = _validate_optional_text_flag(raw_reasoning_effort, "--reasoning-effort")
+
+    raw_capabilities = getattr(args, "capability", None) or []
+    capabilities: list[str] = []
+    for raw_cap in raw_capabilities:
+        validated_cap = _validate_optional_text_flag(raw_cap, "--capability")
+        assert validated_cap is not None
+        capabilities.append(validated_cap)
+
+    max_turns = getattr(args, "max_turns", None)
+    if max_turns is not None and (
+        isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1
+    ):
+        raise ValueError("--max-turns must be a positive integer.")
+
+    max_duration_minutes = getattr(args, "max_duration_minutes", None)
+    if max_duration_minutes is not None and (
+        isinstance(max_duration_minutes, bool)
+        or not isinstance(max_duration_minutes, (int, float))
+        or not math.isfinite(max_duration_minutes)
+        or max_duration_minutes <= 0
+    ):
+        raise ValueError("--max-duration-minutes must be a positive number.")
+
+    return {
+        "engine": engine,
+        "discard_uncertain": discard_uncertain,
+        "goal_id": goal_id,
+        "directory": directory,
+        "registry": registry,
+        "state_dir": state_dir,
+        "agent_id": agent_id,
+        "session_id": session_id,
+        "task_body": task_body,
+        "runtime": runtime,
+        "model": model,
+        "reasoning_effort": reasoning_effort,
+        "capabilities": capabilities,
+        "max_turns": max_turns,
+        "max_duration_minutes": max_duration_minutes,
+        "force_resume": bool(getattr(args, "force_resume", False)),
+    }
+
+
 def handle_opencode2_goal_worker_command(
     args: argparse.Namespace, print_payload: PrintPayload
 ) -> int:
-    engine = str(getattr(args, "engine", "api") or "api").strip().lower()
-    discard_uncertain = bool(getattr(args, "discard_uncertain_dispatch", False))
-    if discard_uncertain and engine != "oar":
+    try:
+        validated = _validate_worker_args(args)
+    except ValueError as exc:
         payload: dict[str, object] = {
             "ok": False,
             "schema_version": "loopx_opencode2_worker_error_v0",
             "error_kind": "invalid_argument",
-            "reason": "--discard-uncertain-dispatch is only supported with --engine oar.",
+            "reason": str(exc),
         }
         print_payload(payload, args.format, _render_worker_markdown)
         return 1
+
+    engine = str(validated["engine"])
+    discard_uncertain = bool(validated["discard_uncertain"])
+    goal_id = str(validated["goal_id"])
+    directory = str(validated["directory"])
+    registry = validated["registry"]
+    state_dir = validated["state_dir"]
+    agent_id = validated["agent_id"]
+    session_id = validated["session_id"]
+    task_body = validated["task_body"]
+    runtime = validated["runtime"]
+    model = validated["model"]
+    reasoning_effort = validated["reasoning_effort"]
+    capabilities = validated["capabilities"]
+    max_turns = validated["max_turns"]
+    max_duration_minutes = validated["max_duration_minutes"]
+    force_resume = bool(validated["force_resume"])
+
     if engine == "oar" or os.environ.get(NODE_BIN_ENV_VAR, "").strip(" \t"):
         probe = probe_node()
         node_executable = probe.executable
@@ -469,18 +694,16 @@ def handle_opencode2_goal_worker_command(
             *node_typescript_flags(),
             str(_oar_goal_worker_script()),
             "--goal-id",
-            args.goal_id,
+            goal_id,
             "--directory",
-            args.directory,
+            directory,
         ]
-        if runtime := getattr(args, "runtime", None):
+        if isinstance(runtime, str):
             node_args += ["--runtime", runtime]
-        model = getattr(args, "model", None)
-        if model:
-            node_args += ["--model", str(model)]
-        reasoning_effort = getattr(args, "reasoning_effort", None)
-        if reasoning_effort:
-            node_args += ["--reasoning-effort", str(reasoning_effort)]
+        if isinstance(model, str):
+            node_args += ["--model", model]
+        if isinstance(reasoning_effort, str):
+            node_args += ["--reasoning-effort", reasoning_effort]
         if discard_uncertain:
             node_args.append("--discard-uncertain-dispatch")
     else:
@@ -489,28 +712,29 @@ def handle_opencode2_goal_worker_command(
             node_executable,
             str(worker_path),
             "--goal-id",
-            args.goal_id,
+            goal_id,
             "--directory",
-            args.directory,
+            directory,
         ]
-    if args.agent_id:
-        node_args += ["--agent-id", args.agent_id]
-    if args.registry:
-        node_args += ["--registry", args.registry]
-    for capability in args.capability or []:
-        node_args += ["--capability", capability]
-    if args.session_id:
-        node_args += ["--session-id", args.session_id]
-    if args.task_body:
-        node_args += ["--task-body", args.task_body]
-    if args.max_turns is not None:
-        node_args += ["--max-turns", str(args.max_turns)]
-    if args.max_duration_minutes is not None:
-        node_args += ["--max-duration-minutes", str(args.max_duration_minutes)]
-    if args.force_resume:
+    if isinstance(agent_id, str):
+        node_args += ["--agent-id", agent_id]
+    if isinstance(registry, str):
+        node_args += ["--registry", registry]
+    if isinstance(capabilities, list):
+        for capability in capabilities:
+            node_args += ["--capability", str(capability)]
+    if isinstance(session_id, str):
+        node_args += ["--session-id", session_id]
+    if isinstance(task_body, str):
+        node_args += ["--task-body", task_body]
+    if max_turns is not None:
+        node_args += ["--max-turns", str(max_turns)]
+    if max_duration_minutes is not None:
+        node_args += ["--max-duration-minutes", str(max_duration_minutes)]
+    if force_resume:
         node_args.append("--force-resume")
-    if args.state_dir:
-        node_args += ["--state-dir", args.state_dir]
+    if isinstance(state_dir, str):
+        node_args += ["--state-dir", state_dir]
 
     from ..extensions.process_runtime import no_console_creationflags
 
@@ -519,7 +743,7 @@ def handle_opencode2_goal_worker_command(
     # goal_worker.ts never spawns a cold Python CLI subprocess per cycle.
     use_quota_bridge = engine == "oar" and not os.environ.get("LOOPX_BIN", "").strip()
     bridge_context = (
-        _GoalQuotaLoopbackBridge(expected_goal_id=args.goal_id)
+        _GoalQuotaLoopbackBridge(expected_goal_id=goal_id)
         if use_quota_bridge
         else nullcontext(None)
     )
@@ -629,6 +853,10 @@ def _render_worker_markdown(payload: dict[str, object]) -> str:
         f"- exit_code: `{payload.get('exit_code')}`",
         f"- outcome: `{kind}`",
     ]
+    if payload.get("error_kind"):
+        lines.append(f"- error_kind: `{payload['error_kind']}`")
+    if payload.get("reason"):
+        lines.append(f"- reason: {payload['reason']}")
     if payload.get("worker_log_tail"):
         lines += ["", "## Worker log tail", "```", str(payload["worker_log_tail"]), "```"]
     return "\n".join(lines)

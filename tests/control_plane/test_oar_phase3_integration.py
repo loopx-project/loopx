@@ -154,6 +154,7 @@ def test_oar_codex_cli_host_observes_sanitized_native_child_receipts(tmp_path: P
 
 
 def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     parser = argparse.ArgumentParser()
@@ -226,7 +227,7 @@ def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
         format="json",
         registry=None,
         goal_id="g1",
-        directory="/tmp",
+        directory=str(tmp_path),
         agent_id=None,
         capability=[],
         session_id=None,

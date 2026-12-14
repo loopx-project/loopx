@@ -383,6 +383,8 @@ def _dispatch_parsed_cli(args: argparse.Namespace, raw_argv: list[str]) -> int:
     guard_result = enforce_native_controller_guard(args)
     if guard_result is not None:
         return guard_result
+    if args.command == "opencode2-goal-worker":
+        return handle_opencode2_goal_worker_command(args, print_payload)
     registry_path, registry_was_configured = resolve_cli_registry(args, raw_argv)
 
     common_command_result = dispatch_common_command(
@@ -418,9 +420,6 @@ def _dispatch_parsed_cli(args: argparse.Namespace, raw_argv: list[str]) -> int:
 
     if args.command == "zcode-goal":
         return handle_zcode_goal_command(args, registry_path=registry_path, print_payload=print_payload, output_format=output_format)
-
-    if args.command == "opencode2-goal-worker":
-        return handle_opencode2_goal_worker_command(args, print_payload)
 
     worker_bridge_result = handle_worker_bridge_command(
         args,

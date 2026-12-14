@@ -62,7 +62,7 @@ def _worker_args(**overrides: object) -> argparse.Namespace:
         "format": "json",
         "registry": None,
         "goal_id": "goal-cli-guard",
-        "directory": "/tmp",
+        "directory": tempfile.gettempdir(),
         "agent_id": None,
         "capability": [],
         "session_id": None,
