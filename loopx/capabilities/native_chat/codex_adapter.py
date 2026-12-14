@@ -29,6 +29,7 @@ from ...chat_agent import (
 )
 from ...chat.codex_goal import CodexGoalDriver
 from .managed_subscription import ModelSubscription
+from ...control_plane.agents.capability_probe import host_network_sandbox_disabled
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
 from ...hosts.codex_capabilities import (
     CODEX_APP_SERVER_HOST_CAPABILITIES as CODEX_APP_SERVER_HOST_CAPABILITIES,
@@ -44,6 +45,57 @@ JsonMap = Mapping[str, object]
 EventSink = Callable[[str, JsonDict], None]
 CommitGuard = Callable[[], AbstractContextManager[object]]
 TurnGuard = Callable[[], AbstractContextManager[None]]
+
+
+def _native_task_network_disabled(session: CodexChatAgentSession) -> bool:
+    if session.uses_oar_backend or host_network_sandbox_disabled():
+        return True
+    result = session._request(
+        "config/read", {"cwd": str(session.work_dir.resolve()), "includeLayers": False},
+    )
+    return _config_disables_task_network(result)
+
+
+def _config_disables_task_network(result: JsonMap) -> bool:
+    config = result.get("config")
+    if not isinstance(config, dict) or config.get("sandbox_mode") not in (None, "workspace-write", "danger-full-access"):
+        return True
+    # A named profile can restrict domains or local binding even when its
+    # network is enabled. A legacy Turn's boolean cannot enforce those rules.
+    if config.get("default_permissions") is not None:
+        return True
+    workspace = config.get("sandbox_workspace_write")
+    if workspace is None:
+        return False
+    if not isinstance(workspace, dict):
+        return True
+    access = workspace.get("network_access")
+    if access is True:
+        return False
+    # Codex also serializes false when only a sibling field is set.
+    # Require per-field provenance before treating it as an implicit default.
+    origins = result.get("origins")
+    return not (
+        access is False and isinstance(origins, dict)
+        and "sandbox_workspace_write.network_access" not in origins
+        and "sandbox_workspace_write" not in origins
+        and any(isinstance(key, str) and key.startswith("sandbox_workspace_write.") for key in origins)
+    )
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class CodexNetworkTaskGuard:
+    """Bind the approved network bit to this Task's launch only."""
+
+    launch: TurnGuard
+    session: CodexChatAgentSession
+
+    @contextmanager
+    def __call__(self) -> Iterator[None]:
+        with self.launch():
+            if self.session._launch_guard is not self or host_network_sandbox_disabled():
+                raise ValueError("managed Codex network permission changed before launch")
+            yield
 
 
 class _UsageCallbackKwargs(TypedDict, total=False):
@@ -948,6 +1000,10 @@ class CodexAppServerAdapter:
     def uses_oar_backend(self) -> bool:
         return bool(getattr(self.session, "uses_oar_backend", False))
 
+    def native_task_network_disabled(self) -> bool:
+        """Read the current checkout's host policy, including on warm resumes."""
+        return _native_task_network_disabled(self.session)
+
     def completed_work_observation(self, *, thread_ids: list[str], turn_id: str,
                                    known_turn_ids: set[str] | None = None) -> JsonDict | None:
         """Read live effects through the adapter that owns the original thread."""
@@ -1352,13 +1408,19 @@ def prepare_native_turn_text(session: CodexChatAgentSession, user_message: str, 
         raise ValueError("user message is required")
     read_only_policy: JsonDict = {"type": "readOnly", "networkAccess": False}
     if native_task:
+        network = isinstance(turn_start_guard, CodexNetworkTaskGuard) and turn_start_guard.session is session
         workspace_policy: JsonDict = {"type": "workspaceWrite", "writableRoots": [str(session.work_dir.resolve())],
-                                      "networkAccess": False, "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
+                                      "networkAccess": network, "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
         if (turn_start_guard is None or session._launch_guard is None or turn_start_guard is not session._launch_guard
+                or sandbox_policy is None or type(sandbox_policy.get("networkAccess")) is not bool
                 or sandbox_policy not in (read_only_policy, workspace_policy) or session.execution_mode
                 or session.read_only_review or session.project_context is not None
                 or session.permissions_profile is not None or session.sandbox != "read-only"):
             raise ValueError("native Task transport requires the original read-only Session, bound workspace policy and current host launch guard")
+        # Refresh before acquiring the transport lock. The launch guard inside
+        # the lock cannot issue another RPC on this same connection.
+        if network and sandbox_policy["networkAccess"] and _native_task_network_disabled(session):
+            raise ValueError("managed Codex network permission changed before launch")
     elif sandbox_policy is not None and sandbox_policy != read_only_policy:
         raise ValueError("an ordinary Chat Turn cannot install a native execution policy")
     if sandbox_policy is not None and session.permissions_profile is not None:
