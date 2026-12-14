@@ -26,6 +26,7 @@ from .event_inbox import (
 from .private_json import write_private_json_atomic
 from .identity_shapes import LARK_APP_ID_PATTERN, LARK_OPEN_ID_PATTERN, reply_parent_observations
 from .inbox_reactions import complete_lark_event_inbox_reactions
+from .joined_chat_speak_policy import is_dynamic_joined_inbox_outbound_allowed
 from .presentation.markdown_post import (
     lark_markdown_post_content,
     lark_markdown_preview_matches,
@@ -786,6 +787,16 @@ def _deliver_lark_inbox_outbound(
 
     profile = str(reply_config["sender_profile"])
     chat_id = str(reply_config["chat_id"])
+    if not is_dynamic_joined_inbox_outbound_allowed(
+        config, source_event=source_event, source_message_id=source_message_id
+    ):
+        return _result(
+            status="gate_required",
+            ok=False,
+            execute=execute,
+            receipt=None,
+            blocker="lark_inbox_reply_speak_grant_required",
+        )
     placement = reply_placement or _default_reply_placement(
         reply_config["placement_policy"],
         source_event,

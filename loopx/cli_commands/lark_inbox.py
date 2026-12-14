@@ -392,6 +392,11 @@ def register_lark_inbox_commands(
     speak_request.add_argument("--sender-id")
     speak_request.add_argument("--intent", default="")
     speak_request.add_argument("--preview", default="")
+    speak_request.add_argument(
+        "--reopen",
+        action="store_true",
+        help="Open a new generation request_id if an identical request was already decided.",
+    )
     speak_request.add_argument("--execute", action="store_true")
     speak_decide = sub.add_parser(
         "speak-decide",
@@ -1166,6 +1171,7 @@ def handle_lark_inbox_command(
                 sender_id=args.sender_id,
                 proposed_intent=args.intent,
                 message_preview=args.preview,
+                reopen=args.reopen,
                 execute=args.execute,
             )
         elif args.lark_inbox_command == "speak-decide":

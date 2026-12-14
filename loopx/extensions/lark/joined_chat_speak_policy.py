@@ -28,7 +28,7 @@ import re
 from typing import Any
 
 from ...file_lock import exclusive_file_lock
-from .event_inbox import load_lark_event_inbox_config
+from .event_inbox import lark_event_mentions_bot, load_lark_event_inbox_config
 from .identity_shapes import LARK_CHAT_ID_PATTERN, LARK_OPEN_ID_PATTERN
 from .private_json import write_private_json_atomic
 
@@ -297,9 +297,11 @@ def render_speak_grant_approval_summary(request: Mapping[str, Any]) -> dict[str,
     return {
         "request_id": request.get("request_id"),
         "route_key": request.get("route_key"),
+        "generation": int(request.get("generation") or 1),
         "trigger_kind": trigger,
         "trigger_label": trigger_label,
         "status": request.get("status"),
+        "decision": request.get("decision"),
         "message_id": request.get("message_id") or None,
         "proposed_intent": str(request.get("proposed_intent") or "")[:300],
         "available_decisions": [
@@ -310,6 +312,58 @@ def render_speak_grant_approval_summary(request: Mapping[str, Any]) -> dict[str,
             DECISION_DENY,
         ],
     }
+
+
+def _record_or_reuse_speak_request(
+    state: dict[str, Any],
+    row: dict[str, Any],
+    *,
+    chat_id: str,
+    trigger_kind: str,
+    message_id: str,
+    sender_id: str,
+    proposed_intent: str,
+    message_preview: str,
+    execute: bool,
+    reopen: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Shared deduplication and generation rule for collector and manual requests."""
+    base_id = _request_id(chat_id, trigger_kind, message_id, proposed_intent)
+    matching = [
+        r
+        for r in state["requests"]
+        if (r.get("request_key") or r.get("request_id")) == base_id
+    ]
+    pending_req = next((r for r in matching if r.get("status") == "pending"), None)
+    if pending_req is not None:
+        return "already_pending", pending_req
+
+    if matching and not reopen:
+        return "already_decided", matching[-1]
+
+    generation = max((int(r.get("generation") or 1) for r in matching), default=0) + 1
+    req_id = base_id if generation == 1 else f"{base_id}-g{generation}"
+    record = {
+        "request_id": req_id,
+        "request_key": base_id,
+        "generation": generation,
+        "chat_id": chat_id,
+        "route_key": row["route_key"],
+        "trigger_kind": trigger_kind,
+        "message_id": message_id,
+        "sender_id": str(sender_id or "").strip(),
+        "proposed_intent": proposed_intent,
+        "message_preview": message_preview,
+        "status": "pending",
+        "created_at": _utc_now(),
+        "decided_at": None,
+        "decision": None,
+        "decided_by": None,
+    }
+    if execute:
+        state["requests"].append(record)
+        row["updated_at"] = _utc_now()
+    return "speak_grant_requested", record
 
 
 def register_agent_created_chat(
@@ -366,6 +420,7 @@ def request_speak_grant(
     proposed_intent: str = "",
     message_preview: str = "",
     allow_proactive: bool = True,
+    reopen: bool = False,
     execute: bool = False,
 ) -> dict[str, Any]:
     """Submit a strong (@Bot) or weak (proactive ambient) Speak-Grant request for Owner review."""
@@ -379,7 +434,6 @@ def request_speak_grant(
     if trigger_kind == TRIGGER_PROACTIVE_AMBIENT and not intent:
         raise ValueError("proactive_ambient_intervention requires a non-empty proposed_intent")
     preview_text = " ".join(str(message_preview or "").split())[:240]
-    req_id = _request_id(cid, trigger_kind, mid, intent)
 
     with exclusive_file_lock(_policy_lock_path(store_path), operation="lark_joined_chat_policy"):
         state = _load_store(store_path)
@@ -407,43 +461,24 @@ def request_speak_grant(
                 "speak_policy": policy,
                 "request": None,
             }
-        existing_req = next(
-            (r for r in state["requests"] if r.get("request_id") == req_id and r.get("status") == "pending"),
-            None,
+        action, record = _record_or_reuse_speak_request(
+            state,
+            row,
+            chat_id=cid,
+            trigger_kind=trigger_kind,
+            message_id=mid,
+            sender_id=str(sender_id or "").strip(),
+            proposed_intent=intent,
+            message_preview=preview_text,
+            execute=execute,
+            reopen=reopen,
         )
-        if existing_req is not None:
-            return {
-                "ok": True,
-                "schema_version": JOINED_CHAT_SPEAK_POLICY_SCHEMA_VERSION,
-                "action": "already_pending",
-                "executed": bool(execute),
-                "route_key": row["route_key"],
-                "speak_policy": policy,
-                "request": render_speak_grant_approval_summary(existing_req),
-            }
-        record = {
-            "request_id": req_id,
-            "chat_id": cid,
-            "route_key": row["route_key"],
-            "trigger_kind": trigger_kind,
-            "message_id": mid,
-            "sender_id": str(sender_id or "").strip(),
-            "proposed_intent": intent,
-            "message_preview": preview_text,
-            "status": "pending",
-            "created_at": _utc_now(),
-            "decided_at": None,
-            "decision": None,
-            "decided_by": None,
-        }
-        if execute:
-            state["requests"].append(record)
-            row["updated_at"] = _utc_now()
+        if execute and action == "speak_grant_requested":
             _save_store(store_path, state)
         return {
             "ok": True,
             "schema_version": JOINED_CHAT_SPEAK_POLICY_SCHEMA_VERSION,
-            "action": "speak_grant_requested",
+            "action": action,
             "executed": bool(execute),
             "route_key": row["route_key"],
             "speak_policy": policy,
@@ -475,10 +510,33 @@ def decide_speak_grant(
         state = _load_store(store_path)
         target_req: dict[str, Any] | None = None
         if cleaned_req_id:
-            target_req = next((r for r in state["requests"] if r.get("request_id") == cleaned_req_id), None)
+            pending_matches = [
+                r for r in state["requests"]
+                if r.get("request_id") == cleaned_req_id and r.get("status") == "pending"
+            ]
+            settled_matches = [
+                r for r in state["requests"]
+                if r.get("request_id") == cleaned_req_id and r.get("status") != "pending"
+            ]
+            target_req = pending_matches[-1] if pending_matches else (settled_matches[-1] if settled_matches else None)
             if target_req is None:
                 raise ValueError(f"speak_grant_request not found: {cleaned_req_id}")
             cleaned_chat_id = str(target_req["chat_id"])
+            if target_req.get("status") != "pending":
+                existing = state["chats"].get(cleaned_chat_id)
+                cur_policy = str((existing or {}).get("speak_policy") or SPEAK_POLICY_OBSERVE_ONLY)
+                return {
+                    "ok": True,
+                    "schema_version": JOINED_CHAT_SPEAK_POLICY_SCHEMA_VERSION,
+                    "action": "already_decided",
+                    "executed": bool(execute),
+                    "route_key": joined_chat_route_key(cleaned_chat_id),
+                    "decision": target_req.get("decision"),
+                    "previous_policy": cur_policy,
+                    "speak_policy": cur_policy,
+                    "replay_message_ids": [],
+                    "request_id": target_req["request_id"],
+                }
         if decision == DECISION_APPROVE_ONCE and (target_req is None or not target_req.get("message_id")):
             raise ValueError("approve_once requires a request bound to a specific message_id")
 
@@ -631,37 +689,26 @@ def evaluate_joined_chat_event(
             }
 
         if addressed_to_bot:
-            req_id = _request_id(cid, TRIGGER_MENTION_IN_OBSERVE_ONLY, mid, "")
-            existing = next(
-                (r for r in state["requests"] if r.get("request_id") == req_id and r.get("status") == "pending"),
-                None,
+            action, record = _record_or_reuse_speak_request(
+                state,
+                row,
+                chat_id=cid,
+                trigger_kind=TRIGGER_MENTION_IN_OBSERVE_ONLY,
+                message_id=mid,
+                sender_id=cleaned_sender,
+                proposed_intent="Respond to explicit @Bot mention in newly observed group.",
+                message_preview=" ".join(str(message_preview or "").split())[:240],
+                execute=True,
+                reopen=False,
             )
-            if existing is None:
-                state["requests"].append(
-                    {
-                        "request_id": req_id,
-                        "chat_id": cid,
-                        "route_key": row["route_key"],
-                        "trigger_kind": TRIGGER_MENTION_IN_OBSERVE_ONLY,
-                        "message_id": mid,
-                        "sender_id": cleaned_sender,
-                        "proposed_intent": "Respond to explicit @Bot mention in newly observed group.",
-                        "message_preview": " ".join(str(message_preview or "").split())[:240],
-                        "status": "pending",
-                        "created_at": _utc_now(),
-                        "decided_at": None,
-                        "decision": None,
-                        "decided_by": None,
-                    }
-                )
             row["updated_at"] = _utc_now()
             _save_store(store_path, state)
             return {
-                "action": "speak_grant_requested",
+                "action": action,
                 "authorized": False,
                 "speak_policy": policy,
                 "route_key": row["route_key"],
-                "request_id": req_id,
+                "request_id": record["request_id"],
             }
 
         _save_store(store_path, state)
@@ -699,6 +746,43 @@ def is_joined_chat_reply_authorized(
     if policy == SPEAK_POLICY_REPLY_ON_MENTION:
         return bool(is_mention)
     return False
+
+
+def is_dynamic_joined_inbox_outbound_allowed(
+    inbox_config: Mapping[str, Any],
+    *,
+    source_event: Mapping[str, Any] | None = None,
+    source_message_id: str | None = None,
+) -> bool:
+    """Fail closed when outbound delivery targets a dynamically discovered joined chat."""
+    inbox_path = inbox_config.get("inbox_path")
+    reply_config = inbox_config.get("reply") or {}
+    chat_id = str(reply_config.get("chat_id") or "").strip()
+    if not isinstance(inbox_path, Path) or not LARK_CHAT_ID_PATTERN.fullmatch(chat_id):
+        return True
+    if inbox_path.name != joined_chat_route_key(chat_id):
+        return True
+    policy_store = inbox_path.parent / "joined-chat-speak-policy.json"
+    if not policy_store.is_file():
+        return False
+    is_mention = False
+    if isinstance(source_event, Mapping):
+        is_mention = bool(
+            source_event.get("addressed_to_bot") is True
+            or source_event.get("reply_to_bot") is True
+            or lark_event_mentions_bot(
+                source_event,
+                bot_display_name=str(reply_config.get("bot_display_name") or ""),
+                bot_app_id=str(reply_config.get("bot_app_id") or "") or None,
+                bot_open_id=str(reply_config.get("bot_open_id") or "") or None,
+            )
+        )
+    return is_joined_chat_reply_authorized(
+        policy_store,
+        chat_id=chat_id,
+        message_id=source_message_id or None,
+        is_mention=is_mention,
+    )
 
 
 def inspect_joined_chat_speak_status(store_path: Path) -> dict[str, Any]:
@@ -801,6 +885,7 @@ def cli_request_joined_chat_speak_grant(
     sender_id: str | None = None,
     proposed_intent: str = "",
     message_preview: str = "",
+    reopen: bool = False,
     execute: bool = False,
 ) -> dict[str, Any]:
     joined, store_path = _load_joined_policy_store_for_collector(project=project, config_path=config_path)
@@ -813,6 +898,7 @@ def cli_request_joined_chat_speak_grant(
         proposed_intent=proposed_intent,
         message_preview=message_preview,
         allow_proactive=joined.get("allow_proactive_speak_requests", True) is True,
+        reopen=reopen,
         execute=execute,
     )
 

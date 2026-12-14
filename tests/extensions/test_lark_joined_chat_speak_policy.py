@@ -211,7 +211,7 @@ def test_joined_chat_runtime_observes_new_groups_fast_tracks_owner_and_requests_
             "content": "@SyntheticBot follow up on this MR",
             "sender_type": "user",
             "sender_id": "ou_owner0000001",
-            "chat_id": "oc_newmeegochat01",
+            "chat_id": "oc_newsyncchat001",
             "mentions": [{"id": "ou_bot0000000001", "name": "SyntheticBot"}],
         },
         # 3. Unfamiliar group where non-owner @Bot -> stays observe_only and creates Speak-Grant request
@@ -278,8 +278,8 @@ def test_joined_chat_runtime_observes_new_groups_fast_tracks_owner_and_requests_
 
     store_path = joined_chat_policy_store_path(project, ".loopx/inbox/joined")
     # Owner fast-track group authorized for mentions, not unsolicited ambient messages
-    assert is_joined_chat_reply_authorized(store_path, chat_id="oc_newmeegochat01", is_mention=True) is True
-    assert is_joined_chat_reply_authorized(store_path, chat_id="oc_newmeegochat01", is_mention=False) is False
+    assert is_joined_chat_reply_authorized(store_path, chat_id="oc_newsyncchat001", is_mention=True) is True
+    assert is_joined_chat_reply_authorized(store_path, chat_id="oc_newsyncchat001", is_mention=False) is False
     # Non-owner @Bot group remains fail-closed until Owner approves
     assert is_joined_chat_reply_authorized(
         store_path, chat_id="oc_strangergroup1", message_id="om_peer_mention1", is_mention=True
@@ -335,7 +335,7 @@ def test_speak_grant_fast_tracks_proactive_weak_trigger_and_cli_decisions(
             "--format", "json", "lark-inbox", "speak-register-created",
             "--project", str(project), "--config", str(cfg),
             "--chat-id", "oc_agentcreated1", "--agent-id", "worker-1",
-            "--reason", "Meego sync group created by Agent",
+            "--reason", "Sync group created by Agent",
         ]
     )
     assert rc_prev == 0 and prev["ok"] is True and prev["executed"] is False
@@ -346,7 +346,7 @@ def test_speak_grant_fast_tracks_proactive_weak_trigger_and_cli_decisions(
             "--format", "json", "lark-inbox", "speak-register-created",
             "--project", str(project), "--config", str(cfg),
             "--chat-id", "oc_agentcreated1", "--agent-id", "worker-1",
-            "--reason", "Meego sync group created by Agent", "--execute",
+            "--reason", "Sync group created by Agent", "--execute",
         ]
     )
     assert rc_exec == 0 and applied["ok"] is True and applied["executed"] is True
@@ -455,3 +455,325 @@ def test_speak_grant_fast_tracks_proactive_weak_trigger_and_cli_decisions(
     assert st_out["discovered_chat_count"] == 3
     assert st_out["pending_request_count"] == 0
     assert "oc_ambientchat02" not in json.dumps(st_out)
+
+
+def test_cli_two_cycle_deny_deduplication_and_explicit_reopen_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeated requests after denial never leave stuck pending records; --reopen mints a new generation."""
+    from loopx.cli_commands import lark_inbox as lark_inbox_cli
+    from loopx.extensions.lark.joined_chat_speak_policy import evaluate_joined_chat_event
+
+    monkeypatch.setattr(
+        lark_inbox_cli, "_resolve_lark_activation", lambda *_a, **_kw: {"enabled": True}
+    )
+    project = _init_git_project(tmp_path)
+    cfg = _write_collector_fixture(
+        project,
+        joined_chats_policy={
+            "enabled": True,
+            "mode": "observe_all_joined",
+            "inbox_root": ".loopx/inbox/joined-chats",
+            "reply_template": {
+                "bot_app_id": "cli_testbot001",
+                "bot_open_id": "ou_bot0000000001",
+                "bot_display_name": "SyntheticBot",
+                "sender_profile": "synthetic-bot",
+            },
+        },
+    )
+    chat_id = "oc_twocycle00001"
+    msg_id = "om_twocycle_msg1"
+    intent = "Share a concise follow-up note"
+    base_req_args = [
+        "--format", "json", "lark-inbox", "speak-request",
+        "--project", str(project), "--config", str(cfg),
+        "--chat-id", chat_id,
+        "--trigger-kind", TRIGGER_PROACTIVE_AMBIENT,
+        "--message-id", msg_id,
+        "--intent", intent,
+    ]
+    status_args = [
+        "--format", "json", "lark-inbox", "speak-status",
+        "--project", str(project), "--config", str(cfg),
+    ]
+
+    # Preview does not persist a pending request.
+    rc_prev, prev_out = _run_cli_json(base_req_args)
+    assert rc_prev == 0 and prev_out["ok"] is True and prev_out["executed"] is False
+    rc_s0, s0 = _run_cli_json(status_args)
+    assert rc_s0 == 0 and s0["pending_request_count"] == 0
+
+    # Cycle 1: execute request, deduplicate while pending, deny -> pending drops to 0.
+    rc_r1, r1 = _run_cli_json([*base_req_args, "--execute"])
+    assert rc_r1 == 0 and r1["action"] == "speak_grant_requested"
+    req_id = r1["request"]["request_id"]
+    assert r1["request"]["generation"] == 1
+    rc_dup, dup = _run_cli_json([*base_req_args, "--execute"])
+    assert rc_dup == 0 and dup["action"] == "already_pending"
+    rc_s1, s1 = _run_cli_json(status_args)
+    assert rc_s1 == 0 and s1["pending_request_count"] == 1
+
+    decide_args = [
+        "--format", "json", "lark-inbox", "speak-decide",
+        "--project", str(project), "--config", str(cfg),
+        "--request-id", req_id, "--decision", DECISION_DENY, "--execute",
+    ]
+    rc_d1, d1 = _run_cli_json(decide_args)
+    assert rc_d1 == 0 and d1["action"] == "speak_grant_decided" and d1["executed"] is True
+    rc_s2, s2 = _run_cli_json(status_args)
+    assert rc_s2 == 0 and s2["pending_request_count"] == 0
+
+    # Cycle 2 (default repeat without --reopen): returns settled decision, never resurrects pending.
+    rc_r2, r2 = _run_cli_json([*base_req_args, "--execute"])
+    assert rc_r2 == 0 and r2["action"] == "already_decided"
+    assert r2["request"]["request_id"] == req_id and r2["request"]["decision"] == DECISION_DENY
+    rc_d2, d2 = _run_cli_json(decide_args)
+    assert rc_d2 == 0 and d2["action"] == "already_decided" and d2["decision"] == DECISION_DENY
+    rc_s3, s3 = _run_cli_json(status_args)
+    assert rc_s3 == 0 and s3["pending_request_count"] == 0
+
+    # Cycle 3 (explicit --reopen): mints independent generation -g2, and denying it clears pending to 0.
+    rc_r3, r3 = _run_cli_json([*base_req_args, "--reopen", "--execute"])
+    assert rc_r3 == 0 and r3["action"] == "speak_grant_requested"
+    req_id_g2 = r3["request"]["request_id"]
+    assert req_id_g2 == f"{req_id}-g2" and r3["request"]["generation"] == 2
+    rc_s4, s4 = _run_cli_json(status_args)
+    assert rc_s4 == 0 and s4["pending_request_count"] == 1
+    rc_d3, d3 = _run_cli_json(
+        [
+            "--format", "json", "lark-inbox", "speak-decide",
+            "--project", str(project), "--config", str(cfg),
+            "--request-id", req_id_g2, "--decision", DECISION_DENY, "--execute",
+        ]
+    )
+    assert rc_d3 == 0 and d3["action"] == "speak_grant_decided"
+    rc_s5, s5 = _run_cli_json(status_args)
+    assert rc_s5 == 0 and s5["pending_request_count"] == 0
+
+    # Collector auto-evaluation of an already-denied @Bot message also stays settled (no pending resurrection).
+    store_path = joined_chat_policy_store_path(project, ".loopx/inbox/joined-chats")
+    ev1 = evaluate_joined_chat_event(
+        store_path,
+        chat_id="oc_collectordeny1",
+        message_id="om_col_deny_0001",
+        sender_id="ou_nonowner00001",
+        addressed_to_bot=True,
+        message_preview="@LoopX Bot help",
+    )
+    assert ev1["action"] == "speak_grant_requested"
+    decide_speak_grant(store_path, request_id=ev1["request_id"], decision=DECISION_DENY, execute=True)
+    ev2 = evaluate_joined_chat_event(
+        store_path,
+        chat_id="oc_collectordeny1",
+        message_id="om_col_deny_0001",
+        sender_id="ou_nonowner00001",
+        addressed_to_bot=True,
+        message_preview="@LoopX Bot help",
+    )
+    assert ev2["action"] == "already_decided"
+    assert inspect_joined_chat_speak_status(store_path)["pending_request_count"] == 0
+
+
+def test_end_to_end_collector_scope_and_inbox_reply_speak_grant_enforcement(tmp_path: Path) -> None:
+    """End-to-end check: only in-scope chats are collected, unauthorized chats send 0 replies, granted chats reply."""
+    from loopx.extensions.lark.inbox_reply import (
+        reply_lark_event_inbox,
+        send_lark_inbox_message,
+    )
+    from loopx.extensions.lark.joined_chat_speak_policy import joined_chat_route_key
+
+    project = _init_git_project(tmp_path)
+    cfg = _write_collector_fixture(
+        project,
+        joined_chats_policy={
+            "enabled": True,
+            "mode": "observe_all_joined",
+            "inbox_root": ".loopx/inbox/joined-chats",
+            "owner_open_ids": ["ou_owner_e2e0001"],
+            "read_only_alert_chat_ids": ["oc_alert_e2e0001"],
+            "exclude_chat_ids": ["oc_excl_e2e00001"],
+            "reply_template": {
+                "bot_app_id": "cli_testbot001",
+                "bot_open_id": "ou_bot0000000001",
+                "bot_display_name": "SyntheticBot",
+                "sender_profile": "synthetic-bot",
+            },
+        },
+    )
+    events = [
+        # Out-of-scope excluded chat: must NOT be collected at all.
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_excl_1",
+            "message_id": "om_excl_msg00001",
+            "create_time": "1734150000000",
+            "chat_id": "oc_excl_e2e00001",
+            "sender_type": "user",
+            "sender_id": "ou_owner_e2e0001",
+            "content": json.dumps({"text": "@SyntheticBot ping in excluded chat"}),
+            "mentions": [{"id": {"open_id": "ou_bot0000000001"}, "name": "SyntheticBot"}],
+        },
+        # Stranger observe_only chat with non-owner @Bot: captured + Speak-Grant pending, 0 sends.
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_stranger_1",
+            "message_id": "om_stranger_msg1",
+            "create_time": "1734150001000",
+            "chat_id": "oc_strangere2e01",
+            "sender_type": "user",
+            "sender_id": "ou_stranger_0001",
+            "content": json.dumps({"text": "@SyntheticBot please answer"}),
+            "mentions": [{"id": {"open_id": "ou_bot0000000001"}, "name": "SyntheticBot"}],
+        },
+        # Read-only alert chat even with Owner @Bot: captured, 0 requests, 0 sends.
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_alert_1",
+            "message_id": "om_alert_msg0001",
+            "create_time": "1734150002000",
+            "chat_id": "oc_alert_e2e0001",
+            "sender_type": "user",
+            "sender_id": "ou_owner_e2e0001",
+            "content": json.dumps({"text": "@SyntheticBot alert ping"}),
+            "mentions": [{"id": {"open_id": "ou_bot0000000001"}, "name": "SyntheticBot"}],
+        },
+        # Owner @Bot fast-track chat: auto-promoted to reply_on_mention.
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_owner_1",
+            "message_id": "om_owner_msg0001",
+            "create_time": "1734150003000",
+            "chat_id": "oc_owner_e2e0001",
+            "sender_type": "user",
+            "sender_id": "ou_owner_e2e0001",
+            "content": json.dumps({"text": "@SyntheticBot join this sync"}),
+            "mentions": [{"id": {"open_id": "ou_bot0000000001"}, "name": "SyntheticBot"}],
+        },
+    ]
+
+    fake_cli = tmp_path / "fake-lark-cli-e2e"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "if 'event' in args and 'consume' in args:\n"
+        f"    for row in {events!r}:\n"
+        "        print(json.dumps(row, ensure_ascii=False), flush=True)\n"
+        "elif 'auth' in args:\n"
+        "    print(json.dumps({'app_id': 'cli_testbot001'}))\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+    summary = run_lark_event_collector(
+        project=project,
+        config_path=cfg,
+        lark_cli_executable=str(fake_cli),
+    )
+    assert summary["captured_count"] == 3
+    assert summary["joined_chats_dynamic_route_count"] == 3
+    assert summary["joined_chats_fast_track_count"] == 1
+    assert summary["joined_chats_speak_request_count"] == 1
+
+    joined_root = project / ".loopx/inbox/joined-chats"
+    assert not (joined_root / joined_chat_route_key("oc_excl_e2e00001")).exists()
+    stranger_cfg = joined_root / joined_chat_route_key("oc_strangere2e01") / "inbox.json"
+    alert_cfg = joined_root / joined_chat_route_key("oc_alert_e2e0001") / "inbox.json"
+    owner_cfg = joined_root / joined_chat_route_key("oc_owner_e2e0001") / "inbox.json"
+    assert stranger_cfg.is_file() and alert_cfg.is_file() and owner_cfg.is_file()
+
+    # Spy runner proves 0 outbound calls for unauthorized chats (observe_only & read_only_alert).
+    outbound_calls: list[list[str]] = []
+
+    def spy_runner(argv: list[str]) -> dict[str, object]:
+        outbound_calls.append(list(argv))
+        return {"returncode": 0, "stdout": "{}", "stderr": ""}
+
+    blocked_stranger = reply_lark_event_inbox(
+        project=project,
+        config_path=stranger_cfg,
+        message_id="om_stranger_msg1",
+        text="Unauthorized reply attempt",
+        execute=True,
+        runner=spy_runner,
+    )
+    assert blocked_stranger["ok"] is False
+    assert blocked_stranger["status"] == "gate_required"
+    assert blocked_stranger["blocker"] == "lark_inbox_reply_speak_grant_required"
+    assert outbound_calls == []
+
+    blocked_alert = reply_lark_event_inbox(
+        project=project,
+        config_path=alert_cfg,
+        message_id="om_alert_msg0001",
+        text="Unauthorized alert reply attempt",
+        execute=True,
+        runner=spy_runner,
+    )
+    assert blocked_alert["ok"] is False
+    assert blocked_alert["status"] == "gate_required"
+    assert blocked_alert["blocker"] == "lark_inbox_reply_speak_grant_required"
+    assert outbound_calls == []
+
+    # Owner fast-track chat allows mention reply preview, but blocks proactive non-mention post.
+    allowed_owner_reply = reply_lark_event_inbox(
+        project=project,
+        config_path=owner_cfg,
+        message_id="om_owner_msg0001",
+        text="Authorized owner fast-track reply",
+        execute=False,
+        runner=spy_runner,
+    )
+    assert allowed_owner_reply["ok"] is True
+    assert allowed_owner_reply["status"] == "preview_ready"
+
+    blocked_proactive = send_lark_inbox_message(
+        project=project,
+        config_path=owner_cfg,
+        text="Unrequested proactive post in reply_on_mention chat",
+        execute=True,
+        runner=spy_runner,
+    )
+    assert blocked_proactive["ok"] is False
+    assert blocked_proactive["status"] == "gate_required"
+    assert blocked_proactive["blocker"] == "lark_outbound_message_speak_grant_required"
+    assert outbound_calls == []
+
+    # After Owner grants reply_on_mention on stranger chat, mention reply is authorized immediately.
+    store_path = joined_chat_policy_store_path(project, ".loopx/inbox/joined-chats")
+    pending_id = inspect_joined_chat_speak_status(store_path)["pending_requests"][0]["request_id"]
+    decide_speak_grant(
+        store_path,
+        request_id=pending_id,
+        decision=DECISION_GRANT_REPLY_ON_MENTION,
+        actor_id="ou_owner_e2e0001",
+        execute=True,
+    )
+    allowed_stranger_reply = reply_lark_event_inbox(
+        project=project,
+        config_path=stranger_cfg,
+        message_id="om_stranger_msg1",
+        text="Authorized reply after Owner Speak-Grant",
+        execute=False,
+        runner=spy_runner,
+    )
+    assert allowed_stranger_reply["ok"] is True
+    assert allowed_stranger_reply["status"] == "preview_ready"
+
+    # Granting full_participant also unlocks proactive send_lark_inbox_message.
+    decide_speak_grant(
+        store_path,
+        chat_id="oc_strangere2e01",
+        decision=DECISION_GRANT_FULL_PARTICIPANT,
+        actor_id="ou_owner_e2e0001",
+        execute=True,
+    )
+    allowed_proactive = send_lark_inbox_message(
+        project=project,
+        config_path=stranger_cfg,
+        text="Authorized proactive update in full_participant chat",
+        execute=False,
+        runner=spy_runner,
+    )
+    assert allowed_proactive["ok"] is True
+    assert allowed_proactive["status"] == "preview_ready"
