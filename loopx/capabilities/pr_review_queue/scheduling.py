@@ -265,9 +265,9 @@ def build_scheduling_policy(
             {
                 "review_order": review_order,
                 "direction_rule": (
-                    "preserve configured repository priority tiers; reverse the complete forward actionable queue within each repository tier and retain inactive inventory order"
+                    "reviews before readiness; apply direction within each repository tier per action group; retain inactive inventory order"
                     if multi_repo
-                    else "reverse the complete forward actionable queue; retain inactive inventory order"
+                    else "reviews before readiness; apply direction within each group; retain inactive inventory order"
                 ),
                 "age_order": "newest-first" if review_order == "reverse" else "oldest-first",
             }

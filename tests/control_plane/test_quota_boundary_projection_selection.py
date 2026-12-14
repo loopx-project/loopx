@@ -197,7 +197,11 @@ def test_replan_route_does_not_guard_an_unselected_delivery_todo(
     assert packet["decision"] == "autonomous_replan_required"
     assert packet["effective_action"] == "autonomous_replan_required"
     if with_due_monitor:
-        assert packet["work_lane_contract"]["selected_todo_id"] == due_monitor["todo_id"]
+        # Replanning keeps the monitor visible without assigning a second obligation.
+        due = packet["agent_todo_summary"]["monitor_due_items"]
+        assert [row["todo_id"] for row in due] == [due_monitor["todo_id"]]
+        assert "work_lane_contract" not in packet
+        assert packet["execution_obligation"]["kind"] == "autonomous_replan_required"
         assert packet["selected_todo"] is None
     else:
         assert packet["selected_todo"]["todo_id"] == product_delivery["todo_id"]

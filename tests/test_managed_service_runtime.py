@@ -125,6 +125,12 @@ def managed_with_observer(managed, monkeypatch):
     held = set()
 
     class Owner:
+        def conversation_subscriptions(self, *, codex_home):
+            pytest.fail("service qualification must not enumerate accounts")
+
+        def conversation_subscription(self, *, codex_home, slot, account_ref):
+            pytest.fail("service qualification must not sign in or open a subscription")
+
         def __init__(self, runtime_root):
             assert runtime_root == account
             self.root = runtime_root / "extensions/codex-native-accounts"
@@ -150,11 +156,11 @@ def managed_with_observer(managed, monkeypatch):
             "checked_at": now, "deadline_at": now + 60, "phase": "retrying"}
 
     native = SimpleNamespace(NativeAccounts=Owner, HostError=RuntimeError,
+        __file__=str(Path(sys.executable).parent.parent / "provider" / "native.py"),
         OBSERVER_SCHEMA="observer-fixture", private_read=observer_heartbeat,
         observer_build_identity=lambda: {"build": "candidate", "relay_build": "candidate-relay"})
     monkeypatch.setitem(sys.modules, "loopx_codex_provider_routing.native", native)
     monkeypatch.setattr(managed_runtime, "_provider_pinned", lambda _: True)
-    monkeypatch.setattr(managed_runtime, "_native_package", lambda _: native)
     monkeypatch.setattr(managed_runtime, "_observer_lock_pid", lambda _: 900 if label in loaded else None)
     return agents, target, loaded, calls, fail, state, held, path
 
@@ -192,6 +198,19 @@ def test_native_observer_hold_leaves_all_services_running(managed_with_observer,
         reason = "native_observer_owner_unverified"
     with pytest.raises(expected, match=reason):
         align_managed_runtime(str(target))
+    assert set(loaded) == {"com.loopx.status", "com.loopx.chat", path.stem}
+    assert not calls and not held
+    assert {p: p.read_bytes() for p in before} == before
+
+
+@pytest.mark.parametrize("missing", ["conversation_subscription", "conversation_subscriptions"])
+def test_observer_identity_alone_cannot_replace_managed_chat(managed_with_observer, monkeypatch, missing):
+    agents, target, loaded, calls, _, _, held, path = managed_with_observer
+    before = {p: p.read_bytes() for p in agents.glob("*.plist")}
+    provider = sys.modules[managed_runtime._OBSERVER_MODULE]
+    monkeypatch.delattr(provider.NativeAccounts, missing)
+    with pytest.raises(activation.RuntimeActivationDeferred, match="native_observer_provider_upgrade_required"):
+        align_managed_runtime(str(target), service="chat")
     assert set(loaded) == {"com.loopx.status", "com.loopx.chat", path.stem}
     assert not calls and not held
     assert {p: p.read_bytes() for p in before} == before

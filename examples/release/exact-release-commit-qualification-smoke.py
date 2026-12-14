@@ -25,6 +25,7 @@ from loopx.control_plane.testing.release_commit_qualification import (  # noqa: 
     REQUIRED_QUALIFICATION_IDS,
     collect_release_source_identity,
 )
+from tests.control_plane.release_verify_tree_fixture import verify_tree_fields  # noqa: E402
 
 
 DIGEST = "sha256:" + "5" * 64
@@ -94,9 +95,9 @@ def manifest(source: dict[str, object]) -> dict[str, object]:
                 "result_schema_version": EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION[
                     qualification_id
                 ],
-                "result_digest": DIGEST,
                 "completed_at": completed_at,
-                "summary": summary(qualification_id),
+                **(verify_tree_fields(str(source["git_commit"])) if qualification_id == "verify_tree"
+                   else {"result_digest": DIGEST, "summary": summary(qualification_id)}),
             }
             for qualification_id in REQUIRED_QUALIFICATION_IDS
         },

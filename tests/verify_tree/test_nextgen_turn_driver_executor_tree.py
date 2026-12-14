@@ -24,6 +24,9 @@ Covers these Turn Driver & Executor invariants:
   expected-version rejection, release invalidation, and un-transferred claim guard.
 - VT-TURN-DRIVER-07: Managed session scope, independent checkout delivery,
   command-validated completion and idempotent replay on SQLite and files.
+- VT-TURN-DRIVER-08: Selection respects an owner interval and distinguishes
+  its reservation from task writeback. Quota keeps waiting Todos open and
+  automatic selection admits independent work or a revised Todo without a debit.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -1719,16 +1722,30 @@ for line in sys.stdin:
         result = {"thread": {"id": thread}}
     elif method == "turn/start":
         policy = params.get("sandboxPolicy", {})
+        choices = Path(__file__).with_suffix(".choices")
+        offered = []
+        if choices.exists() and policy.get("type") == "readOnly":
+            for item in params["input"]:
+                if "automatic_todo_ids" in item.get("text", ""):
+                    offered = json.loads(item["text"].split("\n", 1)[1])["automatic_todo_ids"]
         with Path(__file__).with_suffix(".jsonl").open("a") as out:
             note = "permit ordinary in-scope edits" in json.dumps(params["input"])
             print(json.dumps(dict(policy=policy, cwd=str(cwd), thread=params["threadId"],
                                   approval=params["approvalPolicy"], note=note,
-                                  roots=params.get("runtimeWorkspaceRoots"))), file=out)
+                                  roots=params.get("runtimeWorkspaceRoots"), offered=offered)), file=out)
         key = "turn-" + str(request["id"])
         event = {"threadId": thread, "turn": {"id": key}}
         send(method="turn/started", params=event)
         send(id=request["id"], result={"turn": {"id": key, "status": "running"}})
-        if policy.get("type") == "workspaceWrite":
+        if choices.exists():
+            if offered:
+                queue = json.loads(choices.read_text())
+                outcome = {"todo_id": queue.pop(0) if queue else None}
+                choices.write_text(json.dumps(queue))
+            else:
+                outcome = {"result_kind": "wait", "classification": "observation",
+                           "summary": "Source material pending.", "next_action": "Check updated material."}
+        elif policy.get("type") == "workspaceWrite":
             (cwd / "README.md").write_text("checked\n")
             if not Path(__file__).with_suffix(".dirty").exists():
                 subprocess.run(["git", "add", "--", "README.md"], check=True, cwd=cwd)
@@ -1913,3 +1930,115 @@ def _check_managed_replan_wake(request, route, owner, trace):
         "workspaceWrite", "readOnly",
     ]
     assert not request(route, {**settings, "continue_goal": False})["continue_goal"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="executable script fixture needs a POSIX shebang")
+@pytest.mark.parametrize("provider", ["sqlite", "file"])
+def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, provider: str) -> None:
+    """A stopped attempt can shrink a wake's choices without closing the Quota Todo."""
+    goal, worker = "selection-reentry", "vt-worker"
+    root = tmp_path.resolve()
+    project, home, _, runtime, base = _bootstrap_goal(
+        root, goal_id=goal, agents=(worker,), init_git=True, provider=provider, write_scopes=("**",),
+    )
+
+    def add_task(part):
+        code, added, _ = _run_json(
+            *base, "todo", "add", "--goal-id", goal, "--role", "agent", "--claimed-by", worker,
+            "--text", f"Check the {part} of the handbook.", "--task-class", "advancement_task",
+            "--action-kind", "validate", "--execute", cwd=project, home_dir=home,
+        )
+        assert code == 0 and added["ok"], added
+        return added["todo_id"]
+
+    def preview():
+        code, guard, _ = _run_json(
+            *base, "quota", "should-run", "--goal-id", goal, "--agent-id", worker,
+            "--dry-run", "--context-delivery", "off", cwd=project, home_dir=home,
+        )
+        assert code == 0 and guard["should_run"] and guard["effective_action"] == "normal_run", guard
+        return guard["selected_todo"]["todo_id"]
+
+    def cadence(*edits):
+        code, result, _ = _run_json(
+            *base, "automation-cadence", "--goal-id", goal, "--agent-id", worker,
+            *edits, cwd=project, home_dir=home,
+        )
+        assert code == 0 and result["ok"], result
+        return result
+
+    tasks = [add_task(part) for part in ("index", "examples", "appendix")]
+    recommended = preview()
+    assert recommended in tasks
+    # Pick a non-default first, then the recommendation. Each wait leaves its Todo open.
+    other = next(t for t in tasks if t != recommended)
+    with _managed_chat(root, home, base) as (request, trace):
+        trace.with_suffix(".choices").write_text(json.dumps([other, recommended]))
+        opened = request("", {"goal_id": goal, "managed_agent_id": worker, "agent_id": "codex", "mode": "new"})
+        route = "/" + opened["session"]["session_id"] + "/native-turn"
+        settings = {"agent_id": worker, "continue_goal": True}
+
+        def starts():
+            return [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
+
+        def wake(expected, *, retained=False):
+            assert request(route, settings)["continue_goal"]
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                observation = request(route + "?agent_id=" + worker)["continuation"]
+                calls = starts()
+                if len(calls) > expected:
+                    break
+                if len(calls) == expected and observation["state"] not in ("running", "checking", "eligible"):
+                    if not retained or observation["state"] == "retained_wait":
+                        return calls
+                time.sleep(0.2)
+            pytest.fail(f"Managed wake expected {expected} starts, saw {len(calls)} with {observation}")
+
+        def assert_waits(*expected):
+            # Check the executed identity even on a warm, delta-encoded Turn.
+            receipts = [json.loads(p.read_text()) for p in (runtime / "goals" / goal / "turns").glob("*.json")]
+            assert all(row["status"] == "stopped" and row["result_kind"] == "wait" for row in receipts)
+            actual = [row["plan"]["route"]["selected_todo"]["todo_id"] for row in receipts]
+            assert sorted(actual) == sorted(expected)
+            assert not _spend_run_rows(runtime, goal)
+
+        # Reserving a scheduled selection persists local state. It cannot
+        # turn a wait into a task writeback or waive the owner's interval.
+        cadence("--min-interval-minutes", "720", "--expected-revision", "0",
+                "--owner-reference", "test-first-window", "--execute")
+        first = wake(2)
+        assert set(first[0]["offered"]) == set(tasks)
+        assert_waits(other)
+        held = cadence()
+        assert held["eligibility"]["eligible_now"] is False
+        assert wake(2) == first
+        assert_waits(other)
+        cadence("--min-interval-minutes", "0", "--expected-revision", str(held["configuration_revision"]),
+                "--owner-reference", "test-next-window", "--approve-reduction", "--execute")
+        second = wake(4)
+        assert set(second[2]["offered"]) == set(tasks) - {other}
+        assert_waits(other, recommended)
+        remaining = wake(5)
+        assert [row["policy"]["type"] for row in remaining] == [
+            "readOnly", "workspaceWrite", "readOnly", "workspaceWrite", "workspaceWrite",
+        ]
+        assert wake(5, retained=True) == remaining
+        assert preview() in tasks
+        assert_waits(*tasks)
+        glossary = add_task("glossary")
+        fresh = wake(6)
+        assert fresh[-1]["policy"]["type"] == "workspaceWrite"
+        assert wake(6, retained=True) == fresh
+        assert_waits(*tasks, glossary)
+        code, updated, _ = _run_json(
+            *base, "todo", "update", "--goal-id", goal, "--todo-id", other, "--agent-id", worker,
+            "--update-operation-id", "revise-handbook", "--text", "Check the revised handbook sample.",
+            cwd=project, home_dir=home,
+        )
+        assert code == 0 and updated["ok"], updated
+        revised = wake(7)
+        assert revised[-1]["policy"]["type"] == "workspaceWrite"
+        assert wake(7, retained=True) == revised
+        assert_waits(*tasks, glossary, other)
+        assert not request(route, {**settings, "continue_goal": False})["continue_goal"]

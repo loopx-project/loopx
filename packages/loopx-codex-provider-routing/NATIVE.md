@@ -34,6 +34,18 @@ loopx extension install --manifest "$PROVIDER_MANIFEST" --execute
 loopx extension doctor loopx-native-account-provider --execute
 ```
 
+On POSIX, an archive update using an existing provider environment directly
+under `~/.local/share/loopx/providers/native-accounts/` tracks the provider
+in the target revision. This applies to source and prebuilt snapshots. The
+installer reuses a matching package. If Python, TypeScript or manifest files
+differ, even at the same version, it builds a separate environment with
+`uv` in offline mode. The build backend must already be cached. If unavailable,
+prepare a matching reviewed environment and supply its `LOOPX_PYTHON` when
+retrying. The previous snapshot keeps its original environment. When staging with a
+temporary `HOME`, an explicitly selected provider under the login user's managed
+directory is still checked. Any replacement is built under the staging home.
+Other environments remain operator-managed. A Core-only install does not enable accounts.
+
 Keep the existing runtime root, private native-account state, key store and relay
 credentials outside this installation. Preserve original session storage, source
 bindings, grants, limits and LaunchAgent identity. Use Core's normal host installer

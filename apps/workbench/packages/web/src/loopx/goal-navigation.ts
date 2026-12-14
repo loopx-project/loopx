@@ -8,13 +8,19 @@ import { goalOf } from './launch';
 export const GOALS_BOARD_HASH = '#/board';
 
 /** The disclosures of the in-place Goal reader. */
-export const GOAL_SECTIONS = ['overview', 'tasks', 'files', 'acceptance', 'conversations', 'research', 'reports', 'governance'] as const;
+export const GOAL_SECTIONS = ['overview', 'steward', 'tasks', 'files', 'acceptance', 'conversations', 'research', 'reports', 'governance'] as const;
 export type GoalSection = (typeof GOAL_SECTIONS)[number];
 const goalSection = (value: string | null | undefined): GoalSection | null =>
   (GOAL_SECTIONS as readonly string[]).includes(value ?? '') ? value as GoalSection : null;
 
 /** A Goal the overview should open, and the section a link named (the old page's tab, or `section=`). */
-export interface GoalRequest { goalId: string | null; section?: GoalSection | null; reportId?: string | null }
+export interface GoalRequest {
+  goalId: string | null;
+  section?: GoalSection | null;
+  reportId?: string | null;
+  /** In-memory only. Do not put quoted text or machine-local thread IDs in Goal links. */
+  stewardDraft?: { hostId: string | null; text: string; threadId?: string };
+}
 
 /** Legacy list and detail addresses have one successor; `#/goals/<id>/<tab>` keeps its tab as the section. */
 export function legacyGoalRoute(hash: string): GoalRequest | null {
@@ -32,8 +38,10 @@ export function goalsBoardTarget(storage: WebHostStorage): string {
 }
 
 /** Reading a Goal reuses its conversation; it never creates one or starts work. */
-export function goalConversation(goalId: string, threads: Thread[]): Thread | null {
-  return threads.find(thread => !thread.archivedAt && !thread.loopxInfo?.missing && goalOf(thread)?.handoff?.phase !== 'completed'
+export function goalConversation(goalId: string, threads: Thread[], threadId?: string): Thread | null {
+  return threads.find(thread => (threadId === undefined || thread.id === threadId)
+    && !thread.archivedAt && !thread.loopxInfo?.missing
+    && goalOf(thread)?.handoff?.phase !== 'completed'
     && (goalOf(thread)?.goalId ?? thread.loopxInfo?.goalId) === goalId) ?? null;
 }
 

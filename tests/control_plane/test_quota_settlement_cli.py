@@ -5351,6 +5351,18 @@ def test_peer_refresh_rejects_implicit_canonical_workspace_before_writeback(
         "error", "reason", "state", "health", "status", "status_health_ok",
     )}
     assert not replay["selected_todo"].get("task_repository")
+    assert replay["effective_action"] == "agent_workspace_repair"
+    repair = replay["interaction_contract"]["cli_channel"]
+    assert repair["spend_allowed_now"] is False and repair["spend_after_validation"] is False
+    assert replay["heartbeat_receipt"]["settlement_identity"] == guard["heartbeat_receipt"]["settlement_identity"]
+    assert _spend_run_count(runtime) == 0
+
+    # Ask the same guard from the independent checkout that will produce the work.
+    replay_rc, replay = _run_cli(
+        registry_path, runtime, "quota", "should-run", "--codex-app",
+        "--goal-id", GOAL_ID, *binding, cwd=linked_worktree,
+    )
+    assert replay_rc == 0 and replay["effective_action"] == "normal_run"
     hint = replay["interaction_contract"]["cli_channel"]["delivery_workspace_causality"]
     assert "independent git worktree" in hint["refresh"]
     assert "produced" in hint["refresh"]
