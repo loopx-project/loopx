@@ -10,7 +10,7 @@ import type { ThreadManager, ThreadView } from '../../threads.js';
 import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding, type LoopxPermission } from './binding.js';
 import { imagePathNote } from '../../attachments.js';
 import { goalContextBlock } from './context.js';
-import { applyProposal, boundedVisibleText, defaultGoalTitle, CoreError, coreJson, fitsManagedObjective, goalLocale, managedLaunchLimits, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
+import { applyProposal, boundedVisibleText, defaultGoalTitle, CoreError, coreJson, fitsManagedObjective, goalLocale, managedLaunchLimits, grantedWorkspaces, loadProposal, previewGoalCreate, recordWorkbenchThreadBinding, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
 import { AttachedSessions, handoffHost, nativeHost } from './attached-sessions.js';
 import { ManagedSessions, localCore, type ManagedAddress } from './managed-sessions.js';
 import { AgentHandoff } from './agent-handoff.js';
@@ -227,6 +227,7 @@ export class LoopxService implements LoopxHooks {
         }>('/api/attached-sessions', {}, this.core).then((res) => {
           const out = new Map<string, { goalId: string; goalTitle: string | null; hostSurface: string; agentId?: string | null }>();
           for (const row of res.bindings ?? []) {
+            if (row.host_surface === 'workbench') continue;
             if (typeof row.session_id === 'string' && typeof row.goal_id === 'string') {
               const agentId = typeof row.agent_id === 'string' && row.agent_id.trim() ? row.agent_id.trim() : null;
               out.set(row.session_id, {
@@ -294,7 +295,7 @@ export class LoopxService implements LoopxHooks {
     for (const s of sessions) if (s.loopx && !s.loopx.missing) titles.set(s.loopx.goalId, s.loopx.goalTitle);
     // A failed or partial scan says nothing about a previously bound session.
     for (const session of sessions) {
-      if (session.loopx || !isSessionLoopxCleared(session)) continue;
+      if (session.loopx || !isSessionLoopxCleared(session) || this.bindings.get(session.sessionId)) continue;
       const thread = manager.threadOfSession(session.agent, session.sessionId);
       if (thread && this.bindings.get(thread.id)?.basis === 'content') {
         this.bindings.delete(thread.id);
@@ -311,7 +312,7 @@ export class LoopxService implements LoopxHooks {
     for (const session of sessions) {
       if (this.managedUpstream.has(session.sessionId)) continue;
       const info = session.loopx;
-      if (!info || info.missing) continue;
+      if (!info || info.missing || info.source === 'workbench' || this.bindings.get(session.sessionId) !== null) continue;
       let thread = manager.threadOfSession(session.agent, session.sessionId);
       if (!thread) {
         // An incomplete Core scan cannot establish that this upstream is free to import.
@@ -430,6 +431,7 @@ export class LoopxService implements LoopxHooks {
       const goalAgent = goalAgentFor(adapter.id);
       return {
         agent,
+        goalAgentId: goalAgent,
         available: goalAgent !== null,
         ...(this.supportsManaged(agent, goalAgent) ? { managedLaunch: managedLaunchLimits } : {}),
         ...(goalAgent === null ? { reason: '该 agent 还不能承载 LoopX Goal' } : {}),
@@ -785,11 +787,13 @@ export class LoopxService implements LoopxHooks {
       const namedManagedAgentId = typeof input.managedAgentId === 'string' && input.managedAgentId.trim()
         ? input.managedAgentId.trim()
         : (typeof input.agentId === 'string' && input.agentId.trim() ? input.agentId.trim() : null);
-      this.bindings.set(thread.id, { goalId, goalAgentId, managedAgentId: namedManagedAgentId ?? earlier?.managedAgentId ?? null, goalInstanceId: earlier?.goalInstanceId ?? null, workspace, permission, goalTitle: state.title, basis: 'workbench', source: 'join' });
+      const managedAgentId = namedManagedAgentId ?? (earlier?.goalAgentId === goalAgentId ? earlier.managedAgentId : null);
+      this.bindings.set(thread.id, { goalId, goalAgentId, managedAgentId, goalInstanceId: earlier?.goalInstanceId ?? null, workspace, permission, goalTitle: state.title, basis: 'workbench', source: 'join' });
       manager.announceLoopx(thread.id);
       manager.autoHandover.setOverride(thread.id, false);
+      const coreBinding = await recordWorkbenchThreadBinding(this.cli, goalId, thread.id, managedAgentId || goalAgentId);
       const started = text ? await manager.startTurn(thread.id, { text, fromUser: true } as never) : null;
-      return { threadId: thread.id, goalId, workspace, permission, ...(started && 'turnId' in started ? { turnId: started.turnId } : {}) };
+      return { threadId: thread.id, goalId, workspace, permission, coreBinding, ...(started && 'turnId' in started ? { turnId: started.turnId } : {}) };
     } catch (err) { return this.fail(err); }
   }
 
