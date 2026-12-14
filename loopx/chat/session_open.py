@@ -50,6 +50,7 @@ from ..capabilities.native_chat.steward_managed_mode import (
 )
 from ..capabilities.steward_executor import allocation as alloc
 from .acp import ACPStdioAdapter
+from .ark_ma_reattach import ark_ma_reattach_target
 from ..chat_agent import CodexChatAgentError, agent_endpoint_error
 from .codex_goal import UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE
 from .endpoint_catalog import managed_host_capability
@@ -1418,7 +1419,7 @@ class ChatSessionLifecycleMixin:
                     adapter_healthy
                     or _has_unconfirmed_oar_abort_turn(current, active)
                     or self._has_live_turn_worker(session, active)
-                    or (self._ark_ma_reattach_target(session, active) is not None)
+                    or (ark_ma_reattach_target(self, session, active) is not None)
                 )
             with goal_commit():
                 session, active_turn_preserved = self.store.prepare_managed_session_resume(
