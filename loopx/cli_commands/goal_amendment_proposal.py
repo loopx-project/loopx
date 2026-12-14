@@ -41,6 +41,7 @@ from ..control_plane.status.autonomous_replan_projection import (
 from ..control_plane.todos.contract import normalize_todo_claimed_by
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
 from ..history import load_registry
+from ..paths import registry_project_root
 from ..presentation.markdown import markdown_scalar
 from ..registry import find_registry_goal
 from ..runtime import validate_goal_id_path_segment
@@ -107,9 +108,11 @@ def admit_goal_amendment_proposal(
         ) from None
 
     effective_runtime_root = (
-        runtime_root
+        _anchor_runtime_root(runtime_root, registry_path=effective_registry_path)
         if runtime_root is not None
-        else _runtime_root_from_registry(registry_payload)
+        else _runtime_root_from_registry(
+            registry_payload, registry_path=effective_registry_path
+        )
     )
     if effective_runtime_root is None:
         raise ValueError(
@@ -288,6 +291,24 @@ def register_goal_amendment_proposal_command(
     )
 
 
+def _require_non_blank(
+    value: str | None, flag: str, *, strip_result: bool = True
+) -> str | None:
+    if value is None:
+        return None
+    stripped = str(value).strip()
+    if not stripped:
+        raise ValueError(f"{flag} must not be empty or whitespace-only")
+    return stripped if strip_result else str(value)
+
+
+def _anchor_runtime_root(runtime_root: Path, *, registry_path: Path) -> Path:
+    expanded = runtime_root.expanduser()
+    if expanded.is_absolute():
+        return expanded
+    return registry_project_root(registry_path) / expanded
+
+
 def handle_goal_amendment_proposal_command(
     args: argparse.Namespace,
     *,
@@ -300,35 +321,67 @@ def handle_goal_amendment_proposal_command(
         return None
     goal_id: str | None = getattr(args, "goal_id", None)
     try:
-        runtime_root = Path(runtime_root_arg).expanduser() if runtime_root_arg else None
-        if getattr(args, "governed", None):
+        goal_id = _require_non_blank(goal_id, "--goal-id")
+        governed = _require_non_blank(getattr(args, "governed", None), "--governed")
+        goal_instance_id = _require_non_blank(
+            getattr(args, "goal_instance_id", None), "--goal-instance-id"
+        )
+        agent_id = _require_non_blank(getattr(args, "agent_id", None), "--agent-id")
+        operation_id = _require_non_blank(
+            getattr(args, "operation_id", None), "--operation-id"
+        )
+        request_json = _require_non_blank(
+            getattr(args, "request_json", None), "--request-json", strip_result=False
+        )
+        proposal_json = _require_non_blank(
+            getattr(args, "proposal_json", None), "--proposal-json", strip_result=False
+        )
+        project_arg = _require_non_blank(
+            getattr(args, "project", None), "--project", strip_result=False
+        )
+        validated_runtime_root = _require_non_blank(
+            runtime_root_arg, "--runtime-root", strip_result=False
+        )
+        runtime_root = (
+            _anchor_runtime_root(
+                Path(validated_runtime_root), registry_path=registry_path
+            )
+            if validated_runtime_root is not None
+            else None
+        )
+        if governed is not None:
             from ..control_plane.goals.goal_amendment_runtime import execute_goal_amendment
-            if args.list or args.proposal_json or args.project:
+            if args.list or proposal_json is not None or project_arg is not None:
                 raise ValueError("--governed cannot replace legacy submit/list/project routing")
-            if not goal_id or not args.goal_instance_id:
+            if not goal_id or not goal_instance_id:
                 raise ValueError("--governed requires --goal-id and --goal-instance-id")
             parameters = {}
-            if args.request_json:
-                with Path(args.request_json).expanduser().open("rb") as stream:
+            if request_json is not None:
+                with Path(request_json).expanduser().open("rb") as stream:
                     raw = stream.read(256 * 1024 + 1)
                 if len(raw) > 256 * 1024:
                     raise ValueError("amendment request exceeds the complete 256 KiB limit")
                 parameters = json.loads(raw)
                 if not isinstance(parameters, dict):
                     raise ValueError("amendment request must be an object")
-            if args.operation_id:
+            if operation_id is not None:
                 if "operation_id" in parameters:
                     raise ValueError("supply operation_id once")
-                parameters["operation_id"] = args.operation_id
+                parameters["operation_id"] = operation_id
             payload = execute_goal_amendment(registry_path=registry_path, goal_id=goal_id,
-                goal_instance_id=args.goal_instance_id, operation=args.governed,
-                actor_agent_id=args.agent_id, parameters=parameters,
+                goal_instance_id=goal_instance_id, operation=governed,
+                actor_agent_id=agent_id, parameters=parameters,
                 runtime_root=runtime_root, execute=args.execute)
             accepted = payload.get("ok") is True
             print_payload(payload, output_format(args), render_goal_amendment_proposal_markdown)
             return 0 if accepted else 1
-        if any(getattr(args, name, None) for name in ("goal_instance_id", "agent_id", "request_json", "operation_id", "execute")):
+        if any(
+            value is not None
+            for value in (goal_instance_id, agent_id, request_json, operation_id)
+        ) or bool(getattr(args, "execute", False)):
             raise ValueError("governed-operation flags require --governed")
+        if args.list and proposal_json is not None:
+            raise ValueError("--list and --proposal-json are mutually exclusive")
         if args.list:
             payload = _handle_list(
                 goal_id=goal_id,
@@ -379,10 +432,20 @@ def _resolve_project(
 
 
 def _runtime_root_from_registry(
-    registry_payload: dict[str, object],
+    registry_payload: Mapping[str, object],
+    *,
+    registry_path: Path,
 ) -> Path | None:
-    text = str(registry_payload.get("common_runtime_root") or "").strip()
-    return Path(text).expanduser() if text else None
+    raw = registry_payload.get("common_runtime_root")
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("registry common_runtime_root must be a non-empty string")
+    if not raw.strip():
+        raise ValueError(
+            "registry common_runtime_root must not be empty or whitespace-only"
+        )
+    return _anchor_runtime_root(Path(raw), registry_path=registry_path)
 
 
 def _resolve_goal_routing(
@@ -419,9 +482,13 @@ def _resolve_goal_routing(
         raise ValueError(f"goal registry is unreadable: {registry_path}") from None
     _require_registered_goal(registry_payload, goal_id=goal_id)
 
-    effective_runtime_root = runtime_root
-    if effective_runtime_root is None:
-        effective_runtime_root = _runtime_root_from_registry(registry_payload)
+    effective_runtime_root = (
+        _anchor_runtime_root(runtime_root, registry_path=registry_path)
+        if runtime_root is not None
+        else _runtime_root_from_registry(
+            registry_payload, registry_path=registry_path
+        )
+    )
     if effective_runtime_root is None:
         raise ValueError(
             "proposal journal routing requires a runtime root "
@@ -486,7 +553,7 @@ def _handle_submit(
     # Submit routes through the same selector precedence as readback (see
     # _resolve_goal_routing): the explicit registry wins for both, so the
     # journal this append lands in is exactly the one --list reads back.
-    effective_registry_path, _, _ = _resolve_goal_routing(
+    effective_registry_path, _, effective_runtime_root = _resolve_goal_routing(
         goal_id=proposal_goal_id,
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -495,6 +562,6 @@ def _handle_submit(
         proposal=proposal,
         project=project,
         registry_path=effective_registry_path,
-        runtime_root=runtime_root,
+        runtime_root=effective_runtime_root,
     )
     return dict(record)
