@@ -551,9 +551,9 @@ interface WorkerInterrupt {
  */
 export class StewardDispatchService {
   private readonly dirMutexes = new Map<string, Promise<void>>();
-  // Submitted continuations may be waiting for the directory mutex while
-  // their durable row still shares the status of a real approval request.
-  private readonly resolvingContinuations = new Set<string>();
+  // Admission can await overrides and directory ownership while the durable
+  // task still looks like a pending approval. Plan and task IDs can overlap.
+  private readonly admittingTasks = new Set<string>();
   /** Tracks tasks whose interrupt was requested while their Turn is still winding down. */
   private readonly pendingInterrupts = new Map<string, WorkerInterrupt>();
   /** Tracks in-process promoteTaskToGoal calls to reject true concurrent promotions without blocking crash recovery. */
@@ -2013,8 +2013,6 @@ export class StewardDispatchService {
     task: StewardTaskRecord,
     opts: {
       useWorktree: boolean;
-      existingThreadId?: string | null;
-      promptOverride?: string;
       suppressAutoDrain?: boolean;
       wasQueued?: boolean;
     },
@@ -2022,7 +2020,7 @@ export class StewardDispatchService {
     const now = new Date().toISOString();
     const prevStartedAt = task.startedAt;
     try {
-      const targetThreadId = opts.existingThreadId ?? task.threadId;
+      const targetThreadId = task.threadId;
       const thread: ThreadView = targetThreadId
         ? this.deps.manager.threadView(targetThreadId)
         : await this.deps.manager.createThread({
@@ -2040,7 +2038,7 @@ export class StewardDispatchService {
         !targetThreadId && !this.skipMemoryTasks.has(task.id) && this.projectMemoryProvider
           ? this.projectMemoryProvider(thread.worktree?.of ?? task.sourceCwd)
           : null;
-      const promptText = opts.promptOverride ?? (targetThreadId
+      const promptText = targetThreadId
         ? task.objective
         : buildWorkerPrompt({
             title: task.title,
@@ -2048,7 +2046,7 @@ export class StewardDispatchService {
             doneWhen: task.doneWhen,
             readonly: task.readonly,
             projectMemoryContext,
-          }));
+          });
 
       task.threadId = thread.id;
       task.resolvedCwd = thread.cwd;
@@ -2135,7 +2133,6 @@ export class StewardDispatchService {
    */
   private async dispatchPersistedTask(
     task: StewardTaskRecord,
-    opts: { existingThreadId?: string | null; promptOverride?: string } = {},
   ): Promise<{ task: StewardTaskRecord; turnId: string | null; queuedId: string | null }> {
     if (task.supervisionFenced || task.promotedGoalId !== null) {
       throw new HttpError(409, 'task_supervision_fenced', {
@@ -2150,12 +2147,12 @@ export class StewardDispatchService {
       try {
         ws = await this.resolveWorkspaceForTask(task.sourceCwd, task.workspacePolicy, task.readonly);
       } catch (err) {
-        const current = task.threadId ? this.getTask(task.id) : null;
+        const current = this.getTask(task.id);
         if (current?.status === 'cancelled') return { task: current, turnId: null, queuedId: null };
         this.failTaskLaunch(task, err, true);
         throw err;
       }
-      const current = task.threadId ? this.getTask(task.id) : null;
+      const current = this.getTask(task.id);
       if (current?.status === 'cancelled') return { task: current, turnId: null, queuedId: null };
       task.workspacePolicy = ws.effectivePolicy;
       task.lockDir = ws.lockDir;
@@ -2181,18 +2178,23 @@ export class StewardDispatchService {
 
       return this.launchThreadTurn(task, {
         useWorktree: ws.useWorktree,
-        existingThreadId: opts.existingThreadId,
-        promptOverride: opts.promptOverride,
       });
     };
 
     const lockKey = task.readonly ? `ro:${task.id}` : (task.lockDir ?? canonicalPath(task.sourceCwd));
-    if (!task.threadId || task.planId) return this.withDirMutex(lockKey, run);
-    this.resolvingContinuations.add(task.id);
+    return this.withDirMutex(lockKey, run);
+  }
+
+  /** Claim the whole set synchronously, before an override can change the directory lock key. */
+  private async admitOnce<T>(tasks: readonly StewardTaskRecord[], run: () => Promise<T>): Promise<T> {
+    if (tasks.some(task => this.admittingTasks.has(task.id))) {
+      throw new HttpError(409, 'task_dispatch_in_progress');
+    }
+    for (const task of tasks) this.admittingTasks.add(task.id);
     try {
-      return await this.withDirMutex(lockKey, run);
+      return await run();
     } finally {
-      this.resolvingContinuations.delete(task.id);
+      for (const task of tasks) this.admittingTasks.delete(task.id);
     }
   }
 
@@ -2301,11 +2303,11 @@ export class StewardDispatchService {
       };
     }
 
-    const dispatched: StewardTaskRecord[] = [];
-    for (const task of prepared) {
-      const res = await this.dispatchPersistedTask(task);
-      dispatched.push(res.task);
-    }
+    const dispatched = await this.admitOnce(prepared, async () => {
+      const started: StewardTaskRecord[] = [];
+      for (const task of prepared) started.push((await this.dispatchPersistedTask(task)).task);
+      return started;
+    });
     const allQueued = dispatched.every((t) => t.status === 'queued_workspace');
     const anyQueued = dispatched.some((t) => t.status === 'queued_workspace');
     return {
@@ -2335,6 +2337,16 @@ export class StewardDispatchService {
     if (rows.length === 0) throw new HttpError(404, 'pending_plan_not_found');
 
     const tasks = rows.map(rowToTask);
+    return this.admitOnce(tasks, () => this.startApprovedTasks(id, tasks, rememberScope, overrides, opts));
+  }
+
+  private async startApprovedTasks(
+    id: string,
+    tasks: StewardTaskRecord[],
+    rememberScope: StewardPlanRememberScope,
+    overrides?: readonly StewardPlanTaskOverride[],
+    opts?: StewardApprovePlanOptions,
+  ) {
     const fencedTask = tasks.find((t) => t.supervisionFenced || t.promotedGoalId !== null);
     if (fencedTask) {
       throw new HttpError(409, 'task_supervision_fenced', {
@@ -2417,10 +2429,7 @@ export class StewardDispatchService {
     const started: StewardTaskRecord[] = [];
     const notifyParents = new Set<string>();
     for (const task of prepared) {
-      const res = await this.dispatchPersistedTask(task, {
-        existingThreadId: task.threadId,
-        promptOverride: task.threadId ? task.objective : undefined,
-      });
+      const res = await this.dispatchPersistedTask(task);
       started.push(res.task);
       const parentId = res.task.returnRoute?.parentThreadId?.trim();
       if (parentId && parentId !== res.task.threadId) {
@@ -2759,10 +2768,7 @@ export class StewardDispatchService {
         };
       }
 
-      const dispatched = await this.dispatchPersistedTask(task, {
-        existingThreadId: thread.id,
-        promptOverride: message,
-      });
+      const dispatched = await this.admitOnce([task], () => this.dispatchPersistedTask(task));
       if (parentThreadId && parentThreadId !== thread.id) {
         this.deps.manager.notifyCoordination(parentThreadId);
       }
@@ -2868,7 +2874,7 @@ export class StewardDispatchService {
          AND (status = 'queued_workspace' OR
              (status = 'awaiting_approval' AND id IN (SELECT value FROM json_each(?))))
        RETURNING id`,
-    ).all(now, now, threadId, JSON.stringify([...this.resolvingContinuations])) as Array<{ id: string }>;
+    ).all(now, now, threadId, JSON.stringify([...this.admittingTasks])) as Array<{ id: string }>;
     for (const row of rows) this.mainWake.cancelPendingTask(row.id);
     return rows.length;
   };

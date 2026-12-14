@@ -2373,6 +2373,45 @@ for (const queue of [true, false, undefined]) {
   });
 }
 
+for (const busy of [false, true]) {
+  test(`an approved continuation can enter a ${busy ? 'busy' : 'free'} thread only once`, async () => {
+    const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+    const release = Promise.withResolvers<void>();
+    try {
+      const dispatch = h.ledger.dispatch;
+      const target = await h.manager.createThread({ agent: 'codex', cwd: h.ws, title: 'Report' });
+      h.workerAdapter.enqueue(async () => { await release.promise; return { stopReason: 'end_turn' }; });
+      if (busy) {
+        await h.manager.startTurn(target.id, { text: 'Check prior totals' });
+        await waitFor(() => h.workerAdapter.prompts.length === 1);
+      }
+      const request = {
+        mode: 'continue' as const, targetKind: 'workbench_thread' as const, targetId: target.id,
+        message: 'Update totals once', queue: true, readonly: false, doneWhen: ['Saved'],
+        clientRequestId: 'accept-once', requireApproval: true,
+      };
+      const { task } = await dispatch.sessionHandoff(request);
+      const approvals = await Promise.allSettled([
+        dispatch.approvePlan(task.id),
+        dispatch.approvePlan(task.id, busy ? [{ taskId: task.id, readonly: true }] : undefined),
+      ]);
+      assert.equal(approvals[0].status, 'fulfilled');
+      assert.equal(approvals[1].status, 'rejected');
+      assert.equal(dispatch.getTask(task.id)?.readonly, false);
+      assert.equal(h.manager.threadView(target.id).queued.length, busy ? 1 : 0);
+      release.resolve();
+      await waitFor(() => dispatch.getTask(task.id)?.status === 'idle');
+      assert.equal(h.turnStartsFor(target.id).length, busy ? 2 : 1);
+      assert.deepEqual(h.manager.threadView(target.id).queued, []);
+      const retry = await dispatch.sessionHandoff(request);
+      assert.ok(retry.turnId && retry.turnId === dispatch.getTask(task.id)?.lastTurnId);
+    } finally {
+      release.resolve();
+      await h.close();
+    }
+  });
+}
+
 for (const readonly of [true, false]) {
   test(`stop withdraws a ${readonly ? 'thread' : 'workspace'} handoff during async admission`, async () => {
     const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
