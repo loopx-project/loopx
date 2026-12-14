@@ -427,6 +427,24 @@ LoopX quota/heartbeat Turn-start path; arbitrary host Turns that do not invoke
 that path are outside this integration. Frontend/Lark conversations retain their
 existing request and return views; no new screen or setting is introduced.
 
+A managed Codex Turn reuses the required Quota agenda at selection. It shows
+up to four matching incoming summaries, including any linked Todo IDs. The
+selector only proposes an eligible Todo. The host supplies the full scoped
+Inbox read before work. A private Task answer can propose up to four
+`inbox_actions` for those briefs. Each names a `request_id`. Pending requests
+need a `decision` and `reason`. A receiver can link its current Todo to an
+adopted, unversioned request with `link_current_todo`, or propose a return
+with `phase` and `reply_text`. The host checks the session and request again
+after the matching Turn settles. An intentional wait can record an assessment
+without spending a slot or linking work. Replies use the existing peer or
+private owner route. Check the delivery receipt separately. On interruption
+or an uncertain write, reconcile the original receipts at the next full read.
+
+托管 Codex 轮次选题时复用 Quota 的委派摘要，最多显示四条。选题不算已读或采纳。
+执行前读取完整委派，接收方可随本轮结果提出评估、关联当前任务和回报。宿主核对本轮
+结果、会话授权及委派版本后才写入。主动等待时可评估，不消耗额度或关联任务。
+回报限原私聊或同伴路径。排队和送达分别核验，中断或写入不确定时按原记录恢复。
+
 The progressive quota hook's required command requests the Inbox Markdown view.
 When every item on a page has the same `instruction`, `next_action` or
 `receiver_followthrough`, apply that exact field from `shared_item_guidance`
