@@ -66,6 +66,16 @@ export class WorkStepWindow {
   }
 }
 
+// Core counts Unicode code points. Check UTF-16 bounds first so oversized
+// frames never require scanning the entire string or allocating a copy.
+function fitsStepText(value: unknown, limit: number): value is string {
+  if (typeof value !== 'string' || value.length > limit * 2) return false;
+  if (value.length <= limit) return true;
+  let points = 0;
+  for (const _ of value) if (++points > limit) return false;
+  return true;
+}
+
 /** Returns true only for a distinct public action. Updates keep its original position and note. */
 export function recordManagerWorkStep(
   steps: Map<string, ManagerWorkStep>, value: unknown, note = '', retention?: WorkStepWindow,
@@ -77,8 +87,8 @@ export function recordManagerWorkStep(
     || !['command', 'tool', 'search', 'file_change'].includes(raw.kind)
     || !['running', 'completed', 'failed'].includes(raw.state)
     || typeof raw.id !== 'string' || !raw.id || raw.id.length > 160
-    || typeof raw.title !== 'string' || raw.title.length > 200
-    || (raw.detail !== undefined && (typeof raw.detail !== 'string' || raw.detail.length > 4200))) return false;
+    || !fitsStepText(raw.title, 200)
+    || (raw.detail !== undefined && !fitsStepText(raw.detail, 4200))) return false;
   const step: ManagerWorkStep = {
     id: raw.id, kind: raw.kind as ManagerWorkStep['kind'], state: raw.state as ManagerWorkStep['state'], title: raw.title,
     ...(typeof raw.verb === 'string' && ['read', 'search', 'list', 'run'].includes(raw.verb)

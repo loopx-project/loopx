@@ -28,6 +28,26 @@ test('Core progress is chronological and each action owns its updates, never the
   assert.deepEqual(ended.workSteps, []);
 });
 
+test('live and replay count failed commands with non-BMP text while rejecting oversized fields', async t => {
+  localSession(t);
+  const command = (id: string, title: string, detail?: string): ManagerEvent => ({
+    id, kind: 'agent.phase', payload: { step: { id, kind: 'command', state: 'failed', title, detail, exit_code: 1 } },
+  });
+  const title = 'echo ' + '😀'.repeat(128);
+  const detail = 'echo ' + 't'.repeat(164) + '😀'.repeat(3000);
+  const events = [
+    command('short', 'echo ascii'), command('title', title), command('detail', detail.slice(0, 159) + '…', detail),
+    command('bad-title', '😀'.repeat(201)), command('bad-detail', 'echo', '😀'.repeat(4201)),
+    command('mixed', 'x'.repeat(200) + '😀'), command('large', 'echo', 'x'.repeat(100_000)),
+  ];
+  const live = events.reduce(applyManagerEvent, idle);
+  assert.deepEqual(live.workSteps?.map(step => step.id), ['short', 'title', 'detail']);
+  t.mock.method(globalThis, 'fetch', async () => new Response(events.map(event => frame(event)).join('') + terminal()));
+  const replay = await readManagerWork(undefined, 'review', 'unicode', new AbortController().signal);
+  assert.equal(replay.failed, 3);
+  assert.deepEqual(replay.steps, live.workSteps);
+});
+
 test('a folded run is a single command count between the messages, with live work still visible', async () => {
   setLocale('zh');
   const turn = [delta('First summary'), work('one'), work('two'), delta('Next check'), work('three', 'running')].reduce(applyManagerEvent, idle);
