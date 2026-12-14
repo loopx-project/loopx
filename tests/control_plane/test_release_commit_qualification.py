@@ -794,7 +794,11 @@ def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path) ->
     repo = _clean_release_repo(tmp_path, {"test_base.py": "def test_base(): pass\n"})
     changed = "tests/test_changed.py"
     (repo / changed).write_text(
-        "def test_visible(): pass\ndef test_regression(): assert False\n", encoding="utf-8"
+        "from pathlib import Path\n"
+        "def test_visible(): pass\n"
+        "def test_regression():\n"
+        "    Path('../namespace').write_text(str(Path.home().parent))\n"
+        "    assert False\n", encoding="utf-8"
     )
     _git(repo, "add", changed)
     _git(repo, "commit", "-m", "change")
@@ -806,7 +810,7 @@ def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path) ->
         [
             sys.executable, str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
             "--repo-root", str(repo), "--output-dir", str(out), "--preflight-since", "HEAD^",
-            "--shards", "1", "--no-pytest-split", "--resume",
+            "--shards", "1", "--no-pytest-split", "--resume", "--no-keep-failed-namespaces",
         ],
         cwd=REPO_ROOT, env={**os.environ, "PYTEST_ADDOPTS": "-k visible"},
         capture_output=True, text=True,
@@ -818,6 +822,46 @@ def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path) ->
     assert (out / "preflight.xml").is_file()
     assert not receipt.exists()
     assert not (out / "pytest-shard-1.xml").exists()
+    assert not Path((tmp_path / "namespace").read_text()).exists()
+
+
+def test_release_failed_attempt_cleanup_respects_shutdown_and_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    qualify = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))["main"]
+    repo = _clean_release_repo(tmp_path, {"test_sample.py": "def test_sample(): pass\n"})
+    out = tmp_path / "out"
+    stopped: list[Path] = []
+
+    def stop(root: Path) -> None:
+        assert (root / "home").is_dir()
+        stopped.append(root)
+
+    monkeypatch.setitem(qualify.__globals__, "_shard_temp_base_dir", lambda: str(tmp_path))
+    monkeypatch.setitem(qualify.__globals__, "_load_runtime_stopper", lambda _: stop)
+    args = [
+        "--repo-root", str(repo), "--output-dir", str(out), "--shards", "1",
+        "--no-pytest-split", "--python", str(tmp_path / "missing-python"),
+    ]
+    with pytest.raises(FileNotFoundError):
+        qualify(args)
+    (retained,) = stopped
+    assert retained.is_dir()
+
+    with pytest.raises(FileNotFoundError):
+        qualify([*args, "--no-keep-failed-namespaces"])
+    assert len(stopped) == 2
+    assert retained.is_dir() and not stopped[1].exists()
+    assert not (out / "receipt-pytest.json").exists()
+
+    def failed_stop(root: Path) -> None:
+        stop(root)
+        raise RuntimeError("shutdown failed")
+
+    monkeypatch.setitem(qualify.__globals__, "_load_runtime_stopper", lambda _: failed_stop)
+    with pytest.raises(RuntimeError, match="shutdown failed"):
+        qualify([*args, "--no-keep-failed-namespaces"])
+    assert len(stopped) == 3 and stopped[2].is_dir()
 
 
 def test_select_preflight_tests_honors_pyproject_norecursedirs(tmp_path: Path) -> None:
