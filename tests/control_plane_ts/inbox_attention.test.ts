@@ -1,0 +1,68 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {planInboxAttention} from "../../loopx/control_plane/collaboration/inbox_attention.ts";
+
+const request = {schema_version: "loopx_manager_context_entry_v1", goal_id: "goal", agent_id: "worker",
+  request_id: "a".repeat(64), inbox_state: "pending", message: "Check this receipt.",
+  brief: {purpose: "Review the change"}, receiver_followthrough: {step: "assess_request"}};
+const peer = {request_id: "c".repeat(64), agent_id: "peer", result_key: "progress", text: "Still running.",
+  read_token: "1".repeat(64)};
+const outgoing = {direction: "outgoing", request_id: peer.request_id, receipt_state: "awaiting_conclusion",
+  request_revision: 1, step: "consume_peer_result", returns: [{consumed: false}]};
+const agenda = {incoming_count: 1, outgoing_count: 1, planning_request: {request_id: request.request_id}};
+const page = {ok: true, items: [request], peer_returns: {items: [peer]}, open_request_summaries: [outgoing],
+  unfinished_delegations: agenda};
+const first = planInboxAttention({pages: [page], confirmed: []});
+
+test("old messages are optional but the agenda, handoffs and new versions remain required", () => {
+  assert.equal(first.current.length, 3);
+  assert.equal(first.history.length, 0);
+  assert.deepEqual(first.pages, []);
+  assert.equal(first.unread_count, 3);
+  const more = {...page, items: [{...request, request_id: "b".repeat(64)}], open_request_summaries: [],
+    peer_returns: {items: [{...peer, read_token: "2".repeat(64)}]}, operation_handoffs: [{id: "h"}]};
+  const next = planInboxAttention({pages: [more, {...page, peer_returns: {items: []}}], confirmed: first.current});
+  assert.equal(next.history.length, 3);
+  assert.deepEqual(next.earlier, {rows: 3, pending: 1, awaiting_conclusion: 0, peer_returns: 1});
+  assert.equal(next.unread_count, 1);
+  assert.deepEqual(next.pages[0], {...more, peer_returns: {...more.peer_returns, items: []}});
+  assert.deepEqual(next.pages[1], {...page, items: [], peer_returns: {items: []}, open_request_summaries: []});
+  assert.deepEqual(next.history.map(entry => entry.pointer).sort(), [
+    "/pages/0/peer_returns/items/0", "/pages/1/items/0", "/pages/1/open_request_summaries/0"]);
+  assert.equal(JSON.stringify(next).includes("2".repeat(64)), false);
+});
+
+test("changes to a brief, revision, follow-through, result or receipt always reopen just that row", () => {
+  for (const replacement of [
+    {items: [{...request, request_revision: 2}]},
+    {items: [{...request, message: "Replace the input."}]},
+    {items: [{...request, brief: {...request.brief, constraints: ["Repeat independently."]}}]},
+    {items: [{...request, receiver_followthrough: {step: "review_request_work"}}]},
+    {items: [{...request, remaining_work: {summary: "Waiting for evidence."}}]},
+    {peer_returns: {items: [{...peer, text: "A new result."}]}},
+    {peer_returns: {items: [{...peer, result_key: "conclusion"}]}},
+    {open_request_summaries: [{...outgoing, returns: [{consumed: true}]}]},
+  ]) {
+    const next = planInboxAttention({pages: [{...page, ...replacement}], confirmed: first.current});
+    assert.equal(next.history.length, 2);
+    for (const [key, value] of Object.entries(replacement)) assert.deepEqual(next.pages[0][key], value);
+  }
+});
+
+test("warnings and unknown or contradictory versions can never be silenced by a read", () => {
+  for (const item of [{...request, warnings: ["conflict"]}, {...request, schema_version: "future"},
+    {...request, inbox_state: "receipt_unavailable"}, {...request, request_id: ""},
+    {...request, receiver_followthrough: {step: "recover_evidence"}},
+    {...request, request_control_view: {active_reservation: {id: "in-flight"}}}]) {
+    const pages = [{ok: true, items: [item]}];
+    const seed = planInboxAttention({pages, confirmed: []});
+    assert.equal(planInboxAttention({pages, confirmed: seed.current}).history.length, 0);
+    assert.equal(seed.current.length, 0);
+  }
+  const conflict = {ok: true, items: [request, {...request, message: "Different source."}]};
+  assert.throws(() => planInboxAttention({pages: [conflict], confirmed: first.current}));
+  const conflictPeer = {...page, peer_returns: {items: [peer, {...peer, read_token: "2".repeat(64)}]}};
+  assert.throws(() => planInboxAttention({pages: [conflictPeer], confirmed: first.current}));
+  assert.throws(() => planInboxAttention({pages: [{...page, scan_complete: false}], confirmed: first.current}));
+  assert.throws(() => planInboxAttention({pages: [page], confirmed: [null]}));
+});

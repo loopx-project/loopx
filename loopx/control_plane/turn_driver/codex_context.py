@@ -239,6 +239,29 @@ def _save(root: Path, state: dict[str, Any]) -> None:
     write_decision_capture(root / "session.json", state, publish=os.replace)
 
 
+def inbox_read_checkpoint(
+    root: Path, *, session: str, goal_instance_id: str | None, goal_id: str, agent_id: str,
+) -> tuple[list[str], Callable[[list[str]], None]]:
+    """Private message versions, independent of model context or comparison baselines."""
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key = json.dumps([session, goal_instance_id], separators=(",", ":"))
+    directory = captured_file_context_directory(root, host="managed_inbox_reads", session=key,
+                                               goal_id=goal_id, agent_id=agent_id)
+    with _locked(directory) as cursor:
+        prior = _state(cursor)
+    confirmed = prior.get("confirmed", [])
+    if not isinstance(confirmed, list):
+        raise ValueError("invalid Inbox read checkpoint")
+
+    def confirm(current: list[str]) -> None:
+        with _locked(directory) as cursor:
+            # A late completion cannot replace a more recent acknowledgement.
+            if _state(cursor) == prior:
+                _save(cursor, {"confirmed": current})
+
+    return confirmed, confirm
+
+
 def _write_native_claim_source(root: Path, session: str | None, digest: str) -> None:
     # Only a live guard records its process workdir. Projecting a saved
     # capture, including from another checkout, cannot select it again.
