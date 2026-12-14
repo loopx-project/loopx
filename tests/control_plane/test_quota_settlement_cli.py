@@ -832,6 +832,45 @@ def test_original_native_replan_summarizes_assessed_inbox_requests(tmp_path, mon
     assert [item["request_id"] for item in compact["open_request_summaries"]] == [assessed]
     assert compact["items"][0]["brief"]["purpose"] == "Check new evidence"
     assert _spend_run_count(runtime) == 0
+    # The native Markdown opening and managed Turns share one version policy.
+    # JSON and exact requests remain complete, even after a confirmed read.
+    markdown = shlex.split(read)[1:]
+    markdown[markdown.index("--format") + 1] = "markdown"
+
+    def opening(*extra):
+        status, body = _invoke_loopx_cli([*markdown, *extra], cwd=project)
+        assert status == 0, body[:320]
+        packet = json.loads(body.split("```json\n", 1)[1].split("\n```", 1)[0])
+        if packet.get("read_complete") is False:
+            parts, command = [], packet["command"]
+            while command:
+                argv = shlex.split(command)
+                assert "context-read" in argv
+                rc, body = _invoke_loopx_cli(["--format", "json", *argv[argv.index("quota"):]], cwd=project)
+                page = json.loads(body)
+                assert rc == 0 and page["sha256"] == packet["sha256"]
+                parts.append(page["content"])
+                command = page.get("next_command")
+            return json.loads("".join(parts))
+        return packet
+
+    original = opening()
+    assert [item["request_id"] for item in original["items"]] == [fresh]
+    assert original["open_request_summaries"] == compact["open_request_summaries"]
+    offered = opening()
+    assert offered["read_confirmation"] != original["read_confirmation"]
+    assert _invoke_loopx_cli([*markdown, "--confirm-read", original["read_confirmation"]], cwd=project)[0] != 0
+    assert opening("--confirm-read", offered["read_confirmation"])["read_confirmed"]
+    assert _invoke_loopx_cli([*markdown, "--confirm-read", offered["read_confirmation"]], cwd=project)[0] != 0
+    quiet = opening()
+    assert not quiet["items"] and quiet["previously_read"]["rows"] >= 2
+    assert "read_confirmation" not in quiet
+    check = peer_request(runtime, registry_path, GOAL_ID, peer, AGENT_ID, "added-after-confirmation",
+                         {**brief, "purpose": "Check changed evidence"})["request_id"]
+    mixed = opening()
+    assert [row["request_id"] for row in mixed["items"]] == [check]
+    assert mixed["previously_read"]["rows"] == quiet["previously_read"]["rows"]
+    assert _spend_run_count(runtime) == 0
     rc, exact = _run_cli(registry_path, runtime, *inbox_args, "--request-id", assessed,
                          "--turn-instance-id", turn, cwd=project)
     assert rc == 0 and exact["items"][0]["brief"] == brief

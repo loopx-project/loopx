@@ -25,10 +25,28 @@ NATIVE_CONTEXT_TRANSPORT_ENV = "LOOPX_EFFECT_RUNTIME_TRANSPORT"
 NATIVE_CONTEXT_STDIO_CONFIG_KEY = f"shell_environment_policy.set.{NATIVE_CONTEXT_TRANSPORT_ENV}"
 
 
+# Both persistent setup and post-compaction recovery must describe the nested
+# output budgets. The hook may be the only instruction retained after loss.
+NATIVE_CONTEXT_OUTPUT_GUIDANCE = (
+    "For 64000-byte pages request reader max_output_tokens=22000 and code-mode exec pragma max_output_tokens=24000. "
+)
+
+
 def private_capture_supported() -> bool:
     """Whether this host has the POSIX identity needed for private capture IO."""
     return os.name == "posix" and callable(getattr(os, "getuid", None))
 
+
+def managed_reader_profile(effective: dict[str, Any], overrides: dict[str, Any]) -> bool:
+    """Qualify the same local reader budget as native Quota without raising a smaller cap."""
+    if not private_capture_supported():
+        return False
+    key = "tool_output_token_limit"
+    limit = overrides.get(key, effective.get(key))
+    if limit is None:
+        overrides[key] = NATIVE_CONTEXT_HISTORY_TOKENS
+        return True
+    return type(limit) is int and limit >= NATIVE_CONTEXT_HISTORY_TOKENS
 
 
 def native_context_stdio_config(config: dict[str, Any] | None) -> dict[str, Any] | None:
