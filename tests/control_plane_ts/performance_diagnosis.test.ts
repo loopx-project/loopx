@@ -177,3 +177,43 @@ test("overdeep zero-duration event stacks cannot evade interval validation", () 
         ...Array.from({length: 1025}, () => ({type: "C", frame: 0, at: 0}))]}]};
   assert.throws(() => inspect({profile}), /stack exceeds/);
 });
+
+test("profiler_executable is validated and restricted to py-spy recipes", () => {
+  const custom = plan({
+    tool: "py-spy",
+    command: ["python", "app.py"],
+    output_directory: ".local/run",
+    platform: "linux",
+    profiler_executable: "/opt/bin/py-spy",
+  });
+  assert.equal(custom.profile_argv[0], "/opt/bin/py-spy");
+  for (const bad of ["", "   ", "py-spy\0", 42]) {
+    assert.throws(
+      () => plan({
+        tool: "py-spy",
+        command: ["python", "app.py"],
+        output_directory: ".local/run",
+        platform: "linux",
+        profiler_executable: bad,
+      }),
+      /profiler_executable must be nonempty text/,
+    );
+  }
+  for (const [tool, command] of [
+    ["pyinstrument", ["python", "-m", "example"]],
+    ["memray", ["python", "-m", "example"]],
+    ["node-cpu", ["node", "worker.ts"]],
+    ["node-heap", ["node", "worker.ts"]],
+  ] as const) {
+    assert.throws(
+      () => plan({
+        tool,
+        command: [...command],
+        output_directory: ".local/run",
+        platform: "linux",
+        profiler_executable: "/opt/bin/py-spy",
+      }),
+      /only supported for py-spy/,
+    );
+  }
+});

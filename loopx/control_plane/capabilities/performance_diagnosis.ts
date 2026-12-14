@@ -32,6 +32,12 @@ export function planPerformanceDiagnosis(input: unknown) {
   text(command[0], "command executable");
   const output = text(request.output_directory, "output_directory");
   const platform = text(request.platform, "platform");
+  const profilerExecutable = request.profiler_executable !== undefined && request.profiler_executable !== null
+    ? text(request.profiler_executable, "profiler_executable")
+    : undefined;
+  if (profilerExecutable !== undefined && tool !== "py-spy") {
+    throw new EffectRuntimeRequestError("profiler_executable is only supported for py-spy");
+  }
   const executable = command[0]!;
   const target = command.slice(1);
   if ((tool === "pyinstrument" || tool === "memray") && (!target.length || (target[0]!.startsWith("-") && target[0] !== "-m"))) {
@@ -47,7 +53,7 @@ export function planPerformanceDiagnosis(input: unknown) {
       break;
     case "py-spy":
       artifact = join(output, "profile.speedscope.json");
-      argv = [text(request.profiler_executable ?? "py-spy", "profiler_executable"), "record", "--format", "speedscope", "--threads", "--idle", "-o", artifact, "--", ...command];
+      argv = [profilerExecutable ?? "py-spy", "record", "--format", "speedscope", "--threads", "--idle", "-o", artifact, "--", ...command];
       observes = "sampled Python thread stacks, including threads considered idle";
       limits = ["Idle-inclusive weights are thread observations, not process wall time or CPU utilization.", "Native stacks and child processes require a separately scoped capture.", "Profiler progress shares stdout with the target; capture structured target output and its exit status separately through the Host.", platform === "darwin" ? "macOS requires process-inspection privileges; do not add sudo or weaken SIP automatically." : "Launching the target as a child avoids the usual Linux attach restriction; OS policy may still deny sampling."];
       break;

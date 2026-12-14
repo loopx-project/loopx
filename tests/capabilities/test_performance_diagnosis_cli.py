@@ -144,3 +144,166 @@ raise SystemExit(main(['performance-diagnosis', *{action!r}, '--help']))
     )
     assert result.returncode == 0, result.stderr
     assert "usage:" in result.stdout
+
+
+def test_plan_and_inspect_reject_invalid_paths_and_json_fail_closed(tmp_path: Path) -> None:
+    existing_file = tmp_path / "existing.txt"
+    existing_file.write_text("not a directory", encoding="utf-8")
+    broken_link = tmp_path / "broken.json"
+    broken_link.symlink_to(tmp_path / "missing-target.json")
+    bad_utf8 = tmp_path / "bad-utf8.json"
+    bad_utf8.write_bytes(b"\xff\xfe\x00")
+    out_dir = tmp_path / "capture"
+
+    invalid_inputs = [
+        ("", "non-empty"),
+        ("   ", "non-empty"),
+        (str(tmp_path), "directory"),
+        (str(broken_link), "broken symlink"),
+        (str(existing_file / "child.json"), "non-directory parent"),
+        (str(broken_link / "child.json"), "broken symlink parent"),
+        (str(bad_utf8), "valid UTF-8 JSON"),
+    ]
+    if os.name != "nt":
+        invalid_inputs.append(("~loopx-missing-account/input.json", "home directory"))
+
+    for raw_path, expected in invalid_inputs:
+        plan_args = [
+            "performance-diagnosis", "plan", "--tool=node-cpu",
+            f"--command-json={raw_path}", f"--output-directory={out_dir}", "--format=json",
+        ]
+        inspect_args = [
+            "performance-diagnosis", "inspect", f"--profile-json={raw_path}", "--format=json",
+        ]
+        for flag, args in (("--command-json", plan_args), ("--profile-json", inspect_args)):
+            full = run_cli("loopx.cli", args)
+            entry = run_cli("loopx.entrypoint", args)
+            assert full.returncode == entry.returncode == 1, (flag, raw_path, entry.stdout, entry.stderr)
+            assert (entry.stdout, entry.stderr) == (full.stdout, full.stderr)
+            assert "Traceback" not in entry.stderr
+            payload = json.loads(entry.stdout)
+            assert payload["ok"] is False
+            assert flag in payload["error"]
+            assert expected in payload["error"]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO not supported on this platform")
+def test_non_regular_fifo_input_is_rejected_without_blocking(tmp_path: Path) -> None:
+    fifo = tmp_path / "stream.json"
+    os.mkfifo(fifo)
+    args = ["performance-diagnosis", "inspect", "--profile-json", str(fifo), "--format=json"]
+    entry = run_cli("loopx.entrypoint", args)
+    assert entry.returncode == 1
+    payload = json.loads(entry.stdout)
+    assert payload["ok"] is False
+    assert "--profile-json" in payload["error"]
+    assert "regular file" in payload["error"]
+
+
+def test_plan_rejects_invalid_output_directory_and_profiler_executable(tmp_path: Path) -> None:
+    cmd_json = tmp_path / "cmd.json"
+    cmd_json.write_text(json.dumps(["node", "work.js"]), encoding="utf-8")
+    existing_file = tmp_path / "file-target"
+    existing_file.write_text("file", encoding="utf-8")
+    broken_link = tmp_path / "broken-dir"
+    broken_link.symlink_to(tmp_path / "missing-dir")
+
+    bad_dirs = [
+        ("", "non-empty"),
+        ("   ", "non-empty"),
+        (str(existing_file), "directory, not a file"),
+        (str(existing_file / "nested" / "capture"), "non-directory parent"),
+        (str(broken_link), "broken symlink"),
+        (str(broken_link / "capture"), "broken symlink parent"),
+    ]
+    if os.name != "nt":
+        bad_dirs.append(("~loopx-missing-account/capture", "home directory"))
+
+    for bad_dir, expected in bad_dirs:
+        args = [
+            "performance-diagnosis", "plan", "--tool=node-cpu",
+            f"--command-json={cmd_json}", f"--output-directory={bad_dir}", "--format=json",
+        ]
+        full = run_cli("loopx.cli", args)
+        entry = run_cli("loopx.entrypoint", args)
+        assert full.returncode == entry.returncode == 1, (bad_dir, entry.stdout, entry.stderr)
+        assert (entry.stdout, entry.stderr) == (full.stdout, full.stderr)
+        payload = json.loads(entry.stdout)
+        assert payload["ok"] is False
+        assert "--output-directory" in payload["error"]
+        assert expected in payload["error"]
+
+    out_dir = tmp_path / "capture"
+    bad_execs = [
+        ("py-spy", "", "non-empty"),
+        ("py-spy", "   ", "non-empty"),
+        ("py-spy", str(tmp_path), "not a directory"),
+        ("py-spy", str(broken_link), "broken symlink"),
+        ("node-cpu", "/opt/bin/py-spy", "only supported for py-spy"),
+        ("pyinstrument", "/opt/bin/py-spy", "only supported for py-spy"),
+    ]
+    if os.name != "nt":
+        bad_execs.append(("py-spy", "~loopx-missing-account/py-spy", "home directory"))
+
+    for tool, exec_arg, expected in bad_execs:
+        cmd_for_tool = tmp_path / f"cmd-{tool}.json"
+        cmd_for_tool.write_text(
+            json.dumps(["python", "-m", "example"] if tool == "pyinstrument" else ["node", "work.js"]),
+            encoding="utf-8",
+        )
+        args = [
+            "performance-diagnosis", "plan", f"--tool={tool}",
+            f"--command-json={cmd_for_tool}", f"--output-directory={out_dir}",
+            f"--profiler-executable={exec_arg}", "--format=json",
+        ]
+        full = run_cli("loopx.cli", args)
+        entry = run_cli("loopx.entrypoint", args)
+        assert full.returncode == entry.returncode == 1, (tool, exec_arg, entry.stdout, entry.stderr)
+        assert (entry.stdout, entry.stderr) == (full.stdout, full.stderr)
+        payload = json.loads(entry.stdout)
+        assert payload["ok"] is False
+        assert expected in payload["error"]
+    assert not out_dir.exists()
+
+
+def test_plan_expands_tilde_paths_and_preserves_relative_and_bare_executable(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    cmd_json = fake_home / "cmd.json"
+    cmd_json.write_bytes(b"\xef\xbb\xbf" + json.dumps(["python", "app.py"]).encode("utf-8"))
+    env = {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}
+
+    tilde_res = run_cli(
+        "loopx.entrypoint",
+        [
+            "performance-diagnosis", "plan", "--tool=py-spy",
+            "--command-json=~/cmd.json", "--output-directory=~/capture",
+            "--profiler-executable=~/bin/py-spy", "--format=json",
+        ],
+        environment=env,
+    )
+    assert tilde_res.returncode == 0, tilde_res.stdout + tilde_res.stderr
+    tilde_payload = json.loads(tilde_res.stdout)
+    assert tilde_payload["profile_argv"][0] == str(fake_home / "bin" / "py-spy")
+    assert tilde_payload["artifact"] == str(fake_home / "capture" / "profile.speedscope.json")
+    assert not (fake_home / "capture").exists()
+
+    # A bare executable name is resolved via PATH, so a same-named local directory must not fail validation.
+    cwd_with_dir = tmp_path / "work"
+    (cwd_with_dir / "py-spy").mkdir(parents=True)
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "loopx.entrypoint", "--format=json",
+            "performance-diagnosis", "plan", "--tool=py-spy",
+            f"--command-json={cmd_json}", "--output-directory=.local/capture",
+            "--profiler-executable=py-spy",
+        ],
+        cwd=cwd_with_dir,
+        env={**os.environ, "LOOPX_USAGE_PING": "0"},
+        capture_output=True, text=True, timeout=45,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    rel_payload = json.loads(result.stdout)
+    assert rel_payload["profile_argv"][0] == "py-spy"
+    assert rel_payload["artifact"] == str(Path(".local/capture/profile.speedscope.json"))
+    assert not (cwd_with_dir / ".local").exists()
