@@ -143,106 +143,21 @@ impl ServiceKind {
     }
 }
 
-fn parse_env_value(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        return trimmed[1..trimmed.len() - 1].to_string();
-    }
-    trimmed.to_string()
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct WorkbenchLaunch {
+    pub url: tauri::Url,
+    pub data_dir: Option<PathBuf>,
 }
 
-fn read_workbench_data_dir_override(env_file: &Path) -> Option<PathBuf> {
-    let content = fs::read_to_string(env_file).ok()?;
-    let mut primary = None;
-    let mut legacy = None;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let trimmed = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
-        let Some((key, value)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let parsed = parse_env_value(value);
-        if parsed.is_empty() {
-            continue;
-        }
-        let path = PathBuf::from(parsed);
-        if !path.is_absolute() {
-            continue;
-        }
-        match key {
-            "LOOPX_WORKBENCH_DATA_DIR" => primary = Some(path),
-            "LOOCHAT_DATA_DIR" => legacy = Some(path),
-            _ => {}
-        }
-    }
-    primary.or(legacy)
-}
-
-fn read_saved_launch_env_file(state_dir: &Path) -> Option<PathBuf> {
-    let raw = fs::read_to_string(state_dir.join("launch.json")).ok()?;
-    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let env_file = parsed.get("envFile")?.as_str()?.trim();
-    if env_file.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(env_file);
-    if path.is_absolute() {
-        Some(path)
-    } else {
-        Some(state_dir.join(path))
-    }
-}
-
-fn default_workbench_scan_roots_file_with(
-    state_dir_env: Option<&OsStr>,
-    xdg_state_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> Option<PathBuf> {
-    let state_dir = if let Some(explicit) = state_dir_env.filter(|v| !v.is_empty()) {
-        PathBuf::from(explicit)
-    } else {
-        let base = if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
-            PathBuf::from(xdg)
-        } else {
-            PathBuf::from(home.filter(|v| !v.is_empty())?).join(".local/state")
-        };
-        let primary = base.join("loopx-workbench");
-        let legacy = base.join("loochat-workbench");
-        if !primary.exists() && legacy.exists() {
-            legacy
-        } else {
-            primary
-        }
-    };
-    let env_file =
-        read_saved_launch_env_file(&state_dir).unwrap_or_else(|| state_dir.join(".env"));
-    let data_dir =
-        read_workbench_data_dir_override(&env_file).unwrap_or_else(|| state_dir.join("data"));
-    Some(data_dir.join("workdirs.json"))
-}
-
-fn workbench_scan_roots_file(
-    endpoints: &ServiceEndpoints,
+fn workbench_scan_roots_file_from_launch(
+    launch: &WorkbenchLaunch,
     isolated_state: Option<&Path>,
 ) -> Option<PathBuf> {
-    if endpoints.surface != WorkspaceSurface::Workbench {
-        return None;
-    }
-    if endpoints.isolated {
-        return isolated_state.map(|dir| dir.join("data").join("workdirs.json"));
-    }
-    default_workbench_scan_roots_file_with(
-        env::var_os("WORKBENCH_STATE_DIR").as_deref(),
-        env::var_os("XDG_STATE_HOME").as_deref(),
-        env::var_os("HOME").as_deref(),
-    )
+    launch
+        .data_dir
+        .clone()
+        .or_else(|| isolated_state.map(|dir| dir.join("data")))
+        .map(|dir| dir.join("workdirs.json"))
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -295,6 +210,7 @@ pub struct ServiceSet {
     pub healed: bool,
     workspace_launch_url: Option<tauri::Url>,
     isolated_workbench_state: Option<tempfile::TempDir>,
+    workbench_scan_roots_file: Option<PathBuf>,
 }
 
 /// Freeze one selected artifact for both concurrently started services.
@@ -345,47 +261,48 @@ impl ServiceSet {
         if !endpoints.isolated {
             align_managed_runtime(runtime, endpoints)?;
         }
-        let isolated_workbench_state =
-            if endpoints.surface == WorkspaceSurface::Workbench && endpoints.isolated {
-                Some(tempfile::tempdir().map_err(|error| {
-                    ServiceError(format!(
-                        "could not create isolated Workbench state directory: {error}"
-                    ))
-                })?)
+        let (workspace_launch_url, workbench_scan_roots_file, mut isolated_workbench_state) =
+            if endpoints.surface == WorkspaceSurface::Workbench {
+                let isolated_state = if endpoints.isolated {
+                    Some(tempfile::tempdir().map_err(|error| {
+                        ServiceError(format!(
+                            "could not create isolated Workbench state directory: {error}"
+                        ))
+                    })?)
+                } else {
+                    None
+                };
+                let (launch, isolated_state) =
+                    start_workbench(runtime, endpoints, workbench_dir, isolated_state)?;
+                let scan_roots_file = workbench_scan_roots_file_from_launch(
+                    &launch,
+                    isolated_state.as_ref().map(|dir| dir.path()),
+                );
+                (Some(launch.url), scan_roots_file, isolated_state)
             } else {
-                None
+                (None, None, None)
             };
-        let scan_roots_file = workbench_scan_roots_file(
-            endpoints,
-            isolated_workbench_state.as_ref().map(|dir| dir.path()),
-        );
         progress(&SERVICE_KINDS);
-        let mut services = Self::collect(
+        let mut services = match Self::collect(
             [connect(
                 ServiceKind::Chat,
                 runtime,
                 endpoints,
-                scan_roots_file.as_deref(),
+                workbench_scan_roots_file.as_deref(),
             )],
             runtime.clone(),
-        )?;
-        if endpoints.surface == WorkspaceSurface::Workbench {
-            match start_workbench(
-                runtime,
-                endpoints,
-                workbench_dir,
-                isolated_workbench_state,
-            ) {
-                Ok((launch_url, isolated_state)) => {
-                    services.workspace_launch_url = Some(launch_url);
-                    services.isolated_workbench_state = isolated_state;
+        ) {
+            Ok(services) => services,
+            Err(error) => {
+                if let Some(state_dir) = isolated_workbench_state.take() {
+                    stop_isolated_workbench(runtime, state_dir.path());
                 }
-                Err(error) => {
-                    services.stop();
-                    return Err(error);
-                }
+                return Err(error);
             }
-        }
+        };
+        services.workspace_launch_url = workspace_launch_url;
+        services.isolated_workbench_state = isolated_workbench_state;
+        services.workbench_scan_roots_file = workbench_scan_roots_file;
         Ok(services)
     }
 
@@ -403,6 +320,7 @@ impl ServiceSet {
             healed: false,
             workspace_launch_url: None,
             isolated_workbench_state: None,
+            workbench_scan_roots_file: None,
         };
         let mut failure = None;
         for outcome in outcomes {
@@ -451,15 +369,11 @@ impl ServiceSet {
             self.last_recovery_attempt = Some(now);
             service.stop();
             let mut replacement = None;
-            let scan_roots_file = workbench_scan_roots_file(
-                endpoints,
-                self.isolated_workbench_state.as_ref().map(|dir| dir.path()),
-            );
             let result = connect_owned_service(
                 service.kind,
                 endpoints.port(service.kind),
                 &self.runtime,
-                scan_roots_file.as_deref(),
+                self.workbench_scan_roots_file.as_deref(),
                 &mut replacement,
             );
             if let Err(error) = result {
@@ -476,15 +390,7 @@ impl ServiceSet {
 
     pub fn stop(&mut self) {
         if let Some(state_dir) = self.isolated_workbench_state.take() {
-            let mut command = Command::new(&self.runtime.executable);
-            configure_runtime_environment(&mut command);
-            command
-                .args(["workbench", "stop", "--force", "--state-dir"])
-                .arg(state_dir.path())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let _ = timed_output_with_timeout(command, Duration::from_secs(10));
+            stop_isolated_workbench(&self.runtime, state_dir.path());
         }
         for service in self.owned.iter_mut().rev() {
             service.stop();
@@ -493,12 +399,24 @@ impl ServiceSet {
     }
 }
 
+fn stop_isolated_workbench(runtime: &SelectedRuntime, state_dir: &Path) {
+    let mut command = Command::new(&runtime.executable);
+    configure_runtime_environment(&mut command);
+    command
+        .args(["workbench", "stop", "--force", "--state-dir"])
+        .arg(state_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _ = timed_output_with_timeout(command, Duration::from_secs(10));
+}
+
 fn start_workbench(
     runtime: &SelectedRuntime,
     endpoints: &ServiceEndpoints,
     workbench_dir: Option<&Path>,
     isolated_state: Option<tempfile::TempDir>,
-) -> Result<(tauri::Url, Option<tempfile::TempDir>), ServiceError> {
+) -> Result<(WorkbenchLaunch, Option<tempfile::TempDir>), ServiceError> {
     let mut command = Command::new(&runtime.executable);
     configure_runtime_environment(&mut command);
     if env::var_os("LOOPX_RUNTIME_ROOT").is_none() {
@@ -537,17 +455,26 @@ fn start_workbench(
     let output = timed_output_with_timeout(command, Duration::from_secs(60)).ok_or_else(|| {
         ServiceError("LoopX Workbench did not answer start within 60 seconds".to_string())
     })?;
-    let launch_url = parse_workbench_launch_url(
+    let launch = parse_workbench_launch(
         &String::from_utf8_lossy(&output.stdout),
         endpoints.workbench_port(),
     )?;
-    Ok((launch_url, isolated_state))
+    Ok((launch, isolated_state))
 }
 
-pub(crate) fn parse_workbench_launch_url(
+fn absolute_payload_dir(value: Option<&str>) -> Option<PathBuf> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    path.is_absolute().then_some(path)
+}
+
+pub(crate) fn parse_workbench_launch(
     stdout: &str,
     expected_port: u16,
-) -> Result<tauri::Url, ServiceError> {
+) -> Result<WorkbenchLaunch, ServiceError> {
     let payload: serde_json::Value = serde_json::from_str(stdout.trim()).map_err(|_| {
         ServiceError("LoopX Workbench returned an unreadable start response".to_string())
     })?;
@@ -581,7 +508,20 @@ pub(crate) fn parse_workbench_launch_url(
             "LoopX Workbench URL did not match expected loopback port {expected_port}"
         )));
     }
-    Ok(parsed)
+    let data_dir = absolute_payload_dir(payload["data_dir"].as_str()).or_else(|| {
+        absolute_payload_dir(payload["state_dir"].as_str()).map(|dir| dir.join("data"))
+    });
+    Ok(WorkbenchLaunch {
+        url: parsed,
+        data_dir,
+    })
+}
+
+pub(crate) fn parse_workbench_launch_url(
+    stdout: &str,
+    expected_port: u16,
+) -> Result<tauri::Url, ServiceError> {
+    parse_workbench_launch(stdout, expected_port).map(|launch| launch.url)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -675,6 +615,7 @@ pub(crate) fn owned_set_for_test(children: Vec<GroupChild>) -> ServiceSet {
         healed: false,
         workspace_launch_url: None,
         isolated_workbench_state: None,
+        workbench_scan_roots_file: None,
     }
 }
 
@@ -2521,86 +2462,174 @@ mod tests {
     }
 
     #[test]
-    fn workbench_chat_launch_passes_scan_roots_file_matching_workbench_state() {
+    fn workbench_chat_launch_passes_scan_roots_file_from_effective_workbench_data_dir() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        fs::create_dir_all(&home).unwrap();
+        let effective_data = dir.path().join("packages/daemon/archive-data");
+        let state_dir = dir.path().join("state");
 
-        // Default ordinary state directory: ~/.local/state/loopx-workbench/data/workdirs.json
-        let default_path =
-            default_workbench_scan_roots_file_with(None, None, Some(home.as_os_str())).unwrap();
-        assert_eq!(
-            default_path,
-            home.join(".local/state/loopx-workbench/data/workdirs.json")
-        );
-
-        // Legacy fallback when only loochat-workbench exists.
-        let legacy_state = home.join(".local/state/loochat-workbench");
-        fs::create_dir_all(&legacy_state).unwrap();
-        let legacy_path =
-            default_workbench_scan_roots_file_with(None, None, Some(home.as_os_str())).unwrap();
-        assert_eq!(legacy_path, legacy_state.join("data/workdirs.json"));
-
-        // Explicit WORKBENCH_STATE_DIR and LOOPX_WORKBENCH_DATA_DIR override in .env.
-        let explicit_state = dir.path().join("custom-state");
-        let custom_data = dir.path().join("custom-data");
-        fs::create_dir_all(&explicit_state).unwrap();
-        fs::write(
-            explicit_state.join(".env"),
-            format!("LOOPX_WORKBENCH_DATA_DIR='{}'\n", custom_data.display()),
+        // Explicit data_dir reported by Workbench wins over state_dir/data.
+        let launch = parse_workbench_launch(
+            &serde_json::json!({
+                "ok": true,
+                "access_url": "http://127.0.0.1:8796/?token=secret",
+                "state_dir": state_dir.to_string_lossy(),
+                "data_dir": effective_data.to_string_lossy(),
+            })
+            .to_string(),
+            8796,
         )
         .unwrap();
-        let override_path = default_workbench_scan_roots_file_with(
-            Some(explicit_state.as_os_str()),
-            None,
-            Some(home.as_os_str()),
-        )
-        .unwrap();
-        assert_eq!(override_path, custom_data.join("workdirs.json"));
-
-        // Saved launch.json envFile takes precedence over <state>/.env, matching workbench.ts.
-        let external_env = dir.path().join("external.env");
-        let external_data = dir.path().join("external-data");
-        fs::write(
-            &external_env,
-            format!("LOOPX_WORKBENCH_DATA_DIR=\"{}\"\n", external_data.display()),
-        )
-        .unwrap();
-        fs::write(
-            explicit_state.join("launch.json"),
-            serde_json::json!({ "envFile": external_env.to_string_lossy() }).to_string(),
-        )
-        .unwrap();
-        let launch_env_path = default_workbench_scan_roots_file_with(
-            Some(explicit_state.as_os_str()),
-            None,
-            Some(home.as_os_str()),
-        )
-        .unwrap();
-        assert_eq!(launch_env_path, external_data.join("workdirs.json"));
-
-        // Isolated Workbench surface uses its isolated state dir; LegacyDashboard omits it.
-        let isolated_wb =
-            ServiceEndpoints::allocate_for_surface(true, WorkspaceSurface::Workbench).unwrap();
-        let isolated_path =
-            workbench_scan_roots_file(&isolated_wb, Some(explicit_state.as_path())).unwrap();
-        assert_eq!(isolated_path, explicit_state.join("data/workdirs.json"));
-        let args = ServiceKind::Chat.command_args_for_launch(8767, Some(&isolated_path));
+        assert_eq!(launch.data_dir.as_deref(), Some(effective_data.as_path()));
+        let scan_roots = workbench_scan_roots_file_from_launch(&launch, None).unwrap();
+        assert_eq!(scan_roots, effective_data.join("workdirs.json"));
+        let args = ServiceKind::Chat.command_args_for_launch(8767, Some(&scan_roots));
         assert!(args
             .windows(2)
-            .any(|pair| pair == [OsStr::new("--scan-roots-file"), isolated_path.as_os_str()]));
+            .any(|pair| pair == [OsStr::new("--scan-roots-file"), scan_roots.as_os_str()]));
 
-        let legacy_surface =
-            ServiceEndpoints::allocate_for_surface(true, WorkspaceSurface::LegacyDashboard)
-                .unwrap();
+        // Falls back to state_dir/data only when data_dir is omitted or non-absolute.
+        let fallback_launch = parse_workbench_launch(
+            &serde_json::json!({
+                "ok": true,
+                "access_url": "http://127.0.0.1:8796/?token=secret",
+                "state_dir": state_dir.to_string_lossy(),
+                "data_dir": "./relative-ignored",
+            })
+            .to_string(),
+            8796,
+        )
+        .unwrap();
         assert_eq!(
-            workbench_scan_roots_file(&legacy_surface, Some(explicit_state.as_path())),
-            None
+            workbench_scan_roots_file_from_launch(&fallback_launch, None),
+            Some(state_dir.join("data/workdirs.json"))
         );
+
+        // Isolated fallback when both data_dir and state_dir are absent.
+        let minimal_launch = parse_workbench_launch(
+            &serde_json::json!({
+                "ok": true,
+                "access_url": "http://127.0.0.1:8796/?token=secret",
+            })
+            .to_string(),
+            8796,
+        )
+        .unwrap();
+        assert_eq!(
+            workbench_scan_roots_file_from_launch(&minimal_launch, Some(state_dir.as_path())),
+            Some(state_dir.join("data/workdirs.json"))
+        );
+
+        // LegacyDashboard omits --scan-roots-file.
         let legacy_args = ServiceKind::Chat.command_args_for_launch(8767, None);
         assert!(!legacy_args
             .iter()
             .any(|arg| arg == OsStr::new("--scan-roots-file")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workbench_surface_passes_effective_data_dir_workdirs_on_start_and_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let effective_data = dir.path().join("daemon/archive-data");
+        fs::create_dir_all(&effective_data).unwrap();
+        let endpoints =
+            ServiceEndpoints::allocate_for_surface(true, WorkspaceSurface::Workbench).unwrap();
+        let chat_port = endpoints.port(ServiceKind::Chat);
+        let workbench_port = endpoints.workbench_port();
+        let identity = serde_json::json!({
+            "package_version": "2.4.3",
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        });
+        let args_log = dir.path().join("chat-args.log");
+        let pid_file = dir.path().join("chat.pid");
+        let stub = dir.path().join("loopx");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import http.server, json, os, pathlib, sys
+
+args = sys.argv[1:]
+if "workbench" in args and "start" in args:
+    print(json.dumps({{
+        "ok": True,
+        "access_url": "http://127.0.0.1:{workbench_port}/#token=test",
+        "data_dir": {effective_data:?},
+    }}))
+    raise SystemExit(0)
+if "workbench" in args and "stop" in args:
+    print(json.dumps({{"ok": True, "state": "stopped"}}))
+    raise SystemExit(0)
+if "chat" in args:
+    with open({args_log:?}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(args) + "\n")
+    pathlib.Path({pid_file:?}).write_text(str(os.getpid()), encoding="utf-8")
+    body = json.dumps({{
+        "schema_version": "loopx_chat_readiness_v1",
+        "ok": True,
+        "state": "ready",
+        "runtime_identity": {identity_str},
+    }}).encode("utf-8")
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *_args):
+            pass
+    http.server.HTTPServer(("127.0.0.1", {chat_port}), Handler).serve_forever()
+raise SystemExit(1)
+"#,
+            workbench_port = workbench_port,
+            effective_data = effective_data.to_string_lossy(),
+            args_log = args_log.to_string_lossy(),
+            pid_file = pid_file.to_string_lossy(),
+            identity_str = identity,
+            chat_port = chat_port,
+        );
+        fs::write(&stub, script).unwrap();
+        let mut perms = fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&stub, perms).unwrap();
+
+        let runtime = SelectedRuntime {
+            executable: stub.to_string_lossy().into_owned(),
+            identity: Some(identity),
+        };
+        let mut services = ServiceSet::start_with_workbench(&runtime, &endpoints, None, |_| {})
+            .expect("start_with_workbench should succeed");
+
+        let expected = effective_data.join("workdirs.json").to_string_lossy().into_owned();
+        let read_logged = || -> Vec<Vec<String>> {
+            fs::read_to_string(&args_log)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+        let initial = read_logged();
+        assert_eq!(initial.len(), 1);
+        assert!(initial[0]
+            .windows(2)
+            .any(|pair| pair == ["--scan-roots-file", expected.as_str()]));
+
+        // Simulate Chat process exiting and verify recovery retains the exact same workdirs.json.
+        let chat_service = services
+            .owned
+            .iter_mut()
+            .find(|service| service.kind == ServiceKind::Chat)
+            .unwrap();
+        chat_service.child.inner().kill().unwrap();
+        chat_service.child.inner().wait().unwrap();
+        assert!(services.recover_exited(&endpoints, Instant::now()).unwrap());
+        let after_recovery = read_logged();
+        assert_eq!(after_recovery.len(), 2);
+        assert!(after_recovery[1]
+            .windows(2)
+            .any(|pair| pair == ["--scan-roots-file", expected.as_str()]));
+        services.stop();
     }
 
     #[test]

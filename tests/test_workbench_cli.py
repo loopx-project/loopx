@@ -954,3 +954,105 @@ def test_dynamic_scan_roots_isolates_runtime_error_and_symlink_loop(tmp_path: Pa
     assert merged_311 == (fixed.resolve(), good_dyn.resolve())
     available_311 = {item["workspace_path"] for item in ChatProjectContexts([fixed], scan_roots_file=roots_file).available()}
     assert available_311 == {str(fixed.resolve()), str(good_dyn.resolve())}
+
+
+@pytest.mark.parametrize("use_saved_env_file", [False, True])
+@pytest.mark.parametrize("data_dir_mode", ["relative", "inline_comment"])
+def test_workbench_prepare_launch_data_dir_matches_core_project_discovery(
+    workbench_tmp_path: Path, use_saved_env_file: bool, data_dir_mode: str
+):
+    from loopx.capabilities.native_chat.project_context import ChatProjectContexts
+    from loopx.control_plane.runtime.node_probe import node_typescript_flags, probe_node
+
+    probe = probe_node()
+    if not probe.ready or not probe.executable:
+        pytest.skip("Node.js runtime unavailable for workbench.ts prepareLaunch test")
+
+    state = workbench_tmp_path / "state"
+    state.mkdir()
+    app = workbench_tmp_path / "app"
+    daemon_dist = app / "packages/daemon/dist"
+    daemon_dist.mkdir(parents=True)
+    (app / "packages/web/dist").mkdir(parents=True)
+    (app / "packages/web/dist/index.html").write_text("<html></html>", encoding="utf-8")
+    (app / "node_modules").mkdir()
+    (app / "packages/daemon/package.json").write_text('{"type":"module"}', encoding="utf-8")
+    (daemon_dist / "index.js").write_text("export {};\n", encoding="utf-8")
+    (daemon_dist / "workbench-lifecycle.js").write_text(
+        "export function configuredOarSessionOwner() { return 'core'; }\n", encoding="utf-8"
+    )
+    (daemon_dist / "config.js").write_text(
+        "export function adoptLegacyEnv() {}\n", encoding="utf-8"
+    )
+
+    commented_data = workbench_tmp_path / "abs-data"
+    if data_dir_mode == "relative":
+        env_line = "LOOPX_WORKBENCH_DATA_DIR=./archive-data\n"
+        expected_data = (app / "packages/daemon/archive-data").resolve()
+    else:
+        env_line = f"LOOPX_WORKBENCH_DATA_DIR={commented_data} # data\n"
+        expected_data = commented_data.resolve()
+
+    if use_saved_env_file:
+        external_env = workbench_tmp_path / "external.env"
+        external_env.write_text(env_line, encoding="utf-8")
+        (state / ".env").write_text(
+            f"LOOPX_WORKBENCH_DATA_DIR={workbench_tmp_path / 'wrong-default-data'}\n",
+            encoding="utf-8",
+        )
+        (state / "launch.json").write_text(
+            json.dumps({"appDir": str(app), "envFile": str(external_env)}),
+            encoding="utf-8",
+        )
+    else:
+        (state / ".env").write_text(env_line, encoding="utf-8")
+
+    workbench_ts = ROOT / "loopx/control_plane/runtime/workbench.ts"
+    runner = (
+        f"import {{ prepareLaunch }} from {json.dumps(workbench_ts.as_uri())};"
+        f"const res = await prepareLaunch({json.dumps(str(state))}, "
+        f"{{ action: 'start', appDir: {json.dumps(str(app))}, sourceRoot: {json.dumps(str(ROOT))} }}, false);"
+        "console.log(JSON.stringify({ data_dir: res.env.LOOPX_WORKBENCH_DATA_DIR }));"
+    )
+    completed = subprocess.run(
+        [
+            probe.executable,
+            "--no-warnings",
+            "--experimental-strip-types",
+            *node_typescript_flags(),
+            "--input-type=module",
+            "-e",
+            runner,
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    effective_data_dir = Path(json.loads(completed.stdout)["data_dir"]).resolve()
+    assert effective_data_dir == expected_data
+
+    # Write workdirs.json ONLY into Workbench's effective data_dir (not state/data).
+    fixed_project = workbench_tmp_path / "fixed-project"
+    fixed_project.mkdir()
+    added_project = workbench_tmp_path / "added-project"
+    added_project.mkdir()
+    effective_data_dir.mkdir(parents=True, exist_ok=True)
+    effective_workdirs = effective_data_dir / "workdirs.json"
+    effective_workdirs.write_text(json.dumps([str(added_project)]), encoding="utf-8")
+
+    # Core discovers the added project via Desktop's --scan-roots-file (effective_data_dir/workdirs.json),
+    # whereas reading state/data/workdirs.json misses it.
+    discovered = {
+        item["workspace_path"]
+        for item in ChatProjectContexts([fixed_project], scan_roots_file=effective_workdirs).available()
+    }
+    assert str(added_project.resolve()) in discovered
+
+    wrong_default = {
+        item["workspace_path"]
+        for item in ChatProjectContexts([fixed_project], scan_roots_file=state / "data/workdirs.json").available()
+    }
+    assert str(added_project.resolve()) not in wrong_default
