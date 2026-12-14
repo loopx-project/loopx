@@ -129,12 +129,79 @@ def _native_scheduler_followup_argv(raw_argv: list[str]) -> list[str] | None:
     ]
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Keep the version path tiny, then load the selected CLI runtime."""
+def _broken_pipe_exit_code() -> int:
+    import signal
 
-    raw_argv = sys.argv[1:] if argv is None else list(argv)
-    if argv is None:
-        pin_utf8_stdio()
+    sigpipe = getattr(signal, "SIGPIPE", None)
+    return 128 + int(sigpipe) if sigpipe is not None else 1
+
+
+def _stdout_is_broken_pipe() -> bool:
+    """Confirm sys.stdout itself broke so internal pipe/socket errors still surface."""
+
+    stream = sys.stdout
+    if stream is None or getattr(stream, "closed", False):
+        return False
+    fd: int | None = None
+    try:
+        raw_fd = stream.fileno()
+        if isinstance(raw_fd, int) and raw_fd >= 0:
+            fd = raw_fd
+    except (AttributeError, OSError, ValueError):
+        fd = None
+    if fd is not None:
+        import select
+
+        poll_factory = getattr(select, "poll", None)
+        if poll_factory is not None:
+            try:
+                poller = poll_factory()
+                poller.register(fd, select.POLLOUT)
+                events = poller.poll(0)
+            except (OSError, ValueError):
+                return False
+            broken_mask = getattr(select, "POLLERR", 0) | getattr(select, "POLLHUP", 0)
+            return any(bool(mask & broken_mask) for _, mask in events)
+    try:
+        stream.flush()
+    except BrokenPipeError:
+        return True
+    except (AttributeError, OSError, ValueError):
+        return False
+    return False
+
+
+def _silence_broken_stdout(*, redirect_fd: bool) -> None:
+    """Redirect stdout's OS descriptor to devnull so interpreter shutdown stays quiet."""
+
+    if not redirect_fd:
+        return
+    stream = sys.stdout
+    if stream is None or getattr(stream, "closed", False):
+        return
+    try:
+        fd = stream.fileno()
+        if not isinstance(fd, int) or fd < 0:
+            return
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, fd)
+        finally:
+            os.close(devnull)
+    except (AttributeError, OSError, ValueError):
+        return
+
+
+def _flush_stdout() -> None:
+    stream = sys.stdout
+    if stream is None or getattr(stream, "closed", False):
+        return
+    flush = getattr(stream, "flush", None)
+    if callable(flush):
+        flush()
+
+
+def _dispatch_entrypoint(raw_argv: list[str], argv: list[str] | None) -> int:
     if raw_argv == ["--version"]:
         print(f"loopx {__version__}")
         return 0
@@ -157,6 +224,36 @@ def main(argv: list[str] | None = None) -> int:
     from .cli_runtime import main as runtime_main
 
     return runtime_main(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Keep the version path tiny, then load the selected CLI runtime."""
+
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    redirect_fd = argv is None
+    if argv is None:
+        pin_utf8_stdio()
+    try:
+        code = _dispatch_entrypoint(raw_argv, argv)
+    except SystemExit as exc:
+        try:
+            _flush_stdout()
+        except BrokenPipeError:
+            _silence_broken_stdout(redirect_fd=redirect_fd)
+            if exc.code in (0, None):
+                return _broken_pipe_exit_code()
+        raise
+    except BrokenPipeError:
+        if not _stdout_is_broken_pipe():
+            raise
+        _silence_broken_stdout(redirect_fd=redirect_fd)
+        return _broken_pipe_exit_code()
+    try:
+        _flush_stdout()
+    except BrokenPipeError:
+        _silence_broken_stdout(redirect_fd=redirect_fd)
+        return _broken_pipe_exit_code() if code == 0 else code
+    return code
 
 
 if __name__ == "__main__":
