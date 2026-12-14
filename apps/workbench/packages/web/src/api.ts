@@ -2130,7 +2130,7 @@ export class Api {
       note ? { decision, note } : { decision },
     );
   }
-  stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null }> {
+  stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null; droppedQueued: number; taskId: string | null }> {
     return this.request('POST', `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`, {});
   }
   stewardAckConcern(concernId: string): Promise<StewardConcernRecord> {
@@ -2793,7 +2793,7 @@ export class Api {
   }
 
   /** Stops the running turn. Messages that were waiting are not sent; their text comes back. */
-  cancel(threadId: string): Promise<{ dropped: string[]; mentions?: AgentMention[] }> {
+  cancel(threadId: string): Promise<{ dropped: string[]; mentions?: AgentMention[]; droppedHandoffs?: number }> {
     return this.request('POST', `/api/threads/${threadId}/cancel`);
   }
 
