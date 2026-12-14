@@ -1033,15 +1033,21 @@ test('a lost Pi enable acknowledgement recovers without another enable or proof 
   assert.equal(facts.enables, 1);
 });
 
-for (const failure of [409, 503]) {
-  test('refresh after an unsuccessful enable re-reads new Pi content on the same receiver: ' + failure, async t => {
+for (const [failure, paused] of [[409, false], [503, false], [503, true]] as const) {
+  test(`refresh after an unsuccessful enable re-reads new Pi content on the same receiver: ${failure}, paused=${paused}`, async t => {
     const { call, selection, facts, append, service, thread, target, manager, deps } = await setup(t, 'pi');
     const input = await selection();
+    facts.guarded = true;
+    facts.paused = false;
     facts.enableFailure = failure;
     assert.ok((await call(input)).status >= 400);
     assert.equal(service.binding(thread.id)?.handoff?.phase, 'activating');
     assert.equal(target.continue_goal, false);
     facts.enableFailure = 0;
+    if (paused) {
+      facts.paused = true;
+      target.updated_at = 'owner-paused';
+    }
     append('Latest revision');
     const restarted = new LoopxService(deps);
     manager.loopx = restarted;
@@ -1058,7 +1064,9 @@ for (const failure of [409, 503]) {
     const result = await restarted.handoffs.apply(manager, thread.id, { ...input, revision: fresh.revision! });
     assert.equal(result.handoff.sessionId, receiver);
     assert.equal(result.handoff.phase, 'completed');
-    assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 2, 1]);
+    assert.equal(result.handoff.autoContinue, !paused);
+    assert.equal(target.continue_goal, !paused);
+    assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 2, paused ? 0 : 1]);
   });
 }
 

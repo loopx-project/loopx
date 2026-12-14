@@ -198,13 +198,16 @@ export class HandoffCore extends ManagedSessions {
   async recoverActivation(checkpoint: HandoffCheckpoint): Promise<HandoffCheckpoint> {
     requireHandoff(checkpoint.phase === 'activating' && checkpoint.sessionId && checkpoint.turnId, 'receiver');
     const native = await this.continuation(checkpoint);
-    if (native.continue_goal === true || native.continuation_paused === true) return checkpoint;
+    if (native.continue_goal === true) return checkpoint;
     requireHandoff(native.continue_goal === false, 'receiver');
     const released: HandoffCheckpoint = { ...checkpoint, phase: 'releasing' };
     const view = await this.receiver(released);
     const last = view.messages.at(-1);
-    requireHandoff(view.session.status === 'ready' && !view.session.active_turn_id && !view.active_turn
-      && last?.role === 'agent' && last.turn_id === checkpoint.turnId, 'receiver');
+    // An explicit pause can follow either a failed write or a successful
+    // enable with later work. Never append a new proof to the latter.
+    const sameProof = last?.role === 'agent' && last.turn_id === checkpoint.turnId;
+    if (native.continuation_paused && !sameProof) return checkpoint;
+    requireHandoff(sameProof && view.session.status === 'ready' && !view.session.active_turn_id && !view.active_turn, 'receiver');
     await this.confirmDetached(released);
     return released;
   }
