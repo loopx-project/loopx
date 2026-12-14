@@ -278,11 +278,85 @@ def _error_packet(
     return packet
 
 
+def _require_non_empty_path(value: str, flag: str) -> Path:
+    if not str(value).strip():
+        raise ValueError(f"{flag} must be a non-empty path")
+    return Path(str(value)).expanduser()
+
+
+def _invalid_configuration_packet(
+    *, goal_id: str | None, command: str, execute: bool
+) -> dict[str, object]:
+    return _error_packet(
+        goal_id=goal_id,
+        operation=command.replace("-", "_"),
+        execute=execute,
+        blocker="invalid_configuration",
+        summary="the Goal Channel configuration is invalid",
+    )
+
+
+def _emit_invalid_configuration(
+    *,
+    goal_id: str | None,
+    command: str,
+    execute: bool,
+    args: argparse.Namespace,
+    print_payload: PrintPayload,
+    output_format: OutputFormat,
+) -> int:
+    payload = _invalid_configuration_packet(
+        goal_id=goal_id, command=command, execute=execute
+    )
+    print_payload(payload, output_format(args), render_goal_channel_markdown)
+    return 1
+
+
+def _validate_optional_paths(args: argparse.Namespace) -> None:
+    target_path_arg = getattr(args, "target_path", None)
+    if target_path_arg is not None:
+        _require_non_empty_path(str(target_path_arg), "--target-path")
+    binding_path_arg = getattr(args, "binding_path", None)
+    if binding_path_arg is not None:
+        _require_non_empty_path(str(binding_path_arg), "--binding-path")
+
+
+def _load_registry_and_runtime_root(
+    *,
+    command: str,
+    registry_path: Path,
+    runtime_root_arg: str | None,
+) -> tuple[dict[str, Any], Path]:
+    if runtime_root_arg is not None:
+        if not str(runtime_root_arg).strip():
+            raise ValueError("--runtime-root must be a non-empty path")
+        if command == "target":
+            return {}, resolve_runtime_root(
+                {}, runtime_root_arg, registry_path=registry_path
+            )
+    expanded_registry = registry_path.expanduser()
+    if expanded_registry.is_symlink() and not expanded_registry.exists():
+        raise FileNotFoundError(f"registry path is a broken symlink: {registry_path}")
+    registry = load_registry(registry_path)
+    if runtime_root_arg is None:
+        raw_common = registry.get("common_runtime_root")
+        if raw_common is not None and (
+            not isinstance(raw_common, str) or not raw_common.strip()
+        ):
+            raise ValueError("registry common_runtime_root must be a non-empty path")
+    runtime_root = resolve_runtime_root(
+        registry,
+        runtime_root_arg,
+        registry_path=registry_path,
+    )
+    return registry, runtime_root
+
+
 def _target_path(args: argparse.Namespace, runtime_root: Path) -> Path:
     value = getattr(args, "target_path", None)
     return (
-        Path(str(value)).expanduser()
-        if value
+        _require_non_empty_path(str(value), "--target-path")
+        if value is not None
         else default_goal_channel_target_path(runtime_root)
     )
 
@@ -323,8 +397,8 @@ def _source_context(
         else load_registry(source_registry_path)
     )
     binding_path = (
-        Path(binding_path_arg).expanduser()
-        if binding_path_arg
+        _require_non_empty_path(binding_path_arg, "--binding-path")
+        if binding_path_arg is not None
         else default_goal_channel_binding_path(source_registry_path)
     )
     source_runtime_root = Path(str(source_route["source_runtime_root"]))
@@ -463,19 +537,39 @@ def handle_goal_channel_command(
     command = str(args.goal_channel_command)
     execute = bool(getattr(args, "execute", False))
     goal_id = str(args.goal_id) if command not in {"attach", "target"} else None
-    registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(
-        registry,
-        runtime_root_arg,
-        registry_path=registry_path,
-    )
+    try:
+        _validate_optional_paths(args)
+        registry, runtime_root = _load_registry_and_runtime_root(
+            command=command,
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+        )
+    except (ValueError, OSError):
+        return _emit_invalid_configuration(
+            goal_id=goal_id,
+            command=command,
+            execute=execute,
+            args=args,
+            print_payload=print_payload,
+            output_format=output_format,
+        )
     if command == "runtime":
         assert goal_id is not None
-        source_registry, source_registry_path, _, _ = _source_context(
-            registry=registry,
-            registry_path=registry_path,
-            goal_id=goal_id,
-        )
+        try:
+            source_registry, source_registry_path, _, _ = _source_context(
+                registry=registry,
+                registry_path=registry_path,
+                goal_id=goal_id,
+            )
+        except (ValueError, OSError):
+            return _emit_invalid_configuration(
+                goal_id=goal_id,
+                command=command,
+                execute=execute,
+                args=args,
+                print_payload=print_payload,
+                output_format=output_format,
+            )
         payload = run_goal_channel_runtime(
             args, registry=source_registry, registry_path=source_registry_path
         )
@@ -485,11 +579,21 @@ def handle_goal_channel_command(
         # Original-Agent continuations do not call Lark. They must remain
         # readable/settleable even if that transport extension is unavailable.
         assert goal_id is not None
-        _, source_path, source_binding, source_root = _source_context(
-            registry=registry,
-            registry_path=registry_path,
-            goal_id=goal_id,
-        )
+        try:
+            _, source_path, source_binding, source_root = _source_context(
+                registry=registry,
+                registry_path=registry_path,
+                goal_id=goal_id,
+            )
+        except (ValueError, OSError):
+            return _emit_invalid_configuration(
+                goal_id=goal_id,
+                command=command,
+                execute=execute,
+                args=args,
+                print_payload=print_payload,
+                output_format=output_format,
+            )
         payload = run_goal_channel_operation(
             args,
             context=GoalChannelOperationContext(
@@ -507,12 +611,22 @@ def handle_goal_channel_command(
         or getattr(args, "auto_notify_blocked_notices", None) is True
     ):
         assert goal_id is not None
-        _, source_registry_path, binding_path, _ = _source_context(
-            registry=registry,
-            registry_path=registry_path,
-            goal_id=goal_id,
-            binding_path_arg=getattr(args, "binding_path", None),
-        )
+        try:
+            _, source_registry_path, binding_path, _ = _source_context(
+                registry=registry,
+                registry_path=registry_path,
+                goal_id=goal_id,
+                binding_path_arg=getattr(args, "binding_path", None),
+            )
+        except (ValueError, OSError):
+            return _emit_invalid_configuration(
+                goal_id=goal_id,
+                command=command,
+                execute=execute,
+                args=args,
+                print_payload=print_payload,
+                output_format=output_format,
+            )
         default_binding_path = default_goal_channel_binding_path(source_registry_path)
     else:
         binding_path = None
@@ -544,12 +658,22 @@ def handle_goal_channel_command(
         or getattr(args, "auto_notify_blocked_notices", None) is False
     ):
         assert goal_id is not None
-        source_registry, _, binding_path, _ = _source_context(
-            registry=registry,
-            registry_path=registry_path,
-            goal_id=goal_id,
-            binding_path_arg=getattr(args, "binding_path", None),
-        )
+        try:
+            source_registry, _, binding_path, _ = _source_context(
+                registry=registry,
+                registry_path=registry_path,
+                goal_id=goal_id,
+                binding_path_arg=getattr(args, "binding_path", None),
+            )
+        except (ValueError, OSError):
+            return _emit_invalid_configuration(
+                goal_id=goal_id,
+                command=command,
+                execute=execute,
+                args=args,
+                print_payload=print_payload,
+                output_format=output_format,
+            )
         try:
             payload = configure_lark_goal_channel_automation(
                 registry=source_registry,
