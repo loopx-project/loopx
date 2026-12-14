@@ -16,6 +16,7 @@ import {
 import type { ThreadManager } from '../src/threads.js';
 import { createStitchToolBridge, STITCH_TOOL_NAMES } from '../src/stitch-tool-bridge.js';
 import { runProbeForTemplate } from '../src/product-loop-probes.js';
+import { ProactiveSandbox } from '../src/proactive-sandbox.js';
 
 const scratch = mkdtempSync(join(tmpdir(), 'loopx-product-loops-test-'));
 writeFileSync(join(scratch, 'gitconfig'), '');
@@ -87,10 +88,12 @@ interface Harness {
 }
 
 function harness(options: {
+  sandbox?: ProactiveSandbox;
   initialProbe?: ProbeResult;
   build?: ProductLoopsDeps['buildRunner'];
   probeRunner?: ProductLoopsDeps['probeRunner'];
   prFailure?: 'push' | 'gh';
+  beforePublication?: (cmd: string) => void;
 } = {}): Harness {
   const repo = makeRepo();
   const dataDir = join(scratch, `data-${++repoCount}`);
@@ -107,10 +110,12 @@ function harness(options: {
   };
   const service = new ProductLoopsService({
     dataDir,
+    sandbox: options.sandbox,
     probeRunner: options.probeRunner ?? (async () => structuredClone(probes.shift() ?? fallbackProbe)),
     buildRunner: options.build ?? build,
     prCommandRunner: async (cmd, args) => {
       prCommands.push({ cmd, args });
+      options.beforePublication?.(cmd);
       if (options.prFailure === 'push' && cmd === 'git' && args[0] === 'push') throw new Error('push blocked');
       if (options.prFailure === 'gh' && cmd === 'gh') throw new Error('gh unavailable');
       if (cmd === 'gh') return { stdout: 'https://github.com/acme/demo/pull/42\n', stderr: '' };
@@ -160,7 +165,9 @@ test('probe → options → selection → sandbox build/PR → reflection persis
   assert.equal(built.activeCycle?.build?.prUrl, 'https://github.com/acme/demo/pull/42');
   assert.equal(built.activeCycle?.build?.testStatus, 'passed');
   assert.ok(built.activeCycle?.build?.files.some(file => file.path === 'fix.ts'));
-  assert.ok(h.prCommands.some(call => call.cmd === 'git' && call.args[0] === 'push'));
+  const branch = built.activeCycle!.build!.branch;
+  const push = h.prCommands.find(call => call.cmd === 'git' && call.args[0] === 'push');
+  assert.equal(push?.args.at(-1), `${git(h.repo, 'rev-parse', branch)}:refs/heads/${branch}`);
   assert.ok(h.prCommands.every(call => !call.args.includes('merge')));
   assert.equal(git(h.repo, 'rev-parse', 'main'), git(h.repo, 'rev-parse', 'HEAD'));
 
@@ -763,6 +770,125 @@ test('losing the build checkout prevents test execution and publication even aft
   assert.deepEqual(built.activeCycle?.build?.files, []);
   assert.deepEqual(h.prCommands, []);
 });
+
+test('a branch switch after reading changes cannot qualify the original candidate', async () => {
+  let root = '';
+  let switched = false;
+  class SwitchedSandbox extends ProactiveSandbox {
+    override async changes(repo: string, id: string) {
+      const changes = await super.changes(repo, id);
+      if (!switched) {
+        switched = true;
+        git(root, 'switch', '--quiet', '-c', 'personal-work', 'main');
+      }
+      return changes;
+    }
+  }
+  const h: Harness = harness({
+    sandbox: new SwitchedSandbox(),
+    build: async context => {
+      root = context.sandbox.root;
+      return h.build(context);
+    },
+  });
+  const loop = await createLoop(h, {
+    testCommand: [process.execPath, '-e', [
+      'const fs = require("node:fs");',
+      'fs.writeFileSync("test-ran", "");',
+      'process.exit(fs.existsSync("fix.ts") ? 1 : 0);',
+    ].join('\n')],
+  });
+  const observed = await h.service.runProbe(loop.id);
+  const built = await h.service.buildCycle(loop.id, observed.activeCycle!.id);
+  assert.equal(git(root, 'branch', '--show-current'), 'personal-work');
+  assert.equal(existsSync(join(root, 'test-ran')), false);
+  assert.deepEqual(h.prCommands, []);
+  assert.equal(built.activeCycle?.stage, 'failed');
+  const surface = h.service.buildGoalSurfaceDataModel('goal-1').pr;
+  assert.equal(surface?.testStatus, 'failed');
+  assert.doesNotMatch(surface!.testReport, /4 passed/);
+  assert.equal(git(root, 'status', '--porcelain'), '');
+});
+
+for (const exitCode of [0, 1]) test(`a test that moves HEAD and exits ${exitCode} cannot certify the replacement commit`, async () => {
+  const h = harness();
+  const loop = await createLoop(h, {
+    testCommand: [process.execPath, '-e', [
+      'require("node:child_process").execFileSync("git", [',
+      '  "-c", "user.name=Tester", "-c", "user.email=tester@example.com",',
+      '  "commit", "--allow-empty", "-m", "replacement"]);',
+      `process.exit(${exitCode});`,
+    ].join('\n')],
+  });
+  const observed = await h.service.runProbe(loop.id);
+  const built = await h.service.buildCycle(loop.id, observed.activeCycle!.id);
+  const build = built.activeCycle!.build!;
+  assert.equal(git(h.repo, 'log', '-1', '--format=%s', build.branch), 'replacement');
+  assert.equal(built.activeCycle?.stage, 'failed');
+  assert.equal(build.testStatus, 'failed');
+  assert.deepEqual(build.files, []);
+  assert.equal(build.testReport, undefined);
+  assert.deepEqual(h.prCommands, []);
+  assert.equal(h.service.getLoop(loop.id).cycle?.build?.testStatus, 'failed');
+});
+
+test('a test that rewrites tracked files leaves them for inspection without publishing', async () => {
+  let root = '';
+  const h: Harness = harness({
+    build: async context => {
+      root = context.sandbox.root;
+      return h.build(context);
+    },
+  });
+  const loop = await createLoop(h, {
+    testCommand: [process.execPath, '-e', 'require("node:fs").writeFileSync("fix.ts", "local edit")'],
+  });
+  const observed = await h.service.runProbe(loop.id);
+  const built = await h.service.buildCycle(loop.id, observed.activeCycle!.id);
+  const build = built.activeCycle!.build!;
+  assert.equal(readFileSync(join(root, 'fix.ts'), 'utf8'), 'local edit');
+  assert.equal(build.testStatus, 'failed');
+  assert.deepEqual(h.prCommands, []);
+});
+
+test('a runner exception cannot turn partial writes into a verified PR', async () => {
+  const h = harness({
+    build: async ({ sandbox }) => {
+      writeFileSync(join(sandbox.root, 'partial.ts'), 'export const partial = true;');
+      throw new Error('runner aborted');
+    },
+  });
+  const loop = await createLoop(h, { testCommand: [process.execPath, '-e', 'process.exit(0)'] });
+  const observed = await h.service.runProbe(loop.id);
+  const built = await h.service.buildCycle(loop.id, observed.activeCycle!.id);
+  assert.equal(built.activeCycle?.stage, 'failed');
+  assert.match(built.activeCycle!.build!.error!, /runner aborted/);
+  assert.deepEqual(h.prCommands, []);
+});
+
+for (const transport of ['push', 'gh'] as const) {
+  test(`a changed local branch after ${transport} failure cannot stand in for the tested checkout`, async () => {
+    let root = '';
+    const h: Harness = harness({
+      build: async context => {
+        root = context.sandbox.root;
+        return h.build(context);
+      },
+      prFailure: transport,
+      beforePublication: cmd => {
+        if (cmd === (transport === 'push' ? 'git' : 'gh')) git(root, 'commit', '--allow-empty', '-m', 'untested');
+      },
+    });
+    const loop = await createLoop(h);
+    const observed = await h.service.runProbe(loop.id);
+    const built = await h.service.buildCycle(loop.id, observed.activeCycle!.id);
+    assert.equal(git(root, 'log', '-1', '--format=%s'), 'untested');
+    assert.equal(built.activeCycle?.stage, 'failed');
+    assert.equal(built.activeCycle?.build?.testStatus, 'failed');
+    assert.equal(built.activeCycle?.build?.testReport, undefined);
+    assert.deepEqual(built.activeCycle?.build?.files, []);
+  });
+}
 
 test('failed verification or empty sandbox work never opens a PR', async () => {
   const h = harness({
