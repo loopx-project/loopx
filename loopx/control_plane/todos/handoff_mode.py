@@ -24,7 +24,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ...paths import effective_runtime_root
+from ...paths import resolve_runtime_root
 from ..goals.active_state_metadata import parse_state_frontmatter
 
 HANDOFF_MODE_SCHEMA_VERSION = "goal_handoff_mode_v0"
@@ -88,6 +88,44 @@ def _resolve_state(
     )
 
 
+def _require_registered_goal_runtime_root(
+    *,
+    registry_path: Path,
+    goal_id: str,
+    runtime_root_arg: str | None = None,
+) -> tuple[str, Path]:
+    from ...registry import find_registry_goal
+    from ..projects.registry_codec import load_registry
+
+    normalized_goal_id = str(goal_id or "").strip()
+    if (
+        not normalized_goal_id
+        or normalized_goal_id in {".", ".."}
+        or "/" in normalized_goal_id
+        or "\\" in normalized_goal_id
+        or Path(normalized_goal_id).name != normalized_goal_id
+    ):
+        raise HandoffModeError(
+            "goal id must be a non-empty single path segment",
+            code="invalid_goal_id",
+            payload={"goal_id": normalized_goal_id},
+        )
+    registry = load_registry(registry_path)
+    if find_registry_goal(registry, normalized_goal_id) is None:
+        raise HandoffModeError(
+            f"goal id not found in registry: {normalized_goal_id}",
+            code="goal_not_found",
+            payload={"goal_id": normalized_goal_id},
+        )
+    override = str(runtime_root_arg) if runtime_root_arg is not None else None
+    runtime_root = resolve_runtime_root(
+        registry,
+        override,
+        registry_path=registry_path,
+    )
+    return normalized_goal_id, runtime_root
+
+
 def show_goal_handoff_mode(
     *,
     registry_path: Path,
@@ -98,15 +136,20 @@ def show_goal_handoff_mode(
 ) -> dict[str, Any]:
     from .provider_handoff_mode import read_canonical_handoff_mode
 
+    normalized_goal_id, runtime_root = _require_registered_goal_runtime_root(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        runtime_root_arg=runtime_root_arg,
+    )
     canonical = read_canonical_handoff_mode(
-        runtime_root=effective_runtime_root(registry_path, runtime_root_arg), goal_id=goal_id)
+        runtime_root=runtime_root, goal_id=normalized_goal_id)
     if canonical is not None:
         return {"ok": True, "schema_version": HANDOFF_MODE_SCHEMA_VERSION, "action": "show",
-                "goal_id": goal_id, **canonical,
+                "goal_id": normalized_goal_id, **canonical,
                 "handoff_mode": normalize_handoff_mode(canonical["handoff_mode"]), "source": "canonical_provider"}
     _project, resolved_state_file = _resolve_state(
         registry_path=registry_path,
-        goal_id=goal_id,
+        goal_id=normalized_goal_id,
         project=project,
         state_file=state_file,
     )
@@ -118,7 +161,7 @@ def show_goal_handoff_mode(
         "ok": True,
         "schema_version": HANDOFF_MODE_SCHEMA_VERSION,
         "action": "show",
-        "goal_id": goal_id,
+        "goal_id": normalized_goal_id,
         "handoff_mode": normalize_handoff_mode(raw),
         "source": "frontmatter" if str(raw or "").strip() else "default",
         "state_file": str(resolved_state_file),
@@ -144,12 +187,16 @@ def set_goal_handoff_mode(
             "handoff-mode set requires an explicit --mode value",
             code="invalid_handoff_mode",
         )
+    normalized_goal_id, runtime_root = _require_registered_goal_runtime_root(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        runtime_root_arg=runtime_root_arg,
+    )
     from .provider_handoff_mode import set_canonical_handoff_mode
 
-    runtime_root = effective_runtime_root(registry_path, runtime_root_arg)
     return set_canonical_handoff_mode(
         runtime_root=runtime_root,
-        goal_id=goal_id,
+        goal_id=normalized_goal_id,
         mode=requested,
         operation_id=operation_id,
         dry_run=dry_run,

@@ -123,6 +123,7 @@ def handle_handoff_mode_command(
         "project": Path(args.project).expanduser() if args.project else None,
         "state_file": Path(args.state_file).expanduser() if args.state_file else None,
     }
+    goal_id = str(args.goal_id or "").strip()
     try:
         action = args.handoff_mode_command
         plan = getattr(args, "plan", None)
@@ -139,7 +140,7 @@ def handle_handoff_mode_command(
             payload = migrate_registered_handoff_mode(
                 registry_path=registry_path,
                 runtime_root=runtime_root_arg,
-                goal_id=args.goal_id, action=action, plan=plan, mode=args.mode,
+                goal_id=goal_id, action=action, plan=plan, mode=args.mode,
                 plan_sha256=plan_sha256, execute=execute,
             )
         elif plan or plan_sha256 or execute:
@@ -149,7 +150,7 @@ def handle_handoff_mode_command(
                 raise ValueError("handoff-mode show does not accept set options")
             payload = show_goal_handoff_mode(
                 registry_path=registry_path,
-                goal_id=args.goal_id,
+                goal_id=goal_id,
                 runtime_root_arg=runtime_root_arg,
                 **path_args,
             )
@@ -158,7 +159,7 @@ def handle_handoff_mode_command(
                 raise ValueError("handoff-mode set requires --mode")
             payload = set_goal_handoff_mode(
                 registry_path=registry_path,
-                goal_id=args.goal_id,
+                goal_id=goal_id,
                 mode=args.mode,
                 runtime_root_arg=runtime_root_arg,
                 operation_id=args.operation_id, dry_run=args.dry_run,
@@ -170,7 +171,7 @@ def handle_handoff_mode_command(
             "ok": False,
             "schema_version": "goal_handoff_mode_v0",
             "action": getattr(args, "handoff_mode_command", None),
-            "goal_id": args.goal_id,
+            "goal_id": goal_id,
             "error": str(exc),
             "error_code": exc.code,
         }
@@ -179,7 +180,7 @@ def handle_handoff_mode_command(
             "ok": False,
             "schema_version": "goal_handoff_mode_v0",
             "action": getattr(args, "handoff_mode_command", None),
-            "goal_id": args.goal_id,
+            "goal_id": goal_id,
             "error": str(exc),
             **exc.to_payload(),
         }
@@ -188,7 +189,7 @@ def handle_handoff_mode_command(
             "ok": False,
             "schema_version": "goal_handoff_mode_v0",
             "action": getattr(args, "handoff_mode_command", None),
-            "goal_id": args.goal_id,
+            "goal_id": goal_id,
             "error": str(exc),
             "error_code": exc.__class__.__name__,
         }
