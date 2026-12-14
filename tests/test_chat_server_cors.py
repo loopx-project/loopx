@@ -262,6 +262,7 @@ def test_macos_launchagent_scan_roots_file_recovery_and_real_chat_preview(
     workdirs_file.write_text(json.dumps([str(outside_project)]), encoding="utf-8")
 
     for name, body in (
+        ("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n"),
         ("launchctl", "#!/bin/sh\nexit 0\n"),
         (
             "curl",
