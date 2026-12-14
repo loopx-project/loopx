@@ -95,6 +95,8 @@ export interface StewardTaskRecord {
   status: StewardTaskStatus;
   lastTurnId: string | null;
   expectedLastTurnId?: string | null;
+  /** Keep explicit thread admission across approval and workspace waits. */
+  queueIfThreadBusy?: boolean;
   returnRoute: StewardReturnRoute | null;
   clientRequestId?: string | null;
   resultSummary?: string | null;
@@ -316,6 +318,7 @@ interface StewardTaskRow {
   last_turn_id: string | null;
   has_expected_last_turn_id: number;
   expected_last_turn_id: string | null;
+  queue_if_thread_busy: number;
   return_route_json: string | null;
   parent_goal_id?: string | null;
   parent_thread_id?: string | null;
@@ -513,6 +516,7 @@ function rowToTask(row: StewardTaskRow): StewardTaskRecord {
     status: row.status as StewardTaskStatus,
     // Older queues stored the previous turn here even before admission.
     lastTurnId: row.status === 'queued_workspace' || row.status === 'awaiting_approval' ? null : row.last_turn_id,
+    ...(row.queue_if_thread_busy === 1 ? { queueIfThreadBusy: true } : {}),
     ...(row.has_expected_last_turn_id === 1 ? { expectedLastTurnId: row.expected_last_turn_id } : {}),
     returnRoute,
     ...(row.client_request_id ? { clientRequestId: row.client_request_id } : {}),
@@ -685,6 +689,7 @@ export class StewardDispatchService {
         last_turn_id TEXT,
         has_expected_last_turn_id INTEGER NOT NULL DEFAULT 0,
         expected_last_turn_id TEXT,
+        queue_if_thread_busy INTEGER NOT NULL DEFAULT 0,
         return_route_json TEXT,
         parent_goal_id TEXT,
         parent_thread_id TEXT,
@@ -718,6 +723,9 @@ export class StewardDispatchService {
     }
     if (!cols.has('expected_last_turn_id')) {
       this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN expected_last_turn_id TEXT`);
+    }
+    if (!cols.has('queue_if_thread_busy')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN queue_if_thread_busy INTEGER NOT NULL DEFAULT 0`);
     }
     if (!cols.has('promoted_goal_id')) {
       this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN promoted_goal_id TEXT`);
@@ -990,12 +998,12 @@ export class StewardDispatchService {
           id, plan_id, title, objective, done_when_json, readonly, owner_step,
           agent, model, effort, permission_mode, source_cwd, resolved_cwd, lock_dir,
           workspace_policy, workspace_resolved_json, thread_id, status,
-          last_turn_id, has_expected_last_turn_id, expected_last_turn_id,
+          last_turn_id, has_expected_last_turn_id, expected_last_turn_id, queue_if_thread_busy,
           return_route_json, parent_goal_id, parent_thread_id, client_request_id, result_summary,
           queue_seq, error_message,
           created_at, updated_at, started_at, settled_at,
           promoted_goal_id, promoted_at, supervision_fenced
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         task.id,
@@ -1019,6 +1027,7 @@ export class StewardDispatchService {
         task.lastTurnId,
         task.expectedLastTurnId !== undefined ? 1 : 0,
         task.expectedLastTurnId ?? null,
+        task.queueIfThreadBusy === true ? 1 : 0,
         task.returnRoute ? JSON.stringify(task.returnRoute) : null,
         parentGoalId,
         parentThreadId,
@@ -2006,7 +2015,6 @@ export class StewardDispatchService {
       useWorktree: boolean;
       existingThreadId?: string | null;
       promptOverride?: string;
-      queueIfThreadBusy?: boolean;
       suppressAutoDrain?: boolean;
       wasQueued?: boolean;
     },
@@ -2067,7 +2075,7 @@ export class StewardDispatchService {
 
       const started = await this.deps.manager.startTurn(thread.id, {
         text: promptText,
-        queue: opts.queueIfThreadBusy === true,
+        queue: task.queueIfThreadBusy === true,
         ...(task.expectedLastTurnId !== undefined ? { expectedLastTurnId: task.expectedLastTurnId } : {}),
       }, undefined, false, undefined, {
         beforeStart: (id) => {
@@ -2127,7 +2135,7 @@ export class StewardDispatchService {
    */
   private async dispatchPersistedTask(
     task: StewardTaskRecord,
-    opts: { existingThreadId?: string | null; promptOverride?: string; queueIfThreadBusy?: boolean } = {},
+    opts: { existingThreadId?: string | null; promptOverride?: string } = {},
   ): Promise<{ task: StewardTaskRecord; turnId: string | null; queuedId: string | null }> {
     if (task.supervisionFenced || task.promotedGoalId !== null) {
       throw new HttpError(409, 'task_supervision_fenced', {
@@ -2175,7 +2183,6 @@ export class StewardDispatchService {
         useWorktree: ws.useWorktree,
         existingThreadId: opts.existingThreadId,
         promptOverride: opts.promptOverride,
-        queueIfThreadBusy: opts.queueIfThreadBusy,
       });
     };
 
@@ -2726,6 +2733,7 @@ export class StewardDispatchService {
         // The predecessor is a fence, never the result of this request.
         lastTurnId: null,
         ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}),
+        ...(input.queue === true ? { queueIfThreadBusy: true } : {}),
         returnRoute,
         ...(clientRequestId ? { clientRequestId } : {}),
         queueSeq: null,
@@ -2754,7 +2762,6 @@ export class StewardDispatchService {
       const dispatched = await this.dispatchPersistedTask(task, {
         existingThreadId: thread.id,
         promptOverride: message,
-        queueIfThreadBusy: input.queue === true,
       });
       if (parentThreadId && parentThreadId !== thread.id) {
         this.deps.manager.notifyCoordination(parentThreadId);
