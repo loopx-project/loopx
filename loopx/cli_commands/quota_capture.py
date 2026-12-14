@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import socket
 import stat
@@ -51,6 +52,7 @@ from .quota_context_reader import (
 )
 
 MAX_INLINE_WORK_RESPONSE_BYTES = 9000
+_LOG = logging.getLogger(__name__)
 
 
 def native_context_activation(args: argparse.Namespace) -> dict[str, Any]:
@@ -549,8 +551,12 @@ def _progressive_context_capture_view_with_initial_reference(
                     payload,
                 ),
             )
-        except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
-            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
+            _LOG.debug(
+                "Best-effort pre-allocation context-delivery pruning failed: %s",
+                type(exc).__name__,
+                exc_info=True,
+            )
         directory = Path(tempfile.mkdtemp(prefix="context-", dir=root))
     if payload.get("schema_version") == COMPLETE_TURN_DECISION_VERSION:
         surface = "complete_turn"
@@ -821,8 +827,12 @@ def budgeted_settlement_result(
                 runtime_root=resolved_runtime,
                 protected_names=lambda: protected_context_delivery_names(root, payload),
             )
-        except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
-            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
+            _LOG.debug(
+                "Best-effort pre-allocation context-delivery pruning failed: %s",
+                type(exc).__name__,
+                exc_info=True,
+            )
         directory = Path(tempfile.mkdtemp(prefix="settlement-", dir=root))
         saved = directory / "result.json"
         digest = write_decision_capture(saved, payload)

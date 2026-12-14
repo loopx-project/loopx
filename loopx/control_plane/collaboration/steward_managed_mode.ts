@@ -641,7 +641,9 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   if (request.registered_watch !== undefined) {
     const source = requireJsonObject(params.registered_watch, "current watch source");
     const watch = requireJsonObject(request.registered_watch, "original watch source");
-    if (request.work_kind !== "native_turn" || expectedHost !== "codex-app-server" || actor.agent_id === AGENT_ID
+    if (request.work_kind !== "native_turn"
+        || (expectedHost !== "codex-app-server" && expectedHost !== "ark-managed-agent")
+        || actor.agent_id === AGENT_ID
         || request.creation_request !== undefined || request.advancement_choices !== undefined
         || !request.todo_id || source.todo_id !== request.todo_id || (!turn && session.continue_goal !== true)
         || Object.keys(source).length !== Object.keys(watch).length
@@ -2048,9 +2050,23 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   }
   const readonly = {type: "readOnly", networkAccess: false};
   const codex = params.host === "codex-app-server";
+  const arkMa = params.host === "ark-managed-agent";
   if (params.registered_watch !== undefined) {
-    if (!codex || requireJsonObject(params.registered_watch, "original watch").todo_id !== identity.todo_id) {
+    if ((!codex && !arkMa) || requireJsonObject(params.registered_watch, "original watch").todo_id !== identity.todo_id) {
       throw new EffectRuntimeRequestError("the managed watch no longer owns this observation");
+    }
+    if (arkMa) {
+      const paths = actor.workspace_path.startsWith("/") ? posix : win32;
+      if (!paths.isAbsolute(actor.workspace_path)) {
+        throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
+      }
+      return {
+        type: "remote_managed_sandbox",
+        sandboxEnforced: true,
+        readOnlyEnforced: false,
+        workspacePath: paths.resolve(actor.workspace_path),
+        admittedWriteScope: "read_only_advisory",
+      };
     }
     return readonly;
   }

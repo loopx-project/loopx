@@ -122,6 +122,11 @@ async function setupLegacyFixture(events: JsonObject[], runs: JsonObject[] = [])
     eventLog,
     registryPath,
     invokeArchival,
+    preflight: (observedAt?: string) => preflightPriorHostTurnCloseout({
+      schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
+      runtime_root: root, goal_id: GOAL, agent_id: AGENT, exclude_turn_instance_id: "current",
+      ...(observedAt === undefined ? {} : {observed_at: observedAt}),
+    }),
     close: () => rm(root, {recursive: true, force: true}),
   };
 }
@@ -171,13 +176,7 @@ test("explicit archival closes side-effect-free todo and replan Turns idempotent
     },
   ]);
   try {
-    const pre = await preflightPriorHostTurnCloseout({
-      schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
-      runtime_root: fx.root,
-      goal_id: GOAL,
-      agent_id: AGENT,
-      exclude_turn_instance_id: "current",
-    });
+    const pre = await fx.preflight();
     assert.equal(pre.status, "candidate");
     assert.deepEqual(pre.archival_eligibility, {
       side_effect_free: true,
@@ -219,13 +218,7 @@ test("explicit archival closes side-effect-free todo and replan Turns idempotent
     assert.equal(replayReplan.idempotent_replay, true);
 
     // Next candidate is now turn-todo; archive it too.
-    const nextPre = await preflightPriorHostTurnCloseout({
-      schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
-      runtime_root: fx.root,
-      goal_id: GOAL,
-      agent_id: AGENT,
-      exclude_turn_instance_id: "current",
-    });
+    const nextPre = await fx.preflight();
     assert.equal((nextPre.candidate as JsonObject).prior_turn_instance_id, "turn-todo");
 
     const firstTodo = await fx.invokeArchival({
@@ -237,13 +230,7 @@ test("explicit archival closes side-effect-free todo and replan Turns idempotent
     assert.equal(firstTodo.appended, true);
     assert.equal(firstTodo.replay_phase, "settled");
 
-    const cleared = await preflightPriorHostTurnCloseout({
-      schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
-      runtime_root: fx.root,
-      goal_id: GOAL,
-      agent_id: AGENT,
-      exclude_turn_instance_id: "current",
-    });
+    const cleared = await fx.preflight();
     assert.equal(cleared.status, "none");
   } finally {
     await fx.close();
@@ -255,30 +242,21 @@ test("auto_stale_turn enforces 4h (TTL + 1h) staleness threshold and rejects sid
     todoReceipt("turn-fresh", "todo_alpha", "2026-12-10T09:50:00Z"),
   ]);
   try {
-    await assert.rejects(
-      () => freshFx.invokeArchival({
-        todoId: "todo_alpha",
-        turnInstanceId: "turn-fresh",
-        trigger: "auto_stale_turn",
-        observedAt: "2026-12-10T10:00:00.000000+00:00",
-      }),
-      /active cooldown window/,
-    );
-    await assert.rejects(
-      () => freshFx.invokeArchival({
-        todoId: "todo_alpha",
-        turnInstanceId: "turn-fresh",
-        trigger: "auto_stale_turn",
-        observedAt: "2026-12-10T12:50:02.000000+00:00",
-      }),
-      /active cooldown window/,
-    );
-    const staleAccepted = await freshFx.invokeArchival({
-      todoId: "todo_alpha",
-      turnInstanceId: "turn-fresh",
-      trigger: "auto_stale_turn",
-      observedAt: "2026-12-10T13:50:10.000000+00:00",
-    });
+    const turn = {todoId: "todo_alpha", turnInstanceId: "turn-fresh", trigger: "auto_stale_turn" as const};
+    const atExpiry = "2026-12-10T21:50:00.000000+08:00";
+    const preflight = async (observedAt: string) => {
+      const result = await freshFx.preflight(observedAt);
+      return (result.archival_eligibility as JsonObject).auto_stale_turn;
+    };
+    assert.equal(await preflight("2026-12-10T13:50:00"), undefined);
+    for (const observedAt of ["2026-12-10T10:00:00Z", "2026-12-10T12:50:02Z", "2026-12-10T13:49:59.999999Z"]) {
+      assert.equal(await preflight(observedAt), false);
+      await assert.rejects(() => freshFx.invokeArchival({...turn, observedAt}), /active cooldown window/);
+    }
+    assert.equal(await preflight(atExpiry), true);
+    // A clock rollback after preflight must still block the locked commit.
+    await assert.rejects(() => freshFx.invokeArchival({...turn, observedAt: "2026-12-10T13:49:59Z"}), /active cooldown window/);
+    const staleAccepted = await freshFx.invokeArchival({...turn, observedAt: atExpiry});
     assert.equal(staleAccepted.ok, true);
     assert.equal(staleAccepted.replay_phase, "settled");
   } finally {
@@ -311,14 +289,9 @@ test("auto_stale_turn enforces 4h (TTL + 1h) staleness threshold and rejects sid
     }],
   );
   try {
-    const pre = await preflightPriorHostTurnCloseout({
-      schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
-      runtime_root: writebackFx.root,
-      goal_id: GOAL,
-      agent_id: AGENT,
-      exclude_turn_instance_id: "current",
-    });
+    const pre = await writebackFx.preflight("2026-12-12T09:50:00Z");
     assert.equal((pre.archival_eligibility as JsonObject).side_effect_free, false);
+    assert.equal((pre.archival_eligibility as JsonObject).auto_stale_turn, false);
     await assert.rejects(
       () => writebackFx.invokeArchival({
         todoId: "todo_alpha",
@@ -333,33 +306,31 @@ test("auto_stale_turn enforces 4h (TTL + 1h) staleness threshold and rejects sid
 });
 
 test("archival rejects active dispatch journals, foreign active leases, and tampered rows", async () => {
-  // 1. Active dispatch journal blocks archival.
+  // Only a verified stop proves a recorded dispatch left no pending effects.
   const dispatchId = settlementIdentity({
     goal_id: GOAL, agent_id: AGENT, todo_id: "todo_alpha", turn_instance_id: "turn-dispatch",
   });
   const dispatchDigest = "a".repeat(64);
   const dispatchKey = `sha256:${dispatchDigest}`;
-  const dispatchFx = await setupLegacyFixture([{
-    schema_version: "loopx_rollout_event_v0",
-    event_id: "ev-dispatch",
-    event_kind: "quota_should_run",
-    goal_id: GOAL,
-    agent_id: AGENT,
-    todo_id: "todo_alpha",
-    run_id: "turn-dispatch",
-    recorded_at: "2026-12-10T01:00:00Z",
-    status: "normal_run",
-    details: {
-      todo_id: "todo_alpha",
-      settlement_effect_id: dispatchId.effect_id,
-      closeout_required: true,
-      host_dispatch_turn_key: dispatchKey,
-    },
-  }]);
+  const receipt = todoReceipt("turn-dispatch", "todo_alpha");
+  const dispatchFx = await setupLegacyFixture([
+    {...receipt, details: {...receipt.details as JsonObject, host_dispatch_turn_key: dispatchKey}},
+    {...receipt, event_id: "ev-later-guard"},
+  ]);
   try {
     const turnsDir = join(dispatchFx.root, "goals", GOAL, "turns");
     await mkdir(turnsDir, {recursive: true});
-    await writeFile(join(turnsDir, `${dispatchDigest}.json`), JSON.stringify({
+    const turn = {todoId: "todo_alpha", turnInstanceId: "turn-dispatch"};
+    const check = async (eligible = false) => {
+      const pre = await dispatchFx.preflight("2026-12-10T10:00:00Z");
+      assert.equal(pre.status, "candidate");
+      assert.equal((pre.archival_eligibility as JsonObject).side_effect_free, eligible);
+      assert.equal((pre.archival_eligibility as JsonObject).auto_stale_turn, eligible);
+    };
+    await assert.rejects(() => dispatchFx.invokeArchival({...turn, trigger: "auto_stale_turn"}), /verify.*dispatch journal/);
+    await check();
+    const path = join(turnsDir, `${dispatchDigest}.json`);
+    const journal = {
       schema_version: "loopx_turn_journal_v0",
       goal_id: GOAL,
       turn_key: dispatchKey,
@@ -381,15 +352,22 @@ test("archival rejects active dispatch journals, foreign active leases, and tamp
           },
         },
       },
-    }), "utf8");
-    await assert.rejects(
-      () => dispatchFx.invokeArchival({
-        todoId: "todo_alpha",
-        turnInstanceId: "turn-dispatch",
-        trigger: "explicit_archive",
-      }),
-      /active unstopped dispatch journal/,
-    );
+    };
+    await writeFile(path, JSON.stringify(journal));
+    await check();
+    await assert.rejects(() => dispatchFx.invokeArchival({...turn, trigger: "explicit_archive"}), /active unstopped dispatch journal/);
+    journal.status = "stopped";
+    journal.completed_phases.push("typed_result", "validation");
+    await writeFile(path, JSON.stringify(journal));
+    await check(true);
+
+    // A positive preflight is not authority to commit after journal loss.
+    await writeFile(path, "{");
+    await assert.rejects(() => dispatchFx.invokeArchival({...turn, trigger: "explicit_archive"}), /verify.*dispatch journal/);
+    await check();
+    assert.equal(await readFile(dispatchFx.indexPath, "utf8"), "");
+    await writeFile(path, JSON.stringify(journal));
+    assert.equal((await dispatchFx.invokeArchival({...turn, trigger: "auto_stale_turn"})).replay_phase, "settled");
   } finally {
     await dispatchFx.close();
   }
@@ -478,5 +456,26 @@ test("archival rejects active dispatch journals, foreign active leases, and tamp
     );
   } finally {
     await tamperFx.close();
+  }
+});
+
+test("a different Goal instance's dispatch cannot veto an otherwise clean legacy Turn", async () => {
+  const current = todoReceipt("shared-turn", "todo_current");
+  const fixture = await setupLegacyFixture([
+    {...current, event_id: "retired-dispatch",
+      goal_ref: {goal_id: GOAL, goal_instance_id: "ginst_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+      details: {...current.details as JsonObject, host_dispatch_turn_key: "sha256:" + "a".repeat(64)}},
+    current,
+  ]);
+  try {
+    const guard = await fixture.preflight("2026-12-10T10:00:00Z");
+    assert.equal((guard.archival_eligibility as JsonObject).auto_stale_turn, true);
+    const result = await fixture.invokeArchival({
+      turnInstanceId: "shared-turn", todoId: "todo_current", trigger: "explicit_archive",
+    });
+    assert.equal(result.appended, true);
+    assert.equal(result.replay_phase, "settled");
+  } finally {
+    await fixture.close();
   }
 });

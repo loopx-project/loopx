@@ -9,6 +9,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import shlex
@@ -3544,3 +3545,131 @@ def test_fast_path_token_extraction_preserves_symlink_relative_and_prefix_bounda
     )
     assert cache["--goal-id"] is None
     assert cache["linked-decision"] == "decision-sym-target"
+
+
+def test_best_effort_delivery_and_prune_failures_log_debug_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import loopx.cli_commands.context_delivery_session_retention as session_retention_mod
+    import loopx.cli_commands.quota_capture as quota_capture_mod
+    import loopx.cli_commands.quota_result_delivery as quota_delivery_mod
+
+    ctx = cast(
+        "QuotaCommandContext",
+        SimpleNamespace(runtime_root=tmp_path / "rt", status_payload={}, scheduler_context=None),
+    )
+    args = argparse.Namespace(quota_command="should-run", format="json", dry_run=False)
+
+    monkeypatch.setattr(
+        quota_delivery_mod,
+        "maybe_prune_context_delivery_root",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("ephemeral prune boom")),
+    )
+    emitted: list[dict[str, object]] = []
+    with caplog.at_level(logging.DEBUG, logger="loopx.cli_commands"):
+        exit_code = quota_delivery_mod._emit_and_prune_result(
+            {"ok": True, "decision": "wait"},
+            args,
+            renderer=lambda _p: "",
+            print_payload=lambda payload, _fmt, _ren: emitted.append(payload),
+            context=ctx,
+            capture_directory=None,
+            exit_code=0,
+            on_delivered=lambda _p: (_ for _ in ()).throw(ValueError("cursor commit boom")),
+        )
+    assert exit_code == 0
+    assert emitted == [{"ok": True, "decision": "wait"}]
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+    delivery_records = [
+        record
+        for record in caplog.records
+        if record.name == "loopx.cli_commands.quota_result_delivery"
+        and record.levelno == logging.DEBUG
+    ]
+    assert any(
+        "delivered-result callback" in record.getMessage()
+        and "ValueError" in record.getMessage()
+        and record.exc_info is not None
+        for record in delivery_records
+    )
+    assert any(
+        "ephemeral context-delivery pruning" in record.getMessage()
+        and "RuntimeError" in record.getMessage()
+        and record.exc_info is not None
+        for record in delivery_records
+    )
+
+    caplog.clear()
+    monkeypatch.setattr(
+        quota_delivery_mod,
+        "_prune_ephemeral_context_delivery",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError("outer prune boom")),
+    )
+    with caplog.at_level(logging.DEBUG, logger="loopx.cli_commands.quota_result_delivery"):
+        exit_code = quota_delivery_mod._emit_and_prune_result(
+            {"ok": True, "decision": "wait"},
+            args,
+            renderer=lambda _p: "",
+            print_payload=lambda _payload, _fmt, _ren: None,
+            context=ctx,
+            capture_directory=None,
+            exit_code=0,
+        )
+    assert exit_code == 0
+    assert any(
+        "Post-emission context-delivery cleanup" in record.getMessage()
+        and "OSError" in record.getMessage()
+        and record.exc_info is not None
+        for record in caplog.records
+    )
+
+    caplog.clear()
+    import loopx.cli_commands.context_delivery_retention as retention_mod
+
+    monkeypatch.setattr(
+        retention_mod,
+        "maybe_prune_context_delivery_root",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("capture-location boom")),
+    )
+    with caplog.at_level(
+        logging.DEBUG, logger="loopx.cli_commands.context_delivery_session_retention"
+    ):
+        session_retention_mod.maybe_prune_for_capture_location(tmp_path / "context-delivery")
+    assert any(
+        "capture-location context-delivery pruning" in record.getMessage()
+        and "RuntimeError" in record.getMessage()
+        and record.exc_info is not None
+        for record in caplog.records
+    )
+
+    caplog.clear()
+    settle_runtime = tmp_path / "rt-settle-log"
+    (settle_runtime / "context-delivery").mkdir(parents=True, mode=0o700)
+    monkeypatch.setattr(
+        quota_capture_mod,
+        "maybe_prune_context_delivery_root",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("settlement prune boom")),
+    )
+    with caplog.at_level(logging.DEBUG, logger="loopx.cli_commands.quota_capture"):
+        bounded = budgeted_settlement_result(
+            {"ok": True, "before": {"blob": "x" * 2500}, "after": {"blob": "y" * 2500}},
+            runtime_root=settle_runtime,
+            output_bytes=2000,
+            reader_argv=["loopx"],
+        )
+    assert bounded["ok"] is True
+    assert any(
+        "pre-allocation context-delivery pruning" in record.getMessage()
+        and "RuntimeError" in record.getMessage()
+        and record.exc_info is not None
+        for record in caplog.records
+    )
+    captured_after = capsys.readouterr()
+    assert captured_after.out == ""
+    assert captured_after.err == ""

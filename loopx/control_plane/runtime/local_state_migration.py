@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import stat
 import tempfile
@@ -27,7 +28,9 @@ from ...paths import (
     LEGACY_PROJECT_GOALS,
     LEGACY_RUNTIME_ROOT,
     GLOBAL_REGISTRY_FILENAME,
+    _is_default_root_sibling_workspace,
     _is_redirected_path,
+    _is_route_observation,
 )
 from ...runtime import validate_goal_id_path_segment
 from .file_paths import windows_extended_path
@@ -277,6 +280,30 @@ def _rewrite_registry(
     return updated
 
 
+def _target_exists_error(target: Path) -> str:
+    """Explain blocking target roots clearly while preserving atomic-rename refusal."""
+    base = f"target runtime root already exists: {target}"
+    if _is_redirected_path(target) or not target.is_dir():
+        return base
+    try:
+        children = sorted(target.iterdir(), key=lambda child: child.name)
+    except OSError:
+        return base
+    if not children:
+        return base
+    if all(
+        _is_route_observation(child) or _is_default_root_sibling_workspace(target, child)
+        for child in children
+    ):
+        names = ", ".join(child.name for child in children)
+        return (
+            f"{base}; only non-Core entries were found ({names}); "
+            "move this directory aside before migration and restore sibling directories "
+            "(such as workbench) afterward"
+        )
+    return base
+
+
 def plan_local_state_migration(
     *,
     source_runtime_root: Path = LEGACY_RUNTIME_ROOT,
@@ -293,7 +320,7 @@ def plan_local_state_migration(
     if not source.is_dir():
         raise ValueError(f"legacy runtime root must be a real directory: {source}")
     if target.exists() or _is_redirected_path(target):
-        raise FileExistsError(f"target runtime root already exists: {target}")
+        raise FileExistsError(_target_exists_error(target))
     global_path = source / GLOBAL_REGISTRY_FILENAME
     if _is_redirected_path(global_path):
         raise ValueError(f"legacy global registry is a symlink or junction: {global_path}")
@@ -301,6 +328,7 @@ def plan_local_state_migration(
     _rewrite_registry(global_registry, project=None, source_root=source, target_root=target)
 
     project_registries: dict[Path, dict[str, Any]] = {}
+    missing_registries: dict[Path, list[str]] = {}
     for goal in global_registry["goals"]:
         if not isinstance(goal, dict) or not goal.get("repo"):
             raise ValueError("each global goal needs a project repo for migration")
@@ -309,9 +337,39 @@ def plan_local_state_migration(
         registry = _absolute(Path(str(registry_text))) if registry_text else project / ".loopx" / "registry.json"
         if registry != project / ".loopx" / "registry.json":
             raise ValueError(f"noncanonical project registry requires manual review: {registry}")
+        goal_id = str(goal.get("id") or "").strip()
+        if registry in missing_registries:
+            if goal_id and goal_id not in missing_registries[registry]:
+                missing_registries[registry].append(goal_id)
+            continue
         if registry not in project_registries:
-            _require_project_registry_path(registry)
+            try:
+                _require_project_registry_path(registry)
+            except FileNotFoundError:
+                missing_registries[registry] = [goal_id] if goal_id else []
+                continue
             project_registries[registry] = _read_registry(registry)
+    if missing_registries:
+        details: list[str] = []
+        goal_ids: list[str] = []
+        for reg_path, gids in missing_registries.items():
+            if gids:
+                goal_ids.extend(gid for gid in gids if gid not in goal_ids)
+                details.append(f"{reg_path} (goal: {', '.join(gids)})")
+            else:
+                details.append(str(reg_path))
+        retire_cmd = " ".join([
+            "loopx",
+            "--runtime-root",
+            shlex.quote(str(source)),
+            "retire-global-goal",
+            *(f"--goal-id {shlex.quote(gid)}" for gid in goal_ids),
+        ])
+        retire_hint = f" (for example: `{retire_cmd}`)" if goal_ids else ""
+        raise FileNotFoundError(
+            f"registered project registry is missing: {'; '.join(details)}; "
+            f"restore the project route or retire its global Goal before migration{retire_hint}"
+        )
 
     moves: dict[Path, Path] = {}
     for registry_path, registry in project_registries.items():
@@ -571,12 +629,19 @@ def migrate_local_state(
             {**entry, "after_digest": _digest(Path(entry["target"]))}
             for entry in recovery_receipt["entries"]
         ]
+        rollback_cmd = (
+            f"loopx migrate-local-state --rollback-receipt {shlex.quote(str(backup / RECEIPT_NAME))}"
+        )
         receipt = {
             **plan,
             "dry_run": False,
             "status": "migrated",
             "completed_at": datetime.now(timezone.utc).isoformat(),
             "entries": after,
+            "recommended_action": (
+                "Migration complete. Run `loopx doctor` to verify the active route, "
+                f"or preview rollback with `{rollback_cmd}`."
+            ),
         }
         _require_backup_path(backup)
         _write_registry(backup / RECEIPT_NAME, receipt)

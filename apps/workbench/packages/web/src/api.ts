@@ -1,7 +1,7 @@
 import type { GoalBinding, GoalPermission } from './loopx/launch';
 import { parseGoalDetail, type LoopxGoalDetail } from './loopx/goal-detail';
 import { LoopxStatusError } from './loopx/status';
-import type { PreviewNote, PreviewPick } from './preview-notes';
+import type { PreviewNote, PreviewPick, PreviewPolicy } from './preview-notes';
 import type { ContextReference } from './context-references';
 import type { LoopDiscoveryStatus } from './loopx/discovery';
 import type { GoalDraftInput, GoalDraftResult } from './loopx/goal-draft';
@@ -2171,7 +2171,7 @@ export class Api {
       note ? { decision, note } : { decision },
     );
   }
-  stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null }> {
+  stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null; droppedQueued: number; taskId: string | null }> {
     return this.request('POST', `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`, {});
   }
   stewardAckConcern(concernId: string): Promise<StewardConcernRecord> {
@@ -2834,7 +2834,7 @@ export class Api {
   }
 
   /** Stops the running turn. Messages that were waiting are not sent; their text comes back. */
-  cancel(threadId: string): Promise<{ dropped: string[]; mentions?: AgentMention[] }> {
+  cancel(threadId: string): Promise<{ dropped: string[]; mentions?: AgentMention[]; droppedHandoffs?: number }> {
     return this.request('POST', `/api/threads/${threadId}/cancel`);
   }
 
@@ -2992,6 +2992,11 @@ export class Api {
   /** A short-lived signed URL for one file of the thread's directory, for a preview iframe. */
   previewLink(threadId: string, path: string): Promise<{ url: string }> {
     return this.request('GET', `/api/threads/${threadId}/preview-link?path=${encodeURIComponent(path)}`);
+  }
+
+  /** Daemon-approved embedded preview origins matching the SPA Content-Security-Policy frame-src. */
+  previewPolicy(): Promise<PreviewPolicy> {
+    return this.request('GET', '/api/preview-policy');
   }
 
   previewNotes(threadId: string, page: string): Promise<PreviewNote[]> { return this.request('GET', `/api/threads/${threadId}/preview-notes?page=${encodeURIComponent(page)}`); }

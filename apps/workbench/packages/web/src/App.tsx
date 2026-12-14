@@ -86,6 +86,7 @@ import { TerminalPanel } from './components/TerminalPanel';
 import { DesktopPanel } from './components/DesktopPanel';
 import { FilesPanel, type FilesTarget } from './components/FilesPanel';
 import { PreviewPanel } from './components/PreviewPanel';
+import { isReadOnlySession } from './link-auth';
 import { DockPanel } from './components/DockPanel';
 import { PictureDock } from './components/PictureDock';
 import { fileRef } from './files';
@@ -448,6 +449,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // that has died ends the session with its own words, so the login page can say what happened.
   const authKindRead = useAuthKind(token);
   const authKind = authKindRead.auth;
+  const readOnlySession = isReadOnlySession(authKind, token);
   useEffect(() => {
     const reason = authKindRead.error?.reason;
     if (token && (reason === 'link_expired' || reason === 'link_revoked')) {
@@ -5378,7 +5380,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       })()}
       {picture && api && !compact && picture.threadId === selected?.id && <PictureDock key={`${hostId ?? ''}:${picture.threadId}:${picture.path}`} path={picture.path} name={picture.name} load={loadFile}
         onClose={() => { setPicture(null); setOverviewDetail(null); }} onBack={activeOverviewDetail ? () => setPicture(null) : undefined} />}
-      {preview && api && <PreviewPanel key={`${hostId ?? ''}:${preview.threadId}:${preview.path}`} api={api} threadId={preview.threadId} path={preview.path}
+      {preview && api && <PreviewPanel key={`${hostId ?? ''}:${preview.threadId}:${preview.path}`} api={api} threadId={preview.threadId} path={preview.path} readOnly={readOnlySession}
         onViewSource={() => { const p = preview.path; setPreview(null); void openFileLink(p, { source: true }).catch(handleError); }}
         onClose={() => { setPreview(null); if (!compact) setOverviewDetail(null); }} onBack={!compact && activeOverviewDetail ? () => setPreview(null) : undefined} docked={!compact} />}
       {api && diffFile && diffFile.threadId === selected?.id && (

@@ -23,10 +23,13 @@ Covers these Turn Driver & Executor invariants:
 - VT-TURN-DRIVER-06: Delegated `task-lease` renewal version advancement, stale
   expected-version rejection, release invalidation, and un-transferred claim guard.
 - VT-TURN-DRIVER-07: Managed session scope, independent checkout delivery,
-  command-validated completion and idempotent replay on SQLite and files.
+  command-validated completion, peer returns after settlement and idempotent replay on SQLite and files.
 - VT-TURN-DRIVER-08: Selection respects an owner interval and distinguishes
   its reservation from task writeback. Quota keeps waiting Todos open and
   automatic selection admits independent work or a revised Todo without a debit.
+
+- VT-TURN-DRIVER-09: A bounded progress segment hands off to read-only
+  review even when a recent review reset the periodic interval.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -1745,6 +1748,41 @@ for line in sys.stdin:
             else:
                 outcome = {"result_kind": "wait", "classification": "observation",
                            "summary": "Source material pending.", "next_action": "Check updated material."}
+        elif Path(__file__).with_suffix(".progress").exists():
+            if policy.get("type") == "readOnly":
+                prompt = "\n".join(item.get("text", "") for item in params["input"])
+                context = json.JSONDecoder().raw_decode(prompt.split("Steward governance replan context (data):\n", 1)[1])[0]
+                review = context["review"]
+                expected = Path(__file__).with_suffix(".progress").read_text()
+                if any(t.get("todo_id") == expected and t["run_count"] == 2 for t in review["triggers"]):
+                    outcome = {"result_kind": "wait", "classification": "observation",
+                               "summary": "Waiting for the final section.", "next_action": "Check the source."}
+                else:
+                    assert any(t["run_count"] == 6 for t in review["triggers"])
+                    vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed",
+                              "vision_patch": {"acceptance_summary": "Verify the remaining sections."},
+                              "path_delta": {"schema_version": "goal_path_delta_v0", "outcome": "replan",
+                                  "prior_assumption": "All sections were ready.", "observed_reality": "More checks remain.",
+                                  "retained": ["Check the last sections."],
+                                  "evidence_refs": [review["recent_evidence"][0]["evidence_ref"]]},
+                              "stride_decision": context["writeback"]["stride_control"]["minimal_example"],
+                              "todo_delta": ["retain:" + expected]}
+                    outcome = {"result_kind": "replan_required", "classification": "periodic_review",
+                               "summary": "Keep checking remaining sections.", "next_action": "Inspect the next section.",
+                               "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
+                               "work_evidence": ["Six checks."], "validation_evidence": ["Read the checks."],
+                               "path_delta_mode": "material_replan", "agent_vision_json": json.dumps(vision)}
+            else:
+                vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed",
+                          "vision_patch": {"acceptance_summary": "Check every handbook section."},
+                          "path_delta": {"schema_version": "goal_path_delta_v0", "outcome": "continue",
+                              "prior_assumption": "The handbook is ready.", "observed_reality": "Sections remain.",
+                              "retained": ["Verify the next section."], "evidence_refs": ["README.md"]}}
+                outcome = {"result_kind": "validated_progress", "classification": "implementation",
+                           "summary": "Checked another section.", "next_action": "Check remaining sections.",
+                           "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
+                           "path_delta_mode": "unchanged", "agent_vision_json": json.dumps(vision),
+                           "work_evidence": ["Checked the introduction."], "validation_evidence": ["Read the section."]}
         elif policy.get("type") == "workspaceWrite":
             (cwd / "README.md").write_text("checked\n")
             if not Path(__file__).with_suffix(".dirty").exists():
@@ -1762,6 +1800,22 @@ for line in sys.stdin:
         else:
             outcome = {"result_kind": "wait", "classification": "observation",
                        "summary": "Reviewed the workspace.", "next_action": "Await review."}
+        incoming = Path(__file__).with_suffix(".request")
+        if incoming.exists():
+            rid = incoming.read_text()
+            prompt = json.dumps(params["input"])
+            assert rid in prompt and "Return the introduction check" in prompt
+            if policy.get("type") == "readOnly":
+                assert "Check the follow-up." in prompt and "latest_result_key" in prompt
+                outcome["inbox_actions"] = [{"request_id": rid, "phase": "conclusion",
+                    "reply_text": "Confirmed the follow-up."}]
+            else:
+                action = {"request_id": rid, "decision": "adopt",
+                    "reason": "The current check covers the request.", "link_current_todo": True,
+                    "phase": "conclusion", "reply_text": "Verified the introduction."}
+                if incoming.with_suffix(".partial").exists():
+                    action["remaining_work"] = {"summary": "Check the follow-up.", "resume_when": "At review."}
+                outcome["inbox_actions"] = [action]
         response = "<loopx-review-json>" + json.dumps({"schema_version": "loopx_chat_agent_response_v0",
             "message": json.dumps(outcome), "proposals": [], "gate": None}) + "</loopx-review-json>"
         send(method="item/agentMessage/delta", params={"threadId": thread, "turnId": key, "delta": response})
@@ -1857,6 +1911,22 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
         route = f"/{sid}/native-turn"
         checked = request(route, {"agent_id": owner, "prepare_continuation": True})
         assert checked["continuation"]["independent_worktree"] and not trace.exists(), checked
+        if scope in ("repository", "dirty", "replan"):
+            if scope == "replan":
+                trace.with_suffix(".partial").touch()
+            brief = root / "brief.json"
+            brief.write_text(json.dumps({
+                "schema_version": "collaboration_brief_v0", "purpose": "Verify the project introduction",
+                "context": "Return the introduction check", "inputs": [], "constraints": [],
+                "acceptance": ["Read the revised introduction"], "return_requirement": "Return the result",
+            }))
+            code, receipt, _ = _run_json(
+                *base, "manager-inbox", "request", "--goal-id", goal_id, "--agent-id", "peer",
+                "--peer-agent-id", owner, "--operation-id", "intro", "--brief-file", str(brief),
+                cwd=project, home_dir=home,
+            )
+            assert code == 0 and receipt["ok"], receipt
+            trace.with_suffix(".request").write_text(receipt["request_id"])
         body = {"agent_id": owner, "operation_id": "introduction", "todo_id": todo["todo_id"]}
         launched = request(route, body)
         assert launched["created"]
@@ -1895,6 +1965,34 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             assert record["policy"] == {"type": "readOnly", "networkAccess": False}
             assert (checkout / "README.md").read_text() == "VerifyTree turn driver fixture.\n"
 
+        if scope in ("repository", "dirty", "replan"):
+            # The original peer sees the result exactly once on replay. A failed
+            # integration must not publish even a model-reported completion.
+            code, inbox, _ = _run_json(
+                *base, "manager-inbox", "read", "--goal-id", goal_id, "--agent-id", "peer",
+                cwd=project, home_dir=home,
+            )
+            assert code == 0 and inbox["ok"], inbox
+            returned = inbox.get("peer_returns", {"items": []})
+            returns = [(item["request_id"], item["text"]) for item in returned["items"]]
+            if scope != "dirty":
+                assert returns == [(receipt["request_id"], "Verified the introduction.")]
+                if scope == "replan":
+                    assert returned["items"][0]["remaining_work"]["summary"] == "Check the follow-up."
+                assert result["receiver_followthrough"] == {
+                    "decisions": 1, "linked": 1, "queued": 1, "unconfirmed": 0,
+                }
+            else:
+                assert returns == [] and "receiver_followthrough" not in result
+                code, original, _ = _run_json(
+                    *base, "manager-inbox", "read", "--goal-id", goal_id, "--agent-id", owner,
+                    "--request-id", receipt["request_id"], cwd=project, home_dir=home,
+                )
+                assert code == 0 and original["ok"], original
+                item, = original["items"]
+                assert item["inbox_state"] == "pending" and not item.get("recorded_decision")
+            assert "The current check covers the request." not in json.dumps(turn["response"])
+
         if scope == "replan":
             code, successor, _ = _run_json(
                 *base, "todo", "add", "--goal-id", goal_id, "--role", "agent", "--claimed-by", owner,
@@ -1903,6 +2001,20 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             )
             assert code == 0 and successor["ok"], successor
             _check_managed_replan_wake(request, route, owner, trace)
+            # The read-only review can return a final result on the same
+            # request without replacing the original partial or spending a task.
+            code, inbox, _ = _run_json(
+                *base, "manager-inbox", "read", "--goal-id", goal_id, "--agent-id", "peer",
+                cwd=project, home_dir=home,
+            )
+            assert code == 0 and inbox["ok"], inbox
+            replies = inbox["peer_returns"]["items"]
+            assert sorted((r["request_id"], r["text"]) for r in replies) == [
+                (receipt["request_id"], "Confirmed the follow-up."),
+                (receipt["request_id"], "Verified the introduction."),
+            ]
+            final, = [r for r in replies if r.get("result_key") == "conclusion-00000001"]
+            assert not final.get("remaining_work") and final["text"] == "Confirmed the follow-up."
 
 
 def _check_managed_replan_wake(request, route, owner, trace):
@@ -2041,4 +2153,59 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
         assert revised[-1]["policy"]["type"] == "workspaceWrite"
         assert wake(7, retained=True) == revised
         assert_waits(*tasks, glossary, other)
+        assert not request(route, {**settings, "continue_goal": False})["continue_goal"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="executable script fixture needs a POSIX shebang")
+@pytest.mark.parametrize("provider", ["sqlite", "file"])
+def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, provider: str) -> None:
+    """The public managed wake must request a review, never a ninth task or an empty queue."""
+    goal, worker = "bounded-review", "vt-worker"
+    root = tmp_path.resolve()
+    project, home, _, runtime, base = _bootstrap_goal(
+        root, goal_id=goal, agents=(worker,), init_git=True, provider=provider, write_scopes=("**",),
+    )
+    for args in (
+        ["configure-goal", "--goal-id", goal, "--execution-replan-after-turns", "6"],
+        ["todo", "add", "--goal-id", goal, "--role", "agent", "--claimed-by", worker,
+         "--text", "Verify the handbook sections.", "--task-class", "advancement_task", "--action-kind", "validate"],
+    ):
+        code, result, _ = _run_json(*base, *args, "--execute", cwd=project, home_dir=home)
+        assert code == 0 and result["ok"], result
+    todo = result["todo_id"]
+    with _managed_chat(root, home, base) as (request, trace):
+        trace.with_suffix(".progress").write_text(todo)
+        opened = request("", {"goal_id": goal, "managed_agent_id": worker, "agent_id": "codex", "mode": "new"})
+        route = "/" + opened["session"]["session_id"] + "/native-turn"
+        settings = {"agent_id": worker, "continue_goal": True}
+        assert request(route, settings)["continue_goal"]
+        status = route + "?agent_id=" + worker
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            if (trace.exists() and len(trace.read_text().splitlines()) >= 10
+                    and request(status)["continuation"]["state"] != "running"):
+                break
+            time.sleep(0.25)
+        # Observe the wait without sitting through the next polling interval.
+        assert request(route, settings)["continue_goal"]
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            view = request(status)["continuation"]
+            if view["state"] not in ("checking", "eligible"):
+                break
+            time.sleep(0.25)
+        assert view["state"] == "scheduled" and view["next_eligible_at_ms"] > time.time() * 1000, view
+        calls = [json.loads(line) for line in trace.read_text().splitlines()]
+        assert [call["policy"]["type"] for call in calls] == ["workspaceWrite"] * 6 + ["readOnly"] + ["workspaceWrite"] * 2 + ["readOnly"]
+        assert len({call["thread"] for call in calls}) == 1
+        charges = _spend_run_rows(runtime, goal)
+        assert len(charges) == len({row["turn_instance_id"] for row in charges}) == 9
+        assert [row.get("todo_id") for row in charges] == [todo] * 6 + [None] + [todo] * 2
+        work = [row["settlement_identity"] for row in _read_run_index(runtime, goal)
+                if row.get("classification") != "quota_slot_spent" and row.get("settlement_identity")]
+        for row in charges:
+            identity = row["settlement_identity"]
+            assert row["turn_instance_id"] == identity["turn_instance_id"]
+            assert row["effect_ref"] == identity["effect_id"] + "#quota_spend"
+            assert work.count(identity) == 1
         assert not request(route, {**settings, "continue_goal": False})["continue_goal"]

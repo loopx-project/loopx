@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -297,6 +298,9 @@ for raw_line in sys.stdin:
         )
         _send({"id": req_id, "result": {"turn": {"id": "turn-1", "status": "inProgress", "items": [], "error": None}}})
         _send({"method": "turn/started", "params": {"threadId": thread_id, "turn": {"id": "turn-1", "status": "inProgress", "items": [], "error": None}}})
+        if os.environ.get("FAKE_CODEX_KILL_ON_START") == "1":
+            import signal
+            os.kill(os.getpid(), signal.SIGKILL)
         turn_started = True
         break
     elif req_id is not None:
@@ -2442,3 +2446,30 @@ def test_parse_codex_turn_result_payload_recovers_unique_trailing_schema_tagged_
     ):
         with pytest.raises(ValueError):
             _parse_codex_turn_result_payload(rejected)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="injects POSIX SIGKILL in the disposable host")
+def test_codex_runtime_exit_pins_retry_to_opened_session(tmp_path, monkeypatch):
+    executable, log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    monkeypatch.setenv("FAKE_CODEX_KILL_ON_START", "1")
+    project = tmp_path / "project"
+    project.mkdir()
+    runtime = tmp_path / "runtime"
+
+    def invoke(request):
+        return run_codex_cli_host(request, runtime_root=runtime, project=project,
+                                  codex_bin=str(executable), sandbox="read-only", timeout_seconds=10)
+
+    with pytest.raises(BuiltInHostError) as caught:
+        invoke(_request())
+    failure = caught.value
+    assert failure.failure_kind == "transport_lost"
+    assert failure.recovery_kind == "resume_session"
+    assert failure.native_session_sha256 == hashlib.sha256(b"session-fixture-0001").hexdigest()
+    monkeypatch.delenv("FAKE_CODEX_KILL_ON_START")
+    retry = _request(session_action="resume")
+    retry["session"] = {**retry["session"], "native_session_sha256": failure.native_session_sha256}
+    assert invoke(retry)["turn_key"] == retry["turn_key"]
+    argv = json.loads(log.read_text().splitlines()[-1])
+    assert "resume" in argv and "session-fixture-0001" in argv

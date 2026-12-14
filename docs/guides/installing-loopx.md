@@ -104,8 +104,10 @@ throttled intervals when bytes advance) and spaced heartbeats. Each NDJSON
 record carries operation id, phase, elapsed time, last progress time, stalled
 state, and transfer bytes/total (`null` when unknown)/rate during downloads,
 while `status.json` retains the full worker snapshot every five seconds and
-marks ten seconds without progress explicitly; a heartbeat is not a new byte
-or completed stage.
+marks ten seconds without new download bytes explicitly as `stalled`; coarse
+subprocess stages without byte counters stay running with truthful elapsed and
+`last_progress_at` timestamps so a heartbeat is never mistaken for a new byte,
+a completed stage, or a false stall.
 Native App downloads show bytes, unknown totals, rate and stalled observation
 in **LoopX updates**, with existing check/install/recovery actions unchanged.
 

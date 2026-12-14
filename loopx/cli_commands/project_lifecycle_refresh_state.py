@@ -204,7 +204,8 @@ def register_refresh_state_command(
     refresh_state_parser.add_argument("--execution-loss-closeout", action="store_true",
         help="Close an original prepared Turn after its execution generation is lost, without debit.")
     refresh_state_parser.add_argument("--archive-unsettled-turn", action="store_true",
-        help="Archive a historical unsettled Turn that produced no external side effects, without debit.")
+        help="Archive a historical Turn without external side effects or debit. Supply its original identity "
+             "and optional --dry-run. Do not combine with writeback or settlement options.")
     refresh_state_parser.add_argument("--completion-todo-id", help=argparse.SUPPRESS)
     refresh_state_parser.add_argument("--completion-turn-key", help=argparse.SUPPRESS)
     refresh_state_parser.add_argument(
@@ -463,16 +464,20 @@ def handle_refresh_state_command(
         from ..control_plane.quota.execution_preparation import commit_side_effect_free_turn_archival
 
         try:
-            ref = (exact_goal_ref(args.goal_id, args.goal_instance_id) if args.goal_instance_id
-                   else capture_first_party_host_goal_ref(registry_path=registry_path, goal_id=args.goal_id))
-            if (
-                args.settle_turn
-                or args.classification != DEFAULT_REFRESH_CLASSIFICATION
-                or args.delivery_outcome
-                or args.vision_summary
-                or args.next_action
+            # Reject mixed CLI intents before dropping fields from the typed archival request.
+            # False is an absent switch. An explicit zero or empty string is still an input.
+            archive_options = {
+                "command", "registry", "runtime_root", "format", "subcommand_format", "control_cli_bin",
+                "goal_id", "goal_instance_id", "agent_id", "todo_id", "replan_obligation_id", "turn_instance_id",
+                "archive_unsettled_turn", "classification", "dry_run", "no_global_sync", "suppress_external_sinks",
+            }
+            if args.classification != DEFAULT_REFRESH_CLASSIFICATION or any(
+                key not in archive_options and value is not None and value is not False
+                for key, value in vars(args).items()
             ):
                 raise ValueError("--archive-unsettled-turn accepts only archival identity and preview flags")
+            ref = (exact_goal_ref(args.goal_id, args.goal_instance_id) if args.goal_instance_id
+                   else capture_first_party_host_goal_ref(registry_path=registry_path, goal_id=args.goal_id))
             payload = commit_side_effect_free_turn_archival(
                 registry_path=registry_path, runtime_root_override=args.runtime_root,
                 goal_id=args.goal_id, agent_id=args.agent_id or "", todo_id=args.todo_id or None,
