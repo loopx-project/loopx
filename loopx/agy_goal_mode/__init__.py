@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+from types import ModuleType as _ModuleType
 import warnings
 
 from ..hosts import agy as _target
@@ -12,8 +13,9 @@ _SUBMODULES = frozenset({"host_runtime", "launchd_watchdog"})
 # package's exports independent of which child the caller loaded first.
 __all__ = [
     name
-    for name in vars(_target)
-    if not name.startswith("_") and name not in _SUBMODULES
+    for name, value in vars(_target).items()
+    if not name.startswith("_")
+    and not (isinstance(value, _ModuleType) and value.__name__ == f"{_target.__name__}.{name}")
 ]
 
 

@@ -272,6 +272,47 @@ def _build_pre_consolidation_stub_wheel(out_dir: Path) -> Path:
     return wheel_path
 
 
+def test_legacy_agy_exports_ignore_children_loaded_by_business_imports() -> None:
+    probe = """
+import importlib
+import json
+import sys
+
+if sys.argv[1] == "legacy-first":
+    import loopx.agy_goal_mode as legacy
+    before = set(legacy.__all__)
+
+import loopx.slash_command_install
+import loopx.chat.status_api
+import loopx.agy_goal_mode as legacy
+from loopx.hosts import agy
+
+if sys.argv[1] == "legacy-first":
+    importlib.reload(legacy)
+    assert set(legacy.__all__) == before
+
+hooks_sync = thread_activity = sentinel = object()
+from loopx.agy_goal_mode import *
+assert hooks_sync is thread_activity is sentinel
+from loopx.agy_goal_mode import hooks_sync, thread_activity
+assert hooks_sync is agy.hooks_sync and thread_activity is agy.thread_activity
+print(json.dumps(sorted(legacy.__all__)))
+"""
+    results = []
+    for order in ("business-first", "legacy-first"):
+        result = subprocess.run(
+            [sys.executable, "-Walways::DeprecationWarning", "-c", probe, order],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stderr.count("loopx.agy_goal_mode is deprecated") == 1
+        results.append(json.loads(result.stdout))
+    assert results[0] == results[1]
+
+
 def test_isolated_wheel_preserves_legacy_hooks_and_dsh_entrypoints(
     tmp_path: Path,
 ) -> None:
