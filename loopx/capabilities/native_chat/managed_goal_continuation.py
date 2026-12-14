@@ -570,6 +570,10 @@ def _next_advancement(
             elif len(todo_ids) == 1:
                 result = progress_after_failed_start(store, actor, next(iter(todo_ids)), key, first, turn, following)
         if result is None:
+            # A missing earlier selection in an already advanced sequence
+            # is an admission failure, not the wait of an excluded sibling.
+            if choices and controller is not None and following is not None:
+                record_check(controller, actor["session_id"], "admission_failed")
             return None
         receipt = result.get("receipt")
         lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else None
