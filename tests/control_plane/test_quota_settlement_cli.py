@@ -4788,8 +4788,8 @@ def test_blocked_backlog_reviews_once_per_candidate_revision(
             goal_id=GOAL_ID, agent_lane_id=AGENT_ID, include_presentation_projections=False,
         )
         assert isinstance(status["run_history"], codec.ReplanRunHistory)
-        assert status["run_history"].blocked_review.rows
-        assert "blocked_review" not in json.loads(json.dumps(status["run_history"]))
+        assert status["run_history"].scoped_index.entries
+        assert "scoped_index" not in json.loads(json.dumps(status["run_history"]))
         reads: list[str] = []
         original_history = codec.replan_history_from_status
 
