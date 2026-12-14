@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+import json
 from pathlib import Path
 
 from ..control_plane.goals.first_party_host_admission import (
@@ -48,19 +49,11 @@ def handle_checkpoint_context_command(
     from ..control_plane.goals.checkpoint_context_io import (
         read_checkpoint_context,
         render_checkpoint_context,
+        validate_checkpoint_context_inputs,
     )
 
     try:
-        goal_instance_id = str(getattr(args, "goal_instance_id", None) or "").strip()
-        goal_ref = (
-            exact_goal_ref(args.goal_id, goal_instance_id)
-            if goal_instance_id
-            else capture_first_party_host_goal_ref(
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-            )
-        )
-        payload = read_checkpoint_context(
+        validated = validate_checkpoint_context_inputs(
             registry_path=registry_path,
             runtime_root_override=args.runtime_root,
             goal_id=args.goal_id,
@@ -68,18 +61,56 @@ def handle_checkpoint_context_command(
             todo_id=args.todo_id,
             turn_instance_id=args.turn_instance_id,
             replan_obligation_id=args.replan_obligation_id,
-            project=Path(args.project).expanduser() if args.project else None,
-            state_file=Path(args.state_file).expanduser() if args.state_file else None,
+            project=args.project,
+            state_file=args.state_file,
             dependency_todo_ids=args.dependency_todo_id,
+            goal_instance_id=getattr(args, "goal_instance_id", None),
+        )
+        try:
+            goal_ref = (
+                exact_goal_ref(validated.goal_id, validated.goal_instance_id)
+                if validated.goal_instance_id is not None
+                else capture_first_party_host_goal_ref(
+                    registry_path=validated.registry_path,
+                    goal_id=validated.goal_id,
+                )
+            )
+        except json.JSONDecodeError as exc:
+            raise ValueError("--registry must contain valid JSON") from exc
+        except UnicodeDecodeError as exc:
+            raise ValueError("--registry must be valid UTF-8") from exc
+        except OSError as exc:
+            raise ValueError("--registry could not be read") from exc
+        payload = read_checkpoint_context(
+            registry_path=validated.registry_path,
+            runtime_root_override=validated.runtime_root_override,
+            goal_id=validated.goal_id,
+            agent_id=validated.agent_id,
+            todo_id=validated.todo_id,
+            turn_instance_id=validated.turn_instance_id,
+            replan_obligation_id=validated.replan_obligation_id,
+            project=validated.project,
+            state_file=validated.state_file,
+            dependency_todo_ids=validated.dependency_todo_ids,
             goal_ref=goal_ref,
         )
     except Exception as exc:
+        error_text = (
+            "checkpoint-context could not access local state"
+            if isinstance(exc, OSError)
+            else str(exc)
+        )
+        error_code = getattr(exc, "code", None)
+        extra_payload = getattr(exc, "payload", None)
         payload = {
             "ok": False,
-            "error": str(exc),
+            "error": error_text,
             **(
-                {"error_code": exc.code, **getattr(exc, "payload", {})}
-                if isinstance(getattr(exc, "code", None), str)
+                {
+                    "error_code": error_code,
+                    **(extra_payload if isinstance(extra_payload, dict) else {}),
+                }
+                if isinstance(error_code, str)
                 else {}
             ),
         }

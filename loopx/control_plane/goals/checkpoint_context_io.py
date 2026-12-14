@@ -1,12 +1,14 @@
 """Source/receipt I/O only; checkpoint_read_context.ts owns decision semantics."""
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 from uuid import uuid4
 
 from ...file_lock import cross_runtime_lock_witness, exclusive_cross_runtime_file_lock
@@ -14,6 +16,7 @@ from ...history import load_index, load_registry
 from ...paths import resolve_runtime_root
 from ...registry import atomic_write_json
 from ...runtime import validate_goal_id_path_segment
+from ...turn_identity import normalize_turn_instance_id
 from ..coordination.legacy_writer_fence import legacy_coordination_todo_lock_path
 from ..coordination.shadow_management import shadow_maintenance_lock_target, require_shadow_primary_write_allowed
 from ..effect_runtime import effect_runtime_result, EffectRuntimeRejected
@@ -30,6 +33,234 @@ class CheckpointReadContextRejected(ValueError):
         super().__init__(str(result["error"]))
         self.code = result["error_code"]
         self.payload: dict[str, object] = {"checkpoint_read_context": dict(result)}
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedCheckpointInputs:
+    registry_path: Path
+    runtime_root_override: str | None
+    goal_id: str
+    agent_id: str
+    todo_id: str | None
+    turn_instance_id: str
+    replan_obligation_id: str | None
+    project: Path | None
+    state_file: Path | None
+    dependency_todo_ids: list[str]
+    goal_instance_id: str | None = None
+
+
+def validate_checkpoint_context_inputs(
+    *,
+    registry_path: Path,
+    runtime_root_override: str | None,
+    goal_id: object,
+    agent_id: object,
+    todo_id: object,
+    turn_instance_id: object,
+    replan_obligation_id: object = None,
+    project: object = None,
+    state_file: object = None,
+    dependency_todo_ids: Sequence[object] | None = None,
+    goal_instance_id: object = None,
+) -> ValidatedCheckpointInputs:
+    validated_goal_id = validate_goal_id_path_segment(
+        validate_checkpoint_text_arg(goal_id, flag="--goal-id")
+    )
+    validated_agent_id = validate_checkpoint_text_arg(agent_id, flag="--agent-id")
+    validated_turn = normalize_turn_instance_id(
+        validate_checkpoint_text_arg(turn_instance_id, flag="--turn-instance-id")
+    )
+    if validated_turn is None:
+        raise ValueError("--turn-instance-id must be non-empty")
+    validated_todo_id = (
+        validate_checkpoint_text_arg(todo_id, flag="--todo-id")
+        if todo_id is not None
+        else None
+    )
+    validated_replan_id = (
+        validate_checkpoint_text_arg(
+            replan_obligation_id, flag="--replan-obligation-id"
+        )
+        if replan_obligation_id is not None
+        else None
+    )
+    if validated_todo_id is None and validated_replan_id is None:
+        raise ValueError(
+            "checkpoint-context requires --todo-id or --replan-obligation-id"
+        )
+    if validated_todo_id is not None and validated_replan_id is not None:
+        raise ValueError("--todo-id cannot be combined with --replan-obligation-id")
+    validated_goal_instance_id = (
+        validate_checkpoint_text_arg(goal_instance_id, flag="--goal-instance-id")
+        if goal_instance_id is not None
+        else None
+    )
+    validated_dependencies = [
+        validate_checkpoint_text_arg(item, flag="--dependency-todo-id")
+        for item in (dependency_todo_ids or [])
+    ]
+    validated_registry = validate_checkpoint_registry_path(registry_path)
+    validated_runtime = (
+        str(
+            validate_checkpoint_optional_directory(
+                expand_checkpoint_path(runtime_root_override, flag="--runtime-root"),
+                flag="--runtime-root",
+            )
+        )
+        if runtime_root_override is not None
+        else None
+    )
+    validated_project = (
+        validate_checkpoint_existing_directory(
+            expand_checkpoint_path(project, flag="--project"),
+            flag="--project",
+        )
+        if project is not None
+        else None
+    )
+    validated_state_file = (
+        expand_checkpoint_path(state_file, flag="--state-file")
+        if state_file is not None
+        else None
+    )
+    return ValidatedCheckpointInputs(
+        registry_path=validated_registry,
+        runtime_root_override=validated_runtime,
+        goal_id=validated_goal_id,
+        agent_id=validated_agent_id,
+        todo_id=validated_todo_id,
+        turn_instance_id=validated_turn,
+        replan_obligation_id=validated_replan_id,
+        project=validated_project,
+        state_file=validated_state_file,
+        dependency_todo_ids=validated_dependencies,
+        goal_instance_id=validated_goal_instance_id,
+    )
+
+
+def validate_checkpoint_text_arg(value: object, *, flag: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{flag} must be non-empty")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{flag} contains invalid control characters")
+    if value != value.strip():
+        raise ValueError(f"{flag} must not have leading or trailing whitespace")
+    return value
+
+
+def expand_checkpoint_path(raw: object, *, flag: str) -> Path:
+    text = str(raw) if isinstance(raw, Path) else raw
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError(f"{flag} must be a non-empty path")
+    if "\x00" in text:
+        raise ValueError(f"{flag} contains an invalid NUL byte")
+    try:
+        return Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} home directory could not be expanded") from exc
+
+
+def _check_existing_ancestors(path: Path, *, flag: str) -> None:
+    for ancestor in path.parents:
+        try:
+            lst = ancestor.lstat()
+        except FileNotFoundError:
+            continue
+        except NotADirectoryError as exc:
+            raise ValueError(f"{flag} parent path must be a directory") from exc
+        except OSError as exc:
+            raise ValueError(f"{flag} parent directory is not accessible") from exc
+        if stat.S_ISLNK(lst.st_mode):
+            try:
+                st = ancestor.stat()
+            except FileNotFoundError as exc:
+                raise ValueError(f"{flag} parent path contains a broken symlink") from exc
+            except NotADirectoryError as exc:
+                raise ValueError(f"{flag} parent path must be a directory") from exc
+            except OSError as exc:
+                raise ValueError(f"{flag} parent directory is not accessible") from exc
+        else:
+            st = lst
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"{flag} parent path must be a directory")
+        break
+
+
+def _stat_path_if_present(path: Path, *, flag: str) -> os.stat_result | None:
+    _check_existing_ancestors(path, flag=flag)
+    try:
+        lst = path.lstat()
+    except FileNotFoundError:
+        return None
+    except NotADirectoryError as exc:
+        raise ValueError(f"{flag} parent path must be a directory") from exc
+    except OSError as exc:
+        raise ValueError(f"{flag} is not accessible") from exc
+    if not stat.S_ISLNK(lst.st_mode):
+        return lst
+    try:
+        return path.stat()
+    except FileNotFoundError as exc:
+        raise ValueError(f"{flag} must not be a broken symlink") from exc
+    except NotADirectoryError as exc:
+        raise ValueError(f"{flag} parent path must be a directory") from exc
+    except OSError as exc:
+        raise ValueError(f"{flag} is not accessible") from exc
+
+
+def validate_checkpoint_existing_directory(path: Path, *, flag: str) -> Path:
+    st = _stat_path_if_present(path, flag=flag)
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{flag} must point to an existing directory")
+    return path
+
+
+def validate_checkpoint_optional_directory(path: Path, *, flag: str) -> Path:
+    st = _stat_path_if_present(path, flag=flag)
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{flag} must be a directory")
+    return path
+
+
+def validate_checkpoint_existing_regular_file(path: Path, *, flag: str) -> Path:
+    st = _stat_path_if_present(path, flag=flag)
+    if st is None:
+        raise ValueError(f"{flag} must point to an existing regular file")
+    if stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{flag} must be a regular file, not a directory")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{flag} must be a regular file")
+    return path
+
+
+def validate_checkpoint_registry_path(registry_path: Path) -> Path:
+    expanded = expand_checkpoint_path(registry_path, flag="--registry")
+    st = _stat_path_if_present(expanded, flag="--registry")
+    if st is None:
+        return expanded
+    if stat.S_ISDIR(st.st_mode):
+        raise ValueError("--registry must be a regular file, not a directory")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("--registry must be a regular file")
+    return expanded
+
+
+def _read_regular_utf8_text(path: Path, *, label: str) -> str:
+    validate_checkpoint_existing_regular_file(path, flag=label)
+    try:
+        with path.open("rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise ValueError(f"{label} must be a regular file")
+            raw = handle.read()
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"{label} could not be read") from exc
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{label} must be valid UTF-8") from exc
 
 
 def _checkpoint_effect(method: str, request: dict[str, object]) -> object:
@@ -111,7 +342,7 @@ def _local_source_facts(
     identity: SettlementIdentity,
     goal_ref: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    text = state_file.read_text(encoding="utf-8")
+    text = _read_regular_utf8_text(state_file, label="active goal state file")
     metadata, body = split_state_frontmatter(text)
     lines = body.splitlines()
     regions = find_todo_source_regions(lines)
@@ -168,17 +399,70 @@ def read_checkpoint_context(
     # Local import avoids a cycle with refresh-state's persistence adapter.
     from ...state_refresh import resolve_goal_state, registered_agents_for_goal
 
-    goal_id = validate_goal_id_path_segment(goal_id)
-    registry = load_registry(registry_path)
-    root = resolve_runtime_root(registry, runtime_root_override, registry_path=registry_path)
-    goal, _, path = resolve_goal_state(
-        registry=registry,
+    validated = validate_checkpoint_context_inputs(
+        registry_path=registry_path,
+        runtime_root_override=runtime_root_override,
         goal_id=goal_id,
-        project_override=project,
-        state_file_override=state_file,
+        agent_id=agent_id,
+        todo_id=todo_id,
+        turn_instance_id=turn_instance_id,
+        replan_obligation_id=replan_obligation_id,
+        project=project,
+        state_file=state_file,
+        dependency_todo_ids=dependency_todo_ids,
     )
+    goal_id = validated.goal_id
+    agent_id = validated.agent_id
+    todo_id = validated.todo_id
+    turn_instance_id = validated.turn_instance_id
+    replan_obligation_id = validated.replan_obligation_id
+    validated_dependencies = validated.dependency_todo_ids
+    registry_path = validated.registry_path
+    validated_runtime_override = validated.runtime_root_override
+    validated_project = validated.project
+    validated_state_file = validated.state_file
+    try:
+        registry = load_registry(registry_path)
+    except json.JSONDecodeError as exc:
+        raise ValueError("--registry must contain valid JSON") from exc
+    except UnicodeDecodeError as exc:
+        raise ValueError("--registry must be valid UTF-8") from exc
+    except OSError as exc:
+        raise ValueError("--registry could not be read") from exc
+    if not isinstance(registry, dict):
+        raise ValueError("--registry must contain a JSON object")
+    try:
+        root = resolve_runtime_root(
+            registry, validated_runtime_override, registry_path=registry_path
+        )
+    except RuntimeError as exc:
+        raise ValueError("runtime root home directory could not be expanded") from exc
+    root = validate_checkpoint_optional_directory(root, flag="--runtime-root")
+    try:
+        goal, resolved_project, path = resolve_goal_state(
+            registry=registry,
+            goal_id=goal_id,
+            project_override=validated_project,
+            state_file_override=validated_state_file,
+        )
+    except RuntimeError as exc:
+        raise ValueError("goal state home directory could not be expanded") from exc
+    except ValueError as exc:
+        if "escapes project root" in str(exc):
+            raise ValueError("--state-file must stay within the project root") from exc
+        raise
+    if validated_state_file is not None:
+        raw_state_candidate = (
+            validated_state_file
+            if validated_state_file.is_absolute() or resolved_project is None
+            else resolved_project / validated_state_file
+        )
+        validate_checkpoint_existing_regular_file(
+            raw_state_candidate, flag="--state-file"
+        )
     if agent_id not in registered_agents_for_goal(goal):
         raise ValueError("checkpoint-context requires a registered Agent")
+    validate_checkpoint_existing_regular_file(path, flag="--state-file")
     with quota_accounting_admission(
         runtime_root=root,
         registry_path=registry_path,
@@ -213,7 +497,7 @@ def read_checkpoint_context(
                 quota_spend_committed=readback.spend_run is not None or readback.spend_event is not None,
                 semantic_replan_guard=readback.semantic_replan_guard,
                 read_context_id=uuid4().hex,
-                dependency_todo_ids=dependency_todo_ids or [],
+                dependency_todo_ids=validated_dependencies,
                 facts=_local_source_facts(root, registry_path, path, identity, goal_ref),
             )
             raw_receipt = result.pop("receipt")
