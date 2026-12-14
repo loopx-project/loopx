@@ -50,7 +50,11 @@ def handle_goal_direction(args: argparse.Namespace, *, registry_path: Path,
             raise ValueError("Direction operation, goal_id, and goal_instance_id are required")
         parameters = {}
         if request_json is not None:
-            with Path(request_json).expanduser().open("rb") as stream:
+            try:
+                request_path = Path(request_json).expanduser()
+            except RuntimeError as exc:
+                raise ValueError("--request-json home directory expansion failed") from exc
+            with request_path.open("rb") as stream:
                 raw = stream.read(256 * 1024 + 1)
             if len(raw) > 256 * 1024:
                 raise ValueError("Direction request exceeds 256 KiB")

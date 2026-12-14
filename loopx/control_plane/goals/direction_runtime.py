@@ -28,13 +28,20 @@ from ..projects.registry_codec import load_project_registry, source_session_regi
 from ..quota.accounting_admission import quota_accounting_admission
 
 
+def _expand_path(raw: Path | str, label: str) -> Path:
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{label} home directory expansion failed") from exc
+
+
 def _resolve_configured_runtime_root(
     registry: Mapping[str, Any], *, registry_path: Path,
 ) -> Path:
     configured = registry.get("common_runtime_root")
     if not isinstance(configured, str) or not configured.strip():
         raise ValueError("Direction requires its registered runtime root")
-    candidate = Path(configured).expanduser()
+    candidate = _expand_path(configured, "common_runtime_root")
     if not candidate.is_absolute():
         candidate = registry_project_root(registry_path) / candidate
     return candidate.resolve()
@@ -45,7 +52,7 @@ def _resolve_override_runtime_root(
 ) -> Path:
     if not str(runtime_root).strip():
         raise ValueError("Direction runtime root override must not be blank")
-    candidate = runtime_root.expanduser()
+    candidate = _expand_path(runtime_root, "runtime_root")
     if not candidate.is_absolute():
         candidate = registry_project_root(registry_path) / candidate
     return candidate.resolve()

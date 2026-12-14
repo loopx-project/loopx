@@ -346,3 +346,44 @@ def test_unreadable_inputs_return_sanitized_unavailable_envelope(
     )
     assert rc == 1
     _assert_unavailable_envelope(payload, str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--request-json", "~loopx-missing-account/request.json"),
+        ("--runtime-root", "~loopx-missing-account/runtime"),
+    ],
+)
+def test_unknown_tilde_user_paths_return_sanitized_unavailable_envelope(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str, value: str
+) -> None:
+    fixture = _create_relative_direction_fixture(tmp_path, capsys)
+    argv = ["--format", "json", "--registry", str(fixture["registry"])]
+    if flag == "--runtime-root":
+        argv += [
+            "--runtime-root",
+            value,
+            "goal-direction",
+            "--operation",
+            "inspect",
+            "--goal-id",
+            fixture["goal_id"],
+            "--goal-instance-id",
+            fixture["goal_instance_id"],
+        ]
+    else:
+        argv += [
+            "goal-direction",
+            "--operation",
+            "inspect",
+            "--goal-id",
+            fixture["goal_id"],
+            "--goal-instance-id",
+            fixture["goal_instance_id"],
+            "--request-json",
+            value,
+        ]
+    rc, payload, _ = _run_cli_subprocess(argv, cwd=tmp_path)
+    assert rc == 1
+    _assert_unavailable_envelope(payload, "~loopx-missing-account", str(tmp_path))
