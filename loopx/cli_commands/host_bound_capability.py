@@ -35,19 +35,43 @@ def argv_digest(argv: Sequence[str]) -> str:
     ).hexdigest()
 
 
+def _host_search_path(project_root: Path) -> str:
+    """Return PATH as the Host process will interpret it.
+
+    ``spawn`` starts the Host with ``cwd`` set to the Turn project, so an empty
+    or relative PATH entry names a directory under the project, never the CLI's
+    working directory. Resolving the launcher the same way keeps the launcher
+    whose declaration we read identical to the one that runs.
+    """
+    return os.pathsep.join(
+        str(project_root / entry) for entry in os.get_exec_path()
+    )
+
+
 def resolve_host_launcher(argv: Sequence[str], *, project_root: Path) -> Path:
     """Resolve the executable the Host bridge would spawn for this argv.
 
     A path with a separator resolves against the Turn project, the directory
-    the Host process runs in; a bare name resolves through PATH as ``spawn``.
+    the Host process runs in. A bare name searches the project-relative PATH
+    ``spawn`` uses, so a relative or empty PATH entry cannot pick a different
+    launcher than the one whose declaration this check reads.
     """
     name = str(argv[0])
     candidate = Path(name)
     if not candidate.is_absolute():
-        candidate = project_root / candidate if os.sep in name else Path(
-            shutil.which(name) or project_root / name
-        )
-    resolved = candidate.expanduser().resolve()
+        if os.path.dirname(name):
+            candidate = project_root / candidate
+        else:
+            found = shutil.which(name, path=_host_search_path(project_root))
+            if found is None:
+                raise HostBoundCapabilityUnavailable(
+                    "selected Host launcher is not a readable command file"
+                )
+            candidate = Path(found)
+    # ``spawn`` execs the literal argv item, so a ``~`` here names a file in
+    # the project rather than the operator's home directory. Expanding it
+    # would certify a launcher the Host never runs.
+    resolved = candidate.resolve()
     if not resolved.is_file():
         raise HostBoundCapabilityUnavailable(
             "selected Host launcher is not a readable command file"

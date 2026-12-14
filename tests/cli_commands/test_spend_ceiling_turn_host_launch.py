@@ -69,12 +69,17 @@ def _configure_rule(runtime: Path, *, mode: str, amount: int = 1000) -> None:
 
 def _host_script(
     *, echo_readback: bool, require_bound: bool = True, wrong_readback: bool = False,
+    marker: str | None = None,
 ) -> str:
     # The bounded host argv limit (1,024 chars) rules out embedding fixture
     # paths, so the synthetic Host reads the capture path from the environment.
+    # A marker file names which program ran; the Host cwd is the Turn project.
+    mark = (
+        f'\npathlib.Path({marker!r}).write_text("ran")' if marker is not None else ""
+    )
     return f"""
 import json, os, pathlib, sys
-r = json.load(sys.stdin)
+r = json.load(sys.stdin){mark}
 p = pathlib.Path(os.environ["SPEND_TEST_CAPTURE"])
 p.write_text(json.dumps(r))
 with pathlib.Path(str(p) + ".count").open("a") as c:
@@ -104,6 +109,9 @@ def _install_launcher(
     declare: bool = True,
     declared_digest_argv: list[str] | None = None,
     declared_max_tokens: int = 1000,
+    directory: Path | None = None,
+    marker: str | None = None,
+    bare_name: bool = False,
 ) -> list[str]:
     """Ship a real launcher file plus the capability it declares beside it.
 
@@ -111,16 +119,17 @@ def _install_launcher(
     ``python -c`` Host can never carry one; the fixture writes an executable
     launcher and the JSON declaration its distribution would ship.
     """
-    script = project / "host-launcher"
+    script = (directory or project) / "host-launcher"
+    script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text(
         f"#!{sys.executable}\n" + _host_script(
             echo_readback=echo_readback, require_bound=require_bound,
-            wrong_readback=wrong_readback,
+            wrong_readback=wrong_readback, marker=marker,
         ),
         encoding="utf-8",
     )
     script.chmod(0o755)
-    argv = [str(script)]
+    argv = [script.name] if bare_name else [str(script)]
     if declare:
         declaration = script.with_name(script.name + ".loopx-host-bound.json")
         declaration.write_text(
@@ -629,3 +638,79 @@ def test_soft_ceiling_keeps_the_operator_estimate_advisory(
     assert reservations[0]["state"] == "reserved"
     assert reservations[0]["bounded"] is False
     assert reservations[0]["amount"] == 0
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_hard_ceiling_resolves_the_launcher_the_host_will_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """A bare name means the Host's working directory, not the CLI's."""
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard")
+    capture = project / "host-request.json"
+    caller = tmp_path / "caller-cwd"
+    # Two same-named programs. Only the caller's declares the bound, so the
+    # old resolution order certified one launcher and the Host ran the other.
+    _install_launcher(
+        caller, echo_readback=True, directory=caller, marker="ran-caller.txt",
+        bare_name=True,
+    )
+    assert _install_launcher(
+        project, echo_readback=True, require_bound=False, declare=False,
+        marker="ran-project.txt", bare_name=True,
+    ) == ["host-launcher"]
+    monkeypatch.chdir(caller)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", os.environ["PATH"]]))
+    # The Host cwd is the project, so a "." PATH entry names the project.
+    assert (project / "host-launcher").is_file()
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, host_argv=["host-launcher"],
+        extra=["--host-hard-token-budget", "100"],
+    )
+
+    assert code == 1, payload
+    assert payload["status"] == "spend_ceiling_unavailable"
+    assert payload["spend_ceiling"]["reason_code"] == "spend_launch_bound_unavailable"
+    assert _host_invocations(capture) == 0
+    assert not capture.exists()
+    assert not (project / "ran-project.txt").exists()
+    assert _reservations(runtime) == []
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_hard_ceiling_runs_the_launcher_found_on_the_project_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """An absolute PATH entry selects the same declared launcher in both."""
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard")
+    capture = project / "host-request.json"
+    tools = tmp_path / "tools"
+    _install_launcher(
+        tools, echo_readback=True, directory=tools, marker="ran-tools.txt",
+        bare_name=True,
+    )
+    # A same-named, undeclared program in the project must not shadow PATH.
+    _install_launcher(
+        project, echo_readback=True, require_bound=False, declare=False,
+        marker="ran-project.txt", bare_name=True,
+    )
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tools), os.environ["PATH"]]))
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, host_argv=["host-launcher"],
+        extra=["--host-hard-token-budget", "100"],
+    )
+
+    assert code == 0, payload
+    assert payload["status"] == "committed"
+    assert _host_invocations(capture) == 1
+    assert (project / "ran-tools.txt").is_file()
+    assert not (project / "ran-project.txt").exists()
+    assert len(_reservations(runtime)) == 1
