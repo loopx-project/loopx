@@ -377,7 +377,24 @@ def test_first_agy_thread_starts_in_the_admitted_peer_checkout(
         fault.setattr(chat_store, "_read_json", fail_once)
         with pytest.raises(ManagedSessionConflict):
             create()
-    assert failures and len(client.opens) == 1 and not client.prompts
+    assert failures == [store.sessions_root / sid / "session.json"]
+    scan = os.scandir
+    failures.clear()
+
+    def fail_scan_once(path):
+        if str(path) == str(store.sessions_root) and not failures:
+            failures.append(path)
+            raise OSError("unavailable session directory")
+        return scan(path)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "scandir", fail_scan_once)
+        with pytest.raises(ManagedSessionConflict):
+            create()
+    assert len(failures) == 1
+    with pytest.raises(ManagedSessionConflict):
+        create()
+    assert len(client.opens) == 1 and not client.prompts
     assert store.load_session(sid) == session
     post = native_post(runtime, sid, member)
     assert post(prepare_continuation=True)[0] == 200

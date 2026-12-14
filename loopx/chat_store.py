@@ -856,7 +856,16 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                               channel_id: str | None = None,
                               on_error: Callable[[Path, Exception], None] | None = None) -> Iterator[tuple[Path, dict[str, Any]]]:
         """Read discoverable Session records without reading transcript versions."""
-        for path in self.sessions_root.glob("*/session.json"):
+        # glob suppresses directory errors. A conditional create must distinguish
+        # an empty directory from one whose contents could not be enumerated.
+        try:
+            with os.scandir(self.sessions_root) as entries:
+                paths = [self.sessions_root / entry.name / "session.json" for entry in entries if entry.is_dir()]
+        except OSError as exc:
+            if on_error is not None:
+                on_error(self.sessions_root, exc)
+            return
+        for path in paths:
             try:
                 payload = _read_json(path)
             except (UnicodeDecodeError, OSError, ValueError) as exc:
@@ -868,8 +877,11 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 if on_error is not None:
                     on_error(path, ValueError("unreadable or empty session metadata"))
                 continue
-            if (payload.get("schema_version") != CHAT_SESSION_SCHEMA_VERSION
-                    or (goal_id and payload.get("goal_id") != goal_id)
+            if payload.get("schema_version") != CHAT_SESSION_SCHEMA_VERSION:
+                if on_error is not None:
+                    on_error(path, ValueError("unrecognized session metadata"))
+                continue
+            if ((goal_id and payload.get("goal_id") != goal_id)
                     or (agent_id and payload.get("agent_id") != agent_id)
                     or (channel_id and _session_channel(payload) != channel_id)):
                 continue
