@@ -21,13 +21,33 @@ FormatSelector = Callable[..., str]
 AddFormat = Callable[[argparse.ArgumentParser], None]
 
 
-def _load_json_object(path_text: str) -> dict[str, Any]:
+def _load_json_object(path_text: str, *, flag: str) -> dict[str, Any]:
+    if not str(path_text).strip():
+        raise ValueError(f"{flag} must be a non-empty path or '-'")
     if path_text == "-":
-        payload = json.loads(sys.stdin.read())
+        try:
+            payload = json.loads(sys.stdin.read())
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"{flag} stdin must contain valid JSON") from exc
     else:
-        payload = json.loads(Path(path_text).expanduser().read_text(encoding="utf-8"))
+        try:
+            expanded = Path(path_text).expanduser()
+        except RuntimeError as exc:
+            raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
+        if expanded.is_symlink() and not expanded.exists():
+            raise ValueError(f"{flag} must point to an existing JSON file")
+        if expanded.is_dir():
+            raise ValueError(f"{flag} must be a JSON file, not a directory")
+        try:
+            raw_text = expanded.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ValueError(f"{flag} could not be read as UTF-8 JSON") from exc
+        try:
+            payload = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{flag} must contain valid JSON") from exc
     if not isinstance(payload, dict):
-        raise ValueError(f"{path_text} must contain a JSON object")
+        raise ValueError(f"{flag} must contain a JSON object")
     return payload
 
 
@@ -125,17 +145,26 @@ def handle_review_batch_command(
 ) -> int | None:
     if args.command != "review-batch":
         return None
-    renderer = render_review_batch_markdown
+    renderer = (
+        render_review_batch_markdown
+        if args.review_batch_command == "compose"
+        else render_review_batch_decision_markdown
+    )
     try:
         if args.review_batch_command == "compose":
-            payload = build_review_batch(_load_json_object(args.request_json))
-        else:
-            payload = bind_review_batch_decisions(
-                _load_json_object(args.batch_json),
-                _load_json_object(args.decisions_json),
+            payload = build_review_batch(
+                _load_json_object(args.request_json, flag="--request-json")
             )
-            renderer = render_review_batch_decision_markdown
-    except Exception as exc:
+        else:
+            if args.batch_json == "-" and args.decisions_json == "-":
+                raise ValueError(
+                    "--batch-json and --decisions-json cannot both read from stdin ('-')"
+                )
+            payload = bind_review_batch_decisions(
+                _load_json_object(args.batch_json, flag="--batch-json"),
+                _load_json_object(args.decisions_json, flag="--decisions-json"),
+            )
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
         payload = {
             "ok": False,
             "schema_version": "review_batch_error_v0",
