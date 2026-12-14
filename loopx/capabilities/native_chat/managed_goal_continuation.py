@@ -801,9 +801,7 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
 
 
 def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> dict[str, Any] | None:
-    from ...extensions.lark.conversation_interaction import (
-        authorized_continuation_reply_routes,
-    )
+    from ...extensions.managed_chat import authorized_continuation_reply_routes
 
     agent = actor["agent_id"]
     session = actor["session_id"]
@@ -834,12 +832,11 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
             return None
         if action != "lark_inbox_reply_due" or not effective_reply_routes:
             break
-        from ...extensions.lark.managed_inbox_steering import deliver_idle_mention
+        from ...extensions.managed_chat import deliver_pending_mention
 
-        for reply_route in effective_reply_routes:
-            delivered = deliver_idle_mention(service, actor, reply_route)
-            if delivered is not None:
-                return delivered
+        delivered = deliver_pending_mention(service, actor, effective_reply_routes)
+        if delivered is not None:
+            return delivered
         # Already delivered via steering or enqueue. Recheck once with reply
         # preemption cleared, keeping the same execution context for binding.
     operation: str | None

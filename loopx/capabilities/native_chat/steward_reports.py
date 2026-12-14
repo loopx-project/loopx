@@ -1043,10 +1043,7 @@ class ManagedSessionReports(_StewardReportsBase):
         import hashlib
 
         from ...control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission, capture_first_party_host_goal_ref
-        from ...extensions.lark.managed_session_reports import (
-            deliver_managed_session_report_to_lark,
-            resolve_managed_session_report_lark_target,
-        )
+        from ...extensions.managed_chat import prepare_report_mirror
         from ..periodic_report.cadence_journal import cadence_journal_path
         from ..periodic_report.incremental import commit_periodic_report_publication_cursor
         from ..periodic_report.private_generation import validate_private_generation
@@ -1109,23 +1106,19 @@ class ManagedSessionReports(_StewardReportsBase):
                         raise ValueError("the complete original report message did not verify")
                     delivered_at = str(readback[0]["created_at"])
                     session_row = store.load_session(session_id)
-                    lark_target = resolve_managed_session_report_lark_target(
+                    mirror = prepare_report_mirror(
                         registry_path=reg_path,
                         runtime_root=root,
                         goal_id=actor_goal_id,
                         agent_id=str(actor["agent_id"]),
                         session=session_row,
-                    )
-                if lark_target is not None:
-                    lark_delivery = deliver_managed_session_report_to_lark(
                         folder=folder,
-                        target=lark_target,
                         window_id=window_id,
                         generation_id=str(generation["generation_id"]),
                         body=body,
                     )
-                    if lark_delivery.get("ok") is not True:
-                        return False
+                if mirror is not None and mirror().get("ok") is not True:
+                    return False
                 with self.controller.lock:
                     if not self.delivery_current(session_id, typed_window):
                         return False
@@ -1165,16 +1158,15 @@ class ManagedSessionReports(_StewardReportsBase):
                 ]
             verified = published and len(returned) == 1
             schedule_cfg, next_due = self._build_health_schedule(config)
-            from ...extensions.lark.managed_session_reports import read_managed_session_report_lark_receipt
+            from ...extensions.managed_chat import report_mirror_verified
 
-            lark_receipt = read_managed_session_report_lark_receipt(folder) if folder else None
             return {
                 "available": True, "configured": True, "enabled": bool(self.subscription(session_id)),
                 "scheduled": bool(schedule_cfg), "schedule": schedule_cfg, "next_due_at": next_due,
                 "retained_window_due_at": window["due_at"] if window else None,
                 "generation_complete": bool(folder and (folder / "private-generation.json").exists()),
                 "execution_failed": failed, "publication_verified": verified,
-                "lark_delivery_verified": bool(lark_receipt and lark_receipt.get("status") == "sent_verified"),
+                "lark_delivery_verified": bool(folder and report_mirror_verified(folder)),
                 "report_message_id": returned[0]["message_id"] if verified else None,
             }
         except (OSError, ValueError, KeyError, TypeError):

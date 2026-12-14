@@ -170,7 +170,7 @@ def test_retired_optional_lark_route_returns_none_and_preserves_local_publish(
         encoding="utf-8",
     )
     monkeypatch.setattr(
-        "loopx.extensions.lark.managed_session_reports.resolve_extension_activation",
+        "loopx.extensions.runtime.resolve_extension_activation",
         lambda *_a, **_kw: {
             "schema_version": "loopx_extension_activation_v0",
             "extension_id": "loopx-lark",
@@ -323,7 +323,7 @@ def test_managed_session_reports_publish_delivers_to_lark_outside_controller_loc
         return {"ok": True, "status": "sent_verified", "idempotency_key": "sha256:" + "c" * 64}
 
     monkeypatch.setattr(
-        "loopx.extensions.lark.managed_session_reports.send_lark_inbox_message",
+        "loopx.extensions.lark.inbox_reply.send_lark_inbox_message",
         fake_send,
     )
 

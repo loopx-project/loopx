@@ -7,14 +7,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ...control_plane.runtime.goal_project_route import resolve_goal_project_route
-from ..runtime import default_extension_state_file, resolve_extension_activation
-from . import LARK_EXTENSION_ID, LARK_INBOX_READ_PERMISSION, LARK_REPLY_PERMISSION, goal_inbox_config
-from .event_inbox import load_lark_event_inbox_config
-from .inbox_reply import send_lark_inbox_message
-from .private_json import write_private_json_atomic
-from .routed_inbox import resolve_routed_lark_inbox_route
-
 MANAGED_SESSION_REPORT_LARK_DELIVERY_SCHEMA_VERSION = "managed_session_report_lark_delivery_v0"
 LARK_DELIVERY_RECEIPT_FILENAME = "lark-delivery.json"
 _VERIFIED_STATUSES = frozenset({"sent_verified", "sent_verified_cleanup_pending"})
@@ -38,6 +30,10 @@ def resolve_managed_session_report_lark_target(
     route_key = str(session.get("continuation_reply_route") or "").strip()
     if not route_key:
         return None
+    from ...control_plane.runtime.goal_project_route import resolve_goal_project_route
+    from ..runtime import default_extension_state_file, resolve_extension_activation
+    from . import LARK_EXTENSION_ID, LARK_INBOX_READ_PERMISSION, LARK_REPLY_PERMISSION, goal_inbox_config
+
     goal, project, _ = resolve_goal_project_route(registry_path=registry_path, goal_id=goal_id)
     config_path = goal_inbox_config(goal, agent_id=agent_id)
     if not config_path:
@@ -53,6 +49,9 @@ def resolve_managed_session_report_lark_target(
             and activation.get("doctor_verified") is True
         ):
             return None
+        from .event_inbox import load_lark_event_inbox_config
+        from .routed_inbox import resolve_routed_lark_inbox_route
+
         route_config = resolve_routed_lark_inbox_route(
             project=project,
             config_path=config_path,
@@ -107,8 +106,13 @@ def deliver_managed_session_report_to_lark(
     ):
         return {"ok": True, "reused": True, "receipt": existing}
 
-    send_fn = sender or send_lark_inbox_message
-    result = send_fn(
+    from .private_json import write_private_json_atomic
+
+    if sender is None:
+        from .inbox_reply import send_lark_inbox_message
+
+        sender = send_lark_inbox_message
+    result = sender(
         project=target["project"],
         config_path=target["config_path"],
         text=body,

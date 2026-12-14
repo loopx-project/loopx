@@ -630,7 +630,7 @@ class ManagedSessionTurn:
     def prepare_continuation(self, session_id: str, *, agent_id: str) -> dict[str, Any]:
         """Check the receiver before the owner retires an old wake source."""
         from .managed_goal_continuation import check_continuation, continuation_status
-        from ...extensions.lark.conversation_interaction import authorized_continuation_reply_routes
+        from ...extensions.managed_chat import authorized_continuation_reply_routes
 
         request = self._request(session_id, agent_id, "preview")
         self.admit(request)
@@ -665,9 +665,7 @@ class ManagedSessionTurn:
         reply_routes: Sequence[str] | None = None,
         if_session_updated_at: str | None = None,
     ) -> dict[str, Any]:
-        from ...extensions.lark.conversation_interaction import (
-            authorized_continuation_reply_routes,
-        )
+        from ...extensions.managed_chat import authorized_continuation_reply_routes
 
         if type(continue_goal) is not bool:
             raise ValueError("continue_goal must be a boolean")
@@ -726,9 +724,7 @@ class ManagedSessionTurn:
     def inspect(self, session_id: str, *, agent_id: str | None = None,
                 operation_id: str | None = None, include_calendar_task_sources: bool = False,
                 include_original_task: bool = False) -> dict[str, Any]:
-        from ...extensions.lark.conversation_interaction import (
-            authorized_continuation_reply_routes,
-        )
+        from ...extensions.managed_chat import authorized_continuation_reply_routes
 
         session = self.store.load_session(session_id)
         if not session:
