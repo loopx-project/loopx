@@ -890,6 +890,83 @@ def _reconcile_workbench_stop_timeout(
     )
 
 
+def _verify_workbench_restart_adoption(
+    start_payload: dict[str, Any],
+    workbench: dict[str, Any],
+    *,
+    state_dir: str | None,
+    upgraded_app_dir: Path,
+    release_root_resolved: Path,
+) -> dict[str, Any]:
+    """Verify the running daemon after `workbench start` adopted the upgraded build."""
+    post_state_dir = (
+        start_payload.get("state_dir")
+        if isinstance(start_payload.get("state_dir"), str) and start_payload.get("state_dir").strip()
+        else state_dir
+    )
+    launch_record = _read_workbench_launch_record(post_state_dir)
+    app_raw = start_payload.get("app_dir")
+    if not isinstance(app_raw, str) or not app_raw.strip():
+        app_raw = launch_record.get("appDir")
+    if not isinstance(app_raw, str) or not app_raw.strip():
+        return {
+            **workbench,
+            "ok": False,
+            "status": "refresh_required",
+            "daemon_restart": "refresh_required",
+            "restart_required": True,
+            "reason": "Workbench start did not report a verifiable app_dir",
+        }
+    try:
+        running_app_dir = Path(app_raw).resolve()
+    except OSError:
+        return {
+            **workbench,
+            "ok": False,
+            "status": "refresh_required",
+            "daemon_restart": "refresh_required",
+            "restart_required": True,
+            "reason": "Workbench app_dir could not be resolved after start",
+        }
+    if running_app_dir != upgraded_app_dir:
+        # Another launcher started an independent or pinned checkout in the
+        # stop->start window; follow skip semantics without stopping it.
+        return {**workbench, "daemon_restart": "skipped_different_app_dir"}
+
+    saved_source_raw = launch_record.get("sourceRoot")
+    if not isinstance(saved_source_raw, str) or not saved_source_raw.strip():
+        return {
+            **workbench,
+            "ok": False,
+            "status": "refresh_required",
+            "daemon_restart": "refresh_required",
+            "restart_required": True,
+            "reason": "Workbench launch.json did not record the upgraded sourceRoot after start",
+        }
+    try:
+        adopted_source_root = Path(saved_source_raw).resolve()
+    except OSError:
+        return {
+            **workbench,
+            "ok": False,
+            "status": "refresh_required",
+            "daemon_restart": "refresh_required",
+            "restart_required": True,
+            "reason": "Workbench sourceRoot could not be resolved after start",
+        }
+    if adopted_source_root != release_root_resolved:
+        return {
+            **workbench,
+            "ok": False,
+            "status": "refresh_required",
+            "daemon_restart": "stale_runtime_reused",
+            "restart_required": True,
+            "reason": "Workbench start reused an existing daemon running an older runtime release",
+        }
+    # Never persist access_url or raw CLI output in upgrade receipts.
+    return {**workbench, "daemon_restart": "restarted", "changes_applied": True}
+
+
 def _refresh_running_workbench(
     payload: dict[str, Any],
     workbench: dict[str, Any],
@@ -1095,8 +1172,13 @@ def _refresh_running_workbench(
         and start_payload.get("ok") is True
         and start_payload.get("state") == "running"
     ):
-        # Never persist access_url or raw CLI output in upgrade receipts.
-        return {**workbench, "daemon_restart": "restarted", "changes_applied": True}
+        return _verify_workbench_restart_adoption(
+            start_payload,
+            workbench,
+            state_dir=state_dir,
+            upgraded_app_dir=upgraded_app_dir,
+            release_root_resolved=release_root_resolved,
+        )
     return {
         **workbench,
         "ok": False,
@@ -1207,6 +1289,11 @@ def finish_upgrade(
                 "Workbench accepted stop for upgrade but is still shutting down. "
                 "Wait for shutdown to finish, check `loopx workbench status`, then run `loopx workbench start`."
             )
+        elif workbench.get("status") == "refresh_required":
+            action = (
+                "Workbench start reused an existing daemon running an older runtime release. "
+                "When idle, run `loopx workbench stop && loopx workbench start` to adopt the upgraded release."
+            )
         else:
             action = "Check the Workbench installation and build requirements."
         payload["recommended_action"] = f"{action} Then retry the same `loopx upgrade` command."
@@ -1259,6 +1346,10 @@ def render_upgrade_markdown(payload: dict[str, Any]) -> str:
         elif daemon_restart == "stop_failed":
             wb_line += (
                 " (daemon restart required: run `loopx workbench stop && loopx workbench start`)"
+            )
+        elif daemon_restart in {"stale_runtime_reused", "refresh_required"}:
+            wb_line += (
+                " (daemon still on older runtime; run `loopx workbench stop && loopx workbench start` when idle)"
             )
         lines.append(wb_line)
     if not payload.get("ok"):

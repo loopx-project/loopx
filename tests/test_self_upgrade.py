@@ -1241,6 +1241,10 @@ def test_refresh_running_workbench_restarts_idle_rebuilt_daemon_and_redacts_acce
             assert "--force" not in cmd
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "state": "stopped"}), "")
         if sub == "start":
+            (state_dir / "launch.json").write_text(
+                json.dumps({"appDir": str(wb_dir), "appDirPinned": False, "sourceRoot": str(new_release)}),
+                encoding="utf-8",
+            )
             return subprocess.CompletedProcess(
                 cmd,
                 0,
@@ -1248,6 +1252,8 @@ def test_refresh_running_workbench_restarts_idle_rebuilt_daemon_and_redacts_acce
                     {
                         "ok": True,
                         "state": "running",
+                        "app_dir": str(wb_dir),
+                        "state_dir": str(state_dir),
                         "access_url": "http://127.0.0.1:8796/#access=synthetic-do-not-leak",
                     }
                 ),
@@ -1342,7 +1348,16 @@ def test_refresh_running_workbench_restarts_on_stale_source_root_and_preserves_m
             )
         if sub == "stop":
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "state": "stopped"}), "")
-        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "state": "running"}), "")
+        (state_dir / "launch.json").write_text(
+            json.dumps({"appDir": str(wb_dir), "appDirPinned": False, "sourceRoot": str(new_release)}),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps({"ok": True, "state": "running", "app_dir": str(wb_dir), "state_dir": str(state_dir)}),
+            "",
+        )
 
     monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
     payload = {"execution": {"installed_runtime_identity": {"release_id": "20261214T042211Z"}}}
@@ -1473,7 +1488,16 @@ def test_refresh_running_workbench_respects_different_or_pinned_checkouts(
             )
         if sub == "stop":
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "state": "stopped"}), "")
-        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "state": "running"}), "")
+        (state_dir / "launch.json").write_text(
+            json.dumps({"appDir": str(new_bundled), "appDirPinned": False, "sourceRoot": str(new_release)}),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps({"ok": True, "state": "running", "app_dir": str(new_bundled), "state_dir": str(state_dir)}),
+            "",
+        )
 
     monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
     payload = {"execution": {"installed_runtime_identity": {"release_id": "20261214T042211Z"}}}
@@ -1648,6 +1672,14 @@ def _start_unix_workbench_listener(
                         headers[k.strip().lower()] = v.strip()
                 if method == "GET" and path == "/status":
                     code, body = 200, dict(live_status)
+                elif method == "POST" and path == "/access":
+                    if headers.get("x-loopx-instance") != live_status.get("instance_id"):
+                        code, body = 409, {"ok": False, "error": "Workbench instance changed; retry status."}
+                    else:
+                        code, body = 200, {
+                            "ok": True,
+                            "access_url": "http://127.0.0.1:8796/#access=synthetic-do-not-leak",
+                        }
                 elif method == "POST" and path.startswith("/stop"):
                     stop_requests.append({"path": path, "instance": headers.get("x-loopx-instance")})
                     if headers.get("x-loopx-instance") != live_status.get("instance_id"):
@@ -1812,7 +1844,7 @@ def test_finish_upgrade_distinguishes_stop_draining_timeout_from_deferred_busy(
 ):
     from loopx.cli_commands import support_control_upgrade as upgrade_mod
 
-    releases_dir, _ = _setup_release_wrapper(tmp_path, "20261214T042211Z")
+    releases_dir, new_release = _setup_release_wrapper(tmp_path, "20261214T042211Z")
     wb_dir = tmp_path / "wb-home/apps/workbench"
     _make_built_workbench(wb_dir)
     state_dir = tmp_path / "state"
@@ -1861,7 +1893,16 @@ def test_finish_upgrade_distinguishes_stop_draining_timeout_from_deferred_busy(
                 json.dumps({"ok": False, "state": "stopping", "error": "Shutdown has not finished; retry status."}),
                 "",
             )
-        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "state": "running"}), "")
+        (state_dir / "launch.json").write_text(
+            json.dumps({"appDir": str(wb_dir), "appDirPinned": False, "sourceRoot": str(new_release)}),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps({"ok": True, "state": "running", "app_dir": str(wb_dir), "state_dir": str(state_dir)}),
+            "",
+        )
 
     monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
     monkeypatch.setattr(
@@ -1997,7 +2038,7 @@ def test_finish_upgrade_reconciles_stop_subprocess_timeout(
 ):
     from loopx.cli_commands import support_control_upgrade as upgrade_mod
 
-    releases_dir, _ = _setup_release_wrapper(tmp_path, "20261214T042211Z")
+    releases_dir, new_release = _setup_release_wrapper(tmp_path, "20261214T042211Z")
     wb_dir = tmp_path / "wb-home/apps/workbench"
     _make_built_workbench(wb_dir)
     state_dir = tmp_path / "state"
@@ -2038,7 +2079,16 @@ def test_finish_upgrade_reconciles_stop_subprocess_timeout(
             )
         if sub == "stop":
             raise subprocess.TimeoutExpired(cmd=cmd, timeout=3)
-        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "state": "running"}), "")
+        (state_dir / "launch.json").write_text(
+            json.dumps({"appDir": str(wb_dir), "appDirPinned": False, "sourceRoot": str(new_release)}),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps({"ok": True, "state": "running", "app_dir": str(wb_dir), "state_dir": str(state_dir)}),
+            "",
+        )
 
     monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
     monkeypatch.setattr(
@@ -2282,3 +2332,150 @@ def test_finish_upgrade_real_unix_socket_outer_stop_timeout_does_not_report_comp
             assert not socket_path.exists()
         finally:
             stop_srv()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix domain sockets test")
+@pytest.mark.parametrize(
+    "scenario,expected_ok,expected_restart,expected_status",
+    [
+        ("stale_source_root", False, "stale_runtime_reused", "refresh_required"),
+        ("independent_pinned_dir", True, "skipped_different_app_dir", "updated"),
+        ("upgraded_new_release", True, "restarted", "updated"),
+    ],
+)
+def test_finish_upgrade_stop_to_start_concurrent_launch_verifies_adoption(
+    tmp_path: Path,
+    monkeypatch,
+    scenario: str,
+    expected_ok: bool,
+    expected_restart: str,
+    expected_status: str,
+):
+    import tempfile
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    repo_root = Path(__file__).resolve().parents[1]
+    releases_dir = tmp_path / "releases"
+    old_release = releases_dir / "20261213T171903Z"
+    new_release = releases_dir / "20261214T042211Z"
+    old_release.mkdir(parents=True)
+    (new_release / "scripts").mkdir(parents=True)
+    wrapper = new_release / "scripts/loopx"
+    wrapper.write_text(
+        f"#!/bin/sh\nPYTHONPATH={repo_root} exec {sys.executable} -m loopx.cli \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    wb_dir = tmp_path / "wb-home/apps/workbench"
+    dev_b_dir = tmp_path / "dev-b/apps/workbench"
+    _make_built_workbench(wb_dir)
+    _make_built_workbench(dev_b_dir)
+
+    with tempfile.TemporaryDirectory(prefix="wb-race-", dir="/tmp") as raw_state:
+        state_dir = Path(raw_state)
+        socket_path = state_dir / "lifecycle.sock"
+        (state_dir / "launch.json").write_text(
+            json.dumps({"appDir": str(wb_dir), "appDirPinned": False, "sourceRoot": str(old_release)}),
+            encoding="utf-8",
+        )
+        stop_a, stops_a = _start_unix_workbench_listener(
+            socket_path,
+            {
+                "ok": True,
+                "service": "loopx-workbench",
+                "instance_id": "inst-a",
+                "state": "running",
+                "pid": os.getpid(),
+                "parent_pid": 0,
+                "url": "http://127.0.0.1:8796",
+                "app_dir": str(wb_dir),
+                "state_dir": str(state_dir),
+                "running_threads": 0,
+            },
+            shutdown_delay_seconds=0.05,
+        )
+        stop_b_holder: list = []
+        real_run = upgrade_mod.subprocess.run
+
+        def run_with_post_stop_switch(cmd, **kwargs):
+            if len(cmd) >= 5 and cmd[4] == "start" and not stop_b_holder:
+                if scenario == "stale_source_root":
+                    b_app, b_pinned, b_source = wb_dir, False, old_release
+                elif scenario == "independent_pinned_dir":
+                    b_app, b_pinned, b_source = dev_b_dir, True, dev_b_dir
+                else:
+                    b_app, b_pinned, b_source = wb_dir, False, new_release
+                (state_dir / "launch.json").write_text(
+                    json.dumps({"appDir": str(b_app), "appDirPinned": b_pinned, "sourceRoot": str(b_source)}),
+                    encoding="utf-8",
+                )
+                stop_b, stops_b = _start_unix_workbench_listener(
+                    socket_path,
+                    {
+                        "ok": True,
+                        "service": "loopx-workbench",
+                        "instance_id": "inst-b",
+                        "state": "running",
+                        "pid": os.getpid(),
+                        "parent_pid": 0,
+                        "url": "http://127.0.0.1:8796",
+                        "app_dir": str(b_app),
+                        "state_dir": str(state_dir),
+                        "running_threads": 0,
+                        "oar_session_owner": "core",
+                    },
+                )
+                stop_b_holder.extend([stop_b, stops_b])
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(upgrade_mod.subprocess, "run", run_with_post_stop_switch)
+        monkeypatch.setenv("LOOPX_RELEASES_DIR", str(releases_dir))
+        monkeypatch.setenv("WORKBENCH_STATE_DIR", str(state_dir))
+        monkeypatch.setattr(
+            upgrade_mod,
+            "_sync_workbench_for_upgrade",
+            lambda *_args, **_kwargs: {
+                "ok": True,
+                "status": "updated",
+                "revision": "a" * 40,
+                "workbench_dir": str(wb_dir),
+                "changes_applied": True,
+            },
+        )
+        monkeypatch.setattr(
+            upgrade_mod,
+            "_upgrade_desktop",
+            lambda *_args, **_kwargs: {"ok": True, "status": "ready", "readback": {"app_version": "2.0.0"}},
+        )
+        try:
+            result = finish_upgrade(
+                {
+                    "ok": True,
+                    "execute_requested": True,
+                    "execution": {
+                        "installed_runtime_identity": {
+                            "package_version": "2.4.3",
+                            "release_id": "20261214T042211Z",
+                        }
+                    },
+                    "desktop_upgrade": {"status": "planned"},
+                },
+                timeout_seconds=15,
+            )
+            assert stops_a == [{"path": "/stop", "instance": "inst-a"}]
+            assert stop_b_holder, "concurrent instance B was not bound before start"
+            assert stop_b_holder[1] == [], f"instance B must never receive /stop: {stop_b_holder[1]}"
+            assert "synthetic-do-not-leak" not in json.dumps(result)
+            assert result["ok"] is expected_ok
+            assert result["upgrade_complete"] is expected_ok
+            assert result["workbench_upgrade"]["daemon_restart"] == expected_restart
+            assert result["workbench_upgrade"]["status"] == expected_status
+            if scenario == "stale_source_root":
+                assert result["workbench_upgrade"]["restart_required"] is True
+                assert "older runtime" in result["recommended_action"]
+                md = render_upgrade_markdown(result)
+                assert "older runtime" in md
+        finally:
+            stop_a()
+            if stop_b_holder:
+                stop_b_holder[0]()
