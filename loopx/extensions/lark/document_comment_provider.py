@@ -989,6 +989,23 @@ class LarkCliDocumentCommentProvider:
                     return _reply_text(item) == expected_text
         return False
 
+    def _create_reply_id(self, args: Sequence[str]) -> object:
+        """Issue one write. An ambiguous response permits only readback."""
+        operation = "comment_reply_create"
+        try:
+            response = self._call(args, operation=operation)
+            return self._data(response, operation=operation).get("reply_id")
+        except (subprocess.TimeoutExpired, ConnectionError, TimeoutError):
+            return None
+        except LarkDocumentCommentProviderError as exc:
+            if exc.code not in {
+                "lark_document_comment_response_invalid",
+                f"lark_document_comment_{operation}_failed",
+                f"{operation}_data_invalid",
+            }:
+                raise
+            return None
+
     def _recover_reply_id(
         self,
         *,
@@ -998,6 +1015,7 @@ class LarkCliDocumentCommentProvider:
         idempotency_key: str,
         expected_text: str,
     ) -> str | None:
+        recovered = None
         for items in self._reply_pages(
             file_token=file_token,
             file_type=file_type,
@@ -1010,8 +1028,10 @@ class LarkCliDocumentCommentProvider:
                     raise LarkDocumentCommentProviderError(
                         "reply_receipt_digest_mismatch"
                     )
-                return _safe_token(item.get("reply_id"), field="reply_id")
-        return None
+                if recovered is not None:
+                    raise LarkDocumentCommentProviderError("comment_reply_recovery_pending")
+                recovered = _safe_token(item.get("reply_id"), field="reply_id")
+        return recovered
 
     def response_writer(
         self,
@@ -1067,43 +1087,7 @@ class LarkCliDocumentCommentProvider:
                     raise LarkDocumentCommentProviderError(
                         "reply_receipt_digest_mismatch"
                     )
-                reply_id = (
-                    _safe_token(existing.get("reply_id"), field="reply_id")
-                    if existing.get("reply_id")
-                    else self._recover_reply_id(
-                        file_token=file_token,
-                        file_type=file_type,
-                        comment_id=comment_id,
-                        idempotency_key=idempotency_key,
-                        expected_text=normalized_text,
-                    )
-                )
-                if reply_id is None:
-                    raise LarkDocumentCommentProviderError(
-                        "comment_reply_recovery_pending"
-                    )
-                entries[idempotency_key] = {
-                    **dict(existing),
-                    "reply_id": reply_id,
-                    "status": "pending_readback",
-                }
-                self._write_reply_store(
-                    {
-                        "schema_version": LARK_DOCUMENT_COMMENT_REPLY_STORE_SCHEMA,
-                        "entries": entries,
-                    }
-                )
-                verified = self._reply_readback(
-                    file_token=file_token,
-                    file_type=file_type,
-                    comment_id=comment_id,
-                    reply_id=reply_id,
-                    expected_text=normalized_text,
-                )
-                if not verified:
-                    raise LarkDocumentCommentProviderError(
-                        "comment_reply_readback_failed"
-                    )
+                reply_id = existing.get("reply_id")
             else:
                 escaped_text = normalized_text.replace("<", "&lt;").replace(">", "&gt;")
                 entries[idempotency_key] = {
@@ -1120,68 +1104,84 @@ class LarkCliDocumentCommentProvider:
                         "entries": entries,
                     }
                 )
-                data = self._data(
-                    self._call(
-                        [
-                            "drive",
-                            "file.comment.replys",
-                            "create",
-                            "--file-token",
-                            file_token,
-                            "--file-type",
-                            file_type,
-                            "--comment-id",
-                            comment_id,
-                            "--data",
-                            json.dumps(
-                                {
-                                    "content": {
-                                        "elements": [
-                                            {
-                                                "type": "text_run",
-                                                "text_run": {"text": escaped_text},
-                                            }
-                                        ]
-                                    },
-                                    "extra": json.dumps(
-                                        {"loopx_idempotency_key": idempotency_key},
-                                        separators=(",", ":"),
-                                    ),
+                reply_id = self._create_reply_id(
+                    [
+                        "drive",
+                        "file.comment.replys",
+                        "create",
+                        "--file-token",
+                        file_token,
+                        "--file-type",
+                        file_type,
+                        "--comment-id",
+                        comment_id,
+                        "--data",
+                        json.dumps(
+                            {
+                                "content": {
+                                    "elements": [
+                                        {
+                                            "type": "text_run",
+                                            "text_run": {"text": escaped_text},
+                                        }
+                                    ]
                                 },
-                                separators=(",", ":"),
-                            ),
-                            "--as",
-                            self._identity,
-                            "--format",
-                            "json",
-                        ],
-                        operation="comment_reply_create",
-                    ),
-                    operation="comment_reply_create",
+                                "extra": json.dumps(
+                                    {"loopx_idempotency_key": idempotency_key},
+                                    separators=(",", ":"),
+                                ),
+                            },
+                            separators=(",", ":"),
+                        ),
+                        "--as",
+                        self._identity,
+                        "--format",
+                        "json",
+                    ],
                 )
-                reply_id = _safe_token(data.get("reply_id"), field="reply_id")
-                entries[idempotency_key] = {
-                    **dict(entries[idempotency_key]),
-                    "reply_id": reply_id,
-                    "status": "pending_readback",
-                }
-                self._write_reply_store(
-                    {
-                        "schema_version": LARK_DOCUMENT_COMMENT_REPLY_STORE_SCHEMA,
-                        "entries": entries,
-                    }
-                )
-                verified = self._reply_readback(
+            recovered = entries[idempotency_key].get("recovered") is True
+            if not reply_id:
+                recovered = True
+                reply_id = self._recover_reply_id(
                     file_token=file_token,
                     file_type=file_type,
                     comment_id=comment_id,
-                    reply_id=reply_id,
+                    idempotency_key=idempotency_key,
                     expected_text=normalized_text,
                 )
-                if not verified:
-                    raise LarkDocumentCommentProviderError(
-                        "comment_reply_readback_failed"
-                    )
+                if reply_id is None:
+                    raise LarkDocumentCommentProviderError("comment_reply_recovery_pending")
+            reply_id = _safe_token(reply_id, field="reply_id")
+            entries[idempotency_key] = {
+                **dict(entries[idempotency_key]),
+                "reply_id": reply_id,
+                **({"recovered": True} if recovered else {}),
+                "status": "pending_readback",
+            }
+            self._write_reply_store(
+                {
+                    "schema_version": LARK_DOCUMENT_COMMENT_REPLY_STORE_SCHEMA,
+                    "entries": entries,
+                }
+            )
+            # A recovered ID is only authoritative while the operation key
+            # still resolves uniquely, including after an interrupted readback.
+            readback = dict(
+                file_token=file_token,
+                file_type=file_type,
+                comment_id=comment_id,
+                expected_text=normalized_text,
+            )
+            if recovered:
+                verified = self._recover_reply_id(
+                    **readback, idempotency_key=idempotency_key,
+                ) == reply_id
+            else:
+                verified = self._reply_readback(**readback, reply_id=reply_id)
+            if not verified:
+                raise LarkDocumentCommentProviderError(
+                    "comment_reply_readback_failed"
+                )
             entries[idempotency_key] = {
                 **dict(entries[idempotency_key]),
                 "status": "verified",
