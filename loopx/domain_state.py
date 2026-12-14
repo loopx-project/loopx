@@ -23,6 +23,62 @@ def _domain_state_token(value: str, *, field: str) -> str:
     return token
 
 
+def _expand_non_blank_path(raw: str | Path, *, field: str) -> Path:
+    if isinstance(raw, Path):
+        if not str(raw).strip():
+            raise ValueError(f"{field} must be a non-empty path")
+        candidate = raw
+    else:
+        text = str(raw)
+        if not text.strip():
+            raise ValueError(f"{field} must be a non-empty path")
+        candidate = Path(text)
+    try:
+        return candidate.expanduser()
+    except RuntimeError as exc:
+        raise ValueError(
+            f"invalid {field}: could not expand home directory"
+        ) from exc
+
+
+def validate_domain_state_directory(raw: str | Path, *, field: str = "project") -> Path:
+    path = _expand_non_blank_path(raw, field=field)
+    if path.is_symlink() and not path.is_dir():
+        raise ValueError(
+            f"{field} must be a directory, not a non-directory or broken symlink"
+        )
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"{field} must be a directory, not a file")
+    for parent in path.parents:
+        if parent.is_symlink() and not parent.is_dir():
+            raise ValueError(
+                f"{field} parent must be a directory, not a non-directory or broken symlink"
+            )
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"{field} parent must be a directory")
+    return path
+
+
+def validate_domain_state_file_path(
+    raw: str | Path,
+    *,
+    field: str = "ledger_path",
+) -> Path:
+    path = _expand_non_blank_path(raw, field=field)
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"{field} must not be a broken symlink")
+    if path.is_dir():
+        raise ValueError(f"{field} must be a file path, not a directory")
+    for parent in path.parents:
+        if parent.is_symlink() and not parent.is_dir():
+            raise ValueError(
+                f"{field} parent must be a directory, not a non-directory or broken symlink"
+            )
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"{field} parent must be a directory")
+    return path
+
+
 def default_domain_state_file_path(
     *,
     project: str | Path = ".",
@@ -32,11 +88,12 @@ def default_domain_state_file_path(
 ) -> Path:
     """Return the project-local domain-state path for a goal and pack."""
 
+    project_dir = validate_domain_state_directory(project, field="project")
     compact_goal_id = _domain_state_token(goal_id, field="goal_id")
     compact_pack = _domain_state_token(domain_pack, field="domain_pack")
     compact_filename = _domain_state_token(filename, field="filename")
     return (
-        Path(project).expanduser()
+        project_dir
         / ".loopx"
         / "domain-state"
         / compact_goal_id
@@ -78,7 +135,7 @@ def upsert_domain_state_jsonl(
 
     if not isinstance(key, dict) or not key:
         raise ValueError("domain-state upsert key must be a non-empty dict")
-    path = Path(ledger_path).expanduser()
+    path = validate_domain_state_file_path(ledger_path, field="ledger_path")
     path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_file_lock(path):
         rows: list[dict[str, Any]] = []
@@ -86,8 +143,12 @@ def upsert_domain_state_jsonl(
         unchanged = False
         candidate = {**payload, "domain_state_key": key}
         if path.exists():
+            try:
+                existing_text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError("domain-state ledger must be valid UTF-8") from exc
             for index, line in enumerate(
-                path.read_text(encoding="utf-8").split("\n"), start=1
+                existing_text.split("\n"), start=1
             ):
                 if not line.strip():
                     continue
