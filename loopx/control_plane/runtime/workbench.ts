@@ -579,7 +579,7 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
     return result;
   };
   const stopped = { ok: true, state: 'stopped', state_dir: state, log };
-  const access = async (report: Report): Promise<Report> => {
+  const access = async (report: Report, fallbackDataDir?: string): Promise<Report> => {
     const service = await native.inspect();
     if (service.error || (service.configured && (!service.running || service.pid !== report.parent_pid)))
       return { ok: false, state: 'unverified', autostart: service, error: service.error || 'This daemon is not owned by the registered native service; no login link issued.' };
@@ -588,7 +588,8 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
     if (!granted?.ok) return { ok: false, state: 'unverified', state_dir: state, log,
       error: granted?.error || 'Workbench disappeared before issuing the login link; retry status.' };
     const core = await coreSummary(state, options, report.core as { url?: unknown; reachable?: unknown } | undefined);
-    return withAutostart({ ...report, ...granted, core, state_dir: state, log });
+    const data_dir = typeof report.data_dir === 'string' && report.data_dir ? report.data_dir : fallbackDataDir;
+    return withAutostart({ ...report, ...granted, ...(data_dir ? { data_dir } : {}), core, state_dir: state, log });
   };
   const legacy = async () => {
     if (await socketAlive(join(state, 'daemon.sock')) || await socketAlive(join(state, 'data/coordination/calli.sock')))
@@ -758,7 +759,7 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
         if (ready) {
           coreChild?.unref();
           coreChild = undefined;
-          return access(ready);
+          return access(ready, env.LOOPX_WORKBENCH_DATA_DIR);
         }
       }
       throw new Error('The registered service has not become ready; inspect its status and daemon.log. Registration is retained for recovery.');
@@ -782,7 +783,7 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
         child = undefined;
         coreChild?.unref();
         coreChild = undefined;
-        return access(ready);
+        return access(ready, env.LOOPX_WORKBENCH_DATA_DIR);
       }
     }
     throw new Error(`Workbench did not become ready; inspect ${log}.`);

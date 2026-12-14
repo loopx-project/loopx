@@ -127,7 +127,9 @@ def _writer_locked(home: Path, thread: str) -> bool:
         if str(UUID(thread)) != thread or directory.resolve(strict=True) != directory:
             return False
         path = directory / (thread + ".lock")
-        descriptor = _open_lock_descriptor(path, flags=os.O_RDONLY | os.O_NONBLOCK)
+        descriptor = _open_lock_descriptor(
+            path, flags=os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        )
         try:
             fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:

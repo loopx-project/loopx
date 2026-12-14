@@ -1576,7 +1576,8 @@ class ChatRequestHandler(
             # Model/provider availability and original-conversation grants are
             # separate fresh reads, never prerequisites for this cheap probe.
             self._send_json({"ok": True, "schema_version": "loopx_chat_readiness_v1",
-                "state": "ready", "runtime_identity": self.server.runtime_identity})
+                "state": "ready", "runtime_identity": self.server.runtime_identity,
+                **({"scan_roots_file": self.server.scan_roots_file} if getattr(self.server, "scan_roots_file", None) else {})})
             return
         if path == CHAT_CAPABILITIES_PATH:
             # The channel and adapter rows share one fresh endpoint observation;
@@ -1881,13 +1882,12 @@ def serve_chat(
     from .lark_api import manager_source_scope_resolver
     manager_scope = manager_source_scope_resolver(server,
         registry_path=resolved_registry_path, executor_runtime_root=runtime_root)
-
+    server.scan_roots_file = str(scan_roots_file.expanduser().resolve()) if scan_roots_file is not None else None
     server.runtime_controller = ChatRuntimeController(
         store=server.chat_store,
         registry_path=resolved_registry_path,
-        project_contexts=ChatProjectContexts(resolved_scan_roots, workspace_grant=project_workspace_grant,
-                                            filesystem_scope=project_filesystem_scope,
-                                            scan_roots_file=scan_roots_file),
+        project_contexts=ChatProjectContexts(
+            resolved_scan_roots, workspace_grant=project_workspace_grant, filesystem_scope=project_filesystem_scope, scan_roots_file=scan_roots_file),
         manager_scope_resolver=manager_scope,
         codex_bin=codex_bin,
         claude_bin=claude_bin,
