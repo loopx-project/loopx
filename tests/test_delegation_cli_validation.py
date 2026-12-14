@@ -604,7 +604,7 @@ def test_list_expands_tilde_execution_config_from_external_cwd(
         "--execution-config",
         "~/bindings.json",
         cwd=outside,
-        env={"HOME": str(fake_home)},
+        env={"HOME": str(fake_home), "USERPROFILE": str(fake_home)},
     )
 
     assert proc.returncode == 0
