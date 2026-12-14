@@ -255,6 +255,8 @@ def test_managed_limit_uses_the_original_quota_review_then_one_new_segment(
         vision["vision_patch"]["acceptance_summary"] = f"Validate readiness group {len(reviews) + 1}."
         if len(reviews) != 2:
             vision["todo_delta"] = [f"retain:{task}"]
+        elif not legacy:
+            vision["todo_delta"] = [f"retain:{unclaimed}"]
         reply["agent_vision_json"] = json.dumps(vision)
         return finalize(host, **{**kwargs, "response": {"message": json.dumps(reply)}})
 
@@ -279,6 +281,10 @@ def test_managed_limit_uses_the_original_quota_review_then_one_new_segment(
     def preview():
         return continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
 
+    if not legacy:
+        unclaimed = cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
+                        "--text", "Validate an independent source.", "--action-kind", "validate",
+                        "--continuation-policy", "same_agent_non_delivery", "--execute")["todo_id"]
     first = preview()
     assert first["effective_action"] == "autonomous_replan_required"
     store._advancement_discovery = None

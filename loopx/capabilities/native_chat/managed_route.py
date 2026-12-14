@@ -224,12 +224,20 @@ def unlinked_segment_review(
         links = {todo for _, todo in parse_vision_todo_delta_entries(entries if isinstance(entries, list) else [])}
         if boundary in links:
             return None
-        if links and any(
-            row.get("todo_id") in links and row.get("status") == "open" and row.get("task_class") == "advancement_task"
-            and row.get("claimed_by") in (None, "", actor["agent_id"])
-            for row in native_agent_todos(controller, actor)
-        ):
-            return None
+        if links:
+            # Suggestions may include work that this session cannot take. Apply
+            # the same eligibility check as the upcoming automatic wake.
+            from .managed_goal_continuation import _excluded_summary_todo_ids, _is_runnable_advancement_row, _todo_index
+
+            try:
+                todos = _todo_index(native_agent_todos(controller, actor))
+            except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+                return boundary
+            excluded = _excluded_summary_todo_ids(dict(authority))
+            if any(_is_runnable_advancement_row(
+                todos[tid], agent=actor["agent_id"], excluded_ids=excluded, todos_by_id=todos,
+            ) for tid in links if tid in todos):
+                return None
     return boundary
 
 

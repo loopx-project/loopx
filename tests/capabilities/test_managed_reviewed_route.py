@@ -18,11 +18,14 @@ def test_only_a_bounded_review_requires_a_work_link_before_ack(monkeypatch):
 
     monkeypatch.setattr(routes, "native_agent_todos", lambda *_: [
         work("alternative"), work("archived", status="done"), work("peer", claimed_by="other"),
-        work("check", task_class="continuous_monitor"),
+        work("check", task_class="continuous_monitor"), work("open", claimed_by=None), work("empty", claimed_by=""),
+        work("dependent", depends_on=["alternative"]), work("paused", resume_ready=False),
+        work("blocked"), work("restricted", goal_acceptance_guard={"allowed": False}),
     ])
     actor = {"agent_id": "worker"}
     trigger = {"kind": "periodic_review_due"}
-    authority = {"autonomous_replan_obligation": {"triggers": [trigger]}}
+    authority = {"autonomous_replan_obligation": {"triggers": [trigger]},
+                 "agent_todo_summary": {"blocker_items": [{"todo_id": "blocked"}]}}
 
     def missing(*entries, path="replan", **changes):
         result = {"result_kind": "replan_required", "agent_vision_json": json.dumps({
@@ -35,6 +38,8 @@ def test_only_a_bounded_review_requires_a_work_link_before_ack(monkeypatch):
     assert missing() == "current"
     assert missing("Continue current") == "current"
     assert missing("retain:absent", "retain:peer", "retain:archived", "retain:check") == "current"
+    for unavailable in ("open", "empty", "dependent", "paused", "restricted", "blocked"):
+        assert missing("retain:" + unavailable) == "current"
     assert missing("retain:current", path="continue") is None
     assert missing("retain:alternative") is None
     assert missing(path="stop") is None
