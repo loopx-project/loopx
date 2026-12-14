@@ -2,9 +2,9 @@ import type {JsonObject} from "../effect_program.ts";
 import {isDeepStrictEqual} from "node:util";
 import {createHash} from "node:crypto";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
-import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {EffectRuntimeConflictError, EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireInteger, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
-import {requireAutomationCadenceEligibility} from "../quota/automation_cadence.ts";
+import {requireAgentCadenceReadback} from "../quota/automation_cadence.ts";
 import {boundConversationExecutorMatches, normalizeProjectContext, normalizeStewardContext, normalizeStewardGoalScope} from "./conversation_scope.ts";
 import {bindStewardManagedActor, normalizeStewardManagedActor} from "./steward_managed_mode.ts";
 
@@ -102,33 +102,6 @@ const token = (value: unknown, label: string): string => matchId(value, label, /
 /** Mirror the canonical Chat store opaque-id boundary, including legacy Goals. */
 const sessionIdentity = (value: unknown, label: string): string => matchId(value, label, SESSION_ID_PATTERN);
 
-function automationCadenceStatus(value: unknown, recipient: JsonObject): JsonObject {
-  const row = requireJsonObject(value, "automation cadence observation");
-  ensure(row.goal_id === recipient.goal_id && row.agent_id === recipient.agent_id && row.automation_id === null,
-    "automation cadence observation belongs to another Agent scope");
-  const eligibility = requireAutomationCadenceEligibility(row.eligibility);
-  const unavailable = eligibility.state === "unavailable";
-  if (unavailable) {
-    ensure(row.configuration_revision === null && row.min_interval_minutes === null,
-      "unavailable automation cadence observation cannot claim policy values");
-  } else {
-    for (const [field, label] of [
-      ["configuration_revision", "automation cadence configuration revision"],
-      ["min_interval_minutes", "automation cadence minimum interval"],
-    ] as const) {
-      const number = requireInteger(row[field], label);
-      ensure(Number.isSafeInteger(number) && number >= 0, `${label} must be a non-negative safe integer`);
-    }
-    ensure(Number(row.min_interval_minutes) <= 525600, "automation cadence minimum interval exceeds one year");
-  }
-  return {
-    goal_id: recipient.goal_id, agent_id: recipient.agent_id, automation_id: null,
-    configuration_revision: unavailable ? null : Number(row.configuration_revision),
-    min_interval_minutes: unavailable ? null : Number(row.min_interval_minutes),
-    eligibility,
-  };
-}
-
 function agentTarget(value: unknown): JsonObject {
   const row = requireJsonObject(value, "attached Agent target grant");
   return {target_ref: ref(row.target_ref, "Agent target reference"), host_ref: ref(row.host_ref, "attached host reference"),
@@ -188,8 +161,21 @@ function binding(value: unknown): JsonObject {
     && ["all_registered", "selected"].includes(String(row.goal_scope))), "unsupported steward Goal scope");
   ensure(row.schema_version === BINDING_SCHEMA && ["project", "steward"].includes(String(row.context_kind))
     && (row.context_kind === "project" ? ["workspace_read", "workspace_write"].includes(String(row.grant)) : row.grant === "portfolio_read")
-    && (row.grant !== "workspace_write" || row.executor_endpoint_id === "codex") && row.enabled === true,
+    && (row.grant !== "workspace_write" || row.executor_endpoint_id === "codex"
+      || (!group && row.executor_endpoint_id === "antigravity")) && row.enabled === true,
     "unsupported conversation binding");
+  const hasExecutorModel = row.executor_model !== undefined;
+  const hasExecutorEffort = row.executor_reasoning_effort !== undefined;
+  ensure((!hasExecutorModel && !hasExecutorEffort) || row.context_kind === "project",
+    "executor model selection is only supported for project Chat bindings");
+  const executorModel = hasExecutorModel ? token(row.executor_model, "executor model") : undefined;
+  let executorEffort: string | undefined;
+  if (hasExecutorEffort) {
+    ensure(typeof row.executor_reasoning_effort === "string"
+      && ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(row.executor_reasoning_effort),
+      "executor reasoning effort is invalid");
+    executorEffort = row.executor_reasoning_effort;
+  }
   const targets = row.agent_targets === undefined ? [] : row.agent_targets;
   ensure(Array.isArray(targets) && targets.length <= 16 && ((row.context_kind === "project" && !group) || targets.length === 0),
     "invalid Agent target grant set");
@@ -205,6 +191,8 @@ function binding(value: unknown): JsonObject {
     operator_ref: ref(row.operator_ref, "verified operator identity"),
     context_kind: row.context_kind, project_ref: ref(row.project_ref, "workspace reference"),
     executor_endpoint_id: token(row.executor_endpoint_id, "executor endpoint"),
+    ...(executorModel !== undefined ? {executor_model: executorModel} : {}),
+    ...(executorEffort !== undefined ? {executor_reasoning_effort: executorEffort} : {}),
     grant: row.grant, enabled: true,
     ...(group ? {audience: "group", group_refs: groupRefs} : {}),
     ...(row.context_kind === "steward" ? {goal_ids: normalizeStewardGoalScope(row.goal_ids),
@@ -241,9 +229,26 @@ function observed(row: JsonObject, value: unknown): void {
     "provider or operator identity is not independently verified");
 }
 
+function checkBindingRevision(params: JsonObject, current: ReturnType<typeof state>): void {
+  if (params.operation !== "configure" || params.binding_id === undefined) {
+    ensure(params.expected_revision === current.revision, "conversation binding revision changed");
+    return;
+  }
+  // A model editor names the original binding. Never rebase a stale edit onto
+  // a replacement or turn it into a new grant, even if the App still matches.
+  const original = current.bindings.find(row => row.binding_id === params.binding_id);
+  const next = requireJsonObject(params.binding, "conversation binding");
+  if (params.expected_revision !== current.revision || !original || original.context_kind !== "project"
+      || original.audience === "group" || original.agent_targets || next.audience === "group" || next.agent_targets
+      || !fieldsMatch(original, next, ["transport_ref", "context_kind", "project_ref", "provider_ref", "operator_ref", "grant"])
+      || !isNonBlankStr(next.executor_model) || !isNonBlankStr(next.executor_reasoning_effort)) {
+    throw new EffectRuntimeConflictError("Refresh the private project binding before editing its model.", "conversation_binding_conflict");
+  }
+}
+
 export function planConversationBinding(params: JsonObject): JsonObject {
   const current = state(params.current);
-  ensure(params.expected_revision === current.revision, "conversation binding revision changed");
+  checkBindingRevision(params, current);
   const unchanged = {changed: false, state: current};
   const findBinding = (id: string) => current.bindings.find(row => row.binding_id === id);
   const replaceBinding = (id: string, patch: JsonObject): JsonObject[] =>
@@ -1726,7 +1731,7 @@ function boundConversationStatus(params: JsonObject, current: JsonObject | null)
   const cadenceExpected = requireJsonObject(params.request, "external request").command === "status" && recipient !== null;
   ensure((params.automation_cadence !== undefined) === cadenceExpected,
     "automation cadence observation requires an exact selected Agent status");
-  const cadence = cadenceExpected ? automationCadenceStatus(params.automation_cadence, recipient as JsonObject) : null;
+  const cadence = cadenceExpected ? requireAgentCadenceReadback(params.automation_cadence, recipient as JsonObject) : null;
   ensure(isSafeInt(params.queued_count) && (current || params.queued_count === 0), "invalid canonical queue observation");
   const instant = requireNonEmptyString(params.observed_at, "status observation time");
   ensure(instant.length <= 64 && Number.isFinite(Date.parse(instant)), "invalid status observation time");

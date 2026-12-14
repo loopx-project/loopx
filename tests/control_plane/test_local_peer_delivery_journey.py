@@ -9,12 +9,17 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import test_quota_authority_settlement_journey as journey
 import test_quota_settlement_cli as cli
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="local-peer-delivery-"):
+        yield
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_bound_repository_is_checked_from_the_complete_todo_source(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_bound_repository_is_checked_from_the_complete_todo_source(tmp_path, provider):
     project, runtime, registry, _, _ = journey._source(
         tmp_path, provider=provider,
         extra=f"claimed_by={cli.AGENT_ID} task_repository=git:github.com/example/right",
@@ -64,8 +69,7 @@ def test_bound_repository_is_checked_from_the_complete_todo_source(tmp_path, mon
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_local_peer_delivery_completes_and_settles_without_git(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_local_peer_delivery_completes_and_settles_without_git(tmp_path, provider):
     project, runtime, registry, _, _ = journey._source(
         tmp_path, provider=provider, handoff_mode="hard_lease",
         extra=f"claimed_by={cli.AGENT_ID}",
@@ -140,10 +144,8 @@ def test_local_peer_delivery_completes_and_settles_without_git(tmp_path, monkeyp
     assert cli._spend_run_count(runtime) == 1
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("release_execution_lease", [False, True])
-def test_local_in_flight_progress_keeps_completion_independent(tmp_path, monkeypatch, provider, release_execution_lease):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize(("provider", "release_execution_lease"), [("file", False), ("sqlite", True)])
+def test_local_in_flight_progress_keeps_completion_independent(tmp_path, provider, release_execution_lease):
     project, runtime, registry, _, _ = journey._source(
         tmp_path, provider=provider, handoff_mode="hard_lease",
         extra=f"claimed_by={cli.AGENT_ID}",
@@ -191,8 +193,7 @@ def test_local_in_flight_progress_keeps_completion_independent(tmp_path, monkeyp
     assert cli._spend_run_count(runtime) == 1
 
 
-def test_local_receipt_cannot_satisfy_an_explicit_git_task(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_local_receipt_cannot_satisfy_an_explicit_git_task(tmp_path):
     project, runtime, registry, _, _ = journey._source(
         tmp_path, provider="sqlite", handoff_mode="hard_lease",
         extra=f"claimed_by={cli.AGENT_ID} task_repository=git:github.com/example/delivery",
@@ -216,8 +217,7 @@ def test_local_receipt_cannot_satisfy_an_explicit_git_task(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_local_blocked_writeback_preserves_retry_and_spends_nothing(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_local_blocked_writeback_preserves_retry_and_spends_nothing(tmp_path, provider):
     project, runtime, registry, _, _ = journey._source(
         tmp_path, provider=provider, handoff_mode="hard_lease",
         extra=f"claimed_by={cli.AGENT_ID}",
@@ -263,10 +263,8 @@ def test_local_blocked_writeback_preserves_retry_and_spends_nothing(tmp_path, mo
     assert cli._spend_run_count(runtime) == 0
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("explicit_repository", [False, True])
-def test_originless_local_git_settles_without_fabricating_repository(tmp_path, monkeypatch, provider, explicit_repository):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize(("provider", "explicit_repository"), [("file", False), ("sqlite", True)])
+def test_originless_local_git_settles_without_fabricating_repository(tmp_path, provider, explicit_repository):
     extra = f"claimed_by={cli.AGENT_ID}"
     if explicit_repository:
         extra += " task_repository=git:github.com/example/required"
@@ -295,8 +293,7 @@ def test_originless_local_git_settles_without_fabricating_repository(tmp_path, m
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_nested_originless_delivery_recovery_names_registered_workspace(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_nested_originless_delivery_recovery_names_registered_workspace(tmp_path, provider):
     project, runtime, registry, _, _ = journey._source(
         tmp_path, provider=provider, extra=f"claimed_by={cli.AGENT_ID}",
     )

@@ -192,6 +192,8 @@ class QuotaSettlementReadback:
     admission_next_action_basis: str | None = None
     prepared_lease: dict[str, Any] | None = None
     prepared_lease_required: bool = False
+    claim_lease_epoch: int | None = None
+    legacy_claim_only_admission: bool = False
     native_inbox_directory_matches: bool | None = None
 
 
@@ -699,6 +701,7 @@ def read_heartbeat_settlement(
     include_record_bodies: bool = True,
     tolerate_malformed_history: bool = False,
     inbox_observed_directory_sha256: str | None = None,
+    confirm_spend_ref: str | None = None,
 ) -> QuotaSettlementReadback | None:
     """Read one complete heartbeat settlement through the TS domain owner."""
 
@@ -723,6 +726,7 @@ def read_heartbeat_settlement(
                 else {}
             ),
             **({"resolve_original_binding": True} if resolve_original_binding else {}),
+            **({"confirm_spend_ref": confirm_spend_ref} if confirm_spend_ref is not None else {}),
             **({"pending_closeout": True} if pending_closeout else {}),
             **({"inbox_observed_directory_sha256": inbox_observed_directory_sha256}
                if inbox_observed_directory_sha256 is not None else {}),
@@ -794,6 +798,8 @@ def read_heartbeat_settlement(
         admission_next_action_basis=_optional_readback_text(payload.get("admission_next_action_basis")),
         prepared_lease=_optional_readback_record(payload.get("prepared_lease")),
         prepared_lease_required=payload.get("prepared_lease_required") is True,
+        claim_lease_epoch=payload.get("claim_lease_epoch") if type(payload.get("claim_lease_epoch")) is int else None,
+        legacy_claim_only_admission=payload.get("legacy_claim_only_admission") is True,
         native_inbox_directory_matches=payload["native_inbox_directory_matches"] is True
         if "native_inbox_directory_matches" in payload else None,
     )

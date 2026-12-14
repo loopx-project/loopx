@@ -1753,9 +1753,15 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 open_agent_id, fresh_allocation = resolve_fresh_steward_flexible_allocation(
                     controller, binding, row["source"],
                 )
+                binding_model = binding.get("executor_model") if binding["context_kind"] == "project" else None
+                binding_effort = (
+                    binding.get("executor_reasoning_effort") if binding["context_kind"] == "project" else None
+                )
                 current, _ = controller.open_session(goal_id=None,
                     agent_id=open_agent_id, work_dir=Path("."), objective="",
                     mode="resume_latest", conversation_binding_id=row["binding_id"], source_context=row["source"],
+                    **({"agent_model_id": str(binding_model)} if binding_model else {}),
+                    **({"agent_reasoning_effort": str(binding_effort)} if binding_effort else {}),
                     **({"manager_executor_allocation": fresh_allocation} if fresh_allocation is not None else {}))
             row["session_id"] = current["session_id"]
             _atomic_write_json(path, row)

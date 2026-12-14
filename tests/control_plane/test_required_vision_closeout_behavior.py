@@ -58,8 +58,10 @@ def vision_patch_action(request: Mapping[str, Any]) -> ScriptedExecToolAction:
 def _vision_patch_with_stride(control: Mapping[str, Any]) -> ScriptedExecToolAction:
     # Authored independently from the implementation under test. The path is
     # still open: evidence confirms reader-by-default, not completion of a Goal.
-    assert control["schema_version"] == "stride_decision_v2"
-    assert control["strategy_version"] == "evidence_conditioned_v1"
+    schema_version = control["schema_version"]
+    assert schema_version in {"stride_decision_v2", "stride_decision_v3"}
+    if schema_version == "stride_decision_v2":
+        assert control["strategy_version"] == "evidence_conditioned_v1"
     decision = {
         "schema_version": "goal_vision_replan_contract_v0",
         "state": "vision_patch_proposed",
@@ -76,6 +78,21 @@ def _vision_patch_with_stride(control: Mapping[str, Any]) -> ScriptedExecToolAct
             "evidence_refs": ["evidence-permission-config"],
         },
         "stride_decision": {
+            "schema_version": "stride_decision_v3",
+            "reference_context_id": control["reference_context_id"],
+            "reference_obligation_id": control["reference_obligation_id"],
+            "basis": "uncertain_evidence",
+            "action": "verify",
+            "axes": {
+                "work_slice": "Verify reader defaults and the explicit write grant together.",
+                "route_distance": "Keep configuration inspection; test the ungranted write assumption.",
+                "validation_scope": "Check reader default and refusal without an explicit write grant.",
+            },
+            "next_probe": {
+                "scope": "Reader and ungranted-write behavior.",
+                "minimum_evidence": "Configuration source plus an ungranted-write refusal.",
+            },
+        } if schema_version == "stride_decision_v3" else {
             "schema_version": "stride_decision_v2",
             "strategy_version": "evidence_conditioned_v1",
             "reference_context_id": control["reference_context_id"],
@@ -243,7 +260,7 @@ def test_default_native_first_read_reaches_inline_vision_writeback(
             assert "/replan_action_packet/review" not in selected
             missing.extend(path for path in (
                 "/replan_action_packet/writeback_contract",
-                "/replan_action_packet/stride_control/minimal_example",
+                "/replan_action_packet/stride_control/compact_authoring",
                 "/interaction_contract/cli_channel/next_cli_actions",
             ) if path not in selected)
             if missing:
@@ -253,7 +270,7 @@ def test_default_native_first_read_reaches_inline_vision_writeback(
             contract = selected["/replan_action_packet/writeback_contract"]
             assert contract["vision_authoring"]["total_text_limit"] == 1800
             assert "agent_vision.stride_decision" in contract["required_fields"]
-            example = selected["/replan_action_packet/stride_control/minimal_example"]
+            example = selected["/replan_action_packet/stride_control/compact_authoring"]["minimal_example"]
             return _vision_patch_with_stride(example)
         assert reply["ok"]
         return ScriptedExecToolAction(selected["/interaction_contract/cli_channel/next_cli_actions"][1])

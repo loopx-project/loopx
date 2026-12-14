@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { blockedCloseout } from "./blocked_closeout.ts";
 /** Lower-bound observations of the original Turn, never new execution effects. */
 export interface RecordedTurnEffects {
   host_invoked: boolean | null;
@@ -11,6 +13,33 @@ type JsonObject = Record<string, unknown>;
 function object(value: unknown): JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as JsonObject : {};
+}
+
+export function preparedWriteback(observation: JsonObject): boolean {
+  const decision = object(observation.recovery_decision);
+  const recorded = object(observation.recorded_effects);
+  return observation.journal_status === "in_progress" && observation.journal_consistent === true
+    && decision.action === "continue" && decision.can_continue === true && decision.reinvoke_host === false
+    && decision.resume_from === "durable_writeback" && decision.reason === "resolve_prepared_effect"
+    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation"])
+    && recorded.host_invoked === true && recorded.state_written === null
+    && recorded.quota_spent === false && recorded.scheduler_acknowledged === false;
+}
+
+export function reachedSpend(observation: JsonObject): boolean {
+  const recorded = object(observation.recorded_effects);
+  const decision = object(observation.recovery_decision);
+  return observation.journal_consistent === true && decision.reinvoke_host === false
+    && decision.resume_from === "quota_spend" && recorded.host_invoked === true
+    && recorded.state_written === true && recorded.scheduler_acknowledged === false
+    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation", "durable_writeback"]);
+}
+
+export function preparedSpend(observation: JsonObject): boolean {
+  const decision = object(observation.recovery_decision);
+  return observation.journal_status === "in_progress" && reachedSpend(observation)
+    && decision.action === "continue" && decision.can_continue === true && decision.reason === "resolve_prepared_effect"
+    && object(observation.recorded_effects).quota_spent === null;
 }
 
 export function recordedTurnEffects(
@@ -49,6 +78,6 @@ export function recordedTurnEffects(
       : pending("quota_spend") ? null : false,
     // A completed outer-controller phase need not acknowledge any host cadence.
     scheduler_acknowledged: typeof scheduler.acknowledged === "boolean"
-      ? scheduler.acknowledged : completed.has("quota_spend") ? null : false,
+      ? scheduler.acknowledged : completed.has("quota_spend") || completed.has(blockedCloseout) ? null : false,
   };
 }

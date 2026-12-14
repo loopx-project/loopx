@@ -16,6 +16,9 @@ Covers the five core CLI entrypoint invariants:
   safe non-mutating error paths.
 - VT-CLI-ENTRY-05: Malformed CLI flags, missing/invalid config/registry fail-closed
   exit codes, UTF-8 round-trip preservation, and outer-controller write fencing.
+- VT-CLI-ENTRY-06: Quiescent File/SQLite authority migration (`authority-archive
+  plan-migration` / `migrate`), `authority-shadow status`, digest mismatch
+  fail-closed rejection, and `checkpoint-context` missing-writeback fencing.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -655,3 +658,211 @@ def test_vt_cli_entry_05_malformed_flags_invalid_config_and_utf8_safety(tmp_path
     assert block_payload["goal_id"] == "vt-cli-goal"
     assert block_payload["operation"] == "goal-lifecycle stop"
     assert registry_path.read_bytes() == reg_bytes_before
+
+
+def test_vt_cli_entry_06_authority_migration_and_checkpoint_fail_closed(tmp_path: Path) -> None:
+    """VT-CLI-ENTRY-06: Authority shadow status, quiescent SQLite->File migration, and checkpoint fencing."""
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    runtime_root = tmp_path / "runtime"
+    registry_path = project_dir / ".loopx" / "registry.json"
+    goal_id = "vt-auth-entry-goal"
+    agent_id = "vt-agent"
+
+    # 1. Bootstrap a default SQLite Goal, configure agent, and add a canonical Todo.
+    proc_boot = _run_cli(
+        "--runtime-root",
+        str(runtime_root),
+        "--format",
+        "json",
+        "bootstrap",
+        "--project",
+        str(project_dir),
+        "--goal-id",
+        goal_id,
+        "--objective",
+        "Verify authority migration and checkpoint CLI entrypoints.",
+        "--no-global-sync",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert proc_boot.returncode == 0, proc_boot.stderr
+    boot_payload = _parse_single_line_json(proc_boot.stdout)
+    assert boot_payload["storage_selection"]["provider"] == "sqlite"
+
+    base_args = ("--registry", str(registry_path), "--runtime-root", str(runtime_root), "--format", "json")
+    proc_cfg = _run_cli(
+        *base_args,
+        "configure-goal",
+        "--goal-id",
+        goal_id,
+        "--registered-agent",
+        agent_id,
+        "--quota-compute",
+        "1",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert proc_cfg.returncode == 0, proc_cfg.stderr
+
+    proc_add = _run_cli(
+        *base_args,
+        "todo",
+        "add",
+        "--goal-id",
+        goal_id,
+        "--role",
+        "agent",
+        "--claimed-by",
+        agent_id,
+        "--text",
+        "Migrate canonical SQLite authority cleanly 完整 🧭",
+        "--priority",
+        "P1",
+        "--task-class",
+        "advancement_task",
+        "--action-kind",
+        "validate",
+        "--operation-id",
+        "vt-auth-entry-add",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert proc_add.returncode == 0, proc_add.stderr
+    todo_id = _parse_single_line_json(proc_add.stdout)["todo_id"]
+
+    # 2. `authority-shadow status` reports clean structured JSON state.
+    proc_shadow = _run_cli(
+        *base_args,
+        "authority-shadow",
+        "status",
+        "--goal-id",
+        goal_id,
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert proc_shadow.returncode == 0, proc_shadow.stderr
+    assert _parse_single_line_json(proc_shadow.stdout)["ok"] is True
+
+    # 3. `checkpoint-context` before an original committed refresh-state fails closed without creating runs.
+    proc_ckpt = _run_cli(
+        *base_args,
+        "checkpoint-context",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        agent_id,
+        "--turn-instance-id",
+        "vt-turn-missing-writeback",
+        "--todo-id",
+        todo_id,
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert proc_ckpt.returncode == 1
+    ckpt_payload = _parse_single_line_json(proc_ckpt.stdout)
+    assert ckpt_payload["ok"] is False
+    assert "original committed Turn writeback" in ckpt_payload["error"]
+    assert not (runtime_root / "goals" / goal_id / "runs" / "index.jsonl").exists()
+
+    # 4. Plan SQLite -> File authority migration, verify wrong SHA-256 + dry-run stay non-mutating, then execute & replay.
+    plan_file = tmp_path / "vt-migration-plan.json"
+    proc_plan = _run_cli(
+        *base_args,
+        "authority-archive",
+        "plan-migration",
+        "--goal-id",
+        goal_id,
+        "--provider",
+        "file",
+        "--plan",
+        str(plan_file),
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert proc_plan.returncode == 0, proc_plan.stderr
+    plan_payload = _parse_single_line_json(proc_plan.stdout)
+    plan_sha = plan_payload["plan_sha256"]
+
+    proc_bad_sha = _run_cli(
+        *base_args,
+        "authority-archive",
+        "migrate",
+        "--goal-id",
+        goal_id,
+        "--plan",
+        str(plan_file),
+        "--plan-sha256",
+        "0" * 64,
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert proc_bad_sha.returncode != 0
+    list_before = _parse_single_line_json(
+        _run_cli(*base_args, "todo", "list", "--goal-id", goal_id, cwd=project_dir, home_dir=home_dir).stdout
+    )
+    assert list_before["authority_read"]["source_authority"] == "sqlite_v0"
+
+    proc_dry = _run_cli(
+        *base_args,
+        "authority-archive",
+        "migrate",
+        "--goal-id",
+        goal_id,
+        "--plan",
+        str(plan_file),
+        "--plan-sha256",
+        plan_sha,
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert proc_dry.returncode == 0, proc_dry.stderr
+    list_after_dry = _parse_single_line_json(
+        _run_cli(*base_args, "todo", "list", "--goal-id", goal_id, cwd=project_dir, home_dir=home_dir).stdout
+    )
+    assert list_after_dry["authority_read"]["source_authority"] == "sqlite_v0"
+
+    proc_exec = _run_cli(
+        *base_args,
+        "authority-archive",
+        "migrate",
+        "--goal-id",
+        goal_id,
+        "--plan",
+        str(plan_file),
+        "--plan-sha256",
+        plan_sha,
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert proc_exec.returncode == 0, proc_exec.stderr
+    proc_replay = _run_cli(
+        *base_args,
+        "authority-archive",
+        "migrate",
+        "--goal-id",
+        goal_id,
+        "--plan",
+        str(plan_file),
+        "--plan-sha256",
+        plan_sha,
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert proc_replay.returncode == 0, proc_replay.stderr
+    assert _parse_single_line_json(proc_replay.stdout)["status"] == "already_applied"
+
+    list_after = _parse_single_line_json(
+        _run_cli(*base_args, "todo", "list", "--goal-id", goal_id, cwd=project_dir, home_dir=home_dir).stdout
+    )
+    assert list_after["authority_read"]["source_authority"] == "file_v0"
+    assert list_after["authority_read"]["legacy_fallback_used"] is False
+    assert len(list_after["todos"]) == 1
+    assert list_after["todos"][0]["todo_id"] == todo_id
+    assert "Migrate canonical SQLite authority cleanly 完整 🧭" in list_after["todos"][0]["text"]

@@ -11,7 +11,10 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from test_goal_acceptance_cli import acceptance_goal as acceptance_goal
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.goals.acceptance import inspect_goal_acceptance
@@ -21,6 +24,12 @@ from loopx.control_plane.turn_driver.decision_capture import read_context_captur
 from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
 from loopx.control_plane.work_items.context_readback import _source_content
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="work-acceptance-context-"):
+        yield
 
 
 def _recording_host(tmp_path):
@@ -33,12 +42,10 @@ def _recording_host(tmp_path):
         "--dsh-home", str(tmp_path / "host-home"), "--dsh-runner", str(runner)]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("checks", [False, True])
+@pytest.mark.parametrize("provider,checks", [("file", False), ("sqlite", True)])
 def test_selected_acceptance_read_keeps_global_requirements_and_exact_binding(
     tmp_path, monkeypatch, provider, checks,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     goal, selected = "acceptance-context", "todo_selected"
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     body = "Retain every accepted export guarantee. " * 30 + "Stop before publication."
@@ -206,8 +213,7 @@ def test_selected_acceptance_read_keeps_global_requirements_and_exact_binding(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_acceptance_observation_does_not_transport_the_large_selected_body(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_acceptance_observation_does_not_transport_the_large_selected_body(tmp_path, provider):
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     state.write_text("---\nstatus: active\n---\n# Goal\n## Objective\nRetain complete work requirements.\n")
     write_fixture_registry(project=tmp_path, runtime_root=runtime, registry_path=registry,

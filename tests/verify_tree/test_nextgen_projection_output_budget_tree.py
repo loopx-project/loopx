@@ -4,7 +4,7 @@ Exercises external caller-visible CLI contracts ONLY via subprocess invocations 
 `LOOPX_VERIFY_BIN` (defaulting to `[sys.executable, "-m", "loopx.entrypoint"]`),
 inspecting public JSON/Markdown stdout envelopes, exit codes, and durable filesystem state.
 
-Covers four high-signal black-box contract nodes:
+Covers five high-signal black-box contract nodes:
 - VT-PROJ-BUDGET-01: `start-goal` compact projection lifecycle (fresh & connected Goal,
   compact vs `--include-command-pack-detail` cold path, explicit `--capability-route`
   without text-guessed routing, JSON & Markdown envelopes, and zero side effects on
@@ -20,6 +20,10 @@ Covers four high-signal black-box contract nodes:
 - VT-PROJ-BUDGET-04: File vs SQLite storage-authority parity across `start-goal`
   compact projection, `status` / `todo list` budget truncation, and `quota should-run`
   + `quota context-read` lossless readback.
+- VT-PROJ-BUDGET-05: File vs SQLite storage-authority parity across next-action basis
+  lifecycle (matching `status`/`quota` basis, explicit/recommended retirement after later
+  observations, stale basis fail-closed conflict without mutating `runs/index.jsonl`, and
+  refreshed basis acceptance) plus read-only `quota status`/`quota plan` projections.
 
 Zero internal `loopx.*` imports, zero `tests.*` imports, and zero monkeypatches so the
 exact suite can run unchanged against a next-gen rewrite (TypeScript, Rust, or Go).
@@ -984,6 +988,191 @@ def test_vt_proj_budget_04_file_vs_sqlite_storage_authority_parity_across_projec
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_file = pool.submit(_run_provider_parity, "file")
         f_sqlite = pool.submit(_run_provider_parity, "sqlite")
+        observed["file"] = f_file.result()
+        observed["sqlite"] = f_sqlite.result()
+
+    assert observed["file"] == observed["sqlite"], observed
+
+
+def test_vt_proj_budget_05_quota_next_action_basis_and_vision_budget_parity(
+    tmp_path: Path,
+) -> None:
+    """VT-PROJ-BUDGET-05: File vs SQLite parity across next-action basis lifecycle and read-only quota projections."""
+    goal_id = "vt-proj-05-goal"
+    agent_id = "worker-a"
+
+    def _run_provider_basis_parity(provider: str) -> dict[str, Any]:
+        root = tmp_path / provider
+        project_dir, home_dir, _registry_path, runtime_root, base_args = _bootstrap_goal(
+            root,
+            goal_id=goal_id,
+            agents=(agent_id,),
+            provider=provider,
+        )
+        added = _add_todo(
+            base_args=base_args,
+            goal_id=goal_id,
+            role="agent",
+            text="Verify basis-bound next action parity across providers.",
+            priority="P1",
+            extra_args=("--claimed-by", agent_id),
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert added["ok"] is True, added
+
+        def _call(*args: str, expected_code: int = 0) -> dict[str, Any]:
+            rc, payload, proc = _run_json(
+                *base_args,
+                *args,
+                cwd=project_dir,
+                home_dir=home_dir,
+            )
+            assert rc == expected_code, (args, rc, payload, proc.stderr)
+            return payload
+
+        def _current_routes() -> tuple[dict[str, Any], dict[str, Any]]:
+            status_payload = _call("status", "--include-task-graph", "--limit", "1")
+            item = next(
+                row for row in status_payload["attention_queue"]["items"]
+                if row["goal_id"] == goal_id
+            )
+            status_action = next(
+                row for row in item["agent_next_actions"]
+                if row["agent_id"] == agent_id
+            )
+            quota_payload = _call(
+                "quota",
+                "should-run",
+                "--goal-id",
+                goal_id,
+                "--agent-id",
+                agent_id,
+                "--codex-app",
+                "--context-delivery",
+                "off",
+                "--limit",
+                "1",
+            )
+            assert quota_payload["effective_action"] == "normal_run", quota_payload
+            return status_action, quota_payload["agent_lane_next_action"]
+
+        readonly_summary: dict[str, Any] = {}
+        for mode in ("status", "plan"):
+            compact_q = {
+                row["goal_id"]: row
+                for rows in _call("quota", mode)["groups"].values()
+                for row in rows
+            }[goal_id]
+            detailed_q = {
+                row["goal_id"]: row
+                for rows in _call(
+                    "quota",
+                    mode,
+                    "--include-detail",
+                    "agent-todos",
+                    "--include-detail",
+                    "user-todos",
+                )["groups"].values()
+                for row in rows
+            }[goal_id]
+            for role in ("agent", "user"):
+                short = compact_q[f"{role}_todos"]
+                full = detailed_q[f"{role}_todos"]
+                lane = "first_executable_items" if role == "agent" else "first_open_items"
+                assert short["open_count"] == full["open_count"]
+                assert short["work_counts"] == full["work_counts"]
+                assert short["payload_compaction"]["full_detail_cold_path"] == (
+                    f"quota {mode} --include-detail {role}-todos"
+                )
+                assert short[lane] == full[lane]
+            readonly_summary[mode] = {
+                "agent_open_count": compact_q["agent_todos"]["open_count"],
+                "user_open_count": compact_q["user_todos"]["open_count"],
+                "agent_cold_path": compact_q["agent_todos"]["payload_compaction"]["full_detail_cold_path"],
+                "user_cold_path": compact_q["user_todos"]["payload_compaction"]["full_detail_cold_path"],
+            }
+
+        refresh_base = (
+            "refresh-state",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            agent_id,
+            "--no-global-sync",
+            "--suppress-external-sinks",
+        )
+        initial_status, initial_quota = _current_routes()
+        old_basis = initial_status["next_action_basis"]
+        assert initial_quota["next_action_basis"] == old_basis
+
+        _call(
+            *refresh_base,
+            "--next-action",
+            "Continue initial synthetic route.",
+            "--next-action-basis",
+            old_basis,
+        )
+        _call(
+            *refresh_base,
+            "--recommended-action",
+            "Switch method after newly observed evidence.",
+        )
+        for _ in range(2):
+            _call(*refresh_base)
+
+        retired_status, retired_quota = _current_routes()
+        assert "next_step" not in retired_status
+        assert "next_step" not in retired_quota
+        assert retired_status["next_action_basis"] == retired_quota["next_action_basis"] != old_basis
+
+        index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
+        before_bytes = index_path.read_bytes()
+        rejected = _call(
+            *refresh_base,
+            "--next-action",
+            "Continue initial synthetic route.",
+            "--next-action-basis",
+            old_basis,
+            expected_code=1,
+        )
+        assert rejected["error_code"] == "next_action_basis_conflict", rejected
+        assert index_path.read_bytes() == before_bytes
+        index_rows = [
+            json.loads(line)
+            for line in index_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert not any(row.get("classification") == "quota_slot_spent" for row in index_rows)
+
+        _call(
+            *refresh_base,
+            "--next-action",
+            "Execute refreshed basis route.",
+            "--next-action-basis",
+            retired_quota["next_action_basis"],
+        )
+        _call(*refresh_base)
+        current_status, current_quota = _current_routes()
+        assert current_status["next_step"] == current_quota["next_step"] == "Execute refreshed basis route."
+        assert current_status["next_action_basis"] == current_quota["next_action_basis"]
+
+        return {
+            "readonly": readonly_summary,
+            "initial_basis_matched": initial_quota["next_action_basis"] == old_basis,
+            "retired_basis_matched": retired_status["next_action_basis"] == retired_quota["next_action_basis"],
+            "retired_changed": retired_status["next_action_basis"] != old_basis,
+            "conflict_error_code": rejected["error_code"],
+            "index_unchanged_on_conflict": True,
+            "refreshed_next_step": current_quota["next_step"],
+            "refreshed_basis_matched": current_status["next_action_basis"] == current_quota["next_action_basis"],
+            "zero_spend": True,
+        }
+
+    observed: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_file = pool.submit(_run_provider_basis_parity, "file")
+        f_sqlite = pool.submit(_run_provider_basis_parity, "sqlite")
         observed["file"] = f_file.result()
         observed["sqlite"] = f_sqlite.result()
 

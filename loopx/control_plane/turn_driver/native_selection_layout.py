@@ -5,6 +5,12 @@ import json
 from typing import Any
 
 PREFIX_SELECTION_SCHEMA = "context_capture_selection_v2"
+# Keep this ahead of the read. Changing the instruction inside a saved
+# selection would invalidate the digest of an existing recovery reference.
+SELECTION_DECODING_GUIDANCE = (
+    "Keep each document until decoded. Map selections by schema_version. "
+    "v1 uses {pointer,value}. v2 uses [i,suffix,value,metadata?] with pointer=pointer_prefixes[i]+suffix. Keep row metadata."
+)
 
 
 def _packed_selection_start(content: str, decoder: json.JSONDecoder) -> tuple[list[str], int] | None:
@@ -65,11 +71,9 @@ def selection_prefix_has_pointers(content: str, required: set[str]) -> bool:
     return False
 
 
-def native_opening_prefix_threshold(plan: dict[str, Any] | None, output_bytes: int) -> int | None:
-    """Use the prefix table only for a complete, unsplit initial selection."""
-    if not plan or plan.get("initial") is not True or plan.get("linked_opening_detail"):
-        return None
-    return output_bytes
+def native_opening_prefix_threshold(plan: dict[str, Any] | None, output_bytes: int | None) -> int | None:
+    """Budget the pinned selection independently of the action or a possible split."""
+    return output_bytes if plan and plan.get("initial") is True else None
 
 
 def prefix_selection_document(rows: list[dict[str, Any]]) -> dict[str, Any]:

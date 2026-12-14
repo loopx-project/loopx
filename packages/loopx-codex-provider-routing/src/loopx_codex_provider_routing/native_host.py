@@ -1004,8 +1004,8 @@ def quota_fields(value: dict, *, plan_type: object = None) -> dict:
     return result
 
 
-def read_usage(raw: bytes) -> dict:
-    """Native Codex usage observation only. Never send prompts or model calls."""
+def model_login(raw: bytes) -> dict[str, str]:
+    """Only the native model bridge and existing quota client consume this in-process value."""
     try:
         data = json.loads(raw)
         tokens = data["tokens"]
@@ -1014,6 +1014,16 @@ def read_usage(raw: bytes) -> dict:
         token, account_id = tokens["access_token"], tokens["account_id"]
         if not isinstance(token, str) or not isinstance(account_id, str) or not token or not account_id:
             raise HostError("auth_required")
+        return {"accessToken": token, "chatgptAccountId": account_id}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise HostError("auth_required") from None
+
+
+def read_usage(raw: bytes) -> dict:
+    """Native Codex usage observation only. Never send prompts or model calls."""
+    try:
+        login = model_login(raw)
+        token, account_id = login["accessToken"], login["chatgptAccountId"]
         request = urllib.request.Request("https://chatgpt.com/backend-api/wham/usage", headers={
             "Authorization": "Bearer " + token, "chatgpt-account-id": account_id,
             "User-Agent": "codex-cli", "Accept": "application/json",

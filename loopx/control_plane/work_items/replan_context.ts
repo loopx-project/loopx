@@ -19,10 +19,15 @@ import {hasMetaGoalVerificationValue, matchesQuestionYardstick, passesMetaGoalVe
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "./delivery_outcome.ts";
 import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
-import {projectUnconditionedBlockedReview, readBlockedReviewRevision,
-  UNCONDITIONED_BLOCKED_BACKLOG} from "../todos/backlog_hygiene.ts";
-import {extractTriagedBacklogHygieneDigests, projectTodoBacklogHygieneTriage,
-  validateTodoBacklogHygieneReport} from "../todos/backlog_hygiene.ts";
+import {
+  extractTriagedBacklogHygieneDigests,
+  isCleanTodoBacklogHygieneProjection,
+  projectTodoBacklogHygieneTriage,
+  projectUnconditionedBlockedReview,
+  readBlockedReviewRevision,
+  UNCONDITIONED_BLOCKED_BACKLOG,
+  validateTodoBacklogHygieneReport,
+} from "../todos/backlog_hygiene.ts";
 
 const CONTEXT_SCHEMA = "replan_context_v0";
 // Replan is an infrequent decision, not the ordinary guard's display window.
@@ -330,6 +335,25 @@ function plannedTodoIds(source: JsonObject): string[] {
   // legacy description remains unresolved; it must not poison later reads.
   const declared = Array.isArray(source.planned_todo_ids) ? source.planned_todo_ids : [];
   return [...new Set(declared.filter((id): id is string => typeof id === "string" && ID.test(id)))];
+}
+
+/** Work explicitly linked to an accepted, evidence-backed change of route.
+ * A historical description, an unmodified plan or a request for input cannot
+ * renew an exhausted segment. Selection and admission still belong to Quota. */
+export function reviewedPathTodos(row: JsonObject, context: string): string[] {
+  const source = objectOrNull(row._source_facts);
+  const decision = recordedDecision(row);
+  const path = objectOrNull(decision?.path_delta);
+  const stride = objectOrNull(decision?.stride_decision);
+  const vision = objectOrNull(source?.agent_vision);
+  const ack = objectOrNull(source?.autonomous_replan_ack);
+  const contract = objectOrNull(ack?.delta_contract);
+  if (!source || !decision || !hasFreshPathOutcome(source) || ack?.source !== "refresh_state" ||
+      contract?.delta_present !== true || contract.accepted_without_delta !== false ||
+      vision?.state !== "vision_patch_proposed" || (path?.outcome !== "continue" && path?.outcome !== "replan") ||
+      !context || stride?.reference_context_id !== context ||
+      stride.reference_obligation_id !== source.replan_obligation_id) return [];
+  return plannedTodoIds(source);
 }
 
 function observationTodo(row: JsonObject): string | null {
@@ -1497,7 +1521,9 @@ export function projectReplanContext(
     ...backlogReview,
     truncated_finding_count: reviewTrigger?.truncated_finding_count ?? backlogReview.truncated_finding_count,
   };
-  if (todoBacklogHygiene) context.todo_backlog_hygiene = todoBacklogHygiene;
+  if (todoBacklogHygiene && !isCleanTodoBacklogHygieneProjection(todoBacklogHygiene)) {
+    context.todo_backlog_hygiene = todoBacklogHygiene;
+  }
   if (exploreBasis) context.explore_basis = metaGoalProjection?.workYardsticks
     ? {...exploreBasis, work_yardsticks: publicYardstickCues(metaGoalProjection.workYardsticks)} : exploreBasis;
   // Source-replayed supplemental pages qualify a proposal, not a new admission

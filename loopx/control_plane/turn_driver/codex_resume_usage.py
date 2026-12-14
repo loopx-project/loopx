@@ -19,7 +19,23 @@ from .decision_capture import open_regular_capture
 
 _COUNTER_FIELDS = ("input_tokens", "cache_tokens", "output_tokens")
 _ANCHOR_BYTES = 256
-_TURN_MARKERS = ("task_started", "task_complete", "turn_aborted")
+_TURN_COMPLETIONS = ("task_complete", "task_completed")
+_TURN_MARKERS = ("task_started", *_TURN_COMPLETIONS, "turn_aborted")
+
+
+def observe_codex_attempt(
+    observed: list[Mapping[str, Any]], observer: Callable[[Mapping[str, Any]], None] | None,
+) -> None:
+    """Emit one measured attempt even when the same thread supplied a second reply."""
+    if not observed or observer is None or not all(observed):
+        return
+    if len(observed) == 1:
+        observer(observed[0])
+    elif len(observed) == 2 and observed[0]["model"] == observed[1]["model"]:
+        observer({"model": observed[0]["model"], **{
+            key: observed[0][key] + observed[1][key]
+            for key in _COUNTER_FIELDS if all(key in part for part in observed)
+        }})
 
 
 def codex_usage_counts(value: object) -> dict[str, int] | None:
@@ -407,7 +423,7 @@ def _one_completed_turn(
         return None
     start, end = marks
     turn_id, root_id = start.get("turn_id"), start.get("root_turn_id")
-    if (start.get("type") != "task_started" or end.get("type") != "task_complete"
+    if (start.get("type") != "task_started" or end.get("type") not in _TURN_COMPLETIONS
             or not all(isinstance(value, str) and value for value in (turn_id, root_id))
             or end.get("turn_id") != turn_id or end.get("root_turn_id") != root_id
             or end.get("error")):

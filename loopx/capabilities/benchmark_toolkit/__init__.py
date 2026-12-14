@@ -529,6 +529,20 @@ _EXPORTS = {
     "verify_verifier_reward_file": "reward_contract",
     "verify_verifier_reward_json": "reward_contract",
     "wait_native_goal_turn": "native_codex_goal",
+    "ACCEPTANCE_METRIC_EFFICIENCY_RECEIPT_SCHEMA_VERSION": "frontier_qualification",
+    "BENCHMARK_FRONTIER_QUALIFICATION_SCHEMA_VERSION": "frontier_qualification",
+    "FrontierModelQualificationError": "frontier_qualification",
+    "STAGE2_CLEAN_SLATE_READINESS_SCHEMA_VERSION": "frontier_qualification",
+    "STAGE2_PRIMITIVE_FRICTION_TEMPLATE_SCHEMA_VERSION": "frontier_qualification",
+    "audit_stage2_clean_slate_workspace": "frontier_qualification",
+    "build_acceptance_metric_efficiency_receipt": "frontier_qualification",
+    "extract_codex_rollout_efficiency_metrics": "frontier_qualification",
+    "qualify_frontier_model_route": "frontier_qualification",
+    "render_acceptance_metric_efficiency_markdown": "frontier_qualification",
+    "render_frontier_model_qualification_markdown": "frontier_qualification",
+    "render_stage2_clean_slate_markdown": "frontier_qualification",
+    "require_qualified_frontier_model_route": "frontier_qualification",
+    "scan_workspace_for_prebaked_clean_slate_state": "frontier_qualification",
 }
 
 __all__ = list(_EXPORTS)

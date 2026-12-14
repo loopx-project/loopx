@@ -86,6 +86,8 @@ export interface FeishuChatOptions {
   progressThrottleMs?: number;
   lookupTimeoutMs?: number;
   now?: () => number;
+  /** A waiting or failure notice this chat was to deliver, but could not: another channel may say it. */
+  onCarryFailed?: (ev: StoredEvent) => void;
 }
 
 export interface Inbound {
@@ -1363,7 +1365,7 @@ export class FeishuChat {
         return { handled: true };
       }
       this.setActiveThreadId(chosen.id);
-      this.store.feishuLink(message.messageId, message.chatId, chosen.id);
+      this.store.feishuLink(message.messageId, message.chatId, chosen.id, message.sender);
       await this.replyCard(
         message.messageId,
         buildNoticeCard({
@@ -2113,7 +2115,7 @@ export class FeishuChat {
       }
 
       this.setActiveThreadId(threadId);
-      this.store.feishuLink(message.messageId, message.chatId, threadId);
+      this.store.feishuLink(message.messageId, message.chatId, threadId, message.sender);
       this.record(message.messageId, 'in', threadId, title, 'received');
 
       const list = this.awaiting.get(threadId) ?? [];
@@ -2419,12 +2421,7 @@ export class FeishuChat {
     if (started?.data.background || ev.data.silent === true) return;
     const origin = turnOrigin(started ?? { data: ev.data });
     if (origin.imported || origin.fromTerminal || origin.control || ev.data.imported || ev.data.fromTerminal || end?.imported || end?.fromTerminal) return;
-
-    let target = ev.turnId ? this.bound.get(ev.turnId) : undefined;
-    // A turn started on the web is only echoed if asked for, and only in a thread that began here.
-    if (!target && this.getSettings().echoWeb && this.store.feishuLastOf(threadId) && !ev.data.quiet) {
-      target = this.store.feishuLastOf(threadId) ?? undefined;
-    }
+    const target = this.targetOf(threadId, ev.turnId, Boolean(ev.data.quiet));
     if (!target) return;
 
     const thread = this.store.getThread(threadId);
@@ -2480,6 +2477,8 @@ export class FeishuChat {
         if (sentId) {
           tracked.cardMessageId = sentId;
           if (!tracked.closed && approvalId) this.cardIndex.set(sentId, { kind: 'approval', id: approvalId });
+        } else {
+          this.options.onCarryFailed?.(ev);
         }
       });
       return;
@@ -2537,6 +2536,8 @@ export class FeishuChat {
         if (sentId) {
           tracked.cardMessageId = sentId;
           if (!tracked.closed && inputId) this.cardIndex.set(sentId, { kind: 'input', id: inputId });
+        } else {
+          this.options.onCarryFailed?.(ev);
         }
       });
       return;
@@ -2590,8 +2591,24 @@ export class FeishuChat {
           threadUrl: this.threadUrl(threadId) ?? undefined,
         }));
       }
+      if (!sent) this.options.onCarryFailed?.(ev);
     };
     void finalize();
+  }
+
+  /** The recipient of the message this chat will reply to. Older links may have no known recipient. */
+  coveringRecipient(event: { threadId: string; turnId: string | null; news: 'waiting' | 'failure'; quiet: boolean }): string | null {
+    if (this.stopped || !this.getSettings().enabled || this.realtime !== 'live') return null;
+    const target = this.targetOf(event.threadId, event.turnId, event.quiet);
+    return target ? this.store.feishuRecipientOf(target) : null;
+  }
+
+  /** The Feishu message a waiting or finished turn is answered to; null for a turn this chat does not carry. */
+  private targetOf(threadId: string, turnId: string | null, quiet: boolean): string | null {
+    let target = turnId ? this.bound.get(turnId) : undefined;
+    // A turn started on the web is only echoed if asked for, and only in a thread that began here.
+    if (!target && this.getSettings().echoWeb && this.store.feishuLastOf(threadId) && !quiet) target = this.store.feishuLastOf(threadId) ?? undefined;
+    return target ?? null;
   }
 
   /** Sends an interactive card without fallback (used for ephemeral progress placeholders). */
@@ -2604,7 +2621,7 @@ export class FeishuChat {
     const idempotency = createHash('sha1').update(key).digest('hex').slice(0, 40);
     try {
       const sent = sentMessageId(await this.reply(to, 'interactive', rendered.cardJson, idempotency));
-      if (sent && threadId) this.store.feishuLink(sent, null, threadId);
+      if (sent && threadId) this.store.feishuLink(sent, null, threadId, this.store.feishuRecipientOf(to));
       return sent;
     } catch {
       return null;
@@ -2648,7 +2665,7 @@ export class FeishuChat {
     for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
       try {
         const sent = sentMessageId(await this.reply(to, 'interactive', rendered.cardJson, idempotency));
-        if (sent && threadId) this.store.feishuLink(sent, null, threadId);
+        if (sent && threadId) this.store.feishuLink(sent, null, threadId, this.store.feishuRecipientOf(to));
         record.result = 'sent';
         record.reason = null;
         return sent;
@@ -2661,7 +2678,7 @@ export class FeishuChat {
           const safeKey = createHash('sha1').update(`${key}:safe`).digest('hex').slice(0, 40);
           try {
             const sent = sentMessageId(await this.reply(to, 'interactive', safe.cardJson, safeKey));
-            if (sent && threadId) this.store.feishuLink(sent, null, threadId);
+            if (sent && threadId) this.store.feishuLink(sent, null, threadId, this.store.feishuRecipientOf(to));
             record.result = 'sent';
             record.reason = null;
             return sent;
@@ -2682,7 +2699,7 @@ export class FeishuChat {
       const mdKey = createHash('sha1').update(`${key}:md`).digest('hex').slice(0, 40);
       try {
         const sent = sentMessageId(await this.reply(to, 'post', this.markdownPost(maskFeishuEmails(rendered.fallbackMarkdown)), mdKey));
-        if (sent && threadId) this.store.feishuLink(sent, null, threadId);
+        if (sent && threadId) this.store.feishuLink(sent, null, threadId, this.store.feishuRecipientOf(to));
         record.result = 'sent';
         record.reason = null;
         return sent;
@@ -2701,7 +2718,7 @@ export class FeishuChat {
     for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
       try {
         const sent = sentMessageId(await this.reply(to, 'post', content, idempotency));
-        if (sent && threadId) this.store.feishuLink(sent, null, threadId);
+        if (sent && threadId) this.store.feishuLink(sent, null, threadId, this.store.feishuRecipientOf(to));
         record.result = 'sent'; record.reason = null;
         return sent;
       } catch (e) {

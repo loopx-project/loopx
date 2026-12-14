@@ -434,6 +434,7 @@ def _default_rows(
             import_fixture_authority(registry_path, probe.GOAL_ID)
             for output_format in ("json", "markdown"):
                 commands = probe._surface_commands(
+                    turn_todo_id=scenario.turn_todo_id,
                     project=project,
                     runtime=runtime,
                     registry_path=registry_path,

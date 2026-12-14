@@ -964,6 +964,7 @@ def _markdown_todo_contract_diagnostics(
     state_file: Path,
     lines: list[str],
     registered_agents: list[str],
+    warnings: list[str],
 ) -> tuple[list[dict[str, Any]], int]:
     diagnostics: list[dict[str, Any]] = []
     checked = 0
@@ -1049,10 +1050,10 @@ def _markdown_todo_contract_diagnostics(
         unknown_excluded_agents = [
             agent_id for agent_id in excluded_agents if registered_agents and agent_id not in registered_agents
         ]
-        if role == "agent" and unknown_excluded_agents:
-            add_error(
-                "todo_excludes_unregistered_agent",
-                f"agent todo {todo_id} excludes unregistered agents: {', '.join(unknown_excluded_agents)}",
+        archived_completed = archived_terminal_todo and status == TODO_STATUS_DONE
+        if role == "agent" and unknown_excluded_agents and not archived_completed:
+            warnings.append(
+                f"{goal_id}: agent todo {todo_id} excludes unregistered agents: {', '.join(unknown_excluded_agents)}"
             )
         if role == "user" and status not in TERMINAL_TODO_STATUSES:
             checked += 1
@@ -1076,6 +1077,7 @@ def _todo_contract_diagnostics(
     *,
     registry_path: Path,
     runtime_root_override: str | None,
+    warnings: list[str],
     goal_id_filter: str | None = None,
     activation_state_filter: GoalActivationState | str | None = None,
     todo_snapshot: CanonicalTodoSnapshot | None = None,
@@ -1139,7 +1141,11 @@ def _todo_contract_diagnostics(
                 continue
             checked += canonical_diagnostics["checked"]
             for row in canonical_diagnostics["diagnostics"]:
-                add_error(row["code"], f"{goal_id}: canonical todo {row['todo_id']} {row['detail']}")
+                message = f"{goal_id}: canonical todo {row['todo_id']} {row['detail']}"
+                if row.get("severity") == "warning":
+                    warnings.append(message)
+                else:
+                    add_error(row["code"], message)
             continue
 
         state_file = _resolve_existing_state_file(goal)
@@ -1170,6 +1176,7 @@ def _todo_contract_diagnostics(
             state_file=state_file,
             lines=lines,
             registered_agents=registered_agent_ids_for_goal(goal),
+            warnings=warnings,
         )
         diagnostics.extend(file_diagnostics)
         checked += file_checked
@@ -1701,6 +1708,7 @@ def check_contract(
         todo_snapshot=todo_snapshot,
         registry_path=registry_path,
         runtime_root_override=runtime_root_override,
+        warnings=warnings,
         goal_id_filter=goal_id_filter,
         activation_state_filter=activation_state_filter,
     )

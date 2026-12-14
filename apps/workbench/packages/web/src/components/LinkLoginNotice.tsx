@@ -5,7 +5,7 @@ import { fetchAuthKind, AuthKindError, type AuthKind } from '../link-auth';
 /** What the daemon says this credential is: permanent, or a link with its expiry. A dead link is
  * an error (expired or revoked), so the app can say which — and fall back to the login page. */
 export function useAuthKind(token: string | undefined) {
-  const [read, setRead] = useState<{ auth: AuthKind | null; error: AuthKindError | null; loading: boolean }>(
+  const [read, setRead] = useState<{ token?: string; auth: AuthKind | null; error: AuthKindError | null; loading: boolean }>(
     { auth: null, error: null, loading: Boolean(token) },
   );
   useEffect(() => {
@@ -13,14 +13,16 @@ export function useAuthKind(token: string | undefined) {
     let active = true;
     const controller = new AbortController();
     fetchAuthKind(token, controller.signal)
-      .then(auth => { if (active) setRead({ auth, error: null, loading: false }); })
+      .then(auth => { if (active) setRead({ token, auth, error: null, loading: false }); })
       .catch(cause => {
         if (!active || cause instanceof DOMException && cause.name === 'AbortError') return;
-        setRead({ auth: null, error: cause instanceof AuthKindError ? cause : null, loading: false });
+        setRead({ token, auth: null, error: cause instanceof AuthKindError ? cause : null, loading: false });
       });
     return () => { active = false; controller.abort(); };
   }, [token]);
-  return read;
+  // Do not apply an earlier owner's privileges while a replacement credential is being checked.
+  return read.token === token ? { auth: read.auth, error: read.error, loading: read.loading }
+    : { auth: null, error: null, loading: Boolean(token) };
 }
 
 function expiryDate(expiresAt: string): string {

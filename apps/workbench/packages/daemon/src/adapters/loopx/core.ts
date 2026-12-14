@@ -26,7 +26,14 @@ export async function coreJson<T = any>(path: string, init: { method?: string; b
   } catch (err) {
     throw new CoreError(502, `LoopX 核心不可用（${core.origin}）：${err instanceof Error ? err.message : err}`, 'loopx_core_unavailable');
   }
-  const text = await res.text();
+  let text: string;
+  try { text = await res.text(); }
+  catch {
+    // A lost response body leaves a successful write uncertain. Preserve
+    // an explicit refusal so callers cannot recover through a conflict.
+    if (!res.ok) throw new CoreError(res.status, `LoopX 核心返回 HTTP ${res.status}`);
+    throw new CoreError(502, 'LoopX 核心响应中断', 'loopx_core_unavailable');
+  }
   let body: any = null;
   try { body = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
   if (!res.ok) throw new CoreError(res.status, String(body?.error ?? body?.message ?? text.slice(0, 200) ?? res.status), body?.error_code, body);
@@ -103,6 +110,15 @@ export function currentWorkbenchRoots(discovery: WorkbenchCandidates, core = cor
   };
 }
 
+/** Managed standalone checkouts created by install.sh / `loopx upgrade` carry an installed-revision
+ *  marker inside `.git/` and must never be offered as a fallback user project workspace. */
+function isManagedWorkbenchCheckout(dir: string): boolean {
+  return (
+    existsSync(join(dir, '.git', 'loopx-workbench-installed-revision')) ||
+    existsSync(join(dir, '.git', 'loochat-installed-revision'))
+  );
+}
+
 function matchWorkbenchRoots(checkout: string, candidates: string[], registered: Set<string>,
   grants: Map<string | undefined, string | undefined>, checkoutFallback: boolean): string[] {
   const result = new Set<string>();
@@ -130,7 +146,10 @@ function matchWorkbenchRoots(checkout: string, candidates: string[], registered:
         }
         if (dir === real || registered.has(path)) writable = true;
       }
-      if (!restricted && (writable || (checkoutFallback && path === checkout && existsSync(join(real, '.git'))))) result.add(real);
+      if (
+        !restricted &&
+        (writable || (checkoutFallback && path === checkout && existsSync(join(real, '.git')) && !isManagedWorkbenchCheckout(real)))
+      ) result.add(real);
     } catch { /* A removed or inaccessible local candidate is not an available workspace. */ }
   }
   return [...result].filter(dir => !restrictedAncestors.has(dir));
@@ -165,6 +184,18 @@ const CORE_GOAL_TITLE_MAX = 200;
 const CORE_GOAL_SUMMARY_MAX = 200;
 const CORE_GOAL_TEXT_MAX = 1000;
 const CORE_GOAL_INITIAL_TODO_MAX = 400;
+
+// An ordinary Workbench launch can deliver a longer first message. Core Turn works from the Goal itself.
+export const managedLaunchLimits = {
+  maxLength: CORE_GOAL_TEXT_MAX,
+  // A separator, a localized field label, and a colon with spacing.
+  detailOverhead: Math.max(...Object.values(WORDS).flatMap(w => [w.completion.length, w.boundary.length])) + 3,
+};
+
+export function fitsManagedObjective(objective: string, ...details: string[]) {
+  const { maxLength, detailOverhead } = managedLaunchLimits;
+  return details.reduce((n, field) => n + (field ? field.length + detailOverhead : 0), objective.length) <= maxLength;
+}
 
 const LINE_BREAK_OR_SPACE_CTRL = /[\t\n\v\f\r\u0085\u2028\u2029]+/g;
 const NON_VISIBLE_CTRL = /[\u0000-\u001F\u007F-\u009F]/g;

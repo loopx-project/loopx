@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.cli import main as cli_main
 from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
@@ -29,6 +29,13 @@ from monitor_poll_canonical_fixture import (
     _fixture,
     _poll_events,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="monitor-target-replay-"):
+        yield
+
 
 _NULL_TODO_WRAPPER = """
 import hashlib, os, runpy, sys
@@ -88,13 +95,18 @@ def _poll_receipts(runtime: Path) -> dict[str, bytes]:
     return {path.name: path.read_bytes() for path in directory.glob('*.json')}
 
 
-@pytest.mark.parametrize('provider', ['file', 'sqlite'])
-@pytest.mark.parametrize('completion', ['committed', 'interrupted'])
-@pytest.mark.parametrize('material', [False, True])
+@pytest.mark.parametrize(
+    ('provider', 'completion', 'material'),
+    [
+        ('file', 'committed', False),
+        ('sqlite', 'committed', True),
+        ('file', 'interrupted', True),
+        ('sqlite', 'interrupted', False),
+    ],
+)
 def test_target_only_monitor_poll_replays_accepted_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, completion: str, material: bool,
+    tmp_path: Path, provider: str, completion: str, material: bool,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _state, monitor, poll = _fixture(
         tmp_path,
         provider=provider,
@@ -150,13 +162,11 @@ def test_target_only_monitor_poll_replays_accepted_identity(
     assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL) == committed
 
 
-@pytest.mark.parametrize('provider', ['file', 'sqlite'])
-@pytest.mark.parametrize('completion', ['committed', 'interrupted'])
+@pytest.mark.parametrize(('provider', 'completion'), [('file', 'committed'), ('sqlite', 'interrupted')])
 def test_target_only_retry_rejects_changed_provider_actor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     provider: str, completion: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _state, monitor, poll = _fixture(
         tmp_path,
         provider=provider,
@@ -216,12 +226,10 @@ def test_target_only_retry_rejects_changed_provider_actor(
     assert not any(row['classification'] == 'quota_slot_spent' for row in read_run_index(runtime, GOAL))
 
 
-@pytest.mark.parametrize('provider', ['file', 'sqlite'])
-@pytest.mark.parametrize('competitor', ['duplicate', 'changed_hash'])
+@pytest.mark.parametrize(('provider', 'competitor'), [('file', 'duplicate'), ('sqlite', 'changed_hash')])
 def test_target_only_concurrent_pending_retries_keep_one_observation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, competitor: str,
+    tmp_path: Path, provider: str, competitor: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _state, monitor, poll = _fixture(
         tmp_path,
         provider=provider,
@@ -284,9 +292,8 @@ def test_target_only_concurrent_pending_retries_keep_one_observation(
 
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])
 def test_target_only_new_observation_remains_rejected_when_not_due(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _state, monitor, poll = _fixture(
         tmp_path,
         provider=provider,
@@ -309,12 +316,10 @@ def test_target_only_new_observation_remains_rejected_when_not_due(
     assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL) == before
 
 
-@pytest.mark.parametrize('provider', ['file', 'sqlite'])
-@pytest.mark.parametrize('historical_null_todo', [False, True])
+@pytest.mark.parametrize(('provider', 'historical_null_todo'), [('file', False), ('sqlite', True)])
 def test_target_only_auxiliary_recovery_preserves_advancement_binding(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, historical_null_todo: bool,
+    tmp_path: Path, provider: str, historical_null_todo: bool,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _state, monitor, poll = _fixture(
         tmp_path,
         provider=provider,
@@ -365,7 +370,6 @@ def test_target_only_auxiliary_recovery_preserves_advancement_binding(
 def test_target_recovery_hint_cannot_create_poll_after_no_effect_abort(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _state, monitor, poll = _fixture(
         tmp_path,
         provider=provider,

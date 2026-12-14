@@ -343,6 +343,74 @@ def test_same_repository_validation_prefers_recorded_exact_worktree(
     assert _agent_todo(state, str(todo["todo_id"]))["status"] == "done"
 
 
+@pytest.mark.parametrize("explicit", [True, False])
+@pytest.mark.parametrize("commit", [False, True])
+def test_passing_validator_must_leave_the_recorded_revision_intact(
+    tmp_path: Path, commit: bool, explicit: bool,
+) -> None:
+    registry, repository, worktree, snapshot, _other = _same_repository_worktrees(tmp_path)
+    if not explicit:
+        repository = None
+        snapshot = {**snapshot, "repository_source": "turn.delivery_workspace"}
+    command = "from pathlib import Path; Path('delivery-only').write_text('changed')"
+    if commit:
+        command += "; import subprocess; subprocess.run(['git', 'commit', '-qam', 'changed'], check=True)"
+    todo = _add_todo(
+        registry,
+        validation_command_json=json.dumps([sys.executable, "-c", command]),
+        task_repository=repository,
+    )
+    result = complete_goal_todo(
+        registry_path=registry, goal_id=GOAL_ID, todo_id=str(todo["todo_id"]), agent_id=AGENT,
+        evidence="validation must cover the delivered revision",
+        completion_delivery_workspace=snapshot,
+        completion_validation_workspace_path=worktree,
+    )
+
+    assert (worktree / "delivery-only").read_text() == "changed"
+    assert result["validation_blocked_completion"] is True
+    receipt = _validation_receipt(result)
+    assert receipt["status"] == ("workspace_repository_mismatch" if commit else "workspace_dirty")
+    assert str(tmp_path) not in json.dumps(receipt)
+    state = registry.parent / "repo" / "ACTIVE_GOAL_STATE.md"
+    assert _agent_todo(state, str(todo["todo_id"]))["status"] == "open"
+
+
+@pytest.mark.parametrize("source", ["another_clone", "missing_path", "unbound_revision", "subdirectory"])
+def test_implicit_turn_checkout_cannot_redirect_goal_validation(tmp_path: Path, monkeypatch, source):
+    registry, _, checkout, snapshot, _ = _same_repository_worktrees(tmp_path)
+    snapshot = {**snapshot, "repository_source": "turn.delivery_workspace"}
+    if source == "another_clone":
+        # Even the same origin and commit do not bind a different repository.
+        clone = tmp_path / "clone"
+        _git("clone", str(checkout), str(clone), cwd=tmp_path)
+        origin = subprocess.check_output(["git", "remote", "get-url", "origin"], cwd=checkout, text=True).strip()
+        _git("remote", "set-url", "origin", origin, cwd=clone)
+        checkout = tmp_path / "other"
+        _git("worktree", "add", "--detach", str(checkout), "HEAD", cwd=clone)
+    elif source == "missing_path":
+        monkeypatch.chdir(checkout)
+        checkout = None
+    elif source == "unbound_revision":
+        snapshot.pop("workspace_revision_digest")
+    else:
+        checkout = checkout / "subproject"
+        checkout.mkdir()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("an unbound path must never execute the Goal validator")
+
+    monkeypatch.setattr(completion_validation_module, "run_caller_validation", forbidden)
+    todo = _add_todo(registry, validation_command_json=json.dumps([sys.executable, "-V"]))
+    result = complete_goal_todo(
+        registry_path=registry, goal_id=GOAL_ID, todo_id=str(todo["todo_id"]), agent_id=AGENT,
+        evidence="invalid checkout", completion_delivery_workspace=snapshot,
+        completion_validation_workspace_path=checkout,
+    )
+    assert _validation_receipt(result)["status"] == "workspace_repository_mismatch"
+    assert result["validation_blocked_completion"] is True
+
+
 def test_same_repository_validation_rejects_different_revision_without_running(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

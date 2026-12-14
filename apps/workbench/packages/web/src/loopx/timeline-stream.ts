@@ -1,217 +1,12 @@
-import type { StewardSupervisionEventRecord } from '../api';
-import { t } from '../i18n';
 import type { TurnGroup } from '../timeline';
-import { cleanReadableSummary, type ClassifiedLoopTask } from './supervision';
+import type { ClassifiedLoopTask } from './supervision';
 
-/**
- * Routine background patrol events that do not require user interruption.
- * Rendered as an ultra-light collapsed line (`> Handled in background`) instead of a full patrol card.
- */
-const ROUTINE_PATROL_KINDS = new Set<string>([
-  'supervision_grant_created',
-  'supervision_grant_revoked',
-  'closeout_parsed',
-  'memory_recorded',
-  'patrol_routine',
-  'patrol_ok',
-  'background_check',
-  'tick_noop',
-]);
-
-export type PatrolEventSeverity = 'substantive' | 'routine';
-
-export function classifyPatrolEvent(ev: Pick<StewardSupervisionEventRecord, 'kind'>): PatrolEventSeverity {
-  return ROUTINE_PATROL_KINDS.has(ev.kind) ? 'routine' : 'substantive';
+export interface TimelineOverlayEntry {
+  key: string;
+  at: string;
+  atMs: number;
+  item: ClassifiedLoopTask;
 }
-
-export interface FormattedPatrolEvent {
-  headline: string;
-  summary: string;
-  technicalDetail: string | null;
-  tone: 'neutral' | 'ok' | 'warn' | 'error';
-}
-
-const RAW_AGENT_REPORTED_RE = /\bagent_reported\b/i;
-
-function sanitizePatrolLine(raw: string): string {
-  return raw
-    .replace(/\uFF08\s*agent_reported\s*\uFF09/gi, '')
-    .replace(/\(\s*agent_reported\s*\)/gi, '')
-    .replace(/^\s*agent_reported\s*[:\uFF1A\-—]?\s*/i, '')
-    .replace(/\b(?:supervision_not_authorized|owner_revoked_in_loop|task_supervision_fenced)\b/g, (code) => {
-      if (code === 'supervision_not_authorized') return t('mainConv.patrol.code.notAuthorized');
-      if (code === 'owner_revoked_in_loop') return t('mainConv.patrol.code.ownerRevoked');
-      return t('mainConv.patrol.code.taskFenced');
-    })
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-/**
- * Formats a supervision event into a readable localized headline + concise summary for the first line,
- * keeping raw protocol markers (like `agent_reported: ...`, `signature=...`, `actions=...`) tucked
- * inside the expandable technical detail section.
- */
-export function formatPatrolEventDisplay(
-  event: Pick<StewardSupervisionEventRecord, 'kind' | 'detail'>,
-  taskTitle?: string | null,
-): FormattedPatrolEvent {
-  const raw = (event.detail ?? '').trim();
-  const cleaned = cleanReadableSummary(raw) || raw;
-  const sanitized = sanitizePatrolLine(cleaned);
-  const title = taskTitle?.trim() || null;
-  const hasRawTech =
-    RAW_AGENT_REPORTED_RE.test(raw) ||
-    /\b(?:actions=|signature=|status=|scopeKey=|supervision_not_authorized|owner_revoked_in_loop)/i.test(raw) ||
-    sanitized !== raw;
-
-  switch (event.kind) {
-    case 'loop_supervision_resumed':
-      return {
-        headline: t('mainConv.patrol.headline.started'),
-        summary: t('mainConv.patrol.summary.started'),
-        technicalDetail: raw && raw !== t('mainConv.patrol.summary.started') ? raw : null,
-        tone: 'ok',
-      };
-    case 'loop_supervision_paused':
-      return {
-        headline: t('mainConv.patrol.headline.paused'),
-        summary: t('mainConv.patrol.summary.paused'),
-        technicalDetail: raw && raw !== t('mainConv.patrol.summary.paused') ? raw : null,
-        tone: 'neutral',
-      };
-    case 'supervision_grant_created':
-      return {
-        headline: t('mainConv.patrol.headline.started'),
-        summary: t('mainConv.patrol.summary.grantCreated', title),
-        technicalDetail: raw || null,
-        tone: 'ok',
-      };
-    case 'supervision_grant_revoked':
-      return {
-        headline: t('mainConv.patrol.headline.paused'),
-        summary: t('mainConv.patrol.summary.grantRevoked', title),
-        technicalDetail: raw || null,
-        tone: 'neutral',
-      };
-    case 'closeout_parsed':
-      return {
-        headline: t('mainConv.patrol.backgroundHandled'),
-        summary: t('mainConv.patrol.summary.closeoutParsed', title),
-        technicalDetail: raw || null,
-        tone: 'neutral',
-      };
-    case 'review_accepted':
-      return {
-        headline: t('mainConv.patrol.headline.accepted'),
-        summary:
-          !sanitized || RAW_AGENT_REPORTED_RE.test(raw)
-            ? t('mainConv.patrol.summary.accepted', title)
-            : sanitized,
-        technicalDetail: hasRawTech ? raw : null,
-        tone: 'ok',
-      };
-    case 'review_pending_verification':
-      return {
-        headline: t('mainConv.patrol.headline.pendingVerify'),
-        summary: t('mainConv.patrol.summary.pendingVerify', title),
-        technicalDetail: raw && raw !== t('mainConv.patrol.summary.pendingVerify', title) ? raw : null,
-        tone: 'warn',
-      };
-    case 'review_rework_sent':
-    case 'review_rework_skipped':
-    case 'review_commit_aborted':
-      return {
-        headline: t('mainConv.patrol.headline.rework'),
-        summary: sanitized || raw,
-        technicalDetail: hasRawTech ? raw : null,
-        tone: 'warn',
-      };
-    case 'review_escalated':
-      return {
-        headline: t('mainConv.patrol.headline.escalated'),
-        summary: sanitized || raw,
-        technicalDetail: hasRawTech ? raw : null,
-        tone: 'error',
-      };
-    case 'no_progress_detected':
-    case 'transient_retry_exhausted':
-    case 'usage_limit':
-    case 'permanent_error':
-      return {
-        headline: t('mainConv.patrol.headline.alert'),
-        summary: sanitized || raw,
-        technicalDetail: hasRawTech ? raw : null,
-        tone: 'error',
-      };
-    case 'transient_retry_scheduled':
-    case 'transient_retry_sent':
-    case 'transient_retry_skipped':
-      return {
-        headline: t('mainConv.patrol.headline.retry'),
-        summary: sanitized || raw,
-        technicalDetail: hasRawTech ? raw : null,
-        tone: 'neutral',
-      };
-    case 'free_text_question_detected':
-      return {
-        headline: t('mainConv.patrol.headline.question'),
-        summary: sanitized || raw,
-        technicalDetail: hasRawTech ? raw : null,
-        tone: 'warn',
-      };
-    case 'periodic_patrol_summary': {
-      const warnWords = t('mainConv.patrol.warnKeywords').split(',').map((w) => w.trim()).filter(Boolean);
-      const isWarn =
-        /\b(?:blocked|error|failed|escalated)\b/i.test(raw) ||
-        warnWords.some((word) => sanitized.includes(word));
-      return {
-        headline: t('mainConv.patrol.headline.summary'),
-        summary: sanitized || raw,
-        technicalDetail: hasRawTech ? raw : null,
-        tone: isWarn ? 'warn' : 'neutral',
-      };
-    }
-    default:
-      return {
-        headline: t('mainConv.patrol.tag'),
-        summary: sanitized || raw,
-        technicalDetail: hasRawTech ? raw : null,
-        tone: 'neutral',
-      };
-  }
-}
-
-export type TimelineOverlayEntry =
-  | {
-      kind: 'plan';
-      key: string;
-      planId: string;
-      at: string;
-      atMs: number;
-      tasks: ClassifiedLoopTask[];
-    }
-  | {
-      kind: 'dispatch';
-      key: string;
-      at: string;
-      atMs: number;
-      item: ClassifiedLoopTask;
-    }
-  | {
-      kind: 'patrol_substantive';
-      key: string;
-      at: string;
-      atMs: number;
-      event: StewardSupervisionEventRecord;
-    }
-  | {
-      kind: 'patrol_routine_group';
-      key: string;
-      at: string;
-      atMs: number;
-      events: StewardSupervisionEventRecord[];
-    };
 
 export interface TimelineOverlayPlan {
   /** Entries that predate the first visible turn (or all entries when the thread has no turns yet). */
@@ -247,132 +42,23 @@ export function turnGroupStartMs(group: TurnGroup): number | null {
   return earliest;
 }
 
-interface RawOverlayItem {
-  kind: 'plan' | 'dispatch' | 'patrol_substantive' | 'patrol_routine';
-  key: string;
-  at: string;
-  atMs: number;
-  orderRank: number;
-  planId?: string;
-  planTasks?: ClassifiedLoopTask[];
-  dispatch?: ClassifiedLoopTask;
-  event?: StewardSupervisionEventRecord;
-}
-
-function coalesceSlot(raw: RawOverlayItem[]): TimelineOverlayEntry[] {
-  const out: TimelineOverlayEntry[] = [];
-  for (const item of raw) {
-    if (item.kind === 'plan' && item.planId && item.planTasks) {
-      out.push({
-        kind: 'plan',
-        key: item.key,
-        planId: item.planId,
-        at: item.at,
-        atMs: item.atMs,
-        tasks: item.planTasks,
-      });
-    } else if (item.kind === 'dispatch' && item.dispatch) {
-      out.push({
-        kind: 'dispatch',
-        key: item.key,
-        at: item.at,
-        atMs: item.atMs,
-        item: item.dispatch,
-      });
-    } else if (item.kind === 'patrol_substantive' && item.event) {
-      out.push({
-        kind: 'patrol_substantive',
-        key: item.key,
-        at: item.at,
-        atMs: item.atMs,
-        event: item.event,
-      });
-    } else if (item.kind === 'patrol_routine' && item.event) {
-      const prev = out[out.length - 1];
-      if (prev && prev.kind === 'patrol_routine_group') {
-        prev.events.push(item.event);
-        prev.at = item.at;
-        prev.atMs = item.atMs;
-      } else {
-        out.push({
-          kind: 'patrol_routine_group',
-          key: `patrol-routine:${item.event.id}`,
-          at: item.at,
-          atMs: item.atMs,
-          events: [item.event],
-        });
-      }
-    }
-  }
-  return out;
-}
-
-/**
- * Interleaves loop pending dispatch plans, dispatched tasks, and supervision patrol events into
- * `ThreadView`'s turn groups at their actual chronological creation/trigger positions so cards stay
- * anchored in place as the conversation continues instead of sticking to the bottom.
- */
+/** Anchor each existing task once at creation, even when its status changes. */
 export function interleaveTimelineOverlays(
   groups: readonly TurnGroup[],
   tasks: readonly ClassifiedLoopTask[],
-  patrolEvents: readonly StewardSupervisionEventRecord[],
 ): TimelineOverlayPlan {
-  const rawItems: RawOverlayItem[] = [];
-  const pendingPlans = new Map<string, { at: string; atMs: number; tasks: ClassifiedLoopTask[] }>();
-
+  const rawItems: TimelineOverlayEntry[] = [];
   for (const classified of tasks) {
     const at = classified.task.createdAt || classified.task.updatedAt || '';
     const parsed = parseIsoMs(at);
     const atMs = parsed ?? Number.MAX_SAFE_INTEGER;
-    if (classified.task.status === 'awaiting_approval') {
-      const planId = classified.task.planId || classified.task.id;
-      const existing = pendingPlans.get(planId);
-      if (existing) {
-        existing.tasks.push(classified);
-        if (atMs < existing.atMs) {
-          existing.at = at;
-          existing.atMs = atMs;
-        }
-      } else {
-        pendingPlans.set(planId, { at, atMs, tasks: [classified] });
-      }
-      continue;
-    }
+    // Pending approvals are resolved in one place: the conversation's action panel.
+    if (classified.task.status === 'awaiting_approval') continue;
     rawItems.push({
-      kind: 'dispatch',
       key: `dispatch:${classified.task.id}`,
       at,
       atMs,
-      orderRank: 0,
-      dispatch: classified,
-    });
-  }
-
-  for (const [planId, group] of pendingPlans.entries()) {
-    rawItems.push({
-      kind: 'plan',
-      key: `plan:${planId}`,
-      planId,
-      at: group.at,
-      atMs: group.atMs,
-      orderRank: 0,
-      planTasks: group.tasks,
-    });
-  }
-
-  for (const ev of patrolEvents) {
-    const detail = ev.detail.trim();
-    if (!detail) continue;
-    const at = ev.createdAt || '';
-    const parsed = parseIsoMs(at);
-    const severity = classifyPatrolEvent(ev);
-    rawItems.push({
-      kind: severity === 'routine' ? 'patrol_routine' : 'patrol_substantive',
-      key: `patrol:${ev.id}`,
-      at,
-      atMs: parsed ?? Number.MAX_SAFE_INTEGER,
-      orderRank: 1,
-      event: ev,
+      item: classified,
     });
   }
 
@@ -380,11 +66,11 @@ export function interleaveTimelineOverlays(
     return { beforeFirst: [], afterGroup: new Map() };
   }
 
-  rawItems.sort((a, b) => a.atMs - b.atMs || a.orderRank - b.orderRank || a.key.localeCompare(b.key));
+  rawItems.sort((a, b) => a.atMs - b.atMs || a.key.localeCompare(b.key));
 
   if (groups.length === 0) {
     return {
-      beforeFirst: coalesceSlot(rawItems),
+      beforeFirst: rawItems,
       afterGroup: new Map(),
     };
   }
@@ -400,19 +86,19 @@ export function interleaveTimelineOverlays(
   // anchor overlays cleanly after the last group so history remains chronological without dropping cards.
   if (anchors.length === 0) {
     const afterGroup = new Map<number, TimelineOverlayEntry[]>();
-    afterGroup.set(groups.length - 1, coalesceSlot(rawItems));
+    afterGroup.set(groups.length - 1, rawItems);
     return { beforeFirst: [], afterGroup };
   }
 
-  const beforeRaw: RawOverlayItem[] = [];
-  const afterRaw = new Map<number, RawOverlayItem[]>();
+  const beforeFirst: TimelineOverlayEntry[] = [];
+  const afterGroup = new Map<number, TimelineOverlayEntry[]>();
 
   for (const item of rawItems) {
     if (item.atMs === Number.MAX_SAFE_INTEGER) {
       const tailIdx = groups.length - 1;
-      const bucket = afterRaw.get(tailIdx) ?? [];
+      const bucket = afterGroup.get(tailIdx) ?? [];
       bucket.push(item);
-      afterRaw.set(tailIdx, bucket);
+      afterGroup.set(tailIdx, bucket);
       continue;
     }
 
@@ -427,21 +113,13 @@ export function interleaveTimelineOverlays(
     }
 
     if (targetIdx < 0) {
-      beforeRaw.push(item);
+      beforeFirst.push(item);
     } else {
-      const bucket = afterRaw.get(targetIdx) ?? [];
+      const bucket = afterGroup.get(targetIdx) ?? [];
       bucket.push(item);
-      afterRaw.set(targetIdx, bucket);
+      afterGroup.set(targetIdx, bucket);
     }
   }
 
-  const afterGroup = new Map<number, TimelineOverlayEntry[]>();
-  for (const [idx, list] of afterRaw.entries()) {
-    afterGroup.set(idx, coalesceSlot(list));
-  }
-
-  return {
-    beforeFirst: coalesceSlot(beforeRaw),
-    afterGroup,
-  };
+  return { beforeFirst, afterGroup };
 }

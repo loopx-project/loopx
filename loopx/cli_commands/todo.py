@@ -171,6 +171,8 @@ def handle_todo_command(
     format_name: str | None = None,
     post_writeback_hooks: Sequence[PostWritebackHookRegistration] | None = None,
     post_writeback_projection_builder: PostWritebackProjectionBuilder | None = None,
+    claim_expected_provider_revision: str | None = None,
+    claim_expected_registry_sha256: str | None = None,
 ) -> int:
     if args.todo_command == "list":
         from .todo_list import handle_todo_list_command
@@ -511,10 +513,16 @@ def handle_todo_command(
                     and args.agent_id == args.claimed_by
                     and args.task_lease_idempotency_key is None
                     and args.task_lease_expected_version is None
+                    and args.require_lease_idempotency_key is None
+                    and args.require_lease_expected_version is None
                 ),
                 claim_operation_id=args.claim_operation_id,
+                claim_expected_provider_revision=claim_expected_provider_revision,
+                claim_expected_registry_sha256=claim_expected_registry_sha256,
                 task_lease_idempotency_key=args.task_lease_idempotency_key,
                 task_lease_expected_version=args.task_lease_expected_version,
+                require_lease_idempotency_key=args.require_lease_idempotency_key,
+                require_lease_expected_version=args.require_lease_expected_version,
                 ttl_seconds=args.ttl_seconds,
                 **_todo_path_args(args),
                 dry_run=bool(args.dry_run),

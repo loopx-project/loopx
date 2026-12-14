@@ -74,10 +74,14 @@ def read_linked_work(
             todos_cache[cache_key] = None
     core = todos_cache.get(cache_key)
     linked = []
+    # Keep receipt times separate from the receiver's existing compact Todo view.
+    activity = [links.get("updated_at")]
     observe_peer_handoffs = observe_peer_handoffs and item.get("source_kind") == "peer"
     for tid in tids:
         todo = core.get(tid) if core is not None else None
         belongs = todo and aid in (todo.get("claimed_by"), todo.get("bound_agent"))
+        if belongs:
+            activity.append(todo.get("updated_at"))
         if (observe_peer_handoffs and todo and not belongs and todo.get("status") in {"open", "done"}
                 and (todo.get("claimed_by") or todo.get("bound_agent"))):
             linked.append({"todo_id": tid, "status": todo["status"], "handoff_confirmed": True})
@@ -90,6 +94,7 @@ def read_linked_work(
         })
     return {
         "linked_todos": linked,
+        "linked_activity": [stamp for stamp in activity if isinstance(stamp, str)],
         "evidence_refs": links.get("evidence_ids", []),
         "warnings": [error] if error else [],
         "evidence_unavailable": bool(error) or any(t["status"] == "unknown" for t in linked),

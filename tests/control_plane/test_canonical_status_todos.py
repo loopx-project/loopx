@@ -298,11 +298,8 @@ def test_contract_rejects_corrupt_canonical_read_model_despite_valid_display(tmp
     ({"role": "agent", "blocks_agent": "agent-a"}, ["agent-a"], "agent_todo_blocks_agent_invalid"),
     ({"role": "agent", "claimed_by": "agent-a", "excluded_agents": ["agent-a"]},
      ["agent-a"], "todo_claimed_by_excluded_agent"),
-    ({"role": "agent", "excluded_agents": ["agent-other"]}, ["agent-a"], "todo_excludes_unregistered_agent"),
     ({"role": "agent", "status": "done", "done": True, "archive_state": "archive",
       "excluded_agents": ["agent-other"]}, ["agent-a"], None),
-    ({"role": "agent", "status": "deferred", "done": True, "archive_state": "archive",
-      "excluded_agents": ["agent-other"]}, ["agent-a"], "todo_excludes_unregistered_agent"),
     ({"role": "agent", "removed_continuation_policy": "review_handoff"},
      ["agent-a"], "agent_todo_removed_continuation_policy"),
     ({"role": "agent", "excluded_agents": ["!"]}, ["agent-a"], "todo_excluded_agents_invalid"),
@@ -358,8 +355,9 @@ def test_legacy_canonical_status_is_validated_without_display(tmp_path, provider
     )
 
 
-@pytest.mark.parametrize("archive_status", ["done", "deferred", "open"])
-def test_archived_executor_exclusion_through_check_status_and_guard(tmp_path, provider, archive_status):
+@pytest.mark.parametrize("archive_state", ["active", "archive"])
+@pytest.mark.parametrize("status_name", ["done", "deferred", "open"])
+def test_retired_executor_exclusion_through_check_status_and_guard(tmp_path, provider, archive_state, status_name):
     from canonical_authority_fixture import read_fixture_todos
     from test_quota_settlement_cli import AGENT_ID, GOAL_ID, TODO_ID, _run_cli, _write_fixture
 
@@ -378,7 +376,7 @@ def test_archived_executor_exclusion_through_check_status_and_guard(tmp_path, pr
     original_state = state.read_bytes()
     _, (history,), _ = parse_todo_source(original_state.decode("utf-8"), state_path=state)
     assert history["todo_id"] == "todo_history" and history["excluded_agents"] == ["retired-agent"]
-    history.update(status=archive_status, done=archive_status != "open")
+    history.update(status=status_name, done=status_name != "open", archive_state=archive_state)
     todos = [*read_fixture_todos(state), structured_todo_item(
         history, role=history["role"], source_section=history["source_section"],
         archive_state=history["archive_state"], text_limit=None,
@@ -390,22 +388,22 @@ def test_archived_executor_exclusion_through_check_status_and_guard(tmp_path, pr
     public_file = project / "README.md"
     public_file.write_text("# Fixture\n", encoding="utf-8")
 
-    healthy = archive_status == "done"
     check_code, check = _run_cli(registry, runtime, "check", "--scan-path", str(public_file), cwd=project)
     status_code, status = _run_cli(registry, runtime, "status", "--goal-id", GOAL_ID, cwd=project)
-    assert check_code == status_code == (0 if healthy else 1), check["error_diagnostics"]
-    expected = [] if healthy else ["todo_excludes_unregistered_agent"]
-    assert [row["code"] for row in check["error_diagnostics"]] == expected
+    assert check_code == status_code == 0, check["error_diagnostics"]
+    assert check["error_diagnostics"] == []
+    warning = f"{GOAL_ID}: canonical todo todo_history agent todo excludes an agent that is not registered for this goal"
+    assert (warning in check["warnings"]) == (archive_state != "archive" or status_name != "done")
+    assert (warning in status["contract"]["warnings"]) == (warning in check["warnings"])
     assert status["contract"].get("error_diagnostics", []) == check["error_diagnostics"]
 
     guard_code, guard = _run_cli(registry, runtime, "quota", "should-run", "--goal-id", GOAL_ID,
                                  "--agent-id", AGENT_ID, cwd=project)
-    assert guard_code == (0 if healthy else 1), guard
-    assert guard["status_health_ok"] is healthy
-    assert guard["normal_delivery_allowed"] is healthy
-    if healthy:
-        assert guard["should_run"]
-        assert guard["selected_todo"]["todo_id"] == TODO_ID
+    assert guard_code == 0, guard
+    assert guard["status_health_ok"] is True
+    assert guard["normal_delivery_allowed"] is True
+    assert guard["should_run"]
+    assert guard["selected_todo"]["todo_id"] == TODO_ID
     assert state.read_bytes() == original_state
     assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID) == original_authority
 

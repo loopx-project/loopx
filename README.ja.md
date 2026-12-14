@@ -308,8 +308,8 @@ Todo として計画して、ホストの有効化をガイドします。アク
 [Getting Started](docs/guides/getting-started.md) にあります。ホスト連携では、
 [Codex App のホストコマンドレジストリ契約](docs/reference/protocols/codex-app-host-command-registry-v0.md)、
 [Codex CLI のパッケージインストール手順](docs/product/runtimes/codex-cli/codex-cli-packaged-install.md)、
-[Claude Code アダプター](loopx/claude_goal_mode/README.md)、
-[KunlunCode のネイティブ Goal アダプター](loopx/kunluncode_goal_mode/README.md)、
+[Claude Code アダプター](loopx/hosts/claude_goal_mode/README.md)、
+[KunlunCode のネイティブ Goal アダプター](loopx/hosts/kunluncode_goal_mode/README.md)、
 [Kiro CLI の goal-mode アダプター](loopx/hosts/kiro_cli/README.md)、または
 [DeepSeek Harness のターンアダプター](loopx/hosts/dsh/README.md)を確認できます。
 
@@ -555,7 +555,7 @@ LoopX はアーキテクチャを明示的に保つことで、エージェン�
 | ゴールの状態とステータス | アクティブな状態、todo、claim、ゲート、エビデンス、実行履歴、最初の画面で注意すべき点を追跡します。 | `loopx status`、`loopx diagnose`、`loopx review-packet` |
 | クォータとインタラクションの契約 | ターンで納品するか、尋ねるか、待つか、自己修復するか、静かにしているかを決定します。 | `loopx quota should-run`、[クォータの割り当て](docs/quota-allocation.md) |
 | Agent ランタイムのブリッジ | Codex App、Codex CLI、Claude Code、汎用ワーカーを同じガードにそろえます。 | `loopx heartbeat-prompt`、`loopx codex-cli-bootstrap-message`、`loopx worker-bridge` |
-| オペレーター向け画面 | ブラウザーを状態の権威にすることなく、コンパクトなステータスを表示します。 | `loopx serve-status`、[ダッシュボード](apps/presentation/dashboard/README.md) |
+| オペレーター向け画面 | ブラウザーを状態の権威にすることなく、コンパクトなステータスを表示します。 | `loopx serve-status`、[ダッシュボード](deprecated/dashboard/README.md) |
 | セッションダッシュ | セッション、そのゴール、各ゴールのステータス/todo の進捗といったフリート全体の進捗を、結果の統計とともに追跡するライブの単一ページパネルを起動します。その場で自動更新されます。 | `loopx dash`、[セッションダッシュの設計](docs/product/surfaces/session-dash-panel-design.md) |
 | 外部への投影 | LoopX を権威として保ったまま、todo とゲートをコラボレーション画面に投影します。 | `loopx lark-kanban`、[Lark Kanban アダプター](docs/integrations/lark-kanban-control-plane-adapter.md) |
 | ドメインケイパビリティ | Issue 修正、コンテンツ運用、価値コネクターの計画、ML 実験のアドバイス、ベンチマークのエビデンス、Explore など、繰り返し可能な作業レーンをパッケージ化します。 | `loopx issue-fix`、`loopx content-ops`、`loopx value-connectors`、`loopx ml-experiment`、`loopx benchmark`、[Explore](loopx/capabilities/explore/README.md) |
@@ -698,7 +698,7 @@ Explore はサポートされているオプション機能で、デフォルト
 
 ### アプリと投影の使い方
 
-- ローカルの読み取り優先 UI：[ダッシュボードガイド](apps/presentation/dashboard/README.md)
+- ローカルの読み取り優先 UI：[ダッシュボードガイド](deprecated/dashboard/README.md)
 - 公開されている製品概要：[公開ホームページ](https://loopx-project.github.io/loopx/)
 - ドキュメントポータル：[ホスト版ドキュメント](https://loopx-project.github.io/loopx/docs/)
 - Feishu/Lark への投影：[Lark Kanban アダプター](docs/integrations/lark-kanban-control-plane-adapter.md)
@@ -794,7 +794,7 @@ LoopX には、3 つの進行中の戦略プログラムと、アーキテクチ
 - [Quota Allocation](docs/quota-allocation.md) と
   [Heartbeat Automation Prompt](docs/heartbeat-automation-prompt.md)：スケジューラーの
   実行可否、消費、スケジュールされた継続。
-- [ダッシュボード](apps/presentation/dashboard/README.md)と
+- [ダッシュボード](deprecated/dashboard/README.md)と
   [Status Data Contract](docs/status-data-contract.md)：オペレーター向けの状態
   と投影の契約。
 - [Release Readiness](docs/product/release-readiness.md)：インストール/更新の手順、

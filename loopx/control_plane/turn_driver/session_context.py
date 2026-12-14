@@ -12,6 +12,19 @@ from typing import Any
 from .codex_context import NativeContextPreparation, captured_file_context_directory, prepare_codex_context
 
 
+REMOTE_CONTEXT_RECOVERY_CLASSIFICATION = "remote_context_recovery_required"
+
+
+def requires_remote_context_recovery(candidate: Mapping[str, Any] | None) -> bool:
+    """Return True only for an explicit typed remote context-recovery wait/stop signal."""
+    if not isinstance(candidate, Mapping):
+        return False
+    return (
+        str(candidate.get("result_kind") or "").strip() in {"wait", "user_action_required"}
+        and str(candidate.get("classification") or "").strip() == REMOTE_CONTEXT_RECOVERY_CLASSIFICATION
+    )
+
+
 def prepare_session_file_context(
     payload: dict[str, Any], *, root: Path, host: str, session_scope: str,
     native_session: str, identity: Mapping[str, Any], surface: str, capture_id: str,
@@ -39,6 +52,7 @@ def managed_session_model_delivery(
     *, root: Path, host: str, native_session: str, session_id: str, identity: Mapping[str, Any],
     policy: Mapping[str, Any], capture_id: str, epoch: str,
     prune_root: Callable[[Path], None] | None = None,
+    remote_sandbox: bool = False,
 ) -> Callable[[str, Mapping[str, Any], str], str]:
     """Render warm Turns from quota's exact saved-file delta, with current controls inline."""
     from ..quota.error_codes import QuotaDecisionTransportError
@@ -46,12 +60,18 @@ def managed_session_model_delivery(
 
     def deliver(instructions: str, packet: Mapping[str, Any], full: str) -> str:
         detail = packet.get("detail_ref")
-        if (not private_capture_supported() or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off"
-                or not isinstance(detail, Mapping) or not detail.get("context_read")):
+        if (
+            not private_capture_supported()
+            or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off"
+            or not isinstance(detail, Mapping)
+            or (not remote_sandbox and not detail.get("context_read"))
+        ):
             return full
         # A new grant, prompt contract, session, or detected compaction starts cold.
         scope = json.dumps([session_id, native_session])
-        generation = sha256(json.dumps([epoch, policy, instructions], sort_keys=True).encode()).hexdigest()
+        generation = sha256(
+            json.dumps([epoch, policy, instructions, remote_sandbox], sort_keys=True).encode()
+        ).hexdigest()
         try:
             prepared, _ = prepare_session_file_context(
                 {"instructions": instructions, "request": dict(packet)}, root=root, host=host,
@@ -69,14 +89,28 @@ def managed_session_model_delivery(
                 "target": {"capture_id": delta["target"]["capture_id"], "context_digest": delta["target"]["context_digest"]},
                 "base": {"capture_id": delta["base"]["capture_id"], "context_digest": delta["base"]["context_digest"]},
                 "changes": delta["changes"],
-                "recovery": {"command": delta["recovery"]["command"]},
+                **({} if remote_sandbox else {"recovery": {"command": delta["recovery"]["command"]}}),
             }
-            warm = ("Continue governed Turn; unchanged fields match base. Current controls/deltas are in changes. "
+            if remote_sandbox:
+                warm_header = (
+                    "Continue governed Turn; unchanged fields match the prior in-session Turn. "
+                    "Current controls/deltas are in changes. "
+                    "The remote managed sandbox cannot access control-plane host files or local LoopX CLI readers; "
+                    "do not rely on host-local capture paths. If prior context was compacted or required evidence "
+                    "is missing, hold dependent work and return result_kind=\"wait\" with "
+                    f"classification=\"{REMOTE_CONTEXT_RECOVERY_CLASSIFICATION}\" so the control plane rotates "
+                    "continuity and re-sends the full validated context on the next Turn. "
+                    "Return the required result JSON.\n"
+                )
+            else:
+                warm_header = (
+                    "Continue governed Turn; unchanged fields match base. Current controls/deltas are in changes. "
                     "If compacted or missing facts, use recovery.command with --select /instructions, "
                     "--select /request/task_context or --select /request/detail_ref as needed. "
                     "Use detail_ref.context_read for required offloaded sources from this Turn. "
                     "Return the required result JSON.\n"
-                    + json.dumps(wire, ensure_ascii=False, separators=(",", ":")))
+                )
+            warm = warm_header + json.dumps(wire, ensure_ascii=False, separators=(",", ":"))
             return warm if len(warm.encode()) < len(full.encode()) else full
         except (OSError, ValueError, KeyError, QuotaDecisionTransportError):
             return full

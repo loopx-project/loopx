@@ -18,6 +18,11 @@ def register_lark_bridge_command(subparsers, add_format) -> None:
     parser.add_argument("--app-ref", help="Explicit Lark App/profile from list; no default identity.")
     parser.add_argument("--project-ref", help="Authorized workspace reference from list.")
     parser.add_argument("--executor", default="codex")
+    parser.add_argument("--executor-model", help="Optional model id for project Chat bindings.")
+    parser.add_argument(
+        "--executor-reasoning-effort",
+        help="Optional reasoning effort for project Chat bindings.",
+    )
     parser.add_argument("--project-grant", choices=("workspace_read", "workspace_write"), default="workspace_read")
     parser.add_argument("--binding-id", help="Exact connection from status.")
     parser.add_argument("--revision", type=int, help="Current settings revision required for disconnect.")
@@ -50,7 +55,10 @@ def run(args: argparse.Namespace) -> dict:
                 raise ValueError("connect requires --app-ref and --project-ref from lark-bridge list")
             body = {"app_ref": args.app_ref, "project_ref": args.project_ref,
                     "executor_endpoint_id": args.executor, "context_kind": "project",
-                    "project_grant": args.project_grant}
+                    "project_grant": args.project_grant,
+                    **({"executor_model": args.executor_model} if args.executor_model else {}),
+                    **({"executor_reasoning_effort": args.executor_reasoning_effort}
+                       if args.executor_reasoning_effort else {})}
             method = "POST"
         else:
             if not args.binding_id or args.revision is None:
@@ -72,7 +80,10 @@ def run(args: argparse.Namespace) -> dict:
                     row.get("app_ref") == args.app_ref and row.get("project_ref") == args.project_ref
                     and row.get("executor_endpoint_id") == args.executor
                     and row.get("context_kind") == "project" and row.get("audience") == "owner"
-                    and row.get("grant") == args.project_grant for row in after["connections"]
+                    and row.get("grant") == args.project_grant
+                    and row.get("executor_model") == (args.executor_model or None)
+                    and row.get("executor_reasoning_effort") == (args.executor_reasoning_effort or None)
+                    for row in after["connections"]
                 )
             else:
                 confirmed = not any(row.get("binding_id") == args.binding_id for row in after["connections"])

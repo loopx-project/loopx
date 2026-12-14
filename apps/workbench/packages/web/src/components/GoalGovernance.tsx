@@ -1,3 +1,4 @@
+import { GoalAutomationCadence, type CadenceContext } from './GoalAutomationCadence';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import {
@@ -1171,6 +1172,8 @@ function AmendmentGovernancePanel({
  * Mounts lazily only when its GoalDetailSection disclosure is opened.
  */
 export function GoalGovernance({
+  cadenceContext,
+  machineAvailable = true,
   token,
   goalId,
   readOnly = false,
@@ -1180,9 +1183,12 @@ export function GoalGovernance({
   goalId: string;
   readOnly?: boolean;
   onChanged?: () => void;
+  cadenceContext?: CadenceContext;
+  machineAvailable?: boolean;
 }) {
   return (
     <div className="goal-governance" data-goal-governance={goalId}>
+      <GoalAutomationCadence token={token} goalId={goalId} {...cadenceContext} machineAvailable={machineAvailable} />
       <ObjectiveGovernancePanel token={token} goalId={goalId} readOnly={readOnly} onChanged={onChanged} />
       <DirectionGovernancePanel token={token} goalId={goalId} readOnly={readOnly} onChanged={onChanged} />
       <AmendmentGovernancePanel token={token} goalId={goalId} readOnly={readOnly} onChanged={onChanged} />

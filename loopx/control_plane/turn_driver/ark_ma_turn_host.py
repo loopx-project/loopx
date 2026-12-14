@@ -10,7 +10,7 @@ remote host owns stateful session execution and emits structured NDJSON events.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -20,7 +20,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
-from typing import Any, Protocol
+from typing import Any
 import uuid
 
 from ...hosts.capabilities import NativeSessionFile
@@ -42,9 +42,34 @@ from .host_candidate import (
     render_prompt,
 )
 from .host_failure import BuiltInHostError, bind_recovery_native_session
+from .ark_ma_http_transport import (
+    ArkMaClient,
+    ArkMaClientError,
+    ArkMaHttpClient,
+    DEFAULT_ARK_MA_BETA_HEADER,
+    DEFAULT_ARK_MA_DEFAULT_API_KEY_ENV,
+    DEFAULT_ARK_MA_MODEL_AUTH_HEADER,
+    extract_created_session_id as _extract_created_session_id,
+)
 
 ARK_MA_HOST_KIND = "ark-managed-agent"
+ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION = (
+    "The remote managed sandbox cannot access control-plane host files or local LoopX CLI binaries; "
+    "rely on the validated inline task_context supplied in this prompt for the admitted Turn and do not "
+    "block solely because host-local capture paths are unreachable. "
+)
 DEFAULT_ARK_MA_CLI_ENV = "LOOPX_ARK_MA_CLI"
+DEFAULT_ARK_MA_AGENT_ID_ENV = "LOOPX_ARK_MA_AGENT_ID"
+DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV = "LOOPX_ARK_MA_ENVIRONMENT_ID"
+DEFAULT_ARK_MA_BASE_URL_ENV = "LOOPX_ARK_MA_BASE_URL"
+DEFAULT_ARK_MA_API_KEY_ENV_VAR = "LOOPX_ARK_MA_API_KEY_ENV"
+DEFAULT_ARK_MA_BETA_HEADER_ENV = "LOOPX_ARK_MA_BETA_HEADER"
+DEFAULT_ARK_MA_MODEL_AUTH_HEADER_ENV = "LOOPX_ARK_MA_MODEL_AUTH_HEADER"
+DEFAULT_ARK_MA_MODEL_AUTH_ENV_VAR = "LOOPX_ARK_MA_MODEL_AUTH_ENV"
+DEFAULT_ARK_MA_MODEL_AUTH_PREFIX_ENV = "LOOPX_ARK_MA_MODEL_AUTH_PREFIX"
+DEFAULT_ARK_MA_ENV_VAR = "LOOPX_ARK_MA_ENV"
+DEFAULT_ARK_MA_PROFILE_VAR = "LOOPX_ARK_MA_PROFILE"
+DEFAULT_ARK_MA_VAULT_IDS_VAR = "LOOPX_ARK_MA_VAULT_IDS"
 _SAFE_ENV_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 _COMPACTION_EVENT_TYPES = frozenset({
     "session.context_compaction",
@@ -52,37 +77,6 @@ _COMPACTION_EVENT_TYPES = frozenset({
     "contextCompaction",
     "session.compacted",
 })
-
-
-class ArkMaClientError(RuntimeError):
-    """Typed transport or API failure from the Ark Managed Agent client."""
-
-    def __init__(self, message: str, *, failure_kind: str = "contract_rejected") -> None:
-        super().__init__(message)
-        self.failure_kind = failure_kind
-
-
-class ArkMaClient(Protocol):
-    """Minimal transport seam for creating MA sessions and streaming Turn events."""
-
-    def create_session(
-        self,
-        *,
-        agent_id: str,
-        environment_id: str | None = None,
-        title: str,
-        vault_ids: Sequence[str] = (),
-        timeout_seconds: float | None = None,
-    ) -> dict[str, Any]: ...
-
-    def send_turn_events(
-        self,
-        *,
-        session_id: str,
-        text: str,
-        session_thread_id: str | None = None,
-        timeout_seconds: float | None = None,
-    ) -> list[dict[str, Any]]: ...
 
 
 @dataclass(frozen=True)
@@ -104,6 +98,46 @@ class ArkMaSubprocessClient:
             argv.extend(["--base-url", self.base_url])
         return argv
 
+    def _run_subprocess(
+        self,
+        argv: list[str],
+        *,
+        timeout_seconds: float,
+        launch_guard: Callable[[], AbstractContextManager[None]] | None,
+        operation: str,
+    ) -> tuple[int, bytes, bytes]:
+        try:
+            with (launch_guard() if launch_guard is not None else nullcontext()):
+                proc = subprocess.Popen(
+                    argv,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+        except OSError as exc:
+            raise ArkMaClientError(
+                f"managed-agent CLI {operation} failed: {exc}",
+                failure_kind="contract_rejected",
+            ) from exc
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+            raise ArkMaClientError(
+                f"managed-agent CLI {operation} timed out: {exc}",
+                failure_kind="executor_timeout",
+            ) from exc
+        return int(proc.returncode or 0), stdout or b"", stderr or b""
+
     def create_session(
         self,
         *,
@@ -112,6 +146,7 @@ class ArkMaSubprocessClient:
         title: str,
         vault_ids: Sequence[str] = (),
         timeout_seconds: float | None = None,
+        launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> dict[str, Any]:
         argv = [
             *self._base_argv(),
@@ -130,18 +165,26 @@ class ArkMaSubprocessClient:
                 "managed-agent CLI session create exceeded timeout_seconds",
                 failure_kind="executor_timeout",
             )
+        returncode, stdout, stderr = self._run_subprocess(
+            argv,
+            timeout_seconds=proc_timeout,
+            launch_guard=launch_guard,
+            operation="session create",
+        )
+        stderr_text = (stderr or b"").decode("utf-8", errors="replace")
+        if returncode != 0:
+            stdout_diag = (stdout or b"").decode("utf-8", errors="replace")
+            detail = (stderr_text or stdout_diag).strip()[:400]
+            raise ArkMaClientError(f"managed-agent CLI session create returned {returncode}: {detail}")
         try:
-            proc = subprocess.run(argv, text=True, capture_output=True, timeout=proc_timeout, check=False)
-        except (OSError, subprocess.TimeoutExpired) as exc:
+            stdout_text = (stdout or b"").decode("utf-8")
+        except UnicodeDecodeError as exc:
             raise ArkMaClientError(
-                f"managed-agent CLI session create failed: {exc}",
-                failure_kind="executor_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "contract_rejected",
+                f"managed-agent CLI session create returned non-UTF-8 stdout: {exc}",
+                failure_kind="contract_rejected",
             ) from exc
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()[:400]
-            raise ArkMaClientError(f"managed-agent CLI session create returned {proc.returncode}: {detail}")
         try:
-            payload = json.loads(proc.stdout)
+            payload = json.loads(stdout_text)
         except ValueError as exc:
             raise ArkMaClientError(f"managed-agent CLI session create returned invalid JSON: {exc}") from exc
         if not isinstance(payload, dict):
@@ -155,6 +198,7 @@ class ArkMaSubprocessClient:
         text: str,
         session_thread_id: str | None = None,
         timeout_seconds: float | None = None,
+        launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> list[dict[str, Any]]:
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise ArkMaClientError(
@@ -173,26 +217,26 @@ class ArkMaSubprocessClient:
         ]
         if session_thread_id:
             argv.extend(["--session-thread-id", session_thread_id])
+        returncode, stdout, stderr = self._run_subprocess(
+            argv,
+            timeout_seconds=proc_timeout,
+            launch_guard=launch_guard,
+            operation="session events send",
+        )
+        stderr_text = (stderr or b"").decode("utf-8", errors="replace")
+        if returncode != 0:
+            stdout_diag = (stdout or b"").decode("utf-8", errors="replace")
+            detail = (stderr_text or stdout_diag).strip()[:400]
+            raise ArkMaClientError(f"managed-agent CLI session events send returned {returncode}: {detail}")
         try:
-            proc = subprocess.run(
-                argv,
-                text=True,
-                capture_output=True,
-                timeout=proc_timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
+            stdout_text = (stdout or b"").decode("utf-8")
+        except UnicodeDecodeError as exc:
             raise ArkMaClientError(
-                f"managed-agent CLI session events send timed out: {exc}",
-                failure_kind="executor_timeout",
+                f"managed-agent CLI session events send returned non-UTF-8 stdout: {exc}",
+                failure_kind="contract_rejected",
             ) from exc
-        except OSError as exc:
-            raise ArkMaClientError(f"managed-agent CLI session events send failed: {exc}") from exc
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()[:400]
-            raise ArkMaClientError(f"managed-agent CLI session events send returned {proc.returncode}: {detail}")
         events: list[dict[str, Any]] = []
-        for raw_line in proc.stdout.splitlines():
+        for raw_line in stdout_text.splitlines():
             line = raw_line.strip()
             if not line:
                 continue
@@ -203,6 +247,54 @@ class ArkMaSubprocessClient:
             if isinstance(parsed, dict):
                 events.append(parsed)
         return events
+
+
+def resolve_ark_ma_client_from_env(
+    *,
+    cli_executable: str | None = None,
+    env: str | None = None,
+    profile: str | None = None,
+    base_url: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> ArkMaClient | None:
+    """Build the configured Ark MA transport client (HTTP BYOK or CLI subprocess).
+
+    Prefers direct HTTP when ``base_url`` (or ``LOOPX_ARK_MA_BASE_URL``) and its
+    platform API key env var are present and either no CLI executable is set or
+    request-level BYOK model headers (``LOOPX_ARK_MA_MODEL_AUTH_ENV``) are used.
+    """
+    source = environ if environ is not None else os.environ
+    resolved_base_url = (base_url or source.get(DEFAULT_ARK_MA_BASE_URL_ENV) or "").strip()
+    api_key_env = (source.get(DEFAULT_ARK_MA_API_KEY_ENV_VAR) or DEFAULT_ARK_MA_DEFAULT_API_KEY_ENV).strip()
+    api_key_present = bool(source.get(api_key_env, "").strip())
+    model_auth_env = (source.get(DEFAULT_ARK_MA_MODEL_AUTH_ENV_VAR) or "").strip() or None
+    model_auth_header = (source.get(DEFAULT_ARK_MA_MODEL_AUTH_HEADER_ENV) or DEFAULT_ARK_MA_MODEL_AUTH_HEADER).strip()
+    model_auth_prefix = source.get(DEFAULT_ARK_MA_MODEL_AUTH_PREFIX_ENV)
+    if model_auth_prefix is None:
+        model_auth_prefix = "Bearer "
+    beta_header = source.get(DEFAULT_ARK_MA_BETA_HEADER_ENV)
+    if beta_header is None:
+        beta_header = DEFAULT_ARK_MA_BETA_HEADER
+    resolved_cli = (cli_executable or source.get(DEFAULT_ARK_MA_CLI_ENV) or "").strip()
+    prefer_http = bool(resolved_base_url and api_key_present and (not resolved_cli or model_auth_env))
+    if prefer_http:
+        return ArkMaHttpClient(
+            base_url=resolved_base_url,
+            api_key_env=api_key_env,
+            beta_header=beta_header,
+            model_auth_header=model_auth_header,
+            model_auth_env=model_auth_env,
+            model_auth_prefix=model_auth_prefix,
+            environ=source,
+        )
+    if resolved_cli:
+        return ArkMaSubprocessClient(
+            cli_executable=resolved_cli,
+            env=_normalize_optional_env(env or source.get(DEFAULT_ARK_MA_ENV_VAR)),
+            profile=(profile or source.get(DEFAULT_ARK_MA_PROFILE_VAR) or "").strip() or None,
+            base_url=resolved_base_url or None,
+        )
+    return None
 
 
 @dataclass(frozen=True)
@@ -390,16 +482,6 @@ def ark_ma_turn_session_binding(
     )
 
 
-def _extract_created_session_id(payload: Mapping[str, Any]) -> str:
-    for container in (payload, payload.get("Result"), payload.get("result"), payload.get("data")):
-        if isinstance(container, Mapping):
-            for key in ("Id", "id", "session_id", "SessionId"):
-                val = container.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
-    raise BuiltInHostError("Ark Managed Agent CreateSession response missing session id", failure_kind="contract_rejected")
-
-
 def _epoch_state_path(runtime_root: Path, session_id: str) -> Path:
     digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
     return runtime_root / "context-delivery" / "ark-ma-epochs" / f"{digest}.json"
@@ -464,7 +546,7 @@ def run_ark_ma_turn_host(
             )
         return remaining
 
-    authority = extract_turn_authority(request)
+    authority = extract_turn_authority(request, allow_local_capture_reader=False)
     lineage = turn_host_lineage(request)
     plan = request.get("session") or {}
     context_policy = plan.get("context_policy") or {}
@@ -514,17 +596,18 @@ def run_ark_ma_turn_host(
     if client is not None:
         ma_client: ArkMaClient = client
     else:
-        resolved_cli = (cli_executable or os.environ.get(DEFAULT_ARK_MA_CLI_ENV) or "").strip()
-        if not resolved_cli:
-            raise ValueError(
-                f"--ark-ma-cli (or {DEFAULT_ARK_MA_CLI_ENV}) is required when --host ark-managed-agent is selected"
-            )
-        ma_client = ArkMaSubprocessClient(
-            cli_executable=resolved_cli,
+        resolved_client = resolve_ark_ma_client_from_env(
+            cli_executable=cli_executable,
             env=clean_env,
             profile=profile,
             base_url=base_url,
         )
+        if resolved_client is None:
+            raise ValueError(
+                f"--ark-ma-cli (or {DEFAULT_ARK_MA_CLI_ENV}) or {DEFAULT_ARK_MA_BASE_URL_ENV}+{DEFAULT_ARK_MA_DEFAULT_API_KEY_ENV} "
+                "is required when --host ark-managed-agent is selected"
+            )
+        ma_client = resolved_client
 
     if goal_admission is not None:
         goal_admission.require_running(operation="ark_ma_turn_open")
@@ -540,16 +623,22 @@ def run_ark_ma_turn_host(
         title = f"loopx-{lineage.get('goal_id')}-{lineage.get('agent_id')}"
         create_timeout = remaining_timeout()
         try:
-            with launch_ctx():
-                create_kwargs: dict[str, Any] = {
-                    "agent_id": clean_agent_id,
-                    "environment_id": clean_environment_id,
-                    "title": title[:120],
-                    "vault_ids": normalized_vaults,
-                }
-                if create_timeout is not None:
-                    create_kwargs["timeout_seconds"] = create_timeout
-                created = ma_client.create_session(**create_kwargs)
+            create_kwargs: dict[str, Any] = {
+                "agent_id": clean_agent_id,
+                "environment_id": clean_environment_id,
+                "title": title[:120],
+                "vault_ids": normalized_vaults,
+            }
+            if create_timeout is not None:
+                create_kwargs["timeout_seconds"] = create_timeout
+            if isinstance(ma_client, (ArkMaHttpClient, ArkMaSubprocessClient)):
+                created = ma_client.create_session(
+                    **create_kwargs,
+                    launch_guard=launch_ctx if goal_admission is not None else None,
+                )
+            else:
+                with launch_ctx():
+                    created = ma_client.create_session(**create_kwargs)
         except FirstPartyHostRuntimeRejected:
             raise
         except ArkMaClientError as exc:
@@ -596,16 +685,31 @@ def run_ark_ma_turn_host(
             policy=profile_payload,
             capture_id=str(request["turn_key"]),
             epoch=epoch,
+            remote_sandbox=True,
         )
-    prompt_text = render_prompt(authority, deliver_model_input=deliver_model_input)
+
+    prompt_text = render_prompt(
+        authority,
+        deliver_model_input=deliver_model_input,
+        inline_provenance_note=True,
+        detail_read_instruction=ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION,
+    )
 
     send_timeout = remaining_timeout(active_session_id=session_id)
     try:
-        events = ma_client.send_turn_events(
-            session_id=session_id,
-            text=prompt_text,
-            timeout_seconds=send_timeout,
-        )
+        if isinstance(ma_client, (ArkMaHttpClient, ArkMaSubprocessClient)):
+            events = ma_client.send_turn_events(
+                session_id=session_id,
+                text=prompt_text,
+                timeout_seconds=send_timeout,
+                launch_guard=launch_ctx if goal_admission is not None else None,
+            )
+        else:
+            events = ma_client.send_turn_events(
+                session_id=session_id,
+                text=prompt_text,
+                timeout_seconds=send_timeout,
+            )
     except FirstPartyHostRuntimeRejected:
         raise
     except ArkMaClientError as exc:
@@ -633,6 +737,11 @@ def run_ark_ma_turn_host(
         )
 
     parsed = parse_model_json(summary.assistant_text)
+    if parsed is not None:
+        from .session_context import requires_remote_context_recovery
+
+        if requires_remote_context_recovery(parsed):
+            _rotate_session_epoch(runtime_root, session_id)
     return build_host_result(
         request,
         parsed,
