@@ -6,8 +6,7 @@
 
 **1 つのゴールから始めましょう。長時間にわたるエージェントの作業を検証可能に保ちます。**
 
-すでに使っている Agent に、やってほしいことを伝えるだけです。LoopX はゴール、
-進捗、意思決定、検証可能な結果を保持するため、セッションをまたいで作業を続けられます。<br>
+今の Agent セッションで作業を続けることも、LoopX に実行を任せることもできます。**[Workbench](apps/workbench/README.md)** で会話を追い、承認を行い、ゴールの達成を裏付ける証拠を確認できます。<br>
 <sub>Codex、Claude Code、DeepSeek Harness などのランタイムにまたがる 24 時間 365 日常駐エージェントのための、オープンでハーネス非依存のコントロールプレーンです。ローカルの SQLite ワークフローからマルチエージェントチームまでスケールします。</sub>
 
 [![Release](https://img.shields.io/github/v/release/loopx-project/loopx?color=brightgreen)](https://github.com/loopx-project/loopx/releases/latest) [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![TypeScript core](https://img.shields.io/badge/core-TypeScript-3178C6?logo=typescript&logoColor=white)](docs/architecture/rfcs/typescript-control-plane-migration-v0.md) [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
@@ -33,8 +32,18 @@ python3 -m pip install --upgrade loopx && loopx workflow-skills --install
 
 [インストールオプションとアップグレード](docs/guides/installing-loopx.md)
 
-**2. Agent に望む成果を伝えます。** Agent ホストを再起動してプロジェクトを開き、
-自然言語のゴールを 1 つ送ります：
+**2. セッションを誰が動かすか選びます。** [Workbench](docs/guides/getting-started.md#open-workbench) はデスクトップ版の既定の画面です。既存の Agent や CLI からも作業できます。
+
+| やりたいこと | 実行方式 |
+| --- | --- |
+| 今のセッションと文脈を引き継ぐ | **接続型 Attached · LoopX Quota**。ホストが実行を続け、プラグインやハートビートが毎回 `loopx quota should-run` で実行可否を確認します。[既存のセッションを接続する](docs/integrations/attached-agent-session-broker.md) |
+| 起動と監督を LoopX に任せる | **管理型 Managed · LoopX Turn**。LoopX が設定済みのランタイムを起動し、結果を検証して記録します。[1 ターン試す](docs/product/runtimes/codex-cli/loopx-turn-codex-cli-quickstart.md) |
+
+どちらもゴール、Todo、クォータのルール、証拠を共有します。Workbench を開いても、セッションの管理主体は変わりません。Core に明示的に紐付けたローカルの Codex App または Antigravity セッションが待機中なら、セッションメニューから [LoopX に実行を引き継ぐ](apps/workbench/docs/install-agent.md#将已挂接的-agent-交给-loopx-托管)ことができます。
+
+macOS または Linux で pip を使った場合は、[Workbench を別途インストール](apps/workbench/docs/install-agent.md#用-loopx-cli-管理-workbench)し、`loopx workbench start --with-core` でゴールを開きます。
+
+**今の Agent で試す場合**は、ホストを再起動してプロジェクトを開き、自然言語でゴールを 1 つ伝えます。
 
 ```text
 $loopx speed up this project's slowest workflow; compare approaches and verify the gains
@@ -222,11 +231,7 @@ Manager のグループ会話では、LoopX はメッセージの可視性とタ
 扱います。バイリンガルの [Lark Manager のコンテキストと権限の
 契約](docs/reference/protocols/lark-manager-context-authority-v0.md)をご覧ください。
 
-```bash
-loopx dashboard
-```
-
-`loopx dashboard` がサポートされているブラウザー/PWA の起動方法です。ネイティブのデスクトップ版
+従来のブラウザー/PWA 画面には `loopx dashboard` を使います。ネイティブのデスクトップ版
 プレビューを[現在のリリース](https://github.com/loopx-project/loopx/releases/latest)からダウンロードすることもできます。
 これらは同じループバックサービスとゴールの状態を再利用します。Apple Silicon の macOS では、
 シェルと同梱のランタイムを組み合わせる署名付きのアプリ更新に加え、修復と
