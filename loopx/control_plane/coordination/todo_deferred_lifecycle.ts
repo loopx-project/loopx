@@ -38,7 +38,8 @@ export function deferredReopenRejection(input: {
   lease_idempotency_key: string | null; lease_expected_version: number | null;
   now: Date;
 }): {code: string; reason: string} | null {
-  if (input.actor_agent_id === null || !input.registered_agents.includes(input.actor_agent_id)) {
+  const unscopedZeroAgent = input.registered_agents.length === 0 && input.actor_agent_id === null;
+  if (!unscopedZeroAgent && (input.actor_agent_id === null || !input.registered_agents.includes(input.actor_agent_id))) {
     return {code: "actor_not_registered", reason: "Deferred resume requires a registered actor"};
   }
   if (input.lease_idempotency_key !== null || input.lease_expected_version !== null) {
@@ -50,6 +51,10 @@ export function deferredReopenRejection(input: {
   if (leaseIsActive(lease, input.now)) {
     return {code: "deferred_resume_active_lease",
       reason: "Release the active execution lease before resuming deferred work"};
+  }
+  if (unscopedZeroAgent) {
+    return {code: "actor_not_registered",
+      reason: "Deferred resume with retained lease history requires a registered actor"};
   }
   return null;
 }

@@ -451,6 +451,32 @@ function ownerEligible(request: FenceRequest, owner: string | null): boolean {
   return request.todo.status === "open" && ownerIdentityEligible(request, owner);
 }
 
+/** Strictly identifies an unscoped zero-agent hard-lease Todo with no peer set
+ * capable of acquiring a lease and no retained execution lineage. */
+export function isUnscopedZeroAgentUnleasedTodo(input: {
+  readonly registered_agents: readonly string[];
+  readonly actor_agent_id: string | null;
+  readonly todo: {
+    readonly claimed_by?: unknown;
+    readonly bound_agent?: unknown;
+    readonly blocks_agent?: unknown;
+    readonly excluded_agents?: unknown;
+  };
+  readonly has_lease: boolean;
+  readonly has_explicit_fence: boolean;
+}): boolean {
+  return (
+    input.registered_agents.length === 0 &&
+    input.actor_agent_id === null &&
+    !input.has_lease &&
+    !input.has_explicit_fence &&
+    input.todo.claimed_by == null &&
+    input.todo.bound_agent == null &&
+    input.todo.blocks_agent == null &&
+    (!Array.isArray(input.todo.excluded_agents) || input.todo.excluded_agents.length === 0)
+  );
+}
+
 function terminalFence(
   request: FenceRequest,
   authorityMode: string | null,
@@ -495,6 +521,25 @@ function terminalFence(
       authority_mode: authorityMode, lease_fence: "not_required",
       next_lease: lease?.present && lease.status !== "released"
         ? {...lease, active: false, status: "released"} : null,
+    });
+  }
+  // A freshly bootstrapped Goal with zero registered agents has no peer
+  // identity capable of acquiring or holding a task lease. When handoff_mode
+  // defaults to hard_lease, genuinely unowned, unleased actorless lifecycle
+  // edits proceed through the provider CAS without fabricating a lease. Never
+  // bypass a registered agent set, a retained lease, or an explicit fence.
+  if (request.handoff_mode === "hard_lease" && !delegated &&
+      isUnscopedZeroAgentUnleasedTodo({
+        registered_agents: request.registered_agents,
+        actor_agent_id: request.actor_agent_id,
+        todo: request.todo,
+        has_lease: lease !== null && lease.present,
+        has_explicit_fence: explicitFence,
+      })) {
+    return result("apply", "terminal_fence_not_required", {
+      authority_mode: authorityMode,
+      lease_fence: "not_required",
+      next_lease: null,
     });
   }
   // Deferred work cannot acquire a lease. Superseding a retired wait is a
