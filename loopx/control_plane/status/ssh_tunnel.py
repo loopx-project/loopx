@@ -28,6 +28,18 @@ _MAX_ERROR_DETAIL_CHARS = 240
 # Fixed remote bootstrap: resolve the loopx binary and start a loopback
 # status server. Only the (already validated) SSH alias is interpolated as an
 # ssh argv; this script is never built from user text.
+_REMOTE_STATUS_PROBE = (
+    "if command -v curl >/dev/null 2>&1; then "
+    "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8766/status.json; "
+    "elif command -v python3 >/dev/null 2>&1; then "
+    "python3 -c \"import urllib.request; "
+    "r = urllib.request.urlopen('http://127.0.0.1:8766/status.json', timeout=3); "
+    "print(r.status)\" 2>/dev/null; "
+    "else "
+    "echo 'remote status probe requires curl or python3' >&2; exit 127; "
+    "fi"
+)
+
 _REMOTE_BOOTSTRAP = (
     "bin=\"$HOME/.local/bin/loopx\"; "
     "[ -x \"$bin\" ] || bin=\"$(command -v loopx || true)\"; "
@@ -119,7 +131,7 @@ def _remote_status_ok(alias: str, *, timeout: float = 5.0) -> bool:
                 "-o",
                 "ConnectTimeout=3",
                 alias,
-                "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8766/status.json",
+                _REMOTE_STATUS_PROBE,
             ],
             capture_output=True,
             text=True, encoding="utf-8", errors="replace",
@@ -127,6 +139,12 @@ def _remote_status_ok(alias: str, *, timeout: float = 5.0) -> bool:
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
+    if result.returncode == 127:
+        detail = _summarize_stderr(result.stderr) or "neither curl nor python3 is available"
+        raise SshTunnelError(
+            f"Unable to probe remote LoopX status server on '{alias}': {detail}.",
+            status_code=502,
+        )
     return result.returncode == 0 and result.stdout.strip().endswith("200")
 
 

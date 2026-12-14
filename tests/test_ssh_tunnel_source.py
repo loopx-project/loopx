@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
+import threading
 from unittest import mock
 from types import SimpleNamespace
 
@@ -168,6 +171,132 @@ def test_ensure_ssh_source_waits_for_delayed_remote_readiness_before_single_forw
     forward_index = next(i for i, call in enumerate(calls) if "-L" in call)
     last_curl_index = max(i for i, call in enumerate(calls) if "curl " in call[-1])
     assert forward_index > last_curl_index
+
+
+def test_ensure_ssh_source_probes_healthy_remote_with_and_without_curl(
+    tmp_path: Path,
+) -> None:
+    class _HealthyStatusHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _HealthyStatusHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    python_only_bin = tmp_path / "python-only-bin"
+    python_only_bin.mkdir()
+    (python_only_bin / "python3").symlink_to(sys.executable)
+
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+
+    real_run = subprocess.run
+    curl_path = shutil.which("curl")
+
+    def run_case(remote_path: str) -> tuple[dict[str, object], list[list[str]]]:
+        calls: list[list[str]] = []
+        loopback_probes = 0
+
+        def fake_loopback(local_port: int, **kwargs: object) -> bool:
+            nonlocal loopback_probes
+            loopback_probes += 1
+            return loopback_probes >= 2
+
+        def fake_ssh(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(list(args))
+            if "-L" in args:
+                return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+            remote_cmd = args[-1].replace(":8766/", f":{port}/")
+            return real_run(
+                ["/bin/sh", "-c", remote_cmd],
+                env={"PATH": remote_path},
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+
+        with mock.patch(
+            "loopx.control_plane.status.ssh_tunnel.configured_ssh_host_aliases",
+            return_value=["ark-devbox"],
+        ), mock.patch(
+            "loopx.control_plane.status.ssh_tunnel._loopback_status_ok", fake_loopback
+        ), mock.patch(
+            "loopx.control_plane.status.ssh_tunnel.subprocess.run", side_effect=fake_ssh
+        ):
+            result = ensure_ssh_source("ark-devbox", 8877, wait_seconds=0.1)
+        return result, calls
+
+    try:
+        # 1. With curl available (if present on test host): single forward, no bootstrap.
+        if curl_path:
+            curl_bin = tmp_path / "curl-bin"
+            curl_bin.mkdir()
+            (curl_bin / "curl").symlink_to(curl_path)
+            curl_result, curl_calls = run_case(str(curl_bin))
+            assert curl_result == {
+                "ok": True,
+                "status_url": "http://127.0.0.1:8877/status.json",
+                "tunnel_required": True,
+                "remote_started": False,
+            }
+            assert sum(1 for c in curl_calls if "-L" in c) == 1
+            assert not any("nohup " in c[-1] for c in curl_calls)
+
+        # 2. Without curl, with python3 fallback: single forward, no duplicate startup.
+        py_result, py_calls = run_case(str(python_only_bin))
+        assert py_result == {
+            "ok": True,
+            "status_url": "http://127.0.0.1:8877/status.json",
+            "tunnel_required": True,
+            "remote_started": False,
+        }
+        assert sum(1 for c in py_calls if "-L" in c) == 1
+        assert not any("nohup " in c[-1] for c in py_calls)
+
+        # 3. Without either curl or python3: fails clearly with 502, zero startup, zero forward.
+        missing_calls: list[list[str]] = []
+
+        def fake_missing_ssh(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            missing_calls.append(list(args))
+            remote_cmd = args[-1].replace(":8766/", f":{port}/")
+            return real_run(
+                ["/bin/sh", "-c", remote_cmd],
+                env={"PATH": str(empty_bin)},
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+
+        with mock.patch(
+            "loopx.control_plane.status.ssh_tunnel.configured_ssh_host_aliases",
+            return_value=["ark-devbox"],
+        ), mock.patch(
+            "loopx.control_plane.status.ssh_tunnel._loopback_status_ok", return_value=False
+        ), mock.patch(
+            "loopx.control_plane.status.ssh_tunnel.subprocess.run", side_effect=fake_missing_ssh
+        ):
+            with pytest.raises(SshTunnelError, match="curl or python3") as exc_info:
+                ensure_ssh_source("ark-devbox", 8877, wait_seconds=0.05)
+
+        assert exc_info.value.status_code == 502
+        assert not any("nohup " in c[-1] for c in missing_calls)
+        assert not any("-L" in c for c in missing_calls)
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
 
 
 def test_ensure_ssh_source_does_not_open_tunnel_when_remote_loopx_is_missing() -> None:
