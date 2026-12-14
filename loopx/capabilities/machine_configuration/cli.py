@@ -24,6 +24,8 @@ from .store import (
 
 
 def _load_json_object(path_text: str) -> dict[str, Any]:
+    if not path_text.strip():
+        raise ValueError("--config-json must not be blank")
     if path_text == "-":
         payload = json.loads(sys.stdin.read())
     else:
@@ -31,6 +33,25 @@ def _load_json_object(path_text: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError(f"{path_text} must contain a JSON object")
     return payload
+
+
+def _resolve_machine_runtime_root(
+    registry_path: Path, runtime_root_arg: str | None
+) -> Path:
+    if runtime_root_arg is not None:
+        override = runtime_root_arg.strip()
+        if not override:
+            raise ValueError("--runtime-root must not be blank")
+        return resolve_runtime_root(
+            {},
+            override,
+            registry_path=registry_path,
+        )
+    return resolve_runtime_root(
+        load_registry(registry_path),
+        None,
+        registry_path=registry_path,
+    )
 
 
 def _render(payload: dict[str, object]) -> str:
@@ -222,110 +243,111 @@ def handle_machine_configuration_command(
     if args.command != "machine-config":
         return None
     registry = build_builtin_machine_configuration_registry()
-    runtime_root = resolve_runtime_root(
-        load_registry(registry_path),
-        runtime_root_arg,
-        registry_path=registry_path,
-    )
     try:
-        if args.machine_config_command == "credential":
-            from ...control_plane.operator_provider import (
-                clear_operator_provider,
-                operator_provider_projection,
-                write_operator_provider,
-            )
-
-            if args.machine_credential_command == "status":
-                payload = {
-                    "ok": True,
-                    **operator_provider_projection(runtime_root),
-                }
-            elif args.machine_credential_command == "clear":
-                payload = {
-                    "ok": True,
-                    "action": "cleared",
-                    **clear_operator_provider(runtime_root),
-                }
-            else:
-                configuration = (
-                    _load_json_object(args.config_json)
-                    if args.config_json
-                    else {}
-                )
-                payload = {
-                    "ok": True,
-                    "action": "stored",
-                    **write_operator_provider(
-                        runtime_root=runtime_root,
-                        api_key=configuration.get("provider_key"),
-                        base_url=configuration.get("base_url"),
-                        clear_api_key=bool(args.clear_api_key),
-                        clear_base_url=bool(args.clear_base_url),
-                    ),
-                }
-        elif args.machine_config_command == "describe":
+        if args.machine_config_command == "describe":
             payload = {
                 "ok": True,
                 **registry.public_catalog(),
             }
-        elif args.machine_config_command == "preview":
-            configuration = _load_json_object(args.config_json)
-            if args.namespace:
-                configuration = merge_machine_configuration_namespace(
-                    read_stored_machine_configuration(runtime_root),
-                    namespace=args.namespace,
-                    namespace_configuration=configuration,
-                    registry=registry,
-                    # The local operator CLI is the trusted writer for fields
-                    # the loopback Dashboard may only read.
-                    allow_local_only=True,
-                )
-            payload = configure_machine_configuration(
-                runtime_root=runtime_root,
-                configuration=configuration,
-                registry=registry,
-            )
-        elif args.machine_config_command == "apply":
-            configuration = _load_json_object(args.config_json)
-            if args.namespace:
-                configuration = merge_machine_configuration_namespace(
-                    read_stored_machine_configuration(runtime_root),
-                    namespace=args.namespace,
-                    namespace_configuration=configuration,
-                    registry=registry,
-                    # The local operator CLI is the trusted writer for fields
-                    # the loopback Dashboard may only read.
-                    allow_local_only=True,
-                )
-            payload = configure_machine_configuration(
-                runtime_root=runtime_root,
-                configuration=configuration,
-                registry=registry,
-                execute=args.execute,
-                expected_plan_revision=args.expected_plan_revision,
-            )
-        elif args.machine_config_command == "inspect":
-            payload = inspect_machine_configuration(runtime_root, registry=registry)
-        elif args.machine_config_command == "remove":
-            payload = configure_machine_configuration(
-                runtime_root=runtime_root,
-                configuration=remove_machine_configuration_namespace(
-                    read_machine_configuration(runtime_root, registry=registry),
-                    namespace=args.namespace,
-                    registry=registry,
-                ),
-                registry=registry,
-                execute=args.execute,
-                expected_plan_revision=args.expected_plan_revision,
-            )
         else:
-            payload = rollback_machine_configuration(
-                runtime_root=runtime_root,
-                transaction_id=args.transaction_id,
-                registry=registry,
-                execute=args.execute,
-                expected_plan_revision=args.expected_plan_revision,
+            runtime_root = _resolve_machine_runtime_root(
+                registry_path, runtime_root_arg
             )
+            if args.machine_config_command == "credential":
+                from ...control_plane.operator_provider import (
+                    clear_operator_provider,
+                    operator_provider_projection,
+                    write_operator_provider,
+                )
+
+                if args.machine_credential_command == "status":
+                    payload = {
+                        "ok": True,
+                        **operator_provider_projection(runtime_root),
+                    }
+                elif args.machine_credential_command == "clear":
+                    payload = {
+                        "ok": True,
+                        "action": "cleared",
+                        **clear_operator_provider(runtime_root),
+                    }
+                else:
+                    configuration = (
+                        _load_json_object(args.config_json)
+                        if args.config_json is not None
+                        else {}
+                    )
+                    payload = {
+                        "ok": True,
+                        "action": "stored",
+                        **write_operator_provider(
+                            runtime_root=runtime_root,
+                            api_key=configuration.get("provider_key"),
+                            base_url=configuration.get("base_url"),
+                            clear_api_key=bool(args.clear_api_key),
+                            clear_base_url=bool(args.clear_base_url),
+                        ),
+                    }
+            elif args.machine_config_command == "preview":
+                configuration = _load_json_object(args.config_json)
+                if args.namespace is not None:
+                    configuration = merge_machine_configuration_namespace(
+                        read_stored_machine_configuration(runtime_root),
+                        namespace=args.namespace,
+                        namespace_configuration=configuration,
+                        registry=registry,
+                        # The local operator CLI is the trusted writer for fields
+                        # the loopback Dashboard may only read.
+                        allow_local_only=True,
+                    )
+                payload = configure_machine_configuration(
+                    runtime_root=runtime_root,
+                    configuration=configuration,
+                    registry=registry,
+                )
+            elif args.machine_config_command == "apply":
+                configuration = _load_json_object(args.config_json)
+                if args.namespace is not None:
+                    configuration = merge_machine_configuration_namespace(
+                        read_stored_machine_configuration(runtime_root),
+                        namespace=args.namespace,
+                        namespace_configuration=configuration,
+                        registry=registry,
+                        # The local operator CLI is the trusted writer for fields
+                        # the loopback Dashboard may only read.
+                        allow_local_only=True,
+                    )
+                payload = configure_machine_configuration(
+                    runtime_root=runtime_root,
+                    configuration=configuration,
+                    registry=registry,
+                    execute=args.execute,
+                    expected_plan_revision=args.expected_plan_revision,
+                )
+            elif args.machine_config_command == "inspect":
+                payload = inspect_machine_configuration(
+                    runtime_root, registry=registry
+                )
+            elif args.machine_config_command == "remove":
+                payload = configure_machine_configuration(
+                    runtime_root=runtime_root,
+                    configuration=remove_machine_configuration_namespace(
+                        read_machine_configuration(runtime_root, registry=registry),
+                        namespace=args.namespace,
+                        registry=registry,
+                    ),
+                    registry=registry,
+                    execute=args.execute,
+                    expected_plan_revision=args.expected_plan_revision,
+                )
+            else:
+                payload = rollback_machine_configuration(
+                    runtime_root=runtime_root,
+                    transaction_id=args.transaction_id,
+                    registry=registry,
+                    execute=args.execute,
+                    expected_plan_revision=args.expected_plan_revision,
+                )
     except (OSError, TypeError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
         payload = {
             "ok": False,
@@ -336,7 +358,7 @@ def handle_machine_configuration_command(
         print_payload(payload, output_format(args), _render)
         return 2
     print_payload(payload, output_format(args), _render)
-    return 0
+    return 0 if payload.get("ok", True) else 1
 
 
 __all__ = [
