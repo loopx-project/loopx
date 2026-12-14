@@ -147,9 +147,27 @@ and output limit. A changed binding or missing native history refuses the
 resume. A legacy SDK digest cannot authorize an OAR resume. `fresh` opens a
 separate session. Operation tools keep a separate binding for the same Todo.
 
+When a Todo has no saved binding, the built-in host checks the legacy SDK
+location for that workspace and lineage before starting a new session in
+`resume` mode. A v3 or v4 log (plain JSONL or Zstandard) or an inaccessible
+location stops dispatch with `dsh_session_binding_missing`. No prompt is sent.
+The directory name can collide and cannot establish ownership. Keep the old history for
+recovery. Use `--iteration-context fresh` only when the task can proceed
+without the previous conversation. The DSH CLI can reject a session root
+that contains plain JSONL when it expects Zstandard, even for a fresh
+session. In that case select a separate empty `--dsh-home` for fresh work
+and leave the original directory intact.
+
 托管续接保存已确认的原生会话 ID 和 OAR 启动配置摘要。发送输入前核对 Goal、Agent、适用的
 Todo 和启动配置。绑定变化或历史缺失时拒绝续接，旧 SDK 摘要不能授权 OAR 续接。
 `fresh` 使用独立会话，同一 Todo 的操作工具另存绑定。
+
+当 Todo 没有保存绑定时，内置宿主在 `resume` 模式下新建会话前会检查当前工作区和任务
+对应的旧 SDK 目录。发现 v3 或 v4 日志（普通 JSONL 或 Zstandard 压缩格式）或无法检查
+该位置时，返回 `dsh_session_binding_missing`，不发送提示。目录名可能碰撞，不能用来
+确认会话归属。保留原历史供恢复。只有任务不依赖旧对话时，才使用 `--iteration-context fresh`。
+如果 DSH CLI 要求 Zstandard 格式，旧目录中的普通 JSONL 可能使新会话也无法启动。
+此时用 `--dsh-home` 为新任务指定独立的空目录，保持原目录不变。
 
 For an ordinary built-in Turn, opt in with `--dsh-context-pages`. The prompt
 includes line-sized native `read` ranges for the original observation. When

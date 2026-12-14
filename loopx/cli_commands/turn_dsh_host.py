@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ..hosts.dsh.turn_host_adapter import DshHostConfig, DshSession, run_dsh_host
-from ..hosts.dsh.session_profile import dsh_session_profile_digest
+from ..hosts.dsh.session_profile import dsh_session_profile_digest, has_unbound_sdk_history
 from ..hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from ..control_plane.turn_driver.codex_sessions import (
@@ -147,6 +147,9 @@ def _prepare_dsh_session(
     )
     if binding_path.exists() or binding_path.is_symlink():
         raise BuiltInHostError("dsh_session_binding_conflict", failure_kind="contract_rejected")
+
+    if session_scope == "todo" and has_unbound_sdk_history(arguments):
+        raise BuiltInHostError("dsh_session_binding_missing", failure_kind="contract_rejected")
 
     def store_created(native_id: str) -> None:
         written_doc: dict[str, Any] | None = None
