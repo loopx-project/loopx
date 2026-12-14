@@ -149,9 +149,26 @@ def test_displaced_publication_retry_uses_the_committed_journal(steward, tmp_pat
     assert service.store.previous_reply_turn(first["session_id"]) == latest
 
 
+def _select_task(monkeypatch, todo_id):
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+
+    calls = []
+    launch = CodexAppServerAdapter.start_native_task_turn
+
+    def select(adapter, prompt, sink, policy, **kwargs):
+        calls.append(policy["type"])
+        if policy["type"] == "readOnly" and "Steward governance replan context" not in prompt:
+            assert "action_portfolio" in prompt
+            with adapter.session._launch_guard():
+                return {"message": json.dumps({"todo_id": todo_id})}
+        return launch(adapter, prompt, sink, policy, **kwargs)
+
+    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", select)
+    return calls
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_recovered_sibling_preserves_the_selection_that_displaced_progress(steward, tmp_path, monkeypatch, provider):
-    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.managed_retry import choice_operation
     from loopx.capabilities.native_chat.steward_monitor_pump import clear_steward_monitor_check_hints
     from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
@@ -163,17 +180,8 @@ def test_recovered_sibling_preserves_the_selection_that_displaced_progress(stewa
     sibling = _add_sibling(runtime, actor)
     offered = _active(service, actor)
     assert set(offered) == {first["loopx_request"]["todo_id"], sibling}
-    calls = []
-    launch = CodexAppServerAdapter.start_native_task_turn
+    calls = _select_task(monkeypatch, sibling)
     commit = spend_commit.effect_runtime_result
-
-    def select(adapter, prompt, sink, policy, **kwargs):
-        calls.append(policy["type"])
-        if policy["type"] == "readOnly":
-            assert "action_portfolio" in prompt
-            with adapter.session._launch_guard():
-                return {"message": json.dumps({"todo_id": sibling})}
-        return launch(adapter, prompt, sink, policy, **kwargs)
 
     def lose_confirmation(method, request, **kwargs):
         if method != "quota.spend.commit" or request.get("execute") is not True:
@@ -183,7 +191,6 @@ def test_recovered_sibling_preserves_the_selection_that_displaced_progress(stewa
         commit(method, request, **kwargs)
         raise EffectRuntimeResponseAmbiguous(method, timeout=10)
 
-    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", select)
     with monkeypatch.context() as patch:
         patch.setattr(spend_commit, "effect_runtime_result", lose_confirmation)
         accepted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id=choice_operation(offered),

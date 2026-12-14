@@ -184,6 +184,28 @@ with an open acceptance gap, a terminal/obsolete/incompatible selected todo,
 validated negative evidence, or two eligible turns without material progress
 all require replan rather than another delivery attempt.
 
+A native task debit records the selected Todo and Turn instance on the
+same settlement as the work. A later retry keeps that identity even if
+another member has spent a slot in the meantime. After independent repair,
+automatic continuation can use a committed journal with matching delivery,
+writeback and spend evidence for the original request. It leaves the failed
+Chat reply intact and still consults the current Quota decision.
+
+When a managed session reaches the progress limit, the last committed
+slot wakes the ordinary Quota check. A complete segment on a current,
+owned Todo can request a periodic review before the usual interval.
+Quota verifies the work and debit in the original settlement and counts
+only evidence since the last accepted review for that agent. A completed-Todo
+cadence keeps its existing units. A pending checkpoint, a quiet wait or an
+unverified segment cannot grant another work slot. An accepted semantic
+checkpoint can settle either progress or a primary outcome for this Turn.
+In-flight continuation still requires progress. Neither closes the Todo.
+
+For a review at this limit, name the retained work in `todo_delta` or
+identify the replacement. An unlinked continuation leaves the review
+pending with ordinary bounded backoff, without an ACK or debit. Explicit
+stop and successor decisions still use their regular validators.
+
 For a managed conversation, a fresh autonomous review can open one more
 bounded segment on the same Todo revision. The last slot must be validated
 progress for this Todo, with a complete history including any recovered
