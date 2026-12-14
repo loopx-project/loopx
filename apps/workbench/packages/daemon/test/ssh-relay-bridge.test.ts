@@ -1,0 +1,384 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import type { ChildProcess } from 'node:child_process';
+import { HostRegistry } from '../src/hosts.js';
+import { HttpError } from '../src/errors.js';
+import {
+  classifySshFailure,
+  isSupportedNode,
+  listConfiguredSshHosts,
+  LOOPX_INSTALL_COMMAND,
+  NODE_UPGRADE_COMMAND,
+  probeRemoteSshHost,
+  SSH_RELAY_PORT_BASE,
+  type SshCommandResult,
+} from '../src/ssh-relay-bridge.js';
+
+class FakeSshChild extends EventEmitter {
+  stderr = new PassThrough();
+  killed = false;
+  killSignal: string | null = null;
+
+  kill(signal?: string): boolean {
+    this.killed = true;
+    this.killSignal = signal ?? 'SIGTERM';
+    this.emit('exit', null, this.killSignal);
+    return true;
+  }
+}
+
+function makeSshConfig(dir: string): string {
+  const sshDir = join(dir, '.ssh');
+  const confD = join(sshDir, 'conf.d');
+  mkdirSync(confD, { recursive: true });
+  writeFileSync(join(confD, 'extra.conf'), 'Host gpu-box\n  HostName 192.0.2.20\n', 'utf8');
+  const config = join(sshDir, 'config');
+  writeFileSync(
+    config,
+    [
+      'Include conf.d/*.conf',
+      'Host devbox *.wild !ignored',
+      '  HostName 192.0.2.10',
+      'Host -oProxyCommand=bad',
+      'Host devbox',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  return config;
+}
+
+test('listConfiguredSshHosts returns only explicit safe aliases including Include files', () => {
+  const root = mkdtempSync(join(tmpdir(), 'loopx-ssh-cfg-'));
+  try {
+    const config = makeSshConfig(root);
+    assert.deepEqual(listConfiguredSshHosts(config), ['gpu-box', 'devbox']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('isSupportedNode and classifySshFailure handle boundary cases', () => {
+  assert.equal(isSupportedNode('v24.21.0'), true);
+  assert.equal(isSupportedNode('v24.23.0'), true);
+  assert.equal(isSupportedNode('v25.0.0'), true);
+  assert.equal(isSupportedNode('v24.14.0'), false);
+  assert.equal(isSupportedNode('v22.9.0'), false);
+  assert.equal(isSupportedNode(''), false);
+
+  assert.equal(classifySshFailure('Permission denied (publickey).', 255), 'auth');
+  assert.equal(classifySshFailure('Host key verification failed.', 255), 'host_key');
+  assert.equal(classifySshFailure('Error: remote port forwarding failed for listen port 18796', 255), 'forward_denied');
+  assert.equal(classifySshFailure('ssh: connect to host example port 22: Connection timed out', 255), 'unreachable');
+});
+
+test('probeRemoteSshHost returns actionable diagnostics for missing loopx, old node, and missing workbench', async () => {
+  const missingLoopx = await probeRemoteSshHost('devbox', {
+    runCommand: async (): Promise<SshCommandResult> => ({
+      code: 0,
+      stdout: 'LOOPX_BIN=\nNODE_VERSION=v24.23.0\n',
+      stderr: '',
+    }),
+  });
+  assert.equal(missingLoopx.ok, false);
+  assert.equal(missingLoopx.code, 'loopx_missing');
+  assert.equal(missingLoopx.remediationCommand, LOOPX_INSTALL_COMMAND);
+
+  const oldNode = await probeRemoteSshHost('devbox', {
+    runCommand: async (): Promise<SshCommandResult> => ({
+      code: 0,
+      stdout: 'LOOPX_BIN=/home/user/.local/bin/loopx\nNODE_VERSION=v24.14.0\n',
+      stderr: '',
+    }),
+  });
+  assert.equal(oldNode.ok, false);
+  assert.equal(oldNode.code, 'node_too_old');
+  assert.equal(oldNode.remediationCommand, NODE_UPGRADE_COMMAND);
+  assert.equal(oldNode.details?.nodeVersion, 'v24.14.0');
+
+  const missingWorkbench = await probeRemoteSshHost('devbox', {
+    runCommand: async (): Promise<SshCommandResult> => ({
+      code: 0,
+      stdout:
+        'LOOPX_BIN=/home/user/.local/bin/loopx\n' +
+        'NODE_VERSION=v24.23.0\n' +
+        'WORKBENCH_STATUS={"ok":false,"error_code":"workbench_not_installed","error":"Workbench bundle missing"}\n',
+      stderr: '',
+    }),
+  });
+  assert.equal(missingWorkbench.ok, false);
+  assert.equal(missingWorkbench.code, 'workbench_missing');
+  assert.equal(missingWorkbench.remediationCommand, LOOPX_INSTALL_COMMAND);
+});
+
+test('HostRegistry.addSsh rejects unknown aliases and unready hosts without creating entries or tunnels', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'loopx-ssh-hosts-'));
+  const config = makeSshConfig(root);
+  const spawned: string[][] = [];
+  const hosts = new HostRegistry({
+    file: join(root, 'hosts.json'),
+    hubPort: 8796,
+    ssh: {
+      sshConfigPath: config,
+      tunnelReadyGraceMs: 15,
+      spawn: ((_cmd: string, args: string[]) => {
+        spawned.push(args);
+        return new FakeSshChild() as unknown as ChildProcess;
+      }) as typeof import('node:child_process').spawn,
+      runCommand: async (): Promise<SshCommandResult> => ({
+        code: 0,
+        stdout: 'LOOPX_BIN=/home/user/.local/bin/loopx\nNODE_VERSION=v24.14.0\n',
+        stderr: '',
+      }),
+    },
+  });
+
+  try {
+    await assert.rejects(
+      hosts.addSsh({ alias: 'unconfigured' }),
+      (err: unknown) => err instanceof HttpError && err.status === 400,
+    );
+    await assert.rejects(
+      hosts.addSsh({ alias: 'devbox' }),
+      (err: unknown) =>
+        err instanceof HttpError
+        && err.status === 422
+        && err.details?.code === 'node_too_old'
+        && err.details?.remediationCommand === NODE_UPGRADE_COMMAND,
+    );
+    assert.deepEqual(hosts.list(), []);
+    assert.deepEqual(spawned, []);
+  } finally {
+    hosts.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HostRegistry.addSsh starts supervised reverse tunnel, pipes credentials on stdin, persists, and cleans up on remove', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'loopx-ssh-join-'));
+  const config = makeSshConfig(root);
+  const hostsFile = join(root, 'hosts.json');
+  const children: FakeSshChild[] = [];
+  const tunnelArgs: string[][] = [];
+  const remoteCalls: Array<{ args: string[]; input?: string }> = [];
+
+  const deps = {
+    sshConfigPath: config,
+    tunnelReadyGraceMs: 15,
+    baseRetryMs: 25,
+    maxRetryMs: 100,
+    spawn: ((_cmd: string, args: string[]) => {
+      tunnelArgs.push([...args]);
+      const child = new FakeSshChild();
+      children.push(child);
+      return child as unknown as ChildProcess;
+    }) as typeof import('node:child_process').spawn,
+    runCommand: async (_cmd: string, args: string[], opts?: { input?: string }): Promise<SshCommandResult> => {
+      remoteCalls.push({ args: [...args], input: opts?.input });
+      if (opts?.input !== undefined) {
+        return { code: 0, stdout: '{"ok":true,"state":"running"}\n', stderr: '' };
+      }
+      return {
+        code: 0,
+        stdout:
+          'LOOPX_BIN=/home/user/.local/bin/loopx\n' +
+          'NODE_VERSION=v24.23.0\n' +
+          'WORKBENCH_STATUS={"ok":true,"state":"stopped"}\n',
+        stderr: '',
+      };
+    },
+  };
+
+  const hosts = new HostRegistry({ file: hostsFile, hubPort: 8796, ssh: deps });
+  try {
+    const added = await hosts.addSsh({ alias: 'devbox', label: 'Build Box' });
+    assert.equal(added.id, 'build-box');
+    assert.equal(added.label, 'Build Box');
+    assert.equal(added.transport, 'ssh_relay');
+    assert.equal(added.sshAlias, 'devbox');
+    assert.equal(added.tunnelStatus, 'connected');
+    assert.equal(tunnelArgs.length, 1);
+    assert.ok(tunnelArgs[0].includes('-R'));
+    assert.ok(tunnelArgs[0].includes(`127.0.0.1:${SSH_RELAY_PORT_BASE}:127.0.0.1:8796`));
+    assert.equal(tunnelArgs[0][tunnelArgs[0].length - 1], 'devbox');
+
+    // Join token must be passed on stdin, never in argv.
+    assert.equal(remoteCalls.length, 2);
+    const bootstrapCall = remoteCalls[1];
+    assert.ok(bootstrapCall.input?.startsWith(`http://127.0.0.1:${SSH_RELAY_PORT_BASE}\nbuild-box.`));
+    assert.equal(bootstrapCall.args.some((arg) => arg.includes('build-box.')), false);
+
+    // Duplicate SSH alias is rejected cleanly.
+    await assert.rejects(
+      hosts.addSsh({ alias: 'devbox' }),
+      (err: unknown) => err instanceof HttpError && err.status === 409,
+    );
+
+    // Persisted hosts.json keeps ssh bridge metadata and auto-starts tunnel on reload.
+    const saved = JSON.parse(readFileSync(hostsFile, 'utf8'));
+    assert.equal(saved.hosts.length, 1);
+    assert.deepEqual(saved.hosts[0].ssh, { alias: 'devbox', remotePort: SSH_RELAY_PORT_BASE });
+
+    // Tunnel drop reports concrete SSH failure code and reconnect() respawns immediately.
+    children[0].stderr.write('ssh: connect to host devbox: Connection timed out\n');
+    children[0].emit('exit', 255);
+    const dropped = hosts.list()[0];
+    assert.equal(dropped.status, 'offline');
+    assert.equal(dropped.code, 'unreachable');
+
+    const reconnecting = await hosts.reconnect('build-box');
+    assert.equal(reconnecting.status, 'connecting');
+    assert.equal(children.length, 2);
+
+    // Removing the machine terminates the supervised tunnel process.
+    hosts.remove('build-box');
+    assert.equal(children[1].killed, true);
+    assert.deepEqual(hosts.list(), []);
+  } finally {
+    hosts.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HostRegistry.addSsh rolls back host entry and stops tunnel when remote bootstrap fails', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'loopx-ssh-rollback-'));
+  const config = makeSshConfig(root);
+  const children: FakeSshChild[] = [];
+  const hosts = new HostRegistry({
+    file: join(root, 'hosts.json'),
+    hubPort: 8796,
+    ssh: {
+      sshConfigPath: config,
+      tunnelReadyGraceMs: 15,
+      spawn: (() => {
+        const child = new FakeSshChild();
+        children.push(child);
+        return child as unknown as ChildProcess;
+      }) as typeof import('node:child_process').spawn,
+      runCommand: async (_cmd: string, _args: string[], opts?: { input?: string }): Promise<SshCommandResult> => {
+        if (opts?.input !== undefined) {
+          return {
+            code: 0,
+            stdout: '{"ok":false,"error":"Workbench build is missing"}\n',
+            stderr: '',
+          };
+        }
+        return {
+          code: 0,
+          stdout: 'LOOPX_BIN=/home/user/.local/bin/loopx\nNODE_VERSION=v24.23.0\n',
+          stderr: '',
+        };
+      },
+    },
+  });
+
+  try {
+    await assert.rejects(
+      hosts.addSsh({ alias: 'devbox' }),
+      (err: unknown) => err instanceof HttpError && err.status === 422 && err.details?.code === 'workbench_missing',
+    );
+    assert.equal(children.length, 1);
+    assert.equal(children[0].killed, true);
+    assert.deepEqual(hosts.list(), []);
+  } finally {
+    hosts.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HTTP /api/hosts/ssh/* endpoints expose aliases, return 422 remediation, and join/remove cleanly', async () => {
+  const { createHttpServer } = await import('../src/http.js');
+  const root = mkdtempSync(join(tmpdir(), 'loopx-ssh-http-'));
+  const config = makeSshConfig(root);
+  const children: FakeSshChild[] = [];
+  let nodeVersion = 'v24.14.0';
+
+  const hosts = new HostRegistry({
+    file: join(root, 'hosts.json'),
+    hubPort: 8796,
+    ssh: {
+      sshConfigPath: config,
+      tunnelReadyGraceMs: 15,
+      spawn: (() => {
+        const child = new FakeSshChild();
+        children.push(child);
+        return child as unknown as ChildProcess;
+      }) as typeof import('node:child_process').spawn,
+      runCommand: async (_cmd: string, _args: string[], opts?: { input?: string }): Promise<SshCommandResult> => {
+        if (opts?.input !== undefined) {
+          return { code: 0, stdout: '{"ok":true,"state":"running"}\n', stderr: '' };
+        }
+        return {
+          code: 0,
+          stdout: `LOOPX_BIN=/home/user/.local/bin/loopx\nNODE_VERSION=${nodeVersion}\n`,
+          stderr: '',
+        };
+      },
+    },
+  });
+
+  const server = createHttpServer({
+    manager: {} as any,
+    registry: {} as any,
+    terminals: {} as any,
+    hosts,
+    token: 'test-secret',
+    webDir: null,
+    version: 'test',
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const base = `http://127.0.0.1:${addr.port}`;
+  const headers = { Authorization: 'Bearer test-secret', 'Content-Type': 'application/json' };
+
+  try {
+    const aliasesRes = await fetch(`${base}/api/hosts/ssh/aliases`, { headers });
+    assert.equal(aliasesRes.status, 200);
+    assert.deepEqual(await aliasesRes.json(), { aliases: ['gpu-box', 'devbox'] });
+
+    const probeRes = await fetch(`${base}/api/hosts/ssh/probe`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ alias: 'devbox' }),
+    });
+    assert.equal(probeRes.status, 200);
+    const probeJson = await probeRes.json() as { ok: boolean; code: string; remediationCommand: string };
+    assert.equal(probeJson.ok, false);
+    assert.equal(probeJson.code, 'node_too_old');
+    assert.equal(probeJson.remediationCommand, NODE_UPGRADE_COMMAND);
+
+    const blockedRes = await fetch(`${base}/api/hosts/ssh`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ alias: 'devbox' }),
+    });
+    assert.equal(blockedRes.status, 422);
+    const blockedJson = await blockedRes.json() as { code: string; remediationCommand: string };
+    assert.equal(blockedJson.code, 'node_too_old');
+    assert.equal(blockedJson.remediationCommand, NODE_UPGRADE_COMMAND);
+
+    nodeVersion = 'v24.23.0';
+    const joinRes = await fetch(`${base}/api/hosts/ssh`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ alias: 'devbox', label: 'Remote Dev' }),
+    });
+    assert.equal(joinRes.status, 201);
+    const joined = await joinRes.json() as { id: string; transport: string; sshAlias: string };
+    assert.equal(joined.id, 'remote-dev');
+    assert.equal(joined.transport, 'ssh_relay');
+    assert.equal(joined.sshAlias, 'devbox');
+
+    const delRes = await fetch(`${base}/api/hosts/remote-dev`, { method: 'DELETE', headers });
+    assert.equal(delRes.status, 204);
+    assert.equal(children[0].killed, true);
+  } finally {
+    server.close();
+    hosts.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Api, AuthError, type HostInfo } from '../api';
+import { Api, ApiError, AuthError, type HostInfo } from '../api';
 import { hostProblem, hostStatus } from '../hosts';
 import { todayTokens, totalTokens } from '../machine-usage';
 import { compactLabel } from '../observability';
@@ -165,7 +165,7 @@ export function HostDown({ host, onRetry }: { host: HostInfo; onRetry: () => Pro
     <div className="empty host-down">
       <div className="host-down-body">
         <h2>{connecting ? t('hosts.connectingTo', host.label) : t('hosts.cannotReach', host.label)}</h2>
-        {!connecting && <p>{hostProblem(host.code)}</p>}
+        {!connecting && <p>{hostProblem(host.code, host.error)}</p>}
         <button
           className="ghost"
           disabled={connecting}
@@ -215,6 +215,17 @@ function HostsList({ api, hosts, machines, todays, onOpenUsage, onChanged, onErr
   onError: (e: unknown) => void;
 }) {
   const [showAdd, setShowAdd] = useState(false);
+  const [addMode, setAddMode] = useState<'ssh' | 'manual'>('manual');
+  const [sshAliases, setSshAliases] = useState<string[]>([]);
+  const [sshAliasesLoaded, setSshAliasesLoaded] = useState(false);
+  const [sshAlias, setSshAlias] = useState('');
+  const [sshLabel, setSshLabel] = useState('');
+  const [sshBusy, setSshBusy] = useState(false);
+  const [sshDiagnostic, setSshDiagnostic] = useState<{
+    message: string;
+    remediationCommand?: string;
+  } | null>(null);
+  const [copiedRemediation, setCopiedRemediation] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [removing, setRemoving] = useState<HostInfo | null>(null);
   /** The name of a machine that will connect out, and its join settings once created. */
@@ -222,8 +233,30 @@ function HostsList({ api, hosts, machines, todays, onOpenUsage, onChanged, onErr
   const [creating, setCreating] = useState(false);
   const [joined, setJoined] = useState<{ label: string; token: string } | null>(null);
   const [relayError, setRelayError] = useState('');
+  const connectedSshAliases = useMemo(
+    () => new Set(hosts.map((h) => h.sshAlias).filter((alias): alias is string => Boolean(alias))),
+    [hosts],
+  );
   // An unread token is as much unsaved as a typed name: leaving would lose it.
-  usePageDraft(Boolean(relayLabel.trim() || joined), busy !== null || creating);
+  usePageDraft(Boolean(relayLabel.trim() || sshLabel.trim() || joined), busy !== null || creating || sshBusy);
+
+  useEffect(() => {
+    if (!showAdd || sshAliasesLoaded || api.demo) return;
+    let alive = true;
+    void api.sshHostAliases()
+      .then(({ aliases }) => {
+        if (!alive) return;
+        setSshAliases(aliases);
+        setSshAliasesLoaded(true);
+        const firstAvailable = aliases.find((alias) => !connectedSshAliases.has(alias)) ?? aliases[0] ?? '';
+        setSshAlias((current) => current || firstAvailable);
+        if (aliases.length > 0) setAddMode('ssh');
+      })
+      .catch(() => {
+        if (alive) setSshAliasesLoaded(true);
+      });
+    return () => { alive = false; };
+  }, [api, connectedSshAliases, showAdd, sshAliasesLoaded]);
 
   const createRelay = async () => {
     const label = relayLabel.trim();
@@ -240,6 +273,34 @@ function HostsList({ api, hosts, machines, todays, onOpenUsage, onChanged, onErr
       else setRelayError(e instanceof Error ? e.message : String(e));
     } finally {
       setCreating(false);
+    }
+  };
+
+  const connectSsh = async () => {
+    const alias = sshAlias.trim();
+    if (!alias || sshBusy) return;
+    setSshDiagnostic(null);
+    setCopiedRemediation(false);
+    setSshBusy(true);
+    try {
+      await api.addSshHost(alias, sshLabel.trim() || undefined);
+      setSshLabel('');
+      setSshDiagnostic(null);
+      setShowAdd(false);
+      await onChanged();
+    } catch (e) {
+      if (e instanceof AuthError) {
+        onError(e);
+      } else if (e instanceof ApiError) {
+        const remediation = typeof e.details?.remediationCommand === 'string'
+          ? e.details.remediationCommand
+          : undefined;
+        setSshDiagnostic({ message: e.message, remediationCommand: remediation });
+      } else {
+        setSshDiagnostic({ message: e instanceof Error ? e.message : String(e) });
+      }
+    } finally {
+      setSshBusy(false);
     }
   };
 
@@ -291,13 +352,13 @@ function HostsList({ api, hosts, machines, todays, onOpenUsage, onChanged, onErr
                   <StatusDot status={busy === h.id ? 'connecting' : h.status} /> {h.label}
                 </div>
                 <div className="panel-row-meta">
-                  <span className="host-target">{h.target}</span>
+                  <span className="host-target">{h.sshAlias ? `${t('hosts.sshBadge')} · ${h.sshAlias}` : h.target}</span>
                   <span>{hostStatus(busy === h.id ? 'connecting' : h.status)}</span>
                   {h.version && <span>{t('hosts.version', h.version)}</span>}
                 </div>
                 {h.status === 'offline' && busy !== h.id && (
                   <p className="host-problem">
-                    {hostProblem(h.code)}
+                    {hostProblem(h.code, h.error)}
                   </p>
                 )}
               </div>
@@ -315,32 +376,132 @@ function HostsList({ api, hosts, machines, todays, onOpenUsage, onChanged, onErr
 
           <button className="settings-add-row" aria-expanded={showAdd} onClick={() => setShowAdd(value => !value)}><IconPlus size={17} />{t('hosts.add')}</button>
           {showAdd && joined && <JoinSettings label={joined.label} token={joined.token} onDone={() => { setJoined(null); setShowAdd(false); }} />}
-          {showAdd && !joined && <>
-          <form
-            className="host-add"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void createRelay();
-            }}
-          >
-            <label className="panel-search host-add-field host-add-name">
-              <IconServer size={16} />
-              <input
-                value={relayLabel}
-                onChange={(e) => setRelayLabel(e.target.value)}
-                placeholder={t('hosts.relayName')}
-                aria-label={t('hosts.relayName')}
-                maxLength={60}
-                disabled={creating}
-              />
-            </label>
-            <button type="submit" className="primary" disabled={!relayLabel.trim() || creating}>
-              {creating ? t('hosts.relayCreating') : t('hosts.relayCreate')}
-            </button>
-          </form>
-          {relayError && <p className="panel-error host-failure" role="alert">{relayError}</p>}
-          <p className="host-foot">{t('hosts.foot')}</p>
-          </>}
+          {showAdd && !joined && (
+            <div className="host-add-panel">
+              <div className="host-add-modes" role="tablist" aria-label={t('hosts.addMode')}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={addMode === 'ssh'}
+                  className={`host-mode-tab${addMode === 'ssh' ? ' active' : ''}`}
+                  onClick={() => { setAddMode('ssh'); setRelayError(''); }}
+                >
+                  {t('hosts.modeSsh')}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={addMode === 'manual'}
+                  className={`host-mode-tab${addMode === 'manual' ? ' active' : ''}`}
+                  onClick={() => { setAddMode('manual'); setSshDiagnostic(null); }}
+                >
+                  {t('hosts.modeManual')}
+                </button>
+              </div>
+              {addMode === 'ssh' ? (
+                <>
+                  {sshAliases.length === 0 ? (
+                    <p className="host-foot">{t('hosts.sshAliasEmpty')}</p>
+                  ) : (
+                    <form
+                      className="host-add host-add-ssh"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void connectSsh();
+                      }}
+                    >
+                      <select
+                        className="host-ssh-select"
+                        aria-label={t('hosts.sshAliasLabel')}
+                        value={sshAlias}
+                        disabled={sshBusy}
+                        onChange={(e) => {
+                          setSshAlias(e.target.value);
+                          setSshDiagnostic(null);
+                        }}
+                      >
+                        {sshAliases.map((alias) => {
+                          const alreadyAdded = connectedSshAliases.has(alias);
+                          return (
+                            <option key={alias} value={alias} disabled={alreadyAdded}>
+                              {alreadyAdded ? t('hosts.sshAliasAdded', alias) : alias}
+                            </option>
+                          );
+                        })}
+                      </select>
+                      <label className="panel-search host-add-field host-add-name">
+                        <IconServer size={16} />
+                        <input
+                          value={sshLabel}
+                          onChange={(e) => setSshLabel(e.target.value)}
+                          placeholder={t('hosts.sshLabelPlaceholder')}
+                          aria-label={t('hosts.sshLabelPlaceholder')}
+                          maxLength={60}
+                          disabled={sshBusy}
+                        />
+                      </label>
+                      <button
+                        type="submit"
+                        className="primary"
+                        disabled={!sshAlias || connectedSshAliases.has(sshAlias) || sshBusy}
+                      >
+                        {sshBusy ? t('hosts.sshConnecting') : t('hosts.sshConnect')}
+                      </button>
+                    </form>
+                  )}
+                  {sshDiagnostic && (
+                    sshDiagnostic.remediationCommand ? (
+                      <div className="host-ssh-remediate" role="alert">
+                        <p className="host-ssh-remediate-title">{t('hosts.sshRemediateTitle')}</p>
+                        <p className="host-ssh-remediate-msg">{sshDiagnostic.message}</p>
+                        <p className="host-ssh-remediate-hint">{t('hosts.sshRemediateHint')}</p>
+                        <div className="host-ssh-remediate-cmd">
+                          <pre className="host-join-lines">{sshDiagnostic.remediationCommand}</pre>
+                          <button
+                            type="button"
+                            className="ghost"
+                            onClick={() => void copyText(sshDiagnostic.remediationCommand!).then((ok) => setCopiedRemediation(ok))}
+                          >
+                            <IconCopy size={15} />{copiedRemediation ? t('common.copied') : t('common.copy')}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="panel-error host-failure" role="alert">{sshDiagnostic.message}</p>
+                    )
+                  )}
+                  <p className="host-foot">{t('hosts.sshFoot')}</p>
+                </>
+              ) : (
+                <>
+                  <form
+                    className="host-add"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void createRelay();
+                    }}
+                  >
+                    <label className="panel-search host-add-field host-add-name">
+                      <IconServer size={16} />
+                      <input
+                        value={relayLabel}
+                        onChange={(e) => setRelayLabel(e.target.value)}
+                        placeholder={t('hosts.relayName')}
+                        aria-label={t('hosts.relayName')}
+                        maxLength={60}
+                        disabled={creating}
+                      />
+                    </label>
+                    <button type="submit" className="primary" disabled={!relayLabel.trim() || creating}>
+                      {creating ? t('hosts.relayCreating') : t('hosts.relayCreate')}
+                    </button>
+                  </form>
+                  {relayError && <p className="panel-error host-failure" role="alert">{relayError}</p>}
+                  <p className="host-foot">{t('hosts.foot')}</p>
+                </>
+              )}
+            </div>
+          )}
         </div>
     </SettingsSection>
     {removing && (

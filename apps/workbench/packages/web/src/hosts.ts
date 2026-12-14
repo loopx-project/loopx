@@ -25,10 +25,16 @@ export function saveHost(id: string | null): void {
 export const hostStatus = (status: HostInfo['status']): string => t(`hosts.status.${status}`);
 
 /** Explains the node's connection state and how to restore it. */
-export function hostProblem(code: HostFailure | undefined): string {
+export function hostProblem(code: HostFailure | undefined, detail?: string): string {
   switch (code) {
     case 'not_joined': return t('hosts.error.notJoined');
     case 'relay_lost': return t('hosts.error.relayLost');
+    case 'auth': return t('hosts.error.sshAuth');
+    case 'host_key': return t('hosts.error.sshHostKey');
+    case 'unreachable': return t('hosts.error.sshUnreachable');
+    case 'forward_denied': return t('hosts.error.sshForwardDenied');
+    case 'no_ssh': return t('hosts.error.noSsh');
+    case 'ssh_failed': return detail ? `${t('hosts.error.sshFailed')} (${detail})` : t('hosts.error.sshFailed');
     default: return t('hosts.error.other');
   }
 }

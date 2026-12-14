@@ -4,6 +4,20 @@ import type { Duplex } from 'node:stream';
 import { HttpError } from './errors.js';
 import type { RemoteRun } from './remote-files.js';
 import { newJoinToken, RelayLink, RelayServer, relayForwardable as forwardable, type RelayFailure } from './relay.js';
+import {
+  bootstrapRemoteWorkbenchOverSsh,
+  isSafeSshAlias,
+  listConfiguredSshHosts,
+  probeRemoteSshHost,
+  SSH_RELAY_PORT_BASE,
+  SSH_RELAY_PORT_SPAN,
+  SshReverseTunnelSupervisor,
+  type HostSshBridge,
+  type SshBridgeDeps,
+  type SshHostProbeResult,
+  type SshProbeFailure,
+  type SshTunnelFailure,
+} from './ssh-relay-bridge.js';
 
 /** A machine that connects out to the hub; agents, threads and files stay on that machine. */
 export interface HostEntry {
@@ -11,10 +25,12 @@ export interface HostEntry {
   label: string;
   /** Only the join secret's hash is persisted. The token is returned once when adding a machine. */
   tokenHash: string;
+  /** Optional Hub-managed SSH reverse tunnel that bridges a remote node back to a local hub. */
+  ssh?: HostSshBridge;
 }
 
 export type HostStatus = 'connecting' | 'online' | 'offline';
-export type HostFailure = RelayFailure | 'unreachable' | 'host_offline' | 'too_large';
+export type HostFailure = RelayFailure | SshTunnelFailure | 'host_offline' | 'too_large';
 
 export interface HostInfo {
   id: string;
@@ -22,6 +38,9 @@ export interface HostInfo {
   /** The name reported by the node, or its label before it has connected. */
   target: string;
   status: HostStatus;
+  transport?: 'relay' | 'ssh_relay';
+  sshAlias?: string;
+  tunnelStatus?: 'connecting' | 'connected' | 'error';
   code?: HostFailure;
   error?: string;
   version?: string;
@@ -30,26 +49,65 @@ export interface HostInfo {
 export interface HostRegistryOptions {
   /** `hosts.json`, or null for an in-memory registry. */
   file: string | null;
+  /** Local hub HTTP port forwarded over SSH reverse tunnels (`-R`). */
+  hubPort?: number;
+  /** Optional SSH transport overrides (for deterministic testing). */
+  ssh?: SshBridgeDeps;
+}
+
+function parseSshBridge(raw: unknown): HostSshBridge | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const alias = obj.alias;
+  const remotePort = obj.remotePort;
+  if (
+    !isSafeSshAlias(alias)
+    || typeof remotePort !== 'number'
+    || !Number.isInteger(remotePort)
+    || remotePort < 1024
+    || remotePort > 65535
+  ) {
+    return undefined;
+  }
+  return { alias, remotePort };
 }
 
 /** Registered machines and the relay connections they initiate. */
 export class HostRegistry {
   private readonly entries = new Map<string, HostEntry>();
   private readonly relays = new Map<string, RelayLink>();
+  private readonly tunnels = new Map<string, SshReverseTunnelSupervisor>();
   readonly relay = new RelayServer(() => this.relays.values());
   private readonly file: string | null;
+  private readonly hubPort: number | null;
+  private readonly sshDeps: SshBridgeDeps;
 
   constructor(opts: HostRegistryOptions) {
     this.file = opts.file;
+    this.hubPort = typeof opts.hubPort === 'number' && Number.isInteger(opts.hubPort) && opts.hubPort > 0
+      ? opts.hubPort
+      : null;
+    this.sshDeps = opts.ssh ?? {};
     if (this.file && existsSync(this.file)) {
       try {
         const parsed = JSON.parse(readFileSync(this.file, 'utf8'));
         let legacy = false;
         for (const h of Array.isArray(parsed.hosts) ? parsed.hosts : []) {
           if (h && typeof h.id === 'string' && typeof h.tokenHash === 'string' && (!h.transport || h.transport === 'relay')) {
-            const entry: HostEntry = { id: h.id, label: typeof h.label === 'string' && h.label ? h.label : h.id, tokenHash: h.tokenHash };
+            const ssh = parseSshBridge(h.ssh);
+            const entry: HostEntry = {
+              id: h.id,
+              label: typeof h.label === 'string' && h.label ? h.label : h.id,
+              tokenHash: h.tokenHash,
+              ...(ssh ? { ssh } : {}),
+            };
             this.entries.set(h.id, entry);
             this.relays.set(h.id, new RelayLink(h.id, h.tokenHash));
+            if (ssh && this.hubPort) {
+              const tunnel = new SshReverseTunnelSupervisor(ssh.alias, ssh.remotePort, this.hubPort, this.sshDeps);
+              this.tunnels.set(h.id, tunnel);
+              tunnel.start();
+            }
           } else if (h && (h.transport === 'ssh' || typeof h.target === 'string' || typeof h.socket === 'string')) {
             legacy = true;
           }
@@ -65,6 +123,21 @@ export class HostRegistry {
     return [...this.entries.values()].map((entry) => this.info(entry));
   }
 
+  /** Explicit, shell-safe Host aliases discovered from the local OpenSSH config. */
+  sshAliases(): string[] {
+    return listConfiguredSshHosts(this.sshDeps.sshConfigPath);
+  }
+
+  /** Read-only pre-flight check of a configured SSH host before joining it. */
+  async probeSsh(aliasInput: unknown): Promise<SshHostProbeResult> {
+    const alias = typeof aliasInput === 'string' ? aliasInput.trim() : '';
+    if (!isSafeSshAlias(alias)) throw new HttpError(400, 'a valid SSH host alias is required');
+    if (!this.sshAliases().includes(alias)) {
+      throw new HttpError(400, `unknown SSH host alias: ${alias}`);
+    }
+    return probeRemoteSshHost(alias, this.sshDeps);
+  }
+
   /** Creates a join token without contacting the node. */
   add(input: { label?: unknown }): HostInfo & { token: string } {
     const label = typeof input?.label === 'string' ? input.label.trim().slice(0, 60) : '';
@@ -78,17 +151,95 @@ export class HostRegistry {
     return { ...this.info(entry), token };
   }
 
+  /**
+   * Connects a configured SSH host as a full interactive Relay node using a
+   * Hub-supervised SSH reverse tunnel (`-R`), after verifying remote prerequisites.
+   */
+  async addSsh(input: { alias?: unknown; label?: unknown }): Promise<HostInfo> {
+    const alias = typeof input?.alias === 'string' ? input.alias.trim() : '';
+    if (!isSafeSshAlias(alias)) throw new HttpError(400, 'a valid SSH host alias is required');
+    if (!this.sshAliases().includes(alias)) {
+      throw new HttpError(400, `unknown SSH host alias: ${alias}`);
+    }
+    if (!this.hubPort) {
+      throw new HttpError(503, 'SSH-bridged relay is unavailable because the hub port is not configured');
+    }
+    for (const existing of this.entries.values()) {
+      if (existing.ssh?.alias === alias) {
+        throw new HttpError(409, `SSH host ${alias} is already added`);
+      }
+    }
+
+    const probe = await probeRemoteSshHost(alias, this.sshDeps);
+    if (!probe.ok) {
+      throw new HttpError(422, probe.error || `SSH host ${alias} is not ready`, {
+        code: probe.code ?? 'ssh_failed',
+        alias,
+        ...(probe.remediationCommand ? { remediationCommand: probe.remediationCommand } : {}),
+        ...(probe.details ? { details: probe.details } : {}),
+      });
+    }
+
+    const rawLabel = typeof input?.label === 'string' ? input.label.trim().slice(0, 60) : '';
+    const label = rawLabel || alias;
+    const id = this.freeId(label);
+    const remotePort = this.freeRemotePort();
+    const { token, hash } = newJoinToken(id);
+    const entry: HostEntry = { id, label, tokenHash: hash, ssh: { alias, remotePort } };
+    const relay = new RelayLink(id, hash);
+    const tunnel = new SshReverseTunnelSupervisor(alias, remotePort, this.hubPort, this.sshDeps);
+
+    tunnel.start();
+    try {
+      await tunnel.waitUntilReady();
+    } catch (err) {
+      tunnel.stop();
+      const tunnelErr = err as Error & { sshCode?: SshTunnelFailure };
+      throw new HttpError(502, tunnelErr.message, {
+        code: tunnelErr.sshCode ?? 'ssh_failed',
+        alias,
+      });
+    }
+
+    // Register before starting the remote Workbench so its first relay connect is accepted immediately.
+    this.entries.set(id, entry);
+    this.relays.set(id, relay);
+    this.tunnels.set(id, tunnel);
+    try {
+      await bootstrapRemoteWorkbenchOverSsh({ alias, remotePort, joinToken: token }, this.sshDeps);
+    } catch (err) {
+      this.entries.delete(id);
+      relay.stop();
+      this.relays.delete(id);
+      tunnel.stop();
+      this.tunnels.delete(id);
+      const bootErr = err as Error & { sshCode?: SshProbeFailure; remediationCommand?: string };
+      throw new HttpError(422, bootErr.message, {
+        code: bootErr.sshCode ?? 'ssh_failed',
+        alias,
+        ...(bootErr.remediationCommand ? { remediationCommand: bootErr.remediationCommand } : {}),
+      });
+    }
+
+    this.save();
+    return this.info(entry);
+  }
+
   remove(id: string): void {
     if (!this.entries.delete(id)) throw new HttpError(404, 'machine not found');
     this.relays.get(id)?.stop();
     this.relays.delete(id);
+    this.tunnels.get(id)?.stop();
+    this.tunnels.delete(id);
     this.save();
   }
 
-  /** The node owns reconnection; a manual refresh only reads its current state. */
+  /** Refreshes connection state and nudges any supervised SSH reverse tunnel to reconnect now. */
   async reconnect(id: string): Promise<HostInfo> {
     const entry = this.entries.get(id);
     if (!entry) throw new HttpError(404, 'machine not found');
+    const tunnel = this.tunnels.get(id);
+    if (tunnel) tunnel.reconnect();
     return this.info(entry);
   }
 
@@ -160,23 +311,56 @@ export class HostRegistry {
 
   dispose(): void {
     for (const relay of this.relays.values()) relay.stop();
+    for (const tunnel of this.tunnels.values()) tunnel.stop();
   }
 
   private info(entry: HostEntry): HostInfo {
     const relay = this.relays.get(entry.id);
+    const tunnel = this.tunnels.get(entry.id)?.info();
+    const relayOnline = relay?.status === 'online';
+    let status: HostStatus = relay?.status ?? 'offline';
+    let code: HostFailure | undefined = relay?.code;
+    let error: string | undefined = relay?.error;
+
+    if (!relayOnline && tunnel) {
+      if (tunnel.state === 'connecting') {
+        status = 'connecting';
+        code = undefined;
+        error = undefined;
+      } else if (tunnel.state === 'error') {
+        status = 'offline';
+        code = tunnel.code ?? 'ssh_failed';
+        error = tunnel.error;
+      }
+    }
+
     return {
       id: entry.id,
       label: entry.label,
-      target: relay?.hostname ?? entry.label,
-      status: relay?.status ?? 'offline',
-      ...(relay?.code ? { code: relay.code } : {}),
-      ...(relay?.error ? { error: relay.error } : {}),
+      target: relay?.hostname ?? (entry.ssh ? `ssh://${entry.ssh.alias}` : entry.label),
+      status,
+      ...(entry.ssh ? { transport: 'ssh_relay' as const, sshAlias: entry.ssh.alias } : {}),
+      ...(tunnel && tunnel.state !== 'stopped' ? { tunnelStatus: tunnel.state } : {}),
+      ...(code ? { code } : {}),
+      ...(error ? { error } : {}),
       ...(relay?.version ? { version: relay.version } : {}),
     };
   }
 
+  private freeRemotePort(): number {
+    const used = new Set<number>();
+    for (const entry of this.entries.values()) {
+      if (entry.ssh) used.add(entry.ssh.remotePort);
+    }
+    for (let port = SSH_RELAY_PORT_BASE; port < SSH_RELAY_PORT_BASE + SSH_RELAY_PORT_SPAN; port += 1) {
+      if (!used.has(port)) return port;
+    }
+    throw new HttpError(503, 'no free remote relay port is available for another SSH machine');
+  }
+
   private freeId(name: string): string {
-    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'host';
+    const raw = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'host';
+    const slug = raw === 'ssh' ? 'ssh-host' : raw;
     let id = slug;
     for (let n = 2; this.entries.has(id); n++) id = `${slug}-${n}`;
     return id;
