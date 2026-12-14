@@ -377,9 +377,11 @@ Independently installed JEV uses the supported `loopx.extensions.progress_review
 API for typed triggers, receipt writing, completion requirements, criterion
 basis and evidence scope. Core retains the existing receipt and TypeScript
 decision owners. Observation grants no authority to settle a Turn or acknowledge
-an obligation. Only when this module is absent may JEV use the seven pinned
-private imports in `loopx_jev._review`. An incomplete or broken API fails
-on import. Retire those pins when support for pre-API releases ends.
+an obligation. JEV may use the seven pinned private imports in
+`loopx_jev._review` only for a Core without the public API. If the active
+Core or monolithic wheel lists the API in RECORD but its file is missing,
+import fails, just as it does for an incomplete API. Retire those pins
+when support for pre-API releases ends.
 
 The stdio relay cancels its owned process group on parent EOF, SIGTERM or
 SIGINT and waits for the existing supervisor's cleanup before exiting. POSIX

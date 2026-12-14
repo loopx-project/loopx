@@ -130,3 +130,24 @@ def test_jev_uses_the_installed_review_api_or_fails(monkeypatch: pytest.MonkeyPa
     monkeypatch.setitem(sys.modules, incomplete.__name__, incomplete)
     with pytest.raises(ImportError):
         runpy.run_path(str(adapter))
+
+
+@pytest.mark.parametrize("owner", ["loopx", "loopx-core"])
+def test_jev_rejects_missing_recorded_review_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str) -> None:
+    from loopx import extensions
+
+    adapter = PACKAGES_ROOT / "loopx-jev" / "src" / "loopx_jev" / "_review.py"
+    info = tmp_path / f"{owner.replace('-', '_')}-1.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(f"Name: {owner}\nVersion: 1.0\n", encoding="utf-8")
+    (info / "RECORD").write_text("loopx/extensions/progress_review.py,,\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "loopx.extensions.progress_review", raising=False)
+    # Metadata from a second installation must not disable legacy support.
+    paths = [str(tmp_path / "other/loopx/extensions")]
+    monkeypatch.setattr(extensions, "__path__", paths)
+    monkeypatch.setattr(extensions.__spec__, "submodule_search_locations", paths)
+    assert runpy.run_path(str(adapter))["criterion_basis"].__module__ == "<run_path>"
+    paths[:] = [str(tmp_path / "loopx/extensions")]
+    with pytest.raises(ImportError, match="loopx.extensions.progress_review"):
+        runpy.run_path(str(adapter))

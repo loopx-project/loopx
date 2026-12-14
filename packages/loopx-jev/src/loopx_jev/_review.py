@@ -6,6 +6,29 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
+
+def _require_legacy_core() -> None:
+    """A missing wheel file must not silently select private Core imports."""
+    import csv
+    from importlib.metadata import PackageNotFoundError, distribution
+
+    package = find_spec("loopx.extensions")
+    if package is None or not package.submodule_search_locations:
+        raise ImportError("Cannot locate the active loopx.extensions package")
+    roots = {Path(path).resolve() for path in package.submodule_search_locations}
+    for owner in ("loopx-core", "loopx"):
+        try:
+            installed = distribution(owner)
+        except PackageNotFoundError:
+            continue
+        if Path(installed.locate_file("loopx/extensions")).resolve() not in roots:
+            continue
+        # Distribution.files can omit deleted paths on newer Python versions.
+        record = installed.read_text("RECORD") or ""
+        if any(row and row[0] == "loopx/extensions/progress_review.py" for row in csv.reader(record.splitlines())):
+            raise ImportError(f"{owner} is missing its recorded loopx.extensions.progress_review API")
+
+
 if find_spec("loopx.extensions.progress_review") is not None:
     from loopx.extensions.progress_review import (
         AUTONOMOUS_REPLAN_ACK_MATERIAL_RUN_WINDOW,
@@ -26,6 +49,7 @@ if find_spec("loopx.extensions.progress_review") is not None:
         write_progress_review_receipt,
     )
 else:
+    _require_legacy_core()
     from loopx.capabilities.progress_review.receipt import (
         PROGRESS_REVIEW_PENDING_REASON,
         PROGRESS_REVIEW_RECEIPT_SCHEMA_VERSION,
