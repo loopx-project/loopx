@@ -167,6 +167,14 @@ def _lane_action_text(agent_lane_next_action: object) -> str:
 
 def _action_projection_compare_text(value: object) -> str:
     text = re.sub(r"\s+", " ", str(value or "").strip().lower())
+    truncated = text.endswith("…") and len(text) >= 33
+    if truncated:
+        text = text[:-1].rstrip()
+    text = re.sub(r"\*\*([^\s*](?:[^*]*?[^\s*])?)\*\*", r"\1", text)
+    text = re.sub(r"(`+)([^`]+)\1", r"\2", text)
+    if truncated:
+        text = re.sub(r"\*\*([^*]*)$", r"\1", text)
+        text = re.sub(r"`+([^`]*)$", r"\1", text)
     text = re.sub(r"^todo_[0-9a-z]+:\s*", "", text)
     text = re.sub(r"^p[0-9]+:\s*", "", text)
     text = re.sub(r"^\[(?:p[0-9]+|[^\]]+)\]\s*", "", text)
