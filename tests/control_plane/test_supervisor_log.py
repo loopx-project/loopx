@@ -267,6 +267,24 @@ def test_supervisor_observe_50_peers_hydrates_paginated_sqlite_projection_and_re
         assert fleet_repaired["unknown_liveness_peer_count"] == 0, fleet_repaired
         assert fleet_repaired["safe_for_host_restart"] is False, fleet_repaired
 
+        # Transient missing supplemental execution facts while the later-page lane remains held:
+        # active stays factual (0), unknown liveness rises (>0), and restart stays forbidden.
+        from loopx.cli_commands import support_control_supervisor
+
+        with monkeypatch.context() as patch:
+            patch.setattr(support_control_supervisor, "collect_agent_execution_facts", lambda **_kw: None)
+            unobserved = _run_json(observe_argv)
+            fleet_unobserved = unobserved["peer_fleet_summary"]
+            assert fleet_unobserved["active_execution_peer_count"] == 0, fleet_unobserved
+            assert fleet_unobserved["unknown_liveness_peer_count"] >= 1, fleet_unobserved
+            assert fleet_unobserved["safe_for_host_restart"] is False, fleet_unobserved
+
+        recovered = _run_json(observe_argv)
+        fleet_recovered = recovered["peer_fleet_summary"]
+        assert fleet_recovered["active_execution_peer_count"] == 1, fleet_recovered
+        assert fleet_recovered["unknown_liveness_peer_count"] == 0, fleet_recovered
+        assert fleet_recovered["safe_for_host_restart"] is False, fleet_recovered
+
     after_lock = _run_json(observe_argv)
     assert after_lock["peer_fleet_summary"]["active_execution_peer_count"] == 0
     assert after_lock["peer_fleet_summary"]["unknown_liveness_peer_count"] == 0

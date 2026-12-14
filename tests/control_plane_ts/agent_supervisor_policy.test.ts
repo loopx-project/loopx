@@ -465,4 +465,52 @@ test("buildSupervisorObservationPacket counts live lane and delegation_worker_ac
   assert.equal(unknownFleet.active_execution_peer_count, 0);
   assert.equal(unknownFleet.unknown_liveness_peer_count, 1);
   assert.equal(unknownFleet.safe_for_host_restart, false);
+
+  // Unobserved execution (missing, null, or empty object without lane) must count as unknown
+  // before applying display defaults, while an explicit observed idle lane remains safe.
+  const unobservedPkt = buildSupervisorObservationPacket(
+    "goal-liveness-unobserved",
+    {agent_id: "supervisor-0", supervised_agents: ["peer-missing", "peer-null", "peer-empty", "peer-idle"]},
+    {
+      ok: true,
+      attention_queue: {items: [{goal_id: "goal-liveness-unobserved", status: "active", waiting_on: "none"}]},
+      agent_management_projection: {
+        generated_at: "2026-12-14T00:00:00Z",
+        agents: [
+          {agent_id: "peer-missing", state: "registered"},
+          {agent_id: "peer-null", state: "registered", execution: null},
+          {agent_id: "peer-empty", state: "registered", execution: {}},
+          {agent_id: "peer-idle", state: "registered", execution: {lane: "absent"}},
+        ],
+      },
+    },
+    {
+      "peer-missing": {ok: true, ledger_count: 0, matched_count: 0, truncated: false, ledger: []},
+      "peer-null": {ok: true, ledger_count: 0, matched_count: 0, truncated: false, ledger: []},
+      "peer-empty": {ok: true, ledger_count: 0, matched_count: 0, truncated: false, ledger: []},
+      "peer-idle": {ok: true, ledger_count: 0, matched_count: 0, truncated: false, ledger: []},
+    },
+  );
+  const unobservedFleet = unobservedPkt.peer_fleet_summary as Record<string, unknown>;
+  assert.equal(unobservedFleet.active_execution_peer_count, 0);
+  assert.equal(unobservedFleet.unknown_liveness_peer_count, 3);
+  assert.equal(unobservedFleet.safe_for_host_restart, false);
+
+  const idleOnlyPkt = buildSupervisorObservationPacket(
+    "goal-liveness-idle",
+    {agent_id: "supervisor-0", supervised_agents: ["peer-idle"]},
+    {
+      ok: true,
+      attention_queue: {items: [{goal_id: "goal-liveness-idle", status: "active", waiting_on: "none"}]},
+      agent_management_projection: {
+        generated_at: "2026-12-14T00:00:00Z",
+        agents: [{agent_id: "peer-idle", state: "registered", execution: {lane: "absent"}}],
+      },
+    },
+    {"peer-idle": {ok: true, ledger_count: 0, matched_count: 0, truncated: false, ledger: []}},
+  );
+  const idleOnlyFleet = idleOnlyPkt.peer_fleet_summary as Record<string, unknown>;
+  assert.equal(idleOnlyFleet.active_execution_peer_count, 0);
+  assert.equal(idleOnlyFleet.unknown_liveness_peer_count, 0);
+  assert.equal(idleOnlyFleet.safe_for_host_restart, true);
 });

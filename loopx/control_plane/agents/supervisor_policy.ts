@@ -458,15 +458,17 @@ export function buildSupervisorObservationPacket(
     if (executionSummary.managed_session_active === true) {
       managedSessionActiveCount += 1;
     }
-    const rawExec = isPlainObject(member.execution) ? member.execution : {};
-    const rawLease = isPlainObject(rawExec.lease) ? rawExec.lease : null;
+    const rawExec = isPlainObject(member.execution) ? member.execution : null;
+    const rawLane = rawExec !== null ? pythonStrOrEmpty(rawExec.lane).trim().toLowerCase() : "";
+    const executionUnobserved = rawExec === null || rawLane.length === 0;
+    const rawLease = rawExec !== null && isPlainObject(rawExec.lease) ? rawExec.lease : null;
     const rawLeaseStatus = rawLease !== null ? pythonStrOrEmpty(rawLease.status).trim().toLowerCase() : "";
     const leaseUnknown = rawLease !== null && (
       rawLeaseStatus === LEASE_STATUS_UNAVAILABLE
       || (rawLeaseStatus === "active" && rawLease.expired === true)
     );
     const laneUnknown = EXECUTION_LANE_UNKNOWN_STATES.has(pythonStrOrEmpty(executionSummary.lane));
-    if (!offPageUnloaded && (!memberPresent || laneUnknown || leaseUnknown)) {
+    if (!offPageUnloaded && (!memberPresent || executionUnobserved || laneUnknown || leaseUnknown)) {
       unknownLivenessPeerCount += 1;
     }
     const staleHint = member.stale_claim_hint ?? null;
