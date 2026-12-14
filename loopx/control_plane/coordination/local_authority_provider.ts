@@ -29,7 +29,8 @@ type ProviderOpenReason =
   | "local_authority_provider_unavailable"
   | "local_authority_provider_missing"
   | "local_authority_provider_open_failed"
-  | "local_authority_provider_identity_mismatch";
+  | "local_authority_provider_identity_mismatch"
+  | "local_authority_provider_migrated";
 
 /**
  * The selector contains only public binding facts. Credentials and database
@@ -87,6 +88,12 @@ export function localAuthorityProviderPaths(root: string, goalId: string) {
   requireAuthorityStoreId(goalId, "goal id");
   return {marker: join(root, "authority", `provider-${createHash("sha256").update(goalId).digest("hex")}.json`),
     sqlite: join(root, "authority", "sqlite-v0"), file: join(root, "authority", "file-v0")};
+}
+
+export function egmMigrationMarkerPath(root: string, goalId: string): string {
+  if (!isAbsolute(root)) throw new Error("runtime root must be absolute");
+  requireAuthorityStoreId(goalId, "goal id");
+  return join(root, "authority", `egm-migrated-${createHash("sha256").update(goalId).digest("hex")}.json`);
 }
 
 function sourceFor(provider: LocalAuthorityProviderKind): LocalAuthoritySource {
@@ -222,6 +229,9 @@ export async function openLocalAuthorityStoreHandle(
   options: {existingOnly?: boolean} = {},
 ): Promise<LocalAuthorityStoreHandle> {
   const p = localAuthorityProviderPaths(root, goalId);
+  if (existsSync(egmMigrationMarkerPath(root, goalId))) {
+    throw new LocalAuthorityProviderOpenError(null, "local_authority_provider_migrated", "Goal authority has migrated to the EGM shared provider");
+  }
   let raw: string;
   try { raw = await readFile(p.marker, "utf8"); }
   catch (error) {
