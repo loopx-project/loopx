@@ -1386,9 +1386,9 @@ def _run_full_cli(raw_argv: list[str], *, rejection: _SelectedParseRejected | No
     from .python_install_owner import split_cli_compatibility_ready
 
     if _standalone_core() and not split_cli_compatibility_ready():
+        parser, _ = build_cli_parser()
         if rejection is not None:
             LoopXArgumentParser.error(rejection.parser, str(rejection))
-        parser, _ = build_cli_parser()
         parser.error(
             "this command or argument is unavailable in the standalone core; "
             "use its supported CLI options or the ordinary LoopX installation"
