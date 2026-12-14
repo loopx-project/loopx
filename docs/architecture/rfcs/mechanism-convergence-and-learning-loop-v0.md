@@ -410,8 +410,30 @@ completed successfully on Linux x86_64 with Python 3.11.18 and reported all
 3,260 cases missing from the first run. The selected and reported case IDs
 had the same digest, with zero overlap with the first run and zero cases left
 without an outcome. This checkpoint qualifies native test coverage for that
-fixed checkout. Linux qualification for later revisions and the installed
-Workbench combination remains open.
+fixed checkout. Later revisions need separate qualification.
+
+**Installed Workbench recovery on Linux.** At
+[`c5b76b3d23`](https://github.com/loopx-project/loopx/tree/c5b76b3d23e96b516ea724abf11530a8cd7be316),
+the Workbench installer ran with `--no-service` on Debian 12 ARM64. The daemon
+used the installed Core 2.4.3 CLI. Native Codex 0.177.4 ran with bubblewrap
+0.8.0 and a deterministic local provider. On both File and SQLite, a missing
+`.codex` directory prevented the Worker command from starting. The independent
+validator rejected the missing artifact. Explicit retry repeated validation
+without invoking the Host or debiting quota.
+
+After the fixture owner restored the directory, a fresh Turn completed the
+same Todo. A revision continued with the new role sessions. Each store recorded
+two debits. Replaying both successes added none. After restart the daemon
+returned all three receipts to their respective Controllers, rejected the
+other Controller and the Worker, and preserved journals, transcripts and
+debits byte for byte. This covers the daemon API and CLI. Browser, Core HTTP
+and automatic recovery remain outside this check.
+
+A separate SQLite control with all protected directories present failed to
+start the sandbox launcher with `CODEX_HOME` under `/tmp`. Moving the binary
+alone to `/usr/bin` did not help. A session home under the user's home
+directory succeeded with the workspace still under `/tmp`. The Worker
+permission profile stayed unchanged.
 
 The installed Core and Research 2.4.1 composition passed the shared regression
 on File and SQLite. After removal, the saved Turn command and a newly captured
@@ -661,6 +683,29 @@ design effort remain unmeasured. The observed difference in original acceptance
 covers one tight-budget pair. Matched policy benefit and forecast calibration
 remain open. [Read back observed handoff, original validation and replay for each Turn](https://github.com/loopx-project/loopx/pull/9688#issuecomment-7296065904).
 [LoopX source revision](https://github.com/loopx-project/loopx/tree/21c6ddf4782617b2eec4f733010bf8c79ed7e3d2)
+
+**Cross-task Recall comparison.** At
+[`e3973d33ea`](https://github.com/loopx-project/loopx/tree/e3973d33eaa652fa945ca3d7bb43d168e260930e),
+four SQLite task pairs used GPT-5.6-Sol at medium effort, one Turn per arm,
+a 150 s Host limit and 12 s for validation. Each cohort ran both orders.
+Cells show totals with Recall on / off. Elapsed time includes setup, execution,
+independent evaluation and journal verification. The on arm also pays the
+cold provider and seed costs once per cohort.
+
+| Cohort | Independent checks passed | Original settlements | Observed requests | Elapsed (s) | Child CPU (s) |
+| --- | --- | --- | --- | --- | --- |
+| Notification | 26 / 26 | 2 / 1 | 16 / 26 | 195.44 / 209.43 | 9.80 / 7.74 |
+| Retry predicate | 28 / 28 | 2 / 2 | 17 / 22 | 197.40 / 217.70 | 9.13 / 8.72 |
+
+The failed notification control remains in the totals. A separate pilot
+stopped on disk exhaustion before a pair completed. In the retry cohort,
+native time with Recall fell by 47.78 s before the decision receipt and
+rose by 4.37 s afterward. The recorded Host time forecasts had mean absolute
+errors of 18.10 / 45.31 s. A retrospective baseline using the earlier
+notification mean for each arm scored 2.48 / 1.59 s. The recorder contracts
+differed. Artifact Brier scores tied and settlement Brier was worse with
+Recall (0.00820 / 0.00745). These observations leave calibration and stable
+transfer open. Billing, human effort and operating costs remain incomplete.
 
 ### C1 cold full-context comparison on the native Host
 
@@ -1028,6 +1073,15 @@ the original Turn. A changed model or missing history blocked continuation
 without another model request or debit. These checks started with new
 bindings. Both comparisons used a local provider that returned fixed
 responses and wrote the fixture artifacts.
+
+**Legacy identity check.** Twelve installed Core 2.4.1 launches on File and
+SQLite varied the endpoint or output limit independently for each SDK.
+Changing the endpoint alone preserved the Turn key, native session ID and
+managed executor settings. SDK `0.1.5rc1` left no endpoint binding. With
+`0.2.2rc2`, the stored profile digest distinguished both changes. The
+[OAR profile](../../../loopx/hosts/dsh/session_profile.py) includes the
+execution engine. A matching historical SDK profile alone cannot authorize
+a change of engine.
 
 Before default adoption, verify that the installed OAR path can bind a
 legacy session to its original Goal, Agent, Todo and launch profile from
