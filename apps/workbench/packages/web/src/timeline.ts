@@ -1316,7 +1316,11 @@ export function durationLabel(startedAt: string, endedAt: string | null): string
 /** A tool call's own duration. Short calls keep one decimal, so instant calls do not all read "0s". */
 export function stepDurationLabel(startedAt?: string, endedAt?: string): string {
   if (!startedAt || !endedAt) return '';
-  const secs = Math.max(0, (Date.parse(endedAt) - Date.parse(startedAt)) / 1000);
+  return stepElapsedLabel(Date.parse(endedAt) - Date.parse(startedAt));
+}
+
+export function stepElapsedLabel(milliseconds: number): string {
+  const secs = Math.max(0, milliseconds / 1000);
   if (secs < 10) return t('duration.seconds', secs.toFixed(1));
   return wholeDurationLabel(secs);
 }
@@ -1435,6 +1439,8 @@ const RUN_GROUPS: Array<{ kinds: string[]; say: (n: number) => string }> = [
   { kinds: ['search'], say: (n) => t('run.search', n) },
   { kinds: ['fetch'], say: (n) => t('run.fetch', n) },
   { kinds: ['edit', 'write'], say: (n) => t('run.edit', n) },
+  // Core reports file-change operations without a full set of path identities.
+  { kinds: ['file_change'], say: (n) => t('run.fileChanges', n) },
   { kinds: ['create'], say: (n) => t('run.create', n) },
   { kinds: ['delete'], say: (n) => t('run.delete', n) },
   { kinds: ['move'], say: (n) => t('run.move', n) },
@@ -1456,9 +1462,14 @@ export function runSummary(steps: Step[]): { text: string; kind: string } {
   const known = new Set(RUN_GROUPS.flatMap((g) => g.kinds));
   for (const group of RUN_GROUPS) {
     const calls = steps.filter((s) => group.kinds.includes(s.kind));
-    // Three edits to one file changed one file. A call that does not say what it wrote counts as one.
-    const files = new Set(calls.flatMap((s) => (s.diffs.length ? s.diffs.map((d) => d.path) : [`call:${s.id}`])));
-    count(group.kinds[0], group.kinds[0] === 'edit' ? files.size : calls.length, group.say);
+    const kind = group.kinds[0];
+    if (kind === 'edit') {
+      // Three edits to one file changed one file. A call that does not say what it wrote counts as one.
+      const files = new Set(calls.flatMap((s) => (s.diffs.length ? s.diffs.map((d) => d.path) : [`call:${s.id}`])));
+      count(kind, files.size, group.say);
+    } else {
+      count(kind === 'file_change' ? 'edit' : kind, calls.length, group.say);
+    }
   }
   count('other', steps.filter((s) => !known.has(s.kind)).length, (n) => t('run.other', n));
   return { text: parts.length ? t('run.summary', parts) : '', kind: lead.kind };
