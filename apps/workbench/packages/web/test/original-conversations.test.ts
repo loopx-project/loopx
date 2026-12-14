@@ -1758,3 +1758,91 @@ test('an explicit original cannot drift to the sole remaining agent', async ctx 
   await act(async () => select.props.onClick());
   assert.ok(reads.some(url => url.includes('managed_agent_id=editor')));
 });
+
+test('an owner sees a verified receiver before the board or an unrelated Goal settles', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const requests: string[] = [];
+  const scope = (id: string) => ({ id, display_name: 'Drafts', registry_member: true, activation_state: 'active' });
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    requests.push(url);
+    assert.equal(init.method ?? 'GET', 'GET');
+    if (url.endsWith('?view=workspace-directory')) return Response.json({
+      ok: true, schema_version: 'loopx_workspace_directory_v1',
+      goals: [scope('slow'), scope('goal'), { ...scope('deleted'), registry_member: false },
+        { ...scope('linked'), source_access: { read_only: true } }, { ...scope('stopped'), activation_state: 'stopped' }],
+    });
+    if (url.includes('goal_id=slow')) return new Promise<Response>((_, reject) =>
+      init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
+    if (url.includes('managed_agent_id=writer')) return Response.json(directory);
+    if (url.includes('managed_agent_id=removed')) return new Response(null, { status: 409 });
+    return Response.json({ ...directory, sessions: [
+      { ...session, managed_agent_id: 'removed', channel_id: 'agent.removed' }, session,
+    ] });
+  });
+  const board = parseLoopxStatus({ run_history: { goals: [{ id: 'goal', coordination: { registered_agents: [] } }] } });
+  function List({ token, loaded }: { token?: string; loaded?: boolean }) {
+    const originals = useManagedSidebar(token, loaded ? board.goals : undefined, []);
+    return React.createElement('ol', {}, originals?.get('goal')?.map(row => row.sessionId));
+  }
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(React.createElement(List)); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.equal(requests.length, 0);
+  await act(async () => ui.update(React.createElement(List, { token: 'owner' })));
+  assert.deepEqual(ui.root.findByType('ol').children, ['second']);
+  assert.ok(requests.every(url => !/(deleted|linked|stopped|session_id=)/.test(url)));
+  await act(async () => ui.update(React.createElement(List, { token: 'owner', loaded: true })));
+  assert.deepEqual(ui.root.findByType('ol').children, []);
+  await act(async () => ui.update(React.createElement(List)));
+  assert.deepEqual(ui.root.findByType('ol').children, []);
+});
+
+test('a slow member cannot erase a verified sibling or publish after a change of owner', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const members = ['writer', 'reader', 'editor'];
+  const { goals } = parseLoopxStatus({ run_history: { goals: [
+    { id: 'goal', coordination: { registered_agents: members } },
+  ] } });
+  const sessions = members.map(id => ({
+    ...session, session_id: id, managed_agent_id: id, channel_id: 'agent.' + id,
+  }));
+  let deadline!: AbortController;
+  ctx.mock.method(AbortSignal, 'timeout', () => (deadline = new AbortController()).signal);
+  let late!: () => void;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const member = new URL(url, 'http://localhost').searchParams.get('managed_agent_id');
+    const owner = new Headers(init.headers).get('Authorization');
+    if (owner === 'Bearer other') return Response.json({ ...directory, sessions: [] });
+    if (!member) return Response.json({ ...directory, sessions });
+    if (member === 'reader') return new Promise<Response>((_, reject) =>
+      init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
+    const reply = () => Response.json({ ...directory, managed_agent_id: member,
+      sessions: sessions.filter(row => row.managed_agent_id === member) });
+    if (member === 'editor' && owner === 'Bearer next') {
+      return new Promise<Response>(resolve => { late = () => resolve(reply()); });
+    }
+    return reply();
+  });
+  function List({ token }: { token: string }) {
+    const originals = useManagedSidebar(token, goals, []);
+    return React.createElement('ol', {}, originals?.get('goal')?.map(row => row.sessionId));
+  }
+  const render = (token: string) => React.createElement(List, { token });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render('owner')); });
+  ctx.after(() => act(() => ui.unmount()));
+  const rows = () => ui.root.findByType('ol').children;
+  assert.deepEqual(rows(), ['writer']);
+  await act(async () => deadline.abort());
+  assert.deepEqual(rows(), ['writer', 'editor']);
+  await act(async () => ui.update(render('next')));
+  await act(async () => deadline.abort());
+  assert.deepEqual(rows(), ['writer']);
+  await act(async () => ui.update(render('other')));
+  await act(async () => late());
+  assert.deepEqual(rows(), []);
+});

@@ -815,6 +815,14 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     assert.equal(renderer.root.findByProps({ className: 'loop-goals-nav-count' }).children.join(''), '2');
     const original = { goalId: 'g-managed', agentId: 'release-reviewer', sessionId: 'receiver',
       executorId: 'local-adapter', instance: 'current', updatedAt: null };
+    await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [],
+      coreDirectory: { ...coreDirectory, goals: [], pending: true, originals: new Map([['g-managed', [
+        { ...original, goalTitle: 'Release checks' },
+      ]]]) },
+    })));
+    assert.equal(renderer.root.findAllByProps({ title: 'release-reviewer · local-adapter' }).length, 1);
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'loop-goal-new-chat-g-managed' }).length, 0);
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'loop-goal-rename-g-managed' }).length, 0);
     let selectedReceiver;
     await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [],
       coreDirectory: { ...coreDirectory, originals: new Map([['g-managed', [original]]]),
