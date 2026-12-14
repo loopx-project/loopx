@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .doctor_git import GitRevisionRelation
+
 
 RUNTIME_ACTIVATION_QUALIFICATION_SCHEMA_VERSION = (
     "loopx_runtime_activation_qualification_v0"
@@ -31,28 +33,89 @@ def _immutable_source_commit(source: dict[str, Any]) -> str | None:
     return ref.lower() if _FULL_COMMIT_PATTERN.fullmatch(ref) else None
 
 
+def _normalized_commit(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped.lower() if stripped else None
+
+
+def _validated_revision_relation(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        relation = GitRevisionRelation(value)
+    except ValueError:
+        return None
+    return None if relation is GitRevisionRelation.UNKNOWN else relation.value
+
+
+def _doctor_stale_only_from_commit_behind(install_freshness: dict[str, Any]) -> bool:
+    """Return True when doctor marked requires_upgrade solely due to commit staleness."""
+    if install_freshness.get("status") != "stale":
+        return False
+    if install_freshness.get("manifest_source_freshness_relation") != "installed_behind":
+        return False
+    age_hours = install_freshness.get("release_age_hours")
+    stale_after = install_freshness.get("stale_after_hours")
+    if (
+        isinstance(age_hours, (int, float))
+        and not isinstance(age_hours, bool)
+        and isinstance(stale_after, (int, float))
+        and not isinstance(stale_after, bool)
+        and age_hours > stale_after
+    ):
+        return False
+    return True
+
+
 def runtime_activation_qualification(
     *,
     install_freshness: dict[str, Any],
     source: dict[str, Any],
     resolved_source_commit: str | None = None,
+    resolved_revision_relation: str | None = None,
     selected_source_unresolved: bool = False,
 ) -> dict[str, Any]:
     """Return the typed activation qualification for an archive-snapshot install."""
 
     installed_commit = install_freshness.get("manifest_source_git_commit")
-    target_commit = install_freshness.get("freshness_source_git_commit")
+    installed_norm = _normalized_commit(installed_commit)
+    doctor_target_commit = install_freshness.get("freshness_source_git_commit")
+    doctor_target_norm = _normalized_commit(doctor_target_commit)
+    target_commit = doctor_target_commit
     revision_relation = install_freshness.get("manifest_source_freshness_relation")
-    selected_commit = _immutable_source_commit(source) or resolved_source_commit
-    if selected_commit and target_commit != selected_commit:
-        # A selected immutable ref or freshly resolved remote ref supersedes a
-        # doctor comparison for a different or older source. Its commit can
-        # prove equality, but not ancestry when the object graph is absent.
-        target_commit = selected_commit
-        revision_relation = (
-            "same" if isinstance(installed_commit, str)
-            and installed_commit.lower() == selected_commit else None
-        )
+    immutable_commit = _immutable_source_commit(source)
+    resolved_norm = _normalized_commit(resolved_source_commit)
+    selected_commit = immutable_commit or resolved_norm
+    validated_resolved_relation = _validated_revision_relation(
+        resolved_revision_relation
+    )
+    target_superseded = False
+    if selected_commit:
+        if doctor_target_norm != selected_commit:
+            # A selected immutable ref or freshly resolved remote ref supersedes a
+            # doctor comparison for a different or older source. Its commit can
+            # prove equality, or carry an explicitly verified ancestry relation.
+            target_superseded = True
+            target_commit = selected_commit
+            if installed_norm and installed_norm == selected_commit:
+                revision_relation = "same"
+            elif (
+                validated_resolved_relation is not None
+                and validated_resolved_relation != "same"
+            ):
+                revision_relation = validated_resolved_relation
+            else:
+                revision_relation = None
+        elif installed_norm and installed_norm == selected_commit:
+            revision_relation = "same"
+        elif (
+            revision_relation not in {"installed_behind", "installed_ahead", "diverged"}
+            and validated_resolved_relation
+            in {"installed_behind", "installed_ahead", "diverged"}
+        ):
+            revision_relation = validated_resolved_relation
     qualified_repo = install_freshness.get("manifest_source_repo")
     qualified_ref = install_freshness.get("manifest_source_ref")
     selected_repo = source.get("repo")
@@ -61,10 +124,9 @@ def runtime_activation_qualification(
         "manifest_package_version_matches_runtime"
     )
     requires_upgrade = install_freshness.get("requires_upgrade")
-    has_commit_pair = all(
-        isinstance(commit, str) and bool(commit)
-        for commit in (installed_commit, target_commit)
-    )
+    target_norm = _normalized_commit(target_commit)
+    has_commit_pair = bool(installed_norm and target_norm)
+    commits_match = has_commit_pair and installed_norm == target_norm
     repo_matches = all(
         isinstance(value, str) and bool(value)
         for value in (qualified_repo, selected_repo)
@@ -102,7 +164,7 @@ def runtime_activation_qualification(
         successor_kind = "activation_qualification"
         reason = "trusted source lineage does not identify the selected update source"
     elif has_commit_pair and (
-        installed_commit == target_commit or revision_relation == "installed_ahead"
+        commits_match or revision_relation == "installed_ahead"
     ):
         decision = "runtime_active"
         runtime_active = True
@@ -119,12 +181,34 @@ def runtime_activation_qualification(
         successor_kind = "activation_qualification"
         reason = (
             "installed source commit does not match the selected immutable source commit"
+            if immutable_commit
+            else "installed source commit does not match the resolved target source commit"
         )
     else:
         decision = "activation_qualification_required"
         runtime_active = None
         successor_kind = "activation_qualification"
         reason = "trusted installed-versus-target source lineage is unavailable"
+
+    if decision == "release_or_install_successor_required":
+        requires_upgrade = True
+    elif (
+        decision == "runtime_active"
+        and target_superseded
+        and requires_upgrade is True
+        and _doctor_stale_only_from_commit_behind(install_freshness)
+    ):
+        requires_upgrade = False
+
+    target_source_label = install_freshness.get("freshness_source_label")
+    if (
+        (target_superseded or not target_source_label)
+        and isinstance(selected_repo, str)
+        and selected_repo
+        and isinstance(selected_ref, str)
+        and selected_ref
+    ):
+        target_source_label = f"{selected_repo}@{selected_ref}"
 
     return {
         "schema_version": RUNTIME_ACTIVATION_QUALIFICATION_SCHEMA_VERSION,
@@ -133,7 +217,7 @@ def runtime_activation_qualification(
         "installed_release_id": install_freshness.get("release_id"),
         "installed_version": install_freshness.get("current_version"),
         "installed_source_commit": installed_commit,
-        "target_source_label": install_freshness.get("freshness_source_label"),
+        "target_source_label": target_source_label,
         "target_source_commit": target_commit,
         "revision_relation": revision_relation,
         "qualified_source": {

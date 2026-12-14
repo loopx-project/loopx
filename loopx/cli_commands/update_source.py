@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from .update_artifact import resolve_artifact, target_direction
 from ..activation_qualification import runtime_activation_qualification
+from ..doctor_git import GitRevisionRelation
 from ..python_install_owner import SPLIT_UPDATE_GUIDANCE
 
 
@@ -144,18 +145,30 @@ def prepare_target(payload: dict[str, Any], *, freshness: dict, resolve_remote: 
             reason = "Source target could not be locked; retry online or select a full commit SHA"
     source["resolved_revision"] = target
     current = freshness.get("manifest_source_git_commit")
+    commits_match = (
+        isinstance(current, str)
+        and isinstance(target, str)
+        and current.lower() == target.lower()
+    )
     direction = target_direction(source["repo"], current, target) if target and resolve_remote and (
         source["distribution"] == "runtime" or payload["execute_requested"]) else (
-        "identical" if current and current == target else "unknown")
+        "identical" if commits_match else "unknown")
     source["direction"] = direction
     source["allow_downgrade"] = allow_downgrade
     if target:
         source["target_status"] = "resolved"
         payload["source_commit_check"].update(status="available", target_commit=target,
-            matches_current=current == target,
+            matches_current=commits_match,
             reason="Target revision resolved before installation")
+        resolved_relation = {
+            "identical": GitRevisionRelation.SAME.value,
+            "ahead": GitRevisionRelation.INSTALLED_BEHIND.value,
+            "behind": GitRevisionRelation.INSTALLED_AHEAD.value,
+            "diverged": GitRevisionRelation.DIVERGED.value,
+        }.get(direction)
         payload["runtime_activation_qualification"] = runtime_activation_qualification(
             install_freshness=freshness, source=source, resolved_source_commit=target,
+            resolved_revision_relation=resolved_relation,
             selected_source_unresolved=False)
     # An explicit arbitrary archive remains a developer compatibility path.
     # Never infer direction from SHA ordering, release age or UI timestamps.
@@ -171,7 +184,7 @@ def prepare_target(payload: dict[str, Any], *, freshness: dict, resolve_remote: 
         payload["next_action"] = {"kind": "review_update_target", "mutating": False,
             "requires_explicit_approval": False, "command": None, "reason": reason}
     elif target and source["distribution"] == "runtime":
-        recommendation = "Target revision is already installed; apply revalidates it" if current == target else "Prebuilt target resolved; review the installation and activation result"
+        recommendation = "Target revision is already installed; apply revalidates it" if commits_match else "Prebuilt target resolved; review the installation and activation result"
         payload["recommended_action"] = recommendation
         payload["next_action"]["reason"] = recommendation
     payload["plan"]["distribution"] = source["distribution"]
