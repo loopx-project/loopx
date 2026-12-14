@@ -231,7 +231,10 @@ def _retarget_observer(payload: dict, python: str, core: Path) -> dict:
             "ProgramArguments": [python, *payload["ProgramArguments"][1:]]}
 
 
-def _observer_source(path: Path, pinned: bool) -> tuple[bytes, dict] | None:
+def _observer_source(path: Path, pinned: bool, chat: Path) -> tuple[bytes, dict[str, object], Path] | None:
+    """Only the observer bound to this Chat account root participates."""
+    if not path.exists() and not path.is_symlink():
+        return None
     try:
         if path.is_symlink():
             raise ValueError("native_observer_route_unverified")
@@ -244,7 +247,9 @@ def _observer_source(path: Path, pinned: bool) -> tuple[bytes, dict] | None:
             raise ValueError("native_observer_route_unverified") from exc
         return None
     if pinned or payload.get("LoopXRuntimeBinding") == _RUNTIME_BINDING:
-        return original, payload
+        root = _observer_route(payload).resolve()
+        if root == _chat_account_root(plistlib.loads(chat.read_bytes())):
+            return original, payload, root
     return None
 
 
@@ -687,32 +692,30 @@ def _align_managed_runtime(
     observer_root = None
     native = expected_observer = None
     pinned = _provider_pinned(python)
-    source = _observer_source(observer, pinned) if chat and observer.exists() else None
+    source = _observer_source(observer, pinned, chat[0]) if chat else None
     if source:
-        original, payload = source
-        root = _observer_route(payload)
-        if root.resolve() == _chat_account_root(plistlib.loads(chat[0].read_bytes())):
-            if not pinned:
-                raise activation.RuntimeActivationDeferred("native_observer_provider_binding_required", [_OBSERVER_LABEL])
-            native = _native_package(python)
-            expected_observer = native.observer_build_identity()
-            loaded, pid = activation._managed_service_state(observer)
-            if not loaded or not pid:
-                raise ValueError("native_observer_owner_unverified")
-            observer_root = root
-            # A compatible roll keeps the observer pinned to the supervisor.
-            # A provider change still needs the ordinary fenced handoff.
-            if rolling and _retarget_observer(payload, python, rolling[3]) != payload:
-                rolling = None
-            candidate = _retarget_observer(payload, python, rolling[3] if rolling else target)
-            if candidate != payload:
-                originals[observer] = original
-                updates[observer] = plistlib.dumps(candidate)
-                pids[observer] = pid
-                # The hosted contender must stop before the standalone owner.
-                if chat[0] not in updates:
-                    originals[chat[0]] = updates[chat[0]] = chat[0].read_bytes()
-                    pids[chat[0]] = activation._managed_service_pid(chat[0])
+        original, payload, root = source
+        if not pinned:
+            raise activation.RuntimeActivationDeferred("native_observer_provider_binding_required", [_OBSERVER_LABEL])
+        native = _native_package(python)
+        expected_observer = native.observer_build_identity()
+        loaded, pid = activation._managed_service_state(observer)
+        if not loaded or not pid:
+            raise ValueError("native_observer_owner_unverified")
+        observer_root = root
+        # A compatible roll keeps the observer pinned to the supervisor.
+        # A provider change still needs the ordinary fenced handoff.
+        if rolling and _retarget_observer(payload, python, rolling[3]) != payload:
+            rolling = None
+        candidate = _retarget_observer(payload, python, rolling[3] if rolling else target)
+        if candidate != payload:
+            originals[observer] = original
+            updates[observer] = plistlib.dumps(candidate)
+            pids[observer] = pid
+            # The hosted contender must stop before the standalone owner.
+            if chat[0] not in updates:
+                originals[chat[0]] = updates[chat[0]] = chat[0].read_bytes()
+                pids[chat[0]] = activation._managed_service_pid(chat[0])
     if rolling:
         # The supervisor keeps its bootstrap and observer. Only the Status
         # service, if changed, participates in the launchd transaction.
@@ -730,10 +733,14 @@ def _align_managed_runtime(
         if not rolling:
             return
         _, pid, original, _ = rolling
+        verify_retained_observer()
         if (chat[0].is_symlink() or chat[0].read_bytes() != original
                 or activation._managed_service_state(chat[0]) != (True, pid)):
             raise ValueError("service_runtime_route_unverified")
-        verify_retained_observer()
+        # A healthy process can still refer to a previous registration.
+        # Re-read the actual binding after both readiness waits.
+        if _observer_source(observer, pinned, chat[0]) != source:
+            raise ValueError("native_observer_route_unverified")
         if expected_python_identity is not None and qualify_expected_python_runtime(
                 executable, expected_python_identity) != (target, identity, python):
             raise activation.RuntimeActivationIdentityUnverified()
