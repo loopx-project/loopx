@@ -12,6 +12,42 @@ from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
 from test_managed_goal_continuation import _qualified_progress_execution
 
 
+def test_only_a_bounded_review_requires_a_work_link_before_ack(monkeypatch):
+    def work(todo, **kwargs):
+        return {"todo_id": todo, "status": "open", "task_class": "advancement_task", "claimed_by": "worker", **kwargs}
+
+    monkeypatch.setattr(routes, "native_agent_todos", lambda *_: [
+        work("alternative"), work("archived", status="done"), work("peer", claimed_by="other"),
+        work("check", task_class="continuous_monitor"), work("open", claimed_by=None), work("empty", claimed_by=""),
+        work("dependent", depends_on=["alternative"]), work("paused", resume_ready=False),
+        work("blocked"), work("restricted", goal_acceptance_guard={"allowed": False}),
+    ])
+    actor = {"agent_id": "worker"}
+    trigger = {"kind": "periodic_review_due"}
+    authority = {"autonomous_replan_obligation": {"triggers": [trigger]},
+                 "agent_todo_summary": {"blocker_items": [{"todo_id": "blocked"}]}}
+
+    def missing(*entries, path="replan", **changes):
+        result = {"result_kind": "replan_required", "agent_vision_json": json.dumps({
+            "state": "vision_patch_proposed", "path_delta": {"outcome": path}, "todo_delta": entries,
+        }), **changes}
+        return routes.unlinked_segment_review(None, actor, authority, result)
+
+    assert missing() is None
+    trigger["todo_id"] = "current"
+    assert missing() == "current"
+    assert missing("Continue current") == "current"
+    assert missing("retain:absent", "retain:peer", "retain:archived", "retain:check") == "current"
+    for unavailable in ("open", "empty", "dependent", "paused", "restricted", "blocked"):
+        assert missing("retain:" + unavailable) == "current"
+    assert missing("retain:current", path="continue") is None
+    assert missing("retain:alternative") is None
+    assert missing(path="stop") is None
+    assert missing(result_kind="wait") is None
+    assert missing(result_kind="user_action_required") is None
+    assert missing(replan_successor_json=json.dumps({"mode": "create_successor"})) is None
+
+
 @pytest.mark.parametrize("choice", [False, True])
 def test_segment_requires_the_last_slot_then_a_linked_review_and_survives_paging(tmp_path, monkeypatch, choice):
     sid, task, other = "original", "todo_1", "todo_2"

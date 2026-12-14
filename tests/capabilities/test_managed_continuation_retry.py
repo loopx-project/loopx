@@ -232,7 +232,8 @@ def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_pa
     assert continuation.should_wake_managed_continuation(answer)
     answer["_automatic_continuation"] = True
     assert located() is None
-    assert not continuation.should_wake_managed_continuation(answer)
+    # A newly settled final slot wakes Quota for review, never for manual credit.
+    assert continuation.should_wake_managed_continuation(answer)
     del answer["_automatic_continuation"]
     assert located() is None
     assert not continuation.should_wake_managed_continuation(answer)

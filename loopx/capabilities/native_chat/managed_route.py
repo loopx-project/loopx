@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime
 from typing import Any
 
@@ -16,10 +18,10 @@ from ...control_plane.turn_driver.turn_journal_runtime import interpret_turn_jou
 from .managed_history import ManagedHistory, managed_history
 from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, _owned_execution, choice_operation, completed_native_execution,
-    replan_operation,
+    recent_automatic_turns, replan_operation,
 )
-from .steward_commands import native_goal_source
-from .steward_monitor_turns import ADVANCEMENT_ATTEMPT_SUFFIXES
+from .steward_commands import native_agent_todos, native_goal_source
+from .steward_monitor_turns import ADVANCEMENT_ATTEMPT_SUFFIXES, advancement_turn_id
 
 _LAST = f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1}"
 
@@ -126,6 +128,10 @@ def _next_segment(revision: str) -> str:
     return "advancement." + hashlib.sha256((revision + ".reviewed").encode()).hexdigest()[:40]
 
 
+def _last_slot(ref: Mapping[str, Any]) -> bool:
+    return any(ref["client"].endswith(_LAST + suffix) for suffix in ADVANCEMENT_ATTEMPT_SUFFIXES)
+
+
 def reviewed_revisions(
     store: Any, controller: Any, actor: dict[str, Any], revisions: dict[str, str], history: list[dict[str, Any]],
     *, index: ManagedHistory | None = None,
@@ -147,7 +153,7 @@ def reviewed_revisions(
 
     def confirmed(todo: str, revision: str, started: datetime | None) -> bool:
         last = index.last.get((todo, revision))
-        if not last or not any(last["client"].endswith(_LAST + s) for s in ADVANCEMENT_ATTEMPT_SUFFIXES):
+        if not last or not _last_slot(last):
             return False
         limit = store.load_turn(sid, last["id"])
         ended = parse_timestamp(limit["completed_at"])
@@ -191,3 +197,89 @@ def reviewed_revisions(
                 result[todo] = revision
             break
     return result
+
+
+def unlinked_segment_review(
+    controller: Any, actor: Mapping[str, Any], authority: Mapping[str, Any], result: Mapping[str, Any],
+) -> str | None:
+    """Check the admitted review before a missing work link can consume its only ACK."""
+    from .steward_turn_common import as_dict_list, as_mapping
+
+    obligation = as_mapping(authority.get("autonomous_replan_obligation"))
+    boundary = next((
+        str(t["todo_id"]) for t in as_dict_list(obligation.get("triggers"))
+        if t.get("kind") == "periodic_review_due" and isinstance(t.get("todo_id"), str)
+    ), None)
+    if not boundary or result.get("result_kind") != "replan_required" or result.get("replan_successor_json"):
+        return None
+    try:
+        vision = as_mapping(json.loads(str(result.get("agent_vision_json") or "{}")))
+    except ValueError:
+        return None  # Malformed payloads belong to the ordinary schema validator.
+    outcome = as_mapping(vision.get("path_delta")).get("outcome")
+    if outcome == "stop":
+        return None
+    if outcome in ("continue", "replan") and vision.get("state") == "vision_patch_proposed":
+        entries = vision.get("todo_delta")
+        links = {todo for _, todo in parse_vision_todo_delta_entries(entries if isinstance(entries, list) else [])}
+        if boundary in links:
+            return None
+        if links:
+            # Suggestions may include work that this session cannot take. Apply
+            # the same eligibility check as the upcoming automatic wake.
+            from .managed_goal_continuation import _excluded_summary_todo_ids, _is_runnable_advancement_row, _todo_index
+
+            try:
+                todos = _todo_index(native_agent_todos(controller, actor))
+            except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+                return boundary
+            excluded = _excluded_summary_todo_ids(dict(authority))
+            if any(_is_runnable_advancement_row(
+                todos[tid], agent=actor["agent_id"], excluded_ids=excluded, todos_by_id=todos,
+            ) for tid in links if tid in todos):
+                return None
+    return boundary
+
+
+def segment_review_scope(
+    controller: Any, store: Any, actor: dict[str, Any], *, session: Mapping[str, Any] | None = None,
+) -> AbstractContextManager[None]:
+    """Offer only a proven, current limit to the regular Quota history reader."""
+    from ...control_plane.work_items.replan_history_codec import bounded_progress_review
+
+    sid = actor["session_id"]
+    try:
+        if session is None:
+            session = store.load_session(sid)
+        if session.get("continue_goal") is not True:
+            return nullcontext()
+        index = managed_history(store, sid, None)
+        candidates = {todo for (todo, _), ref in index.last.items() if _last_slot(ref)}
+        if not candidates:
+            return nullcontext()
+        original = {
+            str(row["todo_id"]): advancement_turn_id(row)
+            for row in native_agent_todos(controller, actor)
+            if row.get("todo_id") in candidates and row.get("status") == "open"
+            and row.get("task_class") == "advancement_task" and row.get("claimed_by") == actor["agent_id"]
+        }
+        history = recent_automatic_turns(store, session, actor, original)
+        current = reviewed_revisions(store, controller, actor, original, history, index=index)
+        ends = []
+        for todo, revision in current.items():
+            ref = index.last.get((todo, revision))
+            if ref and _last_slot(ref):
+                turn = store.load_turn(sid, ref["id"])
+                if turn.get("_automatic_continuation") is True and _exhausted(
+                    store, controller, actor, turn, todo, revision, index,
+                ):
+                    ends.append(SettlementIdentity(
+                        actor["goal_id"], actor["agent_id"], todo, turn["loopx_request"]["turn_instance_id"],
+                    ))
+        if ends:
+            _, root = native_goal_source(controller, actor["goal_id"])
+            return bounded_progress_review(root, actor.get("goal_instance_id"), tuple(ends))
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        # Missing evidence never shortens the configured review window.
+        pass
+    return nullcontext()
