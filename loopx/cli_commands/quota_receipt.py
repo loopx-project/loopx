@@ -6,7 +6,9 @@ import argparse
 from collections.abc import Callable, Mapping
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 
 from ..control_plane.quota.heartbeat_receipt import (
     find_heartbeat_receipt,
@@ -21,6 +23,79 @@ from ..turn_identity import normalize_turn_instance_id
 
 
 QUOTA_RECEIPT_READBACK_SCHEMA = "quota_receipt_readback_v0"
+
+
+def _require_identifier(value: object, *, flag: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{flag} must be non-empty")
+    if "\x00" in value or "\n" in value or "\r" in value:
+        raise ValueError(f"{flag} must not contain control characters")
+    if value != value.strip():
+        raise ValueError(f"{flag} must not have leading or trailing whitespace")
+    return value
+
+
+def _stat_symlink_or_entry(
+    path: Path, *, broken_message: str, access_message: str
+) -> os.stat_result | None:
+    try:
+        lstat_info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(access_message) from exc
+    if not stat.S_ISLNK(lstat_info.st_mode):
+        return lstat_info
+    try:
+        return path.stat()
+    except OSError as exc:
+        raise ValueError(broken_message) from exc
+
+
+def _validate_ancestors(path: Path, *, flag: str) -> None:
+    for parent in path.parents:
+        parent_stat = _stat_symlink_or_entry(
+            parent,
+            broken_message=f"{flag} parent path must not be a broken symlink",
+            access_message=f"{flag} parent path is not accessible",
+        )
+        if parent_stat is not None and not stat.S_ISDIR(parent_stat.st_mode):
+            raise ValueError(f"{flag} parent path must be a directory")
+
+
+def _validate_directory_target(path: Path, *, flag: str) -> Path:
+    try:
+        expanded = path.expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} home directory could not be resolved") from exc
+    _validate_ancestors(expanded, flag=flag)
+    target_stat = _stat_symlink_or_entry(
+        expanded,
+        broken_message=f"{flag} must not be a broken symlink",
+        access_message=f"{flag} is not accessible",
+    )
+    if target_stat is not None and not stat.S_ISDIR(target_stat.st_mode):
+        raise ValueError(f"{flag} must be a directory")
+    return expanded
+
+
+def _validate_file_target(path: Path, *, flag: str) -> Path:
+    try:
+        expanded = path.expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} home directory could not be resolved") from exc
+    _validate_ancestors(expanded, flag=flag)
+    target_stat = _stat_symlink_or_entry(
+        expanded,
+        broken_message=f"{flag} must not be a broken symlink",
+        access_message=f"{flag} is not accessible",
+    )
+    if target_stat is not None:
+        if stat.S_ISDIR(target_stat.st_mode):
+            raise ValueError(f"{flag} must be a regular file, not a directory")
+        if not stat.S_ISREG(target_stat.st_mode):
+            raise ValueError(f"{flag} must be a regular file")
+    return expanded
 
 
 def _clean_text_list(value: object, *, limit: int) -> list[str]:
@@ -170,18 +245,43 @@ def read_quota_receipt(
 ) -> dict[str, object]:
     payload: dict[str, object] = {"ok": False, "schema_version": QUOTA_RECEIPT_READBACK_SCHEMA}
     try:
-        if not (args.goal_id and args.agent_id and args.turn_instance_id):
+        if args.goal_id is None or args.agent_id is None or args.turn_instance_id is None:
             raise ValueError("quota receipt requires --goal-id, --agent-id and --turn-instance-id")
-        goal_id = validate_goal_id_path_segment(args.goal_id)
-        turn_id = normalize_turn_instance_id(args.turn_instance_id)
+        goal_id = validate_goal_id_path_segment(
+            _require_identifier(args.goal_id, flag="--goal-id")
+        )
+        agent_id = _require_identifier(args.agent_id, flag="--agent-id")
+        turn_id = normalize_turn_instance_id(
+            _require_identifier(args.turn_instance_id, flag="--turn-instance-id")
+        )
         assert turn_id is not None
-        registry = load_registry(registry_path)
+        normalized_runtime_root_arg: str | None = None
+        if runtime_root_arg is not None:
+            if not isinstance(runtime_root_arg, str) or not runtime_root_arg.strip():
+                raise ValueError("--runtime-root must be a non-empty directory path")
+            if "\x00" in runtime_root_arg or "\n" in runtime_root_arg or "\r" in runtime_root_arg:
+                raise ValueError("--runtime-root must not contain control characters")
+            normalized_runtime_root_arg = str(
+                _validate_directory_target(Path(runtime_root_arg), flag="--runtime-root")
+            )
+        validated_registry = _validate_file_target(registry_path, flag="--registry")
+        try:
+            registry = load_registry(validated_registry)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RuntimeError) as exc:
+            raise ValueError("registry must be readable JSON") from exc
         if find_registry_goal(registry, goal_id) is None:
             raise ValueError("quota receipt requires a registered Goal")
-        runtime_root = resolve_runtime_root(registry, runtime_root_arg, registry_path=registry_path)
+        runtime_root = _validate_directory_target(
+            resolve_runtime_root(
+                registry,
+                normalized_runtime_root_arg,
+                registry_path=validated_registry,
+            ),
+            flag="--runtime-root",
+        )
         goal_ref = goal_ref_resolver()
         event = find_heartbeat_receipt(
-            runtime_root, goal_id=goal_id, agent_id=args.agent_id, turn_instance_id=turn_id,
+            runtime_root, goal_id=goal_id, agent_id=agent_id, turn_instance_id=turn_id,
             goal_ref=goal_ref,
         )
         receipt_view = (
@@ -189,23 +289,27 @@ def read_quota_receipt(
             if event is not None else None
         )
         payload.update(
-            ok=True, goal_id=goal_id, agent_id=args.agent_id, turn_instance_id=turn_id,
+            ok=True, goal_id=goal_id, agent_id=agent_id, turn_instance_id=turn_id,
             heartbeat_receipt=receipt_view,
         )
         if getattr(args, "include_settlement", False):
             payload.update(
                 _verified_settlement_projection(
                     runtime_root=runtime_root,
-                    registry_path=registry_path,
+                    registry_path=validated_registry,
                     goal_id=goal_id,
-                    agent_id=args.agent_id,
+                    agent_id=agent_id,
                     turn_id=turn_id,
                     heartbeat_receipt=receipt_view,
                     goal_ref=goal_ref,
                 )
             )
     except (OSError, RuntimeError, ValueError) as exc:
-        payload["error"] = str(exc)
+        payload["error"] = (
+            "quota receipt filesystem operation failed"
+            if isinstance(exc, OSError)
+            else str(exc)
+        )
     return payload
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -168,6 +169,67 @@ def _selection_refusal(payload: dict[str, Any], rejection: dict[str, Any], *,
         {**diagnostic, "reason": "Increase the output limit and retry this read on the same capture."}, diagnostic)
 
 
+def _validate_non_empty_cli_path(
+    raw_value: object, *, flag: str, expect_dir: bool
+) -> Path:
+    if isinstance(raw_value, Path):
+        raw_value = str(raw_value)
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        raise ValueError(f"{flag} must be a non-empty path")
+    if "\x00" in raw_value or "\n" in raw_value or "\r" in raw_value:
+        raise ValueError(f"{flag} must not contain control characters")
+    try:
+        expanded = Path(raw_value).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} home directory could not be resolved") from exc
+    for parent in expanded.parents:
+        try:
+            parent_lstat = parent.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(f"{flag} parent path is not accessible") from exc
+        if stat.S_ISLNK(parent_lstat.st_mode):
+            try:
+                parent_stat = parent.stat()
+            except OSError as exc:
+                raise ValueError(f"{flag} parent path must not be a broken symlink") from exc
+            if not stat.S_ISDIR(parent_stat.st_mode):
+                raise ValueError(f"{flag} parent path must be a directory")
+        elif not stat.S_ISDIR(parent_lstat.st_mode):
+            raise ValueError(f"{flag} parent path must be a directory")
+    try:
+        target_lstat = expanded.lstat()
+    except FileNotFoundError:
+        return expanded
+    except OSError as exc:
+        raise ValueError(f"{flag} is not accessible") from exc
+    if stat.S_ISLNK(target_lstat.st_mode):
+        try:
+            target_stat = expanded.stat()
+        except OSError as exc:
+            raise ValueError(f"{flag} must not be a broken symlink") from exc
+    else:
+        target_stat = target_lstat
+    if expect_dir:
+        if not stat.S_ISDIR(target_stat.st_mode):
+            raise ValueError(f"{flag} must be a directory")
+    else:
+        if stat.S_ISDIR(target_stat.st_mode):
+            raise ValueError(f"{flag} must be a regular file, not a directory")
+        if not stat.S_ISREG(target_stat.st_mode):
+            raise ValueError(f"{flag} must be a regular file")
+    return expanded
+
+
+def _validate_non_empty_digest_flag(raw_value: object, *, flag: str) -> str:
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        raise ValueError(f"{flag} must be non-empty")
+    if "\x00" in raw_value or "\n" in raw_value or "\r" in raw_value:
+        raise ValueError(f"{flag} must not contain control characters")
+    return raw_value
+
+
 def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, Any] | None = None,
                          next_page_bytes: int | None = None,
                          next_page_output_bytes: int | None = None,
@@ -182,15 +244,48 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
     """
     runtime_retry_command: str | None = None
     try:
-        digest = getattr(args, "capture_sha256", None)
-        value = getattr(args, "capture_file", None)
-        reference_file = getattr(args, "reference_file", None)
+        raw_digest = getattr(args, "capture_sha256", None)
+        raw_selection_digest = getattr(args, "selection_sha256", None)
+        raw_value = getattr(args, "capture_file", None)
+        raw_reference_file = getattr(args, "reference_file", None)
+        raw_codex_dir = getattr(args, "codex_context_dir", None)
+        raw_codex_root = getattr(args, "codex_context_root", None)
+        digest: Any = (
+            _validate_non_empty_digest_flag(raw_digest, flag="--capture-sha256")
+            if raw_digest is not None
+            else None
+        )
+        selection_digest = (
+            _validate_non_empty_digest_flag(raw_selection_digest, flag="--selection-sha256")
+            if raw_selection_digest is not None
+            else None
+        )
+        value: Any = (
+            str(_validate_non_empty_cli_path(raw_value, flag="--capture-file", expect_dir=False))
+            if raw_value is not None
+            else None
+        )
+        reference_file: Any = (
+            str(_validate_non_empty_cli_path(raw_reference_file, flag="--reference-file", expect_dir=False))
+            if raw_reference_file is not None
+            else None
+        )
+        codex_dir = (
+            str(_validate_non_empty_cli_path(raw_codex_dir, flag="--codex-context-dir", expect_dir=True))
+            if raw_codex_dir is not None
+            else None
+        )
+        codex_root = (
+            str(_validate_non_empty_cli_path(raw_codex_root, flag="--codex-context-root", expect_dir=True))
+            if raw_codex_root is not None
+            else None
+        )
         pinned_selection = None
         bound_route = None
         model_opening_selectors: list[str] | None = None
-        if reference_file:
-            requested_reference = Path(reference_file).expanduser().absolute()
-            if value or digest or getattr(args, "codex_context_dir", None) or getattr(args, "codex_context_root", None):
+        if reference_file is not None:
+            requested_reference = Path(reference_file).absolute()
+            if value is not None or digest is not None or codex_dir is not None or codex_root is not None:
                 raise ValueError("reference-file cannot be combined with capture or native session lookup")
             reference_file, reference = read_context_read_reference(reference_file)
             value, digest = reference["path"], reference["sha256"]
@@ -221,8 +316,7 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
                 size = 4096
         from ..control_plane.turn_driver.codex_context import codex_context_directory
 
-        context_dir = codex_context_directory(directory=getattr(args, "codex_context_dir", None),
-            root=getattr(args, "codex_context_root", None))
+        context_dir = codex_context_directory(directory=codex_dir, root=codex_root)
         if context_dir:
             if value or digest or offset != 0:
                 raise ValueError("session lookup starts at offset zero without capture-file or capture-sha256; follow next_command afterwards")
@@ -242,7 +336,6 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
             raise ValueError("list-depth requires --list and an integer from 1 to 8")
         selectors = getattr(args, "select", None)
         initial_read = getattr(args, "initial_read", False)
-        selection_digest = getattr(args, "selection_sha256", None)
         text_append = None
         if pinned_selection is not None:
             if selectors is not None or initial_read or list_fields or list_depth is not None or selection_digest is not None:
