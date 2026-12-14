@@ -963,7 +963,11 @@ def execute_steward_turn(
             # An observation in the original Chat result, never a grant for a later task.
             read_only = managed_policy is not None and (
                 managed_policy.get("type") == "readOnly"
-                or managed_policy.get("admittedWriteScope") == "read_only_advisory"
+                or (
+                    request.get("registered_watch") is not None
+                    and request.get("host") == "ark-managed-agent"
+                    and managed_policy.get("admittedWriteScope") == "read_only_advisory"
+                )
             )
             stopped_answer = managed_answer if kind == "user_action_required" or observation_only else ""
             next_action = built.get("next_action")

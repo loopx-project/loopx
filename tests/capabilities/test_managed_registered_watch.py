@@ -420,3 +420,90 @@ def test_ark_managed_agent_registered_watch_admits_readonly_sandbox_and_next_win
         actor=actor,
     )
     assert decisions == [{"next_window": True}]
+
+
+@pytest.mark.parametrize("host_kind", ["oar", "ark-managed-agent"])
+def test_regular_non_watch_wait_with_empty_write_scope_does_not_report_task_read_only(
+    steward, tmp_path, monkeypatch, host_kind,  # noqa: F811
+):
+    """Regular Pi (OAR) and Ark MA tasks with write_scope=[] returning wait must not set task_read_only."""
+    from loopx.chat.ark_ma_chat_adapter import ArkMaChatAdapter
+    from loopx.chat.oar_chat_adapter import OarChatAdapter
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    store, runtime, _, _, binding, _, _ = steward
+    initial, managed = original(steward)
+    storage(runtime, "sqlite")
+    plan = managed.prepare(binding["binding_id"], session_id=initial)["plan"]
+    employee = managed.prepare(
+        binding["binding_id"], session_id=initial, expected_plan_id=plan["plan_id"], execute=True
+    )["actor"]
+    goal, agent = employee["goal_id"], f"nonwatch-{host_kind}"
+    registry = json.loads(runtime.registry_path.read_text())
+    current = next(g for g in registry["goals"] if g["id"] == goal)
+    current["coordination"]["registered_agents"].append(agent)
+    current["coordination"]["write_scope"] = []
+    runtime.registry_path.write_text(json.dumps(registry))
+    workspace = Path(load_goal_from_registry(runtime.registry_path, goal)["repo"]).resolve()
+    cli(
+        runtime, "todo", "add", "--goal-id", goal, "--role", "agent",
+        "--text", "Validate release readiness without modifying files.", "--claimed-by", agent,
+        "--task-class", "advancement_task", "--action-kind", "validate", "--execute",
+    )
+    wait_answer = json.dumps({
+        "result_kind": "wait",
+        "classification": "validate_wait",
+        "summary": "Waiting for external confirmation.",
+        "next_action": "Recheck after confirmation.",
+    })
+    if host_kind == "oar":
+        session = store.create_session(
+            goal_id=goal, managed_agent_id=agent, managed_workspace_path=str(workspace),
+            agent_id="pi", executor_endpoint_id="pi", adapter_kind="oar_runtime",
+            upstream_thread_id="oar-thread-wait-1", channel_id=f"agent.{agent}",
+        )
+        adapter = object.__new__(OarChatAdapter)
+        adapter.runtime_id = "pi"
+        adapter.display_name = "Pi"
+        adapter.permission_mode = "unrestricted_explicit"
+        adapter.session_id = "oar-thread-wait-1"
+        adapter.context_generation = "epoch-1"
+        adapter.work_dir = workspace
+        adapter.healthcheck = lambda: True
+        adapter.ensure_started = lambda: None
+        adapter.start_native_task_turn = lambda *a, **kw: {"message": wait_answer}
+        adapter.set_launch_guard = lambda *a, **kw: None
+        adapter.close_session = lambda: None
+        adapter.close = lambda: None
+    else:
+        session = store.create_session(
+            goal_id=goal, managed_agent_id=agent, managed_workspace_path=str(workspace),
+            agent_id="ark-managed-agent", executor_endpoint_id="ark-managed-agent",
+            adapter_kind="ark_managed_agent", upstream_thread_id="sesn-ark-wait-1",
+            channel_id=f"agent.{agent}",
+        )
+        adapter = object.__new__(ArkMaChatAdapter)
+        adapter.ark_agent_id = "ark-agent-wait-1"
+        adapter.session_id = "sesn-ark-wait-1"
+        adapter.context_generation = "epoch-1"
+        adapter.work_dir = workspace
+        adapter.healthcheck = lambda: True
+        adapter.ensure_started = lambda: None
+        adapter.start_native_task_turn = lambda *a, **kw: {"message": wait_answer}
+        adapter.set_launch_guard = lambda *a, **kw: None
+        adapter.close_session = lambda: None
+        adapter.close = lambda: None
+
+    sid = session["session_id"]
+    runtime.adapters[sid] = adapter
+    service = ManagedSessionTurn(runtime)
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    turns = pump_steward_monitors(runtime)
+    assert len(turns) == 1
+    done = finish(runtime, turns[0])
+    nl = done["response"]["native_loopx"]
+    assert nl["status"] == "stopped"
+    assert nl["result_kind"] == "wait"
+    assert "task_read_only" not in nl
+    status = continuation.continuation_status(runtime, store.load_session(sid))
+    assert status.get("task_read_only") is not True
