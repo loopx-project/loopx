@@ -13,7 +13,7 @@ import {resolveTestPython} from "../../scripts/test-python.mjs";
 // Unrelated workspace UI uses the normal fixture; no GitHub/Host/model calls.
 const serverCode = `
 import json,pathlib,sys
-from loopx.chat_server import ChatHTTPServer,ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer,ChatRequestHandler
 r=pathlib.Path(sys.argv[1]); runtime=r/'runtime'; registry=r/'.loopx/registry.json'
 registry.parent.mkdir()
 registry.write_text(json.dumps({'common_runtime_root':str(runtime),'goals':[{'id':'product-release','repo':str(r),'coordination':{'registered_agents':['a','b','code','docs','recovery','research','delivery','constructor']},'control_plane':{'pull_request_review':{'schema_version':'pull_request_review_goal_configuration_v0','agent_orders':{'a':'forward'}}}}]}))

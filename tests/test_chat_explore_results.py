@@ -13,7 +13,7 @@ from loopx.capabilities.explore.result_log import (
     append_explore_result_event, build_explore_finding_event, build_explore_node_event,
     explore_result_log_path,
 )
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.todos.contract import (
     encode_metadata_value,
     format_todo_metadata_line,

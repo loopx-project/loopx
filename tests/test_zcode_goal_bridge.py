@@ -176,7 +176,7 @@ def test_actual_chat_status_projects_canonical_host_eligibility_without_extra_re
     import threading
     from http.server import ThreadingHTTPServer
     from urllib.request import urlopen
-    from loopx.chat_server import ChatRequestHandler
+    from loopx.chat.server import ChatRequestHandler
     from loopx.control_plane.runtime import runtime_projection_route as routes
     from loopx.status import collect_status
 
@@ -448,7 +448,7 @@ def test_real_chat_http_route_preserves_scoped_readback(authority, monkeypatch):
     from http.server import ThreadingHTTPServer
     from urllib.request import Request, urlopen
     from urllib.error import HTTPError
-    from loopx.chat_server import ChatRequestHandler
+    from loopx.chat.server import ChatRequestHandler
     from loopx.hosts.zcode_goal_mode import api
     registry, _, _ = authority
     seen = []

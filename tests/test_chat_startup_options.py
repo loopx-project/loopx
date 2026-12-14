@@ -10,7 +10,7 @@ import threading
 
 import pytest
 
-from loopx.chat_server import serve_chat
+from loopx.chat.server import serve_chat
 from loopx.cli import build_parser
 from loopx.cli_commands import support_control
 from loopx.cli_commands.support_control_chat import chat_server_options

@@ -11,7 +11,7 @@ import pytest
 
 from loopx.agent_registry import load_goal_from_registry
 from loopx.capabilities.periodic_report.goal_configuration import configuration_summary
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.effect_runtime import effect_runtime_result
 
 ROOT = Path(__file__).resolve().parents[5]

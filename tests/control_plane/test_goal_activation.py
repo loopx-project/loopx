@@ -587,7 +587,7 @@ def test_http_resume_rejects_stale_confirmation_after_stop_or_upgrade(
     connected_registries: tuple[Path, Path], tmp_path: Path, interruption: str,
 ) -> None:
     import http.client
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.control_plane.goals.activation_service import upgrade_goal_activation_registries
 
     source, shared = connected_registries

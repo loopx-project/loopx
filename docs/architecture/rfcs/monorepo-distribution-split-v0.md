@@ -750,6 +750,12 @@ changes no current default.
 The public `loopx.chat` entry stays in place. Repository callers moved together
 and the old internal paths have no shims. The store now sits beside its operation and
 review-card helpers, so Core packaging needs no exception for a Chat module.
+
+Workspace serves Chat through `loopx.chat.server`. The documented
+`loopx.chat_server.serve_chat` import forwards to that function for at least
+one minor release after migration and warns once per process. Count the
+forwarder in the top-level budget until retirement.
+
 Workspace owns session orchestration at `loopx.chat.runtime` and session state
 at `loopx.chat.store`. Discovery checks both files and their RECORD entries
 without loading the runtime or store. Together with

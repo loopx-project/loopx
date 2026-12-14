@@ -19,7 +19,7 @@ steward = fixture.steward
 
 @pytest.mark.parametrize("remote,width,original", [(False, 1280, True), (True, 390, True), (True, 1280, True), (False, 390, False)])
 def test_packaged_steward_preparation(steward, tmp_path, monkeypatch, remote, width, original):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.control_plane.todos.list_readback import list_goal_todos
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 

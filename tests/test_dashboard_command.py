@@ -248,7 +248,7 @@ def test_launch_dashboard_in_installed_mode_serves_packaged_chat(
 
     calls: list[dict[str, object]] = []
     monkeypatch.setattr(
-        "loopx.chat_server.serve_chat",
+        "loopx.chat.server.serve_chat",
         lambda **kwargs: calls.append(kwargs),
     )
 
@@ -498,7 +498,7 @@ def test_launch_dashboard_reuses_existing_matching_chat_service(
     monkeypatch.setattr("loopx.dashboard_launcher.webbrowser.open", opened.append)
     calls: list[dict[str, object]] = []
     monkeypatch.setattr(
-        "loopx.chat_server.serve_chat",
+        "loopx.chat.server.serve_chat",
         lambda **kwargs: calls.append(kwargs),
     )
 
@@ -1045,7 +1045,7 @@ def test_dashboard_command_in_installed_mode_resolves_packaged_web_bundle(
     served: list[dict[str, object]] = []
 
     monkeypatch.setattr(
-        "loopx.chat_server.serve_chat",
+        "loopx.chat.server.serve_chat",
         lambda **kwargs: served.append(kwargs),
     )
 

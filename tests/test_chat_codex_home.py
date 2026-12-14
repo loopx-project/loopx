@@ -50,7 +50,7 @@ def legacy(runtime):
 def test_chat_lists_and_resumes_sessions_by_scoped_update_time(tmp_path, monkeypatch, older_stamp):
     from urllib.parse import urlencode
 
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     runtime = controller(tmp_path, monkeypatch)
     store = runtime.store
@@ -322,7 +322,7 @@ def test_legacy_explicit_profile_is_bound_after_resume_to_the_selected_home(tmp_
 
 @pytest.mark.parametrize("available", [True, False])
 def test_http_resume_keeps_the_exact_original_session_and_actionable_failure(tmp_path, monkeypatch, available):
-    import loopx.chat_server as chat_server
+    import loopx.chat.server as chat_server
     runtime = controller(tmp_path, monkeypatch)
     original = native_home(tmp_path / ".codex-original")
     monkeypatch.setenv("LOOPX_CODEX_HOMES", str(original) if available else "")

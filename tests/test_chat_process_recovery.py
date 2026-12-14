@@ -11,7 +11,7 @@ import urllib.request
 import pytest
 
 from loopx.chat.runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.control_plane.effect_runtime import EffectRuntimeStartupError

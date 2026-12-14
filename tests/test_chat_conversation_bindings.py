@@ -695,7 +695,7 @@ def test_turn_history_matches_full_history_collaboration_and_returns(flow):  # n
 
 def test_original_history_and_turn_pages_freeze_boundaries_and_scope_fences(ordinary, monkeypatch):  # noqa: F811
     from urllib.parse import urlencode
-    from loopx.chat_server import ChatHTTPServer
+    from loopx.chat.server import ChatHTTPServer
 
     store, runtime, contexts, request, capture, _, _ = ordinary
     monkeypatch.setattr(ChatHTTPServer, "runtime_root", store.root.parent, raising=False)
@@ -837,7 +837,7 @@ def test_report_review_delivery_checks_edition_and_current_steward(steward, tmp_
 
     from loopx.capabilities.periodic_report.cli import handle_periodic_report_command
     from loopx.capabilities.periodic_report.review import read_report_review, request_report_review
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.control_plane.collaboration.peers import request_local_chat_collaboration
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from tests.capabilities.test_periodic_report_review import review_bundle
@@ -972,7 +972,7 @@ def test_calendar_review_delivers_to_default_steward_and_advances_original_windo
     from loopx.capabilities.periodic_report.review import report_review_inventory, request_steward_delivery
     from loopx.control_plane.capability_hooks import dispatch_interaction_projection_hooks
     from loopx.control_plane.quota.live_decision import _apply_pending_capability_intent_precedence
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from tests.capabilities.test_periodic_report_pending_intent import _write_editorial_response
     from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
@@ -2105,7 +2105,7 @@ def test_http_revoked_stop_recovery_survives_refresh_and_reopen_without_restorin
     import http.client
     import threading
     from types import SimpleNamespace
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     import loopx.chat.lark_api as api
 
     store, runtime, contexts, _, _, _, workspace = ordinary

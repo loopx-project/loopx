@@ -1359,6 +1359,7 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
             "loopx/chat/loopx_mode.py",
             "loopx/chat/manager.py",
             "loopx/chat/runtime.py",
+            "loopx/chat/server.py",
             "loopx/chat/store.py",
             "loopx/control_plane/collaboration/steward_reports.ts",
         ),

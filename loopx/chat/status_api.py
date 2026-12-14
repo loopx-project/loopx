@@ -521,7 +521,7 @@ def build_chat_status_projection(
     selected_goal_id: str | None,
 ) -> dict[str, Any]:
     """Project queue-backed Goal status for the Chat status response."""
-    from ..chat_server import _goal_public_context
+    from .server import _goal_public_context
 
     queue = status_payload.get("attention_queue")
     queue_items = queue.get("items") if isinstance(queue, dict) else []

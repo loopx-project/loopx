@@ -12,7 +12,7 @@ import urllib.request
 
 import pytest
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
 from loopx.extensions.presentation import publish_extension_projection
 from loopx.extensions.runtime import default_extension_state_file, install_extension

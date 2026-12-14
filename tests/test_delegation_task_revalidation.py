@@ -111,7 +111,7 @@ def test_revalidation_preserves_an_internal_lock_timeout(service, monkeypatch):
 def revalidation_http(service):
     from loopx.agent_registry import load_goal_from_registry
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.chat.store import ChatSessionStore
 
     root, runner = service

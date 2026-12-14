@@ -140,7 +140,7 @@ def test_defer_and_pre_upgrade_proposals_never_record_a_decision(tmp_path, monke
 def test_packaged_chat_http_records_decision(tmp_path, monkeypatch):
     from http.client import HTTPConnection
     from threading import Thread
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 
     registry, service, target_id, gate_id = _goal(tmp_path, monkeypatch, "sqlite")
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)

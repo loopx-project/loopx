@@ -1,7 +1,7 @@
 """The Chat action-kind vocabulary has one owner, so a new kind cannot land twice.
 
 ``loopx/control_plane/collaboration/action_store.py`` decides which action kinds a proposal may be stored
-for, and ``loopx/chat_server.py`` publishes that same set to hosts.
+for, and ``loopx/chat/server.py`` publishes that same set to hosts.
 ``loopx/chat/actions.py`` kept a byte-identical copy under a different name and
 gated dispatch on it, so a kind added to one side stayed invisible to the other
 and a proposal could be accepted by the service while the store rejected it.

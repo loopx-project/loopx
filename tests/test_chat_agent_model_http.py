@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import loopx.chat_server as chat_server
+import loopx.chat.server as chat_server
 from loopx.chat.store import ChatSessionStore
 
 

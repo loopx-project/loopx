@@ -45,7 +45,7 @@ from loopx.chat.manager import (
     steward_machine_defaults,
 )
 from loopx.chat.runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.turn_driver import host_binding
 from loopx.extensions.lark.cli_resolution import LarkCliResolution

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 from urllib.request import urlopen
 
-import loopx.chat_server as chat
+import loopx.chat.server as chat
 from loopx.extensions.lark.cli_resolution import LarkCliResolution
 from loopx.extensions.lark.goal_topic_runtime import LarkGoalTopicRuntimeService
 

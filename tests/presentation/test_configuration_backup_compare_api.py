@@ -9,7 +9,7 @@ from loopx.control_plane.effect_runtime import effect_runtime_result
 
 
 def test_live_comparison_is_read_only_and_recovers_from_invalid_file(tmp_path):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.registry_path = tmp_path / "registry.json"

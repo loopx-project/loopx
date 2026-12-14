@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 import sys
 
-from loopx.chat_server import serve_chat
+from loopx.chat.server import serve_chat
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.testing.canary_harness import run_json_cli_result, write_fixture_registry
 

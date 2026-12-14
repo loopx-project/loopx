@@ -29,7 +29,7 @@ def main():
     from test_chat_ordinary_project import ordinary
     from test_lark_owner_attention import owner
     from conftest import _isolated_default_runtime_routes, _isolated_worker_effect_runtime
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.extensions.lark.goal_topic_runtime_service import LarkGoalTopicRuntimeService
     from loopx.extensions.lark.cli_resolution import LarkCliResolution
     from loopx.presentation.codex_accounts_api import CodexAccountService

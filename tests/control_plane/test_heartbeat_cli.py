@@ -153,7 +153,7 @@ assert not events, events
 assert not expected, "the cold local renderer was not exercised"
 if {mode!r} != "help":
     assert json.loads(output.getvalue())["ok"] is True
-for module in ("loopx.cli", "loopx.cli_commands.support_control", "loopx.chat_server",
+for module in ("loopx.cli", "loopx.cli_commands.support_control", "loopx.chat.server",
                "loopx.dashboard_launcher", "loopx.status_server"):
     assert module not in sys.modules, "unexpected module import: " + module
 if {mode!r} == "help":

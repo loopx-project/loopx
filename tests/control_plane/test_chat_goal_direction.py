@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 import pytest
 
 from test_goal_amendment_authority import source_goal  # noqa: F401
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 
 

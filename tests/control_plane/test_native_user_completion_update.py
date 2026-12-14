@@ -219,7 +219,7 @@ def test_packaged_chat_reports_concurrent_completion_without_failing_original(
     from threading import Thread
     from loopx.control_plane.collaboration.action_store import ChatActionStore
     from loopx.chat.actions import ChatActionService
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 
     registry, _state, todo_id = fixture(tmp_path, provider, validation=blocking_validator(tmp_path))
     store = ChatActionStore(tmp_path / "actions")
@@ -411,7 +411,7 @@ def test_packaged_chat_http_user_completion(
     from threading import Thread
     from loopx.control_plane.collaboration.action_store import ChatActionStore
     from loopx.chat.actions import ChatActionService
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 
     from loopx.control_plane.todos.active_state_todo_parser import parse_todo_source
     from loopx.control_plane.todos.completion_validation_projection import completion_validation_declaration

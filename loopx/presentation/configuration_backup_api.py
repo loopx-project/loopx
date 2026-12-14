@@ -23,7 +23,7 @@ class _ComparisonHTTP(Protocol):
 
 
 if TYPE_CHECKING:
-    from ..chat_server import ChatRequestHandler
+    from ..chat.server import ChatRequestHandler
 
     _comparison_http_contract: type[_ComparisonHTTP] = ChatRequestHandler
 

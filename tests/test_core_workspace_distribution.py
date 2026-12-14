@@ -56,7 +56,9 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert assets == manifest["files"].keys() | {"bundle-manifest.json"}
         assert all(sha256(workspace_zip.read(prefix + name)).hexdigest() == digest
                    for name, digest in manifest["files"].items())
-        assert "loopx/chat_server.py" in workspace_zip.namelist()
+        for path in ("loopx/chat_server.py", "loopx/chat/server.py"):
+            assert path in workspace_zip.namelist()
+            assert path not in core_zip.namelist()
         assert "loopx/chat/actions.py" in workspace_zip.namelist()
         assert "loopx/chat_actions.py" not in set(workspace_zip.namelist()) | set(core_zip.namelist())
         assert "loopx/chat/manager_context.py" in workspace_zip.namelist()
@@ -382,6 +384,7 @@ with contextlib.redirect_stdout(io.StringIO()):
     assert main(["--help"]) == 0
     assert main(["commands", "--format", "json"]) == 0
 assert "loopx.chat" not in sys.modules
+assert "loopx.chat.server" not in sys.modules
 assert "loopx.chat_server" not in sys.modules
 assert "loopx.chat.store" not in sys.modules
 assert "loopx.dashboard_launcher" not in sys.modules
@@ -403,6 +406,7 @@ print(json.dumps({
             b"loopx/chat/agent.py,",
             b"loopx/chat/manager.py,",
             b"loopx/chat/runtime.py,",
+            b"loopx/chat/server.py,",
             b"loopx/chat/store.py,",
         ):
             reduced = b"".join(row for row in original_record.splitlines(keepends=True)

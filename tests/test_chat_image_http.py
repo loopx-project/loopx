@@ -18,7 +18,7 @@ import pytest
 
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.attachments import CHAT_TURN_MAX_BODY_BYTES
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat.store import ChatSessionStore
 
 

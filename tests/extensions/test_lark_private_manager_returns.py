@@ -393,7 +393,7 @@ def web_return(private_return):
     """Use the shipped HTTP input, File store, return pump and Lark outbox."""
     import http.client
     import threading
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.extensions.lark.conversation_identity import identity_ref
     from test_lark_private_conversations import _drain_app_projection
 

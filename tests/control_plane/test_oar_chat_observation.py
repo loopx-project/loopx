@@ -3,7 +3,7 @@ import http.client
 import json
 import threading
 
-from loopx import chat_server
+from loopx.chat import server as chat_server
 from loopx.chat.oar_chat_adapter import OarChatAdapter
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.store import ChatSessionStore

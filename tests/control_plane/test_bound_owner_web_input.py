@@ -15,7 +15,7 @@ from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_
 from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.chat.runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.collaboration import conversation_scope
 from loopx.control_plane.collaboration.source_grant_observation import external_source_policy

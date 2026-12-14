@@ -663,7 +663,7 @@ def test_model_discovery_http_reads_account_choices_without_execution_and_can_re
         ANTIGRAVITY_MODEL_PLACEHOLDERS,
     )
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.chat.store import ChatSessionStore
 
     assert [item["id"] for item in ANTIGRAVITY_MODEL_OPTIONS][:3] == [

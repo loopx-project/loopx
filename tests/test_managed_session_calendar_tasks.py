@@ -29,7 +29,7 @@ steward = steward_fixture
 
 @contextmanager
 def settings_server(steward):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     store, runtime, _, transport, *_ = steward
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.chat_store, server.runtime_controller = store, runtime
@@ -371,7 +371,7 @@ def test_settings_reject_invalid_task_input_without_execution_or_config_write(st
 @pytest.mark.parametrize("readback_fault", ["mismatch"])
 def test_calendar_settings_report_persisted_changes_when_readback_is_unverified(
         steward, tmp_path, monkeypatch, provider, change, readback_fault):
-    from loopx.chat_server import ChatRequestHandler
+    from loopx.chat.server import ChatRequestHandler
     from loopx.capabilities.periodic_report.goal_configuration import configuration_summary
 
     session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, provider)

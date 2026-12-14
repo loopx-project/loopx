@@ -57,7 +57,7 @@ def launch(code: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
 
 def test_source_backend_uses_selected_bare_interpreter(bare_python: Path, tmp_path: Path) -> None:
     result = launch(
-        "import json; from loopx.chat_server import ChatHTTPServer; "
+        "import json; from loopx.chat.server import ChatHTTPServer; "
         "print(json.dumps({'python':sys.executable,'package':loopx.__file__}))",
         environment(bare_python, tmp_path),
     )

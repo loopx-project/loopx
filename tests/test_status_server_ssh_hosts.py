@@ -8,7 +8,7 @@ import threading
 
 import pytest
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.effect_runtime import (
     EffectRuntimeRejected,
     effect_runtime_result,

@@ -13,8 +13,8 @@ from typing import Any
 
 import pytest
 
-import loopx.chat_server as chat_server
-from loopx.chat_server import (
+import loopx.chat.server as chat_server
+from loopx.chat.server import (
     CHAT_GOAL_CONTEXTS_PATH,
     CHAT_LARK_APP_SETUPS_PATH,
     CHAT_LARK_APPS_PATH,

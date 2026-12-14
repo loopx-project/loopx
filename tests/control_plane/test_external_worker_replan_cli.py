@@ -184,7 +184,7 @@ def test_real_original_receipt_recovery_unblocks_next_work_without_repeating_rep
 @contextmanager
 def _worker_http_readback(args, *, registry_path=None):
     """Read the shipped Chat status route with its real registry/status owner."""
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.registry_path = registry_path or Path(args.registry)

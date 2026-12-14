@@ -22,7 +22,7 @@ from loopx.capabilities.explore.result_log import validate_explore_result_event
 from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService
 from loopx.chat.runtime import ChatRuntimeController
-from loopx.chat_server import (
+from loopx.chat.server import (
     ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir, resolve_lark_cli_for_runtime,
     DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH, DEFAULT_EXTENSION_PROJECTION_PATH,
 )

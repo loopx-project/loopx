@@ -7,7 +7,7 @@ import threading
 from http.client import HTTPConnection
 from pathlib import Path
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat.store import CHAT_SESSION_MODE_ATTACHED, ChatSessionStore
 
 

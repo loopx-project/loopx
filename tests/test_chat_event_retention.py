@@ -108,7 +108,7 @@ def test_event_flush_retry_after_durable_fsync_keeps_distinct_identical_events(
     from http.client import HTTPConnection
     from threading import Thread
     from types import SimpleNamespace
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.verbose = False
@@ -503,7 +503,7 @@ def test_compacted_step_checkpoint_is_bounded_and_keeps_latest_terminal_observat
 
 def test_http_pending_reader_recovers_terminal_despite_later_diagnostics(tmp_path: Path) -> None:
     from loopx.chat.runtime import ChatRuntimeController
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     _write_completed_turn(tmp_path, with_events=False)
     store = ChatSessionStore(tmp_path, compact_on_init=False)

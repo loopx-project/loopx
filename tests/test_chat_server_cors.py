@@ -11,7 +11,7 @@ import pytest
 
 from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.effect_runtime import (
     EffectRuntimePermanentIOError,
@@ -154,7 +154,7 @@ def test_readiness_is_independent_of_blocked_capability_discovery(monkeypatch):
 
 def test_chat_keeps_its_startup_identity_after_package_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
     current = {"schema_version": "loopx_runtime_identity_v1", "package_fingerprint": "sha256:original"}
-    monkeypatch.setattr("loopx.chat_server.release_runtime_identity", lambda: dict(current))
+    monkeypatch.setattr("loopx.chat.server.release_runtime_identity", lambda: dict(current))
     server, thread = _start_server()
     try:
         current["package_fingerprint"] = "sha256:replacement"

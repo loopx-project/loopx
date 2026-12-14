@@ -9,7 +9,7 @@ import pytest
 
 from loopx.capabilities.native_chat import codex_auth, managed_subscription as pins
 from loopx.chat.agent import CodexChatAgentError
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from test_native_steward_turn_host import managed_fixture, finish, steward  # noqa: F401
 
 

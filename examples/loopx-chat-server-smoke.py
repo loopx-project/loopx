@@ -217,7 +217,7 @@ def wait_for_json(url: str) -> dict:
 def main() -> None:
     sys.path.insert(0, str(REPO_ROOT))
     from loopx.chat.status_api import build_bounded_chat_status_projection
-    from loopx.chat_server import (
+    from loopx.chat.server import (
         ChatHTTPServer,
         ChatRequestHandler,
     )

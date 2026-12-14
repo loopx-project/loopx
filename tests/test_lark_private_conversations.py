@@ -1692,7 +1692,7 @@ def test_group_raw_provenance_preserves_rendered_media_and_original_topic(fast_o
 def test_http_group_setup_observes_membership_reads_back_selection_and_rejects_widening(
     ordinary, monkeypatch, owner_ready, response_form,  # noqa: F811
 ):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.extensions.lark.cli_resolution import LarkCliResolution
     import loopx.chat.lark_api as api
 
@@ -2487,7 +2487,7 @@ def test_private_setup_companion_verifies_each_app_and_redacts_subjects(fast_ord
 
 
 def test_http_settings_load_while_delivery_is_slow_and_reject_revoked_diagnostics(ordinary, monkeypatch):  # noqa: F811
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     store, runtime, provider, transport = connect(ordinary)
     bindings = transport.bindings

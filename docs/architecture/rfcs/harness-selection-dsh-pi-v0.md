@@ -705,7 +705,7 @@ Two rules now hold on the manager channel:
 
 An explicit operator pick still wins for that context, and the client still
 sends no endpoint when the operator made no pick, so the create-session contract
-in `loopx/chat_server.py` -- "each channel resolves its own default through its
+in `loopx/chat/server.py` -- "each channel resolves its own default through its
 own owner" -- is unchanged. An explicit pick is also the only path that moves
 this channel off the declared executor, which keeps a discovered CLI from
 silently rewriting a machine decision.

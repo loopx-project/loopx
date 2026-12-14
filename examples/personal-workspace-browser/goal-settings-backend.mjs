@@ -28,7 +28,7 @@ export async function startAuthority({unsettled = true} = {}) {
   const child = spawn(resolveTestPython(), ["-I", "-u", "-c", `
 from pathlib import Path
 import sys
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
 server.registry_path = Path(sys.argv[1]) / "registry.json"
 server.runtime_root = Path(sys.argv[1]) / "runtime"

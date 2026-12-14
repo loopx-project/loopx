@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.runtime import ChatRuntimeController

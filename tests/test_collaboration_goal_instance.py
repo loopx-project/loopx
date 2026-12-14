@@ -116,7 +116,7 @@ def _create_source_registry(root: Path) -> Path:
 def _http_snapshot(root, registry, session_id):
     import http.client
     from types import SimpleNamespace
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.verbose = False

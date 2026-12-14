@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 # Standalone smoke imports follow the repository-path bootstrap above.
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler  # noqa: E402
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler  # noqa: E402
 from loopx.chat.runtime import ChatRuntimeController  # noqa: E402
 from loopx.chat.store import ChatSessionStore  # noqa: E402
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts  # noqa: E402

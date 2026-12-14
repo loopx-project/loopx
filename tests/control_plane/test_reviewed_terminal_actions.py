@@ -169,7 +169,7 @@ def test_stale_review_never_closes_current_work(tmp_path, provider, operation):
 def test_packaged_chat_http_recovers_terminal_action(tmp_path, monkeypatch, provider, operation):
     from http.client import HTTPConnection
     from threading import Thread
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
     from loopx.control_plane.todos import provider_projection
 
     registry, _state, service, proposal = fixture(tmp_path, provider, operation)

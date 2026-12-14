@@ -23,7 +23,7 @@ async function boundActorJourney(browser, url, registerDefault) {
 import json, os, pathlib, sys
 sys.path.insert(0, 'tests/control_plane')
 from canonical_authority_fixture import initialize_canonical_authority
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat.actions import ChatActionService
 from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection

@@ -199,7 +199,7 @@ def test_http_preparation_requires_current_preview_and_reads_original_binding(st
     import http.client
     import threading
     from types import SimpleNamespace
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     store, runtime, _, transport, binding, capture, _ = steward
     sid, _ = original(steward)

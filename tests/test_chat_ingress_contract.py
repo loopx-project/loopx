@@ -31,7 +31,7 @@ from loopx.chat.ingress_common import (
     QueuedTurnAttachmentRecoveryError,
 )
 from loopx.chat.runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat.store import ChatSessionStore
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]

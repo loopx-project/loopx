@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parents[3]
 BACKEND = Path(os.environ.get("LOOPX_CHAT_FIXTURE_BACKEND_ROOT", REPO)).resolve()
 sys.path[:0] = [str(BACKEND), str(REPO), str(REPO / "tests/control_plane")]
 from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture  # noqa: E402
-from loopx.chat_server import serve_chat  # noqa: E402
+from loopx.chat.server import serve_chat  # noqa: E402
 
 
 class SyntheticPrivateSource:

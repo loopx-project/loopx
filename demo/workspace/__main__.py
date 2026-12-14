@@ -410,7 +410,7 @@ def main() -> None:
         return
     print(json.dumps({"url": f"http://127.0.0.1:{args.port}/chat/",
                       "notice": manifest["notice"]}), flush=True)
-    from loopx.chat_server import serve_chat
+    from loopx.chat.server import serve_chat
 
     serve_chat(
         registry_path=root / REGISTRY_NAME,

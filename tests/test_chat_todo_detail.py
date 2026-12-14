@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime

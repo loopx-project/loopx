@@ -919,7 +919,7 @@ def test_managed_monitor_pins_one_runtime_revision_per_session(steward, tmp_path
 def test_managed_turn_http_correlates_readback_without_accepting_commands(steward, tmp_path, monkeypatch, provider, goal_only):
     import http.client
     import threading
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     service, session, actor, todo_id, observation, capture = managed_fixture(
         steward, tmp_path, monkeypatch, provider, validator=not goal_only)

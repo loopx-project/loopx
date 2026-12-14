@@ -84,7 +84,7 @@ def requester_agenda(f, agent="builder"):
 
 
 def test_original_conversation_cli_keeps_the_source_goal_instance(project_peer, tmp_path):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     f = project_peer
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)

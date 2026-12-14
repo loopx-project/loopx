@@ -295,7 +295,7 @@ def test_stopped_goal_does_not_bind_a_new_objective_operation(acceptance_goal):
 
 @pytest.mark.parametrize("first_entry", ["cli", "chat"])
 def test_objective_preview_replays_an_accepted_cli_operation_in_chat(acceptance_goal, first_entry):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     project, _, cli, _ = acceptance_goal
     prepare_source(project)

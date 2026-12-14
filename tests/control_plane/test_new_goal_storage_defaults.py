@@ -231,7 +231,7 @@ def test_completed_canonical_creation_ignores_stale_v0_target(environment):
 def app(environment):
     from loopx.control_plane.collaboration.action_store import ChatActionStore
     from loopx.chat.actions import ChatActionService
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     _, bootstrap, _, project, runtime = environment
     bootstrap("workspace")

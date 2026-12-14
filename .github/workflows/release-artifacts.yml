@@ -499,7 +499,7 @@ jobs:
           "${RUNNER_TEMP}/loopx-browser-wheel/bin/python" -I - <<'PY'
           from pathlib import Path
           import shutil
-          from loopx.chat_server import default_chat_assets_dir
+          from loopx.chat.server import default_chat_assets_dir
           from loopx.presentation.chat_bundle import validate_bundle
 
           target = Path("loopx/web/chat")

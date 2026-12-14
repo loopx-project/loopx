@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
 PATH = '/api/chat/sidebar-goal-order'
 

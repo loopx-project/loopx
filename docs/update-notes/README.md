@@ -9,6 +9,12 @@ commit subjects, shipped docs, public smokes, and public CLI behavior. Private
 chat, internal documents, raw benchmark traces, local paths, credentials, and
 operator-only state are intentionally excluded.
 
+## Unreleased Python compatibility
+
+Chat launchers should [import `serve_chat` from `loopx.chat.server`](../reference/protocols/host-integration-surface-v0.md#native-chat-startup-from-a-trusted-launcher).
+The deprecated `loopx.chat_server` import remains available for at least one
+minor release after migration and emits one `DeprecationWarning` per process.
+
 ## Latest
 
 - [2026-06-28 to 2026-07-11](2026-06-28-to-2026-07-11.md)

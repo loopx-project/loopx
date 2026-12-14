@@ -43,7 +43,7 @@ def seed_search_catalog(scope):
 
 
 def test_http_catalog_search_precedes_paging_and_preserves_exact_edition(review_goal):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     first = seed_search_catalog(review_goal)
     before = report_review_inventory(**review_goal)
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
@@ -117,7 +117,7 @@ def test_unconfigured_legacy_goal_stays_quiet_without_creating_material(tmp_path
     with pytest.raises(CanonicalAuthorityRequired):
         request_report_review(**scope, agent_id="writer", bundle=review_bundle(), execute=True)
     assert state.read_bytes() == before and not (runtime / "goals/legacy/periodic_reports/review-bundles").exists()
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.registry_path, server.runtime_root_override, server.verbose = registry, str(runtime), False
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -288,7 +288,7 @@ def test_original_chat_store_can_be_separate_from_goal_authority(review_goal):
 
 
 def test_real_http_material_reader_is_same_origin_and_keeps_canonical_state(review_goal, monkeypatch):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     first = request_report_review(**review_goal, agent_id="researcher", bundle=review_bundle(), execute=True)
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.registry_path = review_goal["registry_path"]

@@ -140,7 +140,7 @@ def test_expired_explicit_proof_does_not_acquire_a_new_execution(tmp_path, monke
 def test_real_chat_http_transports_original_proof(tmp_path, monkeypatch, provider, lose_response):
     from http.client import HTTPConnection
     from threading import Thread
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 
     registry, _runtime, _state, _todo_id, service, request = fixture(
         tmp_path, monkeypatch, provider, validation=True,

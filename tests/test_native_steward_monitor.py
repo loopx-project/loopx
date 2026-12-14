@@ -395,7 +395,7 @@ def test_session_resume_preserves_live_model_free_watch_after_client_restart(ste
         else:
             import http.client
             import json
-            from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+            from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
             server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
             server.runtime_controller, server.chat_store, server.verbose = runtime, store, False

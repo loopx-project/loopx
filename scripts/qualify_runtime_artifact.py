@@ -173,7 +173,7 @@ import hashlib
 import json
 import threading
 from urllib.request import urlopen
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 assets = default_chat_assets_dir()
 manifest = json.loads((assets / 'bundle-manifest.json').read_text())
 server = ChatHTTPServer(('127.0.0.1', 0), ChatRequestHandler)

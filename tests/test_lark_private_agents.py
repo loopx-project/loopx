@@ -418,7 +418,7 @@ def test_same_host_in_another_session_cannot_inherit_a_different_app_audience(or
 def test_http_agent_configuration_and_revoked_workspace_projection(ordinary):  # noqa: F811
     import http.client
     import threading
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     _, runtime, _, transport, bid, sid, grant = target(ordinary)
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.runtime_controller = runtime
@@ -467,7 +467,7 @@ def test_http_target_identity_probe_does_not_block_disconnect(ordinary, monkeypa
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     authority = ordinary[-1].parent / "authority"
     authority.mkdir()

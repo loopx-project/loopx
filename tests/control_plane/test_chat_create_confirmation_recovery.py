@@ -497,7 +497,7 @@ def test_monitor_replay_preserves_scope_only_edit_at_same_revision(confirmation,
 
 @contextmanager
 def _chat_http_server(service: ChatActionService):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.verbose = False

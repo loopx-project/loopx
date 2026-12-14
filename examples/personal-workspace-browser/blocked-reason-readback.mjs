@@ -20,7 +20,7 @@ async function startBlockedAuthority() {
   const child = spawn(resolveTestPython(), ["-u", "-c", `
 import json, os, runpy, signal, subprocess, sys
 from pathlib import Path
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 root, reason = Path(sys.argv[1]), sys.argv[2]
 fixture = runpy.run_path('tests/control_plane/canonical_authority_fixture.py')

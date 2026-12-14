@@ -102,7 +102,7 @@ class _AttachedHTTP(Protocol):
 
 
 if TYPE_CHECKING:
-    from ..chat_server import ChatRequestHandler
+    from ..chat.server import ChatRequestHandler
 
     # Check the real composition as well as the adapter's local call sites.
     _attached_http_contract: type[_AttachedHTTP] = ChatRequestHandler
@@ -113,7 +113,7 @@ class CodexAttachedRequestMixin:
     path: str
 
     def _codex_attached_live(self) -> None:
-        from ..chat_server import chat_cors_response_headers
+        from ..chat.server import chat_cors_response_headers
 
         http = cast(_AttachedHTTP, self)
         try:

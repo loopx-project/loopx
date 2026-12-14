@@ -88,7 +88,7 @@ def test_chat_and_cli_read_same_accepted_artifact_and_reject_stale_scope(service
 
 
 def test_owner_http_adopts_exact_result_without_starting_or_resuming_work(service):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     root, runner = service
     config = json.loads(runner.config.read_text())

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import subprocess
+import sys
 
 import loopx.chat as public_chat
 from loopx.chat.acp import ACPStdioAdapter
@@ -106,3 +108,31 @@ def test_public_status_owner_is_nested_without_a_top_level_shim() -> None:
     assert ChatStatusRequestMixin.__module__ == "loopx.chat.status_api"
     assert goal_read_runtime_root.__module__ == "loopx.chat.status_api"
     assert importlib.util.find_spec("loopx.chat_status_api") is None
+
+
+def test_chat_launcher_forwards_once_in_both_import_orders() -> None:
+    for first in ("loopx.chat_server", "loopx.chat.server"):
+        subprocess.run(
+            [sys.executable, "-c", """
+import importlib
+import pickle
+import sys
+import warnings
+
+with warnings.catch_warnings(record=True) as seen:
+    warnings.simplefilter("always", DeprecationWarning)
+    importlib.import_module(sys.argv[1])
+    if sys.argv[1] == "loopx.chat.server":
+        assert "loopx.chat_server" not in sys.modules
+    from loopx.chat_server import serve_chat
+    from loopx.chat import server
+    from loopx import chat_server
+    assert serve_chat is server.serve_chat
+    assert importlib.reload(chat_server).serve_chat is serve_chat
+    assert pickle.loads(b"cloopx.chat_server\\nChatRequestHandler\\n.") is server.ChatRequestHandler
+    notices = [w for w in seen if w.category is DeprecationWarning and "loopx.chat_server" in str(w.message)]
+    assert len(notices) == 1 and "loopx.chat.server" in str(notices[0].message)
+""", first],
+            check=True,
+            timeout=30,
+        )

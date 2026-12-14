@@ -17,7 +17,7 @@ import pytest
 
 from loopx.capabilities.content_ops.images import ImageWorkspace
 from loopx.capabilities.content_ops.media import MediaWorkspace
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
 
 @pytest.fixture

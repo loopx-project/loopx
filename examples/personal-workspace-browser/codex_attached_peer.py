@@ -16,7 +16,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.capabilities.native_chat import codex_attached as provider
 
 THREAD = "11111111-1111-4111-8111-111111111111"

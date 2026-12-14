@@ -84,7 +84,7 @@ def private_snapshot(frozen_private_reply, tmp_path):
     from types import SimpleNamespace
     from urllib.parse import urlencode
 
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     store, session, *_ = frozen_private_reply
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
@@ -1855,7 +1855,7 @@ def test_existing_return_files_project_without_resending_or_rewriting(returned_f
 def returned_file_http(returned_file_history):
     import http.client
     from types import SimpleNamespace
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     root, registry, store, session, *_ = returned_file_history
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)

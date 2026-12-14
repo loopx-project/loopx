@@ -407,7 +407,7 @@ def test_lossy_source_values_abort_without_replacing_previous_backup(environment
 
 
 def test_live_http_download_recovery_and_negative_digest(environment):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     _, runtime, registry, _ = environment
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.registry_path, server.runtime_root, server.verbose = registry, runtime, False
