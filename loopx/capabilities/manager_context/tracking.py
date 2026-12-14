@@ -461,7 +461,7 @@ def _observe_delegations(root, session, page, observed_at, coverage, goals):
 
 def record_followup(root, registry, *, session, request, scope, source_store):
     """Attach one promptless reminder to this conversation's original open request."""
-    from ...control_plane.collaboration.links import _core_todos
+    from ...control_plane.collaboration.links import followup_todos
 
     key = request["followup_key"]
     request_id = key.split(".", 1)[0]
@@ -482,7 +482,7 @@ def record_followup(root, registry, *, session, request, scope, source_store):
             links, link_error = _receipt(root, "links", original)
             if decision_error or link_error or state.get("warnings"):
                 raise ValueError("current request evidence unavailable")
-            core = _core_todos(registry, root, goal_id, todo_ids=links.get("todo_ids", []))
+            core = followup_todos(scope, root, original, links.get("todo_ids", []))
             cache_key = (goal_id, (original.get("goal_ref") or {}).get("goal_instance_id"))
             work = read_linked_work(root, registry, original, {cache_key: core}, include_core_details=True)
             current = state.get("readback") or {}

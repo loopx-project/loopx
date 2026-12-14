@@ -1196,11 +1196,17 @@ def _revise_handoff(root, registry):
     return store, session, turn, ctrl_receipt, revised
 
 
-def test_followup_waits_for_current_revision(tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_followup_waits_for_current_revision(tmp_path, monkeypatch, provider):
     from loopx.capabilities.manager_context import tracking
-    from loopx.control_plane.collaboration import links, request_control_source
+    from loopx.control_plane.collaboration import request_control_source
+    from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
+    from loopx.control_plane.goals.acceptance import transition_goal_acceptance_lifecycle
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
 
-    root, registry = tmp_path / "runtime", tmp_path / "registry.json"
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    _, root, _ = promoted_create_fixture(tmp_path, provider=provider, registered_agents=["worker"])
+    registry = tmp_path / "source.json"
     _write_source_registry(registry, [("goal-a", "ginst_" + "a" * 32)], runtime_root=root)
     original = "2026-01-01T00:00:00Z"
     monkeypatch.setattr(tracking, "_now", lambda: original)
@@ -1225,8 +1231,14 @@ def test_followup_waits_for_current_revision(tmp_path, monkeypatch):
     def remind():
         return deliver(root, registry, session=session, turn=turn, request=request, source_store=store)
 
-    # Isolate the admission clock from Todo authority on the lifecycle-only registry.
-    monkeypatch.setattr(links, "_core_todos", lambda *a, **kw: {})
+    # A matching alias alone cannot authorize a reminder.
+    with pytest.raises(LocalCoordinationAuthorityUnavailable, match="lifetime"):
+        remind()
+    assert not list((_root(root) / "followups").glob("*.json"))
+    transition_goal_acceptance_lifecycle(
+        runtime_root=root, goal_id="goal-a", operation_id="bind-followup",
+        transition={"kind": "bind_existing", "goal_ref": receipt["goal_ref"]},
+    )
     assert inspect("2026-01-01T12:59:59Z")["bucket"] == "active_healthy"
     with pytest.raises(ValueError, match="no longer needs"):
         remind()

@@ -6,12 +6,34 @@ reuse inbox request and exact Goal-instance admission, never Todo authority.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from ...control_plane.todos.list_readback import list_goal_todos
 from ..runtime.public_safety import public_safe_compact_text
 from ..todos.contract import TODO_ID_PATTERN
 from ..content_digest import ENVELOPED_SHA256_PATTERN
 from .inbox import _entry, _now, _receipt, _request_lock, _root, _write
 from .goal_instance_scope import collaboration_goal_scope, decide_collaboration_lifecycle
+
+
+def followup_todos(scope, root, original, todo_ids):
+    """Read gates under the caller's Goal lifetime and original request locks."""
+    if not scope.exact:
+        return _core_todos(scope.registry_path, root, scope.goal_id, todo_ids=todo_ids)
+
+    from ..coordination.local_authority import read_canonical_todos_if_promoted
+    from ..projects.registry_codec import load_project_registry
+
+    ref = original.get("goal_ref")
+    configured = load_project_registry(scope.registry_path).get("common_runtime_root")
+    if (not ref or ref != scope.current_goal_ref or not isinstance(configured, str)
+            or not configured or Path(configured).expanduser().resolve() != root.resolve()):
+        raise ValueError("original follow-up Goal authority is unavailable")
+    snapshot = read_canonical_todos_if_promoted(runtime_root=root, goal_id=scope.goal_id, goal_ref=ref)
+    core = {todo["todo_id"]: todo for todo in snapshot["todos"]}
+    if any(tid not in core for tid in todo_ids):
+        raise ValueError("linked follow-up Todo is unavailable")
+    return core
 
 
 def _core_todos(registry_path, root, goal_id, *, todo_ids=(), cached_todos=None):

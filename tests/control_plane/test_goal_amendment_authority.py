@@ -8,6 +8,9 @@ import pytest
 from canonical_authority_fixture import isolate_sqlite_runtime
 from test_goal_amendment_proposal import _stall_runs
 from loopx.cli import main
+from loopx.control_plane.coordination.local_authority import (
+    LocalCoordinationAuthorityUnavailable, read_canonical_todos_if_promoted,
+)
 from loopx.control_plane.goals.source_session_recreation import RecreateGoalRequest, recreate_goal_instance
 from loopx.control_plane.status.autonomous_replan_projection import (
     derive_open_replan_obligation_inventory as _derive_open_replan_obligation_inventory,
@@ -128,6 +131,11 @@ def test_source_owned_cli_configuration_proposal_commit_and_historical_readback(
     assert historical["status"] == "found" and historical["historical_only"]
     after = _call(f, tmp_path, capsys, "inspect")[1]
     assert after["intent"]["created_todo_ids"] == [committed["todo_id"]]
+    snapshot = read_canonical_todos_if_promoted(
+        runtime_root=f["runtime"], goal_id=f["ref"]["goal_id"], goal_ref=f["ref"],
+    )
+    assert snapshot["provider_revision"] == after["provider_revision"]
+    assert snapshot["todos"] == after["work_items"]
     assert after["intent"]["root_intent"] == root["root_intent"]
     assert all(not item["current"] for item in after["peer_adoption"])
     registry = load_project_registry(f["registry"])
@@ -162,6 +170,11 @@ def test_goal_recreation_fences_new_mutations_but_preserves_original_receipt(sou
     assert historical["historical_only"] and historical["status"] == "found"
     current = _call(f, tmp_path, capsys, "inspect", instance=recreated["goal_ref"]["goal_instance_id"])[1]
     assert current["current_lifetime"] is False
+    # The successor lifecycle and the old shared intent disagree. Neither
+    # instance may use this snapshot to authorize a reminder.
+    for ref in (f["ref"], recreated["goal_ref"]):
+        with pytest.raises(LocalCoordinationAuthorityUnavailable, match="lifetime"):
+            read_canonical_todos_if_promoted(runtime_root=f["runtime"], goal_id=ref["goal_id"], goal_ref=ref)
 
 
 def test_timed_out_commit_cannot_arrive_after_source_goal_recreation(source_goal, tmp_path, capsys, monkeypatch):
