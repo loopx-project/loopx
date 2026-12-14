@@ -637,6 +637,7 @@ class ManagedSessionTurn:
         check_continuation(self, request["actor"], authorized_continuation_reply_routes(row), session=row, enrolling=True)
         self.admit(self._request(session_id, agent_id, "preview"))
         return {"ok": True, "session_id": session_id, "managed_agent_id": agent_id,
+                "can_guard_launch": True,
                 "continuation": continuation_status(self.controller, self.store.load_session(session_id))}
 
     def configure_continuation(
@@ -647,6 +648,7 @@ class ManagedSessionTurn:
         continue_goal: bool,
         reply_route: str | None = None,
         reply_routes: Sequence[str] | None = None,
+        if_session_updated_at: str | None = None,
     ) -> dict[str, Any]:
         from ...extensions.lark.conversation_interaction import (
             authorized_continuation_reply_routes,
@@ -677,11 +679,20 @@ class ManagedSessionTurn:
             row = self.store.load_session(session_id)
             if not row or not agent_id or row.get("managed_agent_id") != agent_id:
                 raise ValueError("the original managed Agent Session is required")
+            # A pause or another writer during worktree preparation takes precedence
+            # over the first wake. The store repeats the comparison after admission.
+            if if_session_updated_at is not None and (
+                not continue_goal or not if_session_updated_at or reply_route is not None or reply_routes is not None
+                or row.get("updated_at") != if_session_updated_at or row.get("continue_goal")
+                or row.get("status") != "ready" or row.get("active_turn_id") or self.store.queued_turns(session_id)
+            ):
+                raise ValueError("the original managed Session changed before launch")
             existing_routes = authorized_continuation_reply_routes(row)
             if continue_goal and (row.get("continue_goal") is not True or existing_routes != tuple(normalized_routes)):
                 self.admit(self._request(session_id, agent_id, "continuation"))
             self.store.update_session(
                 session_id,
+                expected_updated_at=if_session_updated_at,
                 continue_goal=continue_goal,
                 continuation_reply_route=primary_route,
                 continuation_reply_routes=stored_routes,
