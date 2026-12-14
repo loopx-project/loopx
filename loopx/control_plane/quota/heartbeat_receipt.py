@@ -30,6 +30,8 @@ from .semantic_replan_guard_merge import (
     merge_semantic_replan_guard_details,
     repair_orphaned_identity_upgrade_heartbeat_receipt as repair_orphaned_identity_upgrade_heartbeat_receipt,  # noqa: F401
     repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent as repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent,  # noqa: F401
+    replan_capability_receipt_details,
+    replan_review_receipt_details,
     strip_semantic_replan_companions,
 )
 from .settlement_workspace_causality import (
@@ -340,7 +342,7 @@ def _turn_admission_workspace_causality_update(
     selected_todo_at_admission: Mapping[str, object] | None,
     observed_bound: bool,
     effective_details: Mapping[str, object],
-) -> dict[str, object]:
+) -> dict[str, str]:
     """Resolve delivery-workspace causality fields to persist on Turn admission or non-delivery backfill."""
     if (
         todo_id is None
@@ -365,6 +367,22 @@ def _turn_admission_workspace_causality_update(
     return {}
 
 
+def _require_retained_turn_guard(
+    details: Mapping[str, object], obligation_id: str | None, capability_guard: Mapping[str, object] | None,
+) -> None:
+    """Rebinding lease or dispatch metadata must not change the original guard."""
+    raw = details["semantic_replan_obligation_id"]
+    retained = normalize_todo_replan_obligation_id(raw)
+    if str(raw or "").strip() and retained is None:
+        raise HeartbeatReceiptIdentityConflictError("Turn heartbeat receipt has a malformed semantic replan guard")
+    if retained != obligation_id:
+        raise HeartbeatReceiptIdentityConflictError("Turn heartbeat receipt belongs to another semantic replan guard")
+    if capability_guard is not None and any(
+        details.get(key) != value for key, value in replan_capability_receipt_details(capability_guard).items()
+    ):
+        raise HeartbeatReceiptIdentityConflictError("Turn heartbeat receipt belongs to another capability guard")
+
+
 def ensure_turn_heartbeat_settlement_receipt(
     runtime_root: Path,
     identity: SettlementIdentity,
@@ -378,6 +396,7 @@ def ensure_turn_heartbeat_settlement_receipt(
     prepared_lease_required: bool = False,
     selected_todo_at_admission: Mapping[str, object] | None = None,
     agent_lane_at_admission: object = None,
+    replan_obligation_at_admission: Mapping[str, object] | None = None,
     host_dispatch_turn_key: str | None = None,
     goal_ref: Mapping[str, object] | None = None,
     before_bind: Callable[[], None] | None = None,
@@ -475,38 +494,13 @@ def ensure_turn_heartbeat_settlement_receipt(
                     if binding_unchanged:
                         return effective
                 elif "semantic_replan_obligation_id" in effective_details:
-                    raw_existing_guard = effective_details.get(
-                        "semantic_replan_obligation_id"
+                    _require_retained_turn_guard(
+                        effective_details, normalized_semantic_replan_obligation_id, semantic_replan_capability_guard,
                     )
-                    existing_guard = normalize_todo_replan_obligation_id(
-                        raw_existing_guard
-                    )
-                    if (
-                        str(raw_existing_guard or "").strip()
-                        and existing_guard is None
-                    ):
-                        raise HeartbeatReceiptIdentityConflictError(
-                            "Turn heartbeat receipt has a malformed semantic replan guard"
-                        )
-                    if existing_guard != normalized_semantic_replan_obligation_id:
-                        raise HeartbeatReceiptIdentityConflictError(
-                            "Turn heartbeat receipt belongs to another semantic replan guard"
-                        )
-                    if semantic_replan_capability_guard is not None and any(
-                        effective_details.get(source) != semantic_replan_capability_guard[field]
-                        for source, field in (
-                            ("semantic_replan_capability_id", "capability_id"),
-                            ("semantic_replan_gap_id", "gap_id"),
-                            ("semantic_replan_frontier_revision", "frontier_revision"),
-                        )
-                    ):
-                        raise HeartbeatReceiptIdentityConflictError(
-                            "Turn heartbeat receipt belongs to another capability guard"
-                        )
                     if binding_unchanged:
                         return effective
 
-        details = {
+        details: dict[str, object] = {
             **preserved_details,
             **dispatch_fields,
             **causality_fields,
@@ -524,7 +518,14 @@ def ensure_turn_heartbeat_settlement_receipt(
             "source": "loopx_turn_run_once",
         }
         if observed is None:
-            # Freeze the first Todo-bound admission, including after identityless discovery.
+            # Freeze the admitted review before host work. Only Quota requalification
+            # may upgrade an already bound receipt from a fresh decision.
+            if semantic_replan_guard_scoped and semantic_replan_capability_guard is None:
+                details.update(replan_review_receipt_details(
+                    replan_obligation_at_admission,
+                    agent_id=identity.agent_id,
+                    semantic_replan_obligation_id=normalized_semantic_replan_obligation_id,
+                ))
             details.update(heartbeat_admission_resume_details(
                 todo_id=identity.todo_id, selected_todo=selected_todo_at_admission,
             ))
@@ -548,9 +549,7 @@ def ensure_turn_heartbeat_settlement_receipt(
                 normalized_semantic_replan_obligation_id or ""
             )
             if semantic_replan_capability_guard is not None:
-                details["semantic_replan_capability_id"] = semantic_replan_capability_guard["capability_id"]
-                details["semantic_replan_gap_id"] = semantic_replan_capability_guard["gap_id"]
-                details["semantic_replan_frontier_revision"] = semantic_replan_capability_guard["frontier_revision"]
+                details.update(replan_capability_receipt_details(semantic_replan_capability_guard))
             elif normalized_semantic_replan_obligation_id is None:
                 details = strip_semantic_replan_companions(details)
         if (source := previous_source or quota_spend_source) is not None:
