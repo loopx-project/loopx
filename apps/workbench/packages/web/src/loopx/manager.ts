@@ -37,6 +37,7 @@ export interface ManagerDelegation {
   returnStatus: string | null;
   hasRemainingWork?: boolean;
   requestCancelled?: boolean;
+  awaitingReconciliation?: boolean;
 }
 
 function objectRow(value: unknown): Record<string, unknown> {
@@ -68,6 +69,9 @@ function readDelegations(message: Record<string, unknown>, goalId?: string): Man
       readStatus: typeof row.read_status === 'string' ? row.read_status : 'unavailable',
       decision: typeof row.decision === 'string' ? row.decision : 'unavailable',
       ...(cancelled ? { requestCancelled: true } : {}),
+      // These delivery states can still settle. Preserve any error in the visible status.
+      ...(conclusion?.status === 'admitted' || conclusion?.status === 'retry_pending'
+        || conclusion?.status === 'verification_required' ? { awaitingReconciliation: true } : {}),
       ...(conclusion?.has_remaining_work === true && !conclusion.error ? { hasRemainingWork: true } : {}),
       returnStatus: conclusion && !conclusion.error && typeof conclusion.status === 'string'
         ? conclusion.status : conclusion ? 'unavailable' : null,
@@ -118,9 +122,11 @@ export const DEFAULT_MANAGER_HISTORY_LIMIT = 30;
 export function hasPendingGoalReturns(messages: readonly ManagerMessage[] | null, goalId: string): boolean {
   if (!messages) return false;
   return messages.slice(-DEFAULT_MANAGER_HISTORY_LIMIT).some(message => message.delegations?.some(item => {
-    if (item.goalId !== goalId || item.requestCancelled) return false;
-    if (item.returnStatus !== null) return item.returnStatus === 'queued'
-      || (item.returnStatus === 'delivered' && item.hasRemainingWork === true);
+    if (item.goalId !== goalId) return false;
+    // Cancellation stops new work, but an already queued reply can still reach this conversation.
+    if (item.returnStatus === 'queued' || item.awaitingReconciliation) return true;
+    if (item.requestCancelled) return false;
+    if (item.returnStatus !== null) return item.returnStatus === 'delivered' && item.hasRemainingWork === true;
     return item.decision === 'pending' || item.decision === 'not_recorded'
       || item.decision === 'adopt' || item.decision === 'defer';
   }));

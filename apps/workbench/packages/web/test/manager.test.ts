@@ -461,6 +461,21 @@ test('only outstanding receipts in the same Goal and current history page need r
   const control = {request_id: 'r1', revision: 2, control_state: 'cancelled'};
   const cancelled = messages({request_revision: 2, request_control: control});
   assert.equal(hasPendingGoalReturns(cancelled, 'preview'), false);
+  const inTransit = (status: string, revision = 2) => messages({request_revision: 2, request_control: control,
+    returns: [{...partial, status, request_revision: revision}]});
+  assert.equal(hasPendingGoalReturns(inTransit('queued'), 'preview'), true);
+  assert.equal(hasPendingGoalReturns(inTransit('queued', 1), 'preview'), false);
+  assert.equal(hasPendingGoalReturns(inTransit('delivered'), 'preview'), false);
+  for (const status of ['admitted', 'retry_pending', 'verification_required']) {
+    assert.equal(hasPendingGoalReturns(inTransit(status), 'preview'), true);
+    assert.equal(hasPendingGoalReturns(inTransit(status, 1), 'preview'), false);
+    const blocked = messages({returns: [{phase: 'conclusion', status, error: 'return_transport_unavailable'}]});
+    assert.equal(blocked[0]?.delegations?.[0]?.returnStatus, 'unavailable');
+    assert.equal(hasPendingGoalReturns(blocked, 'preview'), true);
+  }
+  for (const status of ['explicit_unverified', 'superseded', 'unknown']) {
+    assert.equal(hasPendingGoalReturns(inTransit(status), 'preview'), false);
+  }
   assert.equal(hasPendingGoalReturns([...cancelled, ...queued], 'preview'), true);
   for (const patch of [{revision: 1}, {request_id: 'another'}, {control_state: 'cancellation_pending'}]) {
     assert.equal(hasPendingGoalReturns(messages({request_revision: 2, request_control: {...control, ...patch}}), 'preview'), true);
