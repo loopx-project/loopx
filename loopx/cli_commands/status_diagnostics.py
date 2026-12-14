@@ -13,7 +13,9 @@ from ..control_plane.handoff.project_agent_context import (
     build_project_agent_handoff,
 )
 from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+from ..control_plane.runtime.effect_client_errors import EffectRuntimeStartupError
 from ..diagnose import collect_diagnosis, render_diagnosis_markdown
+from ..presentation.renderers.diagnose_markdown import render_unavailable_diagnosis_markdown
 from ..handoff_budget import build_handoff_interface_budget
 from ..review_packet import (
     build_review_packet,
@@ -129,6 +131,7 @@ def handle_diagnose_command(
     print_payload: PrintPayload,
 ) -> int:
     """Execute the `loopx diagnose` CLI command."""
+    runtime_startup_failed = False
     try:
         payload = collect_diagnosis(
             registry_path=registry_path,
@@ -139,6 +142,7 @@ def handle_diagnose_command(
             available_capabilities=args.available_capabilities,
         )
     except Exception as exc:
+        runtime_startup_failed = isinstance(exc, EffectRuntimeStartupError)
         payload = {
             "ok": False,
             "schema_version": "loopx_agent_diagnosis_packet_v0",
@@ -161,7 +165,8 @@ def handle_diagnose_command(
                 ],
             },
         }
-    print_payload(payload, output_format(args), render_diagnosis_markdown)
+    renderer = render_unavailable_diagnosis_markdown if runtime_startup_failed else render_diagnosis_markdown
+    print_payload(payload, output_format(args), renderer)
     return 0 if payload.get("ok") else 1
 
 
