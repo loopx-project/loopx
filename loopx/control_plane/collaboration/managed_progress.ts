@@ -2,7 +2,7 @@
  * Chat supplies observations. The native Turn journal owns the effect decision. */
 import {createHash} from "node:crypto";
 import {isDeepStrictEqual} from "node:util";
-import {settlementIdentityFromPlan} from "../effect_program.ts";
+import {settlementIdentity, settlementIdentityFromPlan} from "../effect_program.ts";
 import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
@@ -47,6 +47,54 @@ function rejectedSpend(failure: JsonObject, original: JsonObject): boolean {
     && decision.reason === "failed_retry_not_requested" && jsonObject(original.recorded_effects)?.quota_spent === false;
 }
 
+/** A later reply is a boundary unless its receipt proves another binding.
+ * Candidate membership is not selection. A replan is bound to its obligation. */
+function independentReplies(later: unknown, prior: JsonObject, actor: JsonObject, request: JsonObject): boolean {
+  if (!Array.isArray(later) || !later.length || later.length >= 64 || prior._automatic_continuation !== true
+      || typeof request.todo_id !== "string" || !request.todo_id || request.advancement_choices !== undefined
+      || typeof actor.goal_id !== "string" || typeof actor.agent_id !== "string") return false;
+  let boundary = observedTime(prior.completed_at);
+  const seen = new Set([prior.client_turn_id]);
+  for (let i = later.length - 1; i >= 0; i--) {
+    const row = jsonObject(later[i]), next = jsonObject(row?.request), result = jsonObject(row?.execution);
+    const receipt = jsonObject(row?.receipt), lineage = jsonObject(receipt?.lineage);
+    const client = row?.client_turn_id, start = observedTime(row?.created_at), end = observedTime(row?.completed_at);
+    if (!boundary || !start || !end || start < boundary || end < start
+        || !row || row.session_id !== actor.session_id || row.status !== "completed" || row.origin !== "native_loopx"
+        || row.loopx_execution !== true || row._automatic_continuation !== true || row.same_actor !== true
+        || row.delivery !== false || row.other_work !== false || typeof client !== "string" || seen.has(client)
+        || next?.operation !== "native_turn" || next.work_kind !== "native_turn" || next.host !== request.host
+        || next.turn_instance_id !== "managed-session." + client.slice("managed.".length)
+        || result?.schema_version !== "loopx_turn_execution_v0" || result.mode !== "run_once"
+        || receipt?.schema_version !== "loopx_turn_receipt_validation_v0" || receipt.ok !== true
+        || receipt.status !== result.status || receipt.result_kind !== result.result_kind
+        || typeof receipt.turn_key !== "string" || !ENVELOPED_SHA256_PATTERN.test(receipt.turn_key)
+        || receipt.turn_key !== result.resume_turn_key || lineage?.goal_id !== actor.goal_id
+        || lineage.agent_id !== actor.agent_id) return false;
+    seen.add(client);
+    boundary = end;
+    const todo = lineage.todo_id, obligation = lineage.replan_obligation_id;
+    if (todo === "") {
+      if (typeof obligation !== "string" || !obligation || next.todo_id !== null || row.choice !== false
+          || row.selection !== null || !client.startsWith("managed.replan.")
+          || !(result.result_kind === "replan_required" && result.status === "committed" && result.ok === true
+            || result.result_kind === "validation_failed" && result.status === "failed" && result.ok === false)) return false;
+    } else {
+      if (typeof todo !== "string" || !todo || todo.trim() !== todo || todo === request.todo_id || obligation != null
+          || !client.startsWith("managed.advancement.") || result.ok !== true || result.status !== "committed"
+          || result.result_kind !== "validated_progress") return false;
+      if (row.choice === true) {
+        if (next.todo_id !== null || row.selection !== todo || row.selected_from_choices !== true) return false;
+      } else if (row.choice !== false || next.todo_id !== todo || row.selection !== null) return false;
+    }
+    const identity = settlementIdentity({goal_id: actor.goal_id, agent_id: actor.agent_id,
+      todo_id: todo, turn_instance_id: next.turn_instance_id,
+      replan_obligation_id: typeof obligation === "string" ? obligation : null});
+    if (identity.effect_id !== receipt.settlement_effect_id) return false;
+  }
+  return true;
+}
+
 export function recoverableProgress(
   session: JsonObject, request: JsonObject, actor: JsonObject, facts: JsonObject,
 ): {lease_key?: string} | null {
@@ -89,6 +137,9 @@ export function recoverableProgress(
   if (!leaseFailure && !contended && !(observed
       && (preparedSpend(original) || (journal.status === "committed" && rejectedSpend(failure, original))))) return null;
 
+  const displaced = facts.later !== undefined;
+  if (displaced && !independentReplies(facts.later, prior, actor, request)) return null;
+
   // A crash between settlement and Chat publication needs no new execution lease.
   if (journal.status === "committed") {
     return recovery.action === "return_existing" && inspection.replay_legal === true
@@ -103,7 +154,7 @@ export function recoverableProgress(
       && run?.classification === "quota_slot_spent" && run.effect_ref === attempt.effect_ref
       && run.goal_id === actor.goal_id && run.agent_id === actor.agent_id ? {} : null;
   }
-  if (contended) {
+  if (contended || displaced) {
     // A timeout says nothing about delivery. A later attempt needs both
     // the original prepared effect and an explicit absence from Quota.
     const attempt = jsonObject(facts.writeback_attempt);

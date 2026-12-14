@@ -320,11 +320,9 @@ jobs:
       - name: Lint test suite
         run: >-
           python -m ruff check
+          --extend-select W191
           tests
-          loopx/canary
-          loopx/control_plane
-          loopx/domain_packs
-          loopx/presentation
+          loopx
 
   kernel-contracts:
     needs: [changes, chat-bundle]

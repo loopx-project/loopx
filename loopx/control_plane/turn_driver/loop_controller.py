@@ -230,6 +230,24 @@ def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     return facts
 
 
+def reviewed_work(
+    execution: Mapping[str, Any], writeback: Mapping[str, Any], *,
+    actor: Mapping[str, Any], turn_instance_id: str, context: str,
+) -> set[str]:
+    """Qualify one original review receipt and its settled decision with the shared owners."""
+    from ..work_items.replan_context_codec import replan_evidence_rows
+
+    lane = {key: actor[key] for key in ("goal_id", "agent_id")}
+    rows = replan_evidence_rows([writeback], **lane, include_decisions=True)
+    if len(rows) != 1:
+        return set()
+    result = _controller_result(
+        "reviewed_work", execution=_execution_facts(execution), actor=lane, row=rows[0],
+        turn_instance_id=turn_instance_id, context=context,
+    )
+    return set(result["todo_ids"])
+
+
 class ScheduledTurnCheck(NamedTuple):
     """Keep a later settlement distinct from the invocation that selected the work."""
 
@@ -237,12 +255,22 @@ class ScheduledTurnCheck(NamedTuple):
     exhausted: bool = False
     stop_observation: Mapping[str, Any] | None = None
     recovered_progress: Mapping[str, Any] | None = None
+    review_observation: Mapping[str, Any] | None = None
+    watch_observation: Mapping[str, Any] | None = None
 
     def facts(self) -> dict[str, Any]:
         result = _execution_facts(self.execution)
         check: dict[str, Any] = {"execution": result, "exhausted": self.exhausted}
         if self.stop_observation:
             check["stop_observation"] = self.stop_observation
+        if self.watch_observation:
+            result.update({k: self.execution.get(k) for k in ("mode", "host", "host_failure", "resume_turn_key")})
+            if "admission" in self.execution:
+                result["admission"] = self.execution["admission"]
+            check["watch_observation"] = self.watch_observation
+        if self.review_observation:
+            result.update({k: self.execution.get(k) for k in ("mode", "validation_stage", "validation", "resume_turn_key")})
+            check["review_observation"] = self.review_observation
         if self.recovered_progress:
             result.update({k: self.execution.get(k) for k in ("mode", "effects_scope", "resume_turn_key")})
             check["recovered_progress"] = _execution_facts(self.recovered_progress)

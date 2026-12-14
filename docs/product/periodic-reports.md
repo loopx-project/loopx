@@ -1221,13 +1221,19 @@ it started the Turn automatically, so an explicit operation ID may start
 with `advancement.`. Missing evidence, ambiguous older IDs or intervening
 activity keep the old wait in place.
 
-When quota selects a due, ordinary watch-only Todo for a registered worker,
-Codex can run one read-only observation. The original owner, deadline and cadence
-must still match. A completed wait with no durable effects opens another window
-only after the Todo cadence and the Agent minimum interval both allow it.
-A failed or unknown attempt cannot do so. The observation never fabricates a
-monitor-poll receipt. Local Session watches and Steward monitors keep their
-dedicated model-free paths.
+When Quota selects a registered worker’s due watch-only Todo, Codex can
+make one read-only observation. A quiet wait with no durable effects closes
+that window. If the host loses the response or reports a transient failure,
+the window can also close once the automatic Chat turn finishes and the
+original journal matches the request. Both records must rule out delivery,
+writeback, debit and scheduler acknowledgement. Missing proof, denied
+access or exhausted quota keeps the watch on hold.
+
+The next observation gets a new operation ID. LoopX measures the cadence
+from completion and checks the worker’s minimum interval, current Quota
+decision, owner, target and deadline again. A restart never replays the
+failed read, catches up missed ticks or records a successful poll for it.
+Local Session watches and Steward monitors retain their model-free paths.
 
 Automatic starts for the same Goal are staggered during initial admission.
 After a lock timeout before dispatch, the original window allows one retry
@@ -1252,9 +1258,14 @@ journal. Ambiguous or exhausted attempts stay visible as admission failures.
 对于普通任务，最近连续的自动回执会保留同一版本的等待，即使候选只剩这一项。
 其他任务和新版本仍可推进，原操作保留防重放保护。
 
-调度选中普通成员到期的只读巡检任务时，Codex 可以执行一次只读观察。任务负责人、
-到期时间和频率须与原记录一致。仅当本轮明确返回等待且没有持久化副作用时，才可在
-任务周期和成员最小间隔都满足后再次观察。会话本地巡检和管家巡检仍走原有的无模型路径。
+Quota 选中普通成员到期的只读巡检任务时，Codex 可以观察一次。明确返回等待且
+没有持久化副作用时，本次观察结束。若宿主丢失响应或遇到暂时故障，自动发起的
+会话轮次须已结束，原始日志须与请求一致，并能核实没有投递、写回、扣费或调度
+确认。证据不足、授权被拒或配额耗尽时，巡检继续等待。
+
+下次观察使用新的操作编号。LoopX 从上次结束时起计算周期，再次核对成员最小
+间隔、当前 Quota 决策、负责人、巡检对象和到期时间。重启后不会重放失败的观察、
+逐次补跑错过的周期或把失败记成巡检成功。会话本地巡检和管家巡检仍走无模型路径。
 
 同一 Goal 下的自动启动会错开。执行前抢锁超时，至少一分钟后重查原请求，仍符合
 条件才在原窗口补跑一次。已进入执行器的重规划，还须由原始日志确认可以恢复，并由
