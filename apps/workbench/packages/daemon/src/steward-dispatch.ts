@@ -338,6 +338,8 @@ interface StewardTaskRow {
 const MAX_PLAN_TASKS = 8;
 // Reviewing an old receipt can change updated_at. Only a new handoff transfers a thread.
 const THREAD_HANDOFF_ORDER = 'created_at DESC, rowid DESC';
+// Exclude pending reservations from interruption, interaction and result routing.
+const STARTED_TASK = '(started_at IS NOT NULL OR last_turn_id IS NOT NULL)';
 const MAX_DONE_WHEN = 6;
 
 function canonicalPath(input: string): string {
@@ -568,6 +570,7 @@ export class StewardDispatchService {
       maxStaleAgeMs: deps.maxWakeStaleAgeMs,
     });
     this.reconcileOnStart();
+    this.deps.manager.withdrawQueuedHandoffs = this.withdrawQueuedHandoffs;
     this.unsubscribe = this.deps.manager.subscribe((ev) => {
       this.onThreadEvent(ev);
     });
@@ -642,6 +645,9 @@ export class StewardDispatchService {
     this.disposed = true;
     this.mainWake.dispose();
     this.unsubscribe();
+    if (this.deps.manager.withdrawQueuedHandoffs === this.withdrawQueuedHandoffs) {
+      delete this.deps.manager.withdrawQueuedHandoffs;
+    }
   }
 
   private initSchema(): void {
@@ -776,18 +782,38 @@ export class StewardDispatchService {
 
   private reconcileOnStart(): void {
     const running = this.deps.store.db
-      .prepare(`SELECT * FROM steward_tasks WHERE status = 'running'`)
-      .all() as unknown as StewardTaskRow[];
+      .prepare(`SELECT t.*, EXISTS (
+          SELECT 1 FROM steward_tasks prior
+          WHERE prior.thread_id = t.thread_id AND prior.last_turn_id = t.last_turn_id
+            AND prior.status = 'running' AND prior.started_at IS NOT NULL
+            AND prior.rowid < t.rowid AND prior.created_at < t.created_at
+        ) AS earlier_owner
+        FROM steward_tasks t WHERE t.status = 'running'`)
+      .all() as unknown as Array<StewardTaskRow & { earlier_owner: number }>;
     const now = new Date().toISOString();
     const lockDirs = new Set<string>();
     for (const row of running) {
       const thread = row.thread_id ? this.deps.store.getThread(row.thread_id) : null;
-      if (!thread || thread.status !== 'running') {
-        const nextStatus: StewardTaskStatus = thread?.status === 'error' ? 'failed' : 'idle';
+      // Workspace reservations survive restart, in-memory thread queues do not.
+      // A draft that never started cannot inherit the thread's last terminal event.
+      // Older versions initialized a continuation with its optimistic fence.
+      // A newly admitted turn can never have the same id as its predecessor.
+      // Without an explicit fence require both a competing earlier owner in
+      // this startup snapshot and an actual start predating the new request.
+      const predecessorOnly = row.plan_id === null && row.last_turn_id !== null && (
+        row.has_expected_last_turn_id === 1
+          ? row.last_turn_id === row.expected_last_turn_id
+          : row.earlier_owner === 1 && !!row.thread_id && row.result_summary === null
+            && this.deps.store.listTurnEvents(row.thread_id, row.last_turn_id)
+              .some(ev => ev.type === 'turn.started' && Date.parse(ev.ts) < Date.parse(row.created_at))
+      );
+      const unstarted = !!row.thread_id && (predecessorOnly || (row.started_at === null && row.last_turn_id === null));
+      if (unstarted || !thread || thread.status !== 'running') {
+        const nextStatus: StewardTaskStatus = unstarted || thread?.status === 'error' ? 'failed' : 'idle';
         // Preserve the child thread's actual terminal timestamp rather than stamping daemon boot `now`,
         // and mark this reconciled turn so restart catch-up never wakes Main Conversation chat.
         const lastTurnId =
-          row.last_turn_id ?? (row.thread_id ? this.deps.store.listTurns(row.thread_id).at(-1)?.turnId ?? null : null);
+          unstarted ? null : row.last_turn_id ?? (row.thread_id ? this.deps.store.listTurns(row.thread_id).at(-1)?.turnId ?? null : null);
         const lastTerminalTs =
           row.thread_id && lastTurnId
             ? this.deps.store
@@ -795,21 +821,24 @@ export class StewardDispatchService {
                 .filter((ev) => ev.type === 'turn.done' || ev.type === 'turn.error')
                 .at(-1)?.ts ?? null
             : null;
-        const settledAt = lastTerminalTs ?? thread?.updatedAt ?? row.updated_at ?? row.started_at ?? row.created_at ?? now;
+        const settledAt = unstarted ? now : lastTerminalTs ?? thread?.updatedAt ?? row.updated_at ?? row.started_at ?? row.created_at ?? now;
         const token = lastTurnId ?? settledAt;
         const reconciledFp = `${STARTUP_RECONCILED_FINGERPRINT_PREFIX}${token}`;
         this.deps.store.db
           .prepare(
             `UPDATE steward_tasks
              SET status = ?,
-                 last_turn_id = COALESCE(?, last_turn_id),
+                 error_message = COALESCE(?, error_message),
+                 last_turn_id = ?, started_at = ?,
                  settled_at = ?,
                  updated_at = ?,
                  main_wake_fingerprint = COALESCE(main_wake_fingerprint, ?),
                  main_woken_at = COALESCE(main_woken_at, ?)
              WHERE id = ?`,
           )
-          .run(nextStatus, lastTurnId, settledAt, now, reconciledFp, settledAt, row.id);
+          .run(nextStatus, predecessorOnly ? 'Interrupted before queued turn binding was confirmed'
+            : unstarted ? 'Interrupted before queued turn started' : null,
+            lastTurnId, unstarted ? null : row.started_at, settledAt, now, reconciledFp, settledAt, row.id);
         this.mainWake.markStartupReconciled(row.id, token);
         if (row.lock_dir) lockDirs.add(row.lock_dir);
       }
@@ -2009,7 +2038,10 @@ export class StewardDispatchService {
       task.threadId = thread.id;
       task.resolvedCwd = thread.cwd;
       task.status = 'running';
-      task.startedAt = now;
+      // Reserve the workspace now, but only claim a result inside turn admission.
+      const bindOnStart = !!targetThreadId && (opts.queueIfThreadBusy === true || opts.wasQueued === true);
+      if (bindOnStart) task.lastTurnId = null;
+      task.startedAt = bindOnStart ? null : now;
       task.updatedAt = now;
       task.settledAt = null;
       task.errorMessage = null;
@@ -2031,16 +2063,42 @@ export class StewardDispatchService {
         text: promptText,
         queue: opts.queueIfThreadBusy === true,
         ...(task.expectedLastTurnId !== undefined ? { expectedLastTurnId: task.expectedLastTurnId } : {}),
-      });
+      }, undefined, false, undefined, bindOnStart ? {
+        beforeStart: (id) => {
+          const at = new Date().toISOString();
+          const bound = this.deps.store.db.prepare(
+            `UPDATE steward_tasks SET last_turn_id = ?, started_at = ?, updated_at = ?
+             WHERE id = ? AND thread_id = ? AND status = 'running' AND started_at IS NULL AND last_turn_id IS NULL
+               AND supervision_fenced = 0 AND promoted_goal_id IS NULL`,
+          ).run(id, at, at, task.id, thread.id);
+          if (!bound.changes) throw new HttpError(409, 'user_intervened');
+        },
+        onDiscard: (error) => {
+          const pending = this.getTask(task.id);
+          if (!pending || pending.status !== 'running' || pending.startedAt || pending.lastTurnId) return;
+          if (error) {
+            this.failTaskLaunch(pending, error, false);
+            return;
+          }
+          pending.status = 'cancelled';
+          pending.settledAt = pending.updatedAt = new Date().toISOString();
+          this.updateTask(pending);
+          this.mainWake.cancelPendingTask(pending.id);
+          if (pending.lockDir) void this.drainWorkspaceQueue(pending.lockDir).catch(() => undefined);
+        },
+      } : undefined);
       const turnId = 'turnId' in started ? started.turnId : null;
       const queuedId = 'queued' in started ? started.id : null;
       const live = this.getTask(task.id);
-      if (live && live.status !== 'running') return { task: live, turnId, queuedId };
+      if (live && (bindOnStart || live.status !== 'running')) return { task: live, turnId, queuedId };
       task.lastTurnId = turnId ?? task.lastTurnId;
       task.updatedAt = new Date().toISOString();
       this.updateTask(task);
       return { task, turnId, queuedId };
     } catch (err) {
+      // Stop may have withdrawn the reservation during asynchronous admission.
+      const settled = this.getTask(task.id);
+      if (settled?.status === 'cancelled') return { task: settled, turnId: null, queuedId: null };
       const origClientRequestId = task.clientRequestId ?? null;
       const neverStarted = task.threadId === null;
       task.startedAt = prevStartedAt;
@@ -2650,7 +2708,8 @@ export class StewardDispatchService {
         },
         threadId: thread.id,
         status: 'awaiting_approval',
-        lastTurnId: actualLastTurnId,
+        // A retry during queue admission must not return the predecessor's turn.
+        lastTurnId: input.queue === true ? null : actualLastTurnId,
         ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}),
         returnRoute,
         ...(clientRequestId ? { clientRequestId } : {}),
@@ -2772,6 +2831,24 @@ export class StewardDispatchService {
     };
   }
 
+  // A continuation may still be in the durable workspace FIFO, invisible to the
+  // thread queue. Withdraw it before cancellation can release the current writer.
+  // Keep the request key for idempotent retries. Never return a delegated prompt
+  // as a local draft (including to callers that forward drafts to another channel).
+  private readonly withdrawQueuedHandoffs = (threadId: string): number => {
+    const now = new Date().toISOString();
+    const rows = this.deps.store.db.prepare(
+      `UPDATE steward_tasks
+       SET status = 'cancelled', settled_at = ?, updated_at = ?, last_turn_id = NULL,
+           workspace_resolved_json = json_set(workspace_resolved_json,
+             '$.queued', json('false'), '$.queuedBehindTaskId', NULL, '$.queuePosition', NULL)
+       WHERE thread_id = ? AND plan_id IS NULL AND status = 'queued_workspace'
+       RETURNING id`,
+    ).all(now, now, threadId) as Array<{ id: string }>;
+    for (const row of rows) this.mainWake.cancelPendingTask(row.id);
+    return rows.length;
+  };
+
   /**
    * Interrupt a running turn on a Workbench thread.
    * Preserves directory lock occupancy while the active Turn is still stopping (e.g. async ACP cancel);
@@ -2785,14 +2862,21 @@ export class StewardDispatchService {
     if (!thread) throw new HttpError(404, 'thread_not_found');
 
     const wasRunning = thread.status === 'running';
-    const activeTask = this.latestTaskForThread(threadId);
+    // A pending draft may be newer than the task whose turn is being stopped.
+    const row = this.deps.store.db.prepare(
+      `SELECT * FROM steward_tasks WHERE thread_id = ?
+       ORDER BY (status = 'running' AND ${STARTED_TASK}) DESC, ${THREAD_HANDOFF_ORDER} LIMIT 1`,
+    ).get(threadId) as unknown as StewardTaskRow | undefined;
+    const target = row ? rowToTask(row) : null;
+    const activeTask = target?.startedAt || target?.lastTurnId ? target : null;
     const lockDir = activeTask?.status === 'running' ? activeTask.lockDir : null;
     const activeTurnId = activeTask?.lastTurnId ?? this.deps.store.listTurns(threadId).at(-1)?.turnId ?? null;
-    if (activeTask && activeTask.status === 'running') {
+    const cancelled = await this.deps.manager.cancelTurn(threadId);
+    // Only an acknowledged stop can override a later terminal event. A prompt
+    // that finished before acknowledgement already has an authoritative result.
+    if (activeTask?.status === 'running' && this.getTask(activeTask.id)?.status === 'running') {
       this.pendingInterrupts.set(activeTask.id, activeTurnId);
     }
-
-    const cancelled = await this.deps.manager.cancelTurn(threadId);
     // Allow immediate-stop adapters' prompt() microtasks to run turn.done + finally before inspecting state.
     await Promise.resolve();
     await Promise.resolve();
@@ -2818,8 +2902,8 @@ export class StewardDispatchService {
     return {
       threadId,
       wasRunning,
-      droppedQueued: cancelled.dropped.length,
-      taskId: activeTask?.id ?? null,
+      droppedQueued: cancelled.dropped.length + (cancelled.droppedHandoffs ?? 0),
+      taskId: target?.id ?? null,
       dequeuedTaskId,
     };
   }
@@ -2847,7 +2931,7 @@ export class StewardDispatchService {
         }
       } else if (ev.type === 'approval.request' || ev.type === 'input.request') {
         const runningRows = this.deps.store.db
-          .prepare(`SELECT * FROM steward_tasks WHERE thread_id = ? AND status = 'running'`)
+          .prepare(`SELECT * FROM steward_tasks WHERE thread_id = ? AND status = 'running' AND ${STARTED_TASK}`)
           .all(ev.threadId) as unknown as StewardTaskRow[];
         const isApproval = ev.type === 'approval.request';
         const interactionId = isApproval
@@ -2892,7 +2976,7 @@ export class StewardDispatchService {
     }
     if (ev.type !== 'turn.done' && ev.type !== 'turn.error') return;
     const rows = this.deps.store.db
-      .prepare(`SELECT * FROM steward_tasks WHERE thread_id = ? AND status = 'running'`)
+      .prepare(`SELECT * FROM steward_tasks WHERE thread_id = ? AND status = 'running' AND ${STARTED_TASK}`)
       .all(ev.threadId) as unknown as StewardTaskRow[];
     if (rows.length === 0) return;
 

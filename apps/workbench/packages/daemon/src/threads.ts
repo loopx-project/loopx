@@ -189,6 +189,12 @@ type SubscribedWorkerInput = WorkerSignal & { isCurrent: () => boolean };
 // Keep the original queue entry and retry from its existing finish hook.
 class NativeTurnPreemptedQueue extends Error {}
 
+interface HandoffAdmission {
+  beforeStart: (turnId: string) => void;
+  onDiscard: (error?: Error) => void;
+  withdrawn?: boolean;
+}
+
 interface QueuedTurn {
   [subscribedSignal]?: SubscribedWorkerInput;
   routerSignalKeys?: string[];
@@ -198,6 +204,8 @@ interface QueuedTurn {
   childTaskReport?: ChildTaskReport;
   /** Internal commit-time admission survives a wait in the in-memory queue. */
   beforeStart?: (turnId: string) => void;
+  /** A delegated draft retains its original reservation across queue retries. */
+  handoff?: HandoffAdmission;
   /** Later sends carrying a batch fold into this one instead of queueing behind it. */
   coalesce?: TurnBatch;
   voiceSummary?: string;
@@ -220,7 +228,7 @@ interface QueuedTurn {
 function isDirectGuidance(q: QueuedTurn): boolean {
   return (!!q.text.trim() || q.images.length > 0) && !q.text.trimStart().startsWith('/') && q.text === q.displayText
     && !q.videos.length && !q.references?.length && !q.mentions?.length && !q.collaboration
-    && !q.beforeStart && q.expectedLastTurnId === undefined && !q.assistantSay && !q.voiceSummary && !q.channel
+    && !q.handoff && !q.beforeStart && q.expectedLastTurnId === undefined && !q.assistantSay && !q.voiceSummary && !q.channel
     && !q.childTaskReport && !q.coalesce && !q[subscribedSignal] && !q.routerSignalKeys?.length;
 }
 
@@ -395,6 +403,8 @@ export interface AskedPath { path: string; kind: 'image' | 'file' | 'directory' 
 export class ThreadManager {
   coordination?: CoordinationManager;
   borrowing?: import('./borrowing.js').BorrowingService;
+  /** The dispatch ledger owns continuations still waiting for a writable workspace. */
+  withdrawQueuedHandoffs?: (threadId: string) => number;
   mainConversationEnv?: (threadId: string) => Record<string, string> | undefined;
 
   /** Drop an idle process so runtime-only connection context takes effect on resume. */
@@ -431,6 +441,8 @@ export class ThreadManager {
     submission => this.acceptInput(submission),
   );
   private readonly dispatchingQueues = new Set<string>();
+  // Between dequeue and commit, neither the waiting list nor the live turn owns the draft.
+  private readonly admittingHandoffs = new Map<HandoffAdmission, string>();
   private readonly startingTurns = new Map<string, Promise<unknown>>();
   private readonly changingModes = new Set<string>();
   /** Turns that asked the agent for a `[进度]` line, read back when they end. */
@@ -2710,6 +2722,7 @@ export class ThreadManager {
       }
     }
     this.emitThreadEvent(id, null, 'thread.updated', {});
+    for (const item of this.queues.get(id) ?? []) item.handoff?.onDiscard();
     this.queues.delete(id);
     this.modelQueues.delete(id);
     this.goals.delete(id);
@@ -3349,14 +3362,16 @@ export class ThreadManager {
     fromQueue = false,
     /** Sends this exact turn id, reserved by an edit; the edit's steps all use it. */
     reservedTurnId?: string,
-    beforeStart?: (turnId: string) => void,
+    admission?: Parameters<ThreadManager['startTurnReady']>[5],
     personalControl?: { assistantSay: string; authorize?: () => void },
   ): Promise<{ turnId: string } | { queued: true; id: string }> {
     // Setup may await discovery or an idle runtime refresh. Keep competing sends in order.
+    if (typeof admission === 'object') this.admittingHandoffs.set(admission, threadId);
     const previous = this.startingTurns.get(threadId) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(() => this.startTurnReady(threadId, input, delivery, fromQueue, reservedTurnId, beforeStart, personalControl));
+    const next = previous.catch(() => undefined).then(() => this.startTurnReady(threadId, input, delivery, fromQueue, reservedTurnId, admission, personalControl));
     this.startingTurns.set(threadId, next);
     const clean = () => {
+      if (typeof admission === 'object') this.admittingHandoffs.delete(admission);
       if (this.startingTurns.get(threadId) === next) this.startingTurns.delete(threadId);
       this.startNextQueued(threadId);
     };
@@ -3378,9 +3393,16 @@ export class ThreadManager {
     delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
     fromQueue = false,
     reservedTurnId?: string,
-    beforeStart?: (turnId: string) => void,
+    admission?: QueuedTurn['beforeStart'] | HandoffAdmission,
     personalControl?: { assistantSay: string; authorize?: () => void },
   ): Promise<{ turnId: string } | { queued: true; id: string }> {
+    const handoff = typeof admission === 'object' ? admission : undefined;
+    const beforeStart = typeof admission === 'function' ? admission : undefined;
+    const claimHandoff = () => {
+      if (!handoff) return;
+      if (handoff.withdrawn) throw new HttpError(409, 'handoff withdrawn');
+      this.admittingHandoffs.delete(handoff);
+    };
     const signal = input[subscribedSignal];
     const acceptSignal = (state: 'queued' | 'started') => {
       if (!signal) return;
@@ -3424,6 +3446,8 @@ export class ThreadManager {
         // A control must not wait behind the work it is supposed to stop. It has its own
         // transcript entry, but does not claim or release the running turn's lock/hooks.
         const turnId = randomUUID();
+        claimHandoff();
+        handoff?.beforeStart(turnId);
         // Marked, so whoever reads turn endings can tell an answer to a control from finished work.
         this.emitThreadEvent(threadId, turnId, 'turn.started', { text: originalText, control: true });
         if (goalAction === 'pause') {
@@ -3458,12 +3482,16 @@ export class ThreadManager {
       }
       if (queue.length >= MAX_QUEUED) throw new HttpError(409, `at most ${MAX_QUEUED} messages can wait in a thread`);
       this.attachments.check(rawImages); // a bad image is refused now, not when its turn comes
-      const queued: QueuedTurn = { ...(beforeStart ? { beforeStart } : {}), ...(signal ? { [subscribedSignal]: signal } : {}), ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: signal?.turnId ?? randomUUID(), text: reference.displayText, displayText: referenceDisplay(input.displayText ?? reference.displayText, reference.references), channel: input.channel, ...(input.childTaskReport ? { childTaskReport: input.childTaskReport } : {}), ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}) };
+      const queued: QueuedTurn = {
+        ...(handoff ? { handoff } : {}),
+        ...(beforeStart ? { beforeStart } : {}),
+        ...(signal ? { [subscribedSignal]: signal } : {}), ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: signal?.turnId ?? randomUUID(), text: reference.displayText, displayText: referenceDisplay(input.displayText ?? reference.displayText, reference.references), channel: input.channel, ...(input.childTaskReport ? { childTaskReport: input.childTaskReport } : {}), ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}) };
       acceptSignal('queued');
       if (signalKeys?.length) {
         this.store.transaction(() => this.store.routerSignals.record(signalKeys, threadId, queued.id, 'queued', thread.cwd));
         queued.routerSignalKeys = signalKeys;
       }
+      claimHandoff();
       this.setQueue(threadId, [...queue, queued]);
       return { queued: true, id: queued.id };
     }
@@ -3547,6 +3575,8 @@ export class ThreadManager {
         this.references.grant(threadId, reference.references);
         personalControl?.authorize?.();
         this.assertExpectedLastTurn(threadId, input.expectedLastTurnId);
+        claimHandoff();
+        handoff?.beforeStart(turnId);
         beforeStart?.(turnId);
         acceptSignal('started');
         context?.commit();
@@ -3756,12 +3786,20 @@ export class ThreadManager {
     }
     if (queue.length) {
       // A subscription is bound to the original matter and Worker. Its durable receipt owns replay.
+      const held: QueuedTurn[] = [];
       const transferable = queue.filter(item => {
+        // A handoff authorized for one thread cannot claim a turn in a fork.
+        if (item.handoff) {
+          const conflict = new HttpError(409, 'user_intervened');
+          item.handoff.onDiscard(conflict);
+          held.push({ ...item, error: conflict.message });
+          return false;
+        }
         if (!item[subscribedSignal]) return true;
         this.store.stopQueuedWorkerSignal(item[subscribedSignal], 'unconfirmed');
         return false;
       });
-      this.setQueue(id, []);
+      this.setQueue(id, held);
       this.setQueue(fork.id, [...(this.queues.get(fork.id) ?? []), ...transferable]);
       this.startNextQueued(fork.id);
     }
@@ -3777,6 +3815,7 @@ export class ThreadManager {
     const videos = this.attachments.videos(threadId, taken.videos);
     if (taken[subscribedSignal]) this.store.stopQueuedWorkerSignal(taken[subscribedSignal], 'withdrawn');
     this.withdrawRouterSignals(threadId, [taken]);
+    taken.handoff?.onDiscard();
     this.setQueue(threadId, queue.filter((q) => q.id !== queuedId));
     this.startNextQueued(threadId);
     return { text: taken.displayText ?? taken.text, images: taken.images, ...(videos.length ? { videos } : {}), ...(taken.mentions ? { mentions: taken.mentions } : {}) };
@@ -3931,15 +3970,20 @@ export class ThreadManager {
     else this.queues.delete(threadId);
     const input = { [subscribedSignal]: next[subscribedSignal], [routerSignalKeys]: next.routerSignalKeys, workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, ...(next.childTaskReport ? { childTaskReport: next.childTaskReport } : {}), voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, ...(next.expectedLastTurnId !== undefined ? { expectedLastTurnId: next.expectedLastTurnId } : {}) };
     if (next.references !== undefined) this.queuedReferenceInputs.set(input, next.references);
-    this.startTurn(threadId, input, undefined, true, undefined, next.beforeStart, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
+    this.startTurn(threadId, input, undefined, true, undefined, next.handoff ?? next.beforeStart, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
+      if (next.handoff?.withdrawn) return;
       if (err instanceof NativeTurnPreemptedQueue) {
         if (this.store.getThread(threadId)) this.setQueue(threadId, [next, ...(this.queues.get(threadId) ?? [])]);
+        else next.handoff?.onDiscard();
         return;
       }
       // The source archive retries the unclaimed remainder of a channel-only batch.
       if (err instanceof RouterSignalConflict && next.coalesce?.parts.every(part => part.kind === 'lark')) return;
       // The thread was archived or deleted in the meantime, or the message is no longer acceptable.
       console.error(`could not send a queued message: ${err instanceof Error ? err.message : err}`);
+      // Transient errors keep the draft and its admission hook for manual retry.
+      if (!this.store.getThread(threadId)) next.handoff?.onDiscard();
+      else if (err instanceof HttpError && err.status === 409 && err.message === 'user_intervened') next.handoff?.onDiscard(err);
       this.restoreQueueError(threadId, next, err);
     }).finally(() => {
       this.finishQueueDispatch(threadId);
@@ -3956,7 +4000,7 @@ export class ThreadManager {
    * Stops the running turn. Stopping means stopping: messages waiting behind it are not sent, they
    * are handed back (their text) so the caller can put them in front of the user again.
    */
-  async cancelTurn(threadId: string, opts: { keepQueue?: boolean; authorize?: () => void } = {}): Promise<{ dropped: string[]; mentions?: unknown[] }> {
+  async cancelTurn(threadId: string, opts: { keepQueue?: boolean; authorize?: () => void } = {}): Promise<{ dropped: string[]; mentions?: unknown[]; droppedHandoffs?: number }> {
     this.getThread(threadId);
     if (!opts.keepQueue) await this.coordination?.beforeStop(threadId);
     opts.authorize?.();
@@ -3966,6 +4010,17 @@ export class ThreadManager {
       if (keys.length) this.store.transaction(() => this.store.routerSignals.withdraw(keys, threadId, this.getThread(threadId).cwd));
       for (const item of waiting) {
         if (item[subscribedSignal]) this.store.stopQueuedWorkerSignal(item[subscribedSignal], 'withdrawn');
+      }
+    }
+    let droppedHandoffs = 0;
+    if (!opts.keepQueue) {
+      droppedHandoffs = this.withdrawQueuedHandoffs?.(threadId) ?? 0;
+      for (const [handoff, owner] of this.admittingHandoffs) {
+        if (owner !== threadId) continue;
+        handoff.onDiscard();
+        handoff.withdrawn = true;
+        this.admittingHandoffs.delete(handoff);
+        droppedHandoffs++;
       }
     }
     // Transfer ownership to Stop before publishing an empty queue. A native
@@ -3982,9 +4037,14 @@ export class ThreadManager {
       }
       throw error;
     }
-    const mentions = waiting.flatMap(q => q.mentions ?? []);
-    const dropped = waiting.map(q => q.displayText ?? q.text).filter(Boolean);
-    return { dropped, ...(mentions.length ? { mentions } : {}) };
+    // The composer and channel adapters can echo returned drafts. A delegated
+    // message belongs to the task ledger, including its mentions.
+    const drafts = waiting.filter(item => !item.handoff);
+    for (const item of waiting) item.handoff?.onDiscard();
+    droppedHandoffs += waiting.length - drafts.length;
+    const mentions = drafts.flatMap(q => q.mentions ?? []);
+    const dropped = drafts.map(q => q.displayText ?? q.text).filter(Boolean);
+    return { dropped, ...(mentions.length ? { mentions } : {}), ...(droppedHandoffs ? { droppedHandoffs } : {}) };
   }
 
   private async stopTurn(threadId: string, stopContinuation = false): Promise<void> {
