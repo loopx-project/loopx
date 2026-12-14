@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -38,10 +38,6 @@ _MAX_FAILURE_BACKOFF_SECONDS = 3600.0
 _SAFE_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
-class _CancelCheck(Protocol):
-    def __call__(self) -> bool: ...
-
-
 class _BindingsReaderProtocol(Protocol):
     def read(self) -> Mapping[str, object]: ...
 
@@ -69,10 +65,7 @@ def _failure_key(lane: str, owner_id: str, item_id: str = "") -> str:
 
 
 _SESSION_FAILURE_LANES = (
-    "session.admit",
-    "watch.session",
-    "calendar.session",
-    "report.session",
+    "session.admit", "watch.session", "calendar.session", "report.session",
 )
 
 
@@ -664,9 +657,7 @@ def _process_managed_session(
 
 
 def pump_steward_monitors(
-    controller: StewardControllerProtocol,
-    *,
-    cancelled: _CancelCheck = lambda: False,
+    controller: StewardControllerProtocol, *, cancelled: Callable[[], bool] = lambda: False,
 ) -> list[dict[str, object]]:
     """One cheap frontier check in the existing host; never consume messages."""
     from ...chat.runtime import ChatTurnAcceptanceUnavailableError
@@ -715,7 +706,7 @@ def pump_steward_monitors(
 
 
 def pump_managed_session_monitors(
-    controller: StewardControllerProtocol, *, cancelled: _CancelCheck = lambda: False,
+    controller: StewardControllerProtocol, *, cancelled: Callable[[], bool] = lambda: False,
 ) -> list[dict[str, object]]:
     """Advance enrolled Goals and explicit session watches on the existing host."""
     from ...chat.runtime import ChatTurnAcceptanceUnavailableError
