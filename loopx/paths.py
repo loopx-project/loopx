@@ -447,19 +447,33 @@ def goal_state_file_from_record(
     return expanded.parent / path
 
 
+def _validated_runtime_root_value(raw: object, *, field: str) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, (str, Path)):
+        raise ValueError(f"{field} must be a path string")
+    text = str(raw)
+    if not text:
+        return None
+    if not text.strip():
+        raise ValueError(f"{field} must not be whitespace-only")
+    return text
+
+
 def resolve_runtime_root(
     registry: dict[str, object],
     override: str | None = None,
     *,
     registry_path: Path | None = None,
 ) -> Path:
-    value: object = override
-    if not value:
-        value = registry.get("common_runtime_root") if isinstance(registry, dict) else None
-    if not value:
+    value = _validated_runtime_root_value(override, field="runtime_root")
+    if value is None:
+        raw_declared = registry.get("common_runtime_root") if isinstance(registry, dict) else None
+        value = _validated_runtime_root_value(raw_declared, field="common_runtime_root")
+    if value is None:
         return select_default_runtime_root()
 
-    runtime_root = Path(str(value)).expanduser()
+    runtime_root = Path(value).expanduser()
     if runtime_root.is_absolute() or registry_path is None:
         return runtime_root
     return registry_project_root(registry_path) / runtime_root
@@ -478,13 +492,15 @@ def effective_runtime_root(
     goal never splits into two candidate lineages.
     """
 
+    override = _validated_runtime_root_value(runtime_root_override, field="runtime_root")
+    if override is not None:
+        return resolve_runtime_root({}, override, registry_path=registry_path)
     # The codec imports path constants; load it at this call boundary to avoid
     # a module cycle. No capture or drain owner participates in route selection.
     from .control_plane.projects.registry_codec import load_registry
 
     registry = load_registry(registry_path)
-    override = str(runtime_root_override) if runtime_root_override is not None else None
-    return resolve_runtime_root(registry, override, registry_path=registry_path)
+    return resolve_runtime_root(registry, None, registry_path=registry_path)
 
 
 def rel_or_abs(path: Path, root: Path) -> str:
