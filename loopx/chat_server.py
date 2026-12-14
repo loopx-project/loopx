@@ -59,7 +59,7 @@ from .chat_manager import MANAGER_AGENT_GOAL_ID, manager_capabilities_projection
 from .chat.session_open import ManagedSessionConflict, open_chat_session, session_context
 from .file_lock import LockAcquireTimeoutError
 from .chat.ssh_source_api import SshSourceRequestMixin
-from .capabilities.native_chat.turn_feedback import project_native_turn_feedback
+from .capabilities.native_chat.turn_feedback import project_native_terminal_feedback, project_native_turn_feedback
 from .chat_store import TERMINAL_EVENT_BY_TURN_STATE, TERMINAL_EVENT_KINDS, ChatSessionStore
 from .capabilities.native_chat.model_settings import normalize_agent_reasoning_effort, normalize_agent_model_id
 from .extensions.lark.private_conversation_api import PrivateConversationRequestMixin, PRIVATE_CONVERSATIONS_PATH
@@ -781,6 +781,7 @@ class ChatRequestHandler(
                             lambda sid, tid: (
                                 loader(sid, tid) if callable(loader := getattr(store, "load_turn", None)) else None
                             ),
+                            store=store, controller=self.server.runtime_controller,
                         ))))
             if ("session" in payload and supports_steering_images(session)
                     and is_loopback_host(str(self.server.server_address[0]))):
@@ -932,6 +933,11 @@ class ChatRequestHandler(
                 for event in events:
                     cursor = str(event["event_id"])
                     event = public_activity_event(event)
+                    if terminal_kind == "turn.completed" and event.get("kind") == terminal_kind:
+                        event = project_native_terminal_feedback(
+                            event, turn, session_id, turn_id,
+                            store=self.server.chat_store, controller=self.server.runtime_controller,
+                        )
                     data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
                     self.wfile.write(
                         f"id: {cursor}\nevent: {event['kind']}\ndata: {data}\n\n".encode("utf-8")
