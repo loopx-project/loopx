@@ -16,6 +16,10 @@ from typing import Any
 from ..control_plane.presentation.global_manager_contract import (
     GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION as SCHEMA_VERSION,
 )
+from ..control_plane.goals.contract_health import (
+    CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION,
+    contract_error_views,
+)
 from ..control_plane.goals.lifecycle_board import (
     GLOBAL_GOAL_LIFECYCLE_BOARD_SCHEMA_VERSION,
     GAP_PROJECTION_NOT_DERIVED,
@@ -101,7 +105,10 @@ def _global_membership(
 
 
 def _scope_counts(
-    status_payload: dict[str, Any], summary: dict[str, Any]
+    status_payload: dict[str, Any],
+    summary: dict[str, Any],
+    *,
+    failed_status_count: int = 0,
 ) -> dict[str, int | None]:
     """Global scope accounting shared by the envelope and the top-level verdict.
 
@@ -125,7 +132,7 @@ def _scope_counts(
     )
     inspected = summary.get("goals_inspected")
     unscanned = (
-        max(0, expected - excluded - inspected)
+        max(0, expected - excluded - failed_status_count - inspected)
         if expected is not None and isinstance(inspected, int)
         else 0
     )
@@ -137,8 +144,10 @@ def _envelope(
     *,
     status_read_at: str | None,
     board: dict[str, Any] | None,
-    failed_status_goals: int = 0,
+    failed_status_goals: set[str] | None = None,
 ) -> dict[str, Any]:
+    failed_goals = sorted(failed_status_goals or ())
+    failed_count = len(failed_goals)
     status_envelope = as_dict(status_payload.get("projection_envelope"))
     # Only a sealed upstream envelope may be composed; an absent or foreign
     # status envelope stays out rather than failing this read.
@@ -158,7 +167,9 @@ def _envelope(
         {},
     )
     summary = as_dict(as_dict(board).get("summary"))
-    scope = _scope_counts(status_payload, summary)
+    scope = _scope_counts(
+        status_payload, summary, failed_status_count=failed_count
+    )
     members, membership_error = _global_membership(status_payload)
     shown = summary.get("returned_goal_count")
     if not isinstance(shown, int) or isinstance(shown, bool):
@@ -184,8 +195,16 @@ def _envelope(
                 ],
             }
         )
-    if failed_status_goals:
-        omitted.append({"reason": "status_unavailable", "count": failed_status_goals})
+    if failed_goals:
+        omitted.append(
+            {
+                "reason": "status_unavailable",
+                "count": failed_count,
+                "refs": [
+                    _redact_text(goal_id, limit=120) for goal_id in failed_goals[:8]
+                ],
+            }
+        )
     elif status_payload.get("ok") is not True:
         # Whether the read raised before producing a payload or returned an
         # unhealthy one, the estate behind this answer is missing; say so
@@ -210,7 +229,7 @@ def _envelope(
     # It can never exceed what was inspected, what remains inside the current
     # registry, or what verified global membership admits.
     included = (
-        min(projected, max(0, expected - excluded))
+        min(projected, max(0, expected - excluded - failed_count))
         if membership_error is None
         and members is not None
         and isinstance(projected, int)
@@ -298,16 +317,69 @@ def build_global_lifecycle_error(
     return payload
 
 
-def _status_failure_count(status_payload: dict[str, Any]) -> int:
+def _scoped_status_failure(
+    status_payload: dict[str, Any],
+) -> tuple[set[str], set[str]] | None:
+    registry = as_dict(status_payload.get("global_registry"))
     contract = as_dict(status_payload.get("contract"))
     diagnostics = contract.get("error_diagnostics")
-    if not isinstance(diagnostics, list):
-        return 0
-    return sum(
-        1
-        for row in diagnostics
-        if isinstance(row, dict) and row.get("goal_id")
-    )
+    if (
+        registry.get("available") is not True
+        or registry.get("ok") is not True
+        or contract.get("ok") is not False
+        or contract.get("global_errors")
+        or not isinstance(diagnostics, list)
+        or not diagnostics
+        or not all(
+            isinstance(row, dict)
+            and row.get("schema_version") == CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION
+            for row in diagnostics
+        )
+    ):
+        return None
+    views = contract_error_views(diagnostics)
+    if (
+        views["global_errors"]
+        or views["errors"] != contract.get("errors")
+        or len(views["error_diagnostics"]) != len(diagnostics)
+    ):
+        return None
+    failed_goals = set(views["goal_errors"])
+    registered_goals = {
+        row["id"]
+        for row in as_list(as_dict(status_payload.get("run_history")).get("goals"))
+        if isinstance(row, dict)
+        and row.get("registry_member") is True
+        and isinstance(row.get("id"), str)
+        and row["id"]
+    }
+    if not failed_goals or not failed_goals <= registered_goals:
+        return None
+    return registered_goals, failed_goals
+
+
+def _exclude_failed_status_goals(
+    status_payload: dict[str, Any],
+    failed_status_goals: set[str],
+) -> dict[str, Any]:
+    if not failed_status_goals:
+        return status_payload
+    run_history = as_dict(status_payload.get("run_history"))
+    filtered_goals = [
+        row
+        for row in as_list(run_history.get("goals"))
+        if not (
+            isinstance(row, dict)
+            and str(row.get("id") or "").strip() in failed_status_goals
+        )
+    ]
+    return {
+        **status_payload,
+        "run_history": {
+            **run_history,
+            "goals": filtered_goals,
+        },
+    }
 
 
 def build_global_lifecycle(
@@ -354,7 +426,13 @@ def build_global_lifecycle(
             error_code="status_collection_unavailable",
         )
     status_read_at = now_utc_iso()
-    if status_payload.get("ok") is not True:
+    status_ok = status_payload.get("ok") is True
+    scoped_failure = None if status_ok else _scoped_status_failure(status_payload)
+    registered_goals, failed_status_goals = scoped_failure or (set(), set())
+    eligible_goals = (
+        registered_goals - failed_status_goals if scoped_failure is not None else None
+    )
+    if not status_ok and (scoped_failure is None or not eligible_goals):
         return build_global_lifecycle_error(
             "Global status source unavailable.",
             limit=max(1, limit),
@@ -365,15 +443,23 @@ def build_global_lifecycle(
             error_code="status_collection_unavailable",
         )
     members, membership_error = _global_membership(status_payload)
+    board_status_payload = (
+        _exclude_failed_status_goals(status_payload, failed_status_goals)
+        if failed_status_goals
+        else status_payload
+    )
+    member_goal_ids = (
+        set(members) - failed_status_goals
+        if members is not None and membership_error is None
+        else None
+    )
     try:
         board = build_global_goal_lifecycle_board(
-            status_payload,
+            board_status_payload,
             limit=max(1, limit),
             phases=wanted,
             agent_id=requested_agent,
-            member_goal_ids=(
-                set(members) if members is not None and membership_error is None else None
-            ),
+            member_goal_ids=member_goal_ids,
         )
     except ValueError as exc:
         return build_global_lifecycle_error(
@@ -386,11 +472,21 @@ def build_global_lifecycle(
             error_code="lifecycle_board_boundary_rejected",
         )
     summary = as_dict(board.get("summary"))
+    if not status_ok and not summary.get("goals_inspected"):
+        return build_global_lifecycle_error(
+            "Global status source unavailable.",
+            limit=max(1, limit),
+            phases=wanted,
+            agent_id=requested_agent,
+            status_payload=status_payload,
+            status_read_at=status_read_at,
+            error_code="status_collection_unavailable",
+        )
     envelope = _envelope(
         status_payload,
         status_read_at=status_read_at,
         board=board,
-        failed_status_goals=_status_failure_count(status_payload),
+        failed_status_goals=failed_status_goals,
     )
     return {
         "ok": True,

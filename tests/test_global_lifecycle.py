@@ -6,14 +6,26 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from control_plane.canonical_authority_fixture import (
+    initialize_canonical_source_fixture,
+    isolate_sqlite_runtime,
+)
 
 import loopx.cli_commands.summary_all as manager_cli
 import loopx.cli_commands.global_lifecycle as global_lifecycle
 from loopx.cli import build_parser
+from loopx.control_plane.coordination.legacy_writer_fence import (
+    legacy_coordination_writer_fence_path,
+)
+from loopx.control_plane.goals.contract_health import (
+    contract_error_diagnostic,
+    contract_error_views,
+)
 from loopx.control_plane.goals.lifecycle_board import (
     GLOBAL_GOAL_LIFECYCLE_BOARD_SCHEMA_VERSION,
     build_global_goal_lifecycle_board,
 )
+from loopx.control_plane.testing.canary_harness import run_json_cli_result
 
 FROZEN_TIME = "2026-11-27T09:00:00Z"
 PROJECTION = "goal_artifact_lifecycle_projection_v0"
@@ -1000,3 +1012,259 @@ def test_long_goal_ids_sharing_a_display_prefix_keep_their_identity(
     )
     ids = [goal_id for phase in unfiltered["phases"] for goal_id in phase["goal_ids"]]
     assert sorted(ids) == sorted([registered, other])
+
+
+def _scoped_failure_status(
+    *goals: dict[str, Any],
+    diagnostics: list[dict[str, Any]],
+    registry_ok: bool = True,
+    excluded_ids: list[str] | None = None,
+    member_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    excluded = list(excluded_ids or [])
+    goal_ids = [str(goal["id"]) for goal in goals if goal.get("id")]
+    all_members = list(member_ids) if member_ids is not None else [*goal_ids, *excluded]
+    return {
+        "ok": False,
+        "run_history": {"goals": list(goals)},
+        "contract": {"ok": False, **contract_error_views(diagnostics)},
+        "global_registry": {
+            "available": True,
+            "ok": registry_ok,
+            "global_goal_count": len(all_members),
+            "global_goal_ids": all_members,
+            "current_registry_excluded_goal_count": len(excluded),
+            "current_registry_excluded_goal_ids": excluded,
+        },
+        "projection_envelope": {
+            "schema_version": "loopx_projection_envelope_v0",
+            "sources": [
+                {
+                    "source_id": "global_registry",
+                    "read_status": "read",
+                    "last_read_at": "2026-11-27T08:59:00Z",
+                    "required": True,
+                }
+            ],
+        },
+    }
+
+
+def test_global_lifecycle_preserves_healthy_goals_across_scoped_status_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    diagnostic = contract_error_diagnostic(
+        code="canonical_authority_required",
+        message="cold: canonical Todo contract unavailable",
+        goal_id="cold",
+    )
+    stale_failed_goal = {
+        "id": "cold",
+        "registry_member": True,
+        "artifact_lifecycle": projection(
+            "cold",
+            phase="waiting_owner",
+            guards=[{"id": "stale_gate", "kind": "owner_decision", "blocked": True, "owner": "user"}],
+        ),
+    }
+    healthy_goal = {
+        "id": "ready",
+        "registry_member": True,
+        "artifact_lifecycle": projection("ready", phase="qualifying"),
+    }
+    patch_status(
+        monkeypatch,
+        _scoped_failure_status(
+            healthy_goal,
+            stale_failed_goal,
+            diagnostics=[diagnostic],
+            excluded_ids=["outside"],
+        ),
+    )
+
+    payload = build(tmp_path)
+
+    assert payload["ok"] is True
+    assert payload["complete"] is False
+    assert [row["goal_id"] for row in payload["goals"]] == ["ready"]
+    assert payload["guards"] == []
+    assert payload["summary"]["goals_inspected"] == 1
+    assert payload["summary"]["goals_with_projection"] == 1
+    envelope = payload["projection_envelope"]
+    assert envelope["complete"] is False
+    assert envelope["alert"] is True
+    assert envelope["coverage"]["expected_count"] == 3
+    assert envelope["coverage"]["included_count"] == 1
+    assert envelope["coverage"]["omitted"] == [
+        {"reason": "outside_current_registry", "count": 1, "refs": ["outside"]},
+        {"reason": "status_unavailable", "count": 1, "refs": ["cold"]},
+    ]
+    markdown = global_lifecycle.render_global_lifecycle_markdown(payload)
+    assert "🔴" in markdown
+    assert "status_unavailable=1" in markdown
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["global_contract", "unknown_goal", "registry", "all_goals_failed", "no_inspected_members"],
+)
+def test_global_lifecycle_keeps_unverified_or_all_failed_status_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str
+) -> None:
+    diagnostics = [
+        contract_error_diagnostic(
+            code="canonical_authority_required",
+            message="Unavailable canonical source.",
+            goal_id="unknown" if failure == "unknown_goal" else "cold",
+        )
+    ]
+    if failure == "global_contract":
+        diagnostics.append(
+            contract_error_diagnostic(
+                code="registry_contract", message="Global contract failed."
+            )
+        )
+    elif failure == "all_goals_failed":
+        diagnostics.append(
+            contract_error_diagnostic(
+                code="canonical_authority_required",
+                message="Unavailable canonical source.",
+                goal_id="ready",
+            )
+        )
+    goals = [
+        {
+            "id": "ready",
+            "registry_member": True,
+            "artifact_lifecycle": projection("ready", phase="qualifying"),
+        },
+        {
+            "id": "cold",
+            "registry_member": True,
+            "artifact_lifecycle": projection("cold", phase="waiting_owner"),
+        },
+    ]
+    member_ids = ["cold", "other"] if failure == "no_inspected_members" else None
+    patch_status(
+        monkeypatch,
+        _scoped_failure_status(
+            *goals,
+            diagnostics=diagnostics,
+            registry_ok=failure != "registry",
+            member_ids=member_ids,
+        ),
+    )
+
+    payload = build(tmp_path)
+
+    assert payload["ok"] is False
+    assert payload["error_code"] == "status_collection_unavailable"
+    assert payload["error"] == "Global status source unavailable."
+    assert "goals" not in payload
+
+
+def test_global_lifecycle_scoped_failure_with_unmatched_agent_filter_stays_ok(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    diagnostic = contract_error_diagnostic(
+        code="canonical_authority_required",
+        message="cold: canonical Todo contract unavailable",
+        goal_id="cold",
+    )
+    patch_status(
+        monkeypatch,
+        _scoped_failure_status(
+            {**_agent_goal("ready", agents=["agent-a"]), "registry_member": True},
+            {"id": "cold", "registry_member": True, "artifact_lifecycle": projection("cold")},
+            diagnostics=[diagnostic],
+        ),
+    )
+
+    payload = build(tmp_path, agent_id="other-agent")
+
+    assert payload["ok"] is True
+    assert payload["complete"] is False
+    assert payload["goals"] == []
+    assert payload["summary"]["goals_inspected"] == 1
+    assert payload["projection_envelope"]["coverage"]["omitted"] == [
+        {"reason": "status_unavailable", "count": 1, "refs": ["cold"]}
+    ]
+
+
+def test_global_lifecycle_cli_retains_healthy_goal_with_stopped_unmigrated_goal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    registry = runtime / "registry.global.json"
+    goals = []
+    state_by_goal = {}
+    for goal_id in ("ready", "stopped"):
+        project = tmp_path / goal_id
+        project.mkdir()
+        state = project / "ACTIVE_GOAL_STATE.md"
+        state.write_text(
+            "---\nstatus: active\nowner_mode: goal\n---\n\n"
+            "## Agent Todo\n\n- [ ] Verify the registered work.\n"
+            f"  <!-- loopx:todo todo_id=todo_{goal_id} role=agent "
+            "task_class=advancement_task status=open -->\n"
+        )
+        goal: dict[str, Any] = {
+            "id": goal_id,
+            "repo": str(project),
+            "state_file": state.name,
+            "status": "active",
+            "domain": "software",
+            "adapter": {"kind": "read_only_project_map_v0", "status": "connected-read-only"},
+            "coordination": {"registered_agents": ["agent-a"]},
+        }
+        if goal_id == "stopped":
+            goal["activation"] = {
+                "schema_version": "loopx_goal_activation_v1",
+                "state": "stopped",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "actor_kind": "owner",
+                "reason": "Stop this fixture.",
+            }
+        else:
+            initialize_canonical_source_fixture(
+                runtime, goal_id, state_path=state, provider="sqlite"
+            )
+        goals.append(goal)
+        state_by_goal[goal_id] = state
+    registry.write_text(
+        json.dumps(
+            {
+                "schema_version": "0.1",
+                "registry_role": "global-local",
+                "common_runtime_root": str(runtime),
+                "goals": goals,
+            }
+        )
+    )
+    original = registry.read_bytes(), state_by_goal["stopped"].read_bytes()
+
+    code, status = run_json_cli_result("status", registry_path=registry)
+    assert code == 1 and status["ok"] is False
+    assert [(e["goal_id"], e["code"]) for e in status["contract"]["error_diagnostics"]] == [
+        ("stopped", "canonical_authority_required"),
+    ]
+
+    code, observed = run_json_cli_result("global-lifecycle", registry_path=registry)
+    assert code == 0 and observed["ok"] is True, observed
+    assert observed["complete"] is False
+    assert [row["goal_id"] for row in observed["goals"]] == ["ready"]
+    assert observed["summary"]["goals_inspected"] == 1
+    envelope = observed["projection_envelope"]
+    assert envelope["complete"] is False
+    assert envelope["alert"] is True
+    assert envelope["coverage"]["expected_count"] == 2
+    assert envelope["coverage"]["included_count"] == 1
+    assert envelope["coverage"]["omitted"] == [
+        {"reason": "status_unavailable", "count": 1, "refs": ["stopped"]},
+    ]
+    assert (registry.read_bytes(), state_by_goal["stopped"].read_bytes()) == original
+    assert not legacy_coordination_writer_fence_path(
+        runtime_root=runtime, goal_id="stopped"
+    ).exists()
