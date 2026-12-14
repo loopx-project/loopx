@@ -532,3 +532,34 @@ def test_coordination_shadow_rejects_broken_and_file_parent_ancestors_allows_val
     assert payload_ok["ok"] is False
     assert payload_ok["error_code"] == "coordination_shadow_not_enabled"
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("rel_path", ["missing/../broken", "missing/../broken/child"])
+def test_coordination_shadow_rejects_broken_link_via_missing_dotdot(
+    tmp_path: Path,
+    rel_path: str,
+) -> None:
+    registry, runtime_root, _project = _write_registry(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    absent = outside / "absent"
+    (outside / "broken").symlink_to(absent)
+
+    proc, payload = _run_cli(
+        "--registry",
+        str(registry),
+        "--runtime-root",
+        str(runtime_root),
+        "coordination-shadow",
+        "inspect",
+        "--goal-id",
+        "goal-a",
+        "--project",
+        rel_path,
+        cwd=outside,
+    )
+    assert proc.returncode == 1
+    assert payload["ok"] is False
+    assert "--project" in payload["error"]
+    assert "broken symbolic link" in payload["error"]
+    assert not absent.exists()
