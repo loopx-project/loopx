@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import subprocess
 import sys
 from collections.abc import Callable
@@ -40,7 +41,7 @@ from ..canary.smoke_health import (
     render_smoke_fleet_health_markdown,
 )
 from ..control_plane.projects.registry_codec import ProjectRegistryError, load_registry
-from ..paths import resolve_runtime_root
+from ..paths import resolve_runtime_root, validate_goal_id_path_segment
 from .canary_release_qualification import (
     build_canary_release_qualification_payload,
     register_canary_release_qualification_command,
@@ -53,6 +54,105 @@ PrintPayload = Callable[
 ]
 FormatSelector = Callable[..., str]
 AddFormat = Callable[[argparse.ArgumentParser], None]
+
+
+def _expand_cli_path(raw: str | Path, flag_name: str) -> Path:
+    if isinstance(raw, str):
+        if not raw.strip():
+            raise ValueError(f"{flag_name} must not be empty")
+        candidate = Path(raw)
+    else:
+        candidate = raw
+    try:
+        return candidate.expanduser()
+    except RuntimeError as exc:
+        raise ValueError(
+            f"{flag_name} home directory could not be expanded"
+        ) from exc
+
+
+def _require_optional_catalog_path(raw: str | Path | None) -> Path | None:
+    if raw is None:
+        return None
+    return _expand_cli_path(raw, "--catalog")
+
+
+def _require_positive_int(raw: int | None, flag_name: str, *, default: int) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or raw < 1:
+        raise ValueError(f"{flag_name} must be a positive integer")
+    return int(raw)
+
+
+def _require_non_negative_int(raw: int | None, flag_name: str, *, default: int) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or raw < 0:
+        raise ValueError(f"{flag_name} must be a non-negative integer")
+    return int(raw)
+
+
+def _require_finite_float(
+    raw: float | None,
+    flag_name: str,
+    *,
+    default: float,
+    allow_zero: bool = False,
+) -> float:
+    if raw is None:
+        return default
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"{flag_name} must be a finite number")
+    if allow_zero:
+        if value < 0.0:
+            raise ValueError(f"{flag_name} must be non-negative")
+    elif value <= 0.0:
+        raise ValueError(f"{flag_name} must be greater than 0")
+    return value
+
+
+def _require_git_diff_base(args: argparse.Namespace) -> str:
+    raw = getattr(args, "git_diff_base", "origin/main")
+    if raw is None:
+        return "origin/main"
+    base_ref = str(raw).strip()
+    if not base_ref:
+        raise ValueError("--git-diff-base must not be empty")
+    return base_ref
+
+
+def _resolve_goal_receipt_context(
+    raw_goal_id: str | None,
+    *,
+    registry_path: Path | None,
+    runtime_root_arg: str | None,
+) -> tuple[str, Path, Path] | None:
+    if raw_goal_id is None:
+        return None
+    goal_id = str(raw_goal_id).strip()
+    if not goal_id:
+        raise ValueError("--goal-id must not be empty")
+    goal_id = validate_goal_id_path_segment(goal_id)
+    if registry_path is None:
+        raise ValueError("--goal-id receipt verification requires a registry path")
+    if runtime_root_arg is not None and not str(runtime_root_arg).strip():
+        raise ValueError("--runtime-root must not be empty")
+    registry = load_registry(registry_path)
+    try:
+        runtime_root = resolve_runtime_root(
+            registry,
+            runtime_root_arg,
+            registry_path=registry_path,
+        )
+    except RuntimeError as exc:
+        raise ValueError(
+            "--runtime-root home directory could not be expanded"
+        ) from exc
+    if runtime_root.is_file() or (runtime_root.is_symlink() and not runtime_root.is_dir()):
+        raise ValueError("--runtime-root must be a directory")
+    return goal_id, registry_path, runtime_root
 
 
 def _resolve_optional_premerge_runtime_root(
@@ -69,7 +169,7 @@ def _resolve_optional_premerge_runtime_root(
                 runtime_root_arg,
                 registry_path=registry_path,
             )
-        except (ProjectRegistryError, OSError, TypeError, ValueError):
+        except (ProjectRegistryError, OSError, RuntimeError, TypeError, ValueError):
             return None
     if registry_path is None:
         return None
@@ -80,7 +180,7 @@ def _resolve_optional_premerge_runtime_root(
             None,
             registry_path=registry_path,
         )
-    except (ProjectRegistryError, OSError, TypeError, ValueError):
+    except (ProjectRegistryError, OSError, RuntimeError, TypeError, ValueError):
         return None
 
 
@@ -232,7 +332,7 @@ def _resolve_canary_changed_files(
         repo_root = _resolve_git_repo_root(Path.cwd())
         git_diff_selector = collect_git_diff_changed_files(
             repo_root=repo_root,
-            base_ref=str(getattr(args, "git_diff_base", "origin/main") or "origin/main"),
+            base_ref=_require_git_diff_base(args),
         )
         derived = [
             file
@@ -351,7 +451,8 @@ def _print_smoke_suite_progress(event: dict[str, Any]) -> None:
 def _add_canary_selector_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--catalog",
-        type=Path,
+        type=str,
+        default=None,
         help="Override the interaction-pattern catalog path.",
     )
     parser.add_argument(
@@ -431,7 +532,8 @@ def register_canary_commands(
     add_subcommand_format(profiles_parser)
     profiles_parser.add_argument(
         "--catalog",
-        type=Path,
+        type=str,
+        default=None,
         help="Override the interaction-pattern catalog path.",
     )
 
@@ -449,7 +551,7 @@ def register_canary_commands(
     smoke_health_parser.add_argument(
         "--receipt",
         action="append",
-        type=Path,
+        type=str,
         default=[],
         help=(
             "Read a full-public smoke-suite JSON receipt or directory of receipts. "
@@ -603,7 +705,8 @@ def register_canary_commands(
     add_subcommand_format(coverage_parser)
     coverage_parser.add_argument(
         "--catalog",
-        type=Path,
+        type=str,
+        default=None,
         help="Override the interaction-pattern catalog path.",
     )
     coverage_parser.add_argument(
@@ -686,181 +789,270 @@ def handle_canary_command(
 ) -> int | None:
     if args.command != "canary":
         return None
-    if args.canary_command == "profiles":
-        payload = build_catalog_canary_profiles(catalog_path=args.catalog)
-        renderer = render_catalog_canary_profiles_markdown
-    elif args.canary_command == "smoke-profiles":
-        payload = build_canary_smoke_suite_profiles()
-        renderer = render_canary_smoke_suite_profiles_markdown
-    elif args.canary_command == "smoke-health":
-        payload = build_smoke_fleet_health(
-            receipt_paths=list(args.receipt or []),
-            include_inventory=bool(args.include_inventory),
-            slow_threshold_seconds=float(args.slow_threshold_seconds or 0.0),
-            review_limit=int(args.review_limit or 20),
-        )
-        renderer = render_smoke_fleet_health_markdown
-    elif args.canary_command == "release-qualification":
-        from ..control_plane.testing.release_commit_qualification import (
-            render_exact_release_commit_qualification_markdown,
-        )
-
-        payload = build_canary_release_qualification_payload(args)
-        renderer = render_exact_release_commit_qualification_markdown
-    elif args.canary_command == "plan":
-        changed_files, git_diff_selector = _resolve_canary_changed_files(args)
-        if _reject_git_diff_selector(
-            git_diff_selector, args, print_payload, output_format
-        ):
-            return 1
-        payload = build_catalog_canary_plan(
-            catalog_path=args.catalog,
-            changed_files=changed_files,
-            surfaces=list(args.surface or []),
-            families=list(args.family or []),
-            profiles=list(args.profile or []),
-            include_deep_checks=bool(args.include_deep_checks),
-            max_checks_per_family=int(args.max_checks_per_family or 3),
-            max_checks_per_profile=int(args.max_checks_per_profile or 3),
-        )
-        _attach_selector_sources(payload, git_diff_selector=git_diff_selector)
-        renderer = render_catalog_canary_plan_markdown
-    elif args.canary_command == "run":
-        changed_files, git_diff_selector = _resolve_canary_changed_files(args)
-        if _reject_git_diff_selector(
-            git_diff_selector, args, print_payload, output_format
-        ):
-            return 1
-        payload = build_catalog_canary_run(
-            repo_root=_resolve_git_repo_root(Path.cwd()),
-            catalog_path=args.catalog,
-            changed_files=changed_files,
-            surfaces=list(args.surface or []),
-            families=list(args.family or []),
-            profiles=list(args.profile or []),
-            include_deep_checks=bool(args.include_deep_checks),
-            max_checks_per_family=int(args.max_checks_per_family or 3),
-            max_checks_per_profile=int(args.max_checks_per_profile or 3),
-            check_limit=int(args.check_limit or 3),
-            execute=not bool(args.no_execute),
-            timeout_seconds=float(args.timeout_seconds or 120.0),
-        )
-        _attach_selector_sources(payload, git_diff_selector=git_diff_selector)
-        renderer = render_catalog_canary_run_markdown
-    elif args.canary_command == "smoke-suite":
-        changed_files, git_diff_selector = _resolve_canary_changed_files(args)
-        if _reject_git_diff_selector(
-            git_diff_selector, args, print_payload, output_format
-        ):
-            return 1
-        payload = build_canary_smoke_suite_run(
-            repo_root=_resolve_git_repo_root(Path.cwd()),
-            suite=str(args.suite or "default-public"),
-            modules=list(args.module or []),
-            exclude_modules=list(args.exclude_module or []),
-            scripts=list(args.script or []),
-            catalog_path=args.catalog,
-            changed_files=changed_files,
-            surfaces=list(args.surface or []),
-            families=list(args.family or []),
-            profiles=list(args.profile or []),
-            include_deep_checks=bool(args.include_deep_checks),
-            max_checks_per_family=int(args.max_checks_per_family or 3),
-            max_checks_per_profile=int(args.max_checks_per_profile or 3),
-            offset=int(args.offset or 0),
-            limit=int(args.limit or 0),
-            execute=not bool(args.no_execute),
-            timeout_seconds=float(args.timeout_seconds or 120.0),
-            fail_fast=bool(args.fail_fast),
-            allow_tracked_side_effects=bool(args.allow_tracked_side_effects),
-            parallel_jobs=int(args.jobs or 1),
-            progress_callback=(
-                None
-                if bool(args.no_execute) or bool(args.no_progress)
-                else _print_smoke_suite_progress
-            ),
-        )
-        _attach_selector_sources(payload, git_diff_selector=git_diff_selector)
-        renderer = render_canary_smoke_suite_run_markdown
-    elif args.canary_command == "coverage-audit":
-        payload = build_catalog_canary_coverage_audit(
-            catalog_path=args.catalog,
-            priorities=list(args.priority or []) or None,
-        )
-        renderer = render_catalog_canary_coverage_audit_markdown
-    elif args.canary_command == "quality-audit":
-        payload = build_quality_surface_catalog_audit(
-            repo_root=_resolve_git_repo_root(Path.cwd())
-        )
-        renderer = render_quality_surface_catalog_audit_markdown
-    elif args.canary_command == "premerge":
-        changed_files, git_diff_selector = _resolve_canary_changed_files(
-            args, normalize_manual=True
-        )
-        if _reject_git_diff_selector(
-            git_diff_selector, args, print_payload, output_format
-        ):
-            return 1
-        target_repo_root = _resolve_git_repo_root(Path.cwd())
-        try:
-            catalog_path = resolve_canary_catalog_path(args.catalog, repo_root=target_repo_root)
-        except ValueError as exc:
-            print_payload(
-                {"ok": False, "error": str(exc)}, output_format(args),
-                lambda value: str(value["error"]) + "\n",
+    try:
+        if args.canary_command == "profiles":
+            payload = build_catalog_canary_profiles(
+                catalog_path=_require_optional_catalog_path(args.catalog)
             )
-            return 1
-        premerge_runtime_root = _resolve_optional_premerge_runtime_root(
-            registry_path=registry_path,
-            runtime_root_arg=runtime_root_arg,
-        )
-        payload = build_premerge_validation_gate(
-            catalog_path=catalog_path,
-            changed_files=changed_files,
-            base_ref=str(getattr(args, "git_diff_base", "origin/main") or "origin/main"),
-            tier=str(args.tier or "standard"),
-            execute=not bool(args.no_execute),
-            timeout_seconds=float(args.timeout_seconds or 120.0),
-            fail_fast=bool(args.fail_fast),
-            include_deep_checks=bool(args.include_deep_checks),
-            parallel_jobs=args.jobs,
-            repo_root=target_repo_root,
-            runtime_root=premerge_runtime_root,
-            progress_callback=(
-                None
-                if bool(args.no_execute) or bool(args.no_progress)
-                else _print_smoke_suite_progress
-            ),
-        )
-        _attach_selector_sources(payload, git_diff_selector=git_diff_selector)
-        goal_id = str(args.goal_id or "").strip()
-        if goal_id:
-            if registry_path is None:
-                raise ValueError("--goal-id receipt verification requires a registry path")
-            registry = load_registry(registry_path)
-            runtime_root = resolve_runtime_root(
-                registry,
-                runtime_root_arg,
-                registry_path=registry_path,
-            )
-            verification = verify_change_quality_receipt(
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                goal_id=goal_id,
-                repo_path=target_repo_root,
-                base_ref=str(
-                    getattr(args, "git_diff_base", "origin/main")
-                    or "origin/main"
+            renderer = render_catalog_canary_profiles_markdown
+        elif args.canary_command == "smoke-profiles":
+            payload = build_canary_smoke_suite_profiles()
+            renderer = render_canary_smoke_suite_profiles_markdown
+        elif args.canary_command == "smoke-health":
+            receipt_paths = [
+                _expand_cli_path(item, "--receipt")
+                for item in (args.receipt or [])
+            ]
+            payload = build_smoke_fleet_health(
+                receipt_paths=receipt_paths,
+                include_inventory=bool(args.include_inventory),
+                slow_threshold_seconds=_require_finite_float(
+                    args.slow_threshold_seconds,
+                    "--slow-threshold-seconds",
+                    default=30.0,
+                    allow_zero=True,
+                ),
+                review_limit=_require_positive_int(
+                    args.review_limit,
+                    "--review-limit",
+                    default=20,
                 ),
             )
-            apply_change_quality_verification(payload, verification)
-        renderer = render_premerge_validation_gate_markdown
-    else:
-        raise ValueError(
-            "canary requires `profiles`, `smoke-profiles`, `smoke-health`, "
-            "`release-qualification`, `plan`, "
-            "`run`, `smoke-suite`, "
-            "`coverage-audit`, `quality-audit`, or `premerge`"
+            renderer = render_smoke_fleet_health_markdown
+        elif args.canary_command == "release-qualification":
+            from ..control_plane.testing.release_commit_qualification import (
+                render_exact_release_commit_qualification_markdown,
+            )
+
+            payload = build_canary_release_qualification_payload(args)
+            renderer = render_exact_release_commit_qualification_markdown
+        elif args.canary_command == "plan":
+            catalog_path = _require_optional_catalog_path(args.catalog)
+            max_checks_per_family = _require_positive_int(
+                args.max_checks_per_family,
+                "--max-checks-per-family",
+                default=3,
+            )
+            max_checks_per_profile = _require_positive_int(
+                args.max_checks_per_profile,
+                "--max-checks-per-profile",
+                default=3,
+            )
+            changed_files, git_diff_selector = _resolve_canary_changed_files(args)
+            if _reject_git_diff_selector(
+                git_diff_selector, args, print_payload, output_format
+            ):
+                return 1
+            payload = build_catalog_canary_plan(
+                catalog_path=catalog_path,
+                changed_files=changed_files,
+                surfaces=list(args.surface or []),
+                families=list(args.family or []),
+                profiles=list(args.profile or []),
+                include_deep_checks=bool(args.include_deep_checks),
+                max_checks_per_family=max_checks_per_family,
+                max_checks_per_profile=max_checks_per_profile,
+            )
+            _attach_selector_sources(payload, git_diff_selector=git_diff_selector)
+            renderer = render_catalog_canary_plan_markdown
+        elif args.canary_command == "run":
+            catalog_path = _require_optional_catalog_path(args.catalog)
+            max_checks_per_family = _require_positive_int(
+                args.max_checks_per_family,
+                "--max-checks-per-family",
+                default=3,
+            )
+            max_checks_per_profile = _require_positive_int(
+                args.max_checks_per_profile,
+                "--max-checks-per-profile",
+                default=3,
+            )
+            check_limit = _require_positive_int(
+                args.check_limit,
+                "--check-limit",
+                default=3,
+            )
+            timeout_seconds = _require_finite_float(
+                args.timeout_seconds,
+                "--timeout-seconds",
+                default=120.0,
+            )
+            changed_files, git_diff_selector = _resolve_canary_changed_files(args)
+            if _reject_git_diff_selector(
+                git_diff_selector, args, print_payload, output_format
+            ):
+                return 1
+            payload = build_catalog_canary_run(
+                repo_root=_resolve_git_repo_root(Path.cwd()),
+                catalog_path=catalog_path,
+                changed_files=changed_files,
+                surfaces=list(args.surface or []),
+                families=list(args.family or []),
+                profiles=list(args.profile or []),
+                include_deep_checks=bool(args.include_deep_checks),
+                max_checks_per_family=max_checks_per_family,
+                max_checks_per_profile=max_checks_per_profile,
+                check_limit=check_limit,
+                execute=not bool(args.no_execute),
+                timeout_seconds=timeout_seconds,
+            )
+            _attach_selector_sources(payload, git_diff_selector=git_diff_selector)
+            renderer = render_catalog_canary_run_markdown
+        elif args.canary_command == "smoke-suite":
+            repo_root = _resolve_git_repo_root(Path.cwd())
+            catalog_path = _require_optional_catalog_path(args.catalog)
+            if catalog_path is not None:
+                catalog_path = resolve_canary_catalog_path(
+                    catalog_path, repo_root=repo_root
+                )
+            max_checks_per_family = _require_positive_int(
+                args.max_checks_per_family,
+                "--max-checks-per-family",
+                default=3,
+            )
+            max_checks_per_profile = _require_positive_int(
+                args.max_checks_per_profile,
+                "--max-checks-per-profile",
+                default=3,
+            )
+            offset = _require_non_negative_int(args.offset, "--offset", default=0)
+            limit = _require_non_negative_int(args.limit, "--limit", default=0)
+            timeout_seconds = _require_finite_float(
+                args.timeout_seconds,
+                "--timeout-seconds",
+                default=120.0,
+            )
+            parallel_jobs = _require_positive_int(args.jobs, "--jobs", default=1)
+            changed_files, git_diff_selector = _resolve_canary_changed_files(args)
+            if _reject_git_diff_selector(
+                git_diff_selector, args, print_payload, output_format
+            ):
+                return 1
+            payload = build_canary_smoke_suite_run(
+                repo_root=repo_root,
+                suite=str(args.suite or "default-public"),
+                modules=list(args.module or []),
+                exclude_modules=list(args.exclude_module or []),
+                scripts=list(args.script or []),
+                catalog_path=catalog_path,
+                changed_files=changed_files,
+                surfaces=list(args.surface or []),
+                families=list(args.family or []),
+                profiles=list(args.profile or []),
+                include_deep_checks=bool(args.include_deep_checks),
+                max_checks_per_family=max_checks_per_family,
+                max_checks_per_profile=max_checks_per_profile,
+                offset=offset,
+                limit=limit,
+                execute=not bool(args.no_execute),
+                timeout_seconds=timeout_seconds,
+                fail_fast=bool(args.fail_fast),
+                allow_tracked_side_effects=bool(args.allow_tracked_side_effects),
+                parallel_jobs=parallel_jobs,
+                progress_callback=(
+                    None
+                    if bool(args.no_execute) or bool(args.no_progress)
+                    else _print_smoke_suite_progress
+                ),
+            )
+            _attach_selector_sources(payload, git_diff_selector=git_diff_selector)
+            renderer = render_canary_smoke_suite_run_markdown
+        elif args.canary_command == "coverage-audit":
+            payload = build_catalog_canary_coverage_audit(
+                catalog_path=_require_optional_catalog_path(args.catalog),
+                priorities=list(args.priority or []) or None,
+            )
+            renderer = render_catalog_canary_coverage_audit_markdown
+        elif args.canary_command == "quality-audit":
+            payload = build_quality_surface_catalog_audit(
+                repo_root=_resolve_git_repo_root(Path.cwd())
+            )
+            renderer = render_quality_surface_catalog_audit_markdown
+        elif args.canary_command == "premerge":
+            base_ref = _require_git_diff_base(args)
+            timeout_seconds = _require_finite_float(
+                args.timeout_seconds,
+                "--timeout-seconds",
+                default=120.0,
+            )
+            parallel_jobs_opt = (
+                None
+                if args.jobs is None
+                else _require_positive_int(args.jobs, "--jobs", default=1)
+            )
+            goal_receipt_context = _resolve_goal_receipt_context(
+                args.goal_id,
+                registry_path=registry_path,
+                runtime_root_arg=runtime_root_arg,
+            )
+            changed_files, git_diff_selector = _resolve_canary_changed_files(
+                args, normalize_manual=True
+            )
+            if _reject_git_diff_selector(
+                git_diff_selector, args, print_payload, output_format
+            ):
+                return 1
+            target_repo_root = _resolve_git_repo_root(Path.cwd())
+            catalog_path = resolve_canary_catalog_path(
+                _require_optional_catalog_path(args.catalog),
+                repo_root=target_repo_root,
+            )
+            premerge_runtime_root = (
+                goal_receipt_context[2]
+                if goal_receipt_context is not None
+                else _resolve_optional_premerge_runtime_root(
+                    registry_path=registry_path,
+                    runtime_root_arg=runtime_root_arg,
+                )
+            )
+            payload = build_premerge_validation_gate(
+                catalog_path=catalog_path,
+                changed_files=changed_files,
+                base_ref=base_ref,
+                tier=str(args.tier or "standard"),
+                execute=not bool(args.no_execute),
+                timeout_seconds=timeout_seconds,
+                fail_fast=bool(args.fail_fast),
+                include_deep_checks=bool(args.include_deep_checks),
+                parallel_jobs=parallel_jobs_opt,
+                repo_root=target_repo_root,
+                runtime_root=premerge_runtime_root,
+                progress_callback=(
+                    None
+                    if bool(args.no_execute) or bool(args.no_progress)
+                    else _print_smoke_suite_progress
+                ),
+            )
+            _attach_selector_sources(payload, git_diff_selector=git_diff_selector)
+            if goal_receipt_context is not None:
+                goal_id, verified_registry_path, verified_runtime_root = goal_receipt_context
+                verification = verify_change_quality_receipt(
+                    registry_path=verified_registry_path,
+                    runtime_root=verified_runtime_root,
+                    goal_id=goal_id,
+                    repo_path=target_repo_root,
+                    base_ref=base_ref,
+                )
+                apply_change_quality_verification(payload, verification)
+            renderer = render_premerge_validation_gate_markdown
+        else:
+            raise ValueError(
+                "canary requires `profiles`, `smoke-profiles`, `smoke-health`, "
+                "`release-qualification`, `plan`, "
+                "`run`, `smoke-suite`, "
+                "`coverage-audit`, `quality-audit`, or `premerge`"
+            )
+    except (ProjectRegistryError, OSError, UnicodeError, ValueError, RuntimeError) as exc:
+        error_payload: dict[str, Any] = {
+            "ok": False,
+            "command": getattr(args, "canary_command", None),
+            "error": str(exc),
+        }
+        print_payload(
+            error_payload,
+            output_format(args),
+            lambda value: str(value["error"]) + "\n",
         )
+        return 1
     print_payload(payload, output_format(args), renderer)
     return 0 if payload.get("ok") else 1

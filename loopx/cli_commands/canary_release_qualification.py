@@ -8,8 +8,23 @@ from pathlib import Path
 from ..control_plane.runtime.public_safety import public_safe_compact_text
 
 
+def _expand_qualification_path(raw: str | Path, flag_name: str) -> Path:
+    if isinstance(raw, str):
+        if not raw.strip():
+            raise ValueError(f"{flag_name} must not be empty")
+        candidate = Path(raw)
+    else:
+        candidate = raw
+    try:
+        return candidate.expanduser()
+    except RuntimeError as exc:
+        raise ValueError(
+            f"{flag_name} home directory could not be expanded"
+        ) from exc
+
+
 def register_canary_release_qualification_command(
-    canary_subparsers: argparse._SubParsersAction,
+    canary_subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: Callable[[argparse.ArgumentParser], None],
 ) -> None:
     parser = canary_subparsers.add_parser(
@@ -23,13 +38,13 @@ def register_canary_release_qualification_command(
     parser.add_argument(
         "--manifest-json",
         required=True,
-        type=Path,
+        type=str,
         help="Path to an exact_release_commit_qualification_manifest_v0 JSON object.",
     )
     parser.add_argument(
         "--repo-root",
-        type=Path,
-        default=Path("."),
+        type=str,
+        default=".",
         help=(
             "Clean Git checkout whose HEAD, tree, package version, and tag must match "
             "every receipt. Defaults to the current directory."
@@ -37,7 +52,7 @@ def register_canary_release_qualification_command(
     )
     parser.add_argument(
         "--evaluations-dir",
-        type=Path,
+        type=str,
         default=None,
         help=(
             "Optional release evaluation ledger directory (e.g. docs/product/releases/evaluations) "
@@ -52,7 +67,7 @@ def register_canary_release_qualification_command(
     )
     parser.add_argument(
         "--evaluation-json",
-        type=Path,
+        type=str,
         default=None,
         help="Optional explicit candidate release evaluation JSON overriding evaluations-dir lookup.",
     )
@@ -71,33 +86,47 @@ def build_canary_release_qualification_payload(args: argparse.Namespace) -> dict
     )
 
     try:
-        raw = json.loads(args.manifest_json.expanduser().read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("--manifest-json must contain a JSON object")
+        manifest_path = _expand_qualification_path(
+            args.manifest_json, "--manifest-json"
+        )
+        repo_root = _expand_qualification_path(args.repo_root, "--repo-root")
+        if repo_root.is_file() or (repo_root.is_symlink() and not repo_root.is_dir()):
+            raise ValueError("--repo-root must be a directory")
+        raw_prior_stable_version = getattr(args, "prior_stable_version", None)
+        prior_stable_version: str | None = None
+        if raw_prior_stable_version is not None:
+            prior_stable_version = str(raw_prior_stable_version).strip()
+            if not prior_stable_version:
+                raise ValueError("--prior-stable-version must not be empty")
         evaluations_dir = (
-            args.evaluations_dir.expanduser()
+            _expand_qualification_path(args.evaluations_dir, "--evaluations-dir")
             if getattr(args, "evaluations_dir", None) is not None
             else None
         )
         evaluation_json = (
-            args.evaluation_json.expanduser()
+            _expand_qualification_path(args.evaluation_json, "--evaluation-json")
             if getattr(args, "evaluation_json", None) is not None
             else None
         )
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("--manifest-json must contain a JSON object")
         payload = build_exact_release_commit_qualification(
             raw,
-            observed_source=collect_release_source_identity(args.repo_root),
+            observed_source=collect_release_source_identity(repo_root),
             evaluations_dir=evaluations_dir,
-            prior_stable_version=getattr(args, "prior_stable_version", None),
+            prior_stable_version=prior_stable_version,
             evaluation_json=evaluation_json,
-            repo_root=args.repo_root if evaluations_dir is not None else None,
+            repo_root=repo_root if evaluations_dir is not None else None,
             verify_git_tags=bool(getattr(args, "verify_git_tags", False)),
         )
         payload["ok"] = payload.get("ready_for_release") is True
         return payload
-    except (json.JSONDecodeError, OSError, ValueError) as exc:
+    except (json.JSONDecodeError, OSError, UnicodeError, ValueError, RuntimeError) as exc:
         if isinstance(exc, json.JSONDecodeError):
             error = "manifest_invalid_json"
+        elif isinstance(exc, UnicodeError):
+            error = "manifest_invalid_utf8"
         elif isinstance(exc, OSError):
             error = "manifest_unreadable"
         else:
