@@ -74,11 +74,16 @@ class _Generation:
             env["LOOPX_PYTHON"] = sys.executable
             self.process = subprocess.Popen([str(launcher), *args], env=env, pass_fds=(child.fileno(),))
         try:
-            if receive(self.channel) != identity:
+            if receive(self.channel) != {"protocol": 1, "identity": identity}:
                 raise ValueError("Chat worker identity mismatch")
         except BaseException:
             self.close()
             raise
+
+    def dispatch(self, conn: socket.socket) -> None:
+        socket.send_fds(self.channel, [b"H"], [conn.fileno()])
+        if self.channel.recv(1) != b"H":
+            raise ConnectionError("Chat worker did not acknowledge the connection")
 
     def command(self, op: bytes, sessions: list[str] | None = None) -> Message:
         self.channel.sendall(op)
@@ -129,14 +134,14 @@ class _Listener:
         with conn:
             with self.lock:
                 if not self.previous:
-                    socket.send_fds(self.active.channel, [b"H"], [conn.fileno()])
+                    self.active.dispatch(conn)
                     return
             sid = _session_route(conn)
             with self.lock:
                 if sid and sid in self.owned:
                     self._drain()
                 worker = self.previous if self.previous and sid in self.owned else self.active
-                socket.send_fds(worker.channel, [b"H"], [conn.fileno()])
+                worker.dispatch(conn)
 
     def accept(self, listener: socket.socket) -> None:
         while True:

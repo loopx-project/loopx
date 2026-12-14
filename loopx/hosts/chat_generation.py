@@ -105,7 +105,7 @@ def serve_generation(server: ChatHTTPServer, fd: int, start: Callable[[], None])
     # share this single ordered command stream, including accepted SSE streams.
     handlers: set[threading.Thread] = set()
     with socket.socket(fileno=fd) as channel:
-        send(channel, server.runtime_identity)
+        send(channel, {"protocol": 1, "identity": server.runtime_identity})
         while True:
             if not select.select([channel], [], [], 0.5)[0]:
                 if started and not stopping:
@@ -125,6 +125,9 @@ def serve_generation(server: ChatHTTPServer, fd: int, start: Callable[[], None])
                     handlers.add(thread)
                 except OSError:
                     conn.close()
+                # The listener can close its descriptor after the receiver
+                # owns this connection. A failed transfer is never replayed.
+                channel.sendall(b"H")
                 continue
             if command in (b"A", b"I", b"F") and not started:
                 if command == b"I":

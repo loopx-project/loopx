@@ -1,4 +1,5 @@
 """Exercise the real Chat HTTP and Session queue across two POSIX processes."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import http.client
 import json
@@ -101,6 +102,13 @@ else:
             assert 200 <= response.status < 300, result
             return result
 
+    def verify_connections(expected):
+        # Each probe opens its own TCP connection. The listener must hold
+        # the descriptor until the worker has received it, even under bursts.
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for row in pool.map(lambda _: request("readiness"), range(120)):
+                assert row["runtime_identity"] == expected
+
     def submit(sid, text):
         return request(f"sessions/{sid}/turns", {"message": text, "client_turn_id": text.replace(" ", "-"),
                                                 "delivery": "queue"})["turn_id"]
@@ -118,6 +126,7 @@ else:
         until(lambda: (chat_rollout.directory(binding) / "control").exists() or proc.poll() is not None)
         assert proc.poll() is None
         assert request("readiness")["runtime_identity"] == targets["first"]
+        verify_connections(targets["first"])
         a = create()
         first = submit(a, "wait for steer")
         other = create()
@@ -137,6 +146,7 @@ else:
                 chat_rollout.request_roll(binding, proc.pid, targets["first"])
         selected = targets["first" if late_failure else "second"]
         assert request("readiness")["runtime_identity"] == selected
+        verify_connections(selected)
         b = create()
         assert a != b
         completed(b, submit(b, "peer"))
@@ -164,6 +174,8 @@ else:
         request(f"sessions/{a}/turns/{first}/steer", {"message": "Continue", "client_ingress_id": "adjust-one"})
         completed(a, first)
         completed(a, later)
+        verify_connections(selected)
+
         def count(name):
             calls = root / name / "calls"
             return sum(json.loads(line).get("method") == "turn/start"
