@@ -3,7 +3,13 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 const args = process.argv.slice(2);
 if (args.includes('--version')) console.log('loopx ' + (process.env.FAKE_LOOPX_VERSION || '1.4.2'));
-else if (args.at(-1) === 'registry') console.log(JSON.stringify({ ok: true, goals: JSON.parse(readFileSync(args[args.indexOf('--registry') + 1], 'utf8')).goals }));
+else if (args.at(-1) === 'registry') {
+  const data = JSON.parse(readFileSync(args[args.indexOf('--registry') + 1], 'utf8'));
+  if (data.registryResponse) {
+    console.log(JSON.stringify(data.registryResponse));
+    if (typeof data.registryExitCode === 'number') process.exitCode = data.registryExitCode;
+  } else console.log(JSON.stringify({ ok: true, goals: data.goals }));
+}
 else if (args.includes('automation-cadence')) {
   const read = name => args[args.indexOf(name) + 1];
   const { cadence } = JSON.parse(readFileSync(read('--registry'), 'utf8')).goals[0];
