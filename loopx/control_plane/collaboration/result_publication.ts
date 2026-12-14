@@ -274,12 +274,12 @@ export function planCollaborationResult(params: JsonObject): JsonObject {
   const initialForRevision = conclusion && (conclusion.value.request_revision ?? 1) === revision;
   let updateId = params.update_id ?? (controlled && phase === "conclusion" && conclusion && !initialForRevision ? primaryUpdate : null);
   if (params.expected_previous_result_key != null) {
-    // Under the publication lock, only the last observed partial result may
-    // receive an automatic update. A competing or final reply wins.
+    // A late reply to an older revision advances the delivery chain (previous),
+    // but only a competing result on this revision invalidates the observed partial.
     const last = latestReceiverResult(results, revision);
     if (params.update_id != null || phase !== "conclusion" || !last?.remainingWork
         || (context !== null && revision !== context.current_revision)
-        || last.key !== previous || last.key !== params.expected_previous_result_key) {
+        || last.key !== params.expected_previous_result_key) {
       throw new EffectRuntimeRequestError("the original partial result changed before return");
     }
     const unchanged = last.textSha256 === createHash("sha256").update(params.text.trim()).digest("hex")

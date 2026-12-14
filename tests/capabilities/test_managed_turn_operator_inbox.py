@@ -340,6 +340,9 @@ def test_managed_progress_follows_the_private_decision_until_the_last_delivery(
     assert drain(root, registry, owner, None) == 1
     accepted = receive()
     assert accepted.items[rid]["latest_result_key"] == "decision"
+    repeated = reply(accepted, phase="decision", reply_text="Accepted.")
+    assert repeated["queued"] == repeated["unconfirmed"] == 0
+    assert drain(root, registry, owner, None) == 0
     assert reply(accepted, phase="decision", reply_text="Cannot replace.")["unconfirmed"] == 1
     milestone = dict(phase="conclusion", reply_text="First check passed.",
                      remaining_work={"summary": "Verify the second file.", "resume_when": "File supplied."})

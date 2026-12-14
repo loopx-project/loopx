@@ -297,6 +297,7 @@ def report(
             request_revision=request_revision,
             remaining_work=remaining_work,
             expected_previous_result_key=expected_previous_result_key,
+            include_replay=private_return_only,
         ),
         "status": (
             "queued_for_requester"
