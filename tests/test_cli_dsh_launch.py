@@ -374,6 +374,67 @@ def test_dsh_launch_cli_handles_unknown_tilde_user_without_traceback(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX ~user home expansion behavior")
+@pytest.mark.parametrize("has_registry", [False, True])
+@pytest.mark.parametrize("option_position", ["before_subcommand", "after_subcommand"])
+def test_dsh_launch_cli_handles_unknown_tilde_runtime_root_without_traceback(
+    tmp_path: Path,
+    has_registry: bool,
+    option_position: str,
+) -> None:
+    if has_registry:
+        registry_path = tmp_path / ".loopx" / "registry.json"
+        registry_path.parent.mkdir(parents=True, exist_ok=True)
+        registry_path.write_text('{"schema_version":"loopx_registry_v0","goals":[]}\n', encoding="utf-8")
+
+    launcher = _write_exec_capture_launcher(tmp_path)
+    capture_path = tmp_path / "capture.json"
+    if option_position == "before_subcommand":
+        argv = [
+            sys.executable,
+            "-m",
+            "loopx.entrypoint",
+            "--runtime-root",
+            "~loopx-missing-account/rt",
+            "dsh-launch",
+            "--dsh-bin",
+            sys.executable,
+            "--",
+            str(launcher),
+            "web",
+        ]
+    else:
+        argv = [
+            sys.executable,
+            "-m",
+            "loopx.entrypoint",
+            "dsh-launch",
+            "--dsh-bin",
+            sys.executable,
+            "--runtime-root",
+            "~loopx-missing-account/rt",
+            "--",
+            str(launcher),
+            "web",
+        ]
+
+    completed = subprocess.run(
+        argv,
+        cwd=str(tmp_path),
+        env=_cli_environment_with_repo_pythonpath(tmp_path, capture_path),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert completed.returncode == 2
+    assert completed.stdout == ""
+    assert "Traceback" not in completed.stderr
+    assert "invalid --runtime-root" in completed.stderr
+    assert not capture_path.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ~user home expansion behavior")
 def test_dsh_launch_handler_handles_unknown_tilde_runtime_root_without_traceback(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
