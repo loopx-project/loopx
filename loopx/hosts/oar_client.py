@@ -143,15 +143,6 @@ def _bound_live_status(telemetry: dict[str, object], key: str) -> dict[str, obje
     return None
 
 
-def oar_session_is_live(client: OarSessionClient, session_key: str) -> bool:
-    """Check a bound Chat handle without starting another daemon."""
-    try:
-        telemetry = client.session_telemetry(session_key, status_only=True, timeout=5.0)
-    except (OarHostError, OSError):
-        return False
-    return _bound_live_status(telemetry, session_key) is not None
-
-
 def public_oar_status(telemetry: dict[str, object], key: str) -> dict[str, object]:
     """Return only user-facing status for the currently bound OAR stream."""
     status = _bound_live_status(telemetry, key)

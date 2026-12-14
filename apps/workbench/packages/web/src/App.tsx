@@ -1508,6 +1508,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [localRecord, setLocalRecord] = useState<string | null>(null);
   const ownerView = localView && authKind?.kind === 'permanent';
   const linkView = localView && authKind?.kind === 'link';
+  const [receiverSlot, setReceiverSlot] = useState<HTMLDivElement | null>(null);
+  const receiverAccess = {
+    replySlot: receiverSlot,
+    readOnly: linkView && (readOnlySession || !authKind.linkId),
+    operatorLinkId: linkView && !readOnlySession ? authKind.linkId : undefined,
+    onOpenAccess: () => openSettings('access'),
+  };
   const launchLimits = ownerView ? goalCap?.managedLaunch : undefined;
   const checkingReceiver = Boolean(localView && authKindRead.loading && (managed || binding?.managedLaunch));
   // Directory recovery and native source traces are owner-only. The reader also
@@ -2754,7 +2761,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       // in the composer are the submission: the Goal is created at once. An agent the core does not take is changed in the
       // dialog, so it opens for that.
       if (!id && draftMain && !draftTeam) {
-        if (goalCap && !goalCap.available) {
+        // A native executor without an enforced sandbox requires an explicit
+        // choice in the review dialog. Never include it in one-click defaults.
+        if (goalCap && (!goalCap.available || (ownerView && canContinueLaunch(goalCap.reviewedLaunch,
+          draftGoalLevel, !!(images.length || videos.length), text)))) {
           return await new Promise<void>((resolve, reject) => setPendingGoal({ text, images: images.map(image => ({ data: image.data, mimeType: image.mimeType })), videos, onCreated: created, resolve, reject }));
         }
         return await createGoalNow(text, images, videos, created);
@@ -2868,6 +2878,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   };
   // The address follows the page (see the address effect); no history entry is pushed for a
   // level, so closing has nothing to walk back down.
+  const closeSettingsOnBack = (settingsPath === 'quota' || settingsPath === 'access') && settingsOrigin.current?.entry === settingsPath;
   const closeSettings = () => navigate(() => {
     const origin = settingsOrigin.current;
     setSettingsPath(''); setView(origin?.view ?? 'thread'); setSelectedId(origin?.thread ?? null); setThreadLink(null);
@@ -2891,7 +2902,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     if (onSettings) {
       const parent = resolveSettingsParentPath(settingsPath);
       if (parent !== null) openSettings(parent);
-      else if (settingsPath && !(settingsOrigin.current?.entry === 'quota' && settingsPath === 'quota')) openSettings('');
+      else if (settingsPath && !closeSettingsOnBack) openSettings('');
       else closeSettings();
       return true;
     }
@@ -4700,7 +4711,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         )}
 
         {onSettings ? (
-          <SettingsPage groups={settingsGroups} path={settingsPath} onNavigate={openSettings} onClose={closeSettings} closeOnRoot={settingsOrigin.current?.entry === 'quota' && settingsPath === 'quota'}
+          <SettingsPage groups={settingsGroups} path={settingsPath} onNavigate={openSettings} onClose={closeSettings} closeOnRoot={closeSettingsOnBack}
             detailTitle={settingsPath.startsWith('assistant') ? assistantTitle(settingsPath) : undefined} />
         ) : host && !hostUp ? (
           // The machine's threads are over there; until it is back there is only this to say.
@@ -4914,10 +4925,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             <button className="ghost" type="button" onClick={() => { setOriginalRecord(selectedId); setLocalRecord(null); }}>
               {t('loopx.attached.source')}
             </button></div>}
-          {launched && token && <LaunchedConversation onOpened={opening.finish} key={selectedId} readOnly={linkView} binding={launched} token={token} active={showReceiver} />}
+          {launched && token && <LaunchedConversation onOpened={opening.finish} key={selectedId} {...receiverAccess} binding={launched} token={token} active={showReceiver} />}
           {showNative && managed && token && <div hidden={!showReceiver}>
             <ManagedConversation onOpened={opening.finish} key={managed.sessionId} handoff={managed} threadId={selectedId ?? undefined} token={token}
-              readOnly={linkView} active={showReceiver} onSource={ownerView ? () => setOriginalRecord(selectedId)
+              {...receiverAccess} active={showReceiver} onSource={ownerView ? () => setOriginalRecord(selectedId)
                 : selected?.hubTurnAt ? () => setLocalRecord(selectedId) : undefined} />
           </div>}
           {checkingReceiver ? <ConversationSkeleton /> : showReceiver ? null : ownerView && showNative && selected && token ? <AttachedHistory key={selected.id} threadId={selected.id} token={token} onLocal={selected.hubTurnAt === null ? undefined : () => setLocalRecord(selected.id)} /> : <>
@@ -5110,6 +5121,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           }} />}
         {showcase ? showcase.composer(selectedId) : <>
         {selected?.coordination?.team && selected.coordination.rootId === selected.id && ['awaiting_confirm', 'needs_attention'].includes(selected.coordination.team.status) && <div className="team-task-notice">{selected.coordination.team.status === 'needs_attention' && <span>{selected.coordination.team.error}</span>}{selected.coordination.team.status === 'awaiting_confirm' && <button className="ghost" onClick={() => void api.configureCoordination(selected.id, { action: 'confirm' }).then(value => { setCoordination(value); void refreshThreads(); }).catch(handleError)}>{t('teams.confirm')}</button>}</div>}
+        {(launched || showNative && managed) && <div className="composer receiver-reply-slot" hidden={!showReceiver} ref={setReceiverSlot} />}
         {checkingReceiver || showReceiver ? null : managed ? <div className="agent-handoff-source">
           <span>{t('loopx.handoff.history')}</span>
           {nativeSession && <button className="ghost" onClick={returnToReceiver}>{t('loopx.handoff.open')}</button>}

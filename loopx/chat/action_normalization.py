@@ -647,6 +647,7 @@ class ChatActionNormalizationMixin:
                     "completion_criteria",
                     "execution_boundary",
                     "agent_id",
+                    "managed_agent_id",
                     "workspace_ref",
                     "workspace_path",
                     "workspace_root_ref",
@@ -692,7 +693,7 @@ class ChatActionNormalizationMixin:
             ):
                 if values.get(field):
                     result[field] = _text(values[field], field=field, limit=1000)
-            if "permission" in values or "start_execution" in values:
+            if "permission" in values or "start_execution" in values or "managed_agent_id" in values:
                 from ..control_plane.effect_runtime import effect_runtime_result
                 result.update(effect_runtime_result("goal.creation.execution.normalize", values))
             if result.get("open_session") is False and result.get("start_execution"):

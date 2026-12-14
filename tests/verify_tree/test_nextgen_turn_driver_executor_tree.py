@@ -1807,6 +1807,29 @@ for line in sys.stdin:
             import hashlib
             import shlex
 
+            def selected(template, pointer, sha):
+                args = shlex.split(template.replace("<pointer>", pointer))
+                cli = json.loads(expected.with_suffix(".cli").read_text())
+                body = ""
+                for _ in range(16):
+                    part = json.loads(subprocess.check_output(
+                        [*cli, "--format", "json", *args[args.index("quota"):]], timeout=15))
+                    assert part["sha256"] == sha and part["offset"] == len(body.encode())
+                    body += part["content"]
+                    if part["eof"]:
+                        break
+                    args = shlex.split(part["next_command"])
+                assert part["eof"]
+                selection = json.loads(body)
+                entry, = selection["selections"]
+                if selection["schema_version"] == "context_capture_selection_v2":
+                    prefix, suffix, received, *_ = entry
+                    assert selection["pointer_prefixes"][prefix] + suffix == pointer
+                else:
+                    assert entry["pointer"] == pointer
+                    received = entry["value"]
+                return received
+
             message, = [x["text"] for x in params["input"] if "# Manager Inbox" in x.get("text", "")]
             packet = json.loads(message.split("# Manager Inbox", 1)[1].split("\n```json\n")[1].split("\n```")[0])
             if packet.get("read_complete") is False:
@@ -1826,12 +1849,26 @@ for line in sys.stdin:
                     source = Path(command[command.index("--capture-file") + 1]).read_bytes()
                     assert hashlib.sha256(source).hexdigest() == packet["recovery"]["sha256"]
                     packet = json.loads(source)
-                item, = packet["items"]
+                log = segment.with_suffix(".continuity")
+                turn_number = 1 + (len(log.read_text().splitlines()) if log.exists() else 0)
+                if turn_number == 10:
+                    # A confirmed message stays optional across compaction,
+                    # but the pending request and its original must survive.
+                    assert not packet["items"] and packet["unfinished_delegations"]["incoming_count"] == 1
+                    history = packet["previously_read"]
+                    assert history["pending"] == 1 and "read_confirmation" not in packet
+                    entry, = selected(history["select_command"], history["index_pointer"], history["sha256"])
+                    item = selected(history["select_command"], entry["pointer"], history["sha256"])
+                    assert item["request_id"] == entry["request_id"]
+                else:
+                    item, = packet["items"]
+                    if turn_number == 9:
+                        outcome["inbox_read"] = packet["read_confirmation"]
                 assert item["brief"]["context"].endswith("Check the final appendix.")
                 assert item["recorded_decision"] is None
-                with segment.with_suffix(".continuity").open("a") as reads:
+                with log.open("a") as reads:
                     print("warm" if warm else "full", file=reads)
-                if len(segment.with_suffix(".continuity").read_text().splitlines()) == 2:
+                if turn_number in (2, 9):
                     for change in ("item/started", "item/completed"):
                         send(method=change, params={"threadId": thread, "turnId": key,
                             "item": {"type": "contextCompaction", "id": "compact"}})
@@ -1846,26 +1883,7 @@ for line in sys.stdin:
                 pointer = received["supporting_material_pointer"]
                 assert "read_token" not in received and "brief" not in received
                 details = packet["context_details"]
-                args = shlex.split(details["command_template"].replace("<pointer>", pointer))
-                cli = json.loads(expected.with_suffix(".cli").read_text())
-                body = ""
-                for _ in range(16):
-                    part = json.loads(subprocess.check_output(
-                        [*cli, "--format", "json", *args[args.index("quota"):]], timeout=15))
-                    assert part["sha256"] == details["sha256"] and part["offset"] == len(body.encode())
-                    body += part["content"]
-                    if part["eof"]:
-                        break
-                    args = shlex.split(part["next_command"])
-                assert part["eof"]
-                selection = json.loads(body)
-                entry, = selection["selections"]
-                if selection["schema_version"] == "context_capture_selection_v2":
-                    prefix, suffix, received, *_ = entry
-                    assert selection["pointer_prefixes"][prefix] + suffix == pointer
-                else:
-                    assert entry["pointer"] == pointer
-                    received = entry["value"]
+                received = selected(details["command_template"], pointer, details["sha256"])
                 assert received["request_id"] == expected.read_text()
                 assert received["brief"]["context"].endswith("Check the closing line.")
         if incoming.exists():
@@ -2287,6 +2305,7 @@ def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, p
     todo = result["todo_id"]
     with _managed_chat(root, home, base) as (request, trace):
         trace.with_suffix(".progress").write_text(todo)
+        trace.with_suffix(".cli").write_text(json.dumps(_cli_executable()))
         opened = request("", {"goal_id": goal, "managed_agent_id": worker, "agent_id": "codex", "mode": "new"})
         route = "/" + opened["session"]["session_id"] + "/native-turn"
         settings = {"agent_id": worker, "continue_goal": True}

@@ -37,7 +37,12 @@ class ChatQueueRequestMixin:
                 ):
                     result = service.configure_continuation(session_id, **body)
                 else:
-                    if set(body) - {"agent_id", "operation_id", "todo_id"}:
+                    if "if_session_updated_at" in body:
+                        if (set(body) != {"agent_id", "operation_id", "if_session_updated_at"}
+                                or not isinstance(body["if_session_updated_at"], str)
+                                or not body["if_session_updated_at"].strip()):
+                            raise ValueError("invalid initial managed Turn request")
+                    elif set(body) - {"agent_id", "operation_id", "todo_id"}:
                         raise ValueError("unsupported managed Turn arguments")
                     turn, created = service.submit(session_id, **body)
                     self._send_json({"ok": True, "session_id": session_id,
