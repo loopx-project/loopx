@@ -350,6 +350,22 @@ identify a Core delegation. At `eab38c22db` in #11200, Chat kept the answer
 when the reminder lacked a binding. After binding, the receiver saw one
 reminder. Reading that history in Workbench does not prove daemon delivery.
 
+Two subsequent checks distinguish the Host task from the Core return.
+
+- **Host approval.** At `5ff19b4fdd` in #11177, replacing the parent Goal
+  instance blocked approval (HTTP 409) and prevented queued workspace and
+  thread work from starting. Across four daemon processes with SQLite and
+  synthetic adapters, restoring the original binding allowed one Turn.
+  Approving the same plan again returned 404.
+- **Core return.** At `74620eeebe` in #11200 with
+  [#11257](https://github.com/loopx-project/loopx/pull/11257) at `8fa5630850`,
+  a receiver adopted revision two and linked its leased Todo. On File and
+  SQLite the conclusion waited for the original Turn to complete. After
+  the return worker exited just after appending the message, recovery
+  rejected a different Turn and reconciled the original without a second
+  append. The Web client read one return through the local proxy and Chat
+  HTTP server. An unrelated open Host Turn supplied no request identity.
+
 **Acceptance examples.** Enable supervision with no child tasks, explicitly
 authorize future tasks, close the page, dispatch a task, restart the daemon
 and reopen the page.
@@ -765,6 +781,45 @@ unallocated, including checks and possible idle time. Charging more than
 52.06 s of extra overhead to Recall would reverse the comparison. The
 aborted control recorded 17 distinct responses. Its repeated final token
 count adds no usage and cannot rule out an unmetered request.
+
+**What changes when both tasks settle?** After the
+[final-answer transport fix](https://github.com/loopx-project/loopx/pull/10518),
+both arms settled both tasks and passed 24 frozen checks each. The tasks,
+order, model and Host binary were unchanged. This was a repeat on changed
+code, so the two first-round failures still count.
+
+| Second round, both tasks | Recall on | Recall off |
+| --- | ---: | ---: |
+| Execution including setup, evaluation and receipt verification | 148.25 s | 243.90 s |
+| Measured preflight setup | 15.98 s | 6.81 s |
+| Recorded model requests | 17 | 26 |
+
+The second round spanned 496.99 s from creation of the first provider PID
+file through the last shutdown log write. The first launch failed during
+seeding. It took 23.47 s, followed by 32.02 s before restart. Assigning all
+82.04 s outside the two timed rows to Recall leaves it **4.44 s faster**
+in this window. That allocation includes the failed launch, the gap, the
+successful startup and audit overhead. Adding them again would double count.
+
+**First delivery across both rounds gives a different answer.** Count six
+attempts through each arm's first settlement of each task. Before shared
+setup and preflight, Recall was 170.11 s faster on current receipts and
+53.10 s slower on legacy omissions. Charge Recall the first cold start,
+the 38.08 s seed window and the second round's entire residual above.
+With preflight setup for those six attempts, Recall was **38.02 s slower**.
+Including all eight preflight setups makes it **42.21 s slower**. These
+retrospective allocations leave 224.35 s of first-round time unassigned.
+The aborted request tail, service CPU, repair effort, labor and billing
+remain unknown. Neither comparison establishes a full-cost advantage.
+
+**A missing lease exposes a transfer limit.** We replayed the four saved
+second-round readers on all 48 frozen checks, then removed both lease
+fields from an otherwise eligible record. The current-schema Recall reader
+retried while the control held. With both fields null, both current readers
+retried. Both legacy readers held in either case. Without evidence of the
+same lease, a retry is unsupported. These extra probes do not change the
+frozen scores. The legacy Recall judgment also included an explanation in
+the enum field, so it cannot count as an exact adoption decision.
 
 ### C1 cold full-context comparison on the native Host
 
