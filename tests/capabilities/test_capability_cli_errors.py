@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -8,10 +9,16 @@ import sys
 import pytest
 
 
-def _run_cli(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+def _run_cli(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-m", "loopx.cli", "--format", "json", *args],
         cwd=str(cwd),
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -317,3 +324,139 @@ def test_capability_bind_and_invoke_reject_blank_paths_fail_closed(
     assert payload["schema_version"] == "loopx_external_domain_capability_error_v0"
     assert payload["status"] == "invalid_request"
     assert expected_substring in payload["error"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ~user home lookup raises RuntimeError")
+def test_capability_cli_handles_home_expansion_and_missing_user_fail_closed(
+    tmp_path: Path,
+) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"goals": []}), encoding="utf-8")
+    registry_bytes_before = registry.read_bytes()
+    env = {**os.environ, "HOME": str(fake_home)}
+
+    listed_ok = _run_cli(
+        ["--registry", str(registry), "--runtime-root", "~/runtime", "capability", "list"],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert listed_ok.returncode == 0, listed_ok.stderr
+    assert "capabilities" in json.loads(listed_ok.stdout)
+
+    bad_list = _run_cli(
+        [
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            "~loopx-missing-account/rt",
+            "capability",
+            "list",
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert bad_list.returncode == 2, bad_list.stderr
+    assert "Traceback" not in bad_list.stderr
+    assert "--runtime-root" in bad_list.stderr
+
+    bad_inspect = _run_cli(
+        [
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            "~loopx-missing-account/rt",
+            "capability",
+            "inspect",
+            "--goal-id",
+            "g1",
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert bad_inspect.returncode == 2, bad_inspect.stderr
+    assert "Traceback" not in bad_inspect.stderr
+    inspect_payload = json.loads(bad_inspect.stdout)
+    assert inspect_payload["ok"] is False
+    assert "--runtime-root" in inspect_payload["error"]
+
+    for cli_args, expected in (
+        (
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                "~/runtime",
+                "capability",
+                "bind",
+                "demo-cap",
+                "--goal-id",
+                "g1",
+                "--operation",
+                "ping",
+                "--state-file",
+                "~loopx-missing-account/state.json",
+            ],
+            "--state-file",
+        ),
+        (
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                "~/runtime",
+                "capability",
+                "invoke",
+                "demo-cap",
+                "--operation",
+                "ping",
+                "--goal-id",
+                "g1",
+                "--input-json",
+                "~loopx-missing-account/in.json",
+            ],
+            "external capability provider input",
+        ),
+        (
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                "~/runtime",
+                "capability",
+                "invoke",
+                "demo-cap",
+                "--operation",
+                "ping",
+                "--goal-binding-json",
+                "~loopx-missing-account/bind.json",
+                "--input-json",
+                "input.json",
+            ],
+            "external capability Goal binding",
+        ),
+    ):
+        completed = _run_cli(cli_args, cwd=tmp_path, env=env)
+        assert completed.returncode == 2, completed.stderr
+        assert "Traceback" not in completed.stderr
+        payload = json.loads(completed.stdout)
+        assert payload["ok"] is False
+        assert payload["schema_version"] == "loopx_external_domain_capability_error_v0"
+        assert expected in payload["error"]
+
+    assert registry.read_bytes() == registry_bytes_before
+
+    bad_registry = tmp_path / "bad_common_root_registry.json"
+    bad_registry.write_text(
+        json.dumps({"common_runtime_root": "~loopx-missing-account/rt", "goals": []}),
+        encoding="utf-8",
+    )
+    bad_common = _run_cli(
+        ["--registry", str(bad_registry), "capability", "show", "benchmark-toolkit"],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert bad_common.returncode == 2, bad_common.stderr
+    assert "Traceback" not in bad_common.stderr
+    assert "common_runtime_root" in bad_common.stderr

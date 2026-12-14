@@ -44,6 +44,13 @@ def _add_extension_manifest_argument(parser: argparse.ArgumentParser) -> None:
     parser.set_defaults(capability_operation_parser=parser)
 
 
+def _expand_path(value: str | Path, label: str) -> Path:
+    try:
+        return Path(value).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{label} could not expand home directory: {exc}") from exc
+
+
 def _load_json_object(path_text: str, *, label: str) -> dict[str, object]:
     if not str(path_text).strip():
         raise ValueError(f"{label} path must be non-empty")
@@ -55,7 +62,7 @@ def _load_json_object(path_text: str, *, label: str) -> dict[str, object]:
             else:
                 raw = sys.stdin.read(MAX_EXTENSION_REQUEST_BYTES + 1).encode("utf-8")
         else:
-            with Path(path_text).expanduser().open("rb") as input_file:
+            with _expand_path(path_text, label).open("rb") as input_file:
                 raw = input_file.read(MAX_EXTENSION_REQUEST_BYTES + 1)
         if len(raw) > MAX_EXTENSION_REQUEST_BYTES:
             raise ValueError(f"{label} exceeds the 1000000-byte limit")
@@ -209,12 +216,24 @@ def _resolve_capability_runtime_root(
     if runtime_root_arg is not None:
         if not str(runtime_root_arg).strip():
             raise ValueError("--runtime-root must be a non-empty path")
-        return resolve_runtime_root({}, runtime_root_arg, registry_path=registry_path)
-    return resolve_runtime_root(
-        load_registry(registry_path),
-        None,
-        registry_path=registry_path,
-    )
+        try:
+            return resolve_runtime_root(
+                {}, runtime_root_arg, registry_path=registry_path
+            )
+        except RuntimeError as exc:
+            raise ValueError(
+                f"--runtime-root could not expand home directory: {exc}"
+            ) from exc
+    try:
+        return resolve_runtime_root(
+            load_registry(registry_path),
+            None,
+            registry_path=registry_path,
+        )
+    except RuntimeError as exc:
+        raise ValueError(
+            f"common_runtime_root could not expand home directory: {exc}"
+        ) from exc
 
 
 def _resolve_capability_state_file(
@@ -227,7 +246,7 @@ def _resolve_capability_state_file(
     if explicit_state_file is not None:
         if not str(explicit_state_file).strip():
             raise ValueError("--state-file must be a non-empty path")
-        return Path(str(explicit_state_file)).expanduser()
+        return _expand_path(str(explicit_state_file), "--state-file")
     return default_extension_state_file(
         _resolve_capability_runtime_root(registry_path, runtime_root_arg)
     )
