@@ -1,3 +1,4 @@
+import { GoalReviewPolicy } from './GoalReviewPolicy';
 import { GoalAutomationCadence, type CadenceContext } from './GoalAutomationCadence';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
@@ -1188,6 +1189,7 @@ export function GoalGovernance({
 }) {
   return (
     <div className="goal-governance" data-goal-governance={goalId}>
+      <GoalReviewPolicy token={token} goalId={goalId} {...cadenceContext} machineAvailable={machineAvailable} />
       <GoalAutomationCadence token={token} goalId={goalId} {...cadenceContext} machineAvailable={machineAvailable} />
       <ObjectiveGovernancePanel token={token} goalId={goalId} readOnly={readOnly} onChanged={onChanged} />
       <DirectionGovernancePanel token={token} goalId={goalId} readOnly={readOnly} onChanged={onChanged} />
