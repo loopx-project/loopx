@@ -1008,13 +1008,32 @@ control continued one native session and settled both Turns once on each
 backend. These checks used fixed model responses on a local endpoint.
 [Tested LoopX source](https://github.com/loopx-project/loopx/tree/250932eee1eafd0c926cd2d498f5a11870c78432).
 
-Default adoption needs a released matching SDK and runtime pair, proof that
-the installed runtime migrates v3, and an authority-checked way to bind a
-legacy session to its Goal, Agent, Todo and launch profile before resuming
-it. Verify preservation of the original journal and once-only settlement
-through the installed CLI across processes.
-Ordinary DeepSeek admission, recovery, matched accepted outcomes and complete
-costs remain open on the real model profile.
+**The released migration worker can now read v3.** With the same Core 2.4.1
+source as above, the first CLI process used `0.1.5rc1` to write native v3
+history. A second process used the [SDK](https://pypi.org/project/deepseek-harness-sdk/0.2.3a3/)
+and [bundled runtime](https://pypi.org/project/deepseek-harness-runtime-bin/0.2.3a3/)
+at `0.2.3a3`. On File and SQLite the ordinary path still tried to create
+the existing session. The refusal left one debit, no second model request
+and no v4 history. In a separate diagnostic the fixture explicitly called
+`resume_session` before sending the second prompt. It preserved the v3 bytes
+at the original path, wrote v4 for the same ID and delivered the prior
+response and revised requirement. Each Turn settled once. Replay added no
+Host call or debit. The fixture supplied the restore decision.
+
+**Current ordinary dispatch uses OAR.** [Installed Core 2.4.3](https://github.com/loopx-project/loopx/tree/3e3754651b828079a1adf634c111536c99b71bef)
+used OAR `0.145.0` and DSH CLI `0.3.0-rc.1`. Five cases ran on each store.
+Resume retained the previous response across processes. A fresh session
+excluded it. Explicit retry after an injected pre-dispatch failure recovered
+the original Turn. A changed model or missing history blocked continuation
+without another model request or debit. These checks started with new
+bindings. Both comparisons used a local provider that returned fixed
+responses and wrote the fixture artifacts.
+
+Before default adoption, verify that the installed OAR path can bind a
+legacy session to its original Goal, Agent, Todo and launch profile from
+authoritative records, reject ambiguous ownership and resume across processes
+with an unchanged original journal and one settlement per Turn. Admission,
+recovery, matched outcomes and complete costs still need real-model evidence.
 
 The [published Runtime round trip](controller-executor-unified-contract-v0.md#runtime-release-roundtrip)
 qualifies cross-version CLI readback and local activation on File and SQLite.

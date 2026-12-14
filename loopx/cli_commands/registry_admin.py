@@ -23,6 +23,7 @@ from ..history import load_registry
 from ..registry import registry_goals
 from ..registry_writability import probe_registry_write_path
 from ..thread_agent_binding import (
+    AgentNotRegisteredError,
     bind_thread_agent_in_registry,
     resolve_thread_agent_binding,
     unbind_thread_agent_in_registry,
@@ -963,6 +964,8 @@ def handle_registry_admin_command(
                 "error": str(exc),
                 **lock_timeout_error_fields(exc),
             }
+            if isinstance(exc, AgentNotRegisteredError):
+                payload["error_kind"] = exc.error_kind
         print_payload(payload, args.format, render_register_agent_markdown)
         return 0 if payload.get("ok") else 1
 

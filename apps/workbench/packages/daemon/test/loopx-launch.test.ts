@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -129,23 +129,25 @@ function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Man
   return Object.assign(m, { api });
 }
 
-function harness(fail: Manager['fail'] = 'none', opts: { dataDir?: string; manager?: ReturnType<typeof fakeManager>; automaticContext?: boolean } = {}) {
-  const registry = join(mkdtempSync(join(tmpdir(), 'loopx-reg-')), 'registry.json');
+function harness(fail: Manager['fail'] = 'none', opts: { dataDir?: string; manager?: ReturnType<typeof fakeManager>; automaticContext?: boolean; global?: boolean; bindFailure?: 'exit' | 'readback' } = {}) {
+  const registry = join(mkdtempSync(join(tmpdir(), 'loopx-reg-')), opts.global ? 'registry.global.json' : 'registry.json');
   writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-a', repo: granted,
+    coordination: { registered_agents: ['codex', 'writer'] }, bindFailure: opts.bindFailure,
     ...(opts.automaticContext ? { policy: { context_strategy: { mode: 'auto' } } } : {}) }] }));
   const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
   const dataDir = opts.dataDir ?? mkdtempSync(join(tmpdir(), 'loopx-data-'));
+  const cli = { command: [process.execPath, fake], registry };
   const service = new LoopxService({
     dataDir, core,
     adapters: new Map([['codex', { id: 'codex', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
       ['codex-custom', { id: 'codex', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
       ['claude', { id: 'claude', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }]]) as never,
     dirs: { all: () => [root] } as never,
-    cli: { command: [process.execPath, fake], registry },
+    cli,
   });
   const manager = opts.manager ?? fakeManager(fail);
   service.attach(manager.api as never);
-  return { service, threads: manager.threads, turns: manager.turns, manager, dataDir };
+  return { service, threads: manager.threads, turns: manager.turns, manager, dataDir, cli };
 }
 
 const launch = { agent: 'codex', objective: 'Ship it' };
@@ -153,6 +155,15 @@ const phases = (turnId: string, ...names: string[]) => names.map((phase) => ({ t
 const interrupted = (turnId: string) => ({ type: 'turn.error', turnId, data: { code: 'interrupted' } });
 const rejects = (p: Promise<unknown>, status: number, code?: string) =>
   assert.rejects(p, (err: any) => err.status === status && (code === undefined || err.details?.code === code));
+
+test('launch preserves explicit titles and derives a date and filename only for a blank title', async () => {
+  const { service } = harness();
+  const input = { ...launch, cwd: granted, permission: 'workspace_auto', objective: 'Review /workspace/demo/SPEC.md' };
+  assert.equal((await service.preview({ ...input, title: 'Owner choice' })).title, 'Owner choice');
+  const preview = await service.preview({ ...input, title: '  ' });
+  assert.match(preview.title, /^\d{2}-\d{2} \| Review SPEC\.md$/);
+  assert.equal(preview.objective, input.objective);
+});
 
 test('a directory inside LOOPX_WORKBENCH_WORKDIRS works with or without pre-granted --scan-path, while outside or missing dirs are rejected', async () => {
   const { service } = harness();
@@ -241,11 +252,62 @@ test('pictures a launch carries go with its first message for an agent that read
   assert.ok(blind.sent[0]!.text.endsWith(imagePathNote(blind.stored.images)), 'with where the pictures are kept');
 });
 
+test('each joined Workbench thread is recorded under the matching registered Goal agent', async () => {
+  const { service, cli } = harness('none', { global: true });
+  const first = await service.join({ goalId: 'g-a', agent: 'codex', managedAgentId: 'writer' });
+  const second = await service.join({ goalId: 'g-a', agent: 'codex-custom' });
+  assert.notEqual(first.threadId, second.threadId);
+  const ids = [first.threadId, second.threadId];
+  assert.deepEqual([first.coreBinding, second.coreBinding], ids.map(threadId => ({
+    status: 'recorded', hostSurface: 'workbench', threadId, agentId: 'writer',
+  })));
+  assert.deepEqual(JSON.parse(readFileSync(cli.registry, 'utf8')).goals[0].coordination.thread_agent_bindings,
+    ids.map(thread_id => ({ host_surface: 'workbench', thread_id, agent_id: 'writer' })));
+  const other = await service.join({ goalId: 'g-a', agent: 'claude', text: 'Review' });
+  assert.deepEqual(other.coreBinding, { status: 'agent_not_registered', reason: 'agent_not_registered',
+    hostSurface: 'workbench', threadId: other.threadId, agentId: 'claude-code' });
+  assert.equal(other.turnId, 'turn-1');
+  assert.equal(service.bindings.get(other.threadId)?.managedAgentId, null);
+  const named = await service.join({ goalId: 'g-a', agent: 'codex', agentId: 'other' });
+  assert.equal(named.coreBinding.status, 'agent_not_registered');
+  assert.equal(named.coreBinding.agentId, 'other');
+});
+
+test('unverified or failed Core writes keep a usable local chat without claiming registration', async () => {
+  for (const bindFailure of ['exit', 'readback'] as const) {
+    const { service } = harness('none', { bindFailure });
+    const result = await service.join({ goalId: 'g-a', agent: 'codex' });
+    assert.deepEqual(result.coreBinding, { status: 'unavailable', reason: 'bind_failed',
+      hostSurface: 'workbench', threadId: result.threadId, agentId: 'codex' });
+    assert.equal(service.bindings.get(result.threadId)?.goalId, 'g-a');
+  }
+});
+
+test('a missing registry blocks workspace verification, but losing Core after creation preserves the thread', async () => {
+  const input = { goalId: 'g-a', agent: 'codex' };
+  const before = harness();
+  before.cli.registry = '';
+  await rejects(before.service.join(input), 503, 'goal_root_unknown');
+  assert.equal(before.threads.length, 0);
+  for (const reason of ['registry_unconfigured', 'bind_failed']) {
+    const { service, cli, manager } = harness();
+    Object.assign(manager.api, { announceLoopx() {
+      if (reason === 'registry_unconfigured') cli.registry = '';
+      else cli.command = [join(root, 'missing-loopx')];
+    } });
+    const result = await service.join(input);
+    assert.equal(result.coreBinding.status, 'unavailable');
+    assert.equal(result.coreBinding.reason, reason);
+    assert.equal(service.bindings.get(result.threadId)?.goalId, 'g-a');
+  }
+});
+
 test('joining a Goal works in its registered root, read-only unless the Goal was created writable here', async () => {
   const { service, threads } = harness();
   await rejects(service.join({ goalId: 'g-a', agent: 'codex', cwd: other, permission: 'read_only' }), 409, 'workspace_mismatch');
   await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'workspace_auto' }), 409, 'permission_mismatch');
   const joined = await service.join({ goalId: 'g-a', agent: 'codex' });
+  assert.equal(joined.coreBinding.status, 'recorded');
   assert.equal(joined.workspace, granted);
   assert.equal(joined.permission, 'read_only');
   assert.equal(threads.at(-1)!.cwd, granted);
@@ -392,6 +454,7 @@ test('the granted directories and allowed workdirs carry where they are here, so
 test('capabilities say whose writing a sandbox holds to the workspace, and writing is every agent’s default', async () => {
   const { service } = harness();
   const rows = service.capabilities();
+  assert.equal(rows.find(r => r.agent === 'claude')?.goalAgentId, 'claude-code');
   const write = (agent: string) => rows.find((r) => r.agent === agent)!.permissions.find((p) => p.id === 'workspace_auto')!;
   assert.deepEqual([write('codex').sandboxed, write('codex').isDefault], [true, true]);
   assert.deepEqual([write('claude').sandboxed, write('claude').isDefault], [false, true], 'claude writes on instruction alone, and says so');

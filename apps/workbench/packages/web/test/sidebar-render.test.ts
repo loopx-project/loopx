@@ -422,13 +422,36 @@ test('three-tab segment (Chat / loop / Steward) stays mutually exclusive, scopes
     assert.deepEqual(visibleIds().sort(), ['alpha-loop', 'beta-loop']);
     assert.equal(stewardLeaves, 0);
 
+    // The Goal header stays a single line, even when its live member rows are collapsed.
+    const selected: string[] = [];
+    const coreDirectory = { pending: false, failure: null, retry() {}, open(id: string) { selected.push(id); },
+      goals: [{ goalId: 'g-beta-loop', title: 'Beta', activationState: 'active', hostTurns: {
+        observedAt: '2026-05-01T10:00:00Z', complete: true, threads: [
+          { agent: 'reviewer', host: 'acp', state: 'turn_open' as const, lastEventAt: null },
+        ],
+      } }],
+    };
+    await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, coreDirectory })));
+    const dispatchRow = renderer.root.findByProps({ 'data-testid': 'sidebar-dispatched-row' });
+    assert.equal(dispatchRow.props['data-dispatch-source'], 'core_turn');
+    dispatchRow.props.onClick();
+    assert.deepEqual(selected, ['g-beta-loop']);
     // Collapse one Goal without hiding other Goals.
     const beta = renderer.root.findByProps({ 'data-loop-goal': 'g-beta-loop' });
     const toggle = beta.findByProps({ className: 'loop-goal-toggle' });
     await act(async () => { toggle.props.onClick(); });
     assert.deepEqual(visibleIds(), ['alpha-loop']);
     assert.equal(toggle.props['aria-expanded'], false);
+    assert.equal(beta.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
+    const heading = beta.findByProps({ className: 'loop-goal-title' });
+    assert.equal(heading.findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 1);
+    assert.equal(heading.findAllByType('br').length, 0);
     await act(async () => { toggle.props.onClick(); });
+    await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, coreDirectory: {
+      ...coreDirectory, goals: [{ ...coreDirectory.goals[0], hostTurns: null }],
+    } })));
+    assert.equal(beta.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
+    assert.equal(heading.findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 0);
     assert.deepEqual(visibleIds().sort(), ['alpha-loop', 'beta-loop']);
 
     // Enter Steward tab: only Steward is active, waiting dot visible.
@@ -814,6 +837,36 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [bound], external, coreDirectory })); });
     assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-goals-entry' }).length, 1);
     assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 0);
+    const add = { 'data-testid': 'loop-goal-new-chat-g-managed' };
+    assert.equal(renderer.root.findAllByProps(add).length, 0, 'read-only directory');
+    const created: string[] = [];
+    const writable = { ...coreDirectory, newChat: (id: string) => created.push(id) };
+    const stopped = { ...bound, id: 'paused-thread', loopxInfo: { ...bound.loopxInfo, goalId: 'g-paused' } };
+    const groups = { ...baseProps, selectedId: null, threads: [bound, stopped], coreDirectory: writable };
+    await act(async () => renderer.update(createElement(Sidebar, groups)));
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'loop-goal-new-chat-g-paused' }).length, 0);
+    const button = renderer.root.findByProps(add);
+    assert.equal(button.props['aria-label'], t('sidebar.newInGoal', 'Release checks'));
+    let prevented = false;
+    await act(async () => button.props.onClick({ stopPropagation() { prevented = true; } }));
+    assert.equal(prevented, true);
+    assert.deepEqual(created, ['g-managed']);
+    await act(async () => renderer.update(createElement(Sidebar, { ...groups, hostDown: true })));
+    assert.equal(renderer.root.findAllByProps(add).length, 0);
+
+    const renameId = { 'data-testid': 'loop-goal-rename-g-managed' };
+    assert.equal(renderer.root.findAllByProps(renameId).length, 0);
+    const edits: string[][] = [];
+    const editable = { ...baseProps, selectedId: null, threads: [bound], coreDirectory,
+      onRenameGoal: (id: string, title: string) => edits.push([id, title]) };
+    await act(async () => renderer.update(createElement(Sidebar, editable)));
+    const edit = renderer.root.findByProps(renameId);
+    assert.equal(edit.props['aria-label'], t('loopx.goal.rename'));
+    await act(async () => { edit.props.onClick(); });
+    assert.deepEqual(edits, [['g-managed', 'Release checks']]);
+    assert.deepEqual(opened, []);
+    await act(async () => renderer.update(createElement(Sidebar, { ...editable, hostId: 'other' })));
+    assert.equal(renderer.root.findAllByProps(renameId).length, 0);
 
     // A single remote host uses its own Core Goals entry; status failure stays visible with retry and no fake zero.
     await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], coreDirectory, hostId: 'other' })); });

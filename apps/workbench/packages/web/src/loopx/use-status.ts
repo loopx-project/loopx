@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   fetchLoopxStatus, loopxFailureOf,
   type LoopxStatus, type LoopxStatusFailure,
@@ -25,6 +25,7 @@ export function useLoopxStatus(token: string | undefined, refreshMs = 15000, hos
     { loading: Boolean(token), status: null, failure: null, at: 0 },
   );
   const [nonce, setNonce] = useState(0);
+  const poll = useRef<AbortController | null>(null);
   const deferred = deferInitial && !read.at && !nonce;
   useEffect(() => {
     if (!token) {
@@ -32,22 +33,29 @@ export function useLoopxStatus(token: string | undefined, refreshMs = 15000, hos
       return;
     }
     if (deferred) return;
-    let active = true;
+    const controller = new AbortController();
+    poll.current = controller;
+    const { signal } = controller;
     let timer: ReturnType<typeof setTimeout>;
-    const readOnce = async (signal: AbortSignal) => {
+    const readOnce = async () => {
+      if (signal.aborted) return;
       try {
         const status = await fetchLoopxStatus({ token, hostId, signal });
-        if (active) setRead({ loading: false, status, failure: null, at: Date.now() });
+        if (!signal.aborted) setRead({ loading: false, status, failure: null, at: Date.now() });
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') return;
-        if (active) setRead({ loading: false, status: null, failure: loopxFailureOf(error), at: Date.now() });
+        if (!signal.aborted) setRead({ loading: false, status: null, failure: loopxFailureOf(error), at: Date.now() });
       } finally {
-        if (active) timer = setTimeout(() => void readOnce(signal), refreshMs);
+        if (!signal.aborted) timer = setTimeout(readOnce, refreshMs);
       }
     };
-    const controller = new AbortController();
-    void readOnce(controller.signal);
-    return () => { active = false; clearTimeout(timer); controller.abort(); };
+    void readOnce();
+    return () => { clearTimeout(timer); controller.abort(); poll.current = null; };
   }, [token, refreshMs, hostId, nonce, deferred]);
-  return { ...read, reload: () => setNonce(value => value + 1) };
+  function reload() {
+    // A pre-mutation poll must not publish in the gap before effect cleanup.
+    poll.current?.abort();
+    setNonce(value => value + 1);
+  }
+  return { ...read, reload };
 }

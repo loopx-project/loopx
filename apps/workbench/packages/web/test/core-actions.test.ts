@@ -31,6 +31,7 @@ const {
   parseCoreActionProposal,
   previewCoreAction,
   previewLifecycle,
+  renameGoal,
   regenerateCoreAction,
   rejectCoreAction,
   sanitizeProposalParameters,
@@ -670,7 +671,7 @@ with tempfile.TemporaryDirectory() as td:
             "action_kind": "goal.update",
             "summary": f"Update goal ({key})",
             "context": {"kind": "goal", "goal_id": "goal-operation-fixture"},
-            "normalized_parameters": {"goal_id": "goal-operation-fixture", "title": f"Title {key}"},
+            "normalized_parameters": {"goal_id": "goal-operation-fixture", "status": "active"},
             "idempotency_key": key,
         })
         return p
@@ -912,4 +913,49 @@ with tempfile.TemporaryDirectory() as td:
     await new Promise<void>((r) => child.once('exit', () => r()));
     rmSync(isolatedHome, { recursive: true, force: true });
   }
+});
+
+test('rename validates before transport, retries stale once with a fresh preview and preserves Core failures', async () => {
+  const saved = globalThis.fetch;
+  const calls: string[] = [];
+  const keys = new Set<string>();
+  let failure = 409;
+  const parameters = { goal_id: 'goal-1', title: 'New name' };
+  globalThis.fetch = async (url, init) => {
+    const path = String(url);
+    calls.push(path);
+    assert.equal(init?.method, 'POST');
+    const body = JSON.parse(String(init?.body));
+    const preview = path.endsWith('/preview');
+    if (preview) {
+      assert.equal(body.action_kind, 'goal.update');
+      assert.deepEqual(body.context, { kind: 'goal', goal_id: 'goal-1' });
+      assert.deepEqual(body.normalized_parameters, parameters);
+      assert.ok(body.idempotency_key && body.summary);
+      keys.add(body.idempotency_key);
+    } else if (failure) {
+      const status = failure;
+      failure = 0;
+      return Response.json({ error: 'Core refused', error_code: status === 409 ? 'action_stale' : 'denied' }, { status });
+    }
+    return Response.json({ proposal: rawProposal('goal.update', { normalized_parameters: parameters,
+      status: preview ? 'preview_ready' : 'applied', proposal_id: 'prop-' + keys.size }) });
+  };
+  const save = () => renameGoal('test', 'goal-1', '  New name  ');
+  try {
+    for (const title of ['', '  ', 'a'.repeat(201)]) {
+      await assert.rejects(renameGoal('test', 'goal-1', title), (e: unknown) => e instanceof ActionError && e.status === 400);
+    }
+    assert.equal(calls.length, 0);
+    assert.deepEqual(await save(), { status: 'applied', title: 'New name' });
+    assert.deepEqual(calls, ['preview', 'prop-1/apply', 'preview', 'prop-2/apply'].map(p => '/api/loopx/api/actions/' + p));
+    for (const status of [403, 502]) {
+      failure = status;
+      await assert.rejects(save(), (e: unknown) => e instanceof ActionError && e.status === status && e.message === 'Core refused');
+    }
+    let attempts = 0;
+    globalThis.fetch = async () => { attempts++; return Response.json({ error: 'Conflict' }, { status: 409 }); };
+    await assert.rejects(save(), /Conflict/);
+    assert.equal(attempts, 2);
+  } finally { globalThis.fetch = saved; }
 });

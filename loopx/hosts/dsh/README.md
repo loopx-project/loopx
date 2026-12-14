@@ -27,7 +27,6 @@ The `deepseek-harness` host surface (aliases: `deepseek_harness`,
 
 ```bash
 python -m loopx.hosts.dsh \
-  --cordis /path/to/cordis.yml \
   --model deepseek-flash \
   --provider deepseek-official
 ```
@@ -35,7 +34,7 @@ python -m loopx.hosts.dsh \
 The historical launcher still works and resolves to the same implementation:
 
 ```bash
-python3 scripts/dsh_turn_host_adapter.py --cordis /path/to/cordis.yml
+python3 scripts/dsh_turn_host_adapter.py --model deepseek-flash
 ```
 
 Flags: `--provider`, `--model`, `--max-tokens`, `--workspace`,
@@ -75,11 +74,11 @@ closest LoopX transient bucket, `transport_lost`.
 CLI flags: `--dsh-provider`, `--dsh-model`, `--dsh-reasoning-effort`,
 `--dsh-max-tokens`, `--dsh-home`, `--dsh-cordis`, `--dsh-runtime-bin`, and
 `--dsh-runner`.
-Against the current SDK config surface the home maps to `dsh_home`, the runtime
-binary maps to `dsh_bin`, and a cordis file rides as one `patches` entry.
+Ordinary OAR launches select the DSH executable from PATH or the supplied
+runtime path. Custom Cordis patches require a native operation module.
 Home precedence is explicit CLI value, then `DSH_HOME`, then
 `<workspace>/.local/.dsh-sessions`; LoopX creates the selected local directory
-before SDK launch. Session persistence belongs to the selected dsh composition.
+before native launch. Session persistence belongs to the selected dsh composition.
 The generic-cli subprocess preserves its legacy contract: an exception-free
 terminal SDK error produces a typed `wait` result, while the in-process host
 turns the same outcome into a retry-aware host failure. Hermetic verification:
@@ -163,11 +162,8 @@ SDK 以 `finish_reason=max-tokens` 结束时，内置 host 会产生不可自动
 
 ## Requirements
 
-- Optional dependency group `loopx[deepseek-harness]`, currently pinned to the
-  validated `deepseek-harness-sdk==0.1.5rc1` API, or a compatible runner via
-  `--dsh-runner`.
-- A dsh `cordis.yml` plus any `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL`
-  settings for the real runtime.
+- A compatible `dsh` executable for OAR, or a test runner via `--dsh-runner`.
+- Operator credentials and the optional provider endpoint.
 - Provider, model and reasoning effort come from the managed execution profile
   (`loopx/control_plane/turn_driver/execution_profile.py`): product defaults
   `deepseek-official` / `deepseek-flash` / `high`, overridden by
@@ -188,17 +184,17 @@ its own work. A valid final response with no typed JSON candidate becomes a
 conservative `wait`; an invalid runner/result shape is a typed
 `contract_rejected` host failure. Neither path may spend quota.
 
-The built-in host records and restores a session through the existing Host
-Session store when the installed SDK and bundled runtime versions match and
-the SDK exposes session restore. It checks the original identity and profile
-before sending input. The ordinary and
-operation-tool bindings occupy separate records for the same Todo. See the
+The built-in host records a confirmed native ID in the Host Session store.
+It verifies the original identity and OAR launch profile before resuming.
+A legacy SDK profile cannot establish ownership of an OAR session.
+Ordinary and operation-tool bindings occupy separate records for the same Todo.
+See the
 [connector guide](../../../docs/integrations/deepseek-harness-connector.md#run-one-governed-turn-in-process---host-dsh)
 for the supported route and failure behavior.
 
 See `docs/integrations/deepseek-harness-connector.md` for the full connector
 walkthrough, `tests/test_dsh_goal_mode.py` for the adapter contract, and
-`examples/loopx-turn-dsh-e2e-smoke.py` for the hermetic end-to-end smoke. With the optional
-SDK installed, run `examples/loopx-turn-dsh-real-e2e-smoke.py` once with
-`--host generic-cli` and once with `--host dsh`; both paths clear ambient DSH
-home variables and prove the explicit SDK-home wiring.
+`examples/loopx-turn-dsh-e2e-smoke.py` for the hermetic end-to-end smoke. With `dsh` on
+PATH, run `examples/loopx-turn-dsh-real-e2e-smoke.py` once with
+`--host generic-cli` and once with `--host dsh`. Both routes use a local
+provider, an explicit DSH home and independent validation.
