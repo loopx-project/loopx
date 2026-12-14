@@ -10,6 +10,7 @@ from ..control_plane.goals.activation_service import (
     set_goal_activation_state,
 )
 from ..file_lock import lock_timeout_error_fields
+from .goal_actions import validate_goal_operator_cli_inputs
 
 
 PrintPayload = Callable[
@@ -61,12 +62,20 @@ def handle_goal_lifecycle_command(
     print_payload: PrintPayload,
 ) -> int:
     try:
+        goal_id, runtime_root_override = validate_goal_operator_cli_inputs(
+            args, registry_path=registry_path
+        )
+        if (
+            args.expected_state_fingerprint is not None
+            and not str(args.expected_state_fingerprint).strip()
+        ):
+            raise ValueError("--expected-state-fingerprint must not be empty")
         payload = set_goal_activation_state(
             registry_path=registry_path,
-            goal_id=args.goal_id,
+            goal_id=goal_id,
             state="stopped" if args.operation == "stop" else "active",
             reason=args.reason,
-            runtime_root_override=args.runtime_root,
+            runtime_root_override=runtime_root_override,
             expected_state_fingerprint=args.expected_state_fingerprint,
             actor_kind=args.actor_kind,
             execute=bool(args.execute),
