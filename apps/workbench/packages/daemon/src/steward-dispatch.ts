@@ -580,6 +580,9 @@ export class StewardDispatchService {
       loopx: deps.loopx,
       getTask: (taskId) => this.getTask(taskId),
       latestTaskForThread: (threadId) => this.latestTaskForThread(threadId),
+      hasDeferral: (id, turnId) => Boolean(deps.store.db.prepare(
+        'SELECT 1 FROM steward_tasks WHERE id = ? AND deferred_wake_turn_id = ? AND last_turn_id = ?',
+      ).get(id, turnId, turnId)),
       takeDeferral: (id, turnId) => Boolean(deps.store.db.prepare(
         'UPDATE steward_tasks SET deferred_wake_turn_id = NULL WHERE id = ? AND deferred_wake_turn_id = ? AND last_turn_id = ?',
       ).run(id, turnId, turnId).changes),
@@ -630,7 +633,13 @@ export class StewardDispatchService {
       if (task.promotedGoalId || task.supervisionFenced || this.latestTaskForThread(task.threadId)?.id !== id) continue;
       policy.queueRecovery(task);
       if (!policy.hasPendingRecovery(task)) {
-        this.notifyMainWake(task.id, { reason: task.status, turnId: task.lastTurnId });
+        const review = policy.currentTaskEvidence(task)?.review;
+        this.notifyMainWake(task.id, {
+          reason: task.status,
+          turnId: task.lastTurnId,
+          ...(task.status === 'idle' && review?.reviewStatus === 'pending_verification'
+            ? { reviewSummary: review.lastSummary } : {}),
+        });
       }
     }
   }

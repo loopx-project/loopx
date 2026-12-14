@@ -2688,7 +2688,7 @@ test('a rejected interrupt cannot erase a successful worker result', async () =>
 });
 
 test('only an explicitly deferred result can wake the parent across the boot cutoff', async () => {
-  for (const mode of ['review', 'disabled', 'expired', 'quiet'] as const) {
+  for (const mode of ['review', 'disabled', 'expired', 'quiet', 'queued', 'withdrawn', 'debounce'] as const) {
     const dir = mkdtempSync(join(tmpdir(), 'steward-deferred-'));
     const boot = () => createWakeHarness({
       dir, wakeEnabled: true, wakeDebounceMs: 0, supervisionEnabled: mode !== 'disabled',
@@ -2696,7 +2696,9 @@ test('only an explicitly deferred result can wake the parent across the boot cut
       ...(mode === 'expired' ? { maxWakeStaleAgeMs: 1, wakeNow: () => Date.now() + 5_000 } : {}),
     });
     try {
-      const first = await createWakeHarness({ dir, wakeEnabled: mode !== 'quiet', wakeDebounceMs: 0 });
+      const queued = mode === 'queued' || mode === 'withdrawn';
+      const reviewed = queued || mode === 'debounce';
+      const first = await createWakeHarness({ dir, wakeEnabled: mode !== 'quiet', wakeDebounceMs: mode === 'debounce' ? 30_000 : 0 });
       const main = await first.bindMainThread('goal_deferred');
       const route = { channel: 'main_conversation' as const, goalId: 'goal_deferred', parentThreadId: main.id, originId: main.id };
       first.ledger.supervision.setLoopAutoSupervision({ ...route, enabled: true });
@@ -2713,7 +2715,20 @@ test('only an explicitly deferred result can wake the parent across the boot cut
       const turn = first.ledger.dispatch.getTask(task.id)!.lastTurnId;
       assert.ok(turn);
       assert.equal(first.turnStartsFor(main.id).length, 0);
+      if (queued) {
+        first.mainAdapter.enqueue(() => new Promise(() => {}));
+        await first.manager.startTurn(main.id, { text: 'In progress', fromUser: true });
+      }
+      if (reviewed) {
+        assert.equal((await first.ledger.supervision.tick(first.now())).reviewsRun, 1);
+        if (queued) {
+          await waitFor(() => first.manager.threadView(main.id).queued.length === 1);
+          if (mode === 'withdrawn') first.manager.removeQueued(main.id, first.manager.threadView(main.id).queued[0]!.id);
+        }
+      }
+      const earlyFingerprint = first.ledger.dispatch.getTask(task.id)?.mainWakeFingerprint;
       await first.close(false);
+      assert.equal(earlyFingerprint, undefined, 'a waiting message has no parent Turn yet');
 
       for (let restart = 0; restart < 2; restart++) {
         const h = await boot();
@@ -2721,11 +2736,16 @@ test('only an explicitly deferred result can wake the parent across the boot cut
           h.loopx.bindings.set(main.id, first.loopx.bindings.get(main.id)!);
           const tick = await h.ledger.supervision.tick(h.now());
           assert.equal(tick.retriesTriggered, 0);
-          assert.equal(tick.reviewsRun, restart || mode === 'disabled' ? 0 : 1);
-          const expected = mode === 'review' || mode === 'disabled' ? 1 : 0;
-          if (expected) await waitFor(() => h.turnStartsFor(main.id).length === 1);
+          assert.equal(tick.reviewsRun, restart || reviewed || mode === 'disabled' ? 0 : 1);
+          const reports = () => h.turnStartsFor(main.id).filter(ev => ev.data.childTaskReport);
+          const expected = ['review', 'disabled', 'queued', 'debounce'].includes(mode) ? 1 : 0;
+          if (expected) await waitFor(() => reports().length === 1);
           await sleep(60);
-          assert.equal(h.turnStartsFor(main.id).length, expected, mode);
+          assert.equal(reports().length, expected, mode);
+          if (expected && mode !== 'disabled') {
+            assert.match(String(reports()[0]!.data.text), /Worker 自述/);
+            assert.equal(h.ledger.supervision.listTaskReviews(task.id).length, 1);
+          }
           const live = h.ledger.dispatch.getTask(task.id)!;
           assert.equal(live.lastTurnId, turn);
           if (expected) assert.equal(live.mainWakeFingerprint, mode === 'disabled' ? `failed:${turn}` : `idle:${turn}`);

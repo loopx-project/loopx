@@ -103,6 +103,9 @@ export function resolveMainWakeReplanGuidance(signal: MainWakeSignal): {
 
 export interface SupervisionWakePolicy {
   onTaskDispatched(task: StewardTaskRecord): void;
+  currentTaskEvidence(task: StewardTaskRecord): {
+    review: { reviewStatus: string; lastSummary: string | null } | null;
+  } | null;
   queueRecovery(task: StewardTaskRecord): void;
   hasPendingRecovery(task: StewardTaskRecord): boolean;
   hasActiveNoProgressAlert?(threadId: string, turnId: string | null): boolean;
@@ -126,6 +129,7 @@ export interface MainConversationWakeDeps {
   loopx?: LoopxService;
   getTask: (taskId: string) => StewardTaskRecord | null;
   latestTaskForThread: (threadId: string) => StewardTaskRecord | null;
+  hasDeferral: (taskId: string, turnId: string) => boolean;
   takeDeferral: (taskId: string, turnId: string) => boolean;
   markDelivered: (taskId: string, fingerprint: string, wokenAt: string) => void;
   debounceMs?: number;
@@ -467,12 +471,11 @@ export class MainConversationWakeRelay {
     signal: MainWakeSignal,
     opts: { delayMs?: number; retries?: number; transitionAtIso?: string | null } = {},
   ): boolean {
-    // Consume only the recorded task/Turn handoff. A later crash during delivery is
-    // an unknown send outcome, never permission to replay the parent Turn.
+    // Keep the deferral while debouncing or waiting behind a busy parent.
     const turnId = signal.turnId;
     const deferred = this.enabled && !this.disposed && turnId && turnId === task.lastTurnId &&
       (task.status === 'idle' || task.status === 'failed' || task.status === 'completed') &&
-      this.deps.takeDeferral(task.id, turnId);
+      this.deps.hasDeferral(task.id, turnId);
     return this.enqueue(task, signal, { ...opts, deferredTurnId: deferred ? turnId : undefined });
   }
 
@@ -747,22 +750,41 @@ export class MainConversationWakeRelay {
       this.inflightFingerprints.set(item.task.id, item.fingerprint);
     }
 
+    const deferred = [...retryMap.values()].filter(
+      (entry): entry is PendingWakeEntry & { deferredTurnId: string } => !!entry.deferredTurnId,
+    );
+    const beforeStart = () => {
+      const parent = this.deps.store.getThread(parentThreadId);
+      if (!parent || parent.archivedAt || parent.doneAt ||
+        validItems.some(item => !this.recheckEntry(parentThreadId, parentGoalId, retryMap.get(item.task.id)!, false))) {
+        throw new HttpError(409, 'steward_wake_retired');
+      }
+      // ThreadManager runs this inside the same SQLite transaction as turn.started.
+      // A queued draft has not started and cannot acknowledge the child yet.
+      for (const item of deferred) {
+        if (!this.deps.takeDeferral(item.taskId, item.deferredTurnId)) {
+          throw new HttpError(409, 'steward_wake_retired');
+        }
+        this.deps.markDelivered(item.taskId, item.fingerprint, new Date().toISOString());
+      }
+    };
+    const onDiscard = () => {
+      for (const item of deferred) {
+        this.deps.takeDeferral(item.taskId, item.deferredTurnId);
+      }
+    };
+
     try {
       await this.deps.manager.startTurn(parentThreadId, {
         text,
         displayText,
         childTaskReport,
         queue: true,
-      }, undefined, false, undefined, () => {
-        const parent = this.deps.store.getThread(parentThreadId);
-        if (!parent || parent.archivedAt || parent.doneAt ||
-          validItems.some(item => !this.recheckEntry(parentThreadId, parentGoalId, retryMap.get(item.task.id)!, false))) {
-          throw new HttpError(409, 'steward_wake_retired');
-        }
-      });
+      }, undefined, false, undefined, deferred.length ? { beforeStart, onDiscard } : beforeStart);
       if (!this.disposed) {
         const wokenAt = new Date().toISOString();
         for (const item of validItems) {
+          if (retryMap.get(item.task.id)?.deferredTurnId) continue;
           try {
             this.deps.markDelivered(item.task.id, item.fingerprint, wokenAt);
           } catch (persistErr) {
