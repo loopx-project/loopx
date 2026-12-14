@@ -821,6 +821,20 @@ same lease, a retry is unsupported. These extra probes do not change the
 frozen scores. The legacy Recall judgment also included an explanation in
 the enum field, so it cannot count as an exact adoption decision.
 
+**Which checks required a new retry decision?** In the second round, eight
+of the 48 checks repeated visible examples, counting both arms. These
+included every positive case. The other 40 all expected a hold. A lookup
+that returned the visible answer for an exact typed JSON match and held
+otherwise passed all 48. Always holding passed 44.
+
+We then changed both lease IDs on each eligible record to a new matching
+pair and changed only the active ID to create a mismatch. All four saved
+readers retried the match and held the mismatch. The lookup missed all
+four retries. This retrospective check distinguishes the readers from
+the lookup. Both arms passed, so it gives no evidence of a Recall advantage.
+Future comparisons should reserve unseen matches and mismatches before
+execution and score them separately from visible examples.
+
 ### C1 cold full-context comparison on the native Host
 
 On 2026-12-01, the original quota packet and current Complete Turn ran the same
