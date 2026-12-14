@@ -54,6 +54,66 @@ def _iter_enabled_inbox_bindings(
     return bindings
 
 
+def inspect_goal_lark_inbox_binding_drifts(
+    *,
+    registry_path: Path,
+    goal_id: str,
+    agent_ids: list[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Return public-safe drifted/unavailable Lark inbox binding findings for one active Goal."""
+    if not registry_path.is_file():
+        return []
+    try:
+        doc = json.loads(registry_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    goals = doc.get("goals")
+    if not isinstance(goals, list):
+        return []
+    allowed_agents = (
+        {str(item).strip() for item in agent_ids if str(item).strip()}
+        if agent_ids is not None
+        else None
+    )
+    drifted: list[dict[str, Any]] = []
+    for goal in goals:
+        if not isinstance(goal, Mapping):
+            continue
+        if str(goal.get("id") or "").strip() != goal_id:
+            continue
+        if str(goal.get("status") or "active").strip().lower() != "active":
+            continue
+        repo_raw = str(goal.get("repo") or "").strip()
+        if not repo_raw:
+            continue
+        project = Path(repo_raw).expanduser()
+        if not project.is_absolute():
+            project = (registry_path.resolve().parent.parent / project).resolve()
+        for agent_id, cfg in _iter_enabled_inbox_bindings(goal):
+            if allowed_agents is not None and agent_id is not None and agent_id not in allowed_agents:
+                continue
+            config_path = str(cfg.get("config_path") or "").strip()
+            if not config_path:
+                continue
+            status = operator_inbox_binding(
+                project=project,
+                config_path=config_path,
+                expected_digest=cfg.get("config_digest"),
+            )
+            if status["attention_required"] is True:
+                target = f"{goal_id}/{agent_id}" if agent_id else goal_id
+                drifted.append(
+                    {
+                        "target": target,
+                        "goal_id": goal_id,
+                        "agent_id": agent_id,
+                        "status": str(status["status"]),
+                        "blocker": "agent_lark_inbox_config_binding_drift",
+                    }
+                )
+    return drifted
+
+
 def build_lark_inbox_binding_doctor_check(
     *,
     registry_path: Path,

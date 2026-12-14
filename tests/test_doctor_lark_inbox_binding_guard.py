@@ -108,3 +108,91 @@ def test_doctor_detects_drifted_and_unavailable_lark_inbox_bindings_without_auto
     m_checks = [c for c in missing_payload["checks"] if c.get("id") == "lark_inbox_binding_integrity"]
     assert len(m_checks) == 1 and m_checks[0]["ok"] is False
     assert "goal-inbox-guard (unavailable)" in str(m_checks[0]["detail"])
+
+
+def test_continuation_status_and_supervisor_drift_inspection_surface_inbox_binding_drift(
+    tmp_path: Path,
+) -> None:
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from loopx.control_plane.agents.lark_inbox_binding_doctor import (
+        inspect_goal_lark_inbox_binding_drifts,
+    )
+
+    project = tmp_path / "proj"
+    cfg_rel = ".loopx/config/collector.json"
+    cfg_path = project / cfg_rel
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps({"enabled": True, "routes": []}), encoding="utf-8")
+    old_digest = local_private_config_digest(project=project, config_path=cfg_rel)
+    reg = _write_registry(
+        tmp_path, project=project, config_rel=cfg_rel, digest=old_digest, agent_id="worker-1"
+    )
+
+    # Before drift: zero findings.
+    assert inspect_goal_lark_inbox_binding_drifts(
+        registry_path=reg, goal_id="goal-inbox-guard", agent_ids=["worker-1"]
+    ) == []
+
+    # After config edit: supervisor drift helper reports exact target/status/blocker without leaking digest.
+    cfg_path.write_text(json.dumps({"enabled": True, "routes": [{"route_key": "r1"}]}), encoding="utf-8")
+    drifts = inspect_goal_lark_inbox_binding_drifts(
+        registry_path=reg, goal_id="goal-inbox-guard", agent_ids=["worker-1"]
+    )
+    assert drifts == [
+        {
+            "target": "goal-inbox-guard/worker-1",
+            "goal_id": "goal-inbox-guard",
+            "agent_id": "worker-1",
+            "status": "drifted",
+            "blocker": "agent_lark_inbox_config_binding_drift",
+        }
+    ]
+    # Unrelated supervised agent filter excludes worker-1 cleanly.
+    assert inspect_goal_lark_inbox_binding_drifts(
+        registry_path=reg, goal_id="goal-inbox-guard", agent_ids=["worker-other"]
+    ) == []
+
+    # continuation_status exposes inbox_binding_drifted=True when guard carries binding drift.
+    class _StubController:
+        def __init__(self) -> None:
+            self._managed_continuation_checks: dict[str, dict[str, object]] = {}
+
+    ctrl = _StubController()
+    drifted_guard = {
+        "goal_boundary": {
+            "capabilities": {
+                "lark_event_inbox": {
+                    "binding": {"status": "drifted", "attention_required": True},
+                    "urgency": {
+                        "projection_status": "unavailable",
+                        "blocker": "agent_lark_inbox_config_binding_drift",
+                    },
+                }
+            }
+        }
+    }
+    facts = continuation._inbox_binding_drift_facts(drifted_guard)
+    assert facts == {
+        "inbox_binding_drifted": True,
+        "inbox_binding_status": "drifted",
+        "inbox_binding_blocker": "agent_lark_inbox_config_binding_drift",
+    }
+    continuation.record_check(ctrl, "sess-1", "eligible", action="normal_run", **facts)
+    status = continuation.continuation_status(ctrl, {"session_id": "sess-1"})
+    assert status["state"] == "eligible"
+    assert status["inbox_binding_drifted"] is True
+    assert status["inbox_binding_status"] == "drifted"
+    assert status["inbox_binding_blocker"] == "agent_lark_inbox_config_binding_drift"
+
+    # Clean guard produces zero drift flags.
+    clean_guard = {
+        "goal_boundary": {
+            "capabilities": {
+                "lark_event_inbox": {
+                    "binding": {"status": "verified", "attention_required": False},
+                    "urgency": {"reply_due": False},
+                }
+            }
+        }
+    }
+    assert continuation._inbox_binding_drift_facts(clean_guard) == {}

@@ -676,6 +676,24 @@ def record_check(controller: Any, session_id: str, state: str, **facts: Any) -> 
     cache[session_id] = {"state": state, "checked_at_ms": time.time_ns() // 1_000_000, **facts}
 
 
+def _inbox_binding_drift_facts(guard: Mapping[str, Any]) -> dict[str, Any]:
+    boundary = guard.get("goal_boundary")
+    caps = boundary.get("capabilities") if isinstance(boundary, Mapping) else None
+    inbox = caps.get("lark_event_inbox") if isinstance(caps, Mapping) else None
+    if not isinstance(inbox, Mapping):
+        return {}
+    binding = inbox.get("binding") if isinstance(inbox.get("binding"), Mapping) else {}
+    urgency = inbox.get("urgency") if isinstance(inbox.get("urgency"), Mapping) else {}
+    blocker = str(urgency.get("blocker") or "").strip()
+    if binding.get("attention_required") is True or blocker == "agent_lark_inbox_config_binding_drift":
+        return {
+            "inbox_binding_drifted": True,
+            "inbox_binding_status": str(binding.get("status") or "drifted"),
+            "inbox_binding_blocker": blocker or "agent_lark_inbox_config_binding_drift",
+        }
+    return {}
+
+
 def record_deferred_check(controller: Any, session_id: str) -> None:
     """A staggered check doesn't supersede a known future schedule."""
     previous = _observations(controller).get(session_id, {})
@@ -743,9 +761,16 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
                 workspace=Path(path) if path else None, turn_host=turn_host,
             )
         action = guard.get("effective_action")
+        drift_facts = _inbox_binding_drift_facts(guard)
         eligibility = (guard.get("automation_cadence_readback") or {}).get("eligibility") or {}
         if eligibility.get("eligible_now") is False:
-            record_check(controller, sid, "scheduled", next_eligible_at_ms=eligibility.get("next_eligible_at_ms"))
+            record_check(
+                controller,
+                sid,
+                "scheduled",
+                next_eligible_at_ms=eligibility.get("next_eligible_at_ms"),
+                **drift_facts,
+            )
             return actor, guard
         repair: Mapping[str, Any] | None = None
         if guard.get("should_run") is True:
@@ -765,7 +790,8 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
         supported = action in (EffectiveAction.NORMAL_RUN.value, EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value,
                                EffectiveAction.LARK_INBOX_REPLY_DUE.value)
         record_check(controller, sid, "eligible" if guard.get("should_run") is True and supported
-                     else "blocked" if guard.get("should_run") is True else "waiting", action=known)
+                     else "blocked" if guard.get("should_run") is True else "waiting", action=known,
+                     **drift_facts)
         return actor, guard
     raise ValueError("workspace admission did not converge")
 
