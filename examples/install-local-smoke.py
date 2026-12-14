@@ -335,6 +335,8 @@ def main() -> int:
             "OPENCODE_CONFIG_DIR": str(home / ".config" / "opencode"),
             "LOOPX_BIN_DIR": str(bin_dir),
             "LOOPX_SHELL_PROFILE": str(profile),
+            # A custom temporary HOME can trigger automatic macOS app installation.
+            "LOOPX_INSTALL_DESKTOP_APP": "0",
             "LOOPX_INSTALL_SKILL": "1",
             "LOOPX_PROMOTE_DEFAULT": "1",
             "LOOPX_PYTHON": sys.executable,
