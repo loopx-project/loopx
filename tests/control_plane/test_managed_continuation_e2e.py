@@ -508,20 +508,26 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             result = done["response"]["native_loopx"]
             assert result["status"] == "committed" and result["receipt"]["lineage"]["todo_id"] == selected
             if mode == "selection-gap" and step == 1:
-                # Startup cleanup can compact the old selection after its
-                # replacement and a subsequent automatic slot both settled.
+                from loopx.capabilities.native_chat.managed_goal_continuation import continuation_status
+                from loopx.chat import event_cache
+
+                # Preserve the original phase in new histories. Reproduce the
+                # old startup cleanup only after a later slot actually settled.
                 store = controller.store
-                assert store.compact_completed_events(older_than_hours=0) > 0
+                store.compact_completed_events(older_than_hours=0)
+                history = store.events_after(sid, first["turn_id"], None)
+                assert [e["sequence"] for e in history] == [1, 2, 3, 4, 5]
+                with monkeypatch.context() as legacy:
+                    legacy.setattr(event_cache, "_preserve_native_preparation", lambda _: False)
+                    assert store.compact_completed_events(older_than_hours=0) == 1
                 history = store.events_after(sid, first["turn_id"], None)
                 assert [(e["kind"], e["sequence"]) for e in history] == [
                     ("turn.queued", 1), ("manager.context", 3), ("native_loopx.result", 4), ("turn.completed", 5),
                 ]
                 # A changed stream cannot authorize another attempt or hide
                 # the broken evidence behind an unrelated wait.
-                from loopx.capabilities.native_chat.managed_goal_continuation import continuation_status
-
                 with monkeypatch.context() as stale:
-                    stale.setattr(store, "event_compaction_matches", lambda *_: False)
+                    stale.setattr(store, "recovery_events", lambda *a, **kw: [])
                     controller._steward_monitor_next_check.clear()
                     assert not pump_managed_session_monitors(controller)
                     assert continuation_status(controller, store.load_session(sid))["state"] == "admission_failed"
