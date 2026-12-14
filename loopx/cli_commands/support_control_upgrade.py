@@ -759,6 +759,20 @@ def _query_workbench_status(
     return parsed
 
 
+def _is_unpinned_bundled_transition(
+    workbench: dict[str, Any],
+    launch_record: dict[str, Any],
+    *,
+    running_app_dir: Path,
+    release_root_resolved: Path,
+) -> bool:
+    return (
+        workbench.get("status") == "bundled"
+        and launch_record.get("appDirPinned") is not True
+        and _path_is_within(running_app_dir, release_root_resolved.parent)
+    )
+
+
 def _workbench_restart_eligibility(
     status: dict[str, Any],
     workbench: dict[str, Any],
@@ -777,12 +791,12 @@ def _workbench_restart_eligibility(
 
     state_dir = status.get("state_dir") if isinstance(status.get("state_dir"), str) else None
     launch_record = _read_workbench_launch_record(state_dir)
-    app_dir_pinned = launch_record.get("appDirPinned") is True
     same_app_dir = running_app_dir == upgraded_app_dir
-    unpinned_bundled_transition = (
-        workbench.get("status") == "bundled"
-        and not app_dir_pinned
-        and _path_is_within(running_app_dir, release_root_resolved.parent)
+    unpinned_bundled_transition = _is_unpinned_bundled_transition(
+        workbench,
+        launch_record,
+        running_app_dir=running_app_dir,
+        release_root_resolved=release_root_resolved,
     )
     if not (same_app_dir or unpinned_bundled_transition):
         return "skipped_different_app_dir", state_dir
@@ -929,6 +943,20 @@ def _verify_workbench_restart_adoption(
             "reason": "Workbench app_dir could not be resolved after start",
         }
     if running_app_dir != upgraded_app_dir:
+        if _is_unpinned_bundled_transition(
+            workbench,
+            launch_record,
+            running_app_dir=running_app_dir,
+            release_root_resolved=release_root_resolved,
+        ):
+            return {
+                **workbench,
+                "ok": False,
+                "status": "refresh_required",
+                "daemon_restart": "stale_runtime_reused",
+                "restart_required": True,
+                "reason": "Workbench start reused an existing unpinned daemon running an older bundled release",
+            }
         # Another launcher started an independent or pinned checkout in the
         # stop->start window; follow skip semantics without stopping it.
         return {**workbench, "daemon_restart": "skipped_different_app_dir"}

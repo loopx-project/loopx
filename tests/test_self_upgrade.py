@@ -2339,6 +2339,8 @@ def test_finish_upgrade_real_unix_socket_outer_stop_timeout_does_not_report_comp
     "scenario,expected_ok,expected_restart,expected_status",
     [
         ("stale_source_root", False, "stale_runtime_reused", "refresh_required"),
+        ("unpinned_old_bundled_release", False, "stale_runtime_reused", "refresh_required"),
+        ("pinned_old_bundled_release", True, "skipped_different_app_dir", "bundled"),
         ("independent_pinned_dir", True, "skipped_different_app_dir", "updated"),
         ("upgraded_new_release", True, "restarted", "updated"),
     ],
@@ -2368,14 +2370,21 @@ def test_finish_upgrade_stop_to_start_concurrent_launch_verifies_adoption(
     wrapper.chmod(0o755)
     wb_dir = tmp_path / "wb-home/apps/workbench"
     dev_b_dir = tmp_path / "dev-b/apps/workbench"
+    old_bundled_dir = old_release / "apps/workbench"
+    new_bundled_dir = new_release / "apps/workbench"
     _make_built_workbench(wb_dir)
     _make_built_workbench(dev_b_dir)
+    _make_built_workbench(old_bundled_dir)
+    _make_built_workbench(new_bundled_dir)
+
+    bundled_scenario = scenario in {"unpinned_old_bundled_release", "pinned_old_bundled_release"}
+    initial_app_dir = old_bundled_dir if bundled_scenario else wb_dir
 
     with tempfile.TemporaryDirectory(prefix="wb-race-", dir="/tmp") as raw_state:
         state_dir = Path(raw_state)
         socket_path = state_dir / "lifecycle.sock"
         (state_dir / "launch.json").write_text(
-            json.dumps({"appDir": str(wb_dir), "appDirPinned": False, "sourceRoot": str(old_release)}),
+            json.dumps({"appDir": str(initial_app_dir), "appDirPinned": False, "sourceRoot": str(old_release)}),
             encoding="utf-8",
         )
         stop_a, stops_a = _start_unix_workbench_listener(
@@ -2388,7 +2397,7 @@ def test_finish_upgrade_stop_to_start_concurrent_launch_verifies_adoption(
                 "pid": os.getpid(),
                 "parent_pid": 0,
                 "url": "http://127.0.0.1:8796",
-                "app_dir": str(wb_dir),
+                "app_dir": str(initial_app_dir),
                 "state_dir": str(state_dir),
                 "running_threads": 0,
             },
@@ -2401,6 +2410,10 @@ def test_finish_upgrade_stop_to_start_concurrent_launch_verifies_adoption(
             if len(cmd) >= 5 and cmd[4] == "start" and not stop_b_holder:
                 if scenario == "stale_source_root":
                     b_app, b_pinned, b_source = wb_dir, False, old_release
+                elif scenario == "unpinned_old_bundled_release":
+                    b_app, b_pinned, b_source = old_bundled_dir, False, old_release
+                elif scenario == "pinned_old_bundled_release":
+                    b_app, b_pinned, b_source = old_bundled_dir, True, old_release
                 elif scenario == "independent_pinned_dir":
                     b_app, b_pinned, b_source = dev_b_dir, True, dev_b_dir
                 else:
@@ -2431,16 +2444,26 @@ def test_finish_upgrade_stop_to_start_concurrent_launch_verifies_adoption(
         monkeypatch.setattr(upgrade_mod.subprocess, "run", run_with_post_stop_switch)
         monkeypatch.setenv("LOOPX_RELEASES_DIR", str(releases_dir))
         monkeypatch.setenv("WORKBENCH_STATE_DIR", str(state_dir))
-        monkeypatch.setattr(
-            upgrade_mod,
-            "_sync_workbench_for_upgrade",
-            lambda *_args, **_kwargs: {
+        sync_payload = (
+            {
+                "ok": True,
+                "status": "bundled",
+                "workbench_dir": str(new_bundled_dir),
+                "changes_applied": False,
+            }
+            if bundled_scenario
+            else {
                 "ok": True,
                 "status": "updated",
                 "revision": "a" * 40,
                 "workbench_dir": str(wb_dir),
                 "changes_applied": True,
-            },
+            }
+        )
+        monkeypatch.setattr(
+            upgrade_mod,
+            "_sync_workbench_for_upgrade",
+            lambda *_args, **_kwargs: dict(sync_payload),
         )
         monkeypatch.setattr(
             upgrade_mod,
@@ -2470,9 +2493,10 @@ def test_finish_upgrade_stop_to_start_concurrent_launch_verifies_adoption(
             assert result["upgrade_complete"] is expected_ok
             assert result["workbench_upgrade"]["daemon_restart"] == expected_restart
             assert result["workbench_upgrade"]["status"] == expected_status
-            if scenario == "stale_source_root":
+            if expected_status == "refresh_required":
                 assert result["workbench_upgrade"]["restart_required"] is True
                 assert "older runtime" in result["recommended_action"]
+                assert "loopx workbench stop && loopx workbench start" in result["recommended_action"]
                 md = render_upgrade_markdown(result)
                 assert "older runtime" in md
         finally:
