@@ -526,6 +526,16 @@ parsing、global options、输出、错误与 exit code 合格；不兼容版本
 
 ## 9. 验证与验收
 
+**R1 原生中断恢复。** 在 `01051e4013` 独立安装的 Core 2.4.3 上，SQLite 硬租约
+Todo 的内置 Codex 执行超时，尚未写入产物或消耗额度槽。新进程按原 Turn key 重试，
+恢复同一原生 Session，由独立命令验证产物，回读 Todo 为 done。两次宿主尝试共结算
+一个 LoopX 额度槽，重放没有重复副作用。该结论不涵盖提供商计费、任意进程崩溃或全部 R1。
+复验时将 `LOOPX_CORE_TEST_PYTHON` 指向独立 Core 环境，指定已登录的 Codex 配置目录
+`LOOPX_LIVE_CODEX_HOME`，显式设置
+`LOOPX_LIVE_CODEX_RECOVERY=1` 并运行
+`tests/test_core_distribution.py::test_installed_core_live_codex_recovery`。
+该用例需要 POSIX、已认证的 Codex 和临时工作区写权限，会消耗真实模型用量。
+
 | 主张 | 测试或证据 | 要求结果 | 边界 / 排除 |
 | --- | --- | --- | --- |
 | 顶层模块数量不增长 | `tests/architecture/test_top_level_module_budget.py` | `len(loopx/*.py) > max_top_level_modules` 时失败 | 不评判模块质量 |
