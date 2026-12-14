@@ -278,16 +278,17 @@ Complete Turn 来源。已保存的执行尝试和受支持的回滚继续使用
 
 #### 5.7.1 Workbench 的职责迁移与代码退役
 
-以 [Workbench 的督办服务](../../../apps/workbench/packages/daemon/src/steward-supervision.ts)
-为例，先收敛授权和通知判断，再迁移巡检。**管家决定是否跟进委派，Workbench 负责
-读取会话事实、校验授权和执行宿主操作。** 下面按调用方列出拟议改动。
+[#10982](https://github.com/loopx-project/loopx/pull/10982) 合入后，普通会话的恢复由
+[Workbench 督办服务](../../../apps/workbench/packages/daemon/src/steward-supervision.ts)处理。
+**管家判断是否需要跟进委派，Workbench 核对宿主授权并执行操作。** 下表按
+`fe0431720c` 核对调用方。
 
-| 现有路径 | 收敛后的职责与删除条件 |
+| 已落地的职责 | 仍需保留或验证的边界 |
 | --- | --- |
-| [Web 端](../../../apps/workbench/packages/web/src/loopx/supervision.ts)的 `executeLoopSupervision` 和 `useLoopMatterState` 都能逐项授权。后台在派发时调用 `autoGrantLoopTaskIfEligible`，还会定期调用 `reconcileStandingLoopSupervision` 补授权。 | 先让后台用同一条规则处理范围启停、新任务派发和重启补查。保留逐任务授权作为操作边界，显式撤销优先。范围接口能回读已授权、已撤销和跳过原因后，删除 Web 端的批量授权与撤销循环、`selectTasksForStandingSupervision` 自动补授及本地补授尝试记录。前端只提交用户选择并呈现回执。 |
-| [派发](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts)和[主会话唤醒](../../../apps/workbench/packages/daemon/src/steward-main-wake.ts)用 `willAutoRetryFailedTask`、`willAutoReviewIdleTask` 预测是否暂缓通知，`tick` 再判断是否执行。 | 让普通会话的重试和评审路径在安排动作时记录对应任务和 Turn 的处理状态。派发与唤醒共读该状态，移除对未来动作的预测。保留发送前的新旧 Turn 核对和执行前的授权复核。若动作被撤销、耗尽或中断，重新检查是否仍欠原对话一次通知。 |
-| `tick` 扫描线程，`emitPeriodicLoopPatrolSummaries` 按父会话重算阻塞、待验收和摘要指纹。 | 将 `inspectTurn`、`detectNoProgressLoop`、`parseWorkerCloseout` 的结果按授权投影为会话事实。两种管家触发方式共用这些事实和[委派观察](../../../loopx/control_plane/collaboration/steward_monitor_presets.ts)的 `evaluateDelegationObservation`。仅对能核实原委派关联的工作，由管家统一判断停滞、合并提醒。覆盖原有提醒及去重后，移除该范围的定时汇总和为它重复进行的扫描。 |
-| `reviewTask` 既收集证据，也能触发返工。[收件箱](../../../apps/workbench/packages/daemon/src/steward-inbox.ts)展示问题、告警与验收结果。 | 保留普通会话的错误分类、限次重试、授权检查和人工验收入口。把证据读取与返工发送分开。自报完成仍待核验，管家读取已有评审结论，避免再次发起同一轮评审。已由 Goal 接管时，停用 Workbench 对该工作的自动重试和返工，收件箱只展示原执行链返回的状态。 |
+| 范围变更、派发和启动补查共用 `applyStandingGrant`。[Web 端](../../../apps/workbench/packages/web/src/loopx/supervision.ts)不再批量授权，也不从浏览器存储推断权限。 | 保留逐任务授权和跳过原因。再次启用范围可以恢复因范围关闭而撤销的授权，不能覆盖用户对单项任务的撤销。 |
+| [派发](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts)调用 `queueRecovery`。[主会话唤醒](../../../apps/workbench/packages/daemon/src/steward-main-wake.ts)按任务和 Turn 核对待处理状态，不再预测是否自动重试或评审。 | 待处理状态在进程内。执行前重查授权，撤销或耗尽时重新检查原通知。重启后保留去重与过期检查，不能把内存记录当作持久投递回执。 |
+| 按父会话定时汇总的路径已移除。普通会话仍用 `inspectTurn`、`detectNoProgressLoop` 和 `parseWorkerCloseout` 检查运行状态。 | 两种管家触发方式仍需在同一批已核实委派上对照[委派观察](../../../loopx/control_plane/collaboration/steward_monitor_presets.ts)的 `evaluateDelegationObservation`，核对遗漏、重复提醒和额外调用。 |
+| Goal 接管的线程不进入外层自动重试和返工。普通任务的 `reviewTask` 仍能读取证据并派发返工。[收件箱](../../../apps/workbench/packages/daemon/src/steward-inbox.ts)展示问题、告警和评审结果。 | 将证据读取与返工派发分开，跨触发方式复用同一轮评审结论。保留限次重试与人工验收，自报完成仍待核验。 |
 
 **切换边界。** 管家的观察范围与宿主的操作授权分开保存。开启 Monitor 不得自动授予重试或返工权限。
 沿原派发记录核对委派 ID、版本、任务、Turn 和回传目标。向管家提供所需的状态和证据引用，
@@ -555,6 +556,10 @@ GPT-5.6-Sol。每个任务每组只有一次 Host 尝试。表中同一任务的
 | --- | --- | --- | --- | --- | --- |
 | 通知 | 26 / 26 | 2 / 1 | 16 / 26 | 195.44 / 209.43 | 9.80 / 7.74 |
 | 重试条件 | 28 / 28 | 2 / 2 | 17 / 22 | 197.40 / 217.70 | 9.13 / 8.72 |
+
+八次运行的 73 次原生工具调用均按调用 ID 匹配到返回。通知组开启和关闭 Recall 时分别调用
+14 / 24 次，重试组为 15 / 20 次。到决策回执为止分别少 10 和 6 次，之后分别持平和多 1 次。
+两组 Turn 日志的逻辑大小分别增加 49,579 和 45,082 字节，未计共享存储和峰值占用。
 
 通知对照组的失败计入合计。另一次预试因磁盘耗尽而中止，未完成配对。重试条件任务开启 Recall 后，
 原生记录显示决策回执前少用 47.78 秒，之后多用 4.37 秒。宿主耗时预测的平均绝对误差为

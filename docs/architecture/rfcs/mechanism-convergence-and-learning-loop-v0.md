@@ -311,18 +311,18 @@ intervention costs with supervision on and off.
 
 #### 5.7.1 Workbench responsibilities and code retirement
 
-For the [Workbench supervision service](../../../apps/workbench/packages/daemon/src/steward-supervision.ts),
-consolidate grant and notification decisions before moving patrols. **The steward
-decides whether a delegation needs follow-up. Workbench reads session facts,
-checks grants and performs Host operations.** The proposed changes below identify
-the callers that must migrate.
+After [#10982](https://github.com/loopx-project/loopx/pull/10982), the
+[Workbench supervision service](../../../apps/workbench/packages/daemon/src/steward-supervision.ts)
+handles ordinary session recovery. **The steward decides whether a delegation
+needs follow-up. Workbench checks Host grants and acts.** This inventory reflects
+`fe0431720c`.
 
-| Current path | Target responsibility and removal condition |
+| Shipped responsibility | Boundary to retain or verify |
 | --- | --- |
-| In the [web client](../../../apps/workbench/packages/web/src/loopx/supervision.ts), both `executeLoopSupervision` and `useLoopMatterState` can issue individual grants. The daemon calls `autoGrantLoopTaskIfEligible` at dispatch and periodically runs `reconcileStandingLoopSupervision`. | Have the daemon apply one rule on scope changes, new dispatch and restart reconciliation. Keep per-task grants as the action boundary and respect explicit revocation. Once the scope endpoint reports grants, revocations and reasons for skips, remove the client's bulk grant and revoke loops, automatic grants via `selectTasksForStandingSupervision` and local tracking of grant attempts. The client submits the user's choice and displays receipts. |
-| [Dispatch](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts) and [main conversation wake](../../../apps/workbench/packages/daemon/src/steward-main-wake.ts) use `willAutoRetryFailedTask` and `willAutoReviewIdleTask` to predict whether to defer notification. The `tick` loop evaluates eligibility again. | Record the task and Turn's handling state when the ordinary session schedules a retry or review. Dispatch and wake read that state and retire the predictions. Keep the stale Turn check before sending and recheck authority before acting. On revocation, exhaustion or interruption, check whether the original conversation is still owed a notification. |
-| The `tick` loop scans threads. `emitPeriodicLoopPatrolSummaries` recomputes blockers, pending reviews and digest fingerprints per parent conversation. | Expose authorized session facts from `inspectTurn`, `detectNoProgressLoop` and `parseWorkerCloseout`. Both steward triggers consume these facts and [delegation observation](../../../loopx/control_plane/collaboration/steward_monitor_presets.ts) through `evaluateDelegationObservation`. Only for work with a verified link to the original delegation, let the steward assess stalls and group reminders. Retire that scope's periodic digest and redundant scans once coverage and deduplication match. |
-| `reviewTask` collects evidence and can dispatch rework. The [inbox](../../../apps/workbench/packages/daemon/src/steward-inbox.ts) presents questions, alerts and review outcomes. | Keep ordinary session error classification, bounded retries, grant checks and manual acceptance controls. Separate evidence reads from rework dispatch. Worker claims remain pending verification. The steward consumes the existing verdict without launching the same review twice. Once a Goal takes over, disable automatic Workbench retries and rework for that task. The inbox displays the original execution path's status. |
+| Scope changes, dispatch and startup reconciliation share `applyStandingGrant`. The [web client](../../../apps/workbench/packages/web/src/loopx/supervision.ts) no longer issues bulk grants or infers authority from browser storage. | Keep per-task grants and skip reasons. Re-enabling a scope can restore a grant revoked by disabling that scope. It must respect an individual owner revocation. |
+| [Dispatch](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts) calls `queueRecovery`. [Main conversation wake](../../../apps/workbench/packages/daemon/src/steward-main-wake.ts) checks pending work by task and Turn. The retry and review predictors are gone. | Pending recovery is in memory. Recheck authority before acting and reconsider the original notice on revocation or exhaustion. Preserve restart deduplication and stale checks. The in-memory record cannot prove durable delivery. |
+| Periodic summaries per parent conversation have retired. Ordinary sessions still use `inspectTurn`, `detectNoProgressLoop` and `parseWorkerCloseout`. | Compare both steward triggers on the same verified delegations against [delegation observation](../../../loopx/control_plane/collaboration/steward_monitor_presets.ts) via `evaluateDelegationObservation`. Measure missed follow-ups, duplicate reminders and extra calls. |
+| Goal-managed threads are excluded from outer automatic retry and rework. For ordinary tasks, `reviewTask` can still read evidence and dispatch rework. The [inbox](../../../apps/workbench/packages/daemon/src/steward-inbox.ts) presents questions, alerts and review results. | Separate evidence reads from rework dispatch and reuse the same review verdict across triggers. Preserve bounded retry and manual acceptance. Worker claims remain pending verification. |
 
 **Cutover boundary.** Keep the steward's observation scope separate from Host
 grants. Enabling a monitor cannot authorize retry or rework. Check the request ID,
@@ -696,6 +696,12 @@ cold provider and seed costs once per cohort.
 | --- | --- | --- | --- | --- | --- |
 | Notification | 26 / 26 | 2 / 1 | 16 / 26 | 195.44 / 209.43 | 9.80 / 7.74 |
 | Retry predicate | 28 / 28 | 2 / 2 | 17 / 22 | 197.40 / 217.70 | 9.13 / 8.72 |
+
+All 73 native tool calls matched returns by call ID across the eight runs.
+Notification used 14 / 24 calls and retry used 15 / 20. Through the decision
+receipt the differences were −10 and −6 calls. Afterward they were 0 and +1.
+Turn journals grew by 49,579 and 45,082 logical bytes respectively. These
+sizes exclude shared storage and peak usage.
 
 The failed notification control remains in the totals. A separate pilot
 stopped on disk exhaustion before a pair completed. In the retry cohort,
