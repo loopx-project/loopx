@@ -1079,6 +1079,15 @@ def _handle_turn_command_scoped(
                         agent_id=args.agent_id,
                         turn_instance_id=spend_turn_instance_id,
                         host_started=host_started_from_payload(payload),
+                        # The Host result can fail validation for other
+                        # reasons, so the executor publishes the bound
+                        # readback outcome as its own typed fact. Handling it
+                        # here keeps that failed result from settling the
+                        # hold and freeing headroom it never proved bounded.
+                        bound_readback_confirmed=(
+                            payload.get("spend_launch_bound_readback") != "rejected"
+                            or launch_bound is None
+                        ),
                     )
                 except (OSError, ValueError, RuntimeError) as exc:
                     settlement = {"settled": False, "error": str(exc)}

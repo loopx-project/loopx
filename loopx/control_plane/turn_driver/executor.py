@@ -1038,6 +1038,14 @@ def _host_result_stage(
             validation_plan, request, result, validation, host_runner,
             completion_lifecycle_configured=completion_lifecycle_configured,
         )
+    # Keep the bound readback as its own typed fact: the caller that settles
+    # the hold needs to know whether this launch proved it applied the bound,
+    # separately from whether the Host started and what usage it reported.
+    if isinstance(validation_plan.get("spend_launch_bound"), Mapping):
+        journal["spend_launch_bound_readback"] = (
+            "rejected" if spend_launch_bound_readback_errors(validation_plan, result or {})
+            else "accepted"
+        )
     if not validation.get("ok"):
         failure = _host_failure(
             plan,
