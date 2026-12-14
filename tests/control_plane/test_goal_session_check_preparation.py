@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from loopx.chat.coordination import prepare_turn_context, check_preparation_tool
-from loopx.chat_agent import CodexChatAgentSession
+from loopx.chat.agent import CodexChatAgentSession
 from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
 from loopx.chat_store import ChatSessionStore
 from loopx.chat_action_store import ChatActionStore

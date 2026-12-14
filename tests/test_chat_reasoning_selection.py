@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from loopx.chat.acp import ACPStdioAdapter
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.providers import codex_model_options
 from loopx.chat.endpoints import AgentEndpointRegistry
 from loopx.chat_runtime import ChatRuntimeController

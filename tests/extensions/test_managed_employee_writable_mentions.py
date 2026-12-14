@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from loopx.chat.oar_chat_adapter import OarChatAdapter
-from loopx.chat_agent import CodexChatAgentError, CodexChatTimeoutError
+from loopx.chat.agent import CodexChatAgentError, CodexChatTimeoutError
 from loopx.chat_runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore
 from loopx.extensions.lark import managed_inbox_steering as steering

@@ -63,6 +63,9 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert "loopx/chat/loopx_mode.py" in workspace_zip.namelist()
         assert "loopx/chat_loopx_mode.py" not in workspace_zip.namelist()
         assert "loopx/chat_loopx_mode.py" not in core_zip.namelist()
+        assert "loopx/chat/agent.py" in workspace_zip.namelist()
+        assert "loopx/chat/agent.py" not in core_zip.namelist()
+        assert "loopx/chat_agent.py" not in set(workspace_zip.namelist()) | set(core_zip.namelist())
         assert "loopx/chat/manager.py" in workspace_zip.namelist()
         assert "loopx/chat/manager.py" not in core_zip.namelist()
         assert "loopx/chat_manager.py" not in workspace_zip.namelist()
@@ -387,7 +390,11 @@ print(json.dumps({
     record = Path(installed["record"])
     original_record = record.read_bytes()
     try:
-        for resource in (b"loopx/chat/actions.py,", b"loopx/chat/manager.py,"):
+        for resource in (
+            b"loopx/chat/actions.py,",
+            b"loopx/chat/agent.py,",
+            b"loopx/chat/manager.py,",
+        ):
             reduced = b"".join(row for row in original_record.splitlines(keepends=True)
                                if not row.startswith(resource))
             assert reduced != original_record

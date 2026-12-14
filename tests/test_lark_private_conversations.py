@@ -815,7 +815,7 @@ def assert_recovered_reply_waits_for_original_source(transport, provider, path, 
 def test_original_worker_recovers_native_result_without_replay(tmp_path, language_server, monkeypatch, case):  # noqa: F811
     from test_native_steward_private import steward
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     from loopx.chat_store import _read_json
 
     monkeypatch.setenv("LOOPX_MANAGER_MODEL", "gemini-4-argon-high")
@@ -949,7 +949,7 @@ def test_antigravity_attachment_turn_adopts_verified_native_result_without_repla
     from test_lark_private_images import image_runner
     from test_native_steward_private import steward
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     from loopx.control_plane import effect_runtime
 
     monkeypatch.setenv("LOOPX_MANAGER_MODEL", "gemini-4-argon-high")
@@ -1028,7 +1028,7 @@ def test_active_original_reply_does_not_wait_for_older_native_result_probes(tmp_
     from concurrent.futures import ThreadPoolExecutor
     from test_native_steward_private import steward
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     import time
 
     monkeypatch.setenv("LOOPX_MANAGER_MODEL", "gemini-4-argon-high")
@@ -1145,7 +1145,7 @@ def test_delivered_quota_failure_stays_pending_across_restart_without_replaying(
 @pytest.mark.parametrize("command", ["stop"])
 @pytest.mark.parametrize("error_code", ["response_timeout"])
 def test_delivered_timeout_stays_pending_without_replaying_and_honors_stop(fast_ordinary, monkeypatch, command, error_code):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 
     starts = []

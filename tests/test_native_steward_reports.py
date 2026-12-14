@@ -485,7 +485,7 @@ def test_report_quota_failure_continues_once_after_native_no_effects_and_availab
         steward, tmp_path, monkeypatch, provider, local_session, recovery_succeeds, prior_context):
     import time
     from datetime import timezone
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.control_plane.turn_driver.journal_store import turn_journal_path
     from loopx.capabilities.periodic_report import cadence_runtime

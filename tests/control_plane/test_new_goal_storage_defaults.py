@@ -521,7 +521,7 @@ def test_original_creation_waits_for_its_host_before_first_turn(environment, app
                 pending = current
                 # Packaged App session readback resumes this same Session before
                 # the user retries creation. It must not settle unstarted work.
-                from loopx.chat_agent import CodexChatAgentError
+                from loopx.chat.agent import CodexChatAgentError
                 with pytest.raises(CodexChatAgentError, match="could not be restored"):
                     controller.resume_session(session_id=session_id, work_dir=project, objective=preview["proposal"]["normalized_parameters"]["objective"])
                 assert chat.turn_for_client(session_id, client_turn_id) == pending

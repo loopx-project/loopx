@@ -23,7 +23,7 @@ from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 from loopx.capabilities.native_chat.model_settings import observed_model_settings
 from loopx.chat import CHAT_REVIEW_CLOSE_TAG, CHAT_REVIEW_OPEN_TAG
 from loopx.chat.oar_codex_chat import is_ordinary_oar_codex_chat_eligible
-from loopx.chat_agent import (
+from loopx.chat.agent import (
     CodexChatAgentError,
     CodexChatAgentSession,
     CodexChatTimeoutError,

@@ -7,7 +7,7 @@ import pytest
 
 from test_chat_ordinary_project import ordinary  # noqa: F401
 from test_lark_private_conversations import connect_group, finish_group_turn
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from loopx.extensions.lark.conversation_identity import identity_ref
 

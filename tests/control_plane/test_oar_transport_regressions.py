@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from loopx.chat import acp, dsh, providers
-from loopx.chat_agent import CodexChatAgentError, CodexChatTimeoutError
+from loopx.chat.agent import CodexChatAgentError, CodexChatTimeoutError
 from loopx.cli_commands import turn_dsh_host
 from loopx.control_plane.turn_driver import codex_cli, host_binding
 from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
@@ -886,7 +886,7 @@ def test_bounded_codex_does_not_dispatch_after_open_consumes_its_deadline(tmp_pa
 
 def test_codex_chat_enforces_subsecond_deadline_on_native_stream(tmp_path):
     from loopx.hosts.oar_client import OarSessionClient
-    from loopx.chat_agent import CodexChatAgentSession
+    from loopx.chat.agent import CodexChatAgentSession
 
     client = OarSessionClient(runtime_dir=tmp_path / "host", allow_scripted_runtime=True)
     session = CodexChatAgentSession.start(

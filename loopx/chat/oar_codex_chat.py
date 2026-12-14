@@ -2,7 +2,7 @@
 
 Separates ordinary OAR-backed Codex Chat (:class:`OarCodexChatBackend`) from
 LoopX's dedicated high-isolation direct ``codex app-server`` security shell in
-:mod:`loopx.chat_agent` through :class:`CodexChatSecurityShellRequirements` and
+:mod:`loopx.chat.agent` through :class:`CodexChatSecurityShellRequirements` and
 :func:`select_codex_chat_backend`.
 
 High-isolation Codex Chat sessions — workspace-only ``permissions_profile`` with

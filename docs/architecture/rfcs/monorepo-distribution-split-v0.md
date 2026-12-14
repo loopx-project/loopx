@@ -748,9 +748,13 @@ changes no current default.
 **M1 Chat actions.** Workspace owns the internal action service at
 `loopx.chat.actions`. Core retains the receipt store at `loopx.chat_action_store`.
 The public `loopx.chat` entry stays in place. Repository callers moved together
-and the former internal `loopx.chat_actions` path has no shim. Together with the manager session move,
-the top-level Python module budget drops from 110 to 108. The action lifecycle smoke checks
+and the former internal `loopx.chat_actions` path has no shim. Moving the action, manager and agent modules
+reduces the top-level Python module budget from 110 to 107. The action lifecycle smoke checks
 confirmation, rejection, durable readback and replay through the HTTP boundary.
+
+**M1 chat agent.** Workspace owns `loopx.chat.agent` and its session implementation.
+Callers that only need `CodexChatAgentError` import it from `loopx.hosts.errors`.
+The Workspace check requires the agent file and its RECORD entry.
 
 **M1 manager sessions.** Workspace owns the internal session and channel
 implementation at `loopx.chat.manager`. The public `loopx.chat` entry is unchanged.

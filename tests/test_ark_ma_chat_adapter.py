@@ -20,7 +20,7 @@ from loopx.chat.ark_ma_chat_adapter import (
     ark_ma_chat_readiness,
 )
 from loopx.chat.endpoint_catalog import ark_ma_chat_capability
-from loopx.chat_agent import CodexChatAgentError, CodexChatTimeoutError
+from loopx.chat.agent import CodexChatAgentError, CodexChatTimeoutError
 from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.control_plane.turn_driver.ark_ma_turn_host import (
     ArkMaClientError,

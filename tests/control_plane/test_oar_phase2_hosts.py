@@ -11,7 +11,7 @@ import pytest
 
 from loopx.chat import acp as chat_acp
 from loopx.chat import dsh as chat_dsh
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.control_plane.turn_driver import host_failure
 from loopx.doctor import render_doctor_markdown
 from loopx.hosts.dsh import turn_host_adapter

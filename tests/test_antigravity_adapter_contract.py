@@ -31,7 +31,7 @@ from loopx.capabilities.native_chat.antigravity_contracts import (
     AntigravityModelOptionDict,
     AntigravityRpcResponseDict,
 )
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _MODULE_FILES: tuple[Path, ...] = (
@@ -510,7 +510,7 @@ def test_antigravity_reconnect_grace_tolerates_transient_canceled_step_then_resu
     """After an LS restart reconnect, a brief IDLE cancelled step must wait for auto-resume."""
     import loopx.capabilities.native_chat.antigravity_adapter as agy_mod
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     sent_prompts: list[str] = []
     cancel_calls = 0
@@ -646,7 +646,7 @@ def test_antigravity_reconnect_grace_fails_once_grace_expires_on_persistent_canc
     """If a post-reconnect cancelled cascade never resumes before grace expires, fail truthfully."""
     import loopx.capabilities.native_chat.antigravity_adapter as agy_mod
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     sent_prompts: list[str] = []
     cancel_calls = 0

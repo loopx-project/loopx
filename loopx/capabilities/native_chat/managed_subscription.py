@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Mapping, Protocol
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
 
 if TYPE_CHECKING:
-    from ...chat_agent import CodexChatAgentError, CodexChatAgentSession
+    from ...chat.agent import CodexChatAgentError, CodexChatAgentSession
 
 
 class ModelSubscription(Protocol):
@@ -50,7 +50,7 @@ def available_slots(controller: Any) -> list[str]:
 
 
 def resolve(runtime: Path, home: Path, slot: object, *, expected: str | None = None) -> ModelSubscription:
-    from ...chat_agent import CodexChatAgentError
+    from ...hosts.errors import CodexChatAgentError
 
     if not valid_slot(slot):
         raise ValueError("Select an approved native subscription.")
@@ -75,7 +75,7 @@ def resolve_saved(runtime: Path, home: Path, session: Mapping[str, Any]) -> Mode
 
 
 def prepare(environment: dict[str, str], config: dict[str, Any], *, eligible: bool) -> dict[str, Any]:
-    from ...chat_agent import CodexChatAgentError
+    from ...hosts.errors import CodexChatAgentError
 
     if not eligible or config.get("model_provider") or config.get("model_providers") or config.get("openai_base_url"):
         raise CodexChatAgentError("A selected subscription requires the native Codex transport.",
@@ -140,7 +140,7 @@ def require_available(catalog: Mapping[str, Any], model: str | None, effort: str
 
 
 def _unavailable() -> CodexChatAgentError:
-    from ...chat_agent import CodexChatAgentError
+    from ...hosts.errors import CodexChatAgentError
     return CodexChatAgentError(
         "The selected subscription or model is unavailable. Check the original subscription and model.",
         error_code="model_auth_unavailable", gate=None)

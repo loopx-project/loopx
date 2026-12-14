@@ -1355,6 +1355,7 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
         builtin_cli_present=builtin_cli_present,
         resources=(
             "loopx/chat/actions.py",
+            "loopx/chat/agent.py",
             "loopx/chat/endpoints.py",
             "loopx/chat/lark_api.py",
             "loopx/chat/loopx_mode.py",

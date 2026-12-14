@@ -199,7 +199,7 @@ def test_managed_task_without_declared_checks_can_investigate_in_original_sessio
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_managed_turn_reopens_on_owner_change_without_replaying(steward, tmp_path, monkeypatch, provider):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     service, session, actor, todo, _, capture = managed_fixture(
         steward, tmp_path, monkeypatch, provider=provider, validator=False,

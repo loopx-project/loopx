@@ -13,7 +13,7 @@ import urllib.request
 import pytest
 
 from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.coordination import PROJECT_CONTEXT_VERSION
 from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
@@ -43,7 +43,7 @@ def session_runtime(tmp_path, *, channel="goal.public-research"):
 def test_restarted_queue_delivers_original_material_to_native_turn(tmp_path, monkeypatch, document):
     import queue
     from types import SimpleNamespace
-    from loopx.chat_agent import CodexChatAgentSession
+    from loopx.chat.agent import CodexChatAgentSession
 
     store, sid, _ = session_runtime(tmp_path)
     material = "Explain this exact source:\n```python\nif ready:\n    print('a  b')\n```\n\n原文：a\u00a0b"
@@ -85,7 +85,7 @@ def test_live_queue_recovers_reserved_answer_then_runs_followup(tmp_path, monkey
     import errno
     import queue
     from types import SimpleNamespace
-    from loopx.chat_agent import CodexChatAgentSession
+    from loopx.chat.agent import CodexChatAgentSession
 
     store, sid, runtime = session_runtime(tmp_path)
     original, _ = store.create_queued_turn(sid, client_turn_id="first", message="First request.")
@@ -858,7 +858,7 @@ def test_reconcile_steering_delivery_shares_single_effect_runtime_request_scope(
     import queue
     from types import SimpleNamespace
     from loopx.capabilities.native_chat.queued_admission import reconcile_steering_delivery
-    from loopx.chat_agent import CodexChatAgentSession
+    from loopx.chat.agent import CodexChatAgentSession
     from loopx.control_plane import effect_runtime
 
     store, sid, controller = session_runtime(tmp_path)

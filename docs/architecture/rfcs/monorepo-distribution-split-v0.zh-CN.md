@@ -528,9 +528,13 @@ parsing、global options、输出、错误与 exit code 合格；不兼容版本
 
 **M1 Chat 动作。** Workspace 在 `loopx.chat.actions` 承载内部动作服务，Core
 继续通过 `loopx.chat_action_store` 持久化回执。公开入口 `loopx.chat` 不变。
-仓库内调用方同步迁移，旧内部路径 `loopx.chat_actions` 不保留转发层。连同管家会话迁移，
-顶层 Python 模块预算从 110 降到 108。动作生命周期测试通过 HTTP 入口核对确认、拒绝、
+仓库内调用方同步迁移，旧内部路径 `loopx.chat_actions` 不保留转发层。连同管家与 Agent 会话迁移，
+顶层 Python 模块预算从 110 降到 107。动作生命周期测试通过 HTTP 入口核对确认、拒绝、
 持久化回读和重放。
+
+**M1 Chat Agent。** Workspace 持有 `loopx.chat.agent` 及其会话实现。
+只需 `CodexChatAgentError` 的调用方从 `loopx.hosts.errors` 导入。
+Workspace 检查同时要求 Agent 文件和对应的 RECORD 条目存在。
 
 **M1 管家会话。** Workspace 在 `loopx.chat.manager` 内提供会话和通道实现。
 公开入口 `loopx.chat` 不变，旧内部路径不保留兼容层。wheel 检查验证文件由

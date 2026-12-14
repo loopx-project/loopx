@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 from .attached_session_api import AttachedSessionRequestMixin
 from .hosts.zcode_goal_mode.api import ZCodeGoalRequestMixin
 from .chat import TodoReviewPreviewConflict, redact_local_paths
-from .chat_agent import CodexChatAgentError
+from .hosts.errors import CodexChatAgentError
 from .capabilities.native_chat.project_context import ChatProjectContexts
 from .chat.action_normalization import WorkspaceNotGranted
 from .chat.attachments import (

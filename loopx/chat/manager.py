@@ -51,7 +51,7 @@ from . import (
     TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION,
     WORK_RESULT_VERIFICATION_INSTRUCTION,
 )
-from ..chat_agent import CodexChatAgentError
+from ..hosts.errors import CodexChatAgentError
 from ..chat_store import (
     CHAT_SESSION_MODES,
     RESUMABLE_SESSION_STATES,

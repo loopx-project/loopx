@@ -5,7 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from loopx import chat_agent, chat_runtime
+from loopx import chat_runtime
+from loopx.chat import agent as chat_agent
 from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 from test_chat_manager_model_adoption import conversation as conversation, configure
 from test_native_steward_private import steward as steward

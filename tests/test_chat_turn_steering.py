@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX
-from loopx.chat_agent import CodexChatAgentSession
+from loopx.chat.agent import CodexChatAgentSession
 from loopx.chat_runtime import ChatRuntimeController
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat_store import ChatSessionStore

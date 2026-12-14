@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from loopx.chat_agent import CodexChatAgentError, CodexChatAgentSession
+from loopx.chat.agent import CodexChatAgentError, CodexChatAgentSession
 from loopx.chat.codex_goal import (
     CodexGoalDriver,
     parse_native_goal_command,

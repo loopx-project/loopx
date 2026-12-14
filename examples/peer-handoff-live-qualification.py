@@ -20,7 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from loopx.chat_agent import CodexChatAgentSession  # noqa: E402
+from loopx.chat.agent import CodexChatAgentSession  # noqa: E402
 from loopx.control_plane.collaboration.peers import read_inbox  # noqa: E402
 from loopx.control_plane.effect_runtime import restart_effect_runtime  # noqa: E402
 

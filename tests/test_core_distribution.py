@@ -291,7 +291,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), LanguageServer) as server:
         server.shutdown()
         worker.join(timeout=5)
 assert received == [{'cascadeId': 'fixture-thread', 'items': [{'text': 'fixture wake'}]}]
-assert 'loopx.chat_agent' not in sys.modules
+assert 'loopx.chat.agent' not in sys.modules
 assert 'loopx.chat' not in sys.modules
 """
     checked = subprocess.run(

@@ -8,7 +8,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 
-from ..chat_agent import CodexChatAgentError, _host_tool_gate
+from .agent import CodexChatAgentError, _host_tool_gate
 from ..hosts.oar_client import (
     OAR_TERMINAL_SESSION_REJECTIONS,
     OarHostError,

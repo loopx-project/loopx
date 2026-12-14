@@ -116,7 +116,7 @@ def inspect_agent_model_options(controller: ChatRuntimeController, agent_id: str
     endpoint already present in the built-in catalog or owner-local registry.
     The temporary upstream session is closed before returning.
     """
-    from ...chat_agent import CodexChatAgentError, agent_endpoint_error
+    from ...chat.agent import CodexChatAgentError, agent_endpoint_error
     from ...chat import providers
     from .machine_defaults import codex_profile_home, load_codex_chat_defaults
     capability = next((row for row in controller.capabilities() if row["agent_id"] == agent_id), None)
@@ -198,7 +198,7 @@ def configure_session_model(controller: ChatRuntimeController, session_id: str, 
     The active Turn keeps its adapter. Between Turns the existing resume
     owner confirms the requested settings on the same upstream thread.
     """
-    from ...chat_agent import CodexChatAgentError
+    from ...hosts.errors import CodexChatAgentError
     from ...chat import providers
     from . import codex_context
     model = normalize_agent_model_id(model)
@@ -237,7 +237,7 @@ def observed_model_settings(adapter: ChatRuntimeAdapter, requested_effort: str |
     from ...chat.acp import ACPStdioAdapter
     from .antigravity_adapter import AntigravityAdapter
     from .codex_adapter import CodexAppServerAdapter
-    from ...chat_agent import CodexChatAgentError
+    from ...hosts.errors import CodexChatAgentError
     from ...chat.oar_chat_adapter import OarChatAdapter
 
     settings = (

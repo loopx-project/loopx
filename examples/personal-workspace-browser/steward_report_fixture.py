@@ -109,7 +109,7 @@ def main() -> None:
             actor = local_owner.selected(sid)["actor"]
         transport.reconcile()
         if args.host_failure:
-            from loopx.chat_agent import CodexChatAgentError
+            from loopx.chat.agent import CodexChatAgentError
             from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 
             def fail_report(_adapter, _prompt, event_sink):

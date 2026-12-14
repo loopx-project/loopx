@@ -27,7 +27,7 @@ from ..chat import (
     parse_agent_response,
     redact_local_paths,
 )
-from ..chat_agent import (
+from .agent import (
     CodexChatAgentError,
     CodexChatTimeoutError,
     _host_tool_gate,

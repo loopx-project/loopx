@@ -105,7 +105,7 @@ def test_shared_chatgpt_transport_preserves_explicit_provider_and_core_policy():
 def test_compatibility_catalog_probe_keeps_private_process_environment(tmp_path, monkeypatch):
     import json
     from types import SimpleNamespace
-    from loopx import chat_agent
+    from loopx.chat import agent as chat_agent
     monkeypatch.setenv("SYNTHETIC_PROVIDER_KEY", "account-secret")
     env = process_environment(tmp_path / "private" / ".codex", isolated=True)
     launched = []

@@ -21,7 +21,7 @@ from loopx.chat.endpoint_catalog import (
     oar_chat_endpoints,
 )
 from loopx.chat.oar_chat_adapter import OarChatAdapter
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.cli_commands.turn_registration import (
     PLANNED_TURN_HOST_CHOICES,
     RUN_ONCE_TURN_HOST_CHOICES,

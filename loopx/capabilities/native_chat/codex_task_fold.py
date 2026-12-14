@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 import hashlib
 import time
 
-from ...chat_agent import CodexChatAgentError, CodexChatAgentSession
+from ...chat.agent import CodexChatAgentError, CodexChatAgentSession
 from ...control_plane.turn_driver.todo_unit_settlement import NativeFoldRequest
 from .codex_adapter import _turn_items
 

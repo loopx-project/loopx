@@ -17,7 +17,7 @@ from loopx.chat.manager import (
     manager_skill_text,
     manager_workspace,
 )
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.chat_runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore
 from loopx.capabilities.machine_configuration.builtins import (

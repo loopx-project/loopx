@@ -10,7 +10,7 @@ from test_lark_private_conversations import connect
 from test_manager_preparation_recovery import advance_recovery_clock
 from test_native_steward_private import steward, finish  # noqa: F401
 from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.chat_store import _read_json
 
 
@@ -19,7 +19,7 @@ def test_restart_adopts_claimed_unstarted_queue_without_duplicate_dispatch(tmp_p
     import queue
     import threading
     from types import SimpleNamespace
-    from loopx.chat_agent import CodexChatAgentSession
+    from loopx.chat.agent import CodexChatAgentSession
     from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
     from loopx.chat_store import ChatSessionStore
 

@@ -129,7 +129,7 @@ def test_observed_output_is_throttled_and_never_retained_or_promoted_to_completi
 
 
 def test_native_output_progress_is_source_bound_and_clean_before_persisted_replay(monkeypatch, tmp_path):
-    from loopx import chat_agent
+    from loopx.chat import agent as chat_agent
     from loopx.chat_store import ChatSessionStore
     from loopx.presentation import codex_activity
 
@@ -308,7 +308,7 @@ def test_step_redaction_preserves_urls_relative_paths_and_project_path_boundarie
 
 
 def test_private_step_text_is_clean_before_real_transport_store_and_reopened_replay(monkeypatch, tmp_path):
-    from loopx import chat_agent
+    from loopx.chat import agent as chat_agent
     from loopx.chat_store import ChatSessionStore
 
     cases = [

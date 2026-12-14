@@ -15,7 +15,7 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from loopx.chat_agent import CodexChatAgentError  # noqa: E402
+from loopx.chat.agent import CodexChatAgentError  # noqa: E402
 from loopx.capabilities.machine_configuration.builtins import (  # noqa: E402
     build_builtin_machine_configuration_registry,
 )

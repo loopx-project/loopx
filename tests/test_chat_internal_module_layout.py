@@ -8,6 +8,7 @@ from pathlib import Path
 import loopx.chat as public_chat
 from loopx.chat.acp import ACPStdioAdapter
 from loopx.chat.actions import ChatActionService
+from loopx.chat.agent import CodexChatAgentSession
 from loopx.chat.attachments import normalize_chat_attachments
 from loopx.chat.automation_cadence_api import AutomationCadenceRequestMixin
 from loopx.chat.codex_goal import CodexGoalDriver
@@ -36,6 +37,7 @@ def test_chat_internal_helpers_load_below_the_public_chat_namespace() -> None:
     assert [Path(entry).resolve() for entry in public_chat.__path__] == [namespace_root]
     assert ACPStdioAdapter.__module__ == "loopx.chat.acp"
     assert ChatActionService.__module__ == "loopx.chat.actions"
+    assert CodexChatAgentSession.__module__ == "loopx.chat.agent"
     assert normalize_chat_attachments.__module__ == "loopx.chat.attachments"
     assert (
         AutomationCadenceRequestMixin.__module__
@@ -68,6 +70,7 @@ def test_chat_internal_helpers_have_no_top_level_compatibility_shims() -> None:
     for old_module in (
         "loopx.chat_acp",
         "loopx.chat_actions",
+        "loopx.chat_agent",
         "loopx.chat_attachments",
         "loopx.chat_codex_goal",
         "loopx.chat_dsh",

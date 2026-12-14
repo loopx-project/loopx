@@ -94,7 +94,7 @@ def _native_refresh(codex_bin: str, home: Path, *, timeout_sec: float = 8) -> No
     # Account RPCs need no native thread, LoopX Session or model request.
     # Reuse the native RPC dispatcher and native credential lifecycle rather
     # than implementing OAuth or keeping a second refresh-token cache.
-    from ...chat_agent import CodexChatAgentSession, _reader
+    from ...chat.agent import CodexChatAgentSession, _reader
 
     deadline = time.monotonic() + timeout_sec
     process = subprocess.Popen(
@@ -255,7 +255,7 @@ def prepare_api_transport(runtime_root: Path | None, home: Path, *, isolated_hom
     try:
         return native_api_transport(runtime_root, home, consumer=consumer, model=model)
     except CodexHostAuthUnavailable:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
         raise CodexChatAgentError("Native account API transport is unavailable.",
             error_code="model_auth_unavailable", gate=None) from None
 
@@ -346,7 +346,7 @@ def conversation_account_epoch(runtime_root: Path, home: Path, *, managed: bool 
 
 
 def _unverified_login():
-    from ...chat_agent import CodexChatAgentError
+    from ...hosts.errors import CodexChatAgentError
     return CodexChatAgentError(
         "Cannot verify the native login. Check the account service and retry this turn.",
         error_code="model_auth_unavailable", gate=None)

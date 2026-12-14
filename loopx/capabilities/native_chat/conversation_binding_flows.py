@@ -70,7 +70,7 @@ def configure_binding_flow(
     if executor_endpoint_id == "antigravity" and (
         executor_model is not None or executor_reasoning_effort is not None
     ):
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
         from .antigravity_discovery import resolve_antigravity_model_placeholder
 
         try:

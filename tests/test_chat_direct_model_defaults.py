@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from loopx.chat import providers
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.providers import DirectModelAdapter, direct_model_from_environment
 from loopx.chat_runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore

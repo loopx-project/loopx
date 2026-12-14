@@ -1072,7 +1072,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         error_message: str, historical: bool = False, allowed_row_turns: set[str | None] | None = None,
         require_project_context: bool = False, require_empty_queue: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
 
         store = self.controller.store
         sid = session["session_id"]
@@ -1103,7 +1103,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
 
     def _checked_metadata_review(self, session: dict[str, Any], turn: dict[str, Any], *,
                                  observe_native: bool = False) -> dict[str, Any] | None:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
 
         continuation = self.recovery_context(session, turn)
         if not continuation or continuation.get("metadata_review") is not True:
@@ -1149,7 +1149,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 "context_handoff": continuation["metadata_handoffs"]}, ensure_ascii=False))
 
     def _checked_answer_review(self, session: dict[str, Any], turn: dict[str, Any], *, observe_native: bool = False) -> dict[str, Any] | None:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
         from .antigravity_adapter import AntigravityAdapter
 
         continuation = self.recovery_context(session, turn)
@@ -1317,7 +1317,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
 
     def validate_metadata_review_response(self, session: dict[str, Any], turn: dict[str, Any],
                                          response: dict[str, Any]) -> dict[str, Any]:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
 
         continuation = self._checked_metadata_review(session, turn)
         if continuation is None:
@@ -1348,7 +1348,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
 
     def _checked_completed_result_review(self, session: dict[str, Any], turn: dict[str, Any], *,
                                          native: Any = None) -> dict[str, Any] | None:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
         from .codex_adapter import completed_result_review_readback
 
         review = self.recovery_context(session, turn)
@@ -1380,7 +1380,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
     def prepare_continuation_input(self, session: dict[str, Any], turn: dict[str, Any],
                                    native: Any, message: str) -> str:
         """Recheck reserved unfinished work at dispatch; keep the stored input intact."""
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
         from .codex_adapter import completed_work_readback
 
         result_review = self._checked_completed_result_review(session, turn, native=native)

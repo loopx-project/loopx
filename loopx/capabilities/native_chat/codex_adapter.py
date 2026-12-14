@@ -22,7 +22,7 @@ import time
 from typing import NoReturn, Protocol, TYPE_CHECKING, TypedDict, TypeGuard, cast
 from urllib.parse import urlsplit
 
-from ...chat_agent import (
+from ...chat.agent import (
     CodexChatAgentError, CodexChatAgentSession, CodexChatTimeoutError,
     _event_thread_id, _event_turn_id, _retry_error_details, _routing_discovery_timeout, _terminal_turn_error,
     materialize_codex_thread,
@@ -973,7 +973,7 @@ class CodexAppServerAdapter:
     def _persisted_thread_observer(*, codex_bin: str, codex_home: Path,
                                    work_dir: Path | None = None) -> Iterator[CodexChatAgentSession]:
         """Initialize a stdio client for persisted item reads."""
-        from ...chat_agent import _reader
+        from ...chat.agent import _reader
         process = subprocess.Popen(
             [codex_bin, "app-server", "--listen", "stdio://"],
             cwd=str(codex_home), env={**os.environ, "CODEX_HOME": str(codex_home)},

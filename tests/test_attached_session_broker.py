@@ -13,7 +13,7 @@ from loopx.attached_session import (
     claim_attached_agent_turn,
     complete_attached_agent_turn,
 )
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.chat_runtime import ChatRuntimeController
 from loopx.chat_server import ChatRequestHandler
 from loopx.chat_store import CHAT_SESSION_MODE_ATTACHED, ChatSessionStore

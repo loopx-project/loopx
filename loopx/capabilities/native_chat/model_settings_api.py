@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from ...chat_agent import CodexChatAgentError
+from ...hosts.errors import CodexChatAgentError
 from .model_settings import normalize_agent_model_id
 
 

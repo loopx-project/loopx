@@ -140,7 +140,7 @@ def test_configuration_preparation_failure_is_known_non_delivery(current_session
 
 @pytest.mark.parametrize("client_id", ["invalid/id", "invalid id", "invalid:identity"])
 def test_invalid_turn_identity_is_rejected_before_pending_model_preparation(current_session_settings, monkeypatch, client_id):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     from loopx.chat_runtime import ChatRuntimeController
     store, session, post = current_session_settings
     assert post({"agent_model_id": "second", "agent_reasoning_effort": "high"})[0] == 200

@@ -20,7 +20,7 @@ from typing import Any
 import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
-from ..chat_agent import CodexChatAgentError, CodexChatTimeoutError, _host_tool_gate
+from .agent import CodexChatAgentError, CodexChatTimeoutError, _host_tool_gate
 from ..control_plane.turn_driver.ark_ma_turn_host import (
     ARK_MA_HOST_KIND,
     ArkMaClient,

@@ -17,7 +17,7 @@ from loopx.capabilities.machine_configuration.builtins import (
     build_builtin_machine_configuration_registry,
 )
 from loopx.capabilities.machine_configuration.store import configure_machine_configuration
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.manager import (
     MANAGER_CONTEXT_VERSION,
     manager_channel_binding,

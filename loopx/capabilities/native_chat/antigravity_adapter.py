@@ -19,7 +19,7 @@ from ...chat import (
     _turn_prompt,
     parse_agent_response as parse_agent_response,
 )
-from ...chat_agent import CodexChatAgentError
+from ...hosts.errors import CodexChatAgentError
 from .antigravity_activity import AntigravityActivity
 from . import antigravity_cascade as _cascade
 from . import antigravity_discovery as _discovery

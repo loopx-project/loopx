@@ -5,7 +5,7 @@ import queue
 
 import pytest
 
-from loopx import chat_agent
+from loopx.chat import agent as chat_agent
 from loopx.chat import acp as chat_acp
 from loopx.chat_store import ChatSessionStore
 from loopx.cli import build_parser
