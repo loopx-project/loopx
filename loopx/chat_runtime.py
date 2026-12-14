@@ -330,6 +330,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         return load_effective_steward_executor_defaults(self.store.root.parent)
 
     def capabilities(self) -> list[dict[str, Any]]:
+        from .capabilities.native_chat.steward_managed_mode import MANAGED_SESSION_EXECUTOR_HOSTS
+
         builtins = builtin_chat_endpoints(
             codex_bin=self.codex_bin,
             claude_bin=self.claude_bin,
@@ -342,7 +344,17 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # just because a same-named executable appears on PATH.
         builtins = [row for row in builtins
                     if row.get("source") != "builtin_oar" or row["agent_id"] not in registered_ids]
-        return [*builtins, *(endpoint.public_summary() for endpoint in registered)]
+        # Ordinary Chat availability does not imply a managed Goal host.
+        # A registered endpoint shadowing an OAR executable has its own identity.
+        return [
+            *({**row,
+               "managed_session_supported": row["agent_id"] in MANAGED_SESSION_EXECUTOR_HOSTS,
+               # Only new native Codex sessions accept a subscription pin. This
+               # advertises the selector, never account readiness or balance.
+               "managed_subscription_supported": row["agent_id"] == "codex"}
+              for row in builtins),
+            *({**endpoint.public_summary(), "managed_session_supported": False} for endpoint in registered),
+        ]
 
     def inspect_agent_model_options(self, agent_id: str, *, work_dir: Path, goal_id: str | None = None,
                                     agent_model_id: str | None = None) -> dict[str, Any]:

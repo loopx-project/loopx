@@ -60,7 +60,8 @@ from .chat_manager import (
     manager_capabilities_projection, manager_workspace,
 )
 from .control_plane.collaboration import conversation_scope
-from .chat.session_open import open_chat_session
+from .chat.session_open import ManagedSessionConflict, open_chat_session
+from .file_lock import LockAcquireTimeoutError
 from .chat.ssh_source_api import SshSourceRequestMixin
 from .capabilities.native_chat.turn_feedback import project_native_turn_feedback
 from .chat_store import TERMINAL_EVENT_BY_TURN_STATE, TERMINAL_EVENT_KINDS, ChatSessionStore
@@ -481,10 +482,18 @@ class ChatRequestHandler(
     def _create_session(self) -> None:
         try:
             body = self._read_json()
-            unknown = set(body) - {"goal_id", "agent_id", "managed_agent_id", "subscription_slot", "agent_model_id", "agent_reasoning_effort", "mode", "context_kind", "project_ref"}
+            unknown = set(body) - {
+                "goal_id", "agent_id", "managed_agent_id", "subscription_slot", "if_no_managed_session",
+                "agent_model_id", "agent_reasoning_effort", "mode", "context_kind", "project_ref",
+            }
             if unknown:
                 raise ValueError("unknown session field")
-            goal_id: str | None = _compact_text(body.get("goal_id"), limit=160) or self.server.selected_goal_id or ""
+            goal_id: str | None = _compact_text(body.get("goal_id"), limit=160)
+            if "if_no_managed_session" in body:
+                if not isinstance(body["if_no_managed_session"], dict) or not goal_id or body.get("goal_id") != goal_id:
+                    raise ValueError("Select the exact Goal and managed session condition.")
+            else:
+                goal_id = goal_id or self.server.selected_goal_id or ""
             # ``agent_id`` is the caller's explicit executor pick and stays empty
             # when the caller does not make one. Each channel then resolves its
             # own default through its own owner instead of inheriting whatever
@@ -539,10 +548,17 @@ class ChatRequestHandler(
                 agent_model_id=requested_model,
                 **({"managed_agent_id": body["managed_agent_id"]} if "managed_agent_id" in body else {}),
                 **({"subscription_slot": body["subscription_slot"]} if "subscription_slot" in body else {}),
+                **({"if_no_managed_session": body["if_no_managed_session"]} if "if_no_managed_session" in body else {}),
                 **({"agent_reasoning_effort": requested_effort} if requested_effort is not None else {}),
                 **({"project_ref": project_ref} if context_kind == "project" else {}),
                 **({"host_container": host_container} if context_kind == "manager" and host_container else {}),
             )
+        except ManagedSessionConflict as exc:
+            self._send_error(str(exc), status=409, error_code="managed_session_conflict")
+            return
+        except LockAcquireTimeoutError:
+            self._send_error("Session opening is busy. Refresh before retrying.", status=409)
+            return
         except CodexChatAgentError as exc:
             self._send_error(str(exc), status=424, gate=exc.gate, error_code=exc.error_code)
             return
@@ -865,7 +881,14 @@ class ChatRequestHandler(
                             goal_id=goal_id, agent_id=managed_agent_id, session=session)
                     except (ValueError, RuntimeError):
                         continue
-                    sessions.append(store.public_session(session) if selected else row)
+                    if selected:
+                        from .chat.oar_observation import managed_oar_permission
+
+                        row = store.public_session(session)
+                        permission = managed_oar_permission(self.server.runtime_controller, session)
+                        if permission is not None:
+                            row["managed_permission"] = permission
+                    sessions.append(row)
                 return self._send_json({"ok": True, "schema_version": "loopx_chat_session_list_v1",
                     "goal_id": goal_id, "managed_agent_id": managed_agent_id,
                     "goal_instance_id": identity["goal_instance_id"], "sessions": sessions})

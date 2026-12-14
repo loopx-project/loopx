@@ -459,6 +459,19 @@ function managedSessionHostForSession(session: JsonObject): "codex-app-server" |
   return null;
 }
 
+function requireDeliveryWorktree(params: JsonObject, agentId: unknown): void {
+  const decision = requireJsonObject(params.workspace_repair, "managed workspace admission");
+  const guard = requireJsonObject(decision.workspace_guard, "independent worktree guard");
+  if (typeof agentId !== "string" || decision.should_run !== true || decision.effective_action !== EffectiveAction.AGENT_WORKSPACE_REPAIR
+      || decision.workspace_repair_allowed !== true || guard.agent_id !== agentId
+      || guard.action !== "move_to_independent_worktree" || guard.required_workspace !== "independent_git_worktree"
+      || guard.blocks_delivery !== true || guard.current_workspace !== "canonical_checkout"
+      || (guard.repository_source !== "goal.repo" && !(guard.repository_source === "selected_todo.task_repository"
+        && typeof guard.task_repository === "string" && guard.task_repository === params.registered_repository))) {
+    throw new EffectRuntimeRequestError("the managed Goal cannot prepare this delivery worktree");
+  }
+}
+
 /** Registration and current Goal lifetime are observed by the host, never by
  * a message or the selected executor/model. This creates no scheduling grant. */
 export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
@@ -475,6 +488,19 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
         || !/^[A-Za-z0-9._-]{1,160}$/.test(goal.goal_instance_id))
       || params.workspace_path !== goal.workspace_path) {
     throw new EffectRuntimeRequestError("the managed Agent must belong to the active local Goal and workspace");
+  }
+  // A directory-bound executor needs its delivery checkout before the first
+  // native thread exists. Only the normal workspace repair decision permits it.
+  if (params.opening_worktree !== undefined) {
+    const opening = requireJsonObject(params.opening_worktree, "managed opening");
+    if (params.session != null || params.request != null || params.turn != null
+        || opening.executor !== "agy-cli" || goal.registered_agents.length < 2
+        || opening.goal_instance_id !== (goal.goal_instance_id ?? null)
+        || typeof opening.session_id !== "string" || !/^[a-f0-9]{32}$/.test(opening.session_id)) {
+      throw new EffectRuntimeRequestError("the initial managed workspace requires the original new member Session");
+    }
+    requireDeliveryWorktree(opening, identity.managed_agent_id);
+    return {...identity, goal_instance_id: goal.goal_instance_id ?? null, prepare_worktree: true};
   }
   if (params.session != null) {
     const session = requireJsonObject(params.session, "original managed Session");
@@ -773,18 +799,11 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
       && retryBeforeStart(session, request, requireJsonObject(params.continuation_retry, "prior attempt"))};
   }
   if (params.workspace_repair !== undefined) {
-    const decision = requireJsonObject(params.workspace_repair, "managed workspace admission");
-    const guard = requireJsonObject(decision.workspace_guard, "independent worktree guard");
     if (turn !== null || observationOnly || reportWork || scheduledWork || request.todo_id != null
-        || session.managed_worktree !== undefined || session.active_turn_id != null || params.queued_turn_count !== 0
-        || decision.should_run !== true || decision.effective_action !== EffectiveAction.AGENT_WORKSPACE_REPAIR
-        || decision.workspace_repair_allowed !== true || guard.agent_id !== actor.agent_id
-        || guard.action !== "move_to_independent_worktree" || guard.required_workspace !== "independent_git_worktree"
-        || guard.blocks_delivery !== true || guard.current_workspace !== "canonical_checkout"
-        || (guard.repository_source !== "goal.repo" && !(guard.repository_source === "selected_todo.task_repository"
-          && typeof guard.task_repository === "string" && guard.task_repository === params.registered_repository))) {
+        || session.managed_worktree !== undefined || session.active_turn_id != null || params.queued_turn_count !== 0) {
       throw new EffectRuntimeRequestError("the managed Goal cannot prepare this delivery worktree");
     }
+    requireDeliveryWorktree(params, actor.agent_id);
     return {actor, workspace_path: delivery, prepare_worktree: true};
   }
   return {actor, workspace_path: delivery, goal_workspace_path: goal.workspace_path,
