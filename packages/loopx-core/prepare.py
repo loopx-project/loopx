@@ -22,19 +22,13 @@ CORE_METER_ASSETS = Path("loopx/control_plane/meter_assets")
 META_SOURCE_PACKAGE = "loopx-meta"
 CLI_COMPAT_DISTRIBUTION = "loopx-cli-compat"
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
+# Read the installer's stdlib-only manifest without importing the checkout.
+WORKSPACE_NATIVE_CHAT_MODULES = run_path(
+    str(REPOSITORY / "loopx/python_install_owner.py")
+)["WORKSPACE_NATIVE_CHAT_MODULES"]
 WORKSPACE_MODULES = {
     "loopx/chat.py",
-    # Native session adapters use the Workspace store and original conversation.
-    "loopx/capabilities/native_chat/managed_inbox_read.py",
-    "loopx/capabilities/native_chat/session_calendar_tasks.py",
-    "loopx/capabilities/native_chat/steward_managed_mode.py",
-    "loopx/capabilities/native_chat/steward_monitor.py",
-    "loopx/capabilities/native_chat/steward_reports.py",
-    "loopx/capabilities/native_chat/steward_turn.py",
-    "loopx/capabilities/native_chat/steward_turn_common.py",
-    "loopx/capabilities/native_chat/steward_turn_context.py",
-    "loopx/capabilities/native_chat/steward_turn_execution.py",
-    "loopx/capabilities/native_chat/steward_turn_recovery.py",
+    *(module.replace(".", "/") + ".py" for module in WORKSPACE_NATIVE_CHAT_MODULES),
     "loopx/dashboard_launcher.py",
     "loopx/cli_commands/support_control_chat.py",
     "loopx/cli_commands/support_control_chat_endpoint.py",
