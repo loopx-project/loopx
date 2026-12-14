@@ -23,7 +23,7 @@ import type { HostIconName } from '@calli/extension-api';
 import { HostIcon } from '../extensions/ui';
 import { AgentMark, IconAgents, IconBell, IconCheck, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer, LooMark } from './icons';
 import { LoopCycleIcon, type LoopCycleState } from './LoopCycleIcon';
-import { t } from '../i18n';
+import { formatDateTime, t } from '../i18n';
 import './fork-subchat.css';
 
 export { folderName } from '../paths';
@@ -1037,6 +1037,23 @@ export function Sidebar({
           </details>}
           {sidebarDispatches.map(entry => {
             const { target, state } = entry;
+            // An unpaired host observation is not a conversation or a request to leave the current one.
+            if (entry.source === 'core_turn' && target.kind === 'overview') {
+              const at = entry.updatedAt;
+              return <details key={entry.id} className="loop-host-turn">
+                <summary className="loop-goal-dispatch-row" data-testid="sidebar-dispatched-row" data-dispatch-source={entry.source}>
+                  <IconChevron size={12} />
+                  <span className="wb-dispatch-name" title={entry.displayName}>{entry.displayName}</span>
+                  <span className="wb-dispatch-source">{t('loopx.hostTurns.externalActivity')}</span>
+                  <span className="wb-dispatch-state">{t('loopx.hostTurns.turn_open')}</span>
+                </summary>
+                <small>
+                  {entry.hostSurface && <strong>{entry.hostSurface}</strong>}
+                  {t('loopx.original.externalReadOnly')}
+                  {at && Number.isFinite(Date.parse(at)) && <time dateTime={at}>{formatDateTime(at)}</time>}
+                </small>
+              </details>;
+            }
             const icon = entry.source !== 'host_subagent' && agentById.get(entry.agentId)?.icon;
             const waiting = state === 'delivered' || state === 'read';
             return <button type="button" className="loop-goal-dispatch-row" key={entry.id}
