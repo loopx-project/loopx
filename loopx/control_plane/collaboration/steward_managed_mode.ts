@@ -524,6 +524,19 @@ function hasWorktreeRegistration(session: JsonObject): boolean {
     && BARE_SHA256_PATTERN.test(session.managed_worktree_registration);
 }
 
+function matchesReplanAttempt(prior: JsonObject, request: JsonObject, operation: string, obligation: unknown): boolean {
+  if (obligation == null) return !operation.startsWith("replan.");
+  if (typeof obligation !== "string" || !obligation || request.todo_id != null) return false;
+  const replan = "replan." + createHash("sha256").update(obligation).digest("hex").slice(0, 40);
+  // Match the current Quota obligation, including later automatic reviews.
+  const attempt = prior.status === "failed" && operation.endsWith(".precommit-retry")
+    ? operation.slice(0, -".precommit-retry".length) : operation;
+  if (attempt === replan) return true;
+  const prefix = replan + ".review.", index = attempt.slice(prefix.length);
+  return prior.automatic_advancement === true && attempt.startsWith(prefix)
+    && /^[1-9][0-9]*$/u.test(index) && Number.isSafeInteger(Number(index));
+}
+
 /** A fresh automatic check can offer one bounded pre-commit retry. Only
  * failures before a model turn started qualify. The normal worker still
  * rechecks the complete current request, budget, lease and cadence. */
@@ -535,20 +548,23 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   const actor = requireJsonObject(request.actor, "managed actor");
   const instance = String(request.turn_instance_id);
   const operation = instance.slice("managed-session.".length);
-  if (session.continue_goal !== true || request.work_kind !== "native_turn" || request.host !== "codex-app-server"
+  if (session.continue_goal !== true || request.work_kind !== "native_turn"
       || request.creation_request !== undefined || !instance.startsWith("managed-session.")
       || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true
       || prior.delta_count !== 0 || prior.upstream_turn_id != null
-      || basis.cooled !== true || basis.before_start !== true) return false;
-  if (!isDeepStrictEqual(prior.loopx_request, request)) {
+      || basis.cooled !== true || basis.before_start !== true
+      || !matchesReplanAttempt(prior, request, operation, basis.obligation)) return false;
+  const codex = request.host === "codex-app-server";
+  const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
+  if (!sameRequest) {
     // The current checkout and Goal lifetime have already been admitted.
     // An automatic attempt that never started may predate checkout isolation.
     // Only that one directory change is allowed, never a different revision.
     // Before the origin flag, only the automatic path supplied a choice
     // set, validated by requireAdvancementChoices. Explicit IDs are arbitrary.
     const legacyChoice = prior.automatic_advancement === undefined && request.advancement_choices !== undefined;
-    if (basis.journal !== "absent" || basis.obligation != null || (!legacyChoice && prior.automatic_advancement !== true)
+    if (!codex || basis.journal !== "absent" || basis.obligation != null || (!legacyChoice && prior.automatic_advancement !== true)
         || request.registered_watch !== undefined || !operation.startsWith("advancement.")
         || (request.advancement_choices === undefined && request.todo_id === null)
         || typeof session.managed_worktree !== "string" || actor.workspace_path !== session.managed_worktree
@@ -557,34 +573,29 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
           ...request, actor: {...actor, workspace_path: session.managed_workspace_path},
         })) return false;
   }
-  if (basis.obligation != null) {
-    if (typeof basis.obligation !== "string" || !basis.obligation || request.todo_id != null) return false;
-    const replan = "replan." + createHash("sha256").update(basis.obligation).digest("hex").slice(0, 40);
-    // Match the current Quota obligation on later automatic reviews as well.
-    // A user operation with a similar name cannot authorize recovery.
-    const attempt = prior.status === "failed" && operation.endsWith(".precommit-retry")
-      ? operation.slice(0, -".precommit-retry".length) : operation;
-    if (attempt !== replan) {
-      const prefix = replan + ".review.", index = attempt.slice(prefix.length);
-      if (prior.automatic_advancement !== true || !attempt.startsWith(prefix)
-          || !/^[1-9][0-9]*$/u.test(index) || !Number.isSafeInteger(Number(index))) return false;
-    }
-  }
   if (prior.status === "failed") {
-    return prior.error_code === "model_auth_unavailable" && prior.started_at === null && prior.first_event_at === null
+    return codex && prior.error_code === "model_auth_unavailable" && prior.started_at === null && prior.first_event_at === null
       && prior.response === null && prior.upstream_turn_id === null && basis.journal === "absent"
       && !operation.endsWith(".admission-retry");
   }
   if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
       || !result || result.schema_version !== "loopx_turn_execution_v0" || result.mode !== "run_once"
-      || result.ok !== false || result.replayed === true || !effects || effects.state_written !== false
+      || result.ok !== false || (result.replayed != null && result.replayed !== false)
+      || !effects || effects.state_written !== false
       || effects.quota_spent !== false || effects.scheduler_acknowledged !== false) return false;
-  if (result.error_code === "lock_acquire_timeout") {
+  // Admission already bound the host to this session. A refusal before any
+  // model started has the same evidence on all hosts. Only legacy Codex
+  // lock failures may use the original checkout migration above.
+  const changed = result.error_code === "quota_canonical_source_changed";
+  if (changed || result.error_code === "lock_acquire_timeout") {
+    if ((changed || !codex) && (!sameRequest || prior.automatic_advancement !== true)) return false;
     const selection = jsonObject(result.agent_selection);
     return result.effects_scope === "current_invocation" && effects.host_invoked === false
       && (result.agent_selection == null || (selection?.host_invoked === false && selection.todo_id == null))
+      && result.resume_turn_key == null && (result.quota_slot_spend_count == null || result.quota_slot_spend_count === 0)
       && result.status == null && result.result_kind == null && result.receipt == null && basis.journal === "absent";
   }
+  if (!codex) return false;
   const receipt = jsonObject(result.receipt), lineage = jsonObject(receipt?.lineage);
   const eligibility = jsonObject(receipt?.commit_eligibility);
   const inspection = jsonObject(basis.inspection), recovery = jsonObject(inspection?.recovery_decision);
