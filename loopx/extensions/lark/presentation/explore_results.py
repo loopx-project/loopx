@@ -15,6 +15,8 @@ topology source in the projection is for Feishu docs or any diagram renderer.
 from __future__ import annotations
 
 import json
+import os
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -268,9 +270,98 @@ class LarkExploreConfig:
         return table_id
 
 
+_MAX_EXPLORE_LOCAL_CONFIG_BYTES = 16 * 1024 * 1024
+
+
+def _read_regular_utf8_file(path: Path, *, max_bytes: int) -> tuple[str | None, str | None, bool]:
+    """Safely read a regular UTF-8 file without blocking on FIFOs or leaking paths.
+
+    Returns ``(text, error, exists)``.
+    """
+
+    try:
+        lstat_info = os.lstat(path)
+    except FileNotFoundError:
+        return None, None, False
+    except OSError:
+        return None, "config path is not readable", False
+    if stat.S_ISLNK(lstat_info.st_mode):
+        try:
+            stat_info = os.stat(path)
+        except FileNotFoundError:
+            return None, "config path is a broken symlink", True
+        except OSError:
+            return None, "config path is not readable", True
+    else:
+        stat_info = lstat_info
+    if stat.S_ISDIR(stat_info.st_mode):
+        return None, "config path must be a regular file, not a directory", True
+    if not stat.S_ISREG(stat_info.st_mode):
+        return None, "config path must be a regular file", True
+    if stat_info.st_size > max_bytes:
+        return None, "config file exceeds maximum size limit", True
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, open_flags)
+    except OSError:
+        return None, "config path is not readable", True
+    try:
+        fd_stat = os.fstat(fd)
+        if stat.S_ISDIR(fd_stat.st_mode):
+            return None, "config path must be a regular file, not a directory", True
+        if not stat.S_ISREG(fd_stat.st_mode):
+            return None, "config path must be a regular file", True
+        if fd_stat.st_size > max_bytes:
+            return None, "config file exceeds maximum size limit", True
+        chunks: list[bytes] = []
+        total = 0
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            while True:
+                chunk = handle.read(min(65536, max_bytes - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    return None, "config file exceeds maximum size limit", True
+                chunks.append(chunk)
+    except OSError:
+        return None, "config path is not readable", True
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        return b"".join(chunks).decode("utf-8-sig"), None, True
+    except UnicodeDecodeError:
+        return None, "config file must be valid UTF-8", True
+
+
 def read_lark_explore_local_config(path: Path) -> dict[str, object]:
-    config_path = path.expanduser()
-    if not config_path.exists():
+    try:
+        config_path = path.expanduser()
+    except RuntimeError:
+        return {
+            "ok": False,
+            "exists": False,
+            "schema_version": LARK_EXPLORE_LOCAL_CONFIG_VERSION,
+            "path": str(path),
+            "error": "config path contains an unresolvable user home directory",
+            "board": None,
+        }
+    raw_text, read_error, exists = _read_regular_utf8_file(
+        config_path,
+        max_bytes=_MAX_EXPLORE_LOCAL_CONFIG_BYTES,
+    )
+    if read_error is not None:
+        return {
+            "ok": False,
+            "exists": exists,
+            "schema_version": LARK_EXPLORE_LOCAL_CONFIG_VERSION,
+            "path": str(config_path),
+            "error": read_error,
+            "board": None,
+        }
+    if not exists or raw_text is None:
         return {
             "ok": True,
             "exists": False,
@@ -279,7 +370,7 @@ def read_lark_explore_local_config(path: Path) -> dict[str, object]:
             "board": None,
         }
     try:
-        payload = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        payload = json.loads(raw_text)
     except json.JSONDecodeError as exc:
         return {
             "ok": False,
@@ -496,6 +587,18 @@ def setup_lark_explore_board(
     commands: list[dict[str, object]] = []
     warnings: list[str] = []
     existing = read_lark_explore_local_config(config_path)
+    if existing.get("ok") is False:
+        return {
+            "ok": False,
+            "schema_version": LARK_EXPLORE_SCHEMA_VERSION,
+            "execute": execute,
+            "config_path": str(config_path),
+            "base_token": None,
+            "tables": {},
+            "commands": commands,
+            "warnings": warnings,
+            "error": f"invalid local board config: {existing.get('error')}",
+        }
     existing_board = _as_dict(existing.get("board"))
     existing_tables = _as_dict(existing_board.get("tables"))
     parsed_url = parse_lark_base_url(base_url) if base_url else {}
