@@ -2172,5 +2172,14 @@ def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, p
         calls = [json.loads(line) for line in trace.read_text().splitlines()]
         assert [call["policy"]["type"] for call in calls] == ["workspaceWrite"] * 6 + ["readOnly"] + ["workspaceWrite"] * 2 + ["readOnly"]
         assert len({call["thread"] for call in calls}) == 1
-        assert len(_spend_run_rows(runtime, goal)) == 9
+        charges = _spend_run_rows(runtime, goal)
+        assert len(charges) == len({row["turn_instance_id"] for row in charges}) == 9
+        assert [row.get("todo_id") for row in charges] == [todo] * 6 + [None] + [todo] * 2
+        work = [row["settlement_identity"] for row in _read_run_index(runtime, goal)
+                if row.get("classification") != "quota_slot_spent" and row.get("settlement_identity")]
+        for row in charges:
+            identity = row["settlement_identity"]
+            assert row["turn_instance_id"] == identity["turn_instance_id"]
+            assert row["effect_ref"] == identity["effect_id"] + "#quota_spend"
+            assert work.count(identity) == 1
         assert not request(route, {**settings, "continue_goal": False})["continue_goal"]

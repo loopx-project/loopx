@@ -34,10 +34,18 @@ def _reviewed_work(
 
     request = turn["loopx_request"]
     execution = completed_native_execution(turn)
-    if not execution or execution.get("result_kind") != "replan_required" or execution.get("status") != "committed":
+    if not execution or not isinstance(execution.get("resume_turn_key"), str):
         return set()
-    receipt = execution["receipt"]
-    obligation = receipt["lineage"]["replan_obligation_id"]
+    interrupted = execution if execution.get("ok") is False else None
+    if not interrupted and (execution.get("result_kind") != "replan_required" or execution.get("status") != "committed"):
+        return set()
+    goal, agent, key = actor["goal_id"], actor["agent_id"], execution["resume_turn_key"]
+    registry, root = native_goal_source(controller, goal)
+    journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
+    if not journal or journal.get("status") != "committed" or journal.get("result_kind") != "replan_required":
+        return set()
+    receipt = journal["receipt"]
+    obligation = receipt["lineage"].get("replan_obligation_id")
     client = turn["client_turn_id"]
     if not isinstance(obligation, str) or not isinstance(client, str):
         return set()
@@ -49,14 +57,16 @@ def _reviewed_work(
         if not attempt.isascii() or not attempt.isdigit() or attempt.startswith("0"):
             return set()
         operation += ".review." + attempt
-    if not _owned_execution(actor, turn, operation, None):
+    if key != receipt.get("turn_key") or not _owned_execution(actor, turn, operation, None):
         return set()
-    goal, agent, key = actor["goal_id"], actor["agent_id"], execution["resume_turn_key"]
-    if key != receipt.get("turn_key"):
-        return set()
-    registry, root = native_goal_source(controller, goal)
-    journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
-    if not journal or journal.get("receipt") != receipt or journal.get("settlement_result") != execution.get("settlement_result"):
+    if interrupted:
+        from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
+
+        if (turn.get("_automatic_continuation") is not True or journal["host"]["kind"] != request.get("host")
+                or (journal["plan"].get("goal_ref") or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
+            return set()
+        execution = execution_payload(journal["plan"], journal, execute=True, replayed=True, effects=empty_turn_effects())
+    elif execution.get("receipt") != receipt or journal.get("settlement_result") != execution.get("settlement_result"):
         return set()
     proposed = journal["host_result"]["agent_vision"]
     if not isinstance(proposed, Mapping):
@@ -93,7 +103,7 @@ def _reviewed_work(
         return set()
     return reviewed_work(
         execution, row, actor=actor, turn_instance_id=request["turn_instance_id"],
-        context=admitted["replan_context"]["context_id"],
+        context=admitted["replan_context"]["context_id"], interrupted=interrupted,
     )
 
 

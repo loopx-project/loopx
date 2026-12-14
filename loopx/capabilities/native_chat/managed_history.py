@@ -45,6 +45,9 @@ def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
             return {}
         ref["retained_only"] = True
     if client.startswith("managed.replan."):
+        # A later repair can commit the original journal without changing this immutable reply.
+        if result.get("ok") is False and result.get("resume_turn_key") and result.get("journal_observation"):
+            return ref
         return ref if result.get("result_kind") == "replan_required" and result.get("status") == "committed" else {}
     if not client.startswith("managed.advancement."):
         return {}
