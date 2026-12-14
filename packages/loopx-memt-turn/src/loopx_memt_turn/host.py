@@ -136,8 +136,13 @@ async def generate(session, tools, request: dict, config: Config) -> dict:
         raise AdapterError("typed_candidate_required")
     result = build_result(request, candidate, host_name="MemT Nano")
     plan = {**request, "transaction": {"turn_key": request["turn_key"]}}
-    if not validate_loopx_turn_host_result(plan, result)["ok"]:
+    checked = validate_loopx_turn_host_result(plan, result)
+    if not checked["ok"]:
         raise AdapterError("invalid_typed_candidate")
+    # Preserve the host wire format (e.g. agent_vision_json), but never persist
+    # an optional summary that Core omitted in favor of classification.
+    if "summary" not in checked["result"]:
+        result.pop("summary", None)
     return result
 
 

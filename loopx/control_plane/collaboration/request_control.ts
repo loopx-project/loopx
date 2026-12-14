@@ -277,6 +277,7 @@ export function requestControlView(entry: JsonObject, legacyAssessment: unknown 
       : {goal_ref: entry.goal_ref, receiver_agent_id: entry.agent_id}),
     revision: current.revision, control_version: state.operations.length,
     revision_digest: requestRevisionDigest(entry, current),
+    ...(current.revision > 1 ? {revision_created_at: current.created_at} : {}),
     brief: current.brief, reason: current.reason, read_at: readAt,
     read_readback: readAt !== null ? "recorded" : readUnavailable ? "unavailable" : "not_recorded",
     assessment: recorded,
