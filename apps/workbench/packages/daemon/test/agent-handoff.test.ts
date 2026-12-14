@@ -68,7 +68,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
   const facts = { dropPreparation: '', lookup: '', preparationIds: [] as string[], selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
     paused: undefined as boolean | undefined, laterTurn: false, unknownWake: false, guarded: false, conditions: [] as string[], onPrepare: undefined as (() => void) | undefined, onEnable: undefined as (() => void) | undefined,
-    enableFailure: 0, noReadback: false, afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
+    enableFailure: 0, noReadback: false, afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, createConflict: '', driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
   const target = { updated_at: 'verified', last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
     goal_instance_id: 'edition', session_mode: 'managed_runtime', agent_id: 'codex', executor_endpoint_id: 'codex',
     agent_model_id: model, agent_reasoning_effort: effort, active_turn_id: null, status: 'ready', continue_goal: false };
@@ -109,13 +109,16 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         }
         if (!body) return ok({ schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'writer',
           goal_instance_id: facts.instance, sessions: facts.opens ? [target] : [] });
+        if (facts.createConflict) return res.writeHead(409).end(JSON.stringify({ error_code: facts.createConflict }));
         if (facts.denySlot) return res.writeHead(424).end(JSON.stringify({ error_code: 'model_auth_unavailable' }));
         facts.opens++;
         if (body.subscription_slot) Object.assign(target, { subscription_slot: body.subscription_slot });
         assert.deepEqual(body, { goal_id: 'book', mode: 'new', managed_agent_id: 'writer', agent_id: 'codex',
+          if_no_managed_session: { goal_instance_id: 'edition', ...(facts.subscription ? {} : { subscription_slot: null }) },
           agent_model_id: model, agent_reasoning_effort: effort,
           ...(facts.subscription ? { subscription_slot: facts.subscription } : {}) });
-        return ok({ session_id: receiver, session: target, resumed: false });
+        return ok({ schema_version: 'loopx_chat_session_v1', session_id: receiver, session: target, resumed: false,
+          goal_id: 'book', agent_id: 'codex', agent_model_id: model });
       case '/api/chat/sessions/' + receiver: {
         const key = searchParams.get('client_turn_id');
         const match = key && submitted.get(key);
@@ -923,6 +926,25 @@ test('an idle AGY thread can still hold a native timer and must acknowledge its 
   assert.deepEqual(cancellations(), [sessionId]);
   assert.equal(manager.handoffContinuation(thread.id).parked, false);
 });
+
+for (const definitive of [true, false]) {
+  test('only a pre-creation member conflict releases the creating checkpoint: ' + definitive, async t => {
+    const { call, selection, facts, registryGoal } = await setup(t);
+    const input = await selection();
+    facts.createConflict = definitive ? 'managed_session_conflict' : 'unknown_conflict';
+    const first = await call(input);
+    assert.ok(first.status >= 400);
+    if (definitive) assert.equal(first.code, 'handoff_conflict');
+    assert.equal((await call()).handoff?.phase, definitive ? undefined : 'creating');
+    assert.equal(facts.opens + facts.turns + facts.enables, 0);
+    assert.equal(registryGoal().released, undefined);
+    facts.createConflict = '';
+    const retry = await call(input);
+    if (definitive) assert.equal(retry.handoff.phase, 'completed');
+    else assert.equal(retry.code, 'handoff_conflict');
+    assert.equal(facts.opens, Number(definitive));
+  });
+}
 
 test('an explicit native subscription survives retries and must match before any read or detachment', async t => {
   const { call, selection, facts, registryGoal } = await setup(t);
