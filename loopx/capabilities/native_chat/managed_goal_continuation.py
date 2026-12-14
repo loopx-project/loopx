@@ -530,7 +530,7 @@ def _next_advancement(
     for step in range(max_turns):
         operation = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}" if step else base
         cache: dict[str, Mapping[str, object] | None] = {}
-        candidate_operation = resolve_advancement_attempt_id(store, actor, operation, cache=cache)
+        candidate_operation = resolve_advancement_attempt_id(store, actor, operation, cache=cache, controller=controller)
         if candidate_operation is not None:
             if not attempts:
                 return candidate_operation

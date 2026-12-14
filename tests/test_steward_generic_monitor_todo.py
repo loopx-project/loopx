@@ -596,8 +596,9 @@ def _failed_validation(*, result_kind, receipt):
     }
 
 
+@pytest.mark.parametrize("replan_committed", [False, True])
 def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retry_unwedges_once(
-    steward, tmp_path, monkeypatch,
+    steward, tmp_path, monkeypatch, replan_committed,
 ) -> None:
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, _, _ = steward
@@ -752,6 +753,13 @@ def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retr
         "repository": repo,
         "items": [],
     })
+    if replan_committed:
+        store.append_event(sid, failed_turn["turn_id"], kind="native_loopx.replan_result",
+                           payload={"status": "committed", "result_kind": "replan_required"})
+        assert pump_steward_monitors(runtime) == []
+        retry_id = native_steward_client_id(actor, base_token + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
+        assert store.turn_for_client(sid, retry_id) is None
+        return
     # Re-create store turn only once: pump_steward_monitors should dispatch .precommit-retry.
     retry_turns = pump_steward_monitors(runtime)
     assert len(retry_turns) == 1

@@ -510,7 +510,7 @@ def _process_steward_binding(
     advancement_dispatched = False
     if fg_can_dispatch:
         for adv in service.runnable_advancement_todos(actor, todos=todos):
-            turn_id_token = resolve_advancement_turn_id(controller.store, actor, adv)
+            turn_id_token = resolve_advancement_turn_id(controller.store, actor, adv, controller=controller)
             if turn_id_token is None:
                 continue
             adv_todo_id = str(adv["todo_id"])
