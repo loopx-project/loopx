@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -8,10 +9,16 @@ import sys
 import pytest
 
 
-def _run_cli(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+def _run_cli(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-m", "loopx.cli", "--format", "json", *args],
         cwd=str(cwd),
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -161,3 +168,67 @@ def test_authority_shadow_valid_goal_succeeds_from_external_cwd(
     assert drain_payload["ok"] is True
     assert drain_payload["outcome"] == "nothing_pending"
     assert not (external_cwd / ".loopx-runtime").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks and ~user home expansion")
+def test_authority_shadow_handles_missing_user_and_parent_symlink_targets(
+    tmp_path: Path,
+) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    registry = _write_registry(tmp_path)
+    registry_bytes_before = registry.read_bytes()
+    env = {**os.environ, "HOME": str(fake_home)}
+
+    broken_link = tmp_path / "broken-parent"
+    broken_link.symlink_to(tmp_path / "missing-target")
+    regular_file = tmp_path / "not-a-dir.txt"
+    regular_file.write_text("x", encoding="utf-8")
+
+    for bad_rt in (
+        "~loopx-missing-account/rt",
+        str(broken_link),
+        str(broken_link / "rt"),
+        str(regular_file),
+        str(regular_file / "rt"),
+    ):
+        completed = _run_cli(
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                bad_rt,
+                "authority-shadow",
+                "status",
+                "--goal-id",
+                "goal-a",
+            ],
+            cwd=tmp_path,
+            env=env,
+        )
+        assert completed.returncode == 1, completed.stderr
+        assert "Traceback" not in completed.stderr
+        payload = json.loads(completed.stdout)
+        assert payload["ok"] is False
+        assert payload["error_code"] == "ValueError"
+        assert "--runtime-root" in payload["error"]
+    assert registry.read_bytes() == registry_bytes_before
+
+    valid_parent = tmp_path / "valid-parent"
+    valid_parent.symlink_to(fake_home)
+    ok_res = _run_cli(
+        [
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(valid_parent / "rt"),
+            "authority-shadow",
+            "status",
+            "--goal-id",
+            "goal-a",
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert ok_res.returncode == 0, ok_res.stderr
+    assert json.loads(ok_res.stdout)["ok"] is True

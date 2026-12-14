@@ -137,6 +137,19 @@ def register_authority_shadow_command(
     )
 
 
+def _validate_directory_target(path: Path, flag: str) -> Path:
+    if path.is_symlink() and not path.is_dir():
+        raise ValueError(f"{flag} symlink target is not an existing directory")
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"{flag} must be a directory, not a file")
+    for parent in path.parents:
+        if parent.is_symlink() and not parent.is_dir():
+            raise ValueError(f"{flag} parent symlink target is not an existing directory")
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"{flag} parent path must be a directory")
+    return path
+
+
 def handle_authority_shadow_command(
     args: argparse.Namespace,
     *,
@@ -159,9 +172,16 @@ def handle_authority_shadow_command(
             if runtime_root_arg is not None and not str(runtime_root_arg).strip():
                 raise ValueError("--runtime-root must be a non-empty path")
             goal_id = validate_goal_id_path_segment(str(args.goal_id))
+            rt_flag = "--runtime-root" if runtime_root_arg is not None else "common_runtime_root"
             # The same resolver every writer hook uses, so drain and status address
             # the lineage those hooks wrote.
-            runtime_root = effective_runtime_root(registry_path, runtime_root_arg)
+            try:
+                runtime_root = effective_runtime_root(registry_path, runtime_root_arg)
+            except RuntimeError as exc:
+                raise ValueError(
+                    f"{rt_flag} could not expand home directory: {exc}"
+                ) from exc
+            _validate_directory_target(runtime_root, rt_flag)
             if action == "drain":
                 if args.max_entries < 1:
                     raise ValueError("--max-entries must be at least 1")
