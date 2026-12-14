@@ -514,6 +514,19 @@ def test_cli_two_cycle_deny_deduplication_and_explicit_reopen_generation(
     rc_s1, s1 = _run_cli_json(status_args)
     assert rc_s1 == 0 and s1["pending_request_count"] == 1
 
+    # Chat-only deny without --request-id must fail closed in both preview and execute and leave pending intact.
+    for extra in ([], ["--execute"]):
+        rc_bad_deny, bad_deny = _run_cli_json(
+            [
+                "--format", "json", "lark-inbox", "speak-decide",
+                "--project", str(project), "--config", str(cfg),
+                "--chat-id", chat_id, "--decision", DECISION_DENY, *extra,
+            ]
+        )
+        assert rc_bad_deny != 0 and bad_deny["ok"] is False and "request_id" in str(bad_deny.get("error") or "")
+    rc_s1b, s1b = _run_cli_json(status_args)
+    assert rc_s1b == 0 and s1b["pending_request_count"] == 1
+
     decide_args = [
         "--format", "json", "lark-inbox", "speak-decide",
         "--project", str(project), "--config", str(cfg),

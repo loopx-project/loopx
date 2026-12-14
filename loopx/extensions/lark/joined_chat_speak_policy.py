@@ -539,6 +539,8 @@ def decide_speak_grant(
                 }
         if decision == DECISION_APPROVE_ONCE and (target_req is None or not target_req.get("message_id")):
             raise ValueError("approve_once requires a request bound to a specific message_id")
+        if decision == DECISION_DENY and target_req is None:
+            raise ValueError("deny requires a specific request_id")
 
         existing = state["chats"].get(cleaned_chat_id)
         prev_policy = str((existing or {}).get("speak_policy") or SPEAK_POLICY_OBSERVE_ONLY)
