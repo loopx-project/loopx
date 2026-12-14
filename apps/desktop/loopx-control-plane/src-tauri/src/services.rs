@@ -2935,8 +2935,9 @@ raise SystemExit(1)
         use std::net::TcpListener;
 
         let dir = tempfile::tempdir().unwrap();
-        let expected_workdirs = dir.path().join("workbench-data/workdirs.json");
-        let other_workdirs = dir.path().join("other-data/workdirs.json");
+        let expected_workdirs = dir.path().join("workbench-data").join("workdirs.json");
+        let other_workdirs = dir.path().join("other-data").join("workdirs.json");
+        let expected_shell_arg = shell_quote_hint(&expected_workdirs.display().to_string());
         fs::create_dir_all(expected_workdirs.parent().unwrap()).unwrap();
         fs::create_dir_all(other_workdirs.parent().unwrap()).unwrap();
 
@@ -3000,13 +3001,12 @@ raise SystemExit(1)
         let missing_notice = missing_notice.expect("missing scan_roots_file must emit a recovery notice");
         assert!(missing_notice.contains("without `--scan-roots-file`"), "{missing_notice}");
         assert!(
-            missing_notice.contains(&format!("--scan-roots-file {}", expected_workdirs.display())),
+            missing_notice.contains(&format!("--scan-roots-file {expected_shell_arg}")),
             "{missing_notice}"
         );
         assert!(
             missing_notice.contains(&format!(
-                "LOOPX_CHAT_SCAN_ROOTS_FILE={} scripts/macos-dashboard-launchagent.sh restart",
-                expected_workdirs.display()
+                "LOOPX_CHAT_SCAN_ROOTS_FILE={expected_shell_arg} scripts/macos-dashboard-launchagent.sh restart"
             )),
             "{missing_notice}"
         );
@@ -3021,13 +3021,12 @@ raise SystemExit(1)
             "{different_notice}"
         );
         assert!(
-            different_notice.contains(&format!("--scan-roots-file {}", expected_workdirs.display())),
+            different_notice.contains(&format!("--scan-roots-file {expected_shell_arg}")),
             "{different_notice}"
         );
         assert!(
             different_notice.contains(&format!(
-                "LOOPX_CHAT_SCAN_ROOTS_FILE={} scripts/macos-dashboard-launchagent.sh restart",
-                expected_workdirs.display()
+                "LOOPX_CHAT_SCAN_ROOTS_FILE={expected_shell_arg} scripts/macos-dashboard-launchagent.sh restart"
             )),
             "{different_notice}"
         );
@@ -3037,7 +3036,15 @@ raise SystemExit(1)
         matching_result.expect("matching scan_roots_file should reuse cleanly");
         assert!(matching_notice.is_none(), "matching scan_roots_file should emit no notice: {matching_notice:?}");
 
-        // 4. Paths containing spaces are shell-quoted in the LaunchAgent recovery hint.
+        // 4. Plain POSIX paths stay unquoted; paths with spaces or backslashes/tildes are single-quoted.
+        assert_eq!(
+            shell_quote_hint("/var/tmp/workbench-data/workdirs.json"),
+            "/var/tmp/workbench-data/workdirs.json"
+        );
+        assert_eq!(
+            shell_quote_hint(r"C:\Users\RUNNER~1\AppData\Local\Temp\workdirs.json"),
+            r"'C:\Users\RUNNER~1\AppData\Local\Temp\workdirs.json'"
+        );
         let spaced = expected_workdirs
             .parent()
             .unwrap()
