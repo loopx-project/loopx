@@ -9,6 +9,7 @@ from pathlib import Path
 from ..bootstrap_command_pack import (
     START_GOAL_CAPABILITY_ROUTES,
     START_GOAL_HOST_SURFACES,
+    BootstrapInputValidationError,
     GoalCapabilityUnavailable,
     build_start_goal_guided_packet,
     build_start_goal_host_surface_selection_packet,
@@ -504,7 +505,7 @@ def handle_start_goal_command(
                 runtime_root_arg=runtime_root_arg,
                 display_name=display_name,
             )
-    except GoalCapabilityUnavailable as exc:
+    except (GoalCapabilityUnavailable, BootstrapInputValidationError) as exc:
         payload = {
             "ok": False,
             "schema_version": "loopx_start_goal_guided_v0",
