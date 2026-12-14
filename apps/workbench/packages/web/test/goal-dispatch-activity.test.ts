@@ -144,3 +144,20 @@ test('the same agent on distinct Core hosts is never collapsed onto one local ta
   assert.equal(extract([start, end], goalId, [collision])[0].target.kind, 'none');
   assert.equal(extract([start, { ...end, threadId: 'other' }], goalId)[0].state, 'running');
 });
+
+test('one attached native role can be live while its local shell is idle; preserve distinct hosts and handoffs', () => {
+  const source = { id: 'review', status: 'idle', agent: 'adapter',
+    loopx: { goalId, nativeHistory: true, source: 'acp', attachedAgentId: 'reviewer' } } as Thread;
+  const live = turn('turn_open', 'reviewer');
+  const project = (threads: Thread[], ...turns: HostTurnThread[]) => {
+    const summary = derive({ goalId, localThreads: threads, goal: goal(...turns) });
+    return filterSidebarDispatchedEntries(summary, threads);
+  };
+  assert.deepEqual(project([source], live), []);
+  assert.equal(project([source], { ...live, host: 'other' }).length, 1);
+  assert.equal(project([source], live, { ...live, host: 'other' }).length, 2);
+  assert.equal(project([source, { ...source, id: 'other' }], live).length, 1);
+  assert.equal(project([{ ...source, loopx: { ...source.loopx!, attachedAgentId: null } }], live).length, 1);
+  const transferred = { ...source, loopx: { ...source.loopx, handoff: { phase: 'completed' } } } as Thread;
+  assert.equal(project([transferred], live).length, 1);
+});

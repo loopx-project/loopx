@@ -1566,16 +1566,20 @@ export class StewardDispatchService {
     return row ? this.hydrateTask(rowToTask(row)) : null;
   }
 
-  // Multiple conversations can share one Goal. A parent query only owns its
-  // own children, including older rows carrying a parent but no Goal. Only an
-  // explicit Goal-only query can aggregate across conversations.
+  // A parent can be rebound to a new instance of the same Goal. Keep both
+  // history and supervision scoped to the dispatch lifetime. Only a Goal-only
+  // query aggregates across conversations.
   private taskScopeFilter(input: { goalId?: string | null; parentThreadId?: string | null }) {
-    const { goalId, parentThreadId } = this.resolveMainScope(input);
+    const { goalId, parentThreadId, goalInstanceId } = this.resolveMainScope(input);
     const where: string[] = [];
-    const args: string[] = [];
+    const args: Array<string | null> = [];
     if (parentThreadId) {
       where.push('parent_thread_id = ?');
       args.push(parentThreadId);
+      // Other channels never record a Main binding. IS also matches two legacy nulls.
+      where.push(`(json_extract(return_route_json, '$.channel') IS NOT 'main_conversation'
+        OR json_extract(return_route_json, '$.goalInstanceId') IS ?)`);
+      args.push(goalInstanceId);
     }
     if (goalId) {
       where.push(parentThreadId ? '(parent_goal_id = ? OR parent_goal_id IS NULL)' : 'parent_goal_id = ?');

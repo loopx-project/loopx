@@ -2911,8 +2911,10 @@ test('automatic supervision requires the original parent instance for grants and
     supervision.setLoopAutoSupervision({ ...route, enabled: false });
     assert.deepEqual(supervision.setLoopAutoSupervision({ ...route, enabled: true }).grantedTaskIds, []);
     assert.throws(() => supervision.grantTaskSupervision(task.id), /parent_goal_mismatch/);
-    assert.ok(supervision.getTaskGrant(task.id)?.revokedAt);
+    assert.equal(supervision.getTaskGrant(task.id)?.revokedAt, null);
     h.loopx.bindings.set(main.id, original);
+    assert.deepEqual(supervision.setLoopAutoSupervision({ ...route, enabled: false }).revokedTaskIds, [task.id]);
+    assert.ok(supervision.getTaskGrant(task.id)?.revokedAt);
     assert.deepEqual(supervision.setLoopAutoSupervision({ ...route, enabled: true }).grantedTaskIds, [task.id]);
     assert.equal((await supervision.tick(h.now())).reviewsRun, 1);
     assert.equal(supervision.listTaskReviews(task.id).length, 1);
@@ -2945,19 +2947,31 @@ test('standing supervision stays with the instance that authorized future childr
     assert.equal(paused?.standingIntent, null);
     const armed = supervision.setLoopAutoSupervision({ ...scope, enabled: true });
     assert.deepEqual(armed.grantedTaskIds, []);
-    h.loopx.bindings.set(main.id, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
-    const { task } = await h.ledger.dispatch.sessionHandoff({
+    const spawn = () => h.ledger.dispatch.sessionHandoff({
       mode: 'spawn', agent: 'codex', cwd: h.ws, title: 'Check parser', objective: 'Inspect parser',
       readonly: true, returnRoute: { channel: 'main_conversation', ...scope },
     });
+    const { task: first } = await spawn();
+    await waitFor(() => h.ledger.dispatch.getTask(first.id)?.status === 'idle');
+    const grant = supervision.getTaskGrant(first.id);
+    assert.equal(grant?.revokedAt, null);
+    h.loopx.bindings.set(main.id, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
+    const { task } = await spawn();
     assert.equal(supervision.getTaskGrant(task.id), null);
     await supervision.tick(h.now());
     assert.equal(supervision.getTaskGrant(task.id), null);
     assert.equal(supervision.getLoopSupervisionPolicy(scope)?.standingIntent, null);
     const replacement = supervision.setLoopAutoSupervision({ ...scope, enabled: true });
     assert.deepEqual(replacement.grantedTaskIds, [task.id]);
-    supervision.setLoopAutoSupervision({ ...scope, enabled: false });
+    const disabled = supervision.setLoopAutoSupervision({ ...scope, enabled: false });
+    assert.deepEqual(disabled.revokedTaskIds, [task.id]);
+    assert.deepEqual(h.ledger.dispatch.listTasks(scope).map(t => t.id), [task.id]);
+    assert.equal(h.ledger.dispatch.listTasks({ goalId: original.goalId }).length, 2);
+    h.loopx.bindings.set(main.id, { ...original, goalInstanceId: null });
+    assert.deepEqual(h.ledger.dispatch.listTasks(scope), []);
     h.loopx.bindings.set(main.id, original);
+    assert.deepEqual(supervision.getTaskGrant(first.id), grant);
+    assert.deepEqual(h.ledger.dispatch.listTasks(scope).map(t => t.id), [first.id]);
     assert.equal(supervision.getLoopSupervisionPolicy(scope)?.enabled, true);
   } finally {
     await h.close();
