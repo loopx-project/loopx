@@ -200,7 +200,8 @@ def _heartbeat_prompt_commands(
         source=VISIBLE_GOAL_SLOT_SPEND_SOURCE if native_goal_host else DEFAULT_SLOT_SPEND_SOURCE,
     )
     quota_guard = guard(
-        available_capabilities=normalized_available_capabilities, heartbeat_turn_receipt=not native_goal_host,
+        available_capabilities=normalized_available_capabilities,
+        heartbeat_turn_receipt=not native_goal_host and bool(normalized_agent_id),
     )
     quota_spend = spend(available_capabilities=normalized_available_capabilities)
     scheduler_args = render_scheduler_execution_args(**scheduler)

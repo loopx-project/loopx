@@ -1266,11 +1266,20 @@ def test_traex_activation_omits_unused_plaintext_visible_goal_command() -> None:
 
 
 def test_generic_cli_prompt_does_not_imply_traex_visible_goal() -> None:
-    payload = _thin_heartbeat_prompt(goal_id="generic-cli-fixture", runtime_profile="generic_cli")
+    scoped = build_heartbeat_prompt(
+        goal_id="generic-cli-fixture",
+        agent_id="generic-cli-agent",
+        thin=True,
+        runtime_profile="generic_cli",
+    )
+    unscoped = _thin_heartbeat_prompt(goal_id="generic-cli-fixture", runtime_profile="generic_cli")
 
-    assert payload["interface_budget"]["mode"] == "thin"
-    assert "--turn-instance-id" in payload["quota_guard_command"]
-    assert "visible TraeX `/goal` task" not in payload["task_body"]
+    assert scoped["interface_budget"]["mode"] == "thin"
+    assert "--turn-instance-id" in scoped["quota_guard_command"]
+    assert "visible TraeX `/goal` task" not in scoped["task_body"]
+    assert unscoped["interface_budget"]["mode"] == "thin"
+    assert "--turn-instance-id" not in unscoped["quota_guard_command"]
+    assert "visible TraeX `/goal` task" not in unscoped["task_body"]
 
 
 def test_ambiguous_codex_requires_app_ide_or_cli_selection() -> None:

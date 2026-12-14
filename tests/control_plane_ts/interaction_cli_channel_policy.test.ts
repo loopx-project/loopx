@@ -131,3 +131,45 @@ test("interaction CLI channel policy owns spend policy, auxiliary monitor availa
   assert.throws(() => projectInteractionNextCliActions("bad"), EffectRuntimeRequestError);
   assert.throws(() => projectInteractionCliChannel(null), EffectRuntimeRequestError);
 });
+
+test("unscoped interaction CLI actions omit --turn-instance-id when agent identity is absent", () => {
+  const unscopedDueMonitor = projectInteractionNextCliActions({
+    mode: "monitor_due",
+    goal_id: "g1",
+    command_prefix: "loopx",
+    host_shell_command_prefix: "loopx",
+    scoped_cli_args: "",
+    scheduler_args: " --antigravity_app",
+    goal_ref_arg: "",
+    turn_instance_id: null,
+    turn_instance_arg_concrete: null,
+    turn_instance_arg_default: '--turn-instance-id "${LOOPX_TURN:?}"',
+    heartbeat_turn_receipt_enabled: false,
+    turn_scoped_settlement_enabled: false,
+    result_hash_env_arg: '"${LOOPX_MONITOR_RESULT_HASH:?}"',
+    primary_due_monitor: { todo_id: "todo_mon_1", target_key: "pr:11048" },
+  });
+  const dueActions = unscopedDueMonitor.next_cli_actions as string[];
+  assert.equal(dueActions.length, 2);
+  assert.match(dueActions[0], /quota monitor-poll --goal-id g1 --antigravity_app --execute$/);
+  assert.match(dueActions[1], /quota should-run --goal-id g1 --antigravity_app$/);
+  assert.ok(dueActions.every((action) => !action.includes("--turn-instance-id")));
+  assert.ok(dueActions.every((action) => !action.includes("--use-current-task-lease")));
+
+  const unscopedQuietSkip = projectInteractionNextCliActions({
+    mode: "monitor_quiet_skip",
+    goal_id: "g1",
+    command_prefix: "loopx",
+    host_shell_command_prefix: "loopx",
+    scoped_cli_args: "",
+    scheduler_args: " --antigravity_app",
+    goal_ref_arg: "",
+    turn_instance_id: null,
+    turn_instance_arg_default: '--turn-instance-id "${LOOPX_TURN:?}"',
+    heartbeat_turn_receipt_enabled: false,
+    turn_scoped_settlement_enabled: false,
+  });
+  const quietActions = unscopedQuietSkip.next_cli_actions as string[];
+  assert.equal(quietActions.length, 2);
+  assert.ok(quietActions.every((action) => !action.includes("--turn-instance-id")));
+});

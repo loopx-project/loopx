@@ -726,9 +726,11 @@ def _build_cli_actions_request(
         "turn_instance_arg_default": turn_instance_arg(),
         "result_hash_env_arg": required_environment_arg(AUXILIARY_MONITOR_RESULT_HASH_ENV),
         "heartbeat_turn_receipt_enabled": (
-            scheduler_runtime_profile_for_execution_context(scheduler_execution_context)
+            bool(_optional_str(agent_identity.get("agent_id")))
+            and scheduler_runtime_profile_for_execution_context(scheduler_execution_context)
             in APP_HEARTBEAT_SETTLEMENT_RUNTIME_PROFILES
         ),
+        "turn_scoped_settlement_enabled": bool(_optional_str(agent_identity.get("agent_id"))),
         "selection_command_with_args": selection_command_with_args,
         "turn_reentry_action": turn_reentry_action,
         "pending_capability_intent_command": (

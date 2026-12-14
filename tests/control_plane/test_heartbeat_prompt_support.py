@@ -660,3 +660,263 @@ def test_antigravity_app_heartbeat_prompt_guides_inplace_schedule_patrol_within_
     assert "automation_update" in codex_body
     assert 'TimerCondition="any"' not in codex_body
     assert "DurationSeconds=max(180, interval*60)" not in codex_body
+
+
+@pytest.mark.parametrize(
+    "runtime_profile",
+    ("antigravity_app", "codex_app_heartbeat", "trae_app", "generic_cli"),
+)
+def test_unscoped_heartbeat_prompt_omits_turn_instance_id_and_executes_quota_guard(
+    tmp_path: Path,
+    runtime_profile: str,
+) -> None:
+    import json
+    import shlex
+    import subprocess
+    import sys
+
+    goal_id = f"unscoped-{runtime_profile.replace('_', '-')}"
+    project = tmp_path / "project"
+    project.mkdir(parents=True)
+    registry = project / ".loopx" / "registry.json"
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir(parents=True)
+
+    boot = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            "bootstrap",
+            "--project",
+            str(project),
+            "--goal-id",
+            goal_id,
+            "--objective",
+            "Verify unscoped heartbeat prompt guard execution",
+            "--no-global-sync",
+        ],
+        cwd=project,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert boot.returncode == 0, boot.stderr or boot.stdout
+
+    todo_add = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            "todo",
+            "add",
+            "--goal-id",
+            goal_id,
+            "--role",
+            "agent",
+            "--priority",
+            "P1",
+            "--text",
+            "Run one bounded task.",
+        ],
+        cwd=project,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert todo_add.returncode == 0, todo_add.stderr or todo_add.stdout
+
+    unscoped = build_heartbeat_prompt(
+        goal_id=goal_id,
+        registry_path=registry,
+        runtime_root=runtime_root,
+        runtime_profile=runtime_profile,
+        thin=True,
+    )
+    scoped = build_heartbeat_prompt(
+        goal_id=goal_id,
+        agent_id="worker-a",
+        registry_path=registry,
+        runtime_root=runtime_root,
+        runtime_profile=runtime_profile,
+        thin=True,
+    )
+
+    assert "--turn-instance-id" not in str(unscoped["quota_guard_command"])
+    assert "--turn-instance-id" not in str(unscoped["task_body"])
+    assert '--turn-instance-id "${LOOPX_TURN:?}"' in str(scoped["quota_guard_command"])
+    assert "--agent-id worker-a" in str(scoped["quota_guard_command"])
+
+    guard_tokens = shlex.split(str(unscoped["quota_guard_command"]))
+    assert guard_tokens[0] == "loopx"
+    completed = subprocess.run(
+        [sys.executable, "-m", "loopx.cli", *guard_tokens[1:], "--context-delivery", "off"],
+        cwd=project,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    guard_payload = json.loads(completed.stdout)
+    assert guard_payload["ok"] is True
+    assert guard_payload["should_run"] is True
+    assert guard_payload.get("error_code") != "QUOTA_VALIDATION_FAILED"
+    interaction_actions = (
+        guard_payload.get("interaction_contract", {})
+        .get("cli_channel", {})
+        .get("next_cli_actions", [])
+    )
+    assert all("--turn-instance-id" not in str(action) for action in interaction_actions)
+
+    # Negative invariant: explicitly passing --turn-instance-id without --agent-id still fails closed.
+    rejected = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            *guard_tokens[1:],
+            "--turn-instance-id",
+            "2026-12-14T00:00:00Z",
+            "--context-delivery",
+            "off",
+        ],
+        cwd=project,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert rejected.returncode != 0
+    rejected_payload = json.loads(rejected.stdout)
+    assert rejected_payload["ok"] is False
+    assert rejected_payload["error_code"] == "QUOTA_VALIDATION_FAILED"
+
+
+def test_unscoped_due_monitor_executes_projected_monitor_poll_without_turn_id(tmp_path: Path) -> None:
+    import json
+    import shlex
+    import subprocess
+    import sys
+
+    goal_id = "unscoped-due-monitor-fixture"
+    project = tmp_path / "project"
+    project.mkdir(parents=True)
+    registry = project / ".loopx" / "registry.json"
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir(parents=True)
+
+    boot = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            "bootstrap",
+            "--project",
+            str(project),
+            "--goal-id",
+            goal_id,
+            "--objective",
+            "Verify unscoped due monitor poll execution",
+            "--no-global-sync",
+        ],
+        cwd=project,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert boot.returncode == 0, boot.stderr or boot.stdout
+
+    monitor_add = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            "todo",
+            "add",
+            "--goal-id",
+            goal_id,
+            "--role",
+            "agent",
+            "--priority",
+            "P1",
+            "--task-class",
+            "continuous_monitor",
+            "--action-kind",
+            "external_evidence_poll",
+            "--target-key",
+            "watch:unscoped-fixture",
+            "--cadence",
+            "10m",
+            "--next-due-at",
+            "2020-01-01T00:00:00Z",
+            "--expires-at",
+            "2099-01-01T00:00:00Z",
+            "--text",
+            "Poll unscoped watch target.",
+        ],
+        cwd=project,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert monitor_add.returncode == 0, monitor_add.stderr or monitor_add.stdout
+
+    unscoped = build_heartbeat_prompt(
+        goal_id=goal_id,
+        registry_path=registry,
+        runtime_root=runtime_root,
+        runtime_profile="antigravity_app",
+        thin=True,
+    )
+    guard_tokens = shlex.split(str(unscoped["quota_guard_command"]))
+    guard = subprocess.run(
+        [sys.executable, "-m", "loopx.cli", *guard_tokens[1:], "--context-delivery", "off"],
+        cwd=project,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert guard.returncode == 0, guard.stderr or guard.stdout
+    guard_payload = json.loads(guard.stdout)
+    assert guard_payload["ok"] is True
+    actions = guard_payload["interaction_contract"]["cli_channel"]["next_cli_actions"]
+    assert all("--turn-instance-id" not in str(action) for action in actions)
+    poll_commands = [str(action) for action in actions if "quota monitor-poll" in str(action)]
+    assert poll_commands, actions
+
+    poll_tokens = shlex.split(poll_commands[0])
+    assert poll_tokens[0] == "loopx"
+    poll = subprocess.run(
+        [sys.executable, "-m", "loopx.cli", "--format", "json", *poll_tokens[1:]],
+        cwd=project,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert poll.returncode == 0, poll.stderr or poll.stdout
+    poll_payload = json.loads(poll.stdout)
+    assert poll_payload["ok"] is True
+    assert poll_payload["appended"] is True

@@ -424,6 +424,7 @@ export function resolveInteractionNextCliActions(request: JsonObject): string[] 
     : "on missing/write_failed heartbeat_receipt only: retry the current " +
       "host packet's typed quota guard with the same heartbeat turn id";
   const heartbeatTurnReceiptEnabled = request.heartbeat_turn_receipt_enabled === true;
+  const turnScopedSettlementEnabled = request.turn_scoped_settlement_enabled !== false;
 
   if (mode === "governed_capability_intent") {
     const intentCommand = optionalNonEmptyString(request.pending_capability_intent_command);
@@ -455,6 +456,9 @@ export function resolveInteractionNextCliActions(request: JsonObject): string[] 
   }
   const primaryDueMonitor = optionalObject(request.primary_due_monitor);
   if (primaryDueMonitor) {
+    if (!turnScopedSettlementEnabled) {
+      return [typedMonitorPoll, typedQuotaGuard];
+    }
     return dueMonitorCliActions(primaryDueMonitor, {
       goalId,
       hostShellCommandPrefix,
