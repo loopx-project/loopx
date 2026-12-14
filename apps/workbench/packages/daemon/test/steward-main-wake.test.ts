@@ -2409,6 +2409,42 @@ test('stop during directory admission withdraws only the submitted continuation'
   }
 });
 
+test('promotion during admission keeps its Goal binding after the worker is refused', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  try {
+    const dispatch = h.ledger.dispatch;
+    const thread = await h.manager.createThread({ agent: 'codex', cwd: h.ws, title: 'Summary' });
+    const original = h.loopx.requireOrdinaryTurn.bind(h.loopx);
+    h.loopx.requireOrdinaryTurn = async target => {
+      await original(target);
+      if (target.id === thread.id) { entered.resolve(); await resume.promise; }
+    };
+    const pending = dispatch.sessionHandoff({
+      mode: 'continue', targetKind: 'workbench_thread', targetId: thread.id, message: 'Review', readonly: true,
+    });
+    await entered.promise;
+    const task = dispatch.latestTaskForThread(thread.id)!;
+    const goalId = 'review-summary';
+    h.loopx.bindings.set(thread.id, {
+      goalId, goalAgentId: 'codex', managedAgentId: null, goalInstanceId: null,
+      workspace: h.ws, permission: 'read_only', goalTitle: 'Review', basis: 'workbench', source: 'promote_attach',
+    });
+    const promoted = await dispatch.promoteTaskToGoal(task.id, { mode: 'attach', goalId });
+    resume.resolve();
+    await assert.rejects(pending, /user_intervened/);
+    const final = dispatch.getTask(task.id)!;
+    assert.equal(h.turnStartsFor(thread.id).length, 0);
+    assert.equal(final.promotedGoalId, goalId);
+    assert.equal(final.promotedAt, promoted.task.promotedAt);
+    assert.equal(final.supervisionFenced, true);
+  } finally {
+    resume.resolve();
+    await h.close();
+  }
+});
+
 test('a direct continuation can be withdrawn before admission without opting in to queueing', async () => {
   const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
   const entered = Promise.withResolvers<void>();

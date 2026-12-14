@@ -1036,6 +1036,8 @@ export class StewardDispatchService {
       );
   }
 
+  // Goal promotion has its own atomic writes. A stale launch snapshot must
+  // never clear a handoff that Core accepted during asynchronous admission.
   private updateTask(task: StewardTaskRecord): void {
     this.deps.store.db
       .prepare(
@@ -1053,10 +1055,7 @@ export class StewardDispatchService {
           error_message = ?,
           updated_at = ?,
           started_at = ?,
-          settled_at = ?,
-          promoted_goal_id = ?,
-          promoted_at = ?,
-          supervision_fenced = ?
+          settled_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -1074,9 +1073,6 @@ export class StewardDispatchService {
         task.updatedAt,
         task.startedAt,
         task.settledAt,
-        task.promotedGoalId,
-        task.promotedAt,
-        task.supervisionFenced ? 1 : 0,
         task.id,
       );
   }
@@ -2109,8 +2105,9 @@ export class StewardDispatchService {
       if (settled?.status === 'cancelled') return { task: settled, turnId: null, queuedId: null };
       const origClientRequestId = task.clientRequestId ?? null;
       const neverStarted = task.threadId === null;
-      task.startedAt = prevStartedAt;
-      this.failTaskLaunch(task, err, opts.suppressAutoDrain === true, { wasQueued: opts.wasQueued === true });
+      const failed = settled ?? task;
+      failed.startedAt = prevStartedAt;
+      this.failTaskLaunch(failed, err, opts.suppressAutoDrain === true, { wasQueued: opts.wasQueued === true });
       if (err instanceof HttpError) {
         throw err;
       }
