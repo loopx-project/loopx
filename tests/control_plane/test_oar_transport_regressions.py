@@ -15,7 +15,7 @@ from loopx.chat_agent import CodexChatAgentError, CodexChatTimeoutError
 from loopx.cli_commands import turn_dsh_host
 from loopx.control_plane.turn_driver import codex_cli, host_binding
 from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
-from loopx.hosts.dsh import session_profile, turn_host_adapter
+from loopx.hosts.dsh import turn_host_adapter
 from loopx.hosts.oar_client import OarHostError
 from tests.test_dsh_goal_mode import _signed_request
 from tests.test_loopx_turn_codex_cli import _request
@@ -60,34 +60,6 @@ class ResultClient:
 
     def abort(self, key):
         self.aborted.append(key)
-
-
-def install_sdk(monkeypatch):
-    calls = []
-
-    class Harness:
-        def __init__(self, config):
-            calls.append(("config", config))
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return None
-
-        def run(self, prompt, session_id=None):
-            calls.append(("run", session_id))
-            return SimpleNamespace(final_response=ANSWER, finish_reason="stop", events=[], session_id=session_id)
-
-        def resume_session(self, session_id):
-            calls.append(("resume", session_id))
-            return SimpleNamespace(id=session_id, run=lambda prompt: self.run(prompt, session_id))
-
-    monkeypatch.setitem(sys.modules, "deepseek_harness", SimpleNamespace(
-        DeepSeekHarness=Harness, DeepSeekHarnessConfig=lambda **kwargs: kwargs,
-    ))
-    monkeypatch.setattr(session_profile, "version", lambda _name: "0.2.1a3")
-    return calls
 
 
 def test_ordinary_dsh_host_runs_single_track_on_oar_and_rejects_legacy_engine(tmp_path, monkeypatch):

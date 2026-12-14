@@ -4984,7 +4984,17 @@
 
 /* The Goal is the navigation level above loops. Status belongs to its owner. */
 .loop-goal-heading, .loop-goal-title, .loop-goal-toggle { display: flex; align-items: center; }
-.loop-goal-heading { margin: 0 4px 3px 0; }
+.loop-goal-heading { margin: 0 4px 3px 0; flex-wrap: nowrap; }
+.loop-goal-rename {
+  flex: none; display: grid; place-items: center; width: 32px; height: 32px;
+  border: 0; border-radius: 7px; color: var(--muted); background: transparent; cursor: pointer;
+}
+.loop-goal-rename:hover { color: var(--text); background: var(--hover); }
+.loop-goal-rename:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: hover) and (pointer: fine) {
+  .loop-goal-rename { opacity: 0; }
+  .loop-goal-heading:hover .loop-goal-rename, .loop-goal-heading:focus-within .loop-goal-rename { opacity: 1; }
+}
 .loop-goal-toggle, .loop-goal-title {
   min-height: 32px;
   border: 0;
