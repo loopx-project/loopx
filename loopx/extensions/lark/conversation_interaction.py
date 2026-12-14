@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from ..managed_chat import authorized_continuation_reply_routes as authorized_continuation_reply_routes
 from .event_inbox import acknowledge_lark_event_inbox
 from .inbox_reactions import (
     complete_lark_event_inbox_reactions,
@@ -293,30 +294,3 @@ def update_lark_progress_reply(
             "error": str(exc),
             "reply_verified": False,
         }
-
-
-def authorized_continuation_reply_routes(
-    session: Mapping[str, Any] | None,
-) -> tuple[str, ...]:
-    """Return deduplicated authorized continuation reply routes for a managed session.
-
-    Accepts both the multi-route ``continuation_reply_routes`` list/tuple and the
-    backward-compatible singular ``continuation_reply_route`` string.
-    """
-    if not isinstance(session, Mapping):
-        return ()
-    routes: list[str] = []
-    seen: set[str] = set()
-    raw_routes = session.get("continuation_reply_routes")
-    if isinstance(raw_routes, (list, tuple)):
-        for item in raw_routes:
-            if isinstance(item, str) and item.strip() and item.strip() not in seen:
-                normalized = item.strip()
-                seen.add(normalized)
-                routes.append(normalized)
-    raw_single = session.get("continuation_reply_route")
-    if isinstance(raw_single, str) and raw_single.strip():
-        normalized = raw_single.strip()
-        if normalized not in seen:
-            routes.insert(0, normalized)
-    return tuple(routes)

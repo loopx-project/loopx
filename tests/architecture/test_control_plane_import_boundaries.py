@@ -567,6 +567,10 @@ def test_inert_lark_projector_does_not_load_routes_before_activation(tmp_path) -
     completed = subprocess.run(
         [sys.executable, "-c", "\n".join((
             "import sys",
+            "from loopx.extensions.managed_chat import authorized_continuation_reply_routes",
+            "assert authorized_continuation_reply_routes({'continuation_reply_route': 'updates'}) == ('updates',)",
+            "assert 'loopx.extensions.lark.conversation_interaction' not in sys.modules",
+            "assert 'loopx.extensions.lark.inbox_reply' not in sys.modules",
             "from loopx.cli_commands.lark_inbox import "
             "build_lark_operator_inbox_urgency_projector",
             "projector = build_lark_operator_inbox_urgency_projector("

@@ -36,7 +36,7 @@ from ...hosts.codex_capabilities import (
 
 if TYPE_CHECKING:
     from ...chat_runtime import ChatRuntimeAdapter, ChatRuntimeController
-    from ...extensions.lark.private_ingress import NativeReplyContext
+    from ...extensions.managed_chat import NativeReplyContext
     from .external_conversations import ChatExternalConversations
 
 JsonDict = dict[str, object]
@@ -91,6 +91,7 @@ class _HistoryStore(Protocol):
         expected_statuses: set[str] | None = None,
         expected_upstream_thread_id: str | None = None,
         metadata_review: bool = False,
+        expected_updated_at: str | None = None,
         quota_recovery: bool = False,
         preparation_recovery_attempt: int | None = None,
         answer_review_admission: bool = False,
@@ -1283,7 +1284,7 @@ def start_external_turn(store: object, adapter: ChatRuntimeAdapter, session: Jso
     if (not isinstance(adapter, CodexAppServerAdapter) or adapter.uses_oar_backend
             or adapter.session.read_only_review or turn.get("origin") != "lark"):
         return adapter.start_turn(message, event_sink)
-    from ...extensions.lark.private_ingress import native_reply_context
+    from ...extensions.managed_chat import native_reply_context
 
     native = adapter.session
     previous, adapter._native_reply_context = adapter._native_reply_context, None

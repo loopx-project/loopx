@@ -67,17 +67,12 @@ def reconcile_inbox(
     controller: Any, session_id: str, *, running: tuple[Mapping[str, Any], dict[str, Any]] | None = None,
 ) -> None:
     """Reconcile the original private reply routes for both idle and live Turns."""
-    from ...extensions.lark.managed_inbox_steering import reconcile_pending_managed_inbox_deliveries, steer_running_inbox
+    from ...extensions.managed_chat import reconcile_inbox_delivery
 
     try:
         # list_sessions deliberately omits the private reply route.
         enrolled = controller.store.load_session(session_id) or {}
-        reconcile_pending_managed_inbox_deliveries(controller, session=enrolled)
-        if running is not None:
-            from .steward_managed_mode import ManagedSessionTurn
-
-            turn, observations = running
-            steer_running_inbox(ManagedSessionTurn(controller), enrolled, turn, observations)
+        reconcile_inbox_delivery(controller, enrolled, running)
     except (OSError, RuntimeError, ValueError) as exc:
         logging.getLogger(__name__).debug("Managed Inbox delivery deferred (%s)", type(exc).__name__)
 
