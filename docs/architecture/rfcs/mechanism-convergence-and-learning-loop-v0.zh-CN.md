@@ -756,9 +756,23 @@ worker 加载失败。两条路径的 v3 历史和原日志都逐字节保留，
 两轮各结算一次。演练的本地模型端使用固定响应。
 [受测 LoopX 源码](https://github.com/loopx-project/loopx/tree/250932eee1eafd0c926cd2d498f5a11870c78432)。
 
-默认切换需要同版 SDK 和 runtime 的发行包及安装版 v3 迁移证据。恢复前要沿权威记录核对旧会话的
-Goal、Agent、Todo 与原启动配置，再建立绑定。需用安装版 CLI 跨进程验证原日志保真和一次结算。
-实际模型配置下的普通准入、恢复、同输入验收成果和完整成本仍待对照。
+**新版发行包已能读取 v3。** 沿用上面的 Core 2.4.1 源码，首个 CLI 进程用
+`0.1.5rc1` 写出原生 v3 历史。第二个进程使用同版 `0.2.3a3`
+[SDK](https://pypi.org/project/deepseek-harness-sdk/0.2.3a3/) 和
+[打包 runtime](https://pypi.org/project/deepseek-harness-runtime-bin/0.2.3a3/)。
+File 和 SQLite 的普通路径仍尝试创建已存在的会话，遭拒后只保留首轮扣额，没有第二次模型请求，也没有生成 v4。
+另一组诊断由测试程序在发送第二条输入前显式调用 `resume_session`。原路径上的 v3 文件逐字节保留，
+同一 ID 写出 v4，第二轮收到首轮回复和新约束。两轮各结算一次，重放未新增宿主调用或扣额。
+这组诊断的恢复决定由测试程序提供。
+
+**当前普通派发走 OAR。** [实装 Core 2.4.3](https://github.com/loopx-project/loopx/tree/3e3754651b828079a1adf634c111536c99b71bef)
+使用 OAR `0.145.0` 和 DSH CLI `0.3.0-rc.1`，每种存储各跑五个场景。跨进程续接能看到首轮回复，
+新会话看不到。注入派发前故障后，显式重试能恢复原 Turn。更换模型或缺失历史时拒绝续接，
+未新增模型请求或扣额。这组检查从新绑定开始。两组对照均由本地提供方返回固定响应并写入测试产物。
+
+默认切换前还需验证实装 OAR 路径能依据权威记录将旧会话绑定到原 Goal、Agent、Todo 和启动配置，
+归属不明时拒绝恢复，跨进程续接时保留原日志且每个 Turn 只结算一次。
+实际模型下的准入、恢复、同条件成果和完整成本仍待验证。
 
 [公开 Runtime 版本往返](controller-executor-unified-contract-v0.zh-CN.md#runtime-release-roundtrip)
 在 File 和 SQLite 上验证了跨版本 CLI 读回与本地切换。
