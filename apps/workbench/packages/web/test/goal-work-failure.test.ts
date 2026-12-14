@@ -3,10 +3,53 @@ import { test } from 'node:test';
 import { createElement } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { failureLabel } from '../src/loopx/status.js';
-import { useConversationOpening, useLoopxStatus } from '../src/loopx/use-status.js';
+import { useConversationOpening, useGoalCapabilities, useLoopxStatus } from '../src/loopx/use-status.js';
 import { t } from '../src/i18n/index.js';
 
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+
+test('Core directory is ready before optional activity and cannot cross hosts or credentials', async context => {
+  const requests: { path: string; signal: AbortSignal; send: (data: unknown, code?: number) => void }[] = [];
+  context.mock.method(globalThis, 'fetch', (path: string, init: RequestInit) =>
+    new Promise<Response>(resolve => requests.push({ path, signal: init.signal!,
+      send: (data, status = 200) => resolve(Response.json(data, { status })) })));
+  function Page({ host, token }: { host: string | null; token: string }) {
+    const read = useLoopxStatus(token, 15000, host);
+    const caps = useGoalCapabilities(token, host);
+    return createElement('button', { onClick: caps.retry },
+      [read.status?.goals[0]?.title ?? '?', caps.failed ? 'failed' : caps.pending ? 'pending' : caps.agents.length].join('/'));
+  }
+  const page = (host: string | null, token = 'one') => createElement(Page, { host, token });
+  const reply = (title: string) => ({ run_history: { goals: [{ id: 'g', title, activation_state: 'active' }] } });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(page(null)); });
+  context.after(async () => { await act(async () => ui.unmount()); });
+  const button = () => ui.root.findByType('button');
+  await act(async () => requests[0].send(reply('Local')));
+  assert.match(requests[2].path, /goal-surfaces/);
+  assert.deepEqual(button().children, ['Local/pending']);
+  await act(async () => ui.update(page('other')));
+  assert.deepEqual(button().children, ['?/pending']);
+  assert.equal(requests[1].signal.aborted, true);
+  assert.equal(requests[2].signal.aborted, true);
+  assert.equal(requests[4].path, '/api/hosts/other/proxy/loopx/capabilities');
+  await act(async () => {
+    requests[3].send(reply('Remote'));
+    requests[4].send({}, 502);
+    requests[1].send({ agents: [{ available: true }] });
+    requests[2].send({ goals: [] });
+  });
+  assert.deepEqual(button().children, ['Remote/failed']);
+  await act(async () => button().props.onClick());
+  assert.deepEqual(button().children, ['Remote/pending']);
+  await act(async () => requests[6].send({ agents: [{ agent: 'local', permissions: [], available: true }] }));
+  assert.deepEqual(button().children, ['Remote/1']);
+  await act(async () => ui.update(page('other', 'two')));
+  await act(async () => requests[5].send({ goals: [] }));
+  assert.deepEqual(button().children, ['?/pending']);
+  await act(async () => requests[8].send({ agents: [{ available: true }] }));
+  assert.deepEqual(button().children, ['?/failed'], 'a partial response cannot offer an agent');
+});
 
 test('a failed Goal list stays an error until Retry reads a successful list', async () => {
   const originalFetch = globalThis.fetch;

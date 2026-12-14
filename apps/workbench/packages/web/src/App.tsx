@@ -132,7 +132,7 @@ import { StewardSignalReview } from './components/StewardSignalReview';
 import { StewardOverview } from './components/StewardOverview';
 import { readGoalSurfaceChangedEvent, type GoalSurfaceChangedEvent } from './a2ui/goal-surface';
 import { buildStewardBoardModel, useStewardSurface, type StewardBoardLaneId } from './loopx/steward-board';
-import { useConversationOpening, useLoopxStatus } from './loopx/use-status';
+import { useConversationOpening, useGoalCapabilities, useLoopxStatus } from './loopx/use-status';
 import { getLoopxHostId, setLoopxHostId } from './loopx/host-url';
 import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
 import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
@@ -172,7 +172,7 @@ import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
 import { recordLoopTaskSeen, useLoopMatterState } from './loopx/supervision';
 import { SendCancelled } from './drafts';
-import { canContinueLaunch, defaultGoalPermission, fetchGoalCapabilities, goalOf, hasLinkedReceiver, LoopxError, type AgentHandoff, type GoalAgentCapability, type GoalPermission, type LaunchImage } from './loopx/launch';
+import { canContinueLaunch, defaultGoalPermission, goalOf, hasLinkedReceiver, LoopxError, type AgentHandoff, type GoalPermission, type LaunchImage } from './loopx/launch';
 import { ExtensionsPage } from './components/ExtensionsPage';
 import { VoiceOrb, VoiceControls } from './components/VoiceOrb';
 import { useVoiceSession } from './voice-session';
@@ -188,7 +188,7 @@ import { cachedAgentMarks, cachedThreads, rememberAgentMarks, rememberThreads } 
 import { cachedAgents, cachedDraft, cachedModels, rememberAgents, rememberDraft, rememberModels } from './host-cache';
 import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, initialDraftMain, isLoopxRow, ownRows, savedKindFilter, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
 import { enabledViews, extensionHash, looksLikeExtensionRoute, resolveExtensionRoute } from './extensions/routes';
-import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, offeredAgent, fitDraftModelPreference, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
+import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, offeredAgent, offeredAgents, fitDraftModelPreference, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
 import { Sidebar, SIDEBAR_SHORTCUT } from './components/Sidebar';
 import { ThreadView } from './components/ThreadView';
 import { currentPlan, PlanButton } from './components/PlanPanel';
@@ -738,7 +738,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     });
   });
   const [newChatGoalId, setNewChatGoalId] = useState<string | null>(null);
-  const [goalCaps, setGoalCaps] = useState<GoalAgentCapability[]>([]);
+  const capabilities = useGoalCapabilities(demo || !hostUp ? undefined : token, hostId);
+  const goalCaps = capabilities.agents;
   const [draftContinue, setDraftContinue] = useState(true);
   const [draftGoalPermission, setDraftGoalPermission] = useState<GoalPermission | null>(null);
   // The dialog a Goal is created from when the composer's settings cannot be used as they stand; the words, the pictures and the files travel with it.
@@ -758,10 +759,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const draftCaps = agents.find(agent => agent.id === draftAgent)?.capabilities;
   const goalCap = goalCaps.find(cap => cap.agent === draftAgent);
   const draftGoalLevel: GoalPermission = draftGoalPermission && goalCap?.permissions.find(p => p.id === draftGoalPermission)?.available ? draftGoalPermission : defaultGoalPermission(goalCap);
-  useEffect(() => {
-    if (api.demo || !token) return;
-    void fetchGoalCapabilities(token).then(setGoalCaps, () => setGoalCaps([]));
-  }, [token]); // eslint-disable-line react-hooks/exhaustive-deps
   /** An agent the Goal answer says can carry a Goal. */
   const goalAgent = useCallback((agent: AgentInfo) => goalCaps.some((cap) => cap.agent === agent.id && cap.available), [goalCaps]);
   /**
@@ -1059,7 +1056,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     ? threadPending ? 'resolving-thread' : receiverId ?? null
     : null);
   // The LoopX core status: the Goals group, the work pages and the steward brief all read this.
-  const loopxRead = useLoopxStatus(token, 15000, hostId, opening.pending);
+  const loopxRead = useLoopxStatus(hostUp ? token : undefined, 15000, hostId, opening.pending);
   const loopxStatus = loopxRead.status;
   const [observed, setObserved] = useState<{ api: Api; byGoal: Map<string, ManagerDelegation[]> }>();
   const delegationsByGoal = observed?.api === api ? observed.byGoal : undefined;
@@ -1159,6 +1156,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     : null;
   const onGoals = view === 'goals' && !selectedId && !readerGoalId && goalReaderAvailable;
   const [renameTarget, setRenameTarget] = useState<{ goalId: string; title: string } | null>(null);
+  useEffect(() => {
+    setNewChatGoalId(null);
+    setRenameTarget(null);
+  }, [token, hostId, hostUp, readOnlySession]);
   const openRenameGoal = goalReaderAvailable && !readOnlySession && hostUp && !hostId && !loopxRead.failure
     ? (goalId: string, title: string) => setRenameTarget({ goalId, title }) : undefined;
   const [goalTools, setGoalTools] = useState<HTMLDivElement | null>(null);
@@ -3021,7 +3022,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const readerScope = useRef(readerGoalId);
   readerScope.current = readerGoalId;
   const joiningGoal = useRef<string | null>(null);
-  const canNewChat = !demo && !readOnlySession && hostUp && goalCaps.some(cap => cap.available);
+  const canNewChat = !demo && !readOnlySession && hostUp && offeredAgents(agents, goalAgent).length > 0;
   const newChatGoal = canNewChat && newChatGoalId
     ? loopxStatus?.goals.find(goal => goal.goalId === newChatGoalId && goal.activationState === 'active') : undefined;
   const newConversation = (goal?: LoopxGoal) => canNewChat && goal?.activationState === 'active'
@@ -4309,6 +4310,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             leave: leaveGoals,
             open: goalId => openGoalDetailReader(goalId),
             newChat: canNewChat ? setNewChatGoalId : undefined,
+            readOnly: readOnlySession,
+            capabilitiesPending: capabilities.pending,
+            retryCapabilities: capabilities.failed ? capabilities.retry : undefined,
           } : undefined}
           members={teamMembers}
           dispatchedChildren={dispatchedChildren}
@@ -5650,7 +5654,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           }}
         />
       )}
-      {renameTarget && openRenameGoal && (
+      {renameTarget && openRenameGoal && loopxStatus?.goals.some(goal => goal.goalId === renameTarget.goalId) && (
         <RenameGoalDialog key={renameTarget.goalId} token={token} {...renameTarget}
           onClose={() => setRenameTarget(null)} onSaved={goalsChanged} />
       )}

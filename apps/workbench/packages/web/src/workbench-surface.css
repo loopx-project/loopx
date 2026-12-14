@@ -4984,13 +4984,22 @@
 
 /* The Goal is the navigation level above loops. Status belongs to its owner. */
 .loop-goal-heading, .loop-goal-title, .loop-goal-toggle { display: flex; align-items: center; }
-.loop-goal-heading { margin: 0 4px 3px 0; min-height: 32px; flex-wrap: nowrap; white-space: nowrap; gap: 2px; }
+.loop-goal-heading { position: relative; margin: 0 4px 3px 0; min-height: 32px; flex-wrap: nowrap; white-space: nowrap; gap: 2px; }
 .loop-goal-rename {
   flex: none; display: grid; place-items: center; width: 24px; height: 26px;
   border: 0; border-radius: 7px; color: var(--muted); background: transparent; cursor: pointer;
   transition: opacity 0.12s;
 }
 .loop-goal-add { width: 24px; height: 26px; }
+.loop-goal-heading [aria-disabled="true"] { color: var(--faint); cursor: help; }
+.loop-goal-reason {
+  display: none; position: absolute; right: 0; top: 100%; z-index: 2;
+  max-width: 100%; padding: 5px 8px; white-space: normal; overflow-wrap: anywhere;
+  background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 7px;
+  font-size: 12px;
+}
+.loop-goal-heading:focus-within .loop-goal-reason,
+.loop-goal-heading:has([aria-disabled="true"]:hover, .loop-goal-reason:hover) .loop-goal-reason { display: block; }
 .loop-goal-rename:hover { color: var(--text); background: var(--hover); }
 .loop-goal-rename:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 @media (hover: hover) and (pointer: fine) {
@@ -4999,8 +5008,8 @@
 }
 .loop-goal-heading:hover .loop-goal-add, .loop-goal-heading:focus-within .loop-goal-add,
 .compact .loop-goal-add, .compact .loop-goal-rename { opacity: 1; }
-@media (hover: none), (pointer: coarse) {
-  .loop-goal-add, .loop-goal-rename { width: 32px; height: 32px; opacity: 1; }
+@media (hover: none), (pointer: coarse), (max-width: 640px) {
+  .loop-goal-heading .loop-goal-add, .loop-goal-heading .loop-goal-rename { width: 32px; height: 32px; opacity: 1; }
 }
 .loop-goal-toggle, .loop-goal-title {
   min-height: 32px;
