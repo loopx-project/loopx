@@ -348,10 +348,11 @@ def _command(python, arguments):
         # must both finish without loading report scheduling or delivery.
         report_modules = tuple(
             f"loopx.capabilities.periodic_report.{module}"
-            for module in ("cadence_runtime", "pending_intent", "post_writeback_hook")
+            for module in ("cadence_runtime", "pending_intent", "post_writeback_hook", "profile", "bindings", "adapters")
         )
         source += f"loaded_report_modules = set({report_modules!r}).intersection(sys.modules);"
         source += "assert not loaded_report_modules, sorted(loaded_report_modules);"
+        source += "assert 'loopx.capabilities.change_quality.receipt' not in sys.modules;"
     return [python, "-I", "-c", source + "raise SystemExit(code)", json.dumps(arguments)]
 
 
