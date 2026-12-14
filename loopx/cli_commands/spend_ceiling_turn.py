@@ -245,12 +245,16 @@ def settle_or_release_turn_spend(
     agent_id: str | None,
     turn_instance_id: str,
     host_started: bool,
+    bound_readback_confirmed: bool = True,
 ) -> dict[str, Any] | None:
     """Close this Turn's hold, or release it when the Host never launched.
 
-    Usage the run index does not yet carry keeps the reservation in flight: the
-    hold stays at its bound rather than being settled against an unmeasured
-    zero. A operator can settle it later with the run's authoritative usage.
+    Three facts decide this: the Host started, it reported measured usage, and
+    its result read back the bound this launch carried. Usage the run index
+    does not yet carry keeps the reservation in flight: the hold stays at its
+    bound rather than being settled against an unmeasured zero. A visible
+    usage row alone is not enough when the bound readback was rejected, because
+    settling then frees headroom for a launch whose ceiling is still unproven.
     """
     request_id = turn_spend_request_id(turn_instance_id)
     readback = effect_runtime_result(
@@ -297,6 +301,19 @@ def settle_or_release_turn_spend(
             runtime_root, goal_id, tracked
         )
     actual = visible.get(run_id, {}).get(unit)
+    if not bound_readback_confirmed:
+        # The executor refused the Host result because it did not prove the
+        # launched command applied this bound. Keep the issued hold at its
+        # bound and report what usage is already recorded, so the operator can
+        # settle it once reconciliation establishes the ceiling.
+        return {
+            "settled": False,
+            "released": False,
+            "reason": "spend_launch_bound_readback_unconfirmed",
+            "actual": actual,
+            "usage_visible": actual is not None,
+            "reservation": dict(reservation),
+        }
     if actual is None:
         # The run's usage row has not landed. Settlement needs a measured
         # amount; grading an unmeasured zero would release headroom it never

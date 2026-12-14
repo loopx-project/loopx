@@ -69,13 +69,25 @@ def _configure_rule(runtime: Path, *, mode: str, amount: int = 1000) -> None:
 
 def _host_script(
     *, echo_readback: bool, require_bound: bool = True, wrong_readback: bool = False,
-    marker: str | None = None,
+    marker: str | None = None, record_usage: bool = False,
 ) -> str:
     # The bounded host argv limit (1,024 chars) rules out embedding fixture
     # paths, so the synthetic Host reads the capture path from the environment.
     # A marker file names which program ran; the Host cwd is the Turn project.
     mark = (
         f'\npathlib.Path({marker!r}).write_text("ran")' if marker is not None else ""
+    )
+    usage = "" if not record_usage else (
+        '\nindex = pathlib.Path(os.environ["SPEND_TEST_USAGE_INDEX"])\n'
+        'row = {"schema_version": "run_usage_v0", "measurement_kind": "absolute",\n'
+        ' "source_snapshot_id": "fixture-snapshot", "input_tokens": 7, "output_tokens": 5,\n'
+        ' "provider": "fixture", "model": "fixture-model"}\n'
+        'with index.open("a", encoding="utf-8") as f:\n'
+        f'    print(json.dumps({{"goal_id": {GOAL_ID!r},\n'
+        f'     "run_id": r.get("turn_instance_id") or {TURN_ID!r},\n'
+        '     "generated_at": (__import__("datetime").datetime.now(__import__("datetime").UTC)\n'
+        '      - __import__("datetime").timedelta(seconds=5)).isoformat(),\n'
+        '     "usage": row}), file=f)\n'
     )
     return f"""
 import json, os, pathlib, sys
@@ -96,8 +108,9 @@ o = {{"schema_version": "loopx_turn_result_v0", "turn_key": r["turn_key"],
 if {echo_readback!r}: o["spend_launch_bound_readback"] = (
     "host-spend-bound:other-turn" if {wrong_readback!r} else b["readback_id"]
 )
-json.dump(o, sys.stdout)
+json.dump(o, sys.stdout){usage}
 """
+
 
 
 def _install_launcher(
@@ -112,6 +125,7 @@ def _install_launcher(
     directory: Path | None = None,
     marker: str | None = None,
     bare_name: bool = False,
+    record_usage: bool = False,
 ) -> list[str]:
     """Ship a real launcher file plus the capability it declares beside it.
 
@@ -125,6 +139,7 @@ def _install_launcher(
         f"#!{sys.executable}\n" + _host_script(
             echo_readback=echo_readback, require_bound=require_bound,
             wrong_readback=wrong_readback, marker=marker,
+            record_usage=record_usage,
         ),
         encoding="utf-8",
     )
@@ -160,11 +175,13 @@ def _run_once(
     host_argv: list[str] | None = None,
     turn_id: str = TURN_ID,
     guard: bool = True,
+    record_usage: bool = False,
 ) -> tuple[int, dict]:
     if host_argv is None:
         host_argv = _install_launcher(
             project, echo_readback=echo_readback,
             require_bound=require_bound, wrong_readback=wrong_readback,
+            record_usage=record_usage,
         )
     args = [
         "--registry", str(registry),
@@ -187,7 +204,11 @@ def _run_once(
     ]
     output = io.StringIO()
     previous = os.environ.get("SPEND_TEST_CAPTURE")
+    previous_index = os.environ.get("SPEND_TEST_USAGE_INDEX")
     os.environ["SPEND_TEST_CAPTURE"] = str(capture)
+    os.environ["SPEND_TEST_USAGE_INDEX"] = str(
+        runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    )
     try:
         with contextlib.redirect_stdout(output):
             code = cli_main(args)
@@ -196,6 +217,10 @@ def _run_once(
             os.environ.pop("SPEND_TEST_CAPTURE", None)
         else:
             os.environ["SPEND_TEST_CAPTURE"] = previous
+        if previous_index is None:
+            os.environ.pop("SPEND_TEST_USAGE_INDEX", None)
+        else:
+            os.environ["SPEND_TEST_USAGE_INDEX"] = previous_index
     return code, json.loads(output.getvalue())
 
 
@@ -611,6 +636,121 @@ def test_hard_ceiling_without_host_readback_keeps_the_hold(
     assert reservations[0]["state"] == "reserved"
     assert reservations[0]["launch_dispatch"] == "issued"
 
+
+def _assert_hold_kept_for_unconfirmed_readback(payload: dict, runtime: Path) -> None:
+    settlement = payload["spend_ceiling_settlement"]
+    assert settlement["settled"] is False, settlement
+    assert settlement["released"] is False, settlement
+    assert settlement["reason"] == "spend_launch_bound_readback_unconfirmed"
+    assert settlement["usage_visible"] is True, settlement
+    assert settlement["actual"] == 12, settlement
+    reservations = _reservations(runtime)
+    assert len(reservations) == 1
+    assert reservations[0]["state"] == "reserved"
+    assert reservations[0]["launch_dispatch"] == "issued"
+    assert reservations[0]["amount"] == 100
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_hard_ceiling_keeps_the_hold_when_usage_lands_without_the_readback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """A visible usage row cannot settle a launch whose bound was unproven."""
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard", amount=100)
+    capture = project / "host-request.json"
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, echo_readback=False, record_usage=True,
+        extra=["--host-hard-token-budget", "100"],
+    )
+
+    assert code == 1, payload
+    assert payload["status"] != "committed"
+    assert _host_invocations(capture) == 1
+    _assert_hold_kept_for_unconfirmed_readback(payload, runtime)
+
+    # The still-held bound keeps the remaining headroom covered: a second
+    # Turn cannot launch on the tokens this unproven attempt may have spent.
+    # The admission is called directly because the durable status now names
+    # the published usage row as the latest run, which would fail the second
+    # Turn's route planning for an unrelated reason.
+    bound = host_launch_bound_from_args(
+        SimpleNamespace(
+            host="generic-cli",
+            host_hard_token_budget=88,
+            spend_host_token_budget=None,
+            spend_host_cost_budget=None,
+        ),
+        "spend-launch-other-turn",
+        host_argv=_install_launcher(
+            project, echo_readback=False, record_usage=True,
+        ),
+        project_root=project,
+    )
+    admitted = admit_turn_spend(
+        runtime_root=runtime,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        turn_instance_id="spend-launch-other-turn",
+        launch_bound=bound,
+    )
+    assert admitted["admitted"] is False, admitted
+    assert admitted["decision"]["reason_code"] == "spend_ceiling_exceeded"
+    assert _host_invocations(capture) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_hard_ceiling_keeps_the_hold_when_a_wrong_readback_lands_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """A mismatched echo is rejected even when the usage row is complete."""
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard", amount=100)
+    capture = project / "host-request.json"
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, wrong_readback=True, record_usage=True,
+        extra=["--host-hard-token-budget", "100"],
+    )
+
+    assert code == 1, payload
+    assert payload["status"] != "committed"
+    _assert_hold_kept_for_unconfirmed_readback(payload, runtime)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_hard_ceiling_settles_when_usage_and_readback_are_both_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """The same usage row settles once the bound readback validates."""
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard", amount=100)
+    capture = project / "host-request.json"
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, record_usage=True,
+        extra=["--host-hard-token-budget", "100"],
+    )
+
+    assert code == 0, payload
+    assert payload["status"] == "committed"
+    settlement = payload["spend_ceiling_settlement"]
+    assert settlement["settled"] is True, settlement
+    assert settlement["usage_visible"] is True
+    assert settlement["reservation"]["state"] == "settled"
+    assert settlement["reservation"]["actual"] == 12
+    reservations = _reservations(runtime)
+    assert [r["state"] for r in reservations] == ["settled"]
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_soft_ceiling_keeps_the_operator_estimate_advisory(

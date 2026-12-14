@@ -1067,14 +1067,23 @@ def _host_result_stage(
         completed_phases = list(TRANSACTION_PHASES[:2])
 
     recorded_plan = journal.get("plan")
+    checked_plan = recorded_plan if from_journal and isinstance(recorded_plan, Mapping) else plan
     if checked_role_receipt is not None and result == checked_role_receipt[0]:
         validation = checked_role_receipt[1]
     else:
         validation = validate_loopx_turn_host_result(
-            recorded_plan if from_journal and isinstance(recorded_plan, Mapping) else plan,
+            checked_plan,
             result or {},
             completion_lifecycle_configured=completion_lifecycle_configured,
             from_journal=from_journal,
+        )
+    # Keep the bound readback as its own typed fact: the caller that settles
+    # the hold needs to know whether this launch proved it applied the bound,
+    # separately from whether the Host started and what usage it reported.
+    if isinstance(checked_plan.get("spend_launch_bound"), Mapping):
+        journal["spend_launch_bound_readback"] = (
+            "rejected" if spend_launch_bound_readback_errors(checked_plan, result or {})
+            else "accepted"
         )
     if not validation.get("ok"):
         failure = _host_failure(
