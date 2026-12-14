@@ -631,6 +631,21 @@ def prepare_context_delivery(
     return transaction
 
 
+def selection_inbox(decision: Mapping[str, Any], agent_id: str) -> dict[str, Any]:
+    """Send only the Quota hook inputs needed for the private, read-only selector."""
+    channel = _wire_mapping(_wire_mapping(decision.get("interaction_contract")).get("agent_channel"))
+    sources = _wire_mapping(channel.get("work_context")).get("sources")
+    if (decision.get("ok") is not True or channel.get("must_attempt") is not True
+            or _wire_mapping(decision.get("agent_identity")).get("agent_id") != agent_id
+            or not isinstance(sources, list)):
+        return {}
+    inbox = [source for source in sources if _wire_mapping(source).get("kind") == "operator_inbox"]
+    if not inbox:
+        return {}
+    return _turn_envelope_result("selection_inbox", agent_id=agent_id, sources=inbox,
+                                 required_reads=channel.get("required_reads"))
+
+
 def prepare_progressive_context(context: Mapping[str, Any], *, source_reference: Mapping[str, Any],
                                 surface: str = "quota_packet",
                                 include_initial_read_plan: bool = False,

@@ -1,4 +1,4 @@
-# 查看单个 Goal 的逐 Turn 用量
+# 查看与比较单个 Goal 的捕获用量
 
 在管家中打开 Goal 详情，进入「研究对比」。主区先显示原有多臂实验对比，使用「结论与历程」查看研究结论和阻塞。要诊断某次捕获，点击研究工具栏中的次级操作「逐 Turn 用量」，打开独立详情。这是已保存捕获的只读分析，不是当前会话的实时账单；打开详情前不会读取捕获或计数。关闭详情后回到原比较位置和入口焦点，查询、所选视图与比较内容保持原状。需要已有通过 Core 登记的、属于这个 Goal 的研究捕获和用量源。普通 Explore 记录没有这些数据时，界面会明确显示未捕获，而不会把未知当作零。
 
@@ -26,7 +26,23 @@
 
 旧版把展开的用量列表插在 Explore 前面，会把比较内容下推；当前入口是工具栏按钮与独立详情。未打开详情时，捕获数据不参与研究主区布局。新版本中的「尚未捕获用量」只表示所选捕获没有这些计数，不是确认用量为零。
 
-以上三图都是构建后的 Workbench、真实 Core 及临时 SQLite 登记的同一合成 Goal：两组实验测量、两条研究结论、一条阻塞和十一条完整或部分 Turn。它们由本指南用于解释默认入口、桌面详情和手机操作，不代表生产实例或费用测量。额外主题截图与运行日志不入库。
+本指南图例均使用构建后的 Workbench、真实 Core 及临时 SQLite 登记的合成 Goal。默认入口图随当前研究工具栏更新；逐 Turn 桌面和手机示例保留两组实验、两条结论、一条阻塞和十一条完整或部分 Turn。它们用于解释入口和操作，不代表生产实例或费用测量。额外主题截图与运行日志不入库。
+
+## 比较两份已保存捕获
+
+要解释同一研究范围的用量差异，使用研究工具栏的「捕获用量对比」。打开前不读取捕获；先选当前捕获，再显式选择另一份参考捕获，不自动将实验臂配对。重名记录可以用选择器中的捕获 ID 区分。关闭后回到原有 Explore 的位置和入口焦点。
+
+![桌面：原生输入、缓存和命令请求用量的描述性对照](images/research-usage-comparison-desktop.png)
+
+界面直接显示 Core 的 `trajectory_usage_comparison_v1`：差值为当前减参考，比例差为百分点（pp）。全部输入包含缓存；已归因控制文本和 LoopX 命令请求是重叠视角，不能相加。命令请求包括该请求的整份原生计数，不是仅命令字符串的 token 数。没有观测或无法比较时显示「未知」，真正的零仍显示 0；部分归因会提示覆盖不完整，并保留 Core 对差值的限制。展开「覆盖与来源」可查看捕获 ID、请求覆盖、范围和观测窗口。
+
+同一 Goal、case、revision、window 以及登记、来源和请求覆盖检查均由现有 Core 决定。不满足时显示不可比原因，不拿旧值或总量替代。源被改动时需先在原研究流程处理登记；「重新读取」清除旧选择并重读目录，不重新登记、不调用模型。
+
+![手机：四列和关闭入口保持在面板内，详情独立滚动](images/research-usage-comparison-phone.png)
+
+以上两图来自打包 Workbench、真实隔离 Core/SQLite 的合成捕获。两份记录的全部输入都是 160，其中缓存 90；命令请求输入分别是 100 和 40。它们只说明已观测计数的差异，不证明因果收益、可省成本、费用或某个实验臂获胜。这里不汇总跨 Goal 数据，也不创建新的记账系统。
+
+比较与逐 Turn 详情使用同一所选机器和既有只读代理。关闭、切换捕获、Goal 或机器会隔离迟到结果；目标离线时不会回退本机。此读取不授予任何新的访问权限。
 
 ## 维护者验证
 
@@ -42,3 +58,12 @@ LOOPX_RESEARCH_REMOTE=1 node scripts/research-turn-costs-smoke.mjs
 浏览器沿真实 Goal 入口，使用 `research-turn-costs-fixture.py` 生成并通过现有 Core 机制登记两份捕获、两个 Goal。它检查 1280px/390px、亮色/深色、默认有内容的 Explore 主区、打开前零用量请求、关闭后滚动及触发焦点恢复、不同排序胜者、0/未知、部分观测、捕获和 Goal 切换前挂起响应、源变更后拒绝、无 POST、原记录不变。需要可用的 Playwright Chromium；脚本只消费构建产物，不隐式构建。设置 `LOOPX_RESEARCH_SHOTS` 可把当次截图写到忽略目录。
 
 单元与状态回归在 `packages/web/test/research-turn-costs*.test.ts`。真实 Core 读回合同沿用 `tests/presentation/test_research_analysis_api.py` 中的 usage-turn 测试。远端模式只启动隔离的临时 hub 与 relay daemon，通过真实机器选择器读同一合成 Core，检查切换和离线状态。未覆盖远程 SSH 部署、生产身份或跨浏览器兼容；没有新增代理路由或权限合同。
+
+捕获比较的维护者命令（同样只消费构建产物）：
+
+```sh
+node scripts/research-usage-comparison-smoke.mjs
+LOOPX_RESEARCH_REMOTE=1 node scripts/research-usage-comparison-smoke.mjs
+```
+
+它复用原研究夹具和 Core 登记，在相同 Goal 的多组 Explore 结果旁检查显式选择、原生差值、缓存子集、零/未知、部分归因、不可比范围与请求覆盖、源变更、挂起响应后的捕获/Goal/机器切换、离线无本机回退，以及零 POST 和源未改变。1280/390px、亮/暗主题均经真实打包入口；relay 是云内隔离模拟节点，不是生产或 SSH。客户端及显示回归在 `packages/web/test/research-usage-comparison.test.ts`，Core HTTP 合同复用 `tests/presentation/test_research_analysis_api.py -k usage_comparison`。此 smoke 是本流程的本地聚焦验证，不默认加入所有 PR 的快速 CI。

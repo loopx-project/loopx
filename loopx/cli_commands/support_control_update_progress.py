@@ -15,6 +15,7 @@ from uuid import uuid4
 from .update_artifact import atomic_json
 
 TTY_REFRESH_INTERVAL_SECONDS = 0.25
+DOWNLOAD_STALL_SECONDS = 10.0
 NON_TTY_DOWNLOAD_INTERVAL_SECONDS = 10.0
 NON_TTY_DOWNLOAD_PERCENT_STEP = 20
 NON_TTY_DOWNLOAD_UNKNOWN_STEP_BYTES = 5 * 1024 * 1024
@@ -440,6 +441,14 @@ class UpdateProgress:
 
     def snapshot(self) -> dict:
         now = time.monotonic()
+        # Only active byte-stream transfers have a fine-grained progress signal
+        # where 10s without new bytes indicates a stall. Coarse subprocess stages
+        # (such as Workbench npm install or App restart verification) have no
+        # byte counter and remain running with truthful elapsed/last_progress_at.
+        transfer_active = (
+            self.received is not None
+            and not (isinstance(self.total, int) and self.total > 0 and self.received >= self.total)
+        )
         return {
             "schema_version": "loopx_update_progress_v1", "operation_id": self.operation_id,
             "pid": os.getpid(), "stage": self.stage, "status": "running",
@@ -449,7 +458,8 @@ class UpdateProgress:
             "elapsed_seconds": round(now - self.started, 1),
             "stage_seconds": round(now - self.stage_started, 1),
             "last_progress_at": round(time.time() - (now - self.changed), 3),
-            "updated_at": time.time(), "stalled": now - self.changed >= 10,
+            "updated_at": time.time(),
+            "stalled": transfer_active and now - self.changed >= DOWNLOAD_STALL_SECONDS,
             "stage_durations": {key: round(value, 3) for key, value in {
                 **self.durations, self.stage: self.durations.get(self.stage, 0) + now - self.stage_started}.items()},
         }
