@@ -543,24 +543,48 @@ class ProjectAgentContext:
         return result
 
 
+def _is_absent_or_zero(value: object) -> bool:
+    return value is None or (isinstance(value, int) and not isinstance(value, bool) and value == 0)
+
+
+def _is_missing_goal_placeholder(goal: dict[str, Any]) -> bool:
+    """Return True for a synthetic run-history row with no registry or runtime evidence."""
+    return (
+        goal.get("registry_member") is False
+        and goal.get("legacy_runtime_goal") is True
+        and goal.get("status") == "legacy-runtime"
+        and goal.get("index_exists") is False
+        and _is_absent_or_zero(goal.get("raw_index_records"))
+        and _is_absent_or_zero(goal.get("unique_runs"))
+        and _is_absent_or_zero(goal.get("unreadable_index_rows"))
+        and goal.get("latest_status_run") is None
+        and goal.get("latest_runs") in (None, [])
+    )
+
+
 def assemble_project_agent_context(
     status_payload: dict[str, Any],
     *,
     goal_id: str,
     action_kind: str | None = None,
 ) -> ProjectAgentContext:
-    item = find_queue_item(status_payload, goal_id)
-    goal = find_goal(status_payload, goal_id)
+    normalized_goal_id = str(goal_id or "").strip()
+    if not normalized_goal_id:
+        raise ValueError("goal_id must be a non-empty string")
+    item = find_queue_item(status_payload, normalized_goal_id)
+    goal = find_goal(status_payload, normalized_goal_id)
+    if goal is not None and _is_missing_goal_placeholder(goal):
+        goal = None
     if item is None and goal is None:
-        raise ValueError(f"goal not found in status payload: {goal_id}")
+        raise ValueError(f"goal not found in status payload: {normalized_goal_id}")
     kind = action_kind or infer_action_kind(item, goal)
     return ProjectAgentContext(
-        goal_id=goal_id,
+        goal_id=normalized_goal_id,
         item=item,
         goal=goal,
         kind=kind,
         command=redact_local_absolute_paths(
-            project_agent_command(status_payload, goal_id, kind, item, goal)
+            project_agent_command(status_payload, normalized_goal_id, kind, item, goal)
         ),
         agent_todo_items=agent_todo_texts_for_handoff(item),
         asset_source=project_asset_source(item),
@@ -570,7 +594,7 @@ def assemble_project_agent_context(
         followthrough_summary=handoff_followthrough_summary(item),
         delivery_contract=handoff_delivery_contract(item),
         replan_context=project_agent_replan_context(
-            goal_id, item, status_payload,
+            normalized_goal_id, item, status_payload,
         ),
         approved_handoff=operator_gate_approved_handoff(item, goal),
         delivery_handoff=connected_delivery_handoff(item, goal) and kind == "codex",
@@ -580,9 +604,10 @@ def assemble_project_agent_context(
 def build_project_agent_handoff(
     status_payload: dict[str, Any], *, goal_id: str, action_kind: str | None = None
 ) -> dict[str, Any]:
+    normalized_goal_id = str(goal_id or "").strip()
     try:
         return assemble_project_agent_context(
-            status_payload, goal_id=goal_id, action_kind=action_kind
+            status_payload, goal_id=normalized_goal_id, action_kind=action_kind
         ).payload()
     except ValueError as exc:
-        return {"ok": False, "goal_id": goal_id, "error": str(exc)}
+        return {"ok": False, "goal_id": normalized_goal_id, "error": str(exc)}

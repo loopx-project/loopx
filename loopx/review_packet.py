@@ -180,12 +180,14 @@ def build_review_packet(
     action_kind: str | None = None,
     review_url: str | None = None,
 ) -> dict[str, Any]:
+    normalized_goal_id = str(goal_id or "").strip()
     try:
         context = assemble_project_agent_context(
-            status_payload, goal_id=goal_id, action_kind=action_kind
+            status_payload, goal_id=normalized_goal_id, action_kind=action_kind
         )
     except ValueError as exc:
-        return {"ok": False, "goal_id": goal_id, "error": str(exc)}
+        return {"ok": False, "goal_id": normalized_goal_id, "error": str(exc)}
+    goal_id = context.goal_id
     item, kind = context.item, context.kind
     handoff = context.payload()
     prompt = human_prompt(kind)
@@ -319,13 +321,14 @@ def build_review_packet(
 
 def render_review_packet_markdown(payload: dict[str, Any]) -> str:
     if not payload.get("ok"):
-        return "\n".join(
-            [
-                "# LoopX Review Packet",
-                "",
-                f"- ok: `{payload.get('ok')}`",
-                f"- goal_id: `{payload.get('goal_id')}`",
-                f"- error: {payload.get('error')}",
-            ]
-        )
+        lines = [
+            "# LoopX Review Packet",
+            "",
+            f"- ok: `{payload.get('ok')}`",
+            f"- goal_id: `{payload.get('goal_id')}`",
+            f"- error: {payload.get('error')}",
+        ]
+        if payload.get("error_code"):
+            lines.append(f"- error_code: `{payload.get('error_code')}`")
+        return "\n".join(lines)
     return str(payload.get("packet") or "")

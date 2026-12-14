@@ -77,6 +77,9 @@ def review_packet_handoff_only_payload(
     }
     if not payload.get("ok"):
         result["error"] = payload.get("error")
+        for key in ("code", "error_code", "authority_read", "retry_attempts"):
+            if key in payload and payload[key] is not None:
+                result[key] = payload[key]
         return result
     handoff_text = str(payload.get("project_agent_handoff") or "")
     raw_contract = payload.get("handoff_delivery_contract")
@@ -175,42 +178,50 @@ def handle_review_packet_command(
 ) -> int:
     """Execute the `loopx review-packet` CLI command."""
     selected_format = output_format(args, "review_packet_format")
-    try:
-        with effect_runtime_request_scope():
-            for attempt in range(_STATUS_CANONICAL_SOURCE_MAX_ATTEMPTS):
-                status_payload = collect_status(
-                    registry_path=registry_path,
-                    runtime_root_override=runtime_root_arg,
-                    limit=max(0, args.limit),
-                    include_task_graph=not args.handoff_only,
-                    goal_id=args.goal_id,
-                    available_capabilities=args.available_capabilities,
-                    agent_lane_id=args.agent_id,
-                )
-                if args.agent_id:
-                    if not _attach_agent_lane_for_attempt(
-                        status_payload,
-                        agent_id=args.agent_id,
-                        attempt=attempt,
-                    ):
-                        continue
-                break
-        if args.handoff_only:
-            payload = build_project_agent_handoff(
-                status_payload, goal_id=args.goal_id, action_kind=args.action_kind,
-            )
-        else:
-            payload = build_review_packet(
-                status_payload, goal_id=args.goal_id, action_kind=args.action_kind,
-                review_url=args.review_url,
-            )
-    except Exception as exc:
-        payload = {
+    goal_id = str(args.goal_id or "").strip()
+    if not goal_id:
+        payload: dict[str, object] = {
             "ok": False,
-            "goal_id": args.goal_id,
-            "error": str(exc),
+            "goal_id": "",
+            "error": "goal_id must be a non-empty string",
         }
-        _annotate_status_collection_error(payload, exc)
+    else:
+        try:
+            with effect_runtime_request_scope():
+                for attempt in range(_STATUS_CANONICAL_SOURCE_MAX_ATTEMPTS):
+                    status_payload = collect_status(
+                        registry_path=registry_path,
+                        runtime_root_override=runtime_root_arg,
+                        limit=max(0, args.limit),
+                        include_task_graph=not args.handoff_only,
+                        goal_id=goal_id,
+                        available_capabilities=args.available_capabilities,
+                        agent_lane_id=args.agent_id,
+                    )
+                    if args.agent_id:
+                        if not _attach_agent_lane_for_attempt(
+                            status_payload,
+                            agent_id=args.agent_id,
+                            attempt=attempt,
+                        ):
+                            continue
+                    break
+            if args.handoff_only:
+                payload = build_project_agent_handoff(
+                    status_payload, goal_id=goal_id, action_kind=args.action_kind,
+                )
+            else:
+                payload = build_review_packet(
+                    status_payload, goal_id=goal_id, action_kind=args.action_kind,
+                    review_url=args.review_url,
+                )
+        except Exception as exc:
+            payload = {
+                "ok": False,
+                "goal_id": goal_id,
+                "error": str(exc),
+            }
+            _annotate_status_collection_error(payload, exc)
     if args.handoff_only:
         payload = review_packet_handoff_only_payload(payload)
     if args.handoff_only and selected_format != "json" and payload.get("ok"):
