@@ -14,6 +14,7 @@ from typing import Any, Iterator, Mapping
 
 from ...agent_registry import registered_agent_ids_for_goal
 from ...materials import MAX_REVIEW_MATERIAL_BYTES, resolve_review_material_path, read_bounded_material_file
+from ...paths import registry_project_root
 from ..coordination.local_authority import local_authority_is_promoted
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
@@ -27,15 +28,37 @@ from ..projects.registry_codec import load_project_registry, source_session_regi
 from ..quota.accounting_admission import quota_accounting_admission
 
 
+def _resolve_configured_runtime_root(
+    registry: Mapping[str, Any], *, registry_path: Path,
+) -> Path:
+    configured = registry.get("common_runtime_root")
+    if not isinstance(configured, str) or not configured.strip():
+        raise ValueError("Direction requires its registered runtime root")
+    candidate = Path(configured).expanduser()
+    if not candidate.is_absolute():
+        candidate = registry_project_root(registry_path) / candidate
+    return candidate.resolve()
+
+
+def _resolve_override_runtime_root(
+    runtime_root: Path, *, registry_path: Path,
+) -> Path:
+    if not str(runtime_root).strip():
+        raise ValueError("Direction runtime root override must not be blank")
+    candidate = runtime_root.expanduser()
+    if not candidate.is_absolute():
+        candidate = registry_project_root(registry_path) / candidate
+    return candidate.resolve()
+
+
 @contextmanager
 def _source(*, registry_path: Path, goal_id: str, goal_instance_id: str, agent_id: str | None,
-            historical: bool) -> Iterator[tuple[dict[str, Any], dict[str, Any], Path]]:
+            historical: bool, runtime_root: Path | None = None) -> Iterator[tuple[dict[str, Any], dict[str, Any], Path]]:
     requested = exact_goal_ref(goal_id, goal_instance_id)
     initial = load_project_registry(registry_path)
-    configured = initial.get("common_runtime_root")
-    if not isinstance(configured, str) or not configured:
-        raise ValueError("Direction requires its registered runtime root")
-    root = Path(configured).expanduser().resolve()
+    root = _resolve_configured_runtime_root(initial, registry_path=registry_path)
+    if runtime_root is not None and _resolve_override_runtime_root(runtime_root, registry_path=registry_path) != root:
+        raise ValueError("Direction runtime root does not match source Goal routing")
     lock_ref = current_goal_ref(initial, goal_id=goal_id, require_active=False)[0] if historical else requested
     # Same established lock order as other canonical source-owned operations.
     # This only borrows observation guards; no quota spend or worker is created.
@@ -44,8 +67,10 @@ def _source(*, registry_path: Path, goal_id: str, goal_instance_id: str, agent_i
         with source_session_registry_transaction(registry_path, operation="goal_direction_source") as transaction:
             registry = transaction.payload_copy()
             ref, goal = current_goal_ref(registry, goal_id=goal_id, require_active=not historical)
-            if root != Path(str(registry.get("common_runtime_root"))).expanduser().resolve():
+            if root != _resolve_configured_runtime_root(registry, registry_path=registry_path):
                 raise ValueError("Direction source routing changed")
+            if runtime_root is not None and _resolve_override_runtime_root(runtime_root, registry_path=registry_path) != root:
+                raise ValueError("Direction runtime root does not match source Goal routing")
             if not local_authority_is_promoted(runtime_root=root, goal_id=goal_id):
                 raise ValueError("Direction requires existing canonical authority; no provider is promoted")
             gate_path = source_turn_effect_gate_path(registry_path, goal_id)
@@ -73,12 +98,14 @@ def _read(goal: dict[str, Any], root: Path, path: str) -> tuple[str, dict[str, A
 @effect_runtime_request_scope()
 def execute_goal_direction(*, registry_path: Path, goal_id: str, goal_instance_id: str,
                            operation: str, agent_id: str | None = None,
-                           parameters: Mapping[str, Any] | None = None, execute: bool = False) -> dict[str, Any]:
+                           parameters: Mapping[str, Any] | None = None,
+                           runtime_root: Path | None = None, execute: bool = False) -> dict[str, Any]:
     parameters = dict(parameters or {})
     if set(parameters) & {"source", "runtime_root", "goal_ref", "actor_agent_id", "observed_at", "dry_run", "operation"}:
         raise ValueError("Direction parameters cannot replace source-owned facts")
     with _source(registry_path=registry_path, goal_id=goal_id, goal_instance_id=goal_instance_id,
-                 agent_id=agent_id, historical=operation == "receipt") as (common, goal, root):
+                 agent_id=agent_id, historical=operation == "receipt",
+                 runtime_root=runtime_root) as (common, goal, root):
         def rpc(op: str, fields: Mapping[str, Any], *, write: bool = False) -> dict[str, Any]:
             result = effect_runtime_result("goal.direction.execute", {**fields, **common, "operation": op, "dry_run": not write},
                                           timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS)
