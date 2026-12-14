@@ -1,5 +1,6 @@
 """An unrelated automatic reply must not orphan an earlier prepared writeback."""
 from copy import deepcopy
+import json
 
 import pytest
 
@@ -12,14 +13,18 @@ from test_native_steward_turn_host import cli
 steward = steward_fixture
 
 
+def _add_sibling(runtime, actor):
+    return cli(runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
+                "--text", "Independently check the next signal.", "--claimed-by", actor["agent_id"],
+                "--action-kind", "validate", "--continuation-policy", "same_agent_non_delivery", "--execute")["todo_id"]
+
+
 def _sibling(steward, tmp_path, monkeypatch, provider, *, automatic=True):
     service, first, failure, capture = _expired_turn(steward, tmp_path, monkeypatch, provider, automatic=True)
     store, runtime, *_ = steward
     actor, sid = first["loopx_request"]["actor"], first["session_id"]
-    other = cli(runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
-                "--text", "Independently check the next signal.", "--claimed-by", actor["agent_id"],
-                "--action-kind", "validate", "--continuation-policy", "same_agent_non_delivery", "--execute")
-    row = next(r for r in continuation.native_agent_todos(runtime, actor) if r["todo_id"] == other["todo_id"])
+    other = _add_sibling(runtime, actor)
+    row = next(r for r in continuation.native_agent_todos(runtime, actor) if r["todo_id"] == other)
     accepted, created = service.submit(
         sid, agent_id=actor["agent_id"], operation_id=continuation.advancement_turn_id(row),
         todo_id=row["todo_id"], _automatic=automatic,
@@ -142,3 +147,64 @@ def test_displaced_publication_retry_uses_the_committed_journal(steward, tmp_pat
     assert not progress.settle_displaced_progress(service, actor, current, history)
     assert capture.read_bytes() == saved
     assert service.store.previous_reply_turn(first["session_id"]) == latest
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_recovered_sibling_preserves_the_selection_that_displaced_progress(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    from loopx.capabilities.native_chat.managed_retry import choice_operation
+    from loopx.capabilities.native_chat.steward_monitor_pump import clear_steward_monitor_check_hints
+    from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+    from loopx.control_plane.quota import spend_commit
+
+    service, first, failure, capture = _expired_turn(steward, tmp_path, monkeypatch, provider, automatic=True)
+    store, runtime, *_ = steward
+    actor, sid = first["loopx_request"]["actor"], first["session_id"]
+    sibling = _add_sibling(runtime, actor)
+    offered = _active(service, actor)
+    assert set(offered) == {first["loopx_request"]["todo_id"], sibling}
+    calls = []
+    launch = CodexAppServerAdapter.start_native_task_turn
+    commit = spend_commit.effect_runtime_result
+
+    def select(adapter, prompt, sink, policy, **kwargs):
+        calls.append(policy["type"])
+        if policy["type"] == "readOnly":
+            assert "action_portfolio" in prompt
+            with adapter.session._launch_guard():
+                return {"message": json.dumps({"todo_id": sibling})}
+        return launch(adapter, prompt, sink, policy, **kwargs)
+
+    def lose_confirmation(method, request, **kwargs):
+        if method != "quota.spend.commit" or request.get("execute") is not True:
+            return commit(method, request, **kwargs)
+        if request.get("operation") == "verify_committed":
+            raise OSError("first readback unavailable")
+        commit(method, request, **kwargs)
+        raise EffectRuntimeResponseAmbiguous(method, timeout=10)
+
+    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", select)
+    with monkeypatch.context() as patch:
+        patch.setattr(spend_commit, "effect_runtime_result", lose_confirmation)
+        accepted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id=choice_operation(offered),
+                                           _automatic=True, _advancement_choices=offered)
+        assert created
+        latest = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
+    original = latest["response"]["native_loopx"]
+    assert original["ok"] is False and original["agent_selection"]["todo_id"] == sibling
+    saved = capture.read_bytes()
+    assert progress.settle_idle_progress(service, actor)
+    confirmed = progress.recovered_progress(store, latest)
+    assert confirmed and confirmed["receipt"]["lineage"]["todo_id"] == sibling
+    assert not confirmed.get("agent_selection")
+    clear_steward_monitor_check_hints(runtime, sid)
+    pump_managed_session_monitors(runtime)
+    result = progress.recovered_progress(store, first)
+    assert result and result["resume_turn_key"] == failure["resume_turn_key"]
+    assert calls == ["readOnly", "workspaceWrite"] and capture.read_bytes() == saved
+    assert list(store.previous_reply_turns(sid))[:2] == [latest, first]
+    _, root = continuation.native_goal_source(runtime, actor["goal_id"])
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    charges = [row["effect_ref"] for line in index.read_text().splitlines()
+               if (row := json.loads(line))["classification"] == "quota_slot_spent"]
+    assert charges == [value["receipt"]["settlement_effect_id"] + "#quota_spend" for value in (confirmed, result)]

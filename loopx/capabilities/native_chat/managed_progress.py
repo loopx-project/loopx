@@ -192,9 +192,12 @@ def _intervening(store: Any, turn: dict[str, Any], actor: dict[str, Any]) -> dic
     from .steward_followup_reconcile import has_steward_delivery_output
 
     request = turn["loopx_request"]
-    execution = recovered_progress(store, turn) or completed_native_execution(turn) or {}
+    # Only the invocation chose the task. A later confirmation proves
+    # settlement for the same Turn but need not repeat agent_selection.
+    original = completed_native_execution(turn) or {}
+    execution = recovered_progress(store, turn) or original
     receipt = execution.get("receipt")
-    selection = execution.get("agent_selection")
+    selection = original.get("agent_selection")
     choices = request.get("advancement_choices")
     return {
         **_fields(turn, "client_turn_id", "status", "session_id", "origin", "loopx_execution",
