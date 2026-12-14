@@ -445,7 +445,7 @@ function AgentConversations({
       } catch (err) {
         if (controller.signal.aborted) return;
         const unavailable = err instanceof OriginalSessionUnavailableError
-          || (readOnly && err instanceof OriginalConversationReadError && [401, 403, 404, 409].includes(err.status));
+          || (linked && err instanceof OriginalConversationReadError && [401, 403, 404, 409].includes(err.status));
         if (selected && loadedHistory && !unavailable) {
           consecutiveFailures += 1;
           setRefreshError(true);
@@ -499,7 +499,7 @@ function AgentConversations({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance, stoppedDirectory]);
+  }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance, stoppedDirectory, linked]);
 
   // Live SSE streaming effect while an active Core turn is running.
   useEffect(() => {
