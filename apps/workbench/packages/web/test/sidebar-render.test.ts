@@ -434,8 +434,11 @@ test('three-tab segment (Chat / loop / Steward) stays mutually exclusive, scopes
     await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, coreDirectory })));
     const dispatchRow = renderer.root.findByProps({ 'data-testid': 'sidebar-dispatched-row' });
     assert.equal(dispatchRow.props['data-dispatch-source'], 'core_turn');
-    dispatchRow.props.onClick();
-    assert.deepEqual(selected, ['g-beta-loop']);
+    assert.equal(dispatchRow.type, 'summary');
+    assert.equal(dispatchRow.props.onClick, undefined, 'an observed turn has no conversation to select');
+    assert.equal(dispatchRow.parent?.type, 'details');
+    assert.equal(dispatchRow.parent!.findByType('strong').children.join(''), 'acp');
+    assert.deepEqual(selected, []);
     // Collapse one Goal without hiding other Goals.
     const beta = renderer.root.findByProps({ 'data-loop-goal': 'g-beta-loop' });
     const toggle = beta.findByProps({ className: 'loop-goal-toggle' });
@@ -444,6 +447,8 @@ test('three-tab segment (Chat / loop / Steward) stays mutually exclusive, scopes
     assert.equal(toggle.props['aria-expanded'], false);
     assert.equal(beta.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
     const heading = beta.findByProps({ className: 'loop-goal-title' });
+    heading.props.onClick();
+    assert.deepEqual(selected, ['g-beta-loop'], 'the Goal title still opens its reader');
     assert.equal(heading.findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 1);
     assert.equal(heading.findAllByType('br').length, 0);
     await act(async () => { toggle.props.onClick(); });

@@ -5192,6 +5192,7 @@ export const en: Messages = {
   'a2ui.generation.agent': 'Layout agent',
   'a2ui.generation.auto': 'Automatic',
   'a2ui.state.loading': 'Reading the surface…',
+  'a2ui.state.moduleFailed': 'The surface couldn’t load. Open Details or refresh the page to try again.',
   'a2ui.state.detailFailed': 'The Goal state could not be read, so there is no default surface to show',
   'a2ui.state.loopsFailed': 'Could not load loops. Retry before changing this Goal.',
   'a2ui.state.liveUnavailable': 'The live surface is unavailable, so the default layout is shown',

@@ -29,7 +29,16 @@ import { GoalGovernance } from './GoalGovernance';
 import { Popover } from './Popover';
 import { IconAlertTriangle, IconCheck, IconChevron, IconPlus, IconSurface } from './icons';
 
-const GoalSurfaceRenderer = lazy(() => import('./GoalSurfaceRenderer'));
+// A tab surviving an upgrade may request a module the new build no longer serves.
+// Keep the already-loaded details reader reachable without reloading the user's workspace.
+const GoalSurfaceRenderer = lazy(() => import('./GoalSurfaceRenderer').catch(() => ({
+  default: ({ onClassic }: { onClassic: () => void }) => (
+    <div className="goal-failure" role="alert">
+      <span>{t('a2ui.state.moduleFailed')}</span>
+      <button type="button" className="ghost" onClick={onClassic}>{t('a2ui.mode.hide')}</button>
+    </div>
+  ),
+})));
 
 type GoalDetailTabId = GoalSection | 'controller-profile';
 

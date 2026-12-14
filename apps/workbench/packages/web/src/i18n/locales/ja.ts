@@ -5182,6 +5182,7 @@ export const ja: Messages = {
   'a2ui.generation.agent': '生成する Agent',
   'a2ui.generation.auto': '自動選択',
   'a2ui.state.loading': '作業面を読み込み中…',
+  'a2ui.state.moduleFailed': '作業面を読み込めませんでした。詳細を開くか、ページを再読み込みしてください。',
   'a2ui.state.detailFailed': 'Goal の状態を読み取れないため、既定の作業面を表示できません',
   'a2ui.state.loopsFailed': '巡回ループを読み込めません。Goal を変更する前に再試行してください',
   'a2ui.state.liveUnavailable': '最新の作業面を取得できないため、既定のレイアウトを表示しています',

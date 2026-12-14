@@ -5184,6 +5184,7 @@ export const zh = {
   'a2ui.generation.agent': '生成 Agent',
   'a2ui.generation.auto': '自动选择',
   'a2ui.state.loading': '正在读取工作面…',
+  'a2ui.state.moduleFailed': '工作面加载失败。可以先看详情，或刷新页面重试。',
   'a2ui.state.detailFailed': 'Goal 状态暂时读不到，无法生成默认工作面',
   'a2ui.state.loopsFailed': '暂时无法读取自动巡检，请重试后再修改 Goal',
   'a2ui.state.liveUnavailable': '实时工作面暂时读不到，先显示默认布局',
