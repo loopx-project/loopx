@@ -175,6 +175,73 @@ def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_
     assert capture.read_bytes() == saved
 
 
+def _check_recovered_view(store, runtime, turn):
+    """The original turn and receipt stay intact across owner, registered and replay reads."""
+    import http.client
+    import hashlib
+    import threading
+    from urllib.parse import urlencode
+    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+
+    sid, tid = turn["session_id"], turn["turn_id"]
+    actor = turn["loopx_request"]["actor"]
+    saved = store.messages(sid)
+    events = store.events_after(sid, tid, None)
+    terminal, = [e for e in events if e["kind"] == "turn.completed"]
+    session = "/api/chat/sessions/" + sid
+    with ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler) as server:
+        server.chat_store, server.registry_path, server.runtime_controller = store, runtime.registry_path, runtime
+        server.verbose, server.selected_goal_id, server.runtime_root_override = False, actor["goal_id"], None
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def get(path, headers=None):
+            conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+            try:
+                conn.request("GET", path, headers=headers or {})
+                res = conn.getresponse()
+                assert res.status == 200
+                raw = res.read().decode()
+                if res.getheader("Content-Type", "").startswith("text/event-stream"):
+                    return [json.loads(row[5:]) for row in raw.splitlines() if row.startswith("data:")]
+                return json.loads(raw)
+            finally:
+                conn.close()
+
+        try:
+            plain = get(session)
+            registered = get("/api/chat/sessions?" + urlencode({
+                "goal_id": actor["goal_id"], "managed_agent_id": actor["agent_id"], "session_id": sid,
+            }), {"X-LoopX-Managed-History": json.dumps(actor.get("goal_instance_id"))})
+            assert plain["messages"] == registered["history"]["messages"]
+            assert [row["message_id"] for row in plain["messages"]] == [row["message_id"] for row in saved]
+            old, summary = [row for row in plain["messages"] if row.get("turn_id") == tid and row["role"] == "agent"]
+            assert old["message_id"] == f"managed.{tid}.completed" and old["progress_recovered"] is True
+            assert "补写" in old["text"] and "失败" not in old["text"]
+            assert summary["message_id"] == "settled." + tid and "progress_recovered" not in summary
+            assert summary["text"] == "Verified the original readiness signal."
+            # A page cutoff can split the two answers. The original row must
+            # qualify independently, including when no settlement message was appended.
+            page = get(session + "?message_limit=2&turn_id=" + tid)
+            assert page["messages"][-1] == old
+            full = get(session + "?message_limit=200")
+            count = len(full["messages"])
+            digest = full["message_page"]["visible_page_sha256"]
+            suffix = get(session + f"?message_limit=200&known_history={count}:{digest}")
+            assert suffix["messages"] == []
+            stale = json.dumps([sid, 0, saved], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            proof = hashlib.sha256(stale.encode()).hexdigest()
+            assert get(session + f"?message_limit=200&known_history={count}:{proof}")["status"] == "restart"
+            replay, = get(session + "/turns/" + tid + "/events?after=2147483647&recover=terminal")
+            assert replay["event_id"] == terminal["event_id"] and replay["replay_after"] == "2147483647"
+            assert replay["payload"]["response"] == {**turn["response"], "message": old["text"]}
+        finally:
+            server.shutdown()
+            thread.join()
+    assert store.messages(sid) == saved and store.events_after(sid, tid, None) == events
+    assert store.load_turn(sid, tid)["response"] == turn["response"]
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, tmp_path, monkeypatch, provider):
     from contextlib import contextmanager
@@ -234,6 +301,10 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
                       lambda **kw: replace(original(**kw), writeback_event={"effect_ref": "partial"}))
         assert not progress.settle_idle_progress(service, actor)
     assert progress._settlement_facts(service, turn, failed, root)["lease"] == facts["lease"]
+    from loopx.capabilities.native_chat.turn_feedback import project_native_turn_feedback
+
+    raw = store.messages(sid)
+    assert project_native_turn_feedback(raw, sid, store.load_turn, store=store, controller=runtime) == raw
     pump_managed_session_monitors(runtime)
     result = progress.recovered_progress(store, turn)
     assert result and result["resume_turn_key"] == key and result["status"] == "committed"
@@ -245,6 +316,7 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
             ]
     assert not progress.settle_idle_progress(service, actor)
     assert store.previous_reply_turn(sid)["response"]["native_loopx"] == failed
+    _check_recovered_view(store, runtime, turn)
     assert capture.read_bytes() == saved
 
 
