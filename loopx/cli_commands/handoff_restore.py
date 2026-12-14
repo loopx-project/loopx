@@ -68,6 +68,29 @@ def restore_handoff_input(text: str, *, input_format: str) -> str:
     return restored
 
 
+def _resolve_input_file(raw_input: str) -> Path:
+    try:
+        path = Path(raw_input).expanduser()
+    except RuntimeError as exc:
+        raise HandoffShardError(
+            "input", f"--input could not expand home directory: {exc}"
+        ) from exc
+    for ancestor in path.parents:
+        if ancestor.is_symlink() and not ancestor.exists():
+            raise HandoffShardError(
+                "input", "--input parent must not be a broken symbolic link"
+            )
+        if ancestor.exists() and not ancestor.is_dir():
+            raise HandoffShardError(
+                "input", "--input parent must be a directory, not a regular file"
+            )
+    if path.is_symlink() and not path.exists():
+        raise HandoffShardError("input", "--input must not be a broken symbolic link")
+    if path.exists() and path.is_dir():
+        raise HandoffShardError("input", "--input must be a file path, not a directory")
+    return path
+
+
 def handle_handoff_restore(args: Any, *, output_format: Any, print_payload: Any) -> int:
     try:
         # Reject ownership arguments rather than implying restoration adopts work.
@@ -98,14 +121,14 @@ def handle_handoff_restore(args: Any, *, output_format: Any, print_payload: Any)
             raise HandoffShardError(
                 "input", "restore supports --format json or markdown"
             )
-        if not args.input:
+        if not isinstance(args.input, str) or not args.input.strip():
             raise HandoffShardError(
                 "input", "restore requires --input FILE (or - for stdin)"
             )
         text = (
             sys.stdin.read()
             if args.input == "-"
-            else Path(args.input).read_text(encoding="utf-8")
+            else _resolve_input_file(args.input).read_text(encoding="utf-8")
         )
         restored = restore_handoff_input(text, input_format=args.input_format)
         payload: dict[str, Any] = {"ok": True, "handoff_text": restored}
