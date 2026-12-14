@@ -1,3 +1,8 @@
+import { deriveGoalDispatchedAgents, filterDockDispatchedEntries } from '../loopx/goal-dispatch-activity';
+import type { LoopxGoal } from '../loopx/status';
+import type { ManagerDelegation } from '../loopx/manager';
+import type { StoredEvent } from '../timeline';
+import { DispatchedAgentList } from './GoalDispatchedAgentsStrip';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiError,
@@ -31,13 +36,19 @@ import { AgentMark, IconChevron, IconClose } from './icons';
 export { filterMainDockApprovalCards };
 
 export type MainDockTab = 'approvals' | 'done';
-export type MainDockInlinePanel = 'approvals' | 'in_progress' | 'unseen_done' | 'done' | null;
+export type MainDockInlinePanel = 'approvals' | 'in_progress' | 'dispatched' | 'unseen_done' | 'done' | null;
 
 export interface MainConversationDockProps {
   api: Api;
   token: string | undefined;
   thread: Thread;
   goalId: string;
+  goal?: LoopxGoal | null;
+  threadEvents?: readonly StoredEvent[];
+  localThreads?: readonly Thread[];
+  delegations?: readonly ManagerDelegation[];
+  coreFailure?: string | null;
+  onOpenGoalSteward?: (goalId: string) => void;
   agents: AgentInfo[];
   sharedState: LoopMatterState;
   openTab?: MainDockTab | null;
@@ -103,6 +114,7 @@ export function MainConversationDock({
   token,
   thread,
   goalId,
+  goal, threadEvents, localThreads, delegations, coreFailure, onOpenGoalSteward,
   agents,
   sharedState: state,
   openTab,
@@ -136,6 +148,16 @@ export function MainConversationDock({
     () => classifiedTasks.filter((item) => item.bucket === 'in_progress'),
     [classifiedTasks],
   );
+  const dockDispatched = useMemo(() => {
+    const workbenchTasks = inProgressTasks.map(item => item.task);
+    const summary = deriveGoalDispatchedAgents({ goalId, goal, agents, delegations, threadEvents,
+      localThreads: localThreads ?? [thread], workbenchTasks });
+    // A fully quiet Goal has no pill. If all live turns already have task rows, only the records remain here.
+    return summary.activeCount ? filterDockDispatchedEntries(summary, workbenchTasks) : { ...summary, entries: [] };
+  }, [goalId, goal, agents, delegations, threadEvents, localThreads, thread, inProgressTasks]);
+  const showDispatched = dockDispatched.entries.length > 0;
+  const dispatchTitle = dockDispatched.activeCount ? t('loopx.dispatch.title') : t('loopx.dispatch.records', dockDispatched.entries.length);
+  const openSteward = onOpenGoalSteward ?? onOpenGoal;
   const unseenDoneTasks = useMemo(
     () => classifiedTasks.filter((item) => item.bucket === 'unseen_done'),
     [classifiedTasks],
@@ -179,7 +201,7 @@ export function MainConversationDock({
   };
 
   // Child task dock state (multi-option list, detail drill-in, dismiss memory, and in-progress panel).
-  const [panelChoiceByScope, setPanelChoiceByScope] = useState<Record<string, 'approvals' | 'in_progress' | 'unseen_done' | 'done' | null | undefined>>({});
+  const [panelChoiceByScope, setPanelChoiceByScope] = useState<Record<string, MainDockInlinePanel | undefined>>({});
   const [dismissedIdsByScope, setDismissedIdsByScope] = useState<Record<string, string[]>>({});
   const [selectedCardIdByScope, setSelectedCardIdByScope] = useState<Record<string, string | null>>({});
   const [showAllByScope, setShowAllByScope] = useState<Record<string, boolean>>({});
@@ -204,13 +226,14 @@ export function MainConversationDock({
   const activeSupPanel: MainDockInlinePanel = useMemo(() => {
     if (openTab === 'done') return 'done';
     if (openTab === 'approvals' && approvalCards.length > 0) return 'approvals';
+    if (panelChoice === 'dispatched' && showDispatched) return 'dispatched';
     if (panelChoice === 'in_progress') return 'in_progress';
     if (panelChoice === 'unseen_done') return unseenDoneTasks.length > 0 ? 'unseen_done' : null;
     if (panelChoice === 'done') return doneTasks.length > 0 ? 'done' : null;
     if (panelChoice === 'approvals') return approvalCards.length > 0 ? 'approvals' : null;
     if (hasNewUndismissedApproval) return 'approvals';
     return null;
-  }, [openTab, approvalCards.length, unseenDoneTasks.length, doneTasks.length, panelChoice, hasNewUndismissedApproval]);
+  }, [openTab, approvalCards.length, unseenDoneTasks.length, doneTasks.length, panelChoice, hasNewUndismissedApproval, showDispatched]);
 
   useEffect(() => {
     onActivePanelChange?.(activeSupPanel);
@@ -261,7 +284,7 @@ export function MainConversationDock({
     [closeSupPanel, thread.id, onFocusCurrentThread, onOpenThread, classifiedTasks, state],
   );
 
-  const selectSupPanel = useCallback((next: 'approvals' | 'in_progress' | 'unseen_done' | 'done') => {
+  const selectSupPanel = useCallback((next: NonNullable<MainDockInlinePanel>) => {
     if (activeSupPanel === next) {
       closeSupPanel();
       return;
@@ -686,7 +709,7 @@ export function MainConversationDock({
   const canRevoke = Boolean(state.surface?.loopStandingSupervision);
   const showProgress = inProgressTasks.length > 0 || canRevoke;
   const hasTaskPanel = approvalCards.length > 0 || retainedEscalationReceipts.length > 0 ||
-    classifiedTasks.length > 0 || showProgress || openTab === 'approvals';
+    classifiedTasks.length > 0 || showProgress || showDispatched || openTab === 'approvals';
 
   const showAllApprovals = Boolean(showAllByScope[scopeKey]);
   const doneExpanded = Boolean(doneOpenByScope[scopeKey]);
@@ -901,6 +924,21 @@ export function MainConversationDock({
         </article>
       )}
 
+      {activeSupPanel === 'dispatched' && (
+        <article className="wb-sup-card" data-testid="wb-sup-dispatched-card" aria-label={dispatchTitle}>
+          <div className="wb-sup-head">
+            <span className="wb-sup-head-title">{dispatchTitle}</span>
+            <div className="wb-sup-head-actions">
+              {onOpenOverview && <button type="button" className="wb-sup-pill-btn" onClick={onOpenOverview}>{t('loopx.tabOverview')}</button>}
+              <button type="button" className="wb-sup-close" data-testid="wb-sup-close" aria-label={t('mainConv.dock.close')}
+                onClick={closeSupPanel}><IconClose size={14} /></button>
+            </div>
+          </div>
+          <DispatchedAgentList dock summary={dockDispatched} agents={agents} coreFailure={coreFailure}
+            onOpenThread={onOpenThread} onOpenSteward={openSteward && (() => openSteward(goalId))}
+            onOpenConversation={onOpenOverview ?? (onOpenGoal && (() => onOpenGoal(goalId)))} />
+        </article>
+      )}
       {activeSupPanel === 'in_progress' && (
         <article
           className="wb-sup-card"
@@ -1217,6 +1255,16 @@ export function MainConversationDock({
                 ? t('mainConv.sup.pillInProgress', inProgressTasks.length)
                 : t('mainConv.recovery.legacy')}
             </span>
+          </button>
+        )}
+        {showDispatched && (
+          <button type="button" role="tab" aria-selected={activeSupPanel === 'dispatched'}
+            className={`wb-sup-pill is-progress is-dispatched${activeSupPanel === 'dispatched' ? ' is-active' : ''}`}
+            data-testid="wb-pill-dispatched" onClick={() => selectSupPanel('dispatched')}>
+            {dockDispatched.liveCount > 0 && <span className="sidebar-ws-dot is-running" aria-hidden="true" />}
+            <span>{dockDispatched.activeCount
+              ? t('loopx.dispatch.active', dockDispatched.activeCount) + ' · ' + dockDispatched.activeEntries[0].displayName
+              : t('loopx.dispatch.records', dockDispatched.entries.length)}</span>
           </button>
         )}
         {unseenDoneTasks.length > 0 && (
