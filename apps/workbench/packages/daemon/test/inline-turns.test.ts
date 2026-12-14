@@ -63,3 +63,99 @@ test('read-only and missing one-shot options never manufacture a tool grant or d
   assert.equal(actionGate({ ...proposal, stale: true }, 'g'), null);
   assert.equal(actionGate({ ...proposal, action_kind: 'operation.execute' }, 'g'), null);
 });
+
+function interruptedProgress() {
+  const session = { session_id: 'thread', managed_agent_id: 'writer', goal_id: 'g', goal_instance_id: 'edition',
+    session_mode: 'managed_runtime', channel_id: 'agent.writer', status: 'ready' };
+  const request = { turn_id: 't', origin: 'native_loopx', role: 'user', created_at: '2026-03-02T04:00:00Z' };
+  const answer = { turn_id: 't', role: 'agent', message_id: 'managed.t.completed', progress_recovered: true,
+    created_at: '2026-03-02T04:01:00Z', text: 'Original write interrupted' };
+  const summary = { ...request, role: 'agent', message_id: 'settled.t', text: 'Saved output', created_at: '2026-03-02T04:02:00Z' };
+  const terminal = { turn_id: 't', origin: 'native_loopx', status: 'completed', updated_at: answer.created_at,
+    response: { native_loopx: { ok: false, status: 'failed', validation: { summary: 'Stale failure' } } } };
+  const goal = { id: 'g', goal_instance_id: 'edition', coordination: { registered_agents: ['writer'] } };
+  return { goal, session, request, answer, summary, terminal };
+}
+
+test('the current projection wins over a cached original terminal without granting verification', async () => {
+  const { ManagedGoals } = await import('../src/adapters/loopx/managed-goals.js');
+  const { goal, session, request, answer, summary, terminal } = interruptedProgress();
+  const reader = new ManagedGoals(new URL('https://example.invalid'), { command: [] }, { latest: () => null } as never);
+  reader.status = async () => ({ goal, attention: {}, agents: ['writer'] });
+  reader.quota = async () => undefined;
+  reader.sessions = async () => [session];
+  const saved = globalThis.fetch;
+  let recovered = false, hasSummary = false, terminalReads = 0;
+  globalThis.fetch = async input => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/api/actions') return Response.json({});
+    if (path.endsWith('/events')) {
+      terminalReads++;
+      return new Response('data: ' + JSON.stringify({ kind: 'turn.completed', created_at: terminal.updated_at,
+        session_id: session.session_id, turn_id: 't', payload: { response: terminal.response } }));
+    }
+    assert.equal(path, '/api/chat/sessions/thread');
+    return Response.json({ ok: true, session, messages: [request, { ...answer, progress_recovered: recovered },
+      ...(hasSummary ? [summary] : [])] });
+  };
+  const read = async () => (await reader.read('g', {} as never)).turns[0];
+  try {
+    assert.equal((await read()).status, 'failed');
+    recovered = true;
+    const first = await read();
+    assert.equal(first.status, 'idle');
+    assert.equal(first.progressRecovered, true);
+    assert.equal(first.evidenceSummary, undefined);
+    hasSummary = true;
+    const current = await read();
+    assert.equal(current.updatedAt, summary.created_at);
+    assert.equal(current.evidenceSummary, summary.text);
+    assert.equal(current.progressRecovered, true);
+    recovered = false;
+    assert.equal((await read()).status, 'failed');
+    assert.equal(terminalReads, 1);
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test('recovery stays with the original native answer, session and lifetime', () => {
+  const { goal, session, request, answer, summary, terminal } = interruptedProgress();
+  const check = (reply: object, changes = {}) => coreTurns(goal, {}, [
+    { session, messages: [request, reply, summary], turns: [terminal], ...changes },
+  ], [])[0];
+  for (const bad of [{ origin: 'native_loopx' }, { role: 'user' }, { session_id: 'other' },
+    { message_id: 'managed.other.completed' }, { turn_id: 'another' }, { progress_recovered: 'true' }]) {
+    assert.equal(check({ ...answer, ...bad })?.progressRecovered, undefined);
+  }
+  for (const changed of [{ goal_instance_id: 'old' }, { active_turn_id: 't' }]) {
+    assert.equal(check(answer, { session: { ...session, ...changed } }).progressRecovered, undefined);
+  }
+  assert.equal(check(answer, { messages: [answer, request, summary] }).progressRecovered, undefined);
+  assert.equal(check(answer, { messages: [{ ...request, origin: 'user' }, answer, summary] })?.progressRecovered, undefined);
+  for (const bad of [{ origin: 'external' }, { session_id: 'other' }, { message_id: 'settled.other' },
+    { created_at: request.created_at }]) {
+    assert.equal(check(answer, { messages: [request, answer, { ...summary, ...bad }] }).evidenceSummary, undefined);
+  }
+  const lockFailure = { ...terminal, response: { native_loopx: { ok: false } } };
+  assert.equal(check({ ...answer, progress_recovered: false }, { turns: [lockFailure] }).status, 'failed');
+  assert.equal(check(answer, { turns: [lockFailure] }).progressRecovered, true);
+  const split = coreTurns(goal, {}, [
+    { session, messages: [request], turns: [terminal] },
+    { session: { ...session, session_id: 'other' }, messages: [answer, summary] },
+  ], []);
+  assert.equal(split[0].progressRecovered, undefined);
+  assert.equal(split[0].status, 'failed');
+  const cancel = { ...terminal, status: 'interrupted' };
+  assert.equal(check(answer, { turns: [cancel] }).status, 'cancelled');
+  assert.equal(check(answer, { turns: [cancel] }).progressRecovered, undefined);
+  const snapshot = { session, messages: [request, answer, summary], turns: [terminal] };
+  const run = { turn_id: 't', session_id: 'thread', result_status: 'failed', evidence_summary: 'Another failure' };
+  const project = (changes: object) => coreTurns({ ...goal, latest_runs: [{ ...run, ...changes }] }, {}, [snapshot], [])[0];
+  assert.equal(project({ generated_at: answer.created_at }).progressRecovered, true);
+  const later = { generated_at: '2026-03-02T04:03:00Z' };
+  assert.equal(project({ ...later, session_id: 'another' }).progressRecovered, true);
+  assert.equal(project(later).status, 'failed');
+  assert.equal(project(later).progressRecovered, undefined);
+  assert.equal(project(later).evidenceSummary, run.evidence_summary);
+});
