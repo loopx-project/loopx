@@ -1466,7 +1466,7 @@ def collect_doctor(
     )
 
     inbox_binding_check = build_lark_inbox_binding_doctor_check(
-        registry_path=registry_path,
+        registry_path=diagnostic_registry_path,
         runtime_root=selected_runtime_root,
     )
     if inbox_binding_check is not None:

@@ -58,6 +58,101 @@ def test_doctor_omits_lark_inbox_binding_check_when_unconfigured(tmp_path: Path)
     assert all(c.get("id") != "lark_inbox_binding_integrity" for c in payload["checks"])
 
 
+def test_doctor_and_ready_score_handle_default_none_registry_in_empty_home(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Default `collect_doctor(registry_path=None)` and `loopx ready-score` must never crash when empty."""
+    import io
+    from contextlib import redirect_stdout
+    from loopx.cli_runtime import main as loopx_main
+
+    home = tmp_path / "empty-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    monkeypatch.delenv("LOOPX_RUNTIME_ROOT", raising=False)
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+
+    payload = collect_doctor(registry_path=None, runtime_root_override=str(home / ".loopx"))
+    assert all(c.get("id") != "lark_inbox_binding_integrity" for c in payload["checks"])
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        code = loopx_main(["--runtime-root", str(home / ".loopx"), "--format", "json", "ready-score"])
+    assert code == 0
+    rs = json.loads(buf.getvalue())
+    assert rs.get("ok") is True and rs.get("schema_version") == "loopx_ready_score_report_v0" and "grade" in rs
+
+
+def test_doctor_counts_unbound_separately_and_flags_missing_goal_level_config_via_configure_goal(
+    tmp_path: Path,
+) -> None:
+    """A real goal-level `configure-goal --lark-event-inbox-config` without digest never claims verified when missing."""
+    import io
+    import subprocess
+    from contextlib import redirect_stdout
+    from loopx.cli_runtime import main as loopx_main
+
+    project = tmp_path / "proj-goal-inbox"
+    project.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    (project / ".gitignore").write_text(".loopx/\n", encoding="utf-8")
+    state_file = project / ".codex/goals/demo/ACTIVE_GOAL_STATE.md"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text("# Active Goal State\n", encoding="utf-8")
+    cfg_rel = ".loopx/config/demo-inbox.json"
+    cfg_path = project / cfg_rel
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_inbox_config_v0",
+                "enabled": True,
+                "inbox_dir": ".loopx/inbox/demo",
+                "capture_scope": "configured_chat_all",
+            }
+        ),
+        encoding="utf-8",
+    )
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    reg = _write_registry(tmp_path, project=project, config_rel=None, digest=None)
+    doc = json.loads(reg.read_text(encoding="utf-8"))
+    doc["goals"][0]["id"] = "demo"
+    doc["goals"][0]["state_file"] = ".codex/goals/demo/ACTIVE_GOAL_STATE.md"
+    reg.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = loopx_main(
+            [
+                "--registry", str(reg),
+                "--runtime-root", str(runtime_root),
+                "--format", "json",
+                "configure-goal",
+                "--goal-id", "demo",
+                "--lark-event-inbox-config", cfg_rel,
+                "--execute",
+            ]
+        )
+    assert rc == 0, buf.getvalue()
+
+    # File present without pinned digest -> ok=True, reported as unbound (never falsely "verified 1").
+    present = collect_doctor(registry_path=reg, runtime_root_override=str(runtime_root))
+    p_checks = [c for c in present["checks"] if c.get("id") == "lark_inbox_binding_integrity"]
+    assert len(p_checks) == 1 and p_checks[0]["ok"] is True
+    assert "unbound 1" in str(p_checks[0]["detail"])
+    assert "verified 1" not in str(p_checks[0]["detail"])
+
+    # Deleting the config file -> ok=False with unavailable status (never falsely verified!).
+    cfg_path.unlink()
+    missing = collect_doctor(registry_path=reg, runtime_root_override=str(runtime_root))
+    m_checks = [c for c in missing["checks"] if c.get("id") == "lark_inbox_binding_integrity"]
+    assert len(m_checks) == 1 and m_checks[0]["ok"] is False
+    assert "demo (unavailable)" in str(m_checks[0]["detail"])
+    assert "--execute" not in str(m_checks[0]["detail"])
+
+
 def test_doctor_detects_drifted_and_unavailable_lark_inbox_bindings_without_auto_execute(
     tmp_path: Path,
 ) -> None:
