@@ -1356,6 +1356,13 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
   private readonly maxEventsPerSync: number;
   private readonly maxCandidateTurns: number;
   // Only reached after the caller's grants have been resolved for this read.
+  private readonly pendingSlices = new Map<string, {
+    cursor: number;
+    entries: Array<{ event_kind: SessionEventKind; text: string } | null>;
+    assistantText: string;
+    isClosed: boolean;
+    tools: Map<string, { state: PendingToolState; output: string; entryIndex: number }>;
+  }>();
   // Drop the mutable fold on completion and retain just its bounded projection.
   private readonly snapshotTurns = new Map<string, ExtractedTurnRecord | {
     cursor: number; acc: FoldedTurnAccumulator;
@@ -2309,20 +2316,24 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     const turnId = match[1]!;
     if (target.binding && target.binding.turn_id !== turnId) return missing;
     const toolTargetId = match[2];
-    const allTurnEvents = this.store.listTurnEvents(target.threadId, turnId);
-    const rawEvents =
-      target.maxSeq !== undefined
-        ? allTurnEvents.filter((ev) => ev.seq <= target.maxSeq!)
-        : allTurnEvents;
+    // Re-resolve the authorized range before resuming. Only decode this page.
+    const ceiling = target.maxSeq ?? Number.MAX_SAFE_INTEGER;
+    const last = this.store.db.prepare(
+      'SELECT seq FROM events WHERE thread_id=? AND turn_id=? AND seq<=? ORDER BY seq DESC LIMIT 1',
+    ).get(target.threadId, turnId, ceiling) as { seq: number } | undefined;
+    if (!last) return missing;
+    const key = JSON.stringify([target.threadId, turnId, toolTargetId, target.maxSeq]);
+    const prior = this.pendingSlices.get(key);
+    this.pendingSlices.delete(key);
+    const rawEvents = this.store.listTurnEvents(target.threadId, turnId,
+      prior ? prior.cursor + 1 : -Infinity, last.seq, this.maxEventsPerSync);
     if (!rawEvents.length) return missing;
 
-    const rawEntries: Array<{ event_kind: SessionEventKind; text: string } | null> = [];
-    let assistantText = '';
+    const rawEntries = prior?.entries ?? [];
+    let assistantText = prior?.assistantText ?? '';
     const redactions = new Set<RedactionCategory>();
-
-
-    let isClosed = false;
-    const openSliceTools = new Map<string, { state: PendingToolState; output: string; entryIndex: number }>();
+    let isClosed = prior?.isClosed ?? false;
+    const openSliceTools = prior?.tools ?? new Map<string, { state: PendingToolState; output: string; entryIndex: number }>();
 
     const materializeSliceTool = (
       state: PendingToolState,
@@ -2346,6 +2357,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       const isToolLifecycle = ev.type === 'tool.start' || ev.type === 'tool.update' || ev.type === 'tool.end';
       if (isToolLifecycle) {
         const toolId = typeof ev.data.id === 'string' && ev.data.id ? ev.data.id : null;
+        if (toolTargetId && (toolId ?? `seq_${ev.seq}`) !== toolTargetId) continue;
         if (toolId !== null) {
           const existing = openSliceTools.get(toolId);
           if (ev.type === 'tool.start') {
@@ -2407,6 +2419,18 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       } else if (ev.type.startsWith('tool.')) {
         rawEntries.push(materializeSliceTool(mergeToolEventIntoPendingState(null, ev), toolText(ev.data.output, ev.data.content)));
       }
+    }
+    const scanned = rawEvents.at(-1)!.seq;
+    if (scanned < last.seq) {
+      // Later updates, replacements or redactions can change character offsets.
+      // Never publish a provisional page or advance its output offset.
+      this.pendingSlices.set(key, {
+        cursor: scanned, entries: rawEntries, assistantText, isClosed, tools: openSliceTools,
+      });
+      if (this.pendingSlices.size > this.maxCandidateTurns) {
+        this.pendingSlices.delete(this.pendingSlices.keys().next().value!);
+      }
+      return { ...missing, coverageState: 'partial', reasonCode: 'budget_truncated' };
     }
     for (const open of openSliceTools.values()) {
       rawEntries[open.entryIndex] = materializeSliceTool(open.state, open.output);
@@ -2795,7 +2819,7 @@ export class WorkerSessionRetrieval {
           sourceClass: res.sourceClass,
           coverageState: res.coverageState,
           redactions: res.redactions,
-          truncated: false,
+          truncated: res.reasonCode === 'budget_truncated',
           providerCallCount: 1,
           resultCount: 0,
         });

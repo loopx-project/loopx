@@ -479,6 +479,66 @@ for (const position of [600, 601]) {
   });
 }
 
+test('fixed handoff slice bounds SQLite reads and resumes a tool spanning pages', async () => {
+  const h = await makeControllerHarness();
+  try {
+    for (const id of ['source', 'reader', 'long-reader']) createThreadRow(h.store, id, h.cwd, id);
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    const grant = (owner: string) => h.manager.references.grant(owner, [
+      h.manager.references.create({ kind: 'thread', sourceId: 'source' }),
+    ]);
+    const counts: number[] = [];
+    const list = h.store.listTurnEvents.bind(h.store);
+    h.store.listTurnEvents = (...args) => {
+      const events = list(...args);
+      counts.push(events.length);
+      return events;
+    };
+    const read = (owner: string, offset: number) => h.runHandoverCli(owner, [
+      'session', 'read-slice', 'source', '--event-ref', 'job:tool:first',
+      '--max-chars', '64', '--offset', String(offset), '--execute',
+    ]);
+    appendTurnEvents(h.store, 'source', 'job', {
+      ask: 'diagnose', tools: [{ id: 'first', name: 'shell', exitCode: 1, output: 'x'.repeat(140) }], closed: false,
+    });
+    grant('reader');
+    const pages = async () => {
+      const result = [];
+      for (const offset of [0, 64, 0]) result.push((await read('reader', offset)).context.slice);
+      assert.deepEqual(result.map(s => s?.next_offset), [64, 128, 64]);
+      return result;
+    };
+    const baseline = await pages();
+    for (const added of [1200, 3600]) {
+      for (let i = 0; i < added; i++) h.store.appendEvent('source', 'job', 'message.delta', { text: 'hidden' });
+      if (added === 3600) h.store.appendEvent('source', 'job', 'turn.done', { stopReason: 'end_turn' });
+      assert.deepEqual(await pages(), baseline);
+    }
+    assert.deepEqual(counts, Array(9).fill(2));
+
+    h.store.appendEvent('source', 'next', 'turn.started', { text: 'inspect' });
+    h.store.appendEvent('source', 'next', 'tool.start', { id: 'slow', name: 'shell' });
+    for (let i = 0; i < 598; i++) h.store.appendEvent('source', 'next', 'message.delta', { text: '.' });
+    h.store.appendEvent('source', 'next', 'tool.update', { id: 'slow', output: 'pending' });
+    h.store.appendEvent('source', 'next', 'tool.end', { id: 'slow', exit_code: 1, output: 'Bearer abcdefghijk12345' });
+    grant('long-reader');
+    const resume = () => h.runHandoverCli('long-reader', [
+      'session', 'read-slice', 'source', '--event-ref', 'next:tool:slow', '--execute',
+    ]);
+    const pending = await resume();
+    assert.equal(pending.receipt.reason_code, 'budget_truncated');
+    assert.equal(pending.receipt.coverage_state, 'partial');
+    assert.equal(pending.context.slice, undefined);
+    const complete = await resume();
+    assert.deepEqual(counts.slice(-2), [600, 1]);
+    assert.equal(complete.context.slice?.entries[0]?.event_kind, 'tool_error');
+    assert.match(complete.context.slice!.entries[0]!.text, /shell.*REDACTED/s);
+    assert.doesNotMatch(JSON.stringify(complete), /pending|abcdefghijk12345/);
+  } finally {
+    await h.close();
+  }
+});
+
 test('Agent Handoff retrieval searches handover ancestors and granted thread references while enforcing upperSeq boundaries and scope isolation', async () => {
   const h = await makeControllerHarness();
   try {
