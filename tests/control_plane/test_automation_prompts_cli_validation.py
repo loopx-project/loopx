@@ -449,7 +449,7 @@ def test_sync_installed_expands_tilde_for_codex_home_and_plan_file(
     registry = tmp_path / "registry.json"
     snapshot_file = fake_home / "pre-update.json"
 
-    env = {"HOME": str(fake_home)}
+    env = {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}
 
     proc_preview, payload_preview = _run_cli(
         "--registry",
