@@ -26,7 +26,7 @@ from .managed_retry import (
     progress_after_failed_choice, recent_automatic_turns, recovery_probe, retained_choice_owner,
     retry_candidate, scheduled_followup, stopped_turn_observation, owned_choice_execution,
 )
-from .steward_commands import is_preparation_lease_key, native_agent_todos, native_command, native_goal_source
+from .steward_commands import native_agent_todos, native_command, native_goal_source
 from .steward_monitor_turns import (
     ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
     ADVANCEMENT_ATTEMPT_SUFFIXES,
@@ -653,7 +653,10 @@ def current_advancement_choice(
     """A fresh Quota grant cannot revive an attempt retained by this conversation."""
     if todo_id not in revisions:
         return False
-    current = _todo_index(native_agent_todos(controller, actor))
+    execution_holds: set[str] = set()
+    current = _todo_index(native_agent_todos(controller, actor, execution_holds))
+    if todo_id in execution_holds:
+        return False
     row = current.get(todo_id)
     if not row or not _is_runnable_advancement_row(
         row, agent=actor["agent_id"], excluded_ids=_excluded_summary_todo_ids(dict(decision)), todos_by_id=current,
@@ -871,7 +874,8 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     # Filter out non-executable/blocked rows surfaced by quota's summary or
     # unsatisfied dependencies; explicit submission then verifies full quota
     # admission with turn identity before any model runs.
-    all_todos = native_agent_todos(service.controller, actor)
+    execution_holds: set[str] = set()
+    all_todos = native_agent_todos(service.controller, actor, execution_holds)
     todos_by_id = _todo_index(all_todos)
     excluded_ids = _excluded_summary_todo_ids(guard)
     if selected.get("task_class") == "continuous_monitor":
@@ -959,17 +963,12 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     if held:
         retained_wait(False)
         rows = [row for row in rows if row["todo_id"] not in held]
-    # Quota readiness identifies the agent. A live execution lease still
-    # belongs to its Turn. Do not consume a new attempt or its bounded retry
-    # while that lease is held. Settlement recovery above keeps precedence.
-    preparation = guard.get("execution_preparation") or {}
-    proof = preparation.get("lease_proof") or {}
-    if (preparation.get("todo_id") == selected_todo_id and preparation.get("agent_id") == agent
-            and preparation.get("reason_code") == "matching_active_task_lease"
-            and not is_preparation_lease_key(proof.get("idempotency_key"))):
-        record_check(service.controller, session, "waiting")
-        rows = [row for row in rows if row["todo_id"] != selected_todo_id]
+    # Recover original settlements first. A lease on any remaining task
+    # must not consume a fresh choice, advancement slot or retry.
+    if execution_holds:
+        rows = [row for row in rows if row["todo_id"] not in execution_holds]
         if not rows:
+            record_check(service.controller, session, "waiting")
             return None
     if len(rows) > 1 and action_portfolio_requires_explicit_selection(guard):
         # Existing retained attempts stay retained. With a single remaining
