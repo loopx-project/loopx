@@ -815,6 +815,20 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-goals-entry' }).length, 1);
     assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 0);
 
+    const renameId = { 'data-testid': 'loop-goal-rename-g-managed' };
+    assert.equal(renderer.root.findAllByProps(renameId).length, 0);
+    const edits: string[][] = [];
+    const editable = { ...baseProps, selectedId: null, threads: [bound], coreDirectory,
+      onRenameGoal: (id: string, title: string) => edits.push([id, title]) };
+    await act(async () => renderer.update(createElement(Sidebar, editable)));
+    const edit = renderer.root.findByProps(renameId);
+    assert.equal(edit.props['aria-label'], t('loopx.goal.rename'));
+    await act(async () => { edit.props.onClick(); });
+    assert.deepEqual(edits, [['g-managed', 'Release checks']]);
+    assert.deepEqual(opened, []);
+    await act(async () => renderer.update(createElement(Sidebar, { ...editable, hostId: 'other' })));
+    assert.equal(renderer.root.findAllByProps(renameId).length, 0);
+
     // A single remote host uses its own Core Goals entry; status failure stays visible with retry and no fake zero.
     await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], coreDirectory, hostId: 'other' })); });
     assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-goals-entry' }).length, 1);
