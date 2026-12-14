@@ -1349,6 +1349,7 @@ export const ja: Messages = {
   'preview.notes.sent': "送信済み",
   'preview.notes.queued': "現在の会話のキューに追加しました",
   'preview.notes.unavailable': 'このページでは注釈を利用できません',
+  'preview.notes.readOnly': '読み取り専用リンク：注釈の閲覧のみ可能で、編集や送信には操作権限が必要です',
   'preview.notes.save': "注釈を保存",
   'preview.notes.comment': "どのように変更しますか？",
   'preview.notes.send': (n: number) => n ? `注釈を送信 ${n}` : "注釈を送信",
@@ -1357,6 +1358,7 @@ export const ja: Messages = {
   'preview.newTab': '新しいタブ',
   'preview.close': 'プレビューを閉じる',
   'preview.opening': '開いています…',
+  'preview.blockedOrigin': (origin: string) => `コンテンツセキュリティポリシーにより ${origin} のパネル内プレビューはブロックされています。ローカルのループバック開発サーバー、または LOOPX_WORKBENCH_PREVIEW_ORIGINS で許可されたオリジンのみ埋め込めます。`,
 
   // Selected text
   'selection.commentPlaceholder': 'コメントを追加（任意）…',

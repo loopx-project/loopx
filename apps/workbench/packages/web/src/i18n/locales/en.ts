@@ -1351,6 +1351,7 @@ export const en: Messages = {
   'preview.notes.sent': "Sent",
   'preview.notes.queued': "Queued in this conversation",
   'preview.notes.unavailable': 'Annotations are unavailable on this page',
+  'preview.notes.readOnly': 'Read-only link: notes can be viewed, but editing or sending requires operator access',
   'preview.notes.save': "Save annotation",
   'preview.notes.comment': "What should change here?",
   'preview.notes.send': (n: number) => n ? `Send ${n} ${n === 1 ? "note" : "notes"}` : "Send notes",
@@ -1359,6 +1360,7 @@ export const en: Messages = {
   'preview.newTab': 'New tab',
   'preview.close': 'Close preview',
   'preview.opening': 'Opening…',
+  'preview.blockedOrigin': (origin: string) => `Embedded preview is blocked for ${origin}. Only local loopback dev servers and origins in LOOPX_WORKBENCH_PREVIEW_ORIGINS can load inside the panel.`,
 
   // Selected text
   'selection.commentPlaceholder': 'Add an optional comment…',
