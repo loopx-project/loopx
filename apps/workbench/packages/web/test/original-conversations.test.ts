@@ -1663,3 +1663,49 @@ test('OriginalConversations handles register validation, server 409, partial lau
     await act(async () => ui?.unmount());
   }
 });
+
+test('open the exact registered history in one GET and keep revision polls metadata only', async t => {
+  const row = { ...session, transcript_revision: 'v1' };
+  const reads: (string | null)[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(url, '/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer&session_id=second');
+    assert.equal(init.method ?? 'GET', 'GET');
+    const preference = new Headers(init.headers).get('X-LoopX-Managed-History');
+    reads.push(preference);
+    return Response.json({ ...directory, sessions: [row], ...(preference ? { history: snapshot } : {}) });
+  });
+  const loaded = await readOriginalHistory(target, 'test', signal);
+  assert.deepEqual(loaded?.messages.map(m => m.text), ['Only the selected history']);
+  assert.equal(loaded?.transcriptRevision, 'v1');
+  assert.equal(await readOriginalHistory(target, 'test', signal, loaded?.transcriptRevision), null);
+  assert.deepEqual(reads, ['"lifetime"', null]);
+});
+
+test('reject mismatched inline history without fetching another transcript', async t => {
+  const replies = [
+    { ...directory, sessions: [], history: snapshot },
+    ...[null, { ...snapshot, ok: false }, { ...snapshot, messages: null },
+      ...[{ session_id: 'first' }, { goal_instance_id: 'old' }, { managed_agent_id: 'other' },
+        { status: 'closed' }, { channel_id: 'manager' }, { goal_id: 'other' }].map(change =>
+        ({ ...snapshot, session: { ...session, ...change } })),
+    ].map(history => ({ ...directory, sessions: [session], history })),
+  ];
+  for (const reply of replies) {
+    const read = t.mock.method(globalThis, 'fetch', async () => Response.json(reply));
+    await assert.rejects(originalHistory(target, 'test', signal), OriginalSessionUnavailableError);
+    assert.equal(read.mock.callCount(), 1);
+    read.mock.restore();
+  }
+});
+
+test('an explicit executor or subscription requires a separate binding check before history', async t => {
+  const headers: (string | null)[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    headers.push(new Headers(init.headers).get('X-LoopX-Managed-History'));
+    return Response.json(directory);
+  });
+  for (const binding of [{ executorId: 'other' }, { subscriptionSlot: 'other' }]) {
+    await assert.rejects(originalHistory({ ...target, ...binding }, 'test', signal), OriginalSessionUnavailableError);
+  }
+  assert.deepEqual(headers, [null, null]);
+});
