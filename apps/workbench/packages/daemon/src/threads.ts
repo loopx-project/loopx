@@ -56,6 +56,11 @@ import { buildForkAnchor, handoverBrief, synthesizeBrief, type ChainSegment } fr
 import { McpManager } from './mcp.js';
 import { SkillsManager } from './skills.js';
 import { isWithinWorkdirs, Workdirs } from './workdirs.js';
+
+export interface BrowseRootOptions {
+  /** Include the host user's home directory and personal notes as browse roots (disabled for link tokens). */
+  includeHome?: boolean;
+}
 import {
   coalesceToolEvents,
   compactDeltas,
@@ -189,6 +194,12 @@ type SubscribedWorkerInput = WorkerSignal & { isCurrent: () => boolean };
 // Keep the original queue entry and retry from its existing finish hook.
 class NativeTurnPreemptedQueue extends Error {}
 
+interface HandoffAdmission {
+  beforeStart: (turnId: string) => void;
+  onDiscard: (error?: Error) => void;
+  withdrawn?: boolean;
+}
+
 interface QueuedTurn {
   [subscribedSignal]?: SubscribedWorkerInput;
   routerSignalKeys?: string[];
@@ -198,6 +209,8 @@ interface QueuedTurn {
   childTaskReport?: ChildTaskReport;
   /** Internal commit-time admission survives a wait in the in-memory queue. */
   beforeStart?: (turnId: string) => void;
+  /** A delegated draft retains its original reservation across queue retries. */
+  handoff?: HandoffAdmission;
   /** Later sends carrying a batch fold into this one instead of queueing behind it. */
   coalesce?: TurnBatch;
   voiceSummary?: string;
@@ -220,7 +233,7 @@ interface QueuedTurn {
 function isDirectGuidance(q: QueuedTurn): boolean {
   return (!!q.text.trim() || q.images.length > 0) && !q.text.trimStart().startsWith('/') && q.text === q.displayText
     && !q.videos.length && !q.references?.length && !q.mentions?.length && !q.collaboration
-    && !q.beforeStart && q.expectedLastTurnId === undefined && !q.assistantSay && !q.voiceSummary && !q.channel
+    && !q.handoff && !q.beforeStart && q.expectedLastTurnId === undefined && !q.assistantSay && !q.voiceSummary && !q.channel
     && !q.childTaskReport && !q.coalesce && !q[subscribedSignal] && !q.routerSignalKeys?.length;
 }
 
@@ -395,6 +408,8 @@ export interface AskedPath { path: string; kind: 'image' | 'file' | 'directory' 
 export class ThreadManager {
   coordination?: CoordinationManager;
   borrowing?: import('./borrowing.js').BorrowingService;
+  /** The dispatch ledger owns continuations still waiting for a writable workspace. */
+  withdrawQueuedHandoffs?: (threadId: string) => number;
   mainConversationEnv?: (threadId: string) => Record<string, string> | undefined;
 
   /** Drop an idle process so runtime-only connection context takes effect on resume. */
@@ -424,13 +439,15 @@ export class ThreadManager {
     root => [...this.running.keys(), ...this.startingTurns.keys()].some(id => gitWorktreeRoot(this.getThread(id).cwd) === root),
   );
 
-  /** Turns in flight. `cancelRequested` covers cancels that arrive before the agent session exists. */
-  private readonly running = new Map<string, { turnId: string; cancelRequested: boolean; since: string; fromQueue?: boolean }>();
+  /** Count pending or accepted stops on this turn, including before a session exists. */
+  private readonly running = new Map<string, { turnId: string; stopRequests: number; since: string; fromQueue?: boolean }>();
   readonly inputs = new UserInputs(
     (thread, turn, type, data) => this.emitThreadEvent(thread, turn, type, data),
     submission => this.acceptInput(submission),
   );
   private readonly dispatchingQueues = new Set<string>();
+  // Between dequeue and commit, neither the waiting list nor the live turn owns the draft.
+  private readonly admittingHandoffs = new Map<HandoffAdmission, string>();
   private readonly startingTurns = new Map<string, Promise<unknown>>();
   private readonly changingModes = new Set<string>();
   /** Turns that asked the agent for a `[进度]` line, read back when they end. */
@@ -1927,18 +1944,23 @@ export class ThreadManager {
 
   /**
    * The folders the file browser may stand on, most specific first: the thread's own directory,
-   * the agent's folders for this session, this machine's project directories, and the home
-   * directory. Read only, like every file the hub shows. Gone folders are left out.
+   * the agent's folders for this session, this machine's project directories, and (for permanent
+   * local sessions) the home directory. Read only, like every file the hub shows. Gone folders are
+   * left out.
    */
-  private browseRoots(thread: ThreadRecord): Array<{ path: string; kind: 'thread' | 'session' | 'project' | 'home' }> {
+  private browseRoots(
+    thread: ThreadRecord,
+    options?: BrowseRootOptions,
+  ): Array<{ path: string; kind: 'thread' | 'session' | 'project' | 'home' }> {
     const adapter = this.adapters.get(thread.agent);
+    const includeHome = options?.includeHome !== false;
     const named: Array<[string, 'thread' | 'session' | 'project' | 'home']> = [
       [thread.cwd, 'thread'],
       ...(thread.agentSessionId
         ? (adapter?.artifactDirs?.(thread.agentSessionId) ?? []).map((path): [string, 'session'] => [path, 'session'])
         : []),
       ...this.dirs.roots().map((path): [string, 'project'] => [path, 'project']),
-      [homedir(), 'home'],
+      ...(includeHome ? [[homedir(), 'home'] as [string, 'home']] : []),
     ];
     const roots: Array<{ path: string; kind: 'thread' | 'session' | 'project' | 'home' }> = [];
     const seen = new Set<string>();
@@ -1992,12 +2014,18 @@ export class ThreadManager {
    * link inside cannot point the way out. Anything else is "not found", whether it exists or not.
    * `root` is the real path of the folder it was found in, which the file browser counts from.
    */
-  resolveInThread(threadId: string, rawPath: unknown, notFound: HttpError, scope: 'browse' | 'task' = 'browse'): { real: string; root: string; rootIndex: number } {
+  resolveInThread(
+    threadId: string,
+    rawPath: unknown,
+    notFound: HttpError,
+    scope: 'browse' | 'task' = 'browse',
+    options?: BrowseRootOptions,
+  ): { real: string; root: string; rootIndex: number } {
     const thread = this.getThread(threadId);
     if (rawPath !== undefined && rawPath !== null && typeof rawPath !== 'string') throw new HttpError(400, 'path must be a string');
     if (typeof rawPath === 'string' && rawPath.length > 4096) throw new HttpError(400, 'path is too long');
     const given = !rawPath ? thread.cwd : expandHome(stripFileUrl(rawPath));
-    const roots = scope === 'browse' ? this.browseRoots(thread) : this.taskRoots(thread);
+    const roots = scope === 'browse' ? this.browseRoots(thread, options) : this.taskRoots(thread);
 
     const resolveCandidate = (candidate: string): { real: string; root: string; rootIndex: number } | null => {
       let real: string;
@@ -2032,8 +2060,11 @@ export class ThreadManager {
   }
 
   /** The folders the file browser can stand on, for the page's root switcher. */
-  threadRoots(threadId: string): { roots: Array<{ path: string; kind: 'thread' | 'session' | 'project' | 'home' }> } {
-    return { roots: this.browseRoots(this.getThread(threadId)) };
+  threadRoots(
+    threadId: string,
+    options?: BrowseRootOptions,
+  ): { roots: Array<{ path: string; kind: 'thread' | 'session' | 'project' | 'home' }> } {
+    return { roots: this.browseRoots(this.getThread(threadId), options) };
   }
 
   /** At most this many paths are asked about at once: a message's worth, and not a way to walk a disk. */
@@ -2044,14 +2075,14 @@ export class ThreadManager {
    * file, a folder, or missing. One that is there but not this thread's to read (see
    * resolveReadableFile) is `denied`, so the page can tell it from a missing one.
    */
-  threadPaths(threadId: string, rawPaths: unknown): { paths: AskedPath[] } {
+  threadPaths(threadId: string, rawPaths: unknown, options?: BrowseRootOptions): { paths: AskedPath[] } {
     if (!Array.isArray(rawPaths) || rawPaths.length > ThreadManager.MAX_ASKED_PATHS) throw new HttpError(400, `paths must be a list of at most ${ThreadManager.MAX_ASKED_PATHS}`);
     const notFound = new HttpError(404, 'no such file in this thread');
     const kind = (rawPath: string): AskedPath['kind'] => {
       if (rawPath.length > 4096) throw new HttpError(400, 'each path must be a non-empty string of at most 4096 characters');
       let real: string;
       try {
-        real = this.resolveReadableFile(threadId, rawPath, notFound).real;
+        real = this.resolveReadableFile(threadId, rawPath, notFound, options).real;
       } catch (error) {
         if (error === notFound) return 'missing';
         if (error instanceof HttpError && error.status === 403) return 'denied';
@@ -2078,10 +2109,10 @@ export class ThreadManager {
    * An image file the agent made or mentioned, for showing it in the thread. Only files the thread
    * may show (see resolveReadableFile), and only real images: one of the four bitmap formats, or an SVG.
    */
-  getThreadImage(threadId: string, rawPath: unknown): { path: string; mimeType: string; size: number } {
+  getThreadImage(threadId: string, rawPath: unknown, options?: BrowseRootOptions): { path: string; mimeType: string; size: number } {
     const notFound = new HttpError(404, 'no such image in this thread');
     if (typeof rawPath !== 'string' || !rawPath) throw new HttpError(400, 'path is required');
-    const { real } = this.resolveReadableFile(threadId, rawPath, notFound);
+    const { real } = this.resolveReadableFile(threadId, rawPath, notFound, options);
 
     const stat = statSync(real);
     if (!stat.isFile()) throw notFound;
@@ -2105,26 +2136,26 @@ export class ThreadManager {
    * real path, size and the name to save it under. Unlike the image route this puts no ceiling on
    * size and does not care what kind of file it is — a download is a download, a video streams.
    */
-  getThreadDownload(threadId: string, rawPath: unknown): { path: string; mimeType: string; size: number; name: string } {
+  getThreadDownload(threadId: string, rawPath: unknown, options?: BrowseRootOptions): { path: string; mimeType: string; size: number; name: string } {
     const notFound = new HttpError(404, 'no such file in this thread');
     if (typeof rawPath !== 'string' || !rawPath) throw new HttpError(400, 'path is required');
-    const { real } = this.resolveReadableFile(threadId, rawPath, notFound);
+    const { real } = this.resolveReadableFile(threadId, rawPath, notFound, options);
     const stat = statSync(real);
     if (!stat.isFile()) throw notFound;
     return { path: real, mimeType: downloadType(real), size: stat.size, name: basename(real) };
   }
 
   /** One folder of the thread's directory, for the file browser. No path: the thread's directory itself. */
-  async listThreadDir(threadId: string, rawPath: unknown): Promise<{ root: string; path: string } & Listing> {
-    const { real, root } = this.resolveInThread(threadId, rawPath, new HttpError(404, 'no such folder in this thread'));
+  async listThreadDir(threadId: string, rawPath: unknown, options?: BrowseRootOptions): Promise<{ root: string; path: string } & Listing> {
+    const { real, root } = this.resolveInThread(threadId, rawPath, new HttpError(404, 'no such folder in this thread'), 'browse', options);
     if (!statSync(real).isDirectory()) throw new HttpError(404, 'no such folder in this thread');
     return { root, path: real, ...(await listDir(real)) };
   }
 
   /** Files under the thread's directory (or another browse root, when `rawPath` names one) whose path matches a search, relative to it. */
-  async findThreadFiles(threadId: string, query: unknown, rawPath?: unknown): Promise<{ root: string; paths: string[]; truncated: boolean }> {
+  async findThreadFiles(threadId: string, query: unknown, rawPath?: unknown, options?: BrowseRootOptions): Promise<{ root: string; paths: string[]; truncated: boolean }> {
     if (typeof query !== 'string' || query.length > 200) throw new HttpError(400, 'q must be a short string');
-    const { real } = this.resolveInThread(threadId, rawPath ?? null, new HttpError(404, 'the thread directory is gone'));
+    const { real } = this.resolveInThread(threadId, rawPath ?? null, new HttpError(404, 'the thread directory is gone'), 'browse', options);
     return { root: real, ...(await findFiles(real, query)) };
   }
 
@@ -2132,7 +2163,7 @@ export class ThreadManager {
    * One file of the thread's directory (or another browse root, or a single referenced HTML/SVG file),
    * resolved and checked for sandbox previews.
    */
-  threadFile(threadId: string, rawPath: unknown): { real: string; rel: string } {
+  threadFile(threadId: string, rawPath: unknown, options?: BrowseRootOptions): { real: string; rel: string } {
     const notFound = new HttpError(404, 'no such file in this thread');
     if (typeof rawPath === 'string') {
       // Single-file grant for an explicitly referenced HTML/SVG outside browseRoots:
@@ -2154,7 +2185,7 @@ export class ThreadManager {
       if (rootMatch) {
         const idx = Number(rootMatch[1]);
         const subPath = rootMatch[2]!;
-        const roots = this.browseRoots(this.getThread(threadId));
+        const roots = this.browseRoots(this.getThread(threadId), options);
         const root = idx > 0 && idx < roots.length ? roots[idx] : undefined;
         if (!root) throw notFound;
         let real: string;
@@ -2171,7 +2202,7 @@ export class ThreadManager {
     }
 
     try {
-      const { real, root, rootIndex } = this.resolveInThread(threadId, rawPath, notFound);
+      const { real, root, rootIndex } = this.resolveInThread(threadId, rawPath, notFound, 'browse', options);
       if (!statSync(real).isFile()) throw notFound;
       const relPath = real === root ? '' : real.slice(root.length + 1).split(sep).join('/');
       return { real, rel: rootIndex > 0 ? `__root/${rootIndex}/${relPath}` : relPath };
@@ -2184,7 +2215,7 @@ export class ThreadManager {
     if (typeof rawPath !== 'string' || !rawPath || !/\.(?:html?|svg)$/i.test(stripFileUrl(rawPath))) throw notFound;
     let real: string;
     try {
-      real = this.resolveReadableFile(threadId, rawPath, notFound).real;
+      real = this.resolveReadableFile(threadId, rawPath, notFound, options).real;
     } catch {
       throw notFound;
     }
@@ -2200,18 +2231,19 @@ export class ThreadManager {
     return { real, rel: `__ref/${refId}/${basename(real)}` };
   }
 
-  readThreadText(threadId: string, rawPath: unknown): { root: string; path: string; hash: string | null; editable: boolean } & TextFile {
+  readThreadText(threadId: string, rawPath: unknown, options?: BrowseRootOptions): { root: string; path: string; hash: string | null; editable: boolean } & TextFile {
     const notFound = new HttpError(404, 'no such file in this thread');
     if (typeof rawPath !== 'string' || !rawPath) throw new HttpError(400, 'path is required');
     // The person's notes open from any thread, editable; anything else as the file viewer allows.
-    const note = isAbsolute(rawPath) || rawPath.startsWith('file://') ? noteFile(rawPath) : null;
+    const includeHome = options?.includeHome !== false;
+    const note = includeHome && (isAbsolute(rawPath) || rawPath.startsWith('file://')) ? noteFile(rawPath) : null;
     if (note) {
       this.getThread(threadId);
       const file = readText(note);
       const whole = file.text !== null && !file.truncated;
       return { root: this.threadView(threadId).cwdReal, path: note, ...file, editable: whole };
     }
-    const { real, root } = this.resolveReadableFile(threadId, rawPath, notFound);
+    const { real, root } = this.resolveReadableFile(threadId, rawPath, notFound, options);
     if (!statSync(real).isFile()) throw notFound;
     const file = readText(real);
     // A whole text file gets a hash, so an edit can tell whether the file moved on under it.
@@ -2269,11 +2301,17 @@ export class ThreadManager {
    * is readable on its own. A file that is not there is 404; one that is but was never named, 403,
    * so the page can tell a missing file from one it may not show.
    */
-  private resolveReadableFile(threadId: string, rawPath: string, notFound: HttpError): { real: string; root: string } {
-    const note = isAbsolute(rawPath) || rawPath.startsWith('file://') ? noteFile(rawPath) : null;
+  private resolveReadableFile(
+    threadId: string,
+    rawPath: string,
+    notFound: HttpError,
+    options?: BrowseRootOptions,
+  ): { real: string; root: string } {
+    const includeHome = options?.includeHome !== false;
+    const note = includeHome && (isAbsolute(rawPath) || rawPath.startsWith('file://')) ? noteFile(rawPath) : null;
     if (note) return { real: note, root: this.threadView(threadId).cwdReal };
     try {
-      return this.resolveInThread(threadId, rawPath, notFound);
+      return this.resolveInThread(threadId, rawPath, notFound, 'browse', options);
     } catch (error) {
       if (error !== notFound) throw error;
     }
@@ -2710,6 +2748,7 @@ export class ThreadManager {
       }
     }
     this.emitThreadEvent(id, null, 'thread.updated', {});
+    for (const item of this.queues.get(id) ?? []) item.handoff?.onDiscard();
     this.queues.delete(id);
     this.modelQueues.delete(id);
     this.goals.delete(id);
@@ -3349,14 +3388,16 @@ export class ThreadManager {
     fromQueue = false,
     /** Sends this exact turn id, reserved by an edit; the edit's steps all use it. */
     reservedTurnId?: string,
-    beforeStart?: (turnId: string) => void,
+    admission?: Parameters<ThreadManager['startTurnReady']>[5],
     personalControl?: { assistantSay: string; authorize?: () => void },
   ): Promise<{ turnId: string } | { queued: true; id: string }> {
     // Setup may await discovery or an idle runtime refresh. Keep competing sends in order.
+    if (typeof admission === 'object') this.admittingHandoffs.set(admission, threadId);
     const previous = this.startingTurns.get(threadId) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(() => this.startTurnReady(threadId, input, delivery, fromQueue, reservedTurnId, beforeStart, personalControl));
+    const next = previous.catch(() => undefined).then(() => this.startTurnReady(threadId, input, delivery, fromQueue, reservedTurnId, admission, personalControl));
     this.startingTurns.set(threadId, next);
     const clean = () => {
+      if (typeof admission === 'object') this.admittingHandoffs.delete(admission);
       if (this.startingTurns.get(threadId) === next) this.startingTurns.delete(threadId);
       this.startNextQueued(threadId);
     };
@@ -3378,9 +3419,16 @@ export class ThreadManager {
     delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
     fromQueue = false,
     reservedTurnId?: string,
-    beforeStart?: (turnId: string) => void,
+    admission?: QueuedTurn['beforeStart'] | HandoffAdmission,
     personalControl?: { assistantSay: string; authorize?: () => void },
   ): Promise<{ turnId: string } | { queued: true; id: string }> {
+    const handoff = typeof admission === 'object' ? admission : undefined;
+    const beforeStart = typeof admission === 'function' ? admission : undefined;
+    const claimHandoff = () => {
+      if (!handoff) return;
+      if (handoff.withdrawn) throw new HttpError(409, 'handoff withdrawn');
+      this.admittingHandoffs.delete(handoff);
+    };
     const signal = input[subscribedSignal];
     const acceptSignal = (state: 'queued' | 'started') => {
       if (!signal) return;
@@ -3424,6 +3472,8 @@ export class ThreadManager {
         // A control must not wait behind the work it is supposed to stop. It has its own
         // transcript entry, but does not claim or release the running turn's lock/hooks.
         const turnId = randomUUID();
+        claimHandoff();
+        handoff?.beforeStart(turnId);
         // Marked, so whoever reads turn endings can tell an answer to a control from finished work.
         this.emitThreadEvent(threadId, turnId, 'turn.started', { text: originalText, control: true });
         if (goalAction === 'pause') {
@@ -3458,12 +3508,16 @@ export class ThreadManager {
       }
       if (queue.length >= MAX_QUEUED) throw new HttpError(409, `at most ${MAX_QUEUED} messages can wait in a thread`);
       this.attachments.check(rawImages); // a bad image is refused now, not when its turn comes
-      const queued: QueuedTurn = { ...(beforeStart ? { beforeStart } : {}), ...(signal ? { [subscribedSignal]: signal } : {}), ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: signal?.turnId ?? randomUUID(), text: reference.displayText, displayText: referenceDisplay(input.displayText ?? reference.displayText, reference.references), channel: input.channel, ...(input.childTaskReport ? { childTaskReport: input.childTaskReport } : {}), ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}) };
+      const queued: QueuedTurn = {
+        ...(handoff ? { handoff } : {}),
+        ...(beforeStart ? { beforeStart } : {}),
+        ...(signal ? { [subscribedSignal]: signal } : {}), ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: signal?.turnId ?? randomUUID(), text: reference.displayText, displayText: referenceDisplay(input.displayText ?? reference.displayText, reference.references), channel: input.channel, ...(input.childTaskReport ? { childTaskReport: input.childTaskReport } : {}), ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}) };
       acceptSignal('queued');
       if (signalKeys?.length) {
         this.store.transaction(() => this.store.routerSignals.record(signalKeys, threadId, queued.id, 'queued', thread.cwd));
         queued.routerSignalKeys = signalKeys;
       }
+      claimHandoff();
       this.setQueue(threadId, [...queue, queued]);
       return { queued: true, id: queued.id };
     }
@@ -3547,6 +3601,8 @@ export class ThreadManager {
         this.references.grant(threadId, reference.references);
         personalControl?.authorize?.();
         this.assertExpectedLastTurn(threadId, input.expectedLastTurnId);
+        claimHandoff();
+        handoff?.beforeStart(turnId);
         beforeStart?.(turnId);
         acceptSignal('started');
         context?.commit();
@@ -3556,7 +3612,7 @@ export class ThreadManager {
           const now = this.store.getThread(threadId)?.writing;
           if (now) this.store.setThreadWriting(threadId, { stage: now.stage, file: now.file });
         }
-        this.running.set(threadId, { turnId, fromQueue, cancelRequested: false, since: new Date().toISOString() });
+        this.running.set(threadId, { turnId, fromQueue, stopRequests: 0, since: new Date().toISOString() });
         this.modelQueues.delete(threadId);
         this.store.updateThread(threadId, { status: 'running', workMode: thread.workMode ?? 'execute', hubTurnAt: new Date().toISOString() }, { touch: !input.childTaskReport });
         if (thread.title === 'New thread' && !input.voiceSummary && !input.childTaskReport) {
@@ -3756,12 +3812,20 @@ export class ThreadManager {
     }
     if (queue.length) {
       // A subscription is bound to the original matter and Worker. Its durable receipt owns replay.
+      const held: QueuedTurn[] = [];
       const transferable = queue.filter(item => {
+        // A handoff authorized for one thread cannot claim a turn in a fork.
+        if (item.handoff) {
+          const conflict = new HttpError(409, 'user_intervened');
+          item.handoff.onDiscard(conflict);
+          held.push({ ...item, error: conflict.message });
+          return false;
+        }
         if (!item[subscribedSignal]) return true;
         this.store.stopQueuedWorkerSignal(item[subscribedSignal], 'unconfirmed');
         return false;
       });
-      this.setQueue(id, []);
+      this.setQueue(id, held);
       this.setQueue(fork.id, [...(this.queues.get(fork.id) ?? []), ...transferable]);
       this.startNextQueued(fork.id);
     }
@@ -3777,6 +3841,7 @@ export class ThreadManager {
     const videos = this.attachments.videos(threadId, taken.videos);
     if (taken[subscribedSignal]) this.store.stopQueuedWorkerSignal(taken[subscribedSignal], 'withdrawn');
     this.withdrawRouterSignals(threadId, [taken]);
+    taken.handoff?.onDiscard();
     this.setQueue(threadId, queue.filter((q) => q.id !== queuedId));
     this.startNextQueued(threadId);
     return { text: taken.displayText ?? taken.text, images: taken.images, ...(videos.length ? { videos } : {}), ...(taken.mentions ? { mentions: taken.mentions } : {}) };
@@ -3848,7 +3913,7 @@ export class ThreadManager {
         await this.steerQueued(thread, chosen, run.turnId, session).then(images => {
           if (!this.store.getThread(threadId)) return;
           if (!images) {
-            if (run.cancelRequested) this.restoreQueueError(threadId, chosen, new Error('Turn stopped before delivery'));
+            if (run.stopRequests) this.restoreQueueError(threadId, chosen, new Error('Turn stopped before delivery'));
             else this.prioritizeQueued(threadId, chosen, this.queues.get(threadId) ?? []);
             return;
           }
@@ -3931,15 +3996,20 @@ export class ThreadManager {
     else this.queues.delete(threadId);
     const input = { [subscribedSignal]: next[subscribedSignal], [routerSignalKeys]: next.routerSignalKeys, workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, ...(next.childTaskReport ? { childTaskReport: next.childTaskReport } : {}), voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, ...(next.expectedLastTurnId !== undefined ? { expectedLastTurnId: next.expectedLastTurnId } : {}) };
     if (next.references !== undefined) this.queuedReferenceInputs.set(input, next.references);
-    this.startTurn(threadId, input, undefined, true, undefined, next.beforeStart, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
+    this.startTurn(threadId, input, undefined, true, undefined, next.handoff ?? next.beforeStart, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
+      if (next.handoff?.withdrawn) return;
       if (err instanceof NativeTurnPreemptedQueue) {
         if (this.store.getThread(threadId)) this.setQueue(threadId, [next, ...(this.queues.get(threadId) ?? [])]);
+        else next.handoff?.onDiscard();
         return;
       }
       // The source archive retries the unclaimed remainder of a channel-only batch.
       if (err instanceof RouterSignalConflict && next.coalesce?.parts.every(part => part.kind === 'lark')) return;
       // The thread was archived or deleted in the meantime, or the message is no longer acceptable.
       console.error(`could not send a queued message: ${err instanceof Error ? err.message : err}`);
+      // Transient errors keep the draft and its admission hook for manual retry.
+      if (!this.store.getThread(threadId)) next.handoff?.onDiscard();
+      else if (err instanceof HttpError && err.status === 409 && err.message === 'user_intervened') next.handoff?.onDiscard(err);
       this.restoreQueueError(threadId, next, err);
     }).finally(() => {
       this.finishQueueDispatch(threadId);
@@ -3949,14 +4019,14 @@ export class ThreadManager {
   /** A cancelled round cannot authorize new work while its process is still stopping. */
   activeTurnId(threadId: string): string | null {
     const run = this.running.get(threadId);
-    return run && !run.cancelRequested ? run.turnId : null;
+    return run && !run.stopRequests ? run.turnId : null;
   }
 
   /**
    * Stops the running turn. Stopping means stopping: messages waiting behind it are not sent, they
    * are handed back (their text) so the caller can put them in front of the user again.
    */
-  async cancelTurn(threadId: string, opts: { keepQueue?: boolean; authorize?: () => void } = {}): Promise<{ dropped: string[]; mentions?: unknown[] }> {
+  async cancelTurn(threadId: string, opts: { keepQueue?: boolean; authorize?: () => void } = {}): Promise<{ dropped: string[]; mentions?: unknown[]; droppedHandoffs?: number }> {
     this.getThread(threadId);
     if (!opts.keepQueue) await this.coordination?.beforeStop(threadId);
     opts.authorize?.();
@@ -3968,6 +4038,22 @@ export class ThreadManager {
         if (item[subscribedSignal]) this.store.stopQueuedWorkerSignal(item[subscribedSignal], 'withdrawn');
       }
     }
+    let droppedHandoffs = 0;
+    if (!opts.keepQueue) {
+      droppedHandoffs = this.withdrawQueuedHandoffs?.(threadId) ?? 0;
+      for (const [handoff, owner] of this.admittingHandoffs) {
+        if (owner !== threadId) continue;
+        handoff.onDiscard();
+        handoff.withdrawn = true;
+        this.admittingHandoffs.delete(handoff);
+        droppedHandoffs++;
+      }
+    }
+    // Once authorized, withdraw every delegation before stopping the active
+    // worker. A failed stop can only return local drafts to the composer.
+    const drafts = waiting.filter(item => !item.handoff);
+    for (const item of waiting) item.handoff?.onDiscard();
+    droppedHandoffs += waiting.length - drafts.length;
     // Transfer ownership to Stop before publishing an empty queue. A native
     // host may have settled while Workbench is still collecting usage.
     const stopped = this.stopTurn(threadId, !opts.keepQueue && (this.running.has(threadId) || waiting.length > 0));
@@ -3977,29 +4063,35 @@ export class ThreadManager {
     } catch (error) {
       // The caller cannot receive a draft from a failed request. Restore
       // unacknowledged messages for manual recovery, never withdrawn signals.
-      for (const item of [...waiting].reverse()) {
+      for (const item of [...drafts].reverse()) {
         if (!item[subscribedSignal] && !item.routerSignalKeys?.length) this.restoreQueueError(threadId, item, error);
       }
       throw error;
     }
-    const mentions = waiting.flatMap(q => q.mentions ?? []);
-    const dropped = waiting.map(q => q.displayText ?? q.text).filter(Boolean);
-    return { dropped, ...(mentions.length ? { mentions } : {}) };
+    const mentions = drafts.flatMap(q => q.mentions ?? []);
+    const dropped = drafts.map(q => q.displayText ?? q.text).filter(Boolean);
+    return { dropped, ...(mentions.length ? { mentions } : {}), ...(droppedHandoffs ? { droppedHandoffs } : {}) };
   }
 
   private async stopTurn(threadId: string, stopContinuation = false): Promise<void> {
     const run = this.running.get(threadId);
-    if (run) run.cancelRequested = true;
+    if (run) run.stopRequests++;
     this.inputs.cancel(threadId, undefined, true);
     this.cancelApprovals(threadId);
     const session = this.sessions.get(threadId);
-    if (session) await session.cancel({ stopContinuation });
+    try {
+      if (session) await session.cancel({ stopContinuation });
+    } catch (error) {
+      // A refused stop must not suppress further input on the same live turn.
+      if (run) run.stopRequests--;
+      throw error;
+    }
   }
 
   private approvalTurnIsCurrent(threadId: string, turnId: string): boolean {
     const run = this.running.get(threadId);
     const native = [...(this.nativeTurns.get(threadId)?.values() ?? [])].includes(turnId);
-    return this.approvalTurns.get(turnId) === threadId && !run?.cancelRequested && (run?.turnId === turnId || native);
+    return this.approvalTurns.get(turnId) === threadId && !run?.stopRequests && (run?.turnId === turnId || native);
   }
 
   /**
@@ -4150,7 +4242,7 @@ export class ThreadManager {
       const session = await this.ensureSession(thread);
       hooks.emit({ type: 'turn.phase', data: { phase: 'session_ready' } });
       while (this.nativeTurns.get(thread.id)?.size) await this.nextNativeIdle(thread.id);
-      if (this.running.get(thread.id)?.cancelRequested || this.closing) {
+      if (this.running.get(thread.id)?.stopRequests || this.closing) {
         // Cancelled while the agent was starting: never send the prompt.
         unread = false;
         this.emitThreadEvent(thread.id, turnId, 'turn.done', { stopReason: 'cancelled' });
@@ -4214,7 +4306,7 @@ export class ThreadManager {
       this.clearModelQueue(thread.id, turnId);
       const nativeTurn = this.nativeTurns.get(thread.id)?.values().next().value;
       if (nativeTurn && !this.running.has(thread.id)) {
-        this.running.set(thread.id, { turnId: nativeTurn, cancelRequested: false, since: new Date().toISOString() });
+        this.running.set(thread.id, { turnId: nativeTurn, stopRequests: 0, since: new Date().toISOString() });
         finalStatus = 'running';
       }
       // A model/effort/speed change arrived while this turn ran: now that nothing runs in the
@@ -4553,7 +4645,7 @@ export class ThreadManager {
         this.nativeTurns.set(thread.id, turns);
         // The native engine serializes turns. Keep its work visible and block queued prompts.
         if (!this.running.has(thread.id)) this.running.set(thread.id, {
-          turnId, cancelRequested: false, since: new Date().toISOString(),
+          turnId, stopRequests: 0, since: new Date().toISOString(),
         });
         this.store.updateThread(thread.id, { status: 'running', hubTurnAt: new Date().toISOString() }, { touch: true });
         this.emitThreadEvent(thread.id, turnId, 'turn.started', { text: '', source: opts?.background ? 'background' : 'voice', nativeTurnId: nativeId });
@@ -4582,7 +4674,7 @@ export class ThreadManager {
             ? { unread: true }
             : {};
           if (nextNativeTurn) {
-            this.running.set(thread.id, { turnId: nextNativeTurn, cancelRequested: false, since: new Date().toISOString() });
+            this.running.set(thread.id, { turnId: nextNativeTurn, stopRequests: 0, since: new Date().toISOString() });
             this.store.updateThread(thread.id, { status: 'running', ...unreadPatch }, { touch: true });
             this.emitThreadEvent(thread.id, null, 'thread.updated', {});
             void this.refreshGoal(thread.id);
@@ -4744,7 +4836,7 @@ export class ThreadManager {
           this.emitThreadEvent(threadId, null, 'thread.updated', {});
         }
       },
-      requestInput: req => this.running.get(threadId)?.cancelRequested
+      requestInput: req => this.running.get(threadId)?.stopRequests
         ? Promise.resolve({ cancelled: true }) : this.inputs.request(threadId, turnId, req),
       cancelInput: id => this.inputs.cancel(threadId, id, true),
       requestApproval: (req: ApprovalRequest) => {

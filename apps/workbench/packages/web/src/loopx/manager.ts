@@ -1,4 +1,4 @@
-import { mergeManagerWorkStep, type ManagerWorkStep } from './manager-steps';
+import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, type ManagerWorkStep } from './manager-steps';
 import { loopxApiPath } from './host-url';
 
 /**
@@ -74,6 +74,9 @@ export interface ManagerEvent {
   kind: string;
   payload: Record<string, unknown>;
   replayAfter?: string;
+  createdAt?: string;
+  /** The compacted terminal checkpoint omits command text and output. */
+  stepOutcomes?: ReturnType<typeof compactWorkSummary>;
 }
 
 export type ManagerTurnState = 'idle' | 'sending' | 'streaming' | 'stopping';
@@ -126,6 +129,8 @@ export interface ManagerTurn {
   steps: string[];
   /** Bounded live-only Core step details; stored history remains authoritative. */
   workSteps?: ManagerWorkStep[];
+  earlierSteps?: boolean;
+  workWindow?: WorkStepWindow;
   /** The answer text accumulated from answer.delta events. */
   answer: string;
   error: string | null;
@@ -406,7 +411,7 @@ export function buildManagerTurnEventsPath(sessionId: string, turnId: string): s
 }
 
 function parseTimestampIso(raw: unknown): string | null {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return new Date(raw).toISOString();
+  if (typeof raw === 'number' && Number.isFinite(new Date(raw).getTime())) return new Date(raw).toISOString();
   if (typeof raw === 'string' && raw.trim()) {
     const ms = Date.parse(raw);
     return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
@@ -849,12 +854,27 @@ export type ManagerEventListener = (event: ManagerEvent) => void;
 export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): ManagerTurn {
   const payload = event.payload ?? {};
   switch (event.kind) {
+    case 'turn.started':
+      // Reconnecting to an active turn can supply only its id. The replay
+      // supplies the original start rather than the time the page opened.
+      return event.createdAt && (!turn.startedAt || Date.parse(event.createdAt) < Date.parse(turn.startedAt))
+        ? { ...turn, startedAt: event.createdAt } : turn;
     case 'agent.phase': {
       const label = typeof payload.label === 'string' ? payload.label : '';
 
       // The core announces each step at least twice (started, completed); consecutive repeats are one step.
       const steps = !label ? turn.steps : turn.steps.length && turn.steps[turn.steps.length - 1] === label ? turn.steps : [...turn.steps, label].slice(-80);
-      return { ...turn, steps, workSteps: mergeManagerWorkStep(turn.workSteps, payload.step) };
+      // A distinct action separates a visible progress note from the next
+      // answer. A status update or a chunk of tool output does not.
+      if (!payload.step) return { ...turn, steps };
+      const actions = new Map(turn.workSteps?.map(step => [step.id, step]));
+      const workWindow = new WorkStepWindow(LIVE_WORK_LIMIT, turn.workWindow);
+      const inserted = recordManagerWorkStep(actions, payload.step, turn.answer, workWindow);
+      return {
+        ...turn, steps, workSteps: [...actions.values()], workWindow,
+        answer: inserted ? '' : turn.answer,
+        ...(workWindow.partial ? { earlierSteps: true } : {}),
+      };
     }
     case 'answer.delta': {
       const text = typeof payload.text === 'string' ? payload.text : '';
@@ -865,13 +885,13 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
       const response = payload.response as { message?: unknown } | undefined;
       const answer = typeof response?.message === 'string' && response.message ? response.message : turn.answer;
       return event.kind === 'turn.completed'
-        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], answer }
+        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, answer }
         : { ...turn, answer };
     }
     case 'turn.interrupted':
-      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [] };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined };
     case 'turn.failed':
-      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], error: errorMessage(payload) ?? 'turn failed' };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, error: errorMessage(payload) ?? 'turn failed' };
     default:
       return turn;
   }
@@ -886,6 +906,48 @@ function errorMessage(payload: Record<string, unknown>): string | null {
 
 /** The turn statuses after which the core closes the event stream. */
 const TERMINAL_KINDS = new Set(['turn.completed', 'turn.failed', 'turn.interrupted']);
+
+/** Replay public activity on demand. The stored answer remains the only final response. */
+export async function readManagerWork(token: string | undefined, sessionId: string, turnId: string, signal: AbortSignal) {
+  const path = buildManagerTurnEventsPath(sessionId, turnId);
+  const actions = new Map<string, ManagerWorkStep>();
+  let startedAt: string | undefined;
+  let endedAt: string | undefined;
+  let completed = false;
+  let partial = false;
+  let summary: ManagerEvent['stepOutcomes'];
+  let pending = '';
+  const workWindow = new WorkStepWindow(2048);
+  await streamManagerEvents(token, path, {
+    signal,
+    onEvent(event) {
+      if (signal.aborted) return;
+      if (event.kind === 'turn.started') startedAt ??= event.createdAt;
+      if (event.kind === 'answer.delta' && typeof event.payload.text === 'string') {
+        const remaining = WORK_NOTE_LIMIT + 1 - pending.length;
+        if (remaining > 0) pending += event.payload.text.slice(0, remaining);
+      }
+      if (event.kind === 'answer.final') pending = '';
+      if (event.kind === 'agent.phase' && recordManagerWorkStep(actions, event.payload.step, pending, workWindow)) {
+        if (pending.length > WORK_NOTE_LIMIT) partial = true;
+        pending = '';
+      }
+      if (TERMINAL_KINDS.has(event.kind)) {
+        completed = true;
+        endedAt = event.createdAt;
+        summary = event.stepOutcomes;
+      }
+    },
+  });
+  if (!completed || signal.aborted) throw new Error('Incomplete turn history');
+  const steps = [...actions.values()];
+  if (steps.length || !summary?.count) summary = undefined;
+  return {
+    steps, partial: partial || workWindow.partial, startedAt, endedAt, outcomes: Boolean(summary),
+    count: summary?.count ?? steps.length,
+    failed: summary?.failed ?? steps.filter(step => step.state === 'failed').length,
+  };
+}
 
 /**
  * Read one turn's SSE stream with fetch (EventSource cannot send the proxy's Bearer token).
@@ -941,11 +1003,17 @@ export function parseSseFrame(frame: string): ManagerEvent | null {
   if (!kind || kind === 'heartbeat') return null;
   let payload: Record<string, unknown> = {};
   let replayAfter: string | undefined;
+  let createdAt: string | null = null;
+  let stepOutcomes: ManagerEvent['stepOutcomes'];
   if (data) {
     try {
       const parsed = JSON.parse(data);
       if (parsed && typeof parsed === 'object') {
         if (typeof parsed.replay_after === 'string') replayAfter = parsed.replay_after;
+        createdAt = parseTimestampIso(parsed.created_at);
+        if (TERMINAL_KINDS.has(kind) && Array.isArray(parsed.step_outcomes)) {
+          stepOutcomes = compactWorkSummary(parsed.step_outcomes);
+        }
         // The data frame carries the whole event envelope; its payload field is the event's own.
         const inner = (parsed as { payload?: unknown }).payload;
         payload = inner && typeof inner === 'object' ? inner as Record<string, unknown> : parsed as Record<string, unknown>;
@@ -953,5 +1021,10 @@ export function parseSseFrame(frame: string): ManagerEvent | null {
     } catch { /* the core's frames are JSON; a stray frame stays empty rather than failing the stream */ }
   }
   // The frame's own event field is the kind; the payload's copy of it stays in the payload.
-  return { id, kind, payload, ...(replayAfter === undefined ? {} : { replayAfter }) };
+  return {
+    id, kind, payload,
+    ...(replayAfter === undefined ? {} : { replayAfter }),
+    ...(createdAt ? { createdAt } : {}),
+    ...(stepOutcomes ? { stepOutcomes } : {}),
+  };
 }

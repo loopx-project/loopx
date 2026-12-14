@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -53,6 +54,8 @@ PrintPayload = Callable[
     None,
 ]
 
+_LOG = logging.getLogger(__name__)
+
 
 def _prune_ephemeral_context_delivery(
     args: argparse.Namespace,
@@ -88,7 +91,12 @@ def _prune_ephemeral_context_delivery(
             runtime_root=resolved_runtime,
             protected_names=protected,
         )
-    except Exception:  # noqa: BLE001 - best-effort retention pruning never blocks emission.
+    except Exception as exc:  # noqa: BLE001 - best-effort retention pruning never blocks emission.
+        _LOG.debug(
+            "Best-effort ephemeral context-delivery pruning failed: %s",
+            type(exc).__name__,
+            exc_info=True,
+        )
         return
 
 
@@ -108,16 +116,24 @@ def _emit_and_prune_result(
         sys.stdout.flush()
         try:
             on_delivered(payload)
-        except Exception:  # noqa: BLE001 - best-effort cursor commit never breaks delivered output.
-            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort cursor commit never breaks delivered output.
+            _LOG.debug(
+                "Best-effort delivered-result callback failed: %s",
+                type(exc).__name__,
+                exc_info=True,
+            )
     try:
         _prune_ephemeral_context_delivery(
             args,
             context=context,
             capture_directory=capture_directory,
         )
-    except Exception:  # noqa: BLE001 - stdout already emitted; never emit a second error payload.
-        pass
+    except Exception as exc:  # noqa: BLE001 - stdout already emitted; never emit a second error payload.
+        _LOG.debug(
+            "Post-emission context-delivery cleanup failed: %s",
+            type(exc).__name__,
+            exc_info=True,
+        )
     return exit_code
 
 

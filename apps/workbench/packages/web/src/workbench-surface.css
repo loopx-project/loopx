@@ -1565,12 +1565,14 @@
   border-top: none !important;
 }
 
-.row.work {
+/* ThreadView renders work as a sibling in the message stream. Core inserts
+   the disclosure beside the answer and supplies its own touch target. */
+.row.work:not(.steward-work-steps) {
   padding-bottom: 0 !important;
   margin-bottom: -4px;
 }
 
-.work-toggle {
+:not(.steward-work-steps) > .work-toggle {
   font-size: 12.5px !important;
   color: var(--faint) !important;
   min-height: 24px !important;

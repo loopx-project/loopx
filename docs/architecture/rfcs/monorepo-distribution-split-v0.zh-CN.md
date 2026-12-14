@@ -526,6 +526,16 @@ parsing、global options、输出、错误与 exit code 合格；不兼容版本
 
 ## 9. 验证与验收
 
+**R1 原生中断恢复。** 在 `01051e4013` 独立安装的 Core 2.4.3 上，SQLite 硬租约
+Todo 的内置 Codex 执行超时，尚未写入产物或消耗额度槽。新进程按原 Turn key 重试，
+恢复同一原生 Session，由独立命令验证产物，回读 Todo 为 done。两次宿主尝试共结算
+一个 LoopX 额度槽，重放没有重复副作用。该结论不涵盖提供商计费、任意进程崩溃或全部 R1。
+复验时将 `LOOPX_CORE_TEST_PYTHON` 指向独立 Core 环境，指定已登录的 Codex 配置目录
+`LOOPX_LIVE_CODEX_HOME`，显式设置
+`LOOPX_LIVE_CODEX_RECOVERY=1` 并运行
+`tests/test_core_distribution.py::test_installed_core_live_codex_recovery`。
+该用例需要 POSIX、已认证的 Codex 和临时工作区写权限，会消耗真实模型用量。
+
 | 主张 | 测试或证据 | 要求结果 | 边界 / 排除 |
 | --- | --- | --- | --- |
 | 顶层模块数量不增长 | `tests/architecture/test_top_level_module_budget.py` | `len(loopx/*.py) > max_top_level_modules` 时失败 | 不评判模块质量 |
@@ -548,6 +558,15 @@ parsing、global options、输出、错误与 exit code 合格；不兼容版本
 参考 Domain Pack 已收敛到受支持的 `loopx.domain_packs.operator_runtime` 接口。源码的
 import ratchet 已通过，参考包的两个样例也在 Linux arm64 上全新离线安装的 Core 2.4.2
 和参考 Domain Pack 0.1.1 中运行通过。[参考 Domain Pack 修复 #10897](https://github.com/loopx-project/loopx/pull/10897)
+
+在 `main@01051e4013` 重建的 Core 2.4.3 和参考包 0.1.1 上，以上两项安装复验通过。
+D2 的 generic-cli/SQLite 候选保留子任务回执读取。普通 Turn、恢复和重放无需加载
+Codex 容量配置模块。显式预览和应用仍使用原实现，模块仍随 Core 发行。
+
+在候选 wheel 的 SQLite 验收中，外部 Codex 为固定算例生成结果，generic-cli
+适配器写入产物。确认结果后、独立校验完成前强杀 Turn 进程，移除适配器后按原
+Turn key 恢复。Todo 回读为 done，宿主调用和额度结算各一次，重放无副作用。
+此验证不覆盖原生模型 Session 续接或完整 R1。
 
 完整 R1、公开 M3 和 D1–D7 的剩余验收继续由 [Issue #5072](https://github.com/loopx-project/loopx/issues/5072) 跟踪。
 
@@ -572,6 +591,18 @@ import ratchet 已通过，参考包的两个样例也在 Linux arm64 上全新�
 真实 status/admission/settlement 延迟须在有代表性的小/大状态上单独测量，包含 SQLite 竞争和恢复；
 不能把 CLI-help 目标套在这些操作上，也不能减掉其必需 I/O。
 
+### D2 / R1 候选验证（2026-12-13）
+
+以 `01051e4013` 为基线。无日程时保留周期报告订阅判断，按需加载报告配置与适配器。
+读取质量策略和机器默认值无需加载收据与仓库检查。探索仍需判断路由和显式研究请求，
+普通 Turn 与重放继续跳过探索评估。上述实现仍随 Core 发行。独立安装的 SQLite
+恢复进程加载的 Python capability 模块从 59 个降至 47 个，缺少校验器的拒绝路径和
+结算后重放均从 41 个降至 34 个。计数仅描述这组样例。
+
+基线与候选 Core wheel 分别通过原生 Codex 宿主验证。第一个进程启动只读 Session，
+第二个进程用新的 Turn key 恢复同一非空 Session ID，并复述第二次请求未提供的随机标记。
+该测试覆盖已完成 Turn 之间的宿主重启，未覆盖原生执行中断、完整受管 Todo 结算或全部 R1。
+
 ## 10. 运维契约
 
 - `loopx doctor` 报告已安装的发行物集合与版本，并标记混合发布列车。
@@ -583,6 +614,24 @@ import ratchet 已通过，参考包的两个样例也在 Linux arm64 上全新�
 复用现有诊断/投影，不新增状态库。区分前提缺失、authority 过期和 effect 不确定。
 启动与 Turn 开销分别记录；observer 故障不改写已提交结果，必需证据/交付 receipt 仍由所属 owner
 治理。容量、背压、恢复继续遵守既有 work/host 契约。
+
+### R1 原生运行时退出
+
+在 `01051e4013` 的独立安装中，原生 Codex 运行工具期间收到 SIGKILL 后，宿主保存了
+Session，但失败日志缺少恢复方式。按原 Turn key 重试时，新建计划与已存在的绑定冲突。
+候选 wheel 将 OAR 的 `runtime_exited` 映射到既有 `resume_session` 路径。只有保存了
+原生身份才能据此恢复，仍须核对绑定和重试策略。SQLite 硬租约样例在产物写入前强杀
+专属 Codex 进程，恢复同一 Session 后独立校验通过，Todo 回读为 done，两次尝试共消耗
+一个 LoopX 额度槽，重放没有副作用。此时 LoopX 进程仍能记录故障。未验证整机崩溃、
+宿主已产生外部效果后的去重或提供商计费。
+
+**控制进程同时退出。** 在 #11026、#11027、#11028 和 #11030 的本地组合 wheel 上，
+写入产物前强杀 Turn 控制进程和 Codex。内置直连路径没有持久化 Session 绑定或结果，
+重启按 `host_outcome_unknown` 拒绝重试。只凭进程退出不能断定没有外部效果。
+另一次隔离验证使用 `generic-cli` 和独立宿主。宿主保留原请求和 Session 身份，
+在核实样例尚未写入产物后显式恢复同一原生 Session。缺少回执时仍拒绝结算。
+只读查回原 Turn 的结果后，独立校验通过，原 Todo 回读为 done，重放后仍只消耗一个槽。
+这依赖独立宿主保留证据，内置直连双进程退出后的恢复仍未解决。
 
 ## 11. 规范性交付计划
 

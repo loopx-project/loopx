@@ -25,6 +25,7 @@ import type {
 } from '../loopx/steward-board';
 import { formatScopeFolderTail } from '../loopx/supervision';
 import { StewardWorkSteps } from './StewardWorkSteps';
+import { storedTurnWork } from './StoredTurnWork';
 import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
   hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, openGoalStewardSession, openManagerSession,
@@ -345,6 +346,7 @@ export function StewardConversation({
   const olderAbortRef = useRef<AbortController | null>(null);
   const expandedOlderRef = useRef(false);
   const suppressNextBottomScrollRef = useRef(false);
+  const previousEnd = useRef<{ sessionId: string | null; top: number } | null>(null);
   const pendingScrollRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const [sessionOpening, setSessionOpening] = useState(false);
   const openingSession = useRef<AbortController | null>(null);
@@ -592,14 +594,28 @@ export function StewardConversation({
     const delta = container.scrollHeight - restore.scrollHeight;
     if (delta > 0) container.scrollTop = restore.scrollTop + delta;
   }, [messages?.length]);
+  // A stored turn can expand independently of the live answer. Its old bottom
+  // is no longer a signal to follow the next delta, even without a scroll event.
+  const recordScrollEnd = React.useCallback(() => {
+    const container = messagesRef.current;
+    if (!container) return 0;
+    const top = Math.max(0, container.scrollHeight - container.clientHeight);
+    previousEnd.current = { sessionId, top };
+    return top;
+  }, [sessionId]);
   useEffect(() => {
     measureComposerClearance();
+    const container = messagesRef.current;
+    if (!container) return;
+    const prior = previousEnd.current;
+    const top = recordScrollEnd();
     if (suppressNextBottomScrollRef.current) {
       suppressNextBottomScrollRef.current = false;
       return;
     }
+    if (prior?.sessionId === sessionId && container.scrollTop < Math.min(prior.top, top) - 4) return;
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
-  }, [messages?.length, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount]);
+  }, [sessionId, messages?.length, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount, recordScrollEnd]);
   useEffect(() => {
     measureComposerClearance();
   }, [collapsed, notes.length, draft]);
@@ -943,6 +959,7 @@ export function StewardConversation({
     // Only a turn still sending or streaming holds the conversation. One that ended without its history
     // coming back (a dropped stream, a failed read) stays on screen but does not block the next message.
     if (!body || activeBusy || !id || failure) return;
+    previousEnd.current = null;
     const attempt = ++attemptRef.current;
     sendAbort.current?.abort();
     streamAbort.current?.abort();
@@ -1160,6 +1177,7 @@ export function StewardConversation({
   const hasInlineCards = streamCards.length > 0 || retainedEscalationReceipts.length > 0;
   const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
   const groupedMessages = messages ? groupStewardMessages(messages) : null;
+  const processFor = storedTurnWork(messages, token, sessionId, turn?.turnId, recordScrollEnd);
   const handleEntityOpen = (target: EntityTarget) => {
     if (onOpenEntity) {
       onOpenEntity(target);
@@ -1207,7 +1225,7 @@ export function StewardConversation({
         ))}
       </div>}
     </div> : null}
-    <div className="steward-messages" ref={messagesRef} data-note-target={noteTargetKey} hidden={empty} {...gestures}>
+    <div className="steward-messages" ref={messagesRef} data-note-target={noteTargetKey} hidden={empty} {...gestures} onScroll={recordScrollEnd}>
       {groupedMessages !== null && historyPage?.prevCursor ? (
         <div className="steward-history-more">
           <button
@@ -1231,6 +1249,7 @@ export function StewardConversation({
               <div className="steward-bg-fold-body">
                 {entry.messages.map(m => (
                   <div key={m.id} className={`row ${m.role === 'user' ? 'user' : 'assistant'}`}>
+                    {processFor(m)}
                     <EntityMarkdown
                       text={m.text}
                       entityIndex={entityIndex}
@@ -1246,6 +1265,7 @@ export function StewardConversation({
           )
           : entry.message.role === 'error' ? (
               <div key={entry.message.id} className="row assistant" data-message-key={entry.message.id}>
+                {processFor(entry.message)}
                 <p className="goal-failure"><strong>{t('status.error')}</strong> · {entry.message.text}</p>
               </div>
             ) : entry.message.role === 'user'
@@ -1267,6 +1287,7 @@ export function StewardConversation({
                 );
               })()
             : <Fragment key={entry.message.id}>
+                {processFor(entry.message)}
                 <div className="row assistant" data-message-key={entry.message.id}>
                   <EntityMarkdown
                     text={entry.message.text}
@@ -1290,6 +1311,7 @@ export function StewardConversation({
             key={turn.turnId}
             statusSteps={turn.steps}
             steps={turn.workSteps ?? []}
+            earlierSteps={turn.earlierSteps}
             turnState={turn.state}
             live={turn.state === 'sending' || turn.state === 'streaming' || turn.state === 'stopping'}
             stopping={turn.state === 'stopping'}

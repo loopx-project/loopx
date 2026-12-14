@@ -23,7 +23,7 @@ Covers these Turn Driver & Executor invariants:
 - VT-TURN-DRIVER-06: Delegated `task-lease` renewal version advancement, stale
   expected-version rejection, release invalidation, and un-transferred claim guard.
 - VT-TURN-DRIVER-07: Managed session scope, independent checkout delivery,
-  command-validated completion and idempotent replay on SQLite and files.
+  command-validated completion, peer returns after settlement and idempotent replay on SQLite and files.
 - VT-TURN-DRIVER-08: Selection respects an owner interval and distinguishes
   its reservation from task writeback. Quota keeps waiting Todos open and
   automatic selection admits independent work or a revised Todo without a debit.
@@ -1762,6 +1762,14 @@ for line in sys.stdin:
         else:
             outcome = {"result_kind": "wait", "classification": "observation",
                        "summary": "Reviewed the workspace.", "next_action": "Await review."}
+        incoming = Path(__file__).with_suffix(".request")
+        if incoming.exists():
+            rid = incoming.read_text()
+            prompt = json.dumps(params["input"])
+            assert rid in prompt and "Return the introduction check" in prompt
+            outcome["inbox_actions"] = [{"request_id": rid, "decision": "adopt",
+                "reason": "The current check covers the request.", "link_current_todo": True,
+                "phase": "conclusion", "reply_text": "Verified the introduction."}]
         response = "<loopx-review-json>" + json.dumps({"schema_version": "loopx_chat_agent_response_v0",
             "message": json.dumps(outcome), "proposals": [], "gate": None}) + "</loopx-review-json>"
         send(method="item/agentMessage/delta", params={"threadId": thread, "turnId": key, "delta": response})
@@ -1857,6 +1865,20 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
         route = f"/{sid}/native-turn"
         checked = request(route, {"agent_id": owner, "prepare_continuation": True})
         assert checked["continuation"]["independent_worktree"] and not trace.exists(), checked
+        if scope in ("repository", "dirty"):
+            brief = root / "brief.json"
+            brief.write_text(json.dumps({
+                "schema_version": "collaboration_brief_v0", "purpose": "Verify the project introduction",
+                "context": "Return the introduction check", "inputs": [], "constraints": [],
+                "acceptance": ["Read the revised introduction"], "return_requirement": "Return the result",
+            }))
+            code, receipt, _ = _run_json(
+                *base, "manager-inbox", "request", "--goal-id", goal_id, "--agent-id", "peer",
+                "--peer-agent-id", owner, "--operation-id", "intro", "--brief-file", str(brief),
+                cwd=project, home_dir=home,
+            )
+            assert code == 0 and receipt["ok"], receipt
+            trace.with_suffix(".request").write_text(receipt["request_id"])
         body = {"agent_id": owner, "operation_id": "introduction", "todo_id": todo["todo_id"]}
         launched = request(route, body)
         assert launched["created"]
@@ -1894,6 +1916,32 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             assert not result["effects"]["state_written"] and not result["effects"]["quota_spent"]
             assert record["policy"] == {"type": "readOnly", "networkAccess": False}
             assert (checkout / "README.md").read_text() == "VerifyTree turn driver fixture.\n"
+
+        if scope in ("repository", "dirty"):
+            # The original peer sees the result exactly once on replay. A failed
+            # integration must not publish even a model-reported completion.
+            code, inbox, _ = _run_json(
+                *base, "manager-inbox", "read", "--goal-id", goal_id, "--agent-id", "peer",
+                cwd=project, home_dir=home,
+            )
+            assert code == 0 and inbox["ok"], inbox
+            returned = inbox.get("peer_returns", {"items": []})
+            returns = [(item["request_id"], item["text"]) for item in returned["items"]]
+            if scope == "repository":
+                assert returns == [(receipt["request_id"], "Verified the introduction.")]
+                assert result["receiver_followthrough"] == {
+                    "decisions": 1, "linked": 1, "queued": 1, "unconfirmed": 0,
+                }
+            else:
+                assert returns == [] and "receiver_followthrough" not in result
+                code, original, _ = _run_json(
+                    *base, "manager-inbox", "read", "--goal-id", goal_id, "--agent-id", owner,
+                    "--request-id", receipt["request_id"], cwd=project, home_dir=home,
+                )
+                assert code == 0 and original["ok"], original
+                item, = original["items"]
+                assert item["inbox_state"] == "pending" and not item.get("recorded_decision")
+            assert "The current check covers the request." not in json.dumps(turn["response"])
 
         if scope == "replan":
             code, successor, _ = _run_json(
