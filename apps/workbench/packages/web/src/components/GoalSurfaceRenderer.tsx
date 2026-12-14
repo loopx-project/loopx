@@ -10,7 +10,7 @@
  * Only the reader menu and caption can request generation. Layout actions cannot start an Agent.
  */
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
+import { GoalReaderMenu } from './GoalReaderMenu';
 import { CoreSummary, GoalSurfaceOverview, type GoalSurfaceReader } from './GoalSurfaceOverview';
 import { GoalSource } from './GoalHome';
 import { Popover } from './Popover';
@@ -29,7 +29,7 @@ import { Dialog } from './Dialog';
 import { GoalSurfaceCanvas, type SurfaceContext } from './GoalSurfaceCatalog';
 import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from './GoalSurfaceInspector';
 import { GoalSurfaceLoop } from './GoalSurfaceLoop';
-import { IconAlertTriangle, IconCheck, IconCheckCircle, IconChevron, IconClose, IconMore, IconSliders, IconRefresh, IconSparkle, IconSurface, IconXCircle } from './icons';
+import { IconAlertTriangle, IconCheck, IconCheckCircle, IconChevron, IconClose, IconSliders, IconRefresh, IconSparkle, IconSurface, IconXCircle } from './icons';
 
 export { GoalSurfaceCanvas };
 
@@ -143,7 +143,7 @@ function GenerationAgentPicker({ api, value, onChange, disabled }: {
   </Popover>;
 }
 
-function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, goalTitle = '', refreshKey = 0, onClassic, onChanged, tools, feedback, headerSlot, reader, renderExploration }: {
+function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, goalTitle = '', refreshKey = 0, onClassic, onChanged, tools, feedback, headerSlot, onRenameGoal, reader, renderExploration }: {
   api: Api;
   surfaceEvent?: GoalSurfaceChangedEvent;
   /** Host identity scoping drafts and live surface reads; null/empty for the local hub. */
@@ -159,6 +159,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   tools?: ReactNode;
   feedback?: ReactNode;
   headerSlot?: HTMLElement | null;
+  onRenameGoal?: () => void;
   reader?: GoalSurfaceReader;
   renderExploration?: (detail: LoopxGoalDetail, data: GoalSurfaceDocument['dataModel'], previous?: GoalSurfaceDocument['dataModel']) => ReactNode;
   onChanged?: () => void;
@@ -555,9 +556,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     refresh_reflect: 'a2ui.action.refresh_reflect',
   };
 
-  const menu = <Popover label={t('a2ui.more')} triggerLabel={t('a2ui.more')} triggerTestId="goal-reader-menu"
-    align="end" placement="below" triggerClassName="icon-btn" trigger={<IconMore size={19} />}
-    panelClassName="gs-menu">
+  const menu = <GoalReaderMenu headerSlot={headerSlot} onRenameGoal={onRenameGoal}>
     {close => <>
       {(headerSlot || reader) && tools}
       {canGenerate && <button type="button" disabled={generationBusy} onClick={() => { close(); void generate(); }}>
@@ -568,7 +567,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         <IconSliders size={15} />{t('loopx.home.monitoring')}
       </button>
     </>}
-  </Popover>;
+  </GoalReaderMenu>;
   const overview = reader?.goal.goalId === goalId && !ready?.refused && !issues.length ? reader : undefined;
   const core = overview?.turns && <CoreSummary turns={overview.turns} />;
   let content: ReactNode;
@@ -600,7 +599,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   }
 
   return <div ref={page} className="gs" data-generating={generating ? 'true' : undefined} data-busy={reading && document ? 'true' : undefined}>
-    {headerSlot ? createPortal(menu, headerSlot) : <div className="gs-local-tools">{!(headerSlot || reader) && tools}{menu}</div>}
+    {headerSlot ? menu : <div className="gs-local-tools">{!(headerSlot || reader) && tools}{menu}</div>}
     {feedback}
     <div className="gs-bar" hidden={!more}>
       <ol className="gs-stages" aria-label={t('a2ui.stage.label')}>
