@@ -1722,7 +1722,11 @@ def _write_test_registry_envelope(path: Path, goals: list[dict[str, object]]) ->
         },
         payload,
     ]
-    path.write_text(json.dumps(envelope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # Match the registry writer. Equal-size in-place edits can share the
+    # same inode and timestamp on Linux and hide the target Goal update.
+    from loopx.control_plane.projects.registry_codec import _atomic_write_bytes
+
+    _atomic_write_bytes(path, (json.dumps(envelope, ensure_ascii=False, indent=2) + "\n").encode(), mode=None)
 
 
 def test_witness_backoff_ignores_unrelated_goal_and_binding_edits(
