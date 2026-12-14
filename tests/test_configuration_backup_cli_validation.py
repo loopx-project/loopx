@@ -543,3 +543,38 @@ def test_configuration_backup_rejects_unresolvable_tilde_user_and_broken_parent_
     assert proc_ok.returncode == 0
     assert json.loads(proc_ok.stdout)["ok"] is True
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("rel_path", ["missing/../broken", "missing/../broken/backup.json"])
+def test_configuration_backup_rejects_broken_link_via_missing_dotdot(
+    tmp_path: Path,
+    rel_path: str,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    absent = outside / "absent"
+    (outside / "broken").symlink_to(absent)
+    registry = tmp_path / "registry.json"
+    registry.write_text('{"schema_version": "loopx_registry_v0", "goals": []}\n', encoding="utf-8")
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+
+    proc = _run_cli(
+        "--format",
+        "json",
+        "--registry",
+        str(registry),
+        "--runtime-root",
+        str(runtime_root),
+        "configuration-backup",
+        "export",
+        "--output",
+        rel_path,
+        cwd=outside,
+    )
+    assert proc.returncode == 1
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False
+    assert "--output" in payload["error"]
+    assert "broken symbolic link" in payload["error"]
+    assert not absent.exists()

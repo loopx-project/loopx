@@ -51,39 +51,86 @@ def _require_non_empty_path(value: str | Path, flag: str) -> Path:
         raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
 
 
-def _validate_path_ancestors(path: Path, flag: str) -> None:
-    for ancestor in path.parents:
-        if ancestor.is_symlink() and not ancestor.exists():
-            raise ValueError(f"{flag} parent must not be a broken symbolic link")
-        if ancestor.exists() and not ancestor.is_dir():
-            raise ValueError(f"{flag} parent must be a directory, not a regular file")
+def _validate_resolved_path(path: Path, flag: str, *, expect_dir: bool) -> Path:
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    current = Path(absolute.anchor)
+    missing_stack: list[str] = []
+    parts = [part for part in absolute.parts[1:] if part not in ("", ".")]
+    for index, part in enumerate(parts):
+        if part == "..":
+            if missing_stack:
+                missing_stack.pop()
+            else:
+                current = current.parent
+            continue
+        if missing_stack:
+            missing_stack.append(part)
+            continue
+        is_final = index == len(parts) - 1
+        next_path = current / part
+        if next_path.is_symlink():
+            if not next_path.exists():
+                msg = (
+                    f"{flag} must not be a broken symbolic link"
+                    if is_final
+                    else f"{flag} parent must not be a broken symbolic link"
+                )
+                raise ValueError(msg)
+            target = next_path.resolve()
+            if is_final and not expect_dir:
+                if target.is_dir():
+                    raise ValueError(f"{flag} must be a file path, not a directory")
+                current = target
+            else:
+                if not target.is_dir():
+                    msg = (
+                        f"{flag} must be a directory path, not a regular file"
+                        if is_final
+                        else f"{flag} parent must be a directory, not a regular file"
+                    )
+                    raise ValueError(msg)
+                current = target
+        elif next_path.exists():
+            if is_final and not expect_dir:
+                if next_path.is_dir():
+                    raise ValueError(f"{flag} must be a file path, not a directory")
+                current = next_path
+            else:
+                if not next_path.is_dir():
+                    msg = (
+                        f"{flag} must be a directory path, not a regular file"
+                        if is_final
+                        else f"{flag} parent must be a directory, not a regular file"
+                    )
+                    raise ValueError(msg)
+                current = next_path
+        else:
+            missing_stack.append(part)
+    if not missing_stack and current.exists():
+        if expect_dir and not current.is_dir():
+            raise ValueError(f"{flag} must be a directory path, not a regular file")
+        if not expect_dir and current.is_dir():
+            raise ValueError(f"{flag} must be a file path, not a directory")
+    for part in missing_stack:
+        current = current / part
+    return current
 
 
 def _validate_dir_candidate(path: Path, flag: str) -> Path:
-    _validate_path_ancestors(path, flag)
-    if path.is_symlink() and not path.exists():
-        raise ValueError(f"{flag} must not be a broken symbolic link")
-    if path.exists() and not path.is_dir():
-        raise ValueError(f"{flag} must be a directory path, not a regular file")
-    return path
+    return _validate_resolved_path(path, flag, expect_dir=True)
 
 
 def _validate_file_candidate(path: Path, flag: str) -> Path:
-    _validate_path_ancestors(path, flag)
-    if path.is_symlink() and not path.exists():
-        raise ValueError(f"{flag} must not be a broken symbolic link")
-    if path.exists() and path.is_dir():
-        raise ValueError(f"{flag} must be a file path, not a directory")
-    return path
+    return _validate_resolved_path(path, flag, expect_dir=False)
 
 
 def _resolve_export_runtime_root(
     registry_path: Path, runtime_root_arg: str | None
 ) -> Path:
     expanded_registry = _require_non_empty_path(registry_path, "--registry")
-    _validate_path_ancestors(expanded_registry, "--registry")
     if expanded_registry.is_symlink() and not expanded_registry.exists():
         raise FileNotFoundError(f"registry path is a broken symlink: {registry_path}")
+    _validate_file_candidate(expanded_registry, "--registry")
     if runtime_root_arg is not None:
         _validate_dir_candidate(
             _require_non_empty_path(runtime_root_arg, "--runtime-root"),
