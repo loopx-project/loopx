@@ -1,4 +1,7 @@
+import { GoalDispatchOverview, type GoalDispatchProps } from './GoalDispatchedAgentsStrip';
 import { useContext, useState, type ReactNode } from 'react';
+import type { Thread } from '../api';
+import { GoalConversationsList, type GoalConversationActions } from './GoalConversationsList';
 import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
 import { formatNumber, t } from '../i18n';
 import type { AcceptanceTreeView } from '../loopx/acceptance';
@@ -14,7 +17,9 @@ import { GoalArtifact, GoalItemActions } from './GoalItemActions';
 import { Sparkline } from './GoalSurfaceCatalog';
 import { IconArrowRight, IconChevron, IconExternal, IconList, IconRefresh, IconTarget } from './icons';
 
-export interface GoalSurfaceReader {
+export interface GoalSurfaceReader extends GoalConversationActions, GoalDispatchProps {
+  conversations?: Thread[];
+  threads?: readonly Thread[];
   goal: LoopxGoal;
   workspace?: string | null;
   tree: AcceptanceTreeView | null;
@@ -112,6 +117,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, children }: {
         {workspace && <p>{t('loopx.goal.workspace')} · <code>{workspace}</code></p>}
       </div>}
     </header>
+    <GoalDispatchOverview {...reader} goalId={goal.goalId} detail={detail} />
     <section className="gs-focus">
       <div className="gs-between">
         <strong><IconList size={16} />{t('loopx.accept.next')}</strong>
@@ -136,6 +142,8 @@ export function GoalSurfaceOverview({ reader, token, detail, data, children }: {
         <h3 className="gs-title">{goalDisplayTitle(last.evidenceSummary || last.title)}</h3>
         {last.artifacts.map((item, i) => <GoalArtifact key={i} item={item} onOpenFile={actions?.openFile} />)}
       </section>}
+    <GoalConversationsList goalId={goal.goalId} goalTitle={goal.title} conversations={reader.conversations}
+      agents={reader.agents} onSelectConversation={reader.onSelectConversation} onNewConversation={reader.onNewConversation} />
     {children}
     {actions && ideas.length > 0 && <section className="gs-directions">
       <div className="gs-between">
