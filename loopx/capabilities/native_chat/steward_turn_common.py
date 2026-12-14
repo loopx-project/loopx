@@ -115,6 +115,7 @@ class StewardStoreProtocol(Protocol):
         *,
         expected_statuses: set[str] | None = None,
         expected_upstream_thread_id: str | None = None,
+        expected_updated_at: str | None = None,
         metadata_review: bool = False,
         quota_recovery: bool = False,
         preparation_recovery_attempt: int | None = None,
