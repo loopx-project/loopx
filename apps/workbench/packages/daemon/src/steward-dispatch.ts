@@ -68,6 +68,7 @@ export interface StewardReturnRoute {
   laneKey?: string;
   originId?: string;
   goalId?: string;
+  goalInstanceId?: string;
   parentThreadId?: string;
 }
 
@@ -976,6 +977,7 @@ export class StewardDispatchService {
     const channel = typeof raw.channel === 'string' && raw.channel.trim() ? raw.channel.trim() : undefined;
     const laneKey = typeof raw.laneKey === 'string' && raw.laneKey.trim() ? raw.laneKey.trim() : undefined;
     const originId = typeof raw.originId === 'string' && raw.originId.trim() ? raw.originId.trim() : undefined;
+    let goalInstanceId: string | undefined;
     let goalId = typeof raw.goalId === 'string' && raw.goalId.trim() ? raw.goalId.trim() : undefined;
     const parentThreadId =
       typeof raw.parentThreadId === 'string' && raw.parentThreadId.trim()
@@ -1000,6 +1002,8 @@ export class StewardDispatchService {
             throw new HttpError(409, 'parent_goal_mismatch');
           }
           goalId = binding.goalId;
+          // Only the original parent binding can supply the lifetime, never the caller.
+          if (channel === 'main_conversation') goalInstanceId = binding.goalInstanceId ?? undefined;
         }
       }
     }
@@ -1009,6 +1013,7 @@ export class StewardDispatchService {
       ...(laneKey ? { laneKey } : {}),
       ...(originId ? { originId } : {}),
       ...(goalId ? { goalId } : {}),
+      ...(goalInstanceId ? { goalInstanceId } : {}),
       ...(parentThreadId ? { parentThreadId } : {}),
     };
   }

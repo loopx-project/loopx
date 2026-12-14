@@ -2759,3 +2759,46 @@ test('only an explicitly deferred result can wake the parent across the boot cut
     }
   }
 });
+
+test('a queued report rechecks the original parent Goal and instance before starting', async () => {
+  for (const change of ['none', 'unbind', 'other_goal', 'new_instance'] as const) {
+    const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0, supervisionEnabled: true });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    try {
+      const main = await h.bindMainThread('goal_original');
+      const original = { ...h.loopx.bindings.get(main.id)!, goalInstanceId: 'ginst_' + 'a'.repeat(32) };
+      h.loopx.bindings.set(main.id, original);
+      const route = { channel: 'main_conversation', goalId: original.goalId, parentThreadId: main.id, originId: main.id };
+      h.ledger.supervision.setLoopAutoSupervision({ ...route, enabled: true });
+      h.workerAdapter.enqueue(async (_input, hooks) => {
+        hooks.emit({ type: 'message.delta', data: { text: '<closeout status="done">\ndid: Updated parser\nverified: tests pass\n</closeout>' } });
+        return { stopReason: 'end_turn' };
+      });
+      const { task } = await h.ledger.dispatch.sessionHandoff({
+        mode: 'spawn', agent: 'codex', cwd: h.ws, title: 'Parser', objective: 'Update parser',
+        doneWhen: ['tests pass'], returnRoute: route,
+      });
+      const current = () => h.ledger.dispatch.getTask(task.id)!;
+      await waitFor(() => h.ledger.supervision.hasPendingRecovery(current()));
+      h.mainAdapter.enqueue(async () => { await gate; return { stopReason: 'end_turn' }; });
+      await h.manager.startTurn(main.id, { text: 'Foreground', fromUser: true });
+      assert.equal((await h.ledger.supervision.tick(h.now())).reviewsRun, 1);
+      await waitFor(() => h.manager.threadView(main.id).queued.length === 1);
+      const sibling = await h.bindMainThread(original.goalId, 'Another conversation');
+      if (change === 'unbind') h.loopx.bindings.delete(main.id);
+      if (change === 'other_goal') h.loopx.bindings.set(main.id, { ...original, goalId: 'other' });
+      if (change === 'new_instance') h.loopx.bindings.set(main.id, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
+      release();
+      await waitFor(() => h.manager.threadView(main.id).queued.length === 0);
+      await sleep(80);
+      assert.equal(h.turnStartsFor(main.id).filter(e => e.data.childTaskReport).length, change === 'none' ? 1 : 0, change);
+      assert.equal(h.turnStartsFor(sibling.id).length, 0);
+      assert.equal(!!current().mainWakeFingerprint, change === 'none');
+      assert.equal(h.manager.threadView(main.id).queued.length, 0);
+    } finally {
+      release();
+      await h.close();
+    }
+  }
+});

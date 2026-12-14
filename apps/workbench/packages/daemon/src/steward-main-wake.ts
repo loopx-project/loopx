@@ -593,7 +593,6 @@ export class MainConversationWakeRelay {
   /** Re-read live SQLite & runtime state right before sending; silently drop stale/moot items. */
   private recheckEntry(
     parentThreadId: string,
-    parentGoalId: string | null,
     entry: PendingWakeEntry,
     checkDelivered = true,
   ): ResolvedMainWakeItem | null {
@@ -601,8 +600,13 @@ export class MainConversationWakeRelay {
     if (!liveTask) return null;
     if (resolveMainParentThreadId(liveTask) !== parentThreadId) return null;
     if (!this.isEligibleTaskBase(liveTask)) return null;
-    if (this.deps.loopx && liveTask.returnRoute?.goalId && parentGoalId !== liveTask.returnRoute.goalId) {
-      return null;
+    if (this.deps.loopx) {
+      // A foreground Turn can outlive the binding that admitted this report.
+      const binding = this.deps.loopx.binding(parentThreadId);
+      const route = liveTask.returnRoute;
+      if (!binding?.goalId || binding.goalMissing ||
+        (route?.goalId && route.goalId !== binding.goalId) ||
+        (route?.goalInstanceId && route.goalInstanceId !== binding.goalInstanceId)) return null;
     }
 
     const fingerprint = buildMainWakeFingerprint(liveTask, entry.signal);
@@ -722,7 +726,6 @@ export class MainConversationWakeRelay {
       return;
     }
 
-    let parentGoalId: string | null = null;
     let socketUnavailable = false;
     if (this.deps.loopx) {
       const binding = this.deps.loopx.binding(parentThreadId);
@@ -730,14 +733,13 @@ export class MainConversationWakeRelay {
         console.warn(`[steward-main-wake] skipped wake: parent thread ${parentThreadId} is not bound to a Goal`);
         return;
       }
-      parentGoalId = binding.goalId;
       socketUnavailable = goalSocketUnavailable(binding.goalAgentId, binding.permission);
     }
 
     const validItems: ResolvedMainWakeItem[] = [];
     const retryMap = new Map<string, PendingWakeEntry>();
     for (const entry of entries) {
-      const resolved = this.recheckEntry(parentThreadId, parentGoalId, entry);
+      const resolved = this.recheckEntry(parentThreadId, entry);
       if (resolved) {
         validItems.push(resolved);
         retryMap.set(entry.taskId, entry);
@@ -756,7 +758,9 @@ export class MainConversationWakeRelay {
     const beforeStart = () => {
       const parent = this.deps.store.getThread(parentThreadId);
       if (!parent || parent.archivedAt || parent.doneAt ||
-        validItems.some(item => !this.recheckEntry(parentThreadId, parentGoalId, retryMap.get(item.task.id)!, false))) {
+        validItems.some(item => !this.recheckEntry(parentThreadId, retryMap.get(item.task.id)!, false))) {
+        // Never return a retired report to another conversation as a retryable draft.
+        admission.withdrawn = true;
         throw new HttpError(409, 'steward_wake_retired');
       }
       // ThreadManager runs this inside the same SQLite transaction as turn.started.
@@ -774,13 +778,14 @@ export class MainConversationWakeRelay {
       }
     };
 
+    const admission = { beforeStart, onDiscard, withdrawn: false };
     try {
       await this.deps.manager.startTurn(parentThreadId, {
         text,
         displayText,
         childTaskReport,
         queue: true,
-      }, undefined, false, undefined, deferred.length ? { beforeStart, onDiscard } : beforeStart);
+      }, undefined, false, undefined, deferred.length ? admission : beforeStart);
       if (!this.disposed) {
         const wokenAt = new Date().toISOString();
         for (const item of validItems) {
