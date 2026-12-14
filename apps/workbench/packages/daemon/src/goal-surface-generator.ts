@@ -25,10 +25,11 @@ interface GenerationRequest {
 }
 
 type Candidate = { agent: string; model: string | null };
+type ReactiveWriteIntent = 'omit' | 'false' | 'true';
 type GenerationIdentity = {
   candidates: Candidate[];
   reactive: boolean;
-  authorizeReactive: boolean;
+  reactiveIntent: ReactiveWriteIntent;
   instruction: string;
 };
 
@@ -229,7 +230,8 @@ export class GoalSurfaceGenerator {
   private async resolveIdentity(goalId: string, request: GenerationRequest): Promise<GenerationIdentity> {
     const { manager, loops, store, bindings } = this.options;
     const reactive = request.reactive ?? loops.surfaceStore.getReactiveEnabled(goalId);
-    const authorizeReactive = request.reactive === true;
+    const reactiveIntent: ReactiveWriteIntent =
+      request.reactive === undefined ? 'omit' : request.reactive ? 'true' : 'false';
     const explicit = request.agent?.trim();
     const available = new Set((await manager.listAgents()).filter(a => a.available && !a.hidden).map(a => a.id));
     const candidates: Candidate[] = [];
@@ -257,7 +259,7 @@ export class GoalSurfaceGenerator {
     if (!first) throw new HttpError(409, 'no_surface_agent', { code: 'no_surface_agent', detail: explicit && safeText(explicit) });
     first.model = request.model?.trim() || first.model;
     first.model = await this.effectiveModel(first, reactive);
-    return { candidates, reactive, authorizeReactive, instruction: request.instruction?.trim() ?? '' };
+    return { candidates, reactive, reactiveIntent, instruction: request.instruction?.trim() ?? '' };
   }
 
   async generate(goalId: string, request: GenerationRequest = {}, loadDetail?: GoalDetailLoader) {
@@ -319,7 +321,12 @@ export class GoalSurfaceGenerator {
       const result = reserveReactiveAttempt(loops.dataDir, goalId, agent, model, this.now(), override.trigger === 'user_generate');
       if (result === 'limited') return;
       if (result === 'reserved') {
-        const identity = Promise.resolve({ candidates: [{ agent, model }], reactive: true, authorizeReactive: false, instruction: '' });
+        const identity = Promise.resolve<GenerationIdentity>({
+          candidates: [{ agent, model }],
+          reactive: true,
+          reactiveIntent: 'omit',
+          instruction: '',
+        });
         return this.start(goalId, stage, identity, { reactiveData: data }).catch(() => { /* Already broadcast. */ });
       }
       error = result;

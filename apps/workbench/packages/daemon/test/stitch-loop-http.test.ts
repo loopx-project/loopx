@@ -1391,3 +1391,70 @@ test('HTTP POST /generate rejects conflicting reactive write-intent with 409 ins
   assert.equal(calls.length, 4);
   assert.deepEqual(calls.at(-1), ['beta', 'b']);
 });
+
+test('HTTP POST /generate rejects explicit reactive:false onto an in-flight omitted request after cross-stage enable and dedupes matching explicit-off requests', async () => {
+  let gate: PromiseWithResolvers<string> | null = null;
+  let started: PromiseWithResolvers<void> | null = null;
+  const calls: Array<[string, string | null | undefined]> = [];
+  const { api, service } = await startApi(undefined, async (agent, prompt, opts) => {
+    calls.push([agent, opts?.model]);
+    if (gate && prompt.includes('explore')) {
+      started?.resolve();
+      const answer = await gate.promise;
+      gate = null;
+      return answer;
+    }
+    return JSON.stringify(surface);
+  });
+
+  const path = '/api/loopx/goal-surfaces/off-demo';
+  assert.equal(service.surfaceStore.getReactiveEnabled('off-demo'), false);
+
+  // Hold explore(omit) in flight, enable reactive via review(reactive:true), then verify explore(reactive:false, async:true) gets 409.
+  started = Promise.withResolvers<void>();
+  gate = Promise.withResolvers<string>();
+  const omittedExplore = api(path + '/generate', {
+    body: { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide' },
+  });
+  await started.promise;
+
+  await api(path + '/generate', {
+    body: { stage: 'review', agent: 'alpha', model: 'a', reactive: true },
+  });
+  assert.equal(service.surfaceStore.getReactiveEnabled('off-demo'), true);
+
+  const conflictOff = await api(path + '/generate', {
+    status: 409,
+    body: { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', reactive: false, async: true },
+  });
+  assert.equal(conflictOff.code, 'generation_conflict');
+
+  gate.resolve(JSON.stringify(surface));
+  await omittedExplore;
+  assert.equal(service.surfaceStore.getReactiveEnabled('off-demo'), true);
+
+  // Retrying explicit reactive:false succeeds and persists false.
+  await api(path + '/generate', {
+    body: { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', reactive: false },
+  });
+  assert.equal(service.surfaceStore.getReactiveEnabled('off-demo'), false);
+  assert.equal(calls.length, 3);
+
+  // Control: matching concurrent explicit reactive:false requests dedupe (202 accepted + deduped) and run the model once.
+  started = Promise.withResolvers<void>();
+  gate = Promise.withResolvers<string>();
+  const firstOff = api(path + '/generate', {
+    body: { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', reactive: false },
+  });
+  await started.promise;
+  const dedupedOff = await api(path + '/generate', {
+    status: 202,
+    body: { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', reactive: false, async: true },
+  });
+  assert.equal(dedupedOff.accepted, true);
+  assert.equal(dedupedOff.deduped, true);
+  gate.resolve(JSON.stringify(surface));
+  await firstOff;
+  assert.equal(calls.length, 4);
+  assert.equal(service.surfaceStore.getReactiveEnabled('off-demo'), false);
+});

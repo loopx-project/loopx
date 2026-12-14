@@ -795,3 +795,113 @@ test('concurrent generation distinguishes explicit reactive authorization intent
     assert.equal(h.generator.statusOf('demo', 'explore').status, 'ready');
   }
 });
+
+test('cross-stage reactive enable cannot swallow explicit reactive: false onto an in-flight omitted request, while matching explicit-off requests still dedupe', async () => {
+  function setup() {
+    const h = harness();
+    h.agents.push({ id: 'alpha', available: true });
+    h.manager.listModels = async (agent: string) =>
+      agent === 'alpha' ? [{ id: 'a', label: 'A', isDefault: true }] : [];
+    return h;
+  }
+
+  // 1. Cross-stage enable while explore(omit) is blocked -> explore(reactive: false) gets 409, then succeeds on retry.
+  {
+    const h = setup();
+    const loop = await h.loops.create({ goalId: 'demo', template: 'custom', runInitialProbe: false });
+    assert.equal(h.store.getReactiveEnabled('demo'), false);
+
+    const exploreStarted = Promise.withResolvers<void>();
+    const exploreReply = Promise.withResolvers<string>();
+    let releaseExploreNext = true;
+    h.env.reply = () => {
+      if (releaseExploreNext) {
+        releaseExploreNext = false;
+        exploreStarted.resolve();
+        return exploreReply.promise;
+      }
+      return Promise.resolve(valid);
+    };
+
+    const exploreOmit = h.generator.generate('demo', { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide' });
+    await exploreStarted.promise;
+
+    await h.generator.generate('demo', { stage: 'review', agent: 'alpha', model: 'a', reactive: true });
+    assert.equal(h.store.getReactiveEnabled('demo'), true);
+
+    await assert.rejects(
+      h.generator.generate('demo', { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', reactive: false, wait: false }),
+      { status: 409, message: 'generation_conflict' },
+    );
+    await assert.rejects(
+      h.generator.generate('demo', { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', reactive: false }),
+      { status: 409, message: 'generation_conflict' },
+    );
+
+    exploreReply.resolve(valid);
+    assert.equal((await exploreOmit).deduped, false);
+    assert.equal(h.store.getReactiveEnabled('demo'), true);
+
+    const retryOff = await h.generator.generate('demo', { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', reactive: false });
+    assert.equal(retryOff.deduped, false);
+    assert.equal(h.store.getReactiveEnabled('demo'), false);
+    assert.equal(h.calls.length, 3);
+
+    await h.loops.ingestSignal(loop.id, { title: 'after-explicit-off' });
+    await h.generator.maybeGenerateReactive('demo');
+    assert.equal(h.calls.length, 3);
+  }
+
+  // 2. Reverse order: explicit reactive: false held in flight rejects concurrent omitted request with 409.
+  {
+    const h = setup();
+    const started = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<string>();
+    h.env.reply = () => { started.resolve(); return reply.promise; };
+
+    const explicitOff = h.generator.generate('demo', { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', reactive: false });
+    await started.promise;
+
+    await assert.rejects(
+      h.generator.generate('demo', { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', wait: false }),
+      { status: 409, message: 'generation_conflict' },
+    );
+    reply.resolve(valid);
+    assert.equal((await explicitOff).deduped, false);
+    assert.equal(h.store.getReactiveEnabled('demo'), false);
+    assert.equal(h.calls.length, 1);
+  }
+
+  // 3. Control: concurrent explicit reactive: false requests on the same stage still dedupe and execute the model once.
+  {
+    const h = setup();
+    const started = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<string>();
+    let holdExplore = true;
+    h.env.reply = () => {
+      if (holdExplore) {
+        holdExplore = false;
+        started.resolve();
+        return reply.promise;
+      }
+      return Promise.resolve(valid);
+    };
+
+    const first = h.generator.generate('demo', { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', reactive: false });
+    await started.promise;
+
+    // Even if another stage turns reactive on mid-flight, explicit reactive: false requests share the exact same write intent.
+    await h.generator.generate('demo', { stage: 'review', agent: 'alpha', model: 'a', reactive: true });
+    assert.equal(h.store.getReactiveEnabled('demo'), true);
+
+    const asyncJoined = await h.generator.generate('demo', { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', reactive: false, wait: false });
+    assert.deepEqual(asyncJoined, { stage: 'explore', deduped: true, accepted: true });
+    const syncJoined = h.generator.generate('demo', { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', reactive: false });
+
+    reply.resolve(valid);
+    assert.equal((await first).deduped, false);
+    assert.equal((await syncJoined).deduped, true);
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.store.getReactiveEnabled('demo'), false);
+  }
+});
