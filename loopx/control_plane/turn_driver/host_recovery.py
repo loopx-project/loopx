@@ -1,4 +1,4 @@
-"""Opt-in generic CLI recovery from an original Host's private receipt."""
+"""Opt-in Host recovery from a private dispatch capture."""
 
 from __future__ import annotations
 
@@ -31,9 +31,13 @@ _MAX_CAPTURE_BYTES = 6 * MAX_DISPATCH_BYTES + 4096
 def require_host_recovery_support(
     plan: Mapping[str, Any], host: Mapping[str, Any], *, host_runner: object, task_validator: object,
 ) -> None:
-    if (host_runner is not None or host.get("kind") != "generic-cli" or task_validator is None
+    from .executor import LaunchFinalizingHostRunner
+
+    direct = host.get("kind") == "codex-cli" and isinstance(host_runner, LaunchFinalizingHostRunner)
+    generic = host.get("kind") == "generic-cli" and host_runner is None
+    if (not (generic or direct) or task_validator is None
             or plan.get("schema_version") != COMPLETE_TURN_PLAN_SCHEMA_VERSION):
-        raise ValueError("Host receipt recovery requires a complete generic-cli Turn and an independent validator")
+        raise ValueError("Host receipt recovery requires a complete supported Turn and an independent validator")
     private_capture_uid()
 
 
@@ -42,19 +46,23 @@ class GenericHostRecoveryDescriptor:
     """Trusted argv prefix for read-only lookup. Core appends the original Turn key."""
 
     argv: tuple[str, ...]
+    validator: str | None = None
 
     @classmethod
-    def parse(cls, raw: str) -> GenericHostRecoveryDescriptor:
+    def parse(cls, raw: str, *, validator: str | None = None) -> GenericHostRecoveryDescriptor:
         value = json.loads(raw)
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             raise ValueError("--host-recovery-command-json must be a JSON string array")
         # Keep room for the Turn key, which the operator cannot replace.
         if not value:
             raise ValueError("--host-recovery-command-json must contain a command")
-        return cls(tuple(normalize_host_argv([*value, "turn-key"])[:-1]))
+        return cls(tuple(normalize_host_argv([*value, "turn-key"])[:-1]), validator)
 
     def binding(self, project: Path) -> str:
-        return _digest(json.dumps([self.argv, str(project.resolve())], ensure_ascii=True))
+        parts = [self.argv, str(project.resolve())]
+        if self.validator is not None:
+            parts.append(self.validator)
+        return _digest(json.dumps(parts, ensure_ascii=True))
 
 
 def prepare_host_invocation(
@@ -139,6 +147,49 @@ def capture_host_dispatch(
     return hashlib.sha256(raw).hexdigest()
 
 
+def check_pending_codex_dispatch(
+    path: Path, plan: Mapping[str, Any], *, publish: bool = False,
+) -> None:
+    """Find the original journal even when a fresh plan assigns another Turn key."""
+    from .journal_store import load_turn_journal, turn_runtime_artifact_mutation
+
+    contract = plan.get("work_contract")
+    selected = contract.get("selected_todo") if isinstance(contract, Mapping) else None
+    todo = selected.get("todo_id") if isinstance(selected, Mapping) else None
+    if not isinstance(todo, str) or not todo:
+        if publish:
+            raise ValueError("Direct Codex recovery requires a selected Todo")
+        return
+    locator = path.parent / f"{_digest(todo)}.codex-dispatch"
+
+    def check() -> None:
+        try:
+            with locator.open("rb") as stream:
+                digest = stream.read(65).decode("ascii")
+        except FileNotFoundError:
+            return
+        if not BARE_SHA256_PATTERN.fullmatch(digest):
+            raise ValueError("Invalid Codex dispatch locator")
+        if digest == path.stem:
+            return  # Same-key continuation stays with the existing recovery owner.
+        prior = load_turn_journal(path.with_name(f"{digest}.json"))
+        if (prior is None or prior.get("turn_key") != f"sha256:{digest}"
+                or prior.get("status") not in {"committed", "stopped", "failed"}):
+            raise ValueError(
+                f"Unsettled Codex dispatch for this Todo. Reconcile the original Turn "
+                f"with --resume-turn-key sha256:{digest} before starting another."
+            )
+
+    if not publish:
+        check()
+        return
+    # Serialize competing publications across Turn keys. A crash after this
+    # write still points at the already durable Host attempt, before prompt.
+    with turn_runtime_artifact_mutation(path):
+        check()
+        write_bytes_atomic(locator, path.stem.encode("ascii"), mode=0o600, directory_mode=0o700, fsync_directory=True)
+
+
 def record_host_dispatch(
     wire: str, *, journal: dict[str, Any], persist_journal: Callable[[Mapping[str, Any]], None],
     path: Path, turn_key: str, argv: Sequence[str], descriptor: GenericHostRecoveryDescriptor,
@@ -155,6 +206,7 @@ def record_host_dispatch(
 def recover_host_candidate(
     path: Path, *, turn_key: str, attempt: object, binding: object, argv: Sequence[str] | None,
     descriptor: GenericHostRecoveryDescriptor, project: Path, timeout_seconds: float | None,
+    codex: bool = False,
 ) -> dict[str, Any] | None:
     if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
         return None
@@ -196,6 +248,22 @@ def recover_host_candidate(
         if process["outcome"] != "exited" or process["returncode"] != 0 or not process["output_complete"]:
             return None
         response = _strict_object("".join(output))
+        if codex:
+            # A trusted, pre-bound verifier must independently witness both
+            # termination and the outcome of this exact dispatch.
+            witness = _strict_object(request)
+            digest = witness.get("native_session_sha256")
+            if (witness.get("turn_key") == turn_key and witness.get("attempt") == attempt
+                    and isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest)
+                    and response.get("dispatch_sha256") == _digest(request)
+                    and response.get("host_stopped") is True):
+                fields = {"dispatch_sha256", "host_stopped", "effects_absent"}
+                if set(response) == fields and response["effects_absent"] is True:
+                    return witness
+                if (set(response) == fields | {"candidate"} and response["effects_absent"] is False
+                        and isinstance(response["candidate"], dict)):
+                    return {**witness, "candidate": response["candidate"]}
+            return None
         if set(response) == {"ok", "candidate"} and response["ok"] is True:
             candidate = response["candidate"]
             if isinstance(candidate, dict):
