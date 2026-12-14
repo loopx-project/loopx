@@ -10,7 +10,7 @@ import subprocess
 import threading
 
 from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.chat.actions import ChatActionService
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection

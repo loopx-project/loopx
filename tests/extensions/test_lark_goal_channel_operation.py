@@ -22,7 +22,7 @@ from loopx.chat_action_store import (
     ActionConflictError,
     ChatActionStore,
 )
-from loopx.chat_actions import ChatActionService
+from loopx.chat.actions import ChatActionService
 from loopx.cli_commands.goal_channel_operation import (
     GoalChannelOperationContext,
     _prepare_goal_channel_operation,

@@ -2,7 +2,7 @@
 
 ``loopx/chat_action_store.py`` decides which action kinds a proposal may be stored
 for, and ``loopx/chat_server.py`` publishes that same set to hosts.
-``loopx/chat_actions.py`` kept a byte-identical copy under a different name and
+``loopx/chat/actions.py`` kept a byte-identical copy under a different name and
 gated dispatch on it, so a kind added to one side stayed invisible to the other
 and a proposal could be accepted by the service while the store rejected it.
 
@@ -19,7 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from loopx import chat_action_store, chat_actions
+from loopx import chat_action_store
+from loopx.chat import actions as chat_actions
 from tests.architecture._repo_ast_cache import (
     iter_python_sources,
     may_split_or_escape_literal,

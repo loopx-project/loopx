@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 
 from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.chat.actions import ChatActionService
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityRejection,
     read_canonical_todos_if_promoted,

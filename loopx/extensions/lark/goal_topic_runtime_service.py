@@ -33,7 +33,7 @@ from .team_plan_confirmation import (
 )
 
 if TYPE_CHECKING:
-    from ...chat_actions import ChatActionService
+    from ...chat.actions import ChatActionService
     from ...chat_runtime import ChatRuntimeController
     from .private_conversations import LarkPrivateConversations
 

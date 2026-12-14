@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.chat.actions import ChatActionService
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.coordination.runtime_shadow import (
     build_todo_runtime_shadow_projection,

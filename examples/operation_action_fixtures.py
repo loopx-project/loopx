@@ -17,7 +17,7 @@ from loopx.chat_action_store import (
     HUMAN_ACTOR_CLASS,
     ChatActionStore,
 )
-from loopx.chat_actions import ChatActionService
+from loopx.chat.actions import ChatActionService
 
 GOAL_ID = "goal-operation-fixture"
 OPERATOR_ID = "ou_authorized_fixture"

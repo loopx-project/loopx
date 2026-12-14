@@ -16,7 +16,7 @@ from loopx.chat_action_store import (
     ActionConflictError,
     ChatActionStore,
 )
-from loopx.chat_actions import ChatActionService
+from loopx.chat.actions import ChatActionService
 from loopx.control_plane.coordination.runtime_shadow import (
     build_todo_runtime_shadow_projection,
 )

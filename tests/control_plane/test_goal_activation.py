@@ -12,7 +12,7 @@ import pytest
 
 from loopx.chat import goal_lifecycle_actions
 from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.chat.actions import ChatActionService
 from loopx.cli_commands import registry_admin
 from loopx.control_plane.goals import activation_service
 from loopx.control_plane.goals.activation import (

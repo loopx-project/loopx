@@ -230,7 +230,7 @@ def test_completed_canonical_creation_ignores_stale_v0_target(environment):
 @pytest.fixture
 def app(environment):
     from loopx.chat_action_store import ChatActionStore
-    from loopx.chat_actions import ChatActionService
+    from loopx.chat.actions import ChatActionService
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 
     _, bootstrap, _, project, runtime = environment
@@ -268,7 +268,7 @@ def app(environment):
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("context_goal", [None, "workspace"])
 def test_app_creation_recovers_post_commit_host_failure(environment, app, monkeypatch, provider, context_goal):
-    from loopx.chat_actions import ChatActionService
+    from loopx.chat.actions import ChatActionService
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 
     configure, _, _, project, runtime = environment
@@ -313,7 +313,7 @@ def test_app_creation_recovers_post_commit_host_failure(environment, app, monkey
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_app_creation_recovers_todo_commit_before_response(environment, app, monkeypatch, provider):
-    import loopx.chat_actions as actions
+    import loopx.chat.actions as actions
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 
     configure, _, _, project, runtime = environment
@@ -661,7 +661,7 @@ def test_app_creation_retries_storage_before_reporting_success(environment, app,
     assert code == 201, preview
     proposal_id = preview["proposal"]["proposal_id"]
     apply_path = f"/api/actions/{proposal_id}/apply"
-    with patch("loopx.chat_actions.add_goal_todo", wraps=add_goal_todo) as add:
+    with patch("loopx.chat.actions.add_goal_todo", wraps=add_goal_todo) as add:
         for _ in range(2):
             code, failure = request(apply_path, {})
             assert code == 424, failure
@@ -718,7 +718,7 @@ def test_canonical_creation_force_rebuild_is_rejected_without_changing_todos(env
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("collision", ["other_workspace", "same_workspace", "during_bootstrap"])
 def test_app_creation_cannot_adopt_a_competing_goal(environment, app, monkeypatch, provider, collision):
-    from loopx import chat_actions
+    from loopx.chat import actions as chat_actions
 
     configure, bootstrap, marker, project, _ = environment
     store, request, service = app
@@ -762,7 +762,7 @@ def test_app_creation_cannot_adopt_a_competing_goal(environment, app, monkeypatc
     else:
         create_competitor()
 
-    with patch("loopx.chat_actions.initialize_goal_storage_target", wraps=chat_actions.initialize_goal_storage_target) as initialize, patch("loopx.chat_actions.add_goal_todo", wraps=chat_actions.add_goal_todo) as add:
+    with patch("loopx.chat.actions.initialize_goal_storage_target", wraps=chat_actions.initialize_goal_storage_target) as initialize, patch("loopx.chat.actions.add_goal_todo", wraps=chat_actions.add_goal_todo) as add:
         code, rejected = request(f"/api/actions/{proposal_id}/apply", {})
         assert code == 409, rejected
         assert rejected["proposal"]["gate"]["kind"] == "goal_id_conflict"

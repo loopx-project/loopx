@@ -39,7 +39,7 @@ def test_original_owner_can_confirm_todo_once_without_creating_a_goal_or_executi
     assert "Add reader comments later" not in _todos(project)
     assert any(profile == "steward-app" and f"/confirm {preview['proposal_id']}" in text
                for profile, text in provider.writes)
-    from loopx.chat_actions import ProtectedActionGate
+    from loopx.chat.actions import ProtectedActionGate
     with pytest.raises(ProtectedActionGate):
         transport.core.actions.apply(preview["proposal_id"])
     sessions_before = len(store.list_sessions())

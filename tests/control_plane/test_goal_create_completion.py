@@ -188,7 +188,8 @@ def test_managed_creation_retains_requirements_before_one_host_dispatch(environm
     from loopx.chat_store import ChatSessionStore
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
     from loopx.control_plane.goals import acceptance
-    from loopx import chat_actions, status as status_owner
+    from loopx import status as status_owner
+    from loopx.chat import actions as chat_actions
 
     configure, _, _, project, runtime = environment
     _, request, service = app

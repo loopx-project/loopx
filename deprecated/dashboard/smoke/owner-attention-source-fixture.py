@@ -34,7 +34,7 @@ def main():
     from loopx.extensions.lark.cli_resolution import LarkCliResolution
     from loopx.presentation.codex_accounts_api import CodexAccountService
     from loopx.chat_action_store import ChatActionStore
-    from loopx.chat_actions import ChatActionService
+    from loopx.chat.actions import ChatActionService
     import loopx.chat.manager_context as manager
     collect_manager_turn_context = manager.collect_manager_turn_context
 

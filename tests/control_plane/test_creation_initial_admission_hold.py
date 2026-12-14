@@ -13,7 +13,7 @@ from loopx.configure_goal import configure_goal
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("requested", [True, False])
 def test_confirmed_creation_retries_original_work_after_initial_quota_hold(environment, cart_host, monkeypatch, provider, requested):
-    import loopx.chat_actions as creation_owner
+    import loopx.chat.actions as creation_owner
     environment[0](provider)
     actions, request, controller, capture, _, _ = cart_host
     configure = creation_owner.configure_goal

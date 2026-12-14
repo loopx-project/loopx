@@ -11,7 +11,7 @@ from test_todo_decision_scope_lifecycle import (
     AGENT_ID, GOAL_ID, PUBLISH_SCOPE, _add_target_and_gate, _write_fixture,
 )
 from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService, ProtectedActionGate
+from loopx.chat.actions import ChatActionService, ProtectedActionGate
 from loopx.control_plane.coordination.coordination_state_contract import (
     TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION,
     TODO_DOMAIN_RECORD_FIELDS,

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ...chat_action_store import ChatActionStore
-from ...chat_actions import ChatActionService
+from ...chat.actions import ChatActionService
 from ..collaboration.goal_instance_scope import collaboration_goal_scope
 from ..collaboration.operation_delivery_journal import OperationDeliveryJournalRouteConflict
 from ..collaboration.operation_handoff import (

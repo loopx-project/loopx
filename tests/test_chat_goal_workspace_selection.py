@@ -6,7 +6,7 @@ import json
 import pytest
 
 from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService, ProtectedActionGate
+from loopx.chat.actions import ChatActionService, ProtectedActionGate
 
 
 @pytest.fixture
@@ -164,7 +164,7 @@ def test_same_named_goal_directories_review_apart(tmp_path):
 
 
 def test_labels_add_parents_only_until_directories_differ(tmp_path):
-    from loopx.chat_actions import goal_workspace_labels
+    from loopx.chat.actions import goal_workspace_labels
 
     a, b, c = tmp_path / "a" / "x" / "app", tmp_path / "b" / "x" / "app", tmp_path / "solo"
     labels = goal_workspace_labels([a, b, c, a])
@@ -183,7 +183,7 @@ def test_project_list_survives_unreadable_goal_registry_while_creation_refuses(t
     from pathlib import Path
 
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
-    from loopx.chat_actions import goal_workspace_ref
+    from loopx.chat.actions import goal_workspace_ref
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
     from loopx.chat_store import ChatSessionStore
 
@@ -280,7 +280,7 @@ def test_first_creation_persists_under_the_serving_chat_runtime_root(tmp_path, m
 
     from loopx import paths
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
-    from loopx.chat_actions import goal_workspace_ref
+    from loopx.chat.actions import goal_workspace_ref
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
     from loopx.chat_store import ChatSessionStore
 
@@ -372,7 +372,7 @@ def test_first_goal_preview_refuses_an_unavailable_agent_as_a_typed_gate(tmp_pat
     from pathlib import Path
 
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
-    from loopx.chat_actions import goal_workspace_ref
+    from loopx.chat.actions import goal_workspace_ref
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
     from loopx.chat_store import ChatSessionStore
 
@@ -487,7 +487,7 @@ def test_available_first_agent_retains_its_real_eligibility_refusal(tmp_path, re
     import sys
     import threading
 
-    from loopx.chat_actions import goal_workspace_ref
+    from loopx.chat.actions import goal_workspace_ref
     from loopx.chat.endpoints import AgentEndpointRegistry
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
@@ -567,7 +567,7 @@ def test_goal_create_without_a_session_returns_the_managed_agent_address(tmp_pat
 
     from loopx import paths
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
-    from loopx.chat_actions import goal_workspace_ref
+    from loopx.chat.actions import goal_workspace_ref
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
     from loopx.chat_store import ChatSessionStore
 
@@ -754,7 +754,7 @@ def test_goal_create_preview_keeps_reselection_gate_when_workspace_vanishes_mid_
     from pathlib import Path
 
     from loopx import paths
-    from loopx.chat_actions import goal_workspace_ref
+    from loopx.chat.actions import goal_workspace_ref
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
     from loopx.chat_store import ChatSessionStore
 

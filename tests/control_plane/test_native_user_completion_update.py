@@ -218,7 +218,7 @@ def test_packaged_chat_reports_concurrent_completion_without_failing_original(
     from http.client import HTTPConnection
     from threading import Thread
     from loopx.chat_action_store import ChatActionStore
-    from loopx.chat_actions import ChatActionService
+    from loopx.chat.actions import ChatActionService
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 
     registry, _state, todo_id = fixture(tmp_path, provider, validation=blocking_validator(tmp_path))
@@ -343,7 +343,7 @@ def test_reviewed_chat_completion_recovers_projection(
     failure_boundary: str, host_fallback: bool,
 ) -> None:
     from loopx.chat_action_store import ChatActionStore
-    from loopx.chat_actions import ChatActionService
+    from loopx.chat.actions import ChatActionService
     from loopx.control_plane.todos import provider_projection
 
     registry, state, todo_id = fixture(tmp_path, provider)
@@ -387,7 +387,7 @@ def test_reviewed_chat_completion_recovers_projection(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_chat_user_validation_failure_never_creates_success_receipt(tmp_path: Path, provider: str) -> None:
     from loopx.chat_action_store import ChatActionStore
-    from loopx.chat_actions import ChatActionService
+    from loopx.chat.actions import ChatActionService
 
     registry, _state, todo_id = fixture(tmp_path, provider, validation=validation_command("raise SystemExit(1)"))
     service = ChatActionService(store=ChatActionStore(tmp_path / "actions"), registry_path=registry)
@@ -410,7 +410,7 @@ def test_packaged_chat_http_user_completion(
     from http.client import HTTPConnection
     from threading import Thread
     from loopx.chat_action_store import ChatActionStore
-    from loopx.chat_actions import ChatActionService
+    from loopx.chat.actions import ChatActionService
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 
     from loopx.control_plane.todos.active_state_todo_parser import parse_todo_source

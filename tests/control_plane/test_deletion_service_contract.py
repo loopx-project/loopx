@@ -10,7 +10,7 @@ import pytest
 
 from loopx.chat import goal_lifecycle_actions
 from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.chat.actions import ChatActionService
 from loopx.control_plane.goals import deletion_basis, deletion_recovery, deletion_service
 from loopx.control_plane.goals.activation import build_goal_activation
 from loopx.control_plane.goals.activation_service import (

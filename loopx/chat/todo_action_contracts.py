@@ -223,7 +223,7 @@ def raise_protected_action_gate(
     cause: Exception | None = None,
 ) -> NoReturn:
     """Raise ProtectedActionGate via lazy import to avoid module cycles."""
-    from ..chat_actions import ProtectedActionGate
+    from .actions import ProtectedActionGate
 
     error = ProtectedActionGate(action_kind, gate=gate)
     if cause is not None:

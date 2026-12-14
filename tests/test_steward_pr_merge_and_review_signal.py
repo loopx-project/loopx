@@ -729,7 +729,7 @@ def test_steward_protected_merge_confirm_and_private_chat_report(
             return subprocess.CompletedProcess(cmd, 0, stdout="merged\n", stderr="")
         raise AssertionError(cmd)
 
-    monkeypatch.setattr("loopx.chat_actions.subprocess.run", fake_gh)
+    monkeypatch.setattr("loopx.chat.actions.subprocess.run", fake_gh)
 
     def response_from_prompt(_adapter, message, *_args, **_kwargs):
         prompt = _turn_prompt(message, runtime_profile="trusted_owner")
@@ -858,7 +858,7 @@ def test_steward_protected_merge_head_drift_and_crash_recovery(steward, tmp_path
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         raise AssertionError(cmd)
 
-    monkeypatch.setattr("loopx.chat_actions.subprocess.run", fake_gh)
+    monkeypatch.setattr("loopx.chat.actions.subprocess.run", fake_gh)
 
     response = {
         "schema_version": "loopx_chat_agent_response_v0",

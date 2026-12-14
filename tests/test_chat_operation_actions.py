@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from loopx.chat_action_store import ActionConflictError, ChatActionStore
-from loopx.chat_actions import ChatActionService, ProtectedActionGate
+from loopx.chat.actions import ChatActionService, ProtectedActionGate
 from loopx.control_plane.collaboration.operation_handoff import agent_operation_action
 from loopx.control_plane.collaboration.inbox import pending
 from loopx.control_plane.goals.activation import build_goal_activation

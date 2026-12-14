@@ -76,7 +76,7 @@ class ChatActionNormalizationMixin:
     def _resolve_configured_workspace_subpath(
         self, parameters: Mapping[str, object], workspace_ref: str
     ) -> tuple[Path, dict[str, object]] | None:
-        from ..chat_actions import ProtectedActionGate, goal_workspace_ref
+        from .actions import ProtectedActionGate, goal_workspace_ref
 
         if parameters.get("open_session") is not False:
             return None
@@ -126,9 +126,9 @@ class ChatActionNormalizationMixin:
     def _normalize(
         self, action_kind: str, parameters: Mapping[str, Any]
     ) -> dict[str, Any]:
-        # Imported lazily to retain the compatibility helpers in chat_actions
+        # Imported lazily to retain the compatibility helpers in chat.actions
         # without introducing a module initialization cycle.
-        from ..chat_actions import (
+        from .actions import (
             ProtectedActionGate,
             _digest,
             _normalize_cadence,
