@@ -2,6 +2,7 @@
 import type { Attention } from '@calli/extension-api';
 import type { AgentInfo, ExternalSession, Section, Thread } from './api';
 import { folderName } from './paths';
+import { goalDisplayTitle } from './loopx/goal-summary';
 import { goalOf } from './loopx/launch';
 import type { AgentMarkInfo } from './thread-cache';
 import { t } from './i18n';
@@ -202,6 +203,7 @@ interface LoopGoalGroup {
   goalId: string;
   hostId: string | null;
   title: string;
+  editableTitle: string;
   available: boolean;
   items: HostedLoop[];
 }
@@ -221,9 +223,10 @@ export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly {
     const name = !missing && directory.get(goalId);
     let group = groups.get(key);
     if (!group) {
+      const editableTitle = goalDisplayTitle(name || binding?.goalTitle?.trim() || info?.goalTitle?.trim() || goalId);
       group = {
         key, goalId, hostId, available: Boolean(name),
-        title: name || binding?.goalTitle?.trim() || info?.goalTitle?.trim() || goalId, items: [],
+        title: editableTitle, editableTitle, items: [],
       };
       groups.set(key, group);
     }
