@@ -286,12 +286,36 @@ def test_synthetic_contract_item_omits_goal_id_and_quota_commands(tmp_path: Path
     assert any("diagnose" in tokens for tokens in parsed)
     assert any("status" in tokens for tokens in parsed)
 
-    # If a registered goal were literally named loopx-contract, do not strip its goal_id.
-    registered_status = {
-        "ok": False,
-        "run_history": {"goals": [{"id": "loopx-contract", "registry_member": True}]},
+    assert diagnose._is_synthetic_contract_item(item) is True
+    assert packet["source"] == "contract"
+
+    # A real registered goal literally named loopx-contract has a non-contract source
+    # and must keep its goal-scoped drill-down commands.
+    real_goal_item = {
+        "goal_id": "loopx-contract",
+        "source": "run_history",
+        "status": "active_state_agent_todo",
+        "waiting_on": "codex",
+        "severity": "action",
+        "recommended_action": "deliver next slice",
     }
-    assert diagnose._is_synthetic_contract_item(registered_status, item) is False
+    assert diagnose._is_synthetic_contract_item(real_goal_item) is False
+    real_packet = diagnose._build_goal_packet(
+        status_payload={
+            "ok": True,
+            "run_history": {"goals": [{"id": "loopx-contract", "registry_member": True}]},
+        },
+        item=real_goal_item,
+        quota={"ok": True, "goal_id": "loopx-contract", "should_run": True},
+        registry_path=registry,
+        limit=5,
+        agent_id=None,
+    )
+    assert real_packet["source"] == "run_history"
+    real_commands = real_packet["agent_commands"]
+    assert isinstance(real_commands, list)
+    assert len(real_commands) == 4
+    assert all("--goal-id loopx-contract" in cmd for cmd in real_commands)
 
 
 def _write_goal_state(project: Path, goal_id: str, body: str) -> str:
@@ -436,3 +460,150 @@ def test_diagnose_cli_isolates_scoped_contract_failure_and_fixes_contract_comman
         )
         scoped_payload = json.loads(capsys.readouterr().out)
         assert scoped_payload["selected"]["machine_signal"] == expected_signal
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_diagnose_cli_preserves_contract_alert_when_registered_goal_shares_id(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    provider: str,
+) -> None:
+    project = tmp_path / f"project-collision-{provider}"
+    runtime = tmp_path / f"runtime-collision-{provider}"
+    project.mkdir(parents=True)
+    (project / "README.md").write_text("# Fixture\n", encoding="utf-8")
+
+    unmigrated_rel = _write_goal_state(
+        project,
+        "legacy-unmigrated-goal",
+        "---\nstatus: active\nupdated_at: 2026-01-01T00:00:00+00:00\n---\n\n"
+        "# Legacy\n\n## Agent Todo\n\n- [ ] [P1] Pending legacy task.\n",
+    )
+    gate_rel = _write_goal_state(
+        project,
+        "healthy-gate-goal",
+        "---\nstatus: active\nupdated_at: 2026-01-01T00:00:00+00:00\n---\n\n"
+        "# Gate\n\n## User Todo\n\n"
+        "- [ ] [P0] Confirm rollout gate.\n"
+        "  <!-- loopx:todo todo_id=todo_gate_coll status=open task_class=user_gate "
+        "action_kind=owner_decision priority=P0 -->\n",
+    )
+    colliding_rel = _write_goal_state(
+        project,
+        "loopx-contract",
+        "---\nstatus: active\nupdated_at: 2026-01-01T00:00:00+00:00\n---\n\n"
+        "# Work\n\n## Agent Todo\n\n"
+        "- [ ] [P1] Deliver bounded implementation slice.\n"
+        "  <!-- loopx:todo todo_id=todo_work_coll status=open task_class=advancement_task "
+        "priority=P1 -->\n",
+    )
+
+    registry = project / ".loopx" / "registry.json"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "common_runtime_root": str(runtime),
+                "goals": [
+                    {
+                        "id": "legacy-unmigrated-goal",
+                        "domain": "diagnose-fixture",
+                        "status": "active",
+                        "repo": str(project),
+                        "state_file": unmigrated_rel,
+                        "adapter": {"kind": "fixture_connected_delivery_v0", "status": "connected-delivery"},
+                        "quota": {"compute": 1.0, "window_hours": 24},
+                    },
+                    {
+                        "id": "healthy-gate-goal",
+                        "domain": "diagnose-fixture",
+                        "status": "active",
+                        "repo": str(project),
+                        "state_file": gate_rel,
+                        "adapter": {"kind": "fixture_connected_delivery_v0", "status": "connected-delivery"},
+                        "quota": {"compute": 1.0, "window_hours": 24},
+                    },
+                    {
+                        "id": "loopx-contract",
+                        "domain": "diagnose-fixture",
+                        "status": "active",
+                        "repo": str(project),
+                        "state_file": colliding_rel,
+                        "adapter": {"kind": "fixture_connected_delivery_v0", "status": "connected-delivery"},
+                        "quota": {"compute": 1.0, "window_hours": 24},
+                    },
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    import_fixture_authority(registry, "healthy-gate-goal", provider=provider)
+    import_fixture_authority(registry, "loopx-contract", provider=provider)
+    capsys.readouterr()
+
+    exit_code = main(
+        [
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime),
+            "--format",
+            "json",
+            "diagnose",
+            "--limit",
+            "10",
+        ]
+    )
+    assert exit_code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["selected_goal_id"] == "loopx-contract"
+
+    selected = payload["selected"]
+    assert selected["source"] == "contract"
+    assert selected["status"] == "contract_check_failed"
+    assert selected["machine_signal"] == "status_health_attention"
+    assert selected["quota_signals"]["should_run"] is False
+    assert selected["quota_signals"]["state"] == "blocked_health"
+    selected_commands = selected["agent_commands"]
+    assert len(selected_commands) == 2
+    assert all("--goal-id" not in cmd for cmd in selected_commands)
+    assert all("loopx-contract" not in cmd for cmd in selected_commands)
+
+    goals = payload["goals"]
+    assert goals[0]["goal_id"] == "loopx-contract"
+    assert goals[0]["source"] == "contract"
+    assert goals[0]["machine_signal"] == "status_health_attention"
+
+    colliding_goals = [
+        row for row in goals if row["goal_id"] == "loopx-contract" and row["source"] != "contract"
+    ]
+    assert len(colliding_goals) == 1
+    real_goal_packet = colliding_goals[0]
+    assert real_goal_packet["machine_signal"] == "agent_work_attention"
+    assert len(real_goal_packet["agent_commands"]) == 4
+    assert all("--goal-id loopx-contract" in cmd for cmd in real_goal_packet["agent_commands"])
+
+    scoped_exit = main(
+        [
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime),
+            "--format",
+            "json",
+            "diagnose",
+            "--goal-id",
+            "loopx-contract",
+        ]
+    )
+    assert scoped_exit == 0
+    scoped_payload = json.loads(capsys.readouterr().out)
+    scoped_selected = scoped_payload["selected"]
+    assert scoped_selected["goal_id"] == "loopx-contract"
+    assert scoped_selected["source"] != "contract"
+    assert scoped_selected["machine_signal"] == "agent_work_attention"
+    assert len(scoped_selected["agent_commands"]) == 4
+    assert all("--goal-id loopx-contract" in cmd for cmd in scoped_selected["agent_commands"])

@@ -75,6 +75,14 @@ def _select_attention_item(
 ) -> Mapping[str, object] | None:
     items = _attention_items(status_payload)
     if goal_id:
+        non_synthetic = [
+            item
+            for item in items
+            if str(item.get("goal_id") or "") == goal_id
+            and not _is_synthetic_contract_item(item)
+        ]
+        if non_synthetic:
+            return non_synthetic[-1]
         return next((item for item in items if str(item.get("goal_id") or "") == goal_id), None)
     return items[0] if items else None
 
@@ -115,16 +123,21 @@ def _registered_goal_ids(status_payload: Mapping[str, object]) -> set[str]:
 
 
 def _is_synthetic_contract_item(
-    status_payload: Mapping[str, object],
     item: Mapping[str, object] | None,
 ) -> bool:
     item_map = _as_mapping(item)
     goal_id = str(item_map.get("goal_id") or "").strip()
-    return (
-        item_map.get("source") == "contract"
-        and goal_id == SYNTHETIC_CONTRACT_GOAL_ID
-        and goal_id not in _registered_goal_ids(status_payload)
-    )
+    return item_map.get("source") == "contract" and goal_id == SYNTHETIC_CONTRACT_GOAL_ID
+
+
+def _attention_packet_key(
+    item: Mapping[str, object] | None,
+) -> tuple[bool, str] | None:
+    item_map = _as_mapping(item)
+    goal_id = str(item_map.get("goal_id") or "").strip()
+    if not goal_id:
+        return None
+    return (_is_synthetic_contract_item(item_map), goal_id)
 
 
 def _scoped_contract_failed_goal_ids(
@@ -222,7 +235,7 @@ def _machine_signal(
         if (
             failed_goals is None
             or not goal_id
-            or _is_synthetic_contract_item(status_payload, item)
+            or _is_synthetic_contract_item(item)
             or goal_id in failed_goals
         ):
             return "status_health_attention"
