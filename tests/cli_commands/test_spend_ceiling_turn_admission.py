@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -16,7 +17,11 @@ from loopx.cli_commands.spend_ceiling_turn import (
     settle_or_release_turn_spend,
 )
 from loopx.control_plane.effect_runtime import effect_runtime_result
-from loopx.cli_commands.host_bound_capability import argv_digest
+from loopx.cli_commands.host_bound_capability import (
+    HostBoundCapabilityUnavailable,
+    argv_digest,
+    resolve_host_launcher,
+)
 
 GOAL_ID = "turn-spend-goal"
 TURN_ID = "turn-fixture"
@@ -358,3 +363,48 @@ def test_state_refresh_turn_identity_settles_the_reservation(tmp_path: Path) -> 
     assert settlement is not None
     assert settlement["settled"] is True
     assert settlement["reservation"]["actual"] == 12
+
+
+def _executable(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_launcher_resolution_matches_the_host_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relative PATH entry names a directory under the project, not the CLI."""
+    project, caller = tmp_path / "project", tmp_path / "caller"
+    expected = _executable(project / "tools" / "host-launcher")
+    _executable(caller / "tools" / "host-launcher")
+    monkeypatch.chdir(caller)
+    monkeypatch.setenv("PATH", "tools")
+
+    assert resolve_host_launcher(["host-launcher"], project_root=project) == (
+        expected.resolve()
+    )
+
+
+def test_launcher_resolution_reads_an_empty_path_entry_as_the_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = _executable(tmp_path / "project" / "host-launcher")
+    monkeypatch.setenv("PATH", "")
+    assert resolve_host_launcher(
+        ["host-launcher"], project_root=tmp_path / "project",
+    ) == expected.resolve()
+    monkeypatch.setenv("PATH", os.pathsep.join(["", "/usr/bin", "/bin"]))
+    assert resolve_host_launcher(
+        ["host-launcher"], project_root=tmp_path / "project",
+    ) == expected.resolve()
+
+
+def test_launcher_resolution_refuses_an_unknown_bare_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing is assumed when no PATH entry resolves to a command file."""
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    with pytest.raises(HostBoundCapabilityUnavailable):
+        resolve_host_launcher(["host-launcher"], project_root=tmp_path)
