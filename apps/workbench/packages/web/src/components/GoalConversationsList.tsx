@@ -6,7 +6,7 @@ import type { AgentMarkInfo } from '../thread-cache';
 import { AgentMark, IconPlus } from './icons';
 
 export interface GoalConversationActions {
-  agents?: AgentMarkInfo[] | null;
+  agents?: readonly AgentMarkInfo[] | null;
   onSelectConversation?: (thread: Thread) => void;
   onNewConversation?: () => void;
 }

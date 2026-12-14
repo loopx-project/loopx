@@ -11,6 +11,7 @@
  */
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { GoalReaderMenu } from './GoalReaderMenu';
+import { GoalDispatchOverview } from './GoalDispatchedAgentsStrip';
 import { CoreSummary, GoalSurfaceOverview, type GoalSurfaceReader } from './GoalSurfaceOverview';
 import { GoalConversationsList } from './GoalConversationsList';
 import { GoalSource } from './GoalHome';
@@ -664,6 +665,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         refused={ready?.refused ?? null} writable={!!ready?.writable} busy={busy}
         onSaved={handleInspectorSaved} />
     </div>}
+    {overview && (isAgentSurface || failedLoad) && <GoalDispatchOverview {...overview} goalId={goalId} detail={ready?.detail} />}
     {monitoring && <div className="goal-home-monitoring" hidden={!more}>{content}</div>}
     {canExplore && exploring
       ? renderExploration(exploration, ready.unobserved ? { goal: ready.document.dataModel.goal } : ready.document.dataModel, ready.previous)

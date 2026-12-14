@@ -1060,3 +1060,63 @@ test('MainConversationDock leaves recovery diagnostics out of decisions while ke
 
   renderer.unmount();
 });
+
+test('dispatch dock separates host calls from Core, discloses gaps, and opens only resolved targets', async () => {
+  const { parseLoopxStatus } = await import('../src/loopx/status');
+  const { t } = await import('../src/i18n');
+  const goalId = 'dispatch';
+  const ts = '2026-05-01T10:00:00Z';
+  const thread = makeThread({ id: 'main', title: 'Review' });
+  const child = makeThread({ id: 'child', title: 'Local', agentSessionId: 'session-01' });
+  const jumps: string[] = [];
+  const props = {
+    api: {} as Api, token: undefined, thread, goalId, agents: makeAgents(), localThreads: [thread, child],
+    sharedState: { scopeKey: goalId, surface: null, tasks: [], approvalCards: [], approvalThreadIds: new Set<string>(),
+      classifiedTasks: [], reloadNow() {} },
+    onOpenThread: (id: string) => jumps.push(id), onOpenGoalSteward: (id: string) => jumps.push(id),
+    onOpenOverview: () => jumps.push('overview'), onChanged() {},
+  };
+  const threadEvents = [{ threadId: 'main', ts, turnId: 't', type: 'history.work', seq: 1, data: { subagents: [
+    { callId: 'one', status: 'completed', role: 'Audit', conversationId: 'session-01' },
+    { callId: 'two', status: 'in_progress', typeName: 'Search' },
+  ] } }];
+  const goal = parseLoopxStatus({ run_history: { goals: [{ id: goalId, host_thread_activity: {
+    schema_version: 'loopx_host_thread_activity_v0', observed_at: ts, completeness: 'partial',
+    threads: [{ agent_id: 'remote', host_surface: 'acp', state: 'turn_open' }],
+  } }] } }).goals[0];
+  const delegations = [{ goalId, requestId: 'r', agentId: 'writer', purpose: 'Check /home/example/project',
+    readStatus: 'supplied', decision: 'pending', returnStatus: null }];
+  let view!: ReactTestRenderer;
+  await act(async () => { view = create(createElement(MainConversationDock, props)); });
+  assert.equal(view.toJSON(), null);
+  const byId = (id: string) => view.root.findByProps({ 'data-testid': id });
+  const rows = () => view.root.findAllByProps({ 'data-testid': 'wb-sup-dispatched-row' });
+  const click = (id: string) => act(() => byId(id).props.onClick());
+  await act(async () => view.update(createElement(MainConversationDock, { ...props, goal, delegations, threadEvents })));
+  assert.equal(rows().length, 0);
+  click('wb-pill-dispatched');
+  assert.equal(byId('wb-sup-dispatched-card').findByProps({ role: 'status' }).children.join(''), t('loopx.dispatch.partial'));
+  assert.equal(rows().length, 4);
+  const sources = rows().map(row => row.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join('')).sort();
+  assert.deepEqual(sources, ['Core', 'Core', t('loopx.dispatch.host'), t('loopx.dispatch.host')].sort());
+  const row = (state: string) => rows().find(item => item.props['data-dispatch-state'] === state)!;
+  assert.equal(row('read').findAllByProps({ className: 'sidebar-ws-dot is-running is-live' }).length, 0);
+  assert.equal(rows().find(item => item.props['data-dispatch-source'] === 'host_subagent' &&
+    item.props['data-dispatch-state'] === 'running')!.findAllByType('button').length, 0);
+  assert.doesNotMatch(JSON.stringify(view.toJSON()), /\/home\//);
+  row('dispatched').findByType('button').props.onClick();
+  row('read').findByType('button').props.onClick();
+  rows().find(item => item.props['data-dispatch-source'] === 'core_turn')!.findByType('button').props.onClick();
+  assert.deepEqual(jumps, ['child', goalId, 'overview']);
+  await act(async () => view.update(createElement(MainConversationDock, { ...props, threadEvents, coreFailure: 'offline' })));
+  assert.equal(byId('wb-sup-dispatched-card').findByProps({ role: 'status' }).children.join(''), t('loopx.dispatch.unavailable'));
+  assert.equal(rows().length, 2);
+  click('wb-sup-close');
+  assert.equal(rows().length, 0);
+  await act(async () => view.update(createElement(MainConversationDock, { ...props, delegations })));
+  assert.equal(byId('wb-pill-dispatched').findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 0);
+  await act(async () => view.update(createElement(MainConversationDock, { ...props,
+    threadEvents: [...threadEvents, { ...threadEvents[0], seq: 2, type: 'turn.done' }] })));
+  assert.equal(view.toJSON(), null);
+  view.unmount();
+});

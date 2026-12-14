@@ -1,3 +1,4 @@
+import { GoalDispatchOverview, type GoalDispatchProps } from './GoalDispatchedAgentsStrip';
 import { TurnFeedback, TurnPermission, type GoalTurns } from './GoalInlineTurns';
 import { Fragment, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Api, Thread } from '../api';
@@ -103,6 +104,7 @@ export function mergeOverviewLiveTreeSnapshot(
 
 function GoalOverviewRead({
   children,
+  dispatch,
   token,
   goalId,
   refreshKey,
@@ -119,6 +121,7 @@ function GoalOverviewRead({
   onRefresh,
 }: {
   children?: ReactNode;
+  dispatch: GoalDispatchProps & { threads: readonly Thread[] };
   token?: string;
   goalId: string;
   refreshKey: number;
@@ -177,7 +180,8 @@ function GoalOverviewRead({
   const home = (detail || goal?.goalId === goalId) && <GoalHome token={token} goalId={goalId} detail={detail} refreshKey={refreshKey}
     goal={goal?.goalId === goalId ? goal : undefined} tree={overviewTree} failed={!!error}
     choice={choice} draftEdits={draftEdits} onChoose={onChoose} onOpen={onOpen} onDraft={onDraft} />;
-  if (!detail) return <div className="goal-detail-overview">{home}{children}
+  const agentsStrip = <GoalDispatchOverview {...dispatch} goalId={goalId} goal={goal} detail={detail} />;
+  if (!detail) return <div className="goal-detail-overview">{home}{agentsStrip}{children}
     {error ? <div className="goal-failure goal-home-failure" role="alert">
       <IconAlertTriangle size={19} />
       <div><strong>{t('loopx.home.readFailed')}</strong><p>{error}</p></div>
@@ -281,6 +285,7 @@ function GoalOverviewRead({
   const statusText = !compactOverview?.hideStatus ? statusWord(detail.status ?? goal?.status ?? 'unknown') : null;
   return <div className="goal-detail-overview">
     {home}
+    {agentsStrip}
     {overviewTree && (
       <AcceptanceTreeAdaptiveCard
         tree={overviewTree}
@@ -334,7 +339,7 @@ function GoalOverviewRead({
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & {
+export function GoalDetails({ delegations, threadEvents, onOpenThread, onOpenSteward, headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
@@ -346,7 +351,7 @@ export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenC
   machineAvailable?: boolean;
   token?: string; goalId: string; goal?: LoopxGoal; threads: Thread[]; refreshKey?: number;
   attention?: LoopxAttention;
-  onBrowseFiles: (threadId: string) => void; onOpenConversation?: () => void;
+  onBrowseFiles: (threadId: string) => void;
   directReader?: boolean;
   /** The section a link named, open from the start. */
   section?: GoalSection | null;
@@ -407,6 +412,7 @@ export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenC
   // A poll recreates objects even if nothing changed. Refresh mounted readers only when
   // this Goal's intent, work or acceptance changed, or an explicit refresh was requested.
   const signature = JSON.stringify([hostId, goalId, goal?.title, goal?.objective, goal?.updatedAt,
+    goal?.hostTurns?.threads, goal?.hostTurns?.complete, goal?.subagentActivity, goal?.hostWorkerObservations,
     goal?.status, goal?.activationState, goal?.lifecyclePhase, goal?.acceptance?.contract?.acceptanceTree?.revision,
     attention?.goalId === goalId ? attention : null, refreshKey, localRefresh]);
   const [snapshot, setSnapshot] = useState({ signature, version: 0 });
@@ -493,14 +499,21 @@ export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenC
     }
   };
 
-  const openFromHome = (id: HomeDestination, target?: HomeTarget) => {
+  const openFromHome = (id: HomeDestination | 'conversations', target?: HomeTarget) => {
     setSectionOpens(prev => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
     selectDirectSection(id, target);
+  };
+  const dispatch = {
+    agents, delegations, threadEvents, onOpenThread, onOpenSteward, onOpenConversation: bound ? onOpenConversation : undefined,
+    threads: threads.filter(th => (th.loopx?.goalId ?? th.loopxInfo?.goalId) === goalId),
+    onOpenExternalRuns: hasRegisteredExternalThreads(goal?.registeredAgents, goal?.hostTurns)
+      ? () => openFromHome('conversations') : undefined,
   };
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
     { id: 'overview', label: t(surfaceApi && directReader ? 'loopx.goalsPage.openDetail' : 'loopx.tabOverview'), open: section === 'overview', body: (
       <GoalOverviewRead
+        dispatch={dispatch}
         key={JSON.stringify([hostId, goalId])}
         refreshKey={snapshot.version}
         token={token}
@@ -626,7 +639,7 @@ export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenC
         onRenameGoal={rename}
         onNewConversation={onNewConversation}
         reader={(directReader || compactOverview) && goal?.goalId === goalId
-          ? { ...chats, goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl, onOpen: openFromHome } : undefined}
+          ? { ...chats, ...dispatch, goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl, onOpen: openFromHome } : undefined}
         tools={<>{surfaceSwitch}{permission}</>}
         feedback={feedback}
         onClassic={() => switchSurface(false)}

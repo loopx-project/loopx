@@ -422,13 +422,36 @@ test('three-tab segment (Chat / loop / Steward) stays mutually exclusive, scopes
     assert.deepEqual(visibleIds().sort(), ['alpha-loop', 'beta-loop']);
     assert.equal(stewardLeaves, 0);
 
+    // The Goal header stays a single line, even when its live member rows are collapsed.
+    const selected: string[] = [];
+    const coreDirectory = { pending: false, failure: null, retry() {}, open(id: string) { selected.push(id); },
+      goals: [{ goalId: 'g-beta-loop', title: 'Beta', activationState: 'active', hostTurns: {
+        observedAt: '2026-05-01T10:00:00Z', complete: true, threads: [
+          { agent: 'reviewer', host: 'acp', state: 'turn_open' as const, lastEventAt: null },
+        ],
+      } }],
+    };
+    await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, coreDirectory })));
+    const dispatchRow = renderer.root.findByProps({ 'data-testid': 'sidebar-dispatched-row' });
+    assert.equal(dispatchRow.props['data-dispatch-source'], 'core_turn');
+    dispatchRow.props.onClick();
+    assert.deepEqual(selected, ['g-beta-loop']);
     // Collapse one Goal without hiding other Goals.
     const beta = renderer.root.findByProps({ 'data-loop-goal': 'g-beta-loop' });
     const toggle = beta.findByProps({ className: 'loop-goal-toggle' });
     await act(async () => { toggle.props.onClick(); });
     assert.deepEqual(visibleIds(), ['alpha-loop']);
     assert.equal(toggle.props['aria-expanded'], false);
+    assert.equal(beta.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
+    const heading = beta.findByProps({ className: 'loop-goal-title' });
+    assert.equal(heading.findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 1);
+    assert.equal(heading.findAllByType('br').length, 0);
     await act(async () => { toggle.props.onClick(); });
+    await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, coreDirectory: {
+      ...coreDirectory, goals: [{ ...coreDirectory.goals[0], hostTurns: null }],
+    } })));
+    assert.equal(beta.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
+    assert.equal(heading.findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 0);
     assert.deepEqual(visibleIds().sort(), ['alpha-loop', 'beta-loop']);
 
     // Enter Steward tab: only Steward is active, waiting dot visible.
