@@ -69,6 +69,10 @@ def _resume(server: ChatHTTPServer, sid: str) -> None:
     # queued_turns excludes the active reservation. A worker can disappear
     # after claiming the head but before starting its adapter.
     active = session.get("active_turn_id")
+    if active:
+        # The existing execution lock decides whether a running Turn lost
+        # its owner. Reconcile the original result without resubmitting it.
+        server.runtime_controller.recover_exited_turn(sid, str(active))
     claim = server.chat_store.load_turn(sid, str(active)) if active else None
     if (claim and queued_turn_unstarted(claim)) or server.chat_store.queued_turns(sid):
         context = session_context(server.runtime_controller, session,

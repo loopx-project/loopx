@@ -150,9 +150,14 @@ else:
                                                message="reserved", origin="web")
             assert store.claim_next_queued_turn(reserved)["turn_id"] == head["turn_id"]
             assert not store.queued_turns(reserved)
+            victim = create()
+            lost = submit(victim, "wait for interrupt")
+            until(lambda: store.load_turn(victim, lost).get("upstream_turn_id"))
             (tmp_path / "drop-worker").touch()
             completed(c, queued["turn_id"])
             completed(reserved, head["turn_id"])
+            until(lambda: store.load_session(victim)["active_turn_id"] is None)
+            assert store.load_turn(victim, lost)["status"] == "failed"
         assert store.load_turn(a, later)["status"] == "queued"
         request(f"sessions/{other}/turns/{stop}/interrupt", {})
         assert store.load_turn(other, stop)["status"] == "interrupted"
@@ -163,7 +168,7 @@ else:
             calls = root / name / "calls"
             return sum(json.loads(line).get("method") == "turn/start"
                        for line in calls.read_text().splitlines()) if calls.exists() else 0
-        assert (count("first"), count("second")) == ((4, 0) if late_failure else (2, 4))
+        assert (count("first"), count("second")) == ((4, 0) if late_failure else (2, 5))
         assert len([m for m in store.messages(a) if m["role"] == "agent"]) == 2
         assert json.loads((chat_rollout.directory(binding) / "active.json").read_text()) == selected
     finally:
