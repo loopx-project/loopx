@@ -27,6 +27,7 @@ from .chat_action_store import (
     is_todo_create_recovery,
 )
 from .chat.goal_lifecycle_actions import ChatGoalLifecycleActionMixin
+from .chat.goal_title_actions import ChatGoalTitleActionMixin
 from .chat.monitor_actions import ChatMonitorActionMixin
 from .chat.proposal_freshness import (
     capture_monitor_config_digest,
@@ -238,6 +239,7 @@ class ChatActionService(
     GoalAcceptanceActionMixin,
     ChatActionNormalizationMixin,
     ChatGoalLifecycleActionMixin,
+    ChatGoalTitleActionMixin,
     ChatMonitorActionMixin,
     ChatTodoActionMixin,
     ChatTodoCreationMixin,
@@ -1288,6 +1290,13 @@ class ChatActionService(
             )
             evidence = ["The recoverable Goal and Agent Chat Session is available."]
             permission = "scoped_correction"
+        elif action_kind == "goal.update" and set(normalized) == {"goal_id", "title"}:
+            if context.get("kind") != "goal" or context.get("goal_id") != normalized["goal_id"]:
+                raise ValueError("rename context must match its Goal")
+            canonical_update_basis = self._goal_title_preview(normalized)
+            fingerprint = _digest(canonical_update_basis)
+            evidence = ["The current and proposed titles were validated against the authoritative Goal registry."]
+            permission = "durable_write"
         elif action_kind == "goal.lifecycle":
             lifecycle_preview = self._goal_lifecycle_preview(normalized)
             fingerprint = str(lifecycle_preview["state_fingerprint"])
@@ -1634,6 +1643,8 @@ class ChatActionService(
         if action_kind == "goal.update":
             if "reason" in parameters:
                 return self._apply_objective_revision(proposal_id)
+            if set(parameters) == {"goal_id", "title"} and proposal.get("canonical_update_basis"):
+                return self._apply_goal_title(proposal_id, proposal, parameters)
             raise ProtectedActionGate(
                 action_kind,
                 gate={
