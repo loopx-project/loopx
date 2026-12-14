@@ -807,6 +807,31 @@ def test_managed_network_refuses_host_change_after_preparation(original_check, m
     assert captured[1]["params"]["sandboxPolicy"] == _native_task_policy(original_check)
 
 
+def test_managed_network_unavailable_host_config_preserves_offline_tasks(original_check, monkeypatch):
+    from loopx.capabilities.native_chat import codex_adapter
+
+    session, adapter = original_check.native, original_check.adapter
+    monkeypatch.setattr(codex_adapter, "host_network_sandbox_disabled", lambda: False)
+    captured = _capture_native_dispatch(original_check, monkeypatch)
+    request = session._request
+
+    def legacy_request(method, *args, **kwargs):
+        if method == "config/read":
+            raise codex_adapter.CodexChatAgentError("unsupported host request", gate=None)
+        return request(method, *args, **kwargs)
+
+    monkeypatch.setattr(session, "_request", legacy_request)
+    assert adapter.native_task_network_disabled()
+    session._launch_guard = nullcontext
+    adapter.start_native_task_turn("Run offline.", None, _native_task_policy(original_check))
+    assert captured[-1]["params"]["sandboxPolicy"]["networkAccess"] is False
+    session._launch_guard = codex_adapter.CodexNetworkTaskGuard(nullcontext, session)
+    with pytest.raises(ValueError, match="network permission changed"):
+        adapter.start_native_task_turn("Network unavailable.", None, {**_native_task_policy(original_check),
+                                                                      "networkAccess": True})
+    assert len(captured) == 1
+
+
 def test_managed_network_rechecks_host_restrictions_and_never_leaks_into_chat(original_check, monkeypatch):
     from loopx.capabilities.native_chat.codex_adapter import CodexNetworkTaskGuard
     from loopx.capabilities.native_chat import codex_adapter
@@ -824,6 +849,15 @@ def test_managed_network_rechecks_host_restrictions_and_never_leaks_into_chat(or
     host["config"]["sandbox_workspace_write"] = {"network_access": False, "exclude_slash_tmp": True}
     host["origins"] = {"sandbox_workspace_write.exclude_slash_tmp": {}}
     assert not adapter.native_task_network_disabled()
+    for field in ("network_access", "network_access.policy", "future_flag", "", "writable_roots"):
+        host["origins"] = {f"sandbox_workspace_write.{field}": {}}
+        assert adapter.native_task_network_disabled()
+    host["config"]["sandbox_workspace_write"]["writable_roots"] = [str(original_check.project)]
+    host["origins"] = {"sandbox_workspace_write.writable_roots.0": {}}
+    assert not adapter.native_task_network_disabled()
+    host["origins"]["sandbox_workspace_write.writable_roots.1"] = {}
+    assert adapter.native_task_network_disabled()
+    host["origins"] = {"sandbox_workspace_write.exclude_slash_tmp": {}}
     host["origins"]["sandbox_workspace_write.network_access"] = {}
     assert adapter.native_task_network_disabled()
     host.clear()
@@ -835,11 +869,15 @@ def test_managed_network_rechecks_host_restrictions_and_never_leaks_into_chat(or
     adapter.start_native_task_turn("Check the project.", None, policy)
     assert captured[-1]["params"]["sandboxPolicy"] == policy
     assert captured[-1]["params"]["runtimeWorkspaceRoots"] == policy["writableRoots"]
-    for changed in ({"networkAccess": 1}, {"writableRoots": ["/"]}, {"excludeSlashTmp": False}):
+    for changed in ({"networkAccess": 1}, {"writableRoots": ["/"]}, {"excludeSlashTmp": False},
+                    {"excludeTmpdirEnvVar": 1}, {"excludeSlashTmp": 1}):
         with pytest.raises(ValueError, match="current host launch guard"):
             adapter.start_native_task_turn("Invalid policy.", None, {**policy, **changed})
     with pytest.raises(ValueError, match="ordinary Chat Turn"):
         session.send("Ordinary request.", sandbox_policy=policy)
+    with pytest.raises(ValueError, match="ordinary Chat Turn"):
+        session.send("Malformed request.", sandbox_policy={"type": "readOnly", "networkAccess": 0})
+
     @contextmanager
     def revoke_at_write():
         nonlocal offline
