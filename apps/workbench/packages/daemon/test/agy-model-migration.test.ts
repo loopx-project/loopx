@@ -60,3 +60,24 @@ test('grouped catalogs preserve legacy thread, archive and per-account preferenc
     assert.deepEqual(await manager.draftModelPreferences(), preferences);
   } finally { off(); await manager.shutdown(); store.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test('confirmation refreshes the native catalog even while the preview selection is cached', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-confirm-'));
+  const file = join(root, 'models.json');
+  const offer = (...ids: string[]) => writeFileSync(file, JSON.stringify({
+    models: ids.map(id => ({ id, label: id })),
+  }));
+  const adapter = new AgyAdapter([process.execPath, fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url))],
+    { FAKE_AGY_MODELS_FILE: file });
+  const store = new Store(join(root, 'data'));
+  const manager = new ThreadManager(store, new Map([['agy', adapter]]), [root], new AttachmentStore(root));
+  try {
+    offer('fast-low', 'fast-high');
+    const choice = { model: 'fast', effort: 'high' };
+    await manager.validateThreadModel('agy', choice);
+    offer('other-medium', 'other-high');
+    await assert.rejects(manager.validateThreadModel('agy', choice, true), /unknown model/);
+    offer('fast-low', 'fast-medium');
+    await assert.rejects(manager.validateThreadModel('agy', choice, true), /unsupported effort/);
+  } finally { await manager.shutdown(); store.close(); rmSync(root, { recursive: true, force: true }); }
+});

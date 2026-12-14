@@ -4,7 +4,6 @@ import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { realPath } from '../../workdirs.js';
-import { promisify } from 'node:util';
 import { compactGoalText } from './goal-title.js';
 import { coreUrl } from './proxy.js';
 import type { LoopxCli } from './status.js';
@@ -58,20 +57,80 @@ export async function grantedWorkspaces(core?: URL): Promise<{ ref: string; titl
   return res.projects.flatMap((p) => p.goal_workspace_ref ? [{ ref: p.goal_workspace_ref, title: p.title }] : []);
 }
 
+const CONTRACT_ERROR_DIAGNOSTIC_SCHEMA = 'loopx_contract_error_diagnostic_v0';
+
+interface RegistryGoalRow {
+  id?: string;
+  repo?: string;
+  status?: string;
+}
+
+/**
+ * Extract Goals verified by Core's registry inspection while staying fail-closed on
+ * load/envelope/digest errors, global diagnostics, or untyped failures. Only Goals
+ * unaffected by typed goal-scoped diagnostics survive when `ok` is false.
+ */
+function verifiedRegisteredGoals(result: unknown): RegistryGoalRow[] {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return [];
+  const payload = result as Record<string, unknown>;
+  if (payload.error || !Array.isArray(payload.goals)) return [];
+  const goals = payload.goals.filter((g): g is RegistryGoalRow => !!g && typeof g === 'object' && !Array.isArray(g));
+  if (payload.ok === true) return goals;
+  if (payload.ok !== false) return [];
+
+  const diagnostics = payload.problem_diagnostics;
+  if (!Array.isArray(diagnostics) || diagnostics.length === 0) return [];
+  if (!Array.isArray(payload.problems) || payload.problems.length !== diagnostics.length) return [];
+
+  const affected = new Set<string>();
+  for (const item of diagnostics) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+    const diag = item as Record<string, unknown>;
+    if (diag.schema_version !== CONTRACT_ERROR_DIAGNOSTIC_SCHEMA) return [];
+    if (diag.scope === 'goal') {
+      const id = typeof diag.goal_id === 'string' ? diag.goal_id.trim() : '';
+      if (!id) return [];
+      affected.add(id);
+    } else if (diag.scope === 'goals') {
+      if (!Array.isArray(diag.goal_ids) || diag.goal_ids.length === 0) return [];
+      for (const raw of diag.goal_ids) {
+        const id = typeof raw === 'string' ? raw.trim() : '';
+        if (!id) return [];
+        affected.add(id);
+      }
+    } else {
+      return [];
+    }
+  }
+  return goals.filter((g) => typeof g.id === 'string' && g.id.trim().length > 0 && !affected.has(g.id.trim()));
+}
+
 /** Core's registry command owns decoding and validation, including strict envelopes and their digest. */
-async function registeredGoals(cli: LoopxCli): Promise<{ id?: string; repo?: string; status?: string }[]> {
+async function registeredGoals(cli: LoopxCli): Promise<RegistryGoalRow[]> {
   if (!cli.registry) return [];
   const [exe, ...prefix] = cli.command;
-  const { stdout } = await promisify(execFile)(exe, [...prefix, '--registry', cli.registry, '--format', 'json', 'registry'], {
-    cwd: cli.cwd, timeout: 20000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LOOPX_USAGE_PING: '0' },
+  const { stdout, code } = await new Promise<{ stdout: string; code: number }>((resolve, reject) => {
+    execFile(exe, [...prefix, '--registry', cli.registry!, '--format', 'json', 'registry'], {
+      cwd: cli.cwd, timeout: 20000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LOOPX_USAGE_PING: '0' },
+    }, (error, stdout) => {
+      if (!error) return resolve({ stdout, code: 0 });
+      if (typeof error.code === 'number' && !error.killed && !error.signal) {
+        return resolve({ stdout, code: error.code });
+      }
+      reject(error);
+    });
   });
+  if (code !== 0 && code !== 1) return [];
   const result = JSON.parse(stdout);
-  return result?.ok === true && Array.isArray(result.goals) ? result.goals : [];
+  if (code === 1 && result?.ok !== false) return [];
+  return verifiedRegisteredGoals(result);
 }
 
 export async function registeredGoalRoot(goalId: string, cli: LoopxCli): Promise<string | null> {
-  const goal = (await registeredGoals(cli)).find(g => g?.id === goalId);
-  return goal && typeof goal.repo === 'string' && goal.repo ? goal.repo : null;
+  const matches = (await registeredGoals(cli)).filter(g => g?.id === goalId);
+  if (matches.length !== 1) return null;
+  const repo = matches[0]?.repo;
+  return typeof repo === 'string' && repo ? repo : null;
 }
 
 export interface JoinCoreBindingResult {
@@ -206,6 +265,7 @@ export interface GoalDraft {
   completion: string;
   boundary: string;
   goalAgentId: string;
+  managedAgentId?: string;
   workspaceRef: string;
   /** Verified absolute directory inside LOOPX_WORKBENCH_WORKDIRS, passed when the Core has not pre-granted it via --scan-path. */
   workspacePath?: string;
@@ -309,6 +369,7 @@ export function goalCreateRequest(d: GoalDraft) {
       ...(boundary ? { execution_boundary: boundary } : {}),
       initial_todos: [initialTodo],
       agent_id: d.goalAgentId,
+      ...(d.managedAgentId && { managed_agent_id: d.managedAgentId }),
       permission: d.permission,
       workspace_ref: d.workspaceRef,
       ...(d.workspacePath ? { workspace_path: d.workspacePath } : {}),

@@ -1,26 +1,37 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { formatDateTime, t } from '../i18n';
 import {
   OriginalConversationReadError,
   OriginalSessionUnavailableError,
+  ManagedModelMismatchError,
+  ManagedSubscriptionError,
+  fetchManagedSubscriptions,
   RegisterGoalAgentError,
   canLaunchManagedExecutor,
   configureManagedContinuation,
   fetchManagedExecutors,
+  fetchManagedModels,
+  fetchReviewedModels,
   inspectManagedTurn,
   normalizeAgentIdDraft,
-  originalConversations,
+  readManagedDirectory,
+  ManagedDirectoryChanged,
   readOriginalHistory,
   registerGoalAgent,
   runManagedTurn,
   selectPreferredManagedExecutor,
   startManagedSession,
+  verifyManagedLaunch,
+  enableManagedLaunch,
   type ManagedExecutorOption,
+  type ManagedLaunchOption,
   type ManagedTurnControlState,
   type OriginalConversation,
 } from '../loopx/original-conversations';
 import {
   applyManagerEvent,
+  parseManagerActiveTurn,
   interruptManagerTurn,
   streamManagerEvents,
   type ManagerActiveTurn,
@@ -96,7 +107,7 @@ export function newestTurnsFirst(messages: ManagerMessage[]): ManagerMessage[] {
 type View =
   | { kind: 'loading' }
   | { kind: 'error'; status?: number }
-  | { kind: 'list'; rows: OriginalConversation[] }
+  | { kind: 'list'; rows: OriginalConversation[]; instance: string | null }
   | { kind: 'history'; messages: ManagerMessage[]; imagesEnabled: boolean };
 
 type LiveTurnView = Pick<ManagerTurn, 'turnId' | 'startedAt' | 'answer' | 'steps' | 'workSteps' | 'earlierSteps' | 'error'> & {
@@ -117,6 +128,7 @@ export function ContinuationSwitch({ checked, disabled, onChange, launching, han
 
 type SessionScopedError = {
   sessionId: string;
+  requiresReview?: boolean;
   message: string;
 };
 
@@ -201,7 +213,131 @@ export function continuationNotice(
   return note(t('loopx.handoff.waiting'));
 }
 
+// Discovery is scoped to a visible launch surface. A refresh may invalidate a
+// choice, but only the user can replace an explicitly selected executor.
+function useManagedExecutor(enabled: boolean, goalId: string, token?: string, initial?: InitialAgentLaunch['retry']) {
+  const [id, setId] = useState(initial?.executorId ?? '');
+  const [model, setModel] = useState(initial?.model);
+  const [slot, setSlot] = useState(initial?.slot);
+  const [options, setOptions] = useState<ManagedExecutorOption[] | null>(null);
+  const [attempt, retry] = useState(0);
+  useLayoutEffect(() => {
+    setOptions(null);
+    if (!enabled) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void fetchManagedExecutors(token, signal)
+      .then(rows => { if (!signal.aborted) setOptions(rows); })
+      .catch(() => { if (!signal.aborted) setOptions([]); });
+    return () => controller.abort();
+  }, [enabled, token, attempt]);
+  const selected = enabled && options ? selectPreferredManagedExecutor(options, id) : undefined;
+  const launcher = slot && !selected?.subscriptionSupported ? undefined : selected;
+  return { selected, launcher, options, goalId, token, model, setModel, slot, setSlot, setId, retry: () => retry(n => n + 1) };
+}
+
+function ManagedLaunchPicker({ choice, disabled, subscription = false }: {
+  choice: ReturnType<typeof useManagedExecutor>; disabled: boolean; subscription?: boolean;
+}) {
+  const { goalId, selected, token } = choice;
+  const current = subscription ? choice.slot : choice.model;
+  const setCurrent = subscription ? choice.setSlot : choice.setModel;
+  const label = subscription ? t('loopx.original.subscription') : t('loopx.goal.model');
+  const [items, setItems] = useState<ManagedLaunchOption[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => request.current?.abort(), [token, goalId, selected?.id, disabled]);
+  if (!selected) return null;
+  const automatic = subscription ? t('loopx.original.hostSubscription') : t('loopx.original.hostModel');
+  const native = selected.managedUnrestrictedAvailable && !getLoopxHostId();
+  if (!subscription && !selected.available && !native && !current) return <span className="original-control-reason">{automatic}</span>;
+  const picked = (item: ManagedLaunchOption) => current?.value === item.value && current.effort === item.effort;
+  const prepare = async () => {
+    request.current?.abort();
+    const ctrl = new AbortController();
+    request.current = ctrl;
+    try {
+      const next = subscription
+        ? (selected.subscriptionSupported ? await fetchManagedSubscriptions(token, ctrl.signal) : [])
+        : native ? await fetchReviewedModels(selected.id, token, ctrl.signal)
+        : (selected.available ? await fetchManagedModels(goalId, selected.id, token, ctrl.signal) : null);
+      ctrl.signal.throwIfAborted();
+      setItems(next);
+      setFailed(false);
+    } catch {
+      ctrl.signal.throwIfAborted();
+      setItems(null);
+      setFailed(true);
+    }
+  };
+  return <Popover label={label} triggerClassName="ghost managed-model" placement="below"
+    triggerLabel={label + ' · ' + (current?.label ?? automatic)}
+    disabled={disabled} prepare={prepare} trigger={<>{subscription && current ? label + ' · ' : ''}{current?.label ?? automatic} <IconChevron size={12} /></>}>
+    {close => <>
+      {failed && <p role="alert" className="goal-failure">{subscription ? t('loopx.original.subscriptionLoadFailed') : t('loopx.original.modelLoadFailed')}</p>}
+      {!failed && !items?.length && <p className="original-control-reason">
+        {subscription ? t('loopx.original.subscriptionEmpty') : t('loopx.original.modelUnsupported')}
+      </p>}
+      {subscription && current && !failed && items?.length && !items.some(item => item.value === current.value)
+        ? <p role="alert" className="goal-failure">{t('loopx.original.subscriptionUnavailable')}</p> : null}
+      <button type="button" className="pop-item" role="menuitemradio" aria-checked={!current}
+        onClick={() => { setCurrent(undefined); close(); }}>{automatic}</button>
+      {items?.map(item => <button key={JSON.stringify([item.value, item.effort])} type="button" className="pop-item" role="menuitemradio"
+        aria-checked={picked(item)} onClick={() => {
+          // Selecting a model or subscription also commits the currently suggested executor.
+          choice.setId(selected.id);
+          setCurrent(item);
+          close();
+        }}>
+        <span className="pop-item-text">{item.label}</span>
+        {picked(item) && <IconCheck size={14} />}
+      </button>)}
+    </>}
+  </Popover>;
+}
+
+function ExecutorPicker({ choice, disabled }: {
+  choice: ReturnType<typeof useManagedExecutor>; disabled: boolean;
+}) {
+  const { selected, options, setId, setModel, setSlot, retry } = choice;
+  if (!options) return <span role="status" className="original-control-reason">{t('common.loading')}</span>;
+  return <>
+    {options.some(canLaunchManagedExecutor) && (
+      <Popover label={t('loopx.original.executor')} triggerClassName="ghost" placement="below"
+        disabled={disabled} trigger={<>{selected?.label || t('loopx.original.executor')} <IconChevron size={12} /></>}>
+        {close => options.map(item => (
+          <button key={item.id} type="button" role="menuitemradio" className="pop-item"
+            aria-checked={selected?.id === item.id} disabled={!canLaunchManagedExecutor(item)}
+            title={item.managedUnrestrictedAvailable ? t('loopx.original.noSandbox') : item.reason ?? undefined}
+            onClick={() => {
+              if (item.id !== selected?.id) { setModel(undefined); setSlot(undefined); }
+              setId(item.id);
+              close();
+            }}>
+            <span className="pop-item-text">{item.label}</span>
+            {selected?.id === item.id && <IconCheck size={14} />}
+          </button>
+        ))}
+      </Popover>
+    )}
+    {selected && <ManagedLaunchPicker key={selected.id} choice={choice} disabled={disabled} />}
+    {selected && (selected.subscriptionSupported || choice.slot) &&
+      <ManagedLaunchPicker key={'subscription:' + selected.id} subscription choice={choice} disabled={disabled} />}
+    {selected && <small className="original-control-reason">
+      {t('loopx.original.launchScope', choice.goalId, Boolean(choice.slot))}
+    </small>}
+    {choice.slot && selected && !selected.subscriptionSupported &&
+      <span role="alert" className="goal-failure">{t('loopx.original.subscriptionUnavailable')}</span>}
+    {selected?.managedUnrestrictedAvailable && <span className="original-control-reason">{t('loopx.original.noSandbox')}</span>}
+    {!selected && <span role="alert" className="goal-failure">
+      {t('loopx.original.executorUnavailable')} <button type="button" className="ghost"
+        disabled={disabled} onClick={retry}>{t('common.retry')}</button>
+    </span>}
+  </>;
+}
+
 type InitialAgentLaunch = {
+  retry?: { executorId: string; model?: ManagedLaunchOption; slot?: ManagedLaunchOption; continueGoal: boolean };
   agentId: string;
   session: OriginalConversation | null;
   turn: ManagerActiveTurn | null;
@@ -211,59 +347,81 @@ type InitialAgentLaunch = {
 };
 
 function launchFailure(error: unknown): string {
+  if (error instanceof ManagedDirectoryChanged) return t('loopx.original.directoryChanged');
+  if (error instanceof ManagedSubscriptionError) return t('loopx.original.subscriptionUnavailable');
+  if (error instanceof ManagedModelMismatchError) return t('loopx.original.modelUnconfirmed');
+  if (error instanceof OriginalSessionUnavailableError) return t('loopx.original.executorUnconfirmed');
   return error instanceof Error && error.message.trim() ? error.message.trim() : t('loopx.original.controlError');
 }
 
 async function launchEmployee(
-  input: Parameters<typeof startManagedSession>[0], continueGoal: boolean,
+  input: Parameters<typeof startManagedSession>[0], continueGoal: boolean, unrestricted: boolean,
 ): Promise<InitialAgentLaunch> {
   const { token, signal, managedAgentId: agentId } = input;
   const host = getLoopxHostId();
-  function checkTarget() {
-    signal.throwIfAborted();
-    if (getLoopxHostId() !== host) throw new Error(t('loopx.original.controlError'));
-  }
-  const session = await startManagedSession(input);
-  checkTarget();
+  const session = await startManagedSession({ ...input, requireNew: true });
+  if (getLoopxHostId() !== host) throw new ManagedDirectoryChanged();
+  signal.throwIfAborted();
   const result: InitialAgentLaunch = {
     agentId, session, turn: null, controlError: null, startContinueError: null, launchError: null,
   };
   const { sessionId } = session;
+  let stamp: string;
+  try {
+    stamp = await verifyManagedLaunch(session, unrestricted, token, signal);
+    signal.throwIfAborted();
+  } catch {
+    signal.throwIfAborted();
+    result.controlError = { sessionId, message: t('loopx.original.launchChanged') };
+    return result;
+  }
+  if (getLoopxHostId() !== host) throw new ManagedDirectoryChanged();
   if (continueGoal) {
     try {
-      const saved = await configureManagedContinuation(session, token, signal, { continueGoal: true });
+      await enableManagedLaunch(session, unrestricted, token, signal, stamp);
       // Core owns the first eligible turn too. A manual submission races its
       // wake and has no work binding on a newly registered, empty Goal.
-      if (saved.continueGoal) return result;
-      result.startContinueError = { sessionId, message: t('loopx.original.controlError') };
+      return result;
     } catch (error) {
-      checkTarget();
-      const observed = await inspectManagedTurn(session, token, signal).catch(() => null);
-      checkTarget();
-      if (observed?.continueGoal) return result;
-      result.startContinueError = { sessionId, message: launchFailure(error) };
-      if (!observed?.available) return result;
+      signal.throwIfAborted();
+      if (getLoopxHostId() !== host) throw new ManagedDirectoryChanged();
+      // A fresh toggle state alone cannot resolve an identity change or a refused write.
+      result.startContinueError = { sessionId, message: t('loopx.original.launchChanged'),
+        requiresReview: error instanceof ManagedDirectoryChanged };
+      return result;
     }
-    checkTarget();
   }
   try {
-    const ack = await runManagedTurn(session, token, signal, crypto.randomUUID());
-    result.turn = { turnId: ack.turnId, status: ack.status, eventsPath: ack.eventsPath, startedAt: new Date().toISOString() };
-  } catch (error) {
-    result.controlError = { sessionId, message: launchFailure(error) };
+    const ack = await runManagedTurn(session, token, signal, crypto.randomUUID(), stamp);
+    // A recovered receipt may already be terminal. Let history render it without opening a live stream.
+    result.turn = parseManagerActiveTurn(sessionId, { active_turn: { turn_id: ack.turnId, status: ack.status } });
+  } catch {
+    signal.throwIfAborted();
+    result.controlError = { sessionId, message: t('loopx.original.launchChanged') };
   }
   return result;
 }
 
+// A scoped link can reply only inside its registered receiver. It never enables
+// account details, directory recovery, task launches or continuation controls.
+type ReceiverAccess = {
+  readOnly?: boolean;
+  operatorLinkId?: string;
+  onOpenAccess?: () => void;
+  replySlot?: HTMLDivElement | null;
+};
+
+const isLinked = (access?: ReceiverAccess) => Boolean(access?.readOnly || access?.operatorLinkId);
+
 function AgentConversations({
-  handoffs, initial, onOpened, source, goalId, agentId, token, binding, directReader, readOnly = false, goalStopped = false, active = true, externalThreads = [], initialLaunch = null,
+  handoffs, initial, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null,
 }: {
   handoffs?: AgentHandoff[];
   initial?: OriginalConversation;
   onOpened?: () => void;
   source?: { cadence: HandoffCadence | null; onSource?: () => void };
   directReader?: boolean;
-  readOnly?: boolean;
+  access?: ReceiverAccess;
   goalStopped?: boolean;
   active?: boolean;
   binding?: GoalBinding | null;
@@ -275,12 +433,13 @@ function AgentConversations({
 }) {
   const matchedLaunch = initialLaunch && initialLaunch.agentId === agentId ? initialLaunch : null;
   const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
+  const [observed, setObserved] = useState<OriginalConversation | null>(null);
   const [view, setView] = useState<View>({ kind: 'loading' });
   useEffect(() => {
     if (active && (view.kind === 'history' || view.kind === 'error')) onOpened?.();
   }, [active, view.kind, onOpened]);
   const [refreshError, setRefreshError] = useState(false);
-  const [showList, setShowList] = useState(false);
+  const [showList, setShowList] = useState(Boolean(matchedLaunch?.launchError));
   const recoveryInstance = directReader && binding?.managedLaunch && !initial ? binding.goalInstanceId ?? null : undefined;
   const [attempt, retry] = useState(0);
   const [activeTurn, setActiveTurn] = useState<ManagerActiveTurn | null>(null);
@@ -289,10 +448,7 @@ function AgentConversations({
   const [controlBusyOp, setControlBusyOp] = useState<{ sessionId: string; gen: number } | null>(null);
   const [controlError, setControlError] = useState<SessionScopedError | null>(() => matchedLaunch?.controlError ?? null);
   const [startContinueError, setStartContinueError] = useState<SessionScopedError | null>(() => matchedLaunch?.startContinueError ?? null);
-  const [executors, setExecutors] = useState<ManagedExecutorOption[]>([]);
-  const [selectedExecutor, setSelectedExecutor] = useState('');
-  const [autoContinueOnStart, setAutoContinueOnStart] = useState(true);
-  const executor = selectPreferredManagedExecutor(executors, selectedExecutor);
+  const [autoContinueOnStart, setAutoContinueOnStart] = useState(matchedLaunch?.retry?.continueGoal ?? true);
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(() => matchedLaunch?.launchError ?? null);
 
@@ -329,8 +485,12 @@ function AgentConversations({
       && binding.managedAgentId === (selected?.agentId ?? agentId)
       && (!selected || binding.goalInstanceId === selected.instance),
   );
-  const canManage = !goalStopped && !readOnly && Boolean(directReader || isWritableBinding);
+  const linked = isLinked(access);
+  const canManage = !goalStopped && !linked && Boolean(directReader || isWritableBinding);
+  const canReply = canManage || Boolean(access?.operatorLinkId && !access.readOnly && !goalStopped
+    && initial && selected?.sessionId === initial.sessionId);
   const stoppedDirectory = goalStopped && !selected;
+  const canInspect = canManage || Boolean(linked && initial && view.kind === 'history');
   useLayoutEffect(() => {
     setLaunching(false);
     setControlBusyOp(null);
@@ -339,9 +499,7 @@ function AgentConversations({
       actionControllerRef.current?.abort();
       actionControllerRef.current = null;
     };
-  }, [canManage, goalId, agentId, token, binding?.goalInstanceId]);
-
-  const canInspect = canManage || Boolean(readOnly && initial && view.kind === 'history');
+  }, [active, canManage, goalId, agentId, token, binding?.goalInstanceId]);
   const handoff = selected && handoffs?.find(h => h.sessionId === selected.sessionId && h.source.goalId === goalId
     && h.source.agentId === agentId && h.source.goalInstanceId === selected.instance);
   const preparationIds = new Set(handoff?.priorPreparationTurnIds);
@@ -356,6 +514,7 @@ function AgentConversations({
     pendingTurnRef.current = null;
     setView({ kind: 'loading' });
     setRefreshError(false);
+    setObserved(null);
     activeTurnRef.current = seededTurn;
     setActiveTurn(seededTurn);
     setLiveTurn(null);
@@ -372,17 +531,35 @@ function AgentConversations({
       timer = setTimeout(checkVisible, delayMs);
     }
 
+    // The lifetime signal cancels a selection. A deadline cancels only this GET
+    // pair, so a stuck directory or response body cannot also block recovery.
+    async function readHistory(target: OriginalConversation, revision: string | null) {
+      if (!initial) return readOriginalHistory(target, token, controller.signal, revision, setObserved);
+      const opening = !loadedHistory && !consecutiveFailures;
+      for (let attempt = 0; ; attempt++) {
+        const deadline = new AbortController();
+        const signal = AbortSignal.any([controller.signal, deadline.signal]);
+        const retryable = opening && attempt === 0;
+        const timeout = setTimeout(() => deadline.abort(), retryable ? 5_000 : 15_000);
+        try {
+          const result = await readOriginalHistory(target, token, signal, revision, setObserved);
+          signal.throwIfAborted();
+          return result;
+        } catch (error) {
+          // Retry once from registration, never from a previously authorized snapshot.
+          if (!retryable || !deadline.signal.aborted || controller.signal.aborted || !activeRef.current) throw error;
+        } finally {
+          clearTimeout(timeout);
+        }
+      }
+    }
+
     async function read(forceSnapshot = false) {
       if (inFlight || controller.signal.aborted || stopped) return;
       inFlight = true;
       try {
         if (selected) {
-          const result = await readOriginalHistory(
-            selected,
-            token,
-            controller.signal,
-            forceSnapshot ? null : lastRevision,
-          );
+          const result = await readHistory(selected, forceSnapshot ? null : lastRevision);
           if (controller.signal.aborted) return;
           consecutiveFailures = 0;
           setRefreshError(false);
@@ -397,7 +574,7 @@ function AgentConversations({
             }
           }
         } else {
-          const rows = await originalConversations(goalId, agentId, token, controller.signal);
+          const { rows, instance } = await readManagedDirectory(goalId, agentId, token, controller.signal);
           if (!controller.signal.aborted) {
             // A lost launch response is not a fresh agent browser. A sole row might
             // belong to a replacement Goal, and an empty directory cannot authorize a new start.
@@ -406,12 +583,13 @@ function AgentConversations({
               throw new OriginalSessionUnavailableError('Original launch unavailable');
             }
             if (directReader && recoveryInstance === undefined && !showList && rows.length === 1) select(rows[0]);
-            else setView({ kind: 'list', rows });
+            else setView({ kind: 'list', rows, instance });
           }
         }
       } catch (err) {
         if (controller.signal.aborted) return;
-        const unavailable = err instanceof OriginalSessionUnavailableError;
+        const unavailable = err instanceof OriginalSessionUnavailableError
+          || (linked && err instanceof OriginalConversationReadError && [401, 403, 404, 409].includes(err.status));
         if (selected && loadedHistory && !unavailable) {
           consecutiveFailures += 1;
           setRefreshError(true);
@@ -465,7 +643,7 @@ function AgentConversations({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance, stoppedDirectory]);
+  }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance, stoppedDirectory, linked]);
 
   // Live SSE streaming effect while an active Core turn is running.
   useEffect(() => {
@@ -554,11 +732,11 @@ function AgentConversations({
         if (ctrl.signal.aborted) return;
         setControl(next);
         if (next?.continueGoal) {
-          setStartContinueError(curr => (curr && curr.sessionId === selected.sessionId ? null : curr));
+          setStartContinueError(curr => (curr && curr.sessionId === selected.sessionId && !curr.requiresReview ? null : curr));
         }
         if (next && next.replyRoutes.length > 0) preservedRoutesRef.current = next.replyRoutes;
         // A link has no local switch event when the owner enables continuation.
-        if ((next?.continuation || readOnly) && !activeTurn) timer = setTimeout(inspect, 30_000);
+        if ((next?.continuation || linked) && !activeTurn) timer = setTimeout(inspect, 30_000);
       } catch {
         if (!ctrl.signal.aborted) {
           setControl(null);
@@ -568,24 +746,12 @@ function AgentConversations({
     };
     void inspect();
     return () => { ctrl.abort(); clearTimeout(timer); };
-  }, [selected, canManage, canInspect, readOnly, active, token, activeTurn?.turnId, suspendObservation]);
+  }, [selected, canManage, canInspect, linked, active, token, activeTurn?.turnId, suspendObservation]);
 
-  // Discover Core executors lazily ONLY when launching a new managed session from an empty list.
-  useEffect(() => {
-    if (view.kind !== 'list' || view.rows.length > 0 || !canManage || !active) return;
-    const ctrl = new AbortController();
-    void fetchManagedExecutors(token, ctrl.signal)
-      .then(list => {
-        if (ctrl.signal.aborted) return;
-        setExecutors(list);
-      })
-      .catch(() => {
-        if (ctrl.signal.aborted) return;
-        setExecutors([]);
-        setLaunchError(t('loopx.original.error'));
-      });
-    return () => ctrl.abort();
-  }, [view.kind, view.kind === 'list' ? view.rows.length : -1, canManage, active, token]);
+  const choice = useManagedExecutor(
+    active && canManage && view.kind === 'list' && view.rows.length === 0, goalId, token, matchedLaunch?.retry,
+  );
+  const executor = choice.launcher;
 
   function choose(row: OriginalConversation | null) {
     actionGenRef.current += 1;
@@ -603,6 +769,7 @@ function AgentConversations({
     setControlError(null);
     setStartContinueError(curr => (curr && row && curr.sessionId === row.sessionId ? curr : null));
     setLaunching(false);
+    setLaunchError(null);
     setShowList(!row);
     select(row);
   }
@@ -621,17 +788,24 @@ function AgentConversations({
   }
 
   async function handleStartManaged() {
-    if (!canManage || launching || !executor) return;
+    if (launching || !executor || !active || !canManage || actionControllerRef.current
+      || view.kind !== 'list' || view.rows.length) return;
     const { signal, gen } = nextActionSignal();
+    const launchHost = getLoopxHostId();
     setLaunching(true);
     setLaunchError(null);
     setControlError(null);
     setStartContinueError(null);
     try {
+      if (binding?.goalInstanceId !== undefined && binding.goalInstanceId !== view.instance) {
+        throw new ManagedDirectoryChanged();
+      }
       const opened = await launchEmployee({
         goalId, managedAgentId: agentId, executorId: executor.id, token, signal,
-      }, autoContinueOnStart);
+        modelId: choice.model?.value, effort: choice.model?.effort, subscriptionSlot: choice.slot?.value, expectedInstance: view.instance,
+      }, autoContinueOnStart, executor.managedUnrestrictedAvailable);
       if (signal.aborted || actionGenRef.current !== gen || !opened.session) return;
+      if (getLoopxHostId() !== launchHost) throw new ManagedDirectoryChanged();
       if (opened.turn) pendingTurnRef.current = { sessionId: opened.session.sessionId, turn: opened.turn };
       setStartContinueError(opened.startContinueError);
       setControlError(opened.controlError);
@@ -639,10 +813,22 @@ function AgentConversations({
       select(opened.session);
     } catch (cause) {
       if (!signal.aborted && actionGenRef.current === gen) {
-        setLaunchError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'));
+        if (getLoopxHostId() !== launchHost) {
+          setLaunchError(t('loopx.original.launchChanged'));
+          return;
+        }
+        setLaunchError(launchFailure(cause));
+        if (cause instanceof ManagedDirectoryChanged) {
+          // Show the winner for explicit inspection. Do not select it or replay the launch.
+          setShowList(true);
+          retry(n => n + 1);
+        }
       }
     } finally {
-      if (actionGenRef.current === gen) setLaunching(false);
+      if (actionGenRef.current === gen) {
+        actionControllerRef.current = null;
+        setLaunching(false);
+      }
     }
   }
 
@@ -792,17 +978,16 @@ function AgentConversations({
     <>
       <span className="managed-route">
         <span>{handoff.model} · {handoff.effort}</span>
-        {!readOnly && handoff.subscriptionSlot && <span>{t('loopx.handoff.subscription')} {handoff.subscriptionSlot}</span>}
+        {!linked && handoff.subscriptionSlot && <span>{t('loopx.handoff.subscription')} {handoff.subscriptionSlot}</span>}
         {source.cadence && source.cadence.minIntervalMinutes > 0 &&
           <span className="agent-handoff-cadence">{cadenceLabel(source.cadence, { showNext: showCadenceTime })}</span>}
       </span>
       {source.onSource && <button className="ghost" type="button" onClick={source.onSource}>{t('loopx.attached.source')}</button>}
     </>
   );
-  const controls = readOnly && initial ? (
+  const controls = linked && initial ? (
     <div className="original-managed-bar">
       <div className="original-managed-actions">
-        <span>{t('loopx.handoff.linkReadOnly')}</span>
         {activeTurn ? <span role="status">{t('status.running')}</span>
           : statusNote ?? (control && <span>{t(control.continueGoal ? 'loopx.handoff.enabled' : 'loopx.handoff.disabled')}</span>)}
       </div>
@@ -833,6 +1018,36 @@ function AgentConversations({
       )}
     </div>
   );
+  const reply = <>
+    {access?.readOnly && initial && view.kind === 'history' && <div className="original-reply-access">
+      <span>{t('loopx.handoff.linkReadOnly')}</span>
+      {access.onOpenAccess && <button type="button" className="ghost" onClick={access.onOpenAccess}>{t('loopx.handoff.replyAccess')}</button>}
+    </div>}
+    {view.kind === 'history' && selected && canReply &&
+      <OriginalConversationComposer
+        key={JSON.stringify([selected.sessionId, access?.operatorLinkId])}
+        operatorLinkId={access?.operatorLinkId}
+        token={token}
+        target={selected}
+        activeTurn={activeTurn}
+        imagesEnabled={view.imagesEnabled}
+        messageReadOnly={control?.messageReadOnly}
+        onHistory={messages => { setRefreshError(false); setView({ ...view, messages }); }}
+        onTurnStarted={(turn, input) => {
+          setRefreshError(false);
+          setControlError(null);
+          setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === turn.turnId)
+            ? prev : { ...prev, messages: [...prev.messages, input] });
+          attachTurn(turn);
+        }}
+        onSteered={(turnId, update) => {
+          setLiveTurn(prev => prev?.turnId === turnId ? {
+            ...prev, steered: [...prev.steered.filter(item => item.id !== update.id), update],
+          } : prev);
+        }}
+      />
+    }
+  </>;
   return <div className="goal-files-reader">
     {externalThreads.length > 0 && <ul className="goal-files-list" data-external-conversations="true">
       {externalThreads.map((row, index) => {
@@ -858,7 +1073,19 @@ function AgentConversations({
       {selected.createdAt && <span>{t('loopx.original.created')} <time dateTime={selected.createdAt} title={formatDateTime(selected.createdAt)}>{clockLabel(selected.createdAt)}</time></span>}
       {lastMessageAt && Number.isFinite(Date.parse(lastMessageAt)) &&
         <span>{t('loopx.original.lastMessage')} <time dateTime={lastMessageAt} title={formatDateTime(lastMessageAt)}>{clockLabel(lastMessageAt)}</time></span>}
-      <details><summary>{t('statusPanel.sessionId')}</summary><small>{selected.sessionId}</small></details>
+      {view.kind === 'history' && observed?.sessionId === selected.sessionId && observed.unrestricted &&
+        <span role="status" data-managed-permission="true">
+          {observed.unrestricted.confirmed && !refreshError
+            ? t('loopx.original.noSandbox') : t('loopx.original.resumeNoSandbox')}
+        </span>}
+      <details><summary>{t('statusPanel.sessionId')}</summary><small>{selected.sessionId}</small>
+        {view.kind === 'history' && observed?.sessionId === selected.sessionId && !refreshError && <>
+          <div>{t('loopx.original.executor')} · {observed.executorId ?? t('common.unknown')}</div>
+          <div>{t('loopx.goal.model')} · {observed.modelId ?? t('common.unknown')}{observed.effort && <> · {observed.effort}</>}</div>
+          {!observed.unrestricted && <div>{t('statusPanel.permission')} · {t('common.unknown')}</div>}
+          {canManage && <div>{t('loopx.original.subscription')} · {observed.subscriptionSlot ?? t('common.unknown')}</div>}
+        </>}
+      </details>
     </div>}
     {!initial && controls}
     {view.kind === 'history' && selected && canManage && !control && activeStartContinueError && (
@@ -872,6 +1099,7 @@ function AgentConversations({
       ? <p role="status" className="goal-empty">{t('loopx.original.stoppedDirectory')}</p>
       : <p role="alert" className="goal-failure">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>)}
     {view.kind === 'history' && refreshError && <p role="alert" className="goal-failure" data-original-refresh-error="true">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => manualRefreshRef.current?.()}>{t('common.retry')}</button></p>}
+    {launchError && view.kind !== 'history' && <p role="alert" className="goal-failure">{launchError}</p>}
     {view.kind === 'list' && (view.rows.length ? <ul className="goal-files-list">{view.rows.map(row =>
       <li key={row.sessionId}><button type="button" className="goal-files-row" onClick={() => choose(row)}>
         <strong>{row.updatedAt && Number.isFinite(Date.parse(row.updatedAt)) ? formatDateTime(row.updatedAt) : row.agentId}</strong>
@@ -879,21 +1107,7 @@ function AgentConversations({
       </button></li>)}</ul> : <div className="original-empty-launch">
         {!externalThreads.length && !(canManage && executor) && <p className="goal-empty">{t('loopx.original.empty')}</p>}
         {canManage && <div className="original-launch-bar" data-managed-launch="true">
-          {executors.length > 0 && (
-            <Popover label={t('loopx.original.executor')} triggerClassName="ghost" placement="below"
-              disabled={launching} trigger={<>{executor?.label || t('loopx.original.executor')} <IconChevron size={12} /></>}>
-              {close => executors.map(item => (
-                <button key={item.id} type="button" role="menuitemradio" className="pop-item"
-                  aria-checked={executor?.id === item.id} disabled={!canLaunchManagedExecutor(item)}
-                  title={item.managedUnrestrictedAvailable ? t('loopx.original.noSandbox') : item.reason ?? undefined}
-                  onClick={() => { setSelectedExecutor(item.id); close(); }}>
-                  <span className="pop-item-text">{item.label}</span>
-                  {executor?.id === item.id && <IconCheck size={14} />}
-                </button>
-              ))}
-            </Popover>
-          )}
-          {executor?.managedUnrestrictedAvailable && <span className="original-control-reason">{t('loopx.original.noSandbox')}</span>}
+          <ExecutorPicker choice={choice} disabled={launching} />
           <ContinuationSwitch launching checked={autoContinueOnStart} disabled={launching}
             onChange={() => setAutoContinueOnStart(value => !value)} />
           <button
@@ -905,7 +1119,6 @@ function AgentConversations({
           >
             {launching ? t('loopx.original.startingManaged') : t('loopx.original.startManaged')}
           </button>
-          {launchError && <p role="alert" className="goal-failure">{launchError}</p>}
         </div>}
       </div>)}
     {directReader && !initial && liveBubble}
@@ -916,7 +1129,7 @@ function AgentConversations({
           <ConversationImages images={message.images} />
           {message.origin === 'native_loopx' && <span className="term-chip">LoopX</span>}
           {handoff && message.turnId && preparationIds.has(message.turnId)
-            ? readOnly ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff.model} · {handoff.effort}</>}</summary>
+            ? linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff.model} · {handoff.effort}</>}</summary>
                 <pre>{message.text}</pre></details>
             : <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>}
         </div> : message.role === 'error'
@@ -929,59 +1142,37 @@ function AgentConversations({
       </li>)}</ol>
       : !liveBubble && <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
     {(!directReader || initial) && liveBubble}
-    {!readOnly && view.kind === 'history' && selected && <OarSessionStatus key={selected.sessionId} source="core" target={selected} token={token} />}
-    {view.kind === 'history' && selected && canManage && <>
-      <OriginalConversationComposer
-        key={selected.sessionId}
-        token={token}
-        target={selected}
-        activeTurn={activeTurn}
-        imagesEnabled={view.imagesEnabled}
-        messageReadOnly={control?.messageReadOnly}
-        onHistory={messages => { setRefreshError(false); setView({ ...view, messages }); }}
-        onTurnStarted={(turn, input) => {
-          setRefreshError(false);
-          setControlError(null);
-          setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === turn.turnId)
-            ? prev : { ...prev, messages: [...prev.messages, input] });
-          attachTurn(turn);
-        }}
-        onSteered={(turnId, update) => {
-          setLiveTurn(prev => prev?.turnId === turnId ? {
-            ...prev, steered: [...prev.steered.filter(item => item.id !== update.id), update],
-          } : prev);
-        }}
-      />
-      <OriginalConversationTask target={selected} token={token} />
-    </>}
+    {!linked && view.kind === 'history' && selected && <OarSessionStatus key={selected.sessionId} source="core" target={selected} token={token} />}
+    {access?.replySlot ? createPortal(reply, access.replySlot) : reply}
+    {view.kind === 'history' && selected && canManage && <OriginalConversationTask target={selected} token={token} />}
   </div>;
 }
 
 // If Core lost the first reply, expose its session chooser without automatically resubmitting.
-export function LaunchedConversation({ binding, token, active, onOpened, readOnly = false }: {
+export function LaunchedConversation({ binding, token, active, onOpened, ...access }: ReceiverAccess & {
   onOpened?: () => void;
-  binding: GoalBinding; token: string; active: boolean; readOnly?: boolean;
+  binding: GoalBinding; token: string; active: boolean;
 }) {
   const { goalId, goalInstanceId: instance, managedAgentId: agentId, managedLaunch } = binding;
   const sessionId = managedLaunch?.sessionId;
-  if (!agentId || readOnly && !sessionId?.trim()) return null;
+  if (!agentId || isLinked(access) && !sessionId?.trim()) return null;
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
-    <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, instance, agentId, sessionId])} binding={binding} readOnly={readOnly} directReader active={active} goalId={goalId} agentId={agentId} token={token}
+    <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, instance, agentId, sessionId])} binding={binding} access={access} directReader active={active} goalId={goalId} agentId={agentId} token={token}
       initial={sessionId ? { goalId, agentId, instance, sessionId, updatedAt: null } : undefined} />
   </section>;
 }
 
 /** A completed handoff opens the exact Core session in its existing thread slot. */
-export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, readOnly = false }: {
+export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, ...access }: ReceiverAccess & {
   onOpened?: () => void;
   threadId?: string;
-  readOnly?: boolean;
   handoff: AgentHandoff; token: string; active: boolean; onSource?: () => void;
 }) {
   const { goalId, agentId, goalInstanceId } = handoff.source;
+  const linked = isLinked(access);
   const [cadence, setCadence] = useState<HandoffCadence | null>(null);
   useEffect(() => {
-    if (readOnly || !threadId || !active) return;
+    if (linked || !threadId || !active) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const refresh = async () => {
@@ -993,17 +1184,20 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
     };
     void refresh();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [token, threadId, active, handoff.sessionId, readOnly]);
+  }, [token, threadId, active, handoff.sessionId, linked]);
   if (!handoff.sessionId || handoff.phase !== 'completed') return null;
   const initial = { goalId, agentId, instance: goalInstanceId, sessionId: handoff.sessionId, updatedAt: null };
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
-    <AgentConversations onOpened={onOpened} key={handoff.sessionId} initial={initial} readOnly={readOnly} source={{ cadence: readOnly ? null : cadence, onSource }} handoffs={[handoff]} directReader active={active}
+    <AgentConversations onOpened={onOpened} key={handoff.sessionId} initial={initial} access={access} source={{ cadence: linked ? null : cadence, onSource }} handoffs={[handoff]} directReader active={active}
       goalId={goalId} agentId={agentId} token={token} />
   </section>;
 }
 
-export function OriginalConversations({ handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged }: { handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void }) {
-  const [chosen, choose] = useState<string | null>(null);
+export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void }) {
+  const [selection, setSelection] = useState<{ original?: OriginalConversation; id: string } | null>(null);
+  const choose = (id: string) => setSelection({ original, id });
+  const chosen = selection && selection.original === original ? selection.id
+    : original?.goalId === goalId ? original.agentId : null;
   const host = getLoopxHostId();
   // A verified write bridges only the current snapshot. The next read owns the full list.
   const [receipt, setReceipt] = useState<{ before: string[]; members: string[] } | null>(null);
@@ -1012,10 +1206,7 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
   } | null>(null);
   const [registerOpen, setRegisterOpen] = useState(false);
   const [draftAgentId, setDraftAgentId] = useState('');
-  const [registerExecutors, setRegisterExecutors] = useState<ManagedExecutorOption[]>([]);
-  const [registerExecutor, setRegisterExecutor] = useState('');
   const [registerContinue, setRegisterContinue] = useState(true);
-  const launcher = selectPreferredManagedExecutor(registerExecutors, registerExecutor);
   const [registerBusy, setRegisterBusy] = useState<'launch' | 'register' | null>(null);
   const [registerError, setRegisterError] = useState<string | null>(null);
   const [initialLaunch, setInitialLaunch] = useState<InitialAgentLaunch | null>(null);
@@ -1027,35 +1218,32 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
 
   // Invalidate the next write before a late response can start a session or arm continuation.
   useLayoutEffect(() => {
+    setSelection(null);
     setReceipt(null);
     setRosterCheck(null);
     setRegisterOpen(false);
     setRegisterContinue(true);
-    setRegisterExecutor('');
-    setRegisterExecutors([]);
     setDraftAgentId('');
     setRegisterBusy(null);
     setRegisterError(null);
     setInitialLaunch(null);
+  }, [canRegister, goalId, token, host, binding?.goalInstanceId, original]);
+
+  const registration = useManagedExecutor(registerOpen && canRegister && active, goalId, token);
+  const launcher = registration.launcher;
+  useLayoutEffect(() => {
+    setRegisterBusy(null);
+    if (!registerOpen) {
+      registration.setId('');
+      registration.setModel(undefined);
+      registration.setSlot(undefined);
+      setRegisterContinue(true);
+    }
     return () => {
       registerCtrlRef.current?.abort();
       registerCtrlRef.current = null;
     };
-  }, [canRegister, goalId, token, host, binding?.goalInstanceId]);
-
-  useEffect(() => {
-    if (!registerOpen || !canRegister || !active) {
-      setRegisterExecutors([]);
-      setRegisterExecutor('');
-      setRegisterContinue(true);
-      return;
-    }
-    const ctrl = new AbortController();
-    void fetchManagedExecutors(token, ctrl.signal)
-      .then(list => { if (!ctrl.signal.aborted) setRegisterExecutors(list); })
-      .catch(() => { if (!ctrl.signal.aborted) setRegisterExecutors([]); });
-    return () => ctrl.abort();
-  }, [registerOpen, canRegister, active, token]);
+  }, [registerOpen, active, canRegister, goalId, token, host, binding?.goalInstanceId, registration.setId, registration.setModel, registration.setSlot]);
 
   if (!agents) return <p role="alert" className="goal-failure">{t('loopx.goal.stateUnavailable')}</p>;
 
@@ -1103,18 +1291,21 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
         try {
           nextLaunch = await launchEmployee({
             goalId, managedAgentId: registered.agentId, executorId: launcher.id, token, signal: ctrl.signal,
-          }, registerContinue);
+            modelId: registration.model?.value, effort: registration.model?.effort, subscriptionSlot: registration.slot?.value, expectedInstance: binding?.goalInstanceId,
+          }, registerContinue, launcher.managedUnrestrictedAvailable);
         } catch (error) {
           nextLaunch = {
-            agentId: registered.agentId, session: null, turn: null, launchError: launchFailure(error),
+            agentId: registered.agentId, session: null, turn: null,
+            retry: { executorId: launcher.id, model: registration.model, slot: registration.slot, continueGoal: registerContinue },
+            launchError: t('loopx.original.registeredNotStarted', launchFailure(error)),
             controlError: null, startContinueError: null,
           };
         }
       }
       if (!current()) return;
       // Publish the selection and its first Turn together even for an empty roster.
-      setReceipt({ before: roster, members: registered.registeredAgents });
       setInitialLaunch(nextLaunch);
+      setReceipt({ before: roster, members: registered.registeredAgents });
       setRegisterOpen(false);
       setDraftAgentId('');
       setRegisterError(null);
@@ -1187,31 +1378,7 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
             setRegisterError(null);
           }}
         />
-        {launcher && (
-          <Popover
-            label={t('loopx.original.executor')}
-            triggerClassName="ghost"
-            placement="below"
-            disabled={registerBusy !== null}
-            trigger={<>{launcher.label} <IconChevron size={12} /></>}
-          >
-            {close => registerExecutors.map(item => (
-              <button
-                key={item.id}
-                type="button"
-                role="menuitemradio"
-                className="pop-item"
-                aria-checked={launcher.id === item.id}
-                disabled={!canLaunchManagedExecutor(item)}
-                title={item.reason ?? undefined}
-                onClick={() => { setRegisterExecutor(item.id); close(); }}
-              >
-                <span className="pop-item-text">{item.label}</span>
-                {launcher.id === item.id && <IconCheck size={14} />}
-              </button>
-            ))}
-          </Popover>
-        )}
+        <ExecutorPicker choice={registration} disabled={registerBusy !== null} />
       </div>
       {launcher && <ContinuationSwitch launching checked={registerContinue}
         disabled={registerBusy !== null} onChange={() => setRegisterContinue(value => !value)} />}
@@ -1251,10 +1418,13 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
     </form>
   );
 
+  // Only a directory visit may implicitly select the sole remaining member.
+  const missingOriginal = original && (!chosen || !mergedAgents.includes(chosen));
+  const unavailable = missingOriginal && <p role="alert" className="goal-failure">{t('loopx.original.memberUnavailable')}</p>;
   if (!mergedAgents.length) {
     return <>
       <div className="original-agent-header">
-        <p className="goal-empty">{t('loopx.original.noAgents')}</p>
+        {unavailable || <p className="goal-empty">{t('loopx.original.noAgents')}</p>}
         {canRegister && !registerOpen && (
           <button
             type="button"
@@ -1270,12 +1440,17 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
     </>;
   }
 
-  const agent = mergedAgents.length === 1 ? mergedAgents[0]! : chosen && mergedAgents.includes(chosen) ? chosen : null;
+  const agent = chosen && mergedAgents.includes(chosen) ? chosen
+    : !original && mergedAgents.length === 1 ? mergedAgents[0]! : null;
+  // A poll may publish the new member before the registration request returns.
+  // Mount its conversation once the launch receipt can seed the session or retry.
+  const registering = registerBusy !== null && agent === normalizeAgentIdDraft(draftAgentId);
   const externalThreads = agent ? (hostTurns?.threads ?? []).filter(row => row.agent === agent) : [];
   return <>
     <div className="original-agent-header">
-      {directReader && (mergedAgents.length === 1 || !agent) && <p className="managed-goal-agent">{agent ?? t('loopx.original.choose')}</p>}
-      {mergedAgents.length > 1 && <div className="original-agent-choices" role="group" aria-label={t('loopx.original.choose')}>{mergedAgents.map(id =>
+      {unavailable}
+      {directReader && !missingOriginal && (mergedAgents.length === 1 || !agent) && <p className="managed-goal-agent">{agent ?? t('loopx.original.choose')}</p>}
+      {(mergedAgents.length > 1 || missingOriginal) && <div className="original-agent-choices" role="group" aria-label={t('loopx.original.choose')}>{mergedAgents.map(id =>
         <button type="button" key={id} className="ghost" aria-pressed={id === agent} onClick={() => { setInitialLaunch(null); choose(id); }}>{id === agent && <IconCheck size={14} />}{id}</button>)}</div>}
       {canRegister && !registerOpen && (
         <button
@@ -1289,6 +1464,10 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
       )}
     </div>
     {registerPanel}
-    {agent && <AgentConversations handoffs={handoffs} directReader={directReader} goalStopped={goalStopped} active={active} key={JSON.stringify([host, goalId, agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}
+    {agent && !registering && <AgentConversations
+      initial={original?.goalId === goalId && original.agentId === agent ? original : undefined}
+      key={JSON.stringify([host, goalId, binding?.goalInstanceId, agent, token, original?.sessionId])}
+      handoffs={handoffs} directReader={directReader} goalStopped={goalStopped} active={active} binding={binding}
+      goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}
   </>;
 }

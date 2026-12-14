@@ -6,7 +6,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Workdirs, isWithinWorkdirs } from '../src/workdirs.js';
-import { currentWorkbenchRoots, workbenchCandidates, workspaceRef } from '../src/adapters/loopx/core.js';
+import { currentWorkbenchRoots, registeredGoalRoot, workbenchCandidates, workspaceRef } from '../src/adapters/loopx/core.js';
 
 test('workspace discovery intersects Core write grants with local candidates', async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'workbench-discovery-')));
@@ -121,4 +121,62 @@ test('managed standalone Workbench installation checkouts never become a fallbac
     await currentWorkbenchRoots(await workbenchCandidates(cli, legacyManagedCheckout, []), core)(),
     [],
   );
+});
+
+test('workspace discovery and registeredGoalRoot isolate unrelated per-goal registry errors and fail closed on global ones', async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'workbench-registry-isolation-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const healthyRepo = join(root, 'healthy');
+  const brokenRepo = join(root, 'broken');
+  mkdirSync(healthyRepo);
+  mkdirSync(brokenRepo);
+  const cliFor = (payload: Record<string, unknown>, exitCode = 1) => ({
+    command: [process.execPath, '-e', `console.log(process.argv[1]); process.exit(${exitCode});`, JSON.stringify(payload), '--'],
+    registry: join(root, 'registry.json'),
+    cwd: root,
+  });
+
+  const scopedCli = cliFor({
+    ok: false,
+    goals: [
+      { id: 'goal-healthy', repo: healthyRepo, status: 'active' },
+      { id: 'goal-broken', repo: brokenRepo, status: 'active' },
+    ],
+    problems: ['goal-broken: missing adapter.kind'],
+    problem_diagnostics: [{
+      schema_version: 'loopx_contract_error_diagnostic_v0',
+      severity: 'error',
+      scope: 'goal',
+      code: 'registry_goal_missing_adapter_kind',
+      message: 'goal-broken: missing adapter.kind',
+      goal_id: 'goal-broken',
+    }],
+  }, 1);
+  assert.equal(await registeredGoalRoot('goal-healthy', scopedCli), healthyRepo);
+  assert.equal(await registeredGoalRoot('goal-broken', scopedCli), null);
+  assert.deepEqual((await workbenchCandidates(scopedCli, healthyRepo, [])).registered, [healthyRepo]);
+
+  const duplicateCli = cliFor({
+    ok: true,
+    goals: [
+      { id: 'goal-dup', repo: healthyRepo, status: 'active' },
+      { id: 'goal-dup', repo: brokenRepo, status: 'active' },
+    ],
+  }, 0);
+  assert.equal(await registeredGoalRoot('goal-dup', duplicateCli), null);
+
+  const globalCli = cliFor({
+    ok: false,
+    goals: [{ id: 'goal-healthy', repo: healthyRepo, status: 'active' }],
+    problems: ['non-object goal entry'],
+    problem_diagnostics: [{
+      schema_version: 'loopx_contract_error_diagnostic_v0',
+      severity: 'error',
+      scope: 'global',
+      code: 'registry_goal_not_object',
+      message: 'non-object goal entry',
+    }],
+  }, 1);
+  assert.equal(await registeredGoalRoot('goal-healthy', globalCli), null);
+  assert.deepEqual((await workbenchCandidates(globalCli, healthyRepo, [])).registered, []);
 });

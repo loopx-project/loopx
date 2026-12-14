@@ -36,6 +36,7 @@ def _mapping(value: Any) -> Mapping[str, Any]:
 
 def bounded_public_text(
     result: Mapping[str, Any], field: str, *, limit: int, required: bool, errors: list[str],
+    omit_if_overlong: bool = False,
 ) -> str | None:
     """Validate one bounded public-safe string field and record any error."""
     value = result.get(field)
@@ -48,7 +49,8 @@ def bounded_public_text(
         return None
     if not text:
         return None
-    if len(text) > limit:
+    overlong = len(text) > limit
+    if overlong and (required or not omit_if_overlong):
         errors.append(f"{field} exceeds {limit} characters")
         return None
     try:
@@ -56,7 +58,8 @@ def bounded_public_text(
     except ValueError as exc:
         errors.append(str(exc))
         return None
-    return text
+    # Inspect the full source for unsafe content even if it will be omitted.
+    return None if overlong else text
 
 
 def is_todoless_autonomous_replan_plan(plan: Mapping[str, Any]) -> bool:

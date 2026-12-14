@@ -209,7 +209,7 @@ interface LoopGoalGroup {
 }
 
 /** Partition the existing activity order without joining hosts or inferring a Goal from a title or cwd. */
-export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly { goalId: string; title: string }[] = []): LoopGoalGroup[] {
+export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly { goalId: string; title: string }[] = [], managedGoals: ReadonlySet<string> = new Set()): LoopGoalGroup[] {
   const directory = new Map(goals.map(goal => [goal.goalId, goal.title.trim() || goal.goalId]));
   const groups = new Map<string, LoopGoalGroup>();
   for (const item of items) {
@@ -231,6 +231,13 @@ export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly {
       groups.set(key, group);
     }
     group.items.push(item);
+  }
+  for (const goalId of managedGoals) {
+    const name = directory.get(goalId);
+    if (!name || [...groups.values()].some(group => group.available && group.goalId === goalId)) continue;
+    const key = JSON.stringify(['goal', '', goalId, false]);
+    const title = goalDisplayTitle(name);
+    groups.set(key, { key, goalId, hostId: '', available: true, title, editableTitle: title, items: [] });
   }
   const counts = new Map<string, number>();
   for (const { title } of groups.values()) counts.set(title, (counts.get(title) ?? 0) + 1);

@@ -808,6 +808,20 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     assert.equal(renderer.root.findAllByProps({ className: 'goal-files-row sidebar-core-goal' }).length, 0);
     assert.equal(renderer.root.findAllByProps({ className: 'group-empty top' }).length, 0);
     assert.equal(renderer.root.findByProps({ className: 'loop-goals-nav-count' }).children.join(''), '2');
+    const original = { goalId: 'g-managed', agentId: 'release-reviewer', sessionId: 'receiver',
+      executorId: 'local-adapter', instance: 'current', updatedAt: null };
+    let selectedReceiver;
+    await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [],
+      coreDirectory: { ...coreDirectory, originals: new Map([['g-managed', [original]]]),
+        openOriginal: row => { selectedReceiver = row; } },
+    })));
+    const receiver = renderer.root.findByProps({ title: 'release-reviewer · local-adapter' });
+    await act(async () => receiver.props.onClick());
+    assert.equal(selectedReceiver, original);
+    assert.equal(opened.length, 0);
+    await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [],
+      needsYouGoals: new Set(['g-managed']), coreDirectory })));
+
     assert.match(JSON.stringify(renderer.toJSON()), /loop-goals-nav-needs/);
     await act(async () => { goalsEntry.props.onClick(); });
     assert.equal(pageOpens, 1);

@@ -731,6 +731,21 @@ def _alternative_workspace_repair(
     return None
 
 
+def workspace_repair_decision(
+    service: Any, actor: Mapping[str, Any], session: Mapping[str, Any], guard: dict[str, Any],
+    routes: Sequence[str], *, first: bool,
+) -> Mapping[str, Any] | None:
+    """Use the same repair selection before opening a thread and on continuation."""
+    eligibility = (guard.get("automation_cadence_readback") or {}).get("eligibility") or {}
+    if guard.get("should_run") is not True or eligibility.get("eligible_now") is False:
+        return None
+    if guard.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
+        return guard
+    if first and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value:
+        return _alternative_workspace_repair(service, actor, session, guard, routes)
+    return None
+
+
 def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str], *,
                        session: Mapping[str, Any] | None = None, enrolling: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Use the same admitted directory in the idle preview, binding and execution."""
@@ -751,12 +766,7 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
         if eligibility.get("eligible_now") is False:
             record_check(controller, sid, "scheduled", next_eligible_at_ms=eligibility.get("next_eligible_at_ms"))
             return actor, guard
-        repair: Mapping[str, Any] | None = None
-        if guard.get("should_run") is True:
-            if action == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
-                repair = guard
-            elif action == EffectiveAction.NORMAL_RUN.value and not attempt:
-                repair = _alternative_workspace_repair(service, actor, session or {}, guard, routes)
+        repair = workspace_repair_decision(service, actor, session or {}, guard, routes, first=not attempt)
         if repair:
             from .managed_worktree import prepare_worktree
 

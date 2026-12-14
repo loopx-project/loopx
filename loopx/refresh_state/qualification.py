@@ -268,6 +268,7 @@ def qualify_vision_replan_and_completion(
             if settlement_identity is not None
             else None
         ),
+        staged_successor_id=goal_context.planning_source.staged_successor_id,
         receipt_bound_replan_review=settlement_replan_guard.get(
             "selected_review_source"
         ),
