@@ -1802,7 +1802,8 @@ for line in sys.stdin:
                        "summary": "Reviewed the workspace.", "next_action": "Await review."}
         incoming = Path(__file__).with_suffix(".request")
         expected = incoming.with_suffix(".return")
-        if expected.exists():
+        segment = Path(__file__).with_suffix(".progress")
+        if expected.exists() or segment.exists():
             import hashlib
             import shlex
 
@@ -1818,6 +1819,19 @@ for line in sys.stdin:
                 source = path.read_bytes()
                 assert hashlib.sha256(source).hexdigest() == packet["sha256"]
                 packet = json.loads(source)
+            if segment.exists():
+                warm = packet.get("continuity_basis") == "captured_file"
+                if warm:
+                    command = shlex.split(packet["recovery"]["command"])
+                    source = Path(command[command.index("--capture-file") + 1]).read_bytes()
+                    assert hashlib.sha256(source).hexdigest() == packet["recovery"]["sha256"]
+                    packet = json.loads(source)
+                item, = packet["items"]
+                assert item["brief"]["context"].endswith("Check the final appendix.")
+                assert item["recorded_decision"] is None
+                with segment.with_suffix(".continuity").open("a") as reads:
+                    print("warm" if warm else "full", file=reads)
+        if expected.exists():
             pages = packet.get("pages", [packet])
             received, = [r for page in pages for r in page.get("peer_returns", {}).get("items", [])]
             assert received["request_id"] == expected.read_text()
@@ -2211,8 +2225,22 @@ def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, p
     goal, worker = "bounded-review", "vt-worker"
     root = tmp_path.resolve()
     project, home, _, runtime, base = _bootstrap_goal(
-        root, goal_id=goal, agents=(worker,), init_git=True, provider=provider, write_scopes=("**",),
+        root, goal_id=goal, agents=(worker, "peer"), init_git=True, provider=provider, write_scopes=("**",),
     )
+    # Multiple registered members use independent checkouts, including the
+    # offline project whose synthetic origin has no remote tracking refs.
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=project, check=True)
+    brief = root / "brief.json"
+    brief.write_text(json.dumps({
+        "schema_version": "collaboration_brief_v0", "purpose": "Check the handbook",
+        "context": "Review the printed section. " * 180 + "Check the final appendix.",
+        "inputs": [], "constraints": [], "acceptance": ["Check retained sections"],
+        "return_requirement": "Report verified differences",
+    }))
+    code, sent, _ = _run_json(*base, "manager-inbox", "request", "--goal-id", goal, "--agent-id", "peer",
+        "--peer-agent-id", worker, "--operation-id", "verify", "--brief-file", str(brief),
+        cwd=project, home_dir=home)
+    assert code == 0 and sent["ok"], sent
     for args in (
         ["configure-goal", "--goal-id", goal, "--execution-replan-after-turns", "6"],
         ["todo", "add", "--goal-id", goal, "--role", "agent", "--claimed-by", worker,
@@ -2246,6 +2274,11 @@ def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, p
         calls = [json.loads(line) for line in trace.read_text().splitlines()]
         assert [call["policy"]["type"] for call in calls] == ["workspaceWrite"] * 6 + ["readOnly"] + ["workspaceWrite"] * 2 + ["readOnly"]
         assert len({call["thread"] for call in calls}) == 1
+        # Reuse within a work segment. Each policy transition starts cold,
+        # even on the same thread. Every supplied snapshot retained the request.
+        reads = trace.with_suffix(".continuity").read_text().splitlines()
+        assert len(reads) == len(calls) and reads[0] == "full" and "warm" in reads[1:6]
+        assert reads[6:] == ["full", "full", "warm", "full"], reads
         charges = _spend_run_rows(runtime, goal)
         assert len(charges) == len({row["turn_instance_id"] for row in charges}) == 9
         assert [row.get("todo_id") for row in charges] == [todo] * 6 + [None] + [todo] * 2

@@ -418,6 +418,20 @@ while an older complete snapshot can still be filtered locally.
 不匹配时显示失败，可重新展开重试。新分页客户端需要配套服务端；旧版完整快照仍可在
 本地筛选。此路径不新增权限、缓存、执行入口或独立能力。
 
+A resumed local managed Codex member can receive the changes to a large
+Inbox after the host follows every cursor. Quota verifies the previous file
+and reconstructs the current view before offering a comparison. Use it only
+with the fully read base identified by its SHA-256. After compaction or any
+uncertainty, read the current full Inbox with `recovery.command` through EOF
+and verify its digest. Review each complete item and its page guidance before
+acting. A new session, Goal lifetime or grant starts cold. Small reads, other
+hosts and the standalone CLI retain their existing views.
+
+本地托管 Codex 在同一会话续跑时，宿主仍读完收件箱的所有分页。大收件箱可复用
+Quota 核验过的文件差异。只有已读完摘要匹配的上一份原文时，才能沿用未变内容。
+压缩后或有疑问时，用 `recovery.command` 读完本轮原文并核对摘要。处理前要看完整
+条目和所在页的共享说明。切换会话、目标实例或授权后重新读取全量内容。
+
 The automatic agenda is a partial read (`read_complete=false`): it cannot fulfill
 the full Inbox read or replace its requirements. Before acting, read the current
 brief and independently assess its authority, evidence and constraints. The
