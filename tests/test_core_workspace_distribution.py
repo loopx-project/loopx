@@ -407,6 +407,7 @@ print(json.dumps({
             b"loopx/chat/manager.py,",
             b"loopx/chat/runtime.py,",
             b"loopx/chat/server.py,",
+            b"loopx/chat/session_open.py,",
             b"loopx/chat/store.py,",
         ):
             reduced = b"".join(row for row in original_record.splitlines(keepends=True)
