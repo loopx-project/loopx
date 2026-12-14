@@ -437,6 +437,48 @@ test('a fixed handoff keeps the visible prefix after indexing and reopening', as
   }
 });
 
+for (const position of [600, 601]) {
+  test(`fixed handoff resumes through event ${position} after closure and reopen`, async () => {
+    let h = await makeControllerHarness();
+    try {
+      for (const id of ['source', 'reader', 'earlier']) createThreadRow(h.store, id, h.cwd, id);
+      h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+      h.store.appendEvent('source', 'long', 'turn.started', { text: 'diagnose' });
+      for (let i = 2; i < position; i++) h.store.appendEvent('source', 'long', 'message.delta', { text: '.' });
+      const grant = (owner: string) => h.manager.references.grant(owner, [
+        h.manager.references.create({ kind: 'thread', sourceId: 'source' }),
+      ]);
+      grant('earlier');
+      const fail = (id: string) => h.store.appendEvent('source', 'long', 'tool.end', {
+        id, name: 'shell', status: 'failed', exit_code: 1, output: 'Error: ' + id,
+      });
+      fail('Visible987');
+      grant('reader');
+      const search = (query: string, owner = 'reader') =>
+        h.runHandoverCli(owner, ['session', 'search', 'source', '--query', query, '--execute']);
+      async function check() {
+        const first = await search('Visible987');
+        if (!first.receipt.result_count) assert.equal(first.receipt.reason_code, 'budget_truncated');
+        assert.equal((await search('Visible987')).context.hits?.[0]?.turn_id, 'long');
+        assert.equal((await search('Hidden987')).receipt.result_count, 0);
+        assert.equal((await search('Visible987', 'earlier')).receipt.result_count, 0);
+        assert.equal((await search('Visible987')).receipt.result_count, 1);
+      }
+      await check();
+      fail('Hidden987');
+      h.store.appendEvent('source', 'long', 'turn.done', { stopReason: 'end_turn' });
+      await check();
+      await h.close(true);
+      h = await makeControllerHarness(h.dir);
+      await check();
+      h.store.db.prepare('DELETE FROM context_reference_grants WHERE owner = ?').run('reader');
+      assert.equal((await search('Visible987')).receipt.provider_call_count, 0);
+    } finally {
+      await h.close();
+    }
+  });
+}
+
 test('Agent Handoff retrieval searches handover ancestors and granted thread references while enforcing upperSeq boundaries and scope isolation', async () => {
   const h = await makeControllerHarness();
   try {

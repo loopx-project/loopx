@@ -1355,6 +1355,11 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
   private schemaReady = false;
   private readonly maxEventsPerSync: number;
   private readonly maxCandidateTurns: number;
+  // Only reached after the caller's grants have been resolved for this read.
+  // Drop the mutable fold on completion and retain just its bounded projection.
+  private readonly snapshotTurns = new Map<string, ExtractedTurnRecord | {
+    cursor: number; acc: FoldedTurnAccumulator;
+  }>();
 
   constructor(
     private readonly store: Store,
@@ -1722,20 +1727,37 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     let remaining = this.maxEventsPerSync;
     for (const [turnId, index] of crossing) {
       const start = this.store.db.prepare(
-        'SELECT seq FROM events WHERE thread_id=? AND turn_id=? AND seq<=? ORDER BY seq LIMIT 1',
-      ).get(threadId, turnId, maxSeq) as { seq: number } | undefined;
+        'SELECT seq, ts FROM events WHERE thread_id=? AND turn_id=? AND seq<=? ORDER BY seq LIMIT 1',
+      ).get(threadId, turnId, maxSeq) as { seq: number; ts: string } | undefined;
       if (!start) continue;
-      if (!remaining) { backlogRemaining = true; break; }
-      let acc: FoldedTurnAccumulator | undefined;
-      for (const ev of this.store.iterateEvents(threadId, start.seq - 1, remaining + 1)) {
-        if (ev.seq > maxSeq) break;
-        if (!remaining) { backlogRemaining = true; break; }
-        remaining--;
-        if (ev.turnId !== turnId) continue;
-        acc ??= createTurnAccumulator(turnId, index, ev.seq, ev.ts);
-        if (!this.foldEvent(threadId, acc, ev)) { backlogRemaining = true; break; }
+      const key = JSON.stringify([threadId, turnId, maxSeq, start.seq, start.ts]);
+      const saved = this.snapshotTurns.get(key);
+      if (saved && !('cursor' in saved)) {
+        visible.push(saved);
+        continue;
       }
-      if (acc) visible.push(finalizeTurnAccumulator(threadId, acc, 'live_host_observation', true));
+      if (!remaining) { backlogRemaining = true; continue; }
+      const page = saved ?? {
+        cursor: start.seq - 1, acc: createTurnAccumulator(turnId, index, start.seq, start.ts),
+      };
+      let paused = false;
+      for (const ev of this.store.iterateEvents(threadId, page.cursor, remaining + 1)) {
+        if (ev.seq > maxSeq) break;
+        if (!remaining) { paused = true; break; }
+        remaining--;
+        if (ev.turnId === turnId && !this.foldEvent(threadId, page.acc, ev)) {
+          paused = true;
+          break;
+        }
+        page.cursor = ev.seq;
+      }
+      const record = finalizeTurnAccumulator(threadId, page.acc, 'live_host_observation', true);
+      visible.push(record);
+      if (paused) backlogRemaining = true;
+      this.snapshotTurns.set(key, paused ? page : record);
+      if (this.snapshotTurns.size > this.maxCandidateTurns) {
+        this.snapshotTurns.delete(this.snapshotTurns.keys().next().value!);
+      }
     }
     return { ...sync, hotTail: visible, backlogRemaining };
   }
