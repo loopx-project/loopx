@@ -8,10 +8,13 @@ and receiver adoption remain separate effects with their own receipts.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import os
 from pathlib import Path
+import stat
 from typing import Any
 
 from ...agent_registry import registered_agent_ids_for_goal
+from ...paths import validate_goal_id_path_segment
 from ...codex_app_thread_activity import (
     codex_thread_observers,
     observe_codex_thread_execution_identity,
@@ -44,9 +47,37 @@ PEER_HOST_ROUTE_SCHEMA_VERSION = "loopx_peer_host_route_v0"
 MAX_PUBLISHED_CANDIDATES = 3
 
 
+def _validate_route_text_arg(value: object, *, flag: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{flag} must be non-empty")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{flag} contains invalid control characters")
+    if value != value.strip():
+        raise ValueError(f"{flag} must not have leading or trailing whitespace")
+    return value
+
+
+def _read_regular_registry_bytes(path: Path) -> bytes:
+    raw_text = str(path)
+    if not raw_text.strip() or "\x00" in raw_text:
+        raise ValueError("invalid registry path")
+    try:
+        expanded = path.expanduser()
+    except RuntimeError as exc:
+        raise ValueError("registry home directory could not be expanded") from exc
+    lst = expanded.lstat()
+    st = expanded.stat() if stat.S_ISLNK(lst.st_mode) else lst
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("registry must be a regular file")
+    with expanded.open("rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("registry must be a regular file")
+        return handle.read()
+
+
 def _read_route_registry(path: Path) -> dict[str, Any]:
     """A route requires a complete source, never a synthetic empty registry."""
-    registry = decode_registry_snapshot(path, path.expanduser().read_bytes())
+    registry = decode_registry_snapshot(path, _read_regular_registry_bytes(path))
     goals = registry.get("goals")
     if not isinstance(goals, list) or any(
         not isinstance(goal, dict) or not isinstance(goal.get("id"), str)
@@ -140,6 +171,33 @@ def resolve_peer_host_route(
     read it, or that this caller has permission to submit to that host.
     """
 
+    try:
+        goal_id = validate_goal_id_path_segment(
+            _validate_route_text_arg(goal_id, flag="--goal-id")
+        )
+        agent_id = _validate_route_text_arg(agent_id, flag="--agent-id")
+        if host_surface is not None:
+            host_surface = _validate_route_text_arg(
+                host_surface, flag="--host-surface"
+            )
+        if thread_link is not None:
+            thread_link = _validate_route_text_arg(thread_link, flag="--thread-link")
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "schema_version": PEER_HOST_ROUTE_SCHEMA_VERSION,
+            "goal_id": None,
+            "agent_id": None,
+            "status": "unavailable",
+            "reason": "invalid_request",
+            "error": str(exc),
+            "candidate_count": 0,
+            "candidates": [],
+            "selected_route": None,
+            "host_delivery": "not_attempted",
+            "authority": "locator_only",
+        }
+
     result: dict[str, Any] = {
         "ok": True,
         "schema_version": PEER_HOST_ROUTE_SCHEMA_VERSION,
@@ -155,7 +213,7 @@ def resolve_peer_host_route(
     }
     try:
         registry = _read_route_registry(registry_path)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RuntimeError):
         return _unavailable_registry(result)
     goal = find_registry_goal(registry, goal_id)
     if goal is None or agent_id not in registered_agent_ids_for_goal(goal):
@@ -234,7 +292,7 @@ def resolve_peer_host_route(
     # Host I/O must not hide a newly bound alternative or a revoked registration.
     try:
         latest_registry = _read_route_registry(registry_path)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RuntimeError):
         return _unavailable_registry(result)
     latest_goal = find_registry_goal(latest_registry, goal_id)
     if latest_goal is None or agent_id not in registered_agent_ids_for_goal(latest_goal):

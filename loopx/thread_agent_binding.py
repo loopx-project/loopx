@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -169,7 +170,10 @@ def host_thread_deep_link_locator(value: Any) -> dict[str, str]:
 
 
 def _normalized_host_surface(value: Any) -> str:
-    surface = str(value or "").strip()
+    raw = str(value or "")
+    if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        raise ValueError("host_surface must be a compact public-safe token")
+    surface = raw.strip()
     if not surface:
         raise ValueError("host_surface is required for a thread binding")
     if len(surface) > 64 or any(char.isspace() for char in surface):
@@ -516,6 +520,36 @@ def _registry_binding_resolution(
     return result
 
 
+def _validate_readable_registry_path(registry_path: Path) -> Path:
+    raw_text = str(registry_path)
+    if not raw_text.strip() or "\x00" in raw_text:
+        raise OSError("invalid registry path")
+    try:
+        expanded = registry_path.expanduser()
+    except RuntimeError as exc:
+        raise OSError("registry home directory could not be expanded") from exc
+    for ancestor in expanded.parents:
+        try:
+            lst = ancestor.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(lst.st_mode):
+            st = ancestor.stat()
+        else:
+            st = lst
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError("registry parent must be a directory")
+        break
+    try:
+        lst = expanded.lstat()
+    except FileNotFoundError:
+        return expanded
+    st = expanded.stat() if stat.S_ISLNK(lst.st_mode) else lst
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("registry must be a regular file")
+    return expanded
+
+
 def resolve_registry_thread_agent_binding(
     *,
     registry_path: Path,
@@ -534,7 +568,13 @@ def resolve_registry_thread_agent_binding(
         )
     except ValueError as exc:
         raise ThreadBindingRequestError("thread binding request is invalid") from exc
-    payload = load_registry(registry_path) if registry_snapshot is None else registry_snapshot
+    if registry_snapshot is None:
+        validated_path = _validate_readable_registry_path(registry_path)
+        payload = load_registry(validated_path)
+    else:
+        payload = registry_snapshot
+    if not isinstance(payload, dict):
+        raise ValueError("registry must contain a JSON object")
     raw_matches = [
         match
         for goal in registry_goals(payload)

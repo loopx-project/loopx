@@ -4,6 +4,7 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 
+from ..cli_runtime import add_subcommand_format, output_format
 from ..thread_agent_binding import (
     THREAD_BINDING_RESOLUTION_SCHEMA_VERSION,
     ThreadBindingRequestError,
@@ -43,7 +44,7 @@ def _render_thread_binding_resolution_markdown(payload: dict[str, object]) -> st
 
 
 def register_registry_thread_resolution_command(
-    subparsers: argparse._SubParsersAction,
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
     parser = subparsers.add_parser(
         "resolve-agent-thread",
@@ -52,6 +53,7 @@ def register_registry_thread_resolution_command(
             "the current project registry."
         ),
     )
+    add_subcommand_format(parser)
     reference = parser.add_mutually_exclusive_group(required=True)
     reference.add_argument(
         "--thread-id", help="Stable opaque host thread id."
@@ -71,6 +73,7 @@ def register_registry_thread_resolution_command(
         "resolve-peer-route",
         help="Preview the exact observed host task for an existing registered peer.",
     )
+    add_subcommand_format(peer)
     peer.add_argument("--goal-id", required=True)
     peer.add_argument("--agent-id", required=True)
     peer.add_argument(
@@ -85,6 +88,7 @@ def _render_peer_route_markdown(payload: dict[str, object]) -> str:
     lines = [
         "# LoopX Peer Host Route",
         "",
+        f"- ok: `{payload.get('ok')}`",
         f"- status: `{payload.get('status')}`",
         f"- reason: `{payload.get('reason')}`",
         f"- candidate_count: `{payload.get('candidate_count')}`",
@@ -94,6 +98,10 @@ def _render_peer_route_markdown(payload: dict[str, object]) -> str:
     if isinstance(selected, dict):
         lines.append(f"- selected_host_surface: `{selected.get('host_surface')}`")
         lines.append(f"- selected_thread_id: `{selected.get('thread_id')}`")
+    if payload.get("next_action"):
+        lines.append(f"- next_action: {payload.get('next_action')}")
+    if payload.get("error"):
+        lines.extend(["", str(payload["error"])])
     return "\n".join(lines)
 
 
@@ -105,8 +113,10 @@ def handle_registry_thread_resolution_command(
 ) -> int | None:
     if args.command not in REGISTRY_THREAD_RESOLUTION_COMMANDS:
         return None
+    fmt = output_format(args)
     if args.command == "resolve-peer-route":
         from ..control_plane.collaboration.peer_host_route import (
+            PEER_HOST_ROUTE_SCHEMA_VERSION,
             resolve_peer_host_route,
         )
 
@@ -118,15 +128,18 @@ def handle_registry_thread_resolution_command(
                 thread_link=args.thread_link,
                 host_surface=args.host_surface,
             )
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             payload = {
                 "ok": False,
+                "schema_version": PEER_HOST_ROUTE_SCHEMA_VERSION,
                 "status": "unavailable",
                 "reason": "registry_unavailable",
+                "candidate_count": None,
+                "candidates": [],
                 "selected_route": None,
                 "host_delivery": "not_attempted",
             }
-        print_payload(payload, args.format, _render_peer_route_markdown)
+        print_payload(payload, fmt, _render_peer_route_markdown)
         return 0 if payload.get("ok") else 1
     host_surface = args.host_surface
     try:
@@ -159,5 +172,5 @@ def handle_registry_thread_resolution_command(
                 else "thread binding authority could not be read"
             ),
         }
-    print_payload(payload, args.format, _render_thread_binding_resolution_markdown)
+    print_payload(payload, fmt, _render_thread_binding_resolution_markdown)
     return 0 if payload.get("ok") else 1
