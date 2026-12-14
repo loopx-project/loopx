@@ -81,7 +81,12 @@ def inspect_cli_compatibility_distribution(
 
 
 def split_cli_compatibility_ready() -> bool:
-    return bool(inspect_cli_compatibility_distribution()["ready"])
+    if not inspect_cli_compatibility_distribution()["ready"]:
+        return False
+    # The full parser imports the Chat server even for unrelated commands.
+    from .cli_runtime import inspect_workspace_distribution
+
+    return bool(inspect_workspace_distribution(builtin_cli_present=False)["ready"])
 
 
 @dataclass(frozen=True)

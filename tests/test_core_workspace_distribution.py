@@ -57,6 +57,8 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert all(sha256(workspace_zip.read(prefix + name)).hexdigest() == digest
                    for name, digest in manifest["files"].items())
         assert "loopx/chat_server.py" in workspace_zip.namelist()
+        assert "loopx/chat/actions.py" in workspace_zip.namelist()
+        assert "loopx/chat_actions.py" not in set(workspace_zip.namelist()) | set(core_zip.namelist())
         assert "loopx/chat/manager_context.py" in workspace_zip.namelist()
         assert "loopx/chat/loopx_mode.py" in workspace_zip.namelist()
         assert "loopx/chat_loopx_mode.py" not in workspace_zip.namelist()
@@ -372,11 +374,21 @@ analysis = "loopx/capabilities/benchmark_toolkit/trajectory_assessment_store.py"
 print(json.dumps({
     "module": str(Path(owner.locate_file("loopx/dashboard_launcher.py"))),
     "chat_store": str(Path(owner.locate_file("loopx/chat_store.py"))),
+    "record": str(next(item.locate() for item in owner.files if item.name == "RECORD")),
     "loopx_mode": str(Path(owner.locate_file("loopx/chat/loopx_mode.py"))),
     "bundle_manifest": str(Path(owner.locate_file("loopx/web/chat/bundle-manifest.json"))),
     "has_analysis": any(p.as_posix() == analysis for p in core.files),
 }))
 """)
+    record = Path(installed["record"])
+    original_record = record.read_bytes()
+    try:
+        record.write_bytes(b"".join(
+            row for row in original_record.splitlines(keepends=True) if not row.startswith(b"loopx/chat/actions.py,")
+        ))
+        assert "loopx dashboard" not in _run(core_python, ["--help"], workspace).stdout
+    finally:
+        record.write_bytes(original_record)
     combined = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
     assert combined["package_fingerprint"] != before["package_fingerprint"]
     help_text = _run(core_python, ["--help"], workspace).stdout
