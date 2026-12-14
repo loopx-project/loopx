@@ -1269,6 +1269,47 @@ test('a new worker Turn cannot inherit an outstanding review of its predecessor'
   }
 });
 
+test('an owner verdict cannot settle a replacement Turn while evidence is being read', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Report', objective: 'prepare report', cwd: h.workdir, doneWhen: ['verified'] }],
+    });
+    const { id, threadId } = plan.tasks[0]!;
+    await waitFor(() => h.ledger.dispatch.getTask(id)?.status === 'idle');
+    const service = h.ledger.supervision;
+    const reader = service as unknown as { collectReadonlyGitEvidence(cwd: string): Promise<string | null> };
+    const read = reader.collectReadonlyGitEvidence.bind(service);
+    let reading = false;
+    reader.collectReadonlyGitEvidence = async cwd => {
+      reading = true;
+      await gate;
+      return read(cwd);
+    };
+    const accept = () => fetch(`http://127.0.0.1:${h.port}/api/steward/tasks/${id}/review`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ verdict: 'accepted', summary: 'Report checked' }),
+    });
+    const stale = accept();
+    await waitFor(() => reading);
+    await h.manager.startTurn(threadId!, { text: 'Revise the report' });
+    await waitFor(() => h.store.listTurns(threadId!).length === 2 && h.store.getThread(threadId!)?.status === 'idle');
+    release();
+    assert.equal((await stale).status, 409);
+    assert.equal(h.ledger.dispatch.getTask(id)?.status, 'idle');
+    assert.deepEqual(service.listTaskReviews(id), []);
+    assert.equal(service.memory.list({ projectRoot: h.workdir }).length, 0);
+    assert.equal((await accept()).status, 200);
+    assert.equal(h.ledger.dispatch.getTask(id)?.status, 'completed');
+    assert.deepEqual(service.listTaskReviews(id).map(row => row.turnId), [h.store.latestStartedTurn(threadId!)!.turnId]);
+  } finally {
+    release();
+    await h.cleanup();
+  }
+});
+
 test('in-flight automatic review re-verifies grant, global switch, turn, and explicit manual acceptance before committing', async () => {
   const runScenario = async (intervention: 'revoke' | 'disable_global' | 'user_turn' | 'manual_accept' | 'none') => {
     let releaseReview!: () => void;

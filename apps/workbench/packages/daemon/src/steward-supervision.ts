@@ -2576,7 +2576,8 @@ export class StewardSupervisionService {
     }
 
     this.assertTaskReviewActive(task.id);
-    if (!opts.verdict && threadId && !opts.automatic) {
+    // Explicit owner verdicts also await Git evidence and can outlive the reviewed Turn.
+    if (threadId && !opts.automatic) {
       const live = this.opts.dispatch.getTask(taskId);
       const currentTurn = this.opts.store.latestStartedTurn(threadId)?.turnId ?? live?.lastTurnId;
       if (live?.threadId !== threadId || currentTurn !== latestTurnId ||
