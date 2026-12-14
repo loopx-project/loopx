@@ -195,6 +195,19 @@ export function planReceiverActions(params: JsonObject): JsonObject {
     if (typeof id !== "string" || !BARE_SHA256_PATTERN.test(id) || items.has(id)) return invalid();
     items.set(id, row);
   }
+  // Peer results belong to the requester. Their immutable version and read
+  // token come from this work invocation, independent of incoming briefs.
+  const peers = new Map<string, string>();
+  if (params.peer_returns !== undefined && !Array.isArray(params.peer_returns)) return invalid();
+  for (const value of (params.peer_returns ?? []) as unknown[]) {
+    const row = requireJsonObject(value, "supplied peer conclusion");
+    const {request_id: id, result_key: key, read_token: token} = row;
+    if (typeof id !== "string" || !BARE_SHA256_PATTERN.test(id)
+        || typeof key !== "string" || (key !== "conclusion" && !UPDATE_KEY.test(key))
+        || typeof token !== "string" || !BARE_SHA256_PATTERN.test(token)
+        || peers.has(id + ":" + key)) return invalid();
+    peers.set(id + ":" + key, token);
+  }
   const keys = ["request_id", "decision", "reason", "link_current_todo", "phase", "reply_text", "remaining_work"];
   function bounded(value: unknown, max: number) {
     if (typeof value !== "string" || !value.trim() || [...value].length > max || /[\uD800-\uDFFF]/u.test(value)) return invalid();
@@ -202,6 +215,15 @@ export function planReceiverActions(params: JsonObject): JsonObject {
   }
   const actions = params.actions.map(value => {
     const input = requireJsonObject(value, "receiver action");
+    if (Object.hasOwn(input, "disposition")) {
+      const {request_id, result_key, read_token, disposition} = input;
+      if (!params.todo_id || Object.keys(input).length !== 4 || typeof request_id !== "string"
+          || typeof result_key !== "string" || typeof read_token !== "string"
+          || peers.get(request_id + ":" + result_key) !== read_token
+          || (disposition !== "accepted" && disposition !== "deferred" && disposition !== "rejected")) return invalid();
+      peers.delete(request_id + ":" + result_key);
+      return {request_id, result_key, read_token, disposition};
+    }
     if (Object.keys(input).some(key => !keys.includes(key))) return invalid();
     const id = input.request_id;
     if (typeof id !== "string") return invalid();

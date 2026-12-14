@@ -443,7 +443,7 @@ async function pendingPage(source: InboxSource, params: JsonObject, boundReader:
   const includeSettled = source.recipient ? params.include_settled === true : attentionOnly && boundReader;
   // The replan reader can reuse incoming summaries without acquiring result
   // offers or changing which settled requests belong to its attention list.
-  const summarizeAssessed = boundReader || params.operation === "receiver_read"
+  const summarizeAssessed = (boundReader && params.include_remaining_briefs !== true) || params.operation === "receiver_read"
     && params.summarize_assessed_requests === true;
   const entries: {item: JsonObject; summary: boolean}[] = [];
   let nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
@@ -1011,7 +1011,7 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
       let plan: ReturnType<typeof planPeerDelivery>;
       try {
         plan = planPeerDelivery(stored, key, reply, present(path) ? readRecord(path) : null,
-          turn, params, params.operation === "returns");
+          turn, params, params.operation === "returns" || params.private_work_answer === true);
       } catch (error) {
         // Keep the invalid receipt for recovery. Storage, locking and
         // original-conversation failures still reject the read operation.
