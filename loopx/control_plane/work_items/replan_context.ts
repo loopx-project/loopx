@@ -199,8 +199,11 @@ function reviewCoreBasis(core: JsonObject, agent: string | null): JsonObject {
     const requirements = row.requirements.map(item => {
       const requirement = objectOrNull(item);
       const review = objectOrNull(requirement?.agent_review);
+      // The outcome owner projects basis_current for both whole reviews
+      // and item patches. Only a patch necessarily carries its own digest.
+      const basis = review?.basis_digest === undefined ? row.basis_digest : review.basis_digest;
       if (requirement?.status !== "unverified" || review?.independently_verified !== false
-          || review.basis_current !== true || !BARE_SHA256_PATTERN.test(String(review.basis_digest))) return item;
+          || review.basis_current !== true || typeof basis !== "string" || !BARE_SHA256_PATTERN.test(basis)) return item;
       const {note: _note, evidence_refs: _refs, ...decision} = review;
       reviewed = true;
       return {...requirement, agent_review: decision};
