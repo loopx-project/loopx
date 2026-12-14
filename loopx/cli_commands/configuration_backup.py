@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from ..capabilities.configuration_backup import capture_configuration_backup, compare_configuration_backups, restore_configuration_backup, verify_configuration_backup
 from ..history import load_registry
@@ -40,14 +41,47 @@ def render_configuration_backup(payload):
         ("ok", "status", "sha256", "goal_count", "machine_configuration_present", "written", "readback_verified", "activation_performed", "error") if key in payload]) + "\n"
 
 
+def _require_non_empty_path(value: str, flag: str) -> Path:
+    if not str(value).strip():
+        raise ValueError(f"{flag} must be a non-empty path")
+    return Path(str(value)).expanduser()
+
+
+def _resolve_export_runtime_root(
+    registry_path: Path, runtime_root_arg: str | None
+) -> Path:
+    expanded_registry = registry_path.expanduser()
+    if expanded_registry.is_symlink() and not expanded_registry.exists():
+        raise FileNotFoundError(f"registry path is a broken symlink: {registry_path}")
+    if runtime_root_arg is not None and not str(runtime_root_arg).strip():
+        raise ValueError("--runtime-root must be a non-empty path")
+    registry = load_registry(registry_path) if expanded_registry.exists() else {}
+    if runtime_root_arg is None:
+        raw_common = registry.get("common_runtime_root")
+        if raw_common is not None and (
+            not isinstance(raw_common, str) or not raw_common.strip()
+        ):
+            raise ValueError("registry common_runtime_root must be a non-empty path")
+    return resolve_runtime_root(
+        registry, runtime_root_arg, registry_path=registry_path
+    )
+
+
+def _read_json_file(value: str, flag: str) -> Any:
+    path = _require_non_empty_path(value, flag)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def handle_configuration_backup(args, *, registry_path, print_payload, output_format):
     try:
         if args.configuration_backup_command == "export":
-            runtime = resolve_runtime_root(load_registry(registry_path) if registry_path.exists() else {}, args.runtime_root, registry_path=registry_path)
+            path = _require_non_empty_path(args.output, "--output")
+            if args.goal_id and any(not str(item).strip() for item in args.goal_id):
+                raise ValueError("--goal-id must be non-empty")
+            runtime = _resolve_export_runtime_root(registry_path, args.runtime_root)
             backup = capture_configuration_backup(registry_path=registry_path, runtime_root=runtime, goal_ids=args.goal_id)
             payload = {**verify_configuration_backup(backup), "status": "preview", "written": False}
             if args.execute:
-                path = Path(args.output).expanduser()
                 # Keep backups immutable, including dangling symlink destinations.
                 path.parent.mkdir(parents=True, exist_ok=True)
                 stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
@@ -66,13 +100,25 @@ def handle_configuration_backup(args, *, registry_path, print_payload, output_fo
                     raise RuntimeError("configuration backup export readback mismatch")
                 payload.update(status="exported", written=True)
         elif args.configuration_backup_command == "compare":
-            before = json.loads(Path(args.before).expanduser().read_text(encoding="utf-8"))
-            after = json.loads(Path(args.after).expanduser().read_text(encoding="utf-8"))
+            before = _read_json_file(args.before, "--before")
+            after = _read_json_file(args.after, "--after")
             payload = compare_configuration_backups(before, after)
         else:
-            backup = json.loads(Path(args.input).expanduser().read_text(encoding="utf-8"))
-            payload = (verify_configuration_backup(backup) if args.configuration_backup_command == "verify" else
-                restore_configuration_backup(backup, destination=Path(args.destination).expanduser(), expected_sha256=args.expected_sha256, execute=args.execute))
+            backup = _read_json_file(args.input, "--input")
+            if args.configuration_backup_command == "verify":
+                payload = verify_configuration_backup(backup)
+            else:
+                destination = _require_non_empty_path(
+                    args.destination, "--destination"
+                )
+                if not str(args.expected_sha256).strip():
+                    raise ValueError("--expected-sha256 must not be empty")
+                payload = restore_configuration_backup(
+                    backup,
+                    destination=destination,
+                    expected_sha256=args.expected_sha256,
+                    execute=args.execute,
+                )
     except Exception as exc:
         payload = {"ok": False, "error": str(exc), "activation_performed": False}
     print_payload(payload, output_format(args), render_configuration_backup)
