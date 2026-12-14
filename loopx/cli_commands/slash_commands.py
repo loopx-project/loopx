@@ -9,6 +9,7 @@ from pathlib import Path
 from ..hosts.pi.installation import inspect_pi_installations, render_pi_installation_markdown
 from ..slash_command_install import (
     SCHEMA_VERSION as SLASH_COMMAND_INSTALL_SCHEMA_VERSION,
+    _normalize_surfaces,
     install_slash_commands,
     render_slash_command_install_markdown,
 )
@@ -255,16 +256,26 @@ def _render_install_markdown(payload: dict[str, object]) -> str:
             if operation == "uninstall"
             else "# LoopX Slash Command Install"
         )
-        return "\n".join(
-            [
-                heading,
-                "",
-                "- ok: `False`",
-                f"- operation: `{operation}`",
-                f"- execute: `{payload.get('execute')}`",
-                f"- reason: {payload['reason']}",
-            ]
-        )
+        lines = [
+            heading,
+            "",
+            "- ok: `False`",
+            f"- operation: `{operation}`",
+            f"- execute: `{payload.get('execute')}`",
+        ]
+        if payload.get("failure_phase"):
+            lines.append(f"- failure_phase: `{payload['failure_phase']}`")
+        if "partial_write_possible" in payload:
+            lines.append(
+                f"- partial_write_possible: `{payload['partial_write_possible']}`"
+            )
+        raw_surfaces = payload.get("effective_surfaces")
+        if isinstance(raw_surfaces, list) and raw_surfaces:
+            lines.append(
+                f"- surfaces: `{','.join(str(item) for item in raw_surfaces)}`"
+            )
+        lines.append(f"- reason: {payload['reason']}")
+        return "\n".join(lines)
     return render_slash_command_install_markdown(payload)
 
 
@@ -335,7 +346,7 @@ def _resolve_agy_binding_paths(
     return agy_registry, agy_runtime_root
 
 
-def _run_install_or_uninstall(
+def _prepare_install_options(
     args: argparse.Namespace,
     *,
     execute: bool,
@@ -362,34 +373,59 @@ def _run_install_or_uninstall(
         registry_path=registry_path,
         registry_was_configured=registry_was_configured,
     )
-    return install_slash_commands(
-        execute=execute,
-        uninstall=bool(args.uninstall),
-        with_goal_bridge=bool(args.with_goal_bridge),
-        with_agy_mcp=bool(getattr(args, "with_agy_mcp", False)),
-        with_agy_hooks=bool(getattr(args, "with_agy_hooks", False)),
-        surfaces=args.surface,
-        cli_bin=effective_cli_bin,
-        include_legacy_aliases=not bool(args.no_legacy_aliases),
-        codex_home=_validate_optional_home_dir(args.codex_home, "--codex-home"),
-        claude_home=_validate_optional_home_dir(args.claude_home, "--claude-home"),
-        opencode_home=_validate_optional_home_dir(args.opencode_home, "--opencode-home"),
-        gemini_home=_validate_optional_home_dir(args.gemini_home, "--gemini-home"),
-        cursor_home=_validate_optional_home_dir(args.cursor_home, "--cursor-home"),
-        zcode_home=_validate_optional_home_dir(
+    return {
+        "execute": execute,
+        "uninstall": bool(args.uninstall),
+        "with_goal_bridge": bool(args.with_goal_bridge),
+        "with_agy_mcp": bool(getattr(args, "with_agy_mcp", False)),
+        "with_agy_hooks": bool(getattr(args, "with_agy_hooks", False)),
+        "surfaces": args.surface,
+        "cli_bin": effective_cli_bin,
+        "include_legacy_aliases": not bool(args.no_legacy_aliases),
+        "codex_home": _validate_optional_home_dir(args.codex_home, "--codex-home"),
+        "claude_home": _validate_optional_home_dir(args.claude_home, "--claude-home"),
+        "opencode_home": _validate_optional_home_dir(
+            args.opencode_home, "--opencode-home"
+        ),
+        "gemini_home": _validate_optional_home_dir(args.gemini_home, "--gemini-home"),
+        "cursor_home": _validate_optional_home_dir(args.cursor_home, "--cursor-home"),
+        "zcode_home": _validate_optional_home_dir(
             getattr(args, "zcode_home", None), "--zcode-home"
         ),
-        agy_home=_validate_optional_home_dir(
+        "agy_home": _validate_optional_home_dir(
             getattr(args, "agy_home", None), "--agy-home"
         ),
-        agy_goal_id=agy_goal_id,
-        agy_agent_id=agy_agent_id,
-        agy_conversation_id=agy_conversation_id,
-        agy_runtime_root=agy_runtime_root,
-        agy_registry=agy_registry,
-        pi_project=str(pi_project),
-        pi_scope=args.pi_scope,
-    )
+        "agy_goal_id": agy_goal_id,
+        "agy_agent_id": agy_agent_id,
+        "agy_conversation_id": agy_conversation_id,
+        "agy_runtime_root": agy_runtime_root,
+        "agy_registry": agy_registry,
+        "pi_project": str(pi_project),
+        "pi_scope": args.pi_scope,
+    }
+
+
+def _install_error_payload(
+    *,
+    operation: str,
+    execute: bool,
+    requested_surfaces: list[str],
+    effective_surfaces: list[str],
+    failure_phase: str,
+    partial_write_possible: bool,
+    reason: str,
+) -> dict[str, object]:
+    return {
+        "ok": False,
+        "schema_version": SLASH_COMMAND_INSTALL_SCHEMA_VERSION,
+        "operation": operation,
+        "execute": execute,
+        "failure_phase": failure_phase,
+        "partial_write_possible": partial_write_possible,
+        "requested_surfaces": requested_surfaces,
+        "effective_surfaces": effective_surfaces,
+        "reason": reason,
+    }
 
 
 def handle_slash_commands_command(
@@ -434,23 +470,37 @@ def handle_slash_commands_command(
     if args.install or args.uninstall or args.dry_run:
         execute = bool((args.install or args.uninstall) and not args.dry_run)
         operation = "uninstall" if args.uninstall else "install"
+        requested_surfaces = list(args.surface) if args.surface else ["all"]
         try:
-            payload = _run_install_or_uninstall(
+            options = _prepare_install_options(
                 args,
                 execute=execute,
                 registry_path=registry_path,
                 registry_was_configured=registry_was_configured,
             )
         except (ValueError, OSError) as exc:
-            payload = {
-                "ok": False,
-                "schema_version": SLASH_COMMAND_INSTALL_SCHEMA_VERSION,
-                "operation": operation,
-                "execute": execute,
-                "requested_surfaces": list(args.surface) if args.surface else [],
-                "effective_surfaces": [],
-                "reason": str(exc),
-            }
+            payload = _install_error_payload(
+                operation=operation,
+                execute=execute,
+                requested_surfaces=requested_surfaces,
+                effective_surfaces=[],
+                failure_phase="preflight_validation",
+                partial_write_possible=False,
+                reason=str(exc),
+            )
+        else:
+            try:
+                payload = install_slash_commands(**options)  # type: ignore[arg-type]
+            except (ValueError, OSError) as exc:
+                payload = _install_error_payload(
+                    operation=operation,
+                    execute=execute,
+                    requested_surfaces=requested_surfaces,
+                    effective_surfaces=_normalize_surfaces(args.surface),
+                    failure_phase="execution",
+                    partial_write_possible=execute,
+                    reason=str(exc),
+                )
         print_payload(payload, output_format(args), _render_install_markdown)
         return 0 if payload.get("ok") is True else 1
     try:

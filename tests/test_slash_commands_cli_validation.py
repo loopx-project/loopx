@@ -96,6 +96,9 @@ def test_slash_commands_rejects_blank_home_flags_without_fallback_writes(
     assert payload["schema_version"] == "loopx_slash_command_install_v0"
     assert payload["operation"] == expected_operation
     assert payload["execute"] is expected_execute
+    assert payload["failure_phase"] == "preflight_validation"
+    assert payload["partial_write_possible"] is False
+    assert payload["effective_surfaces"] == []
     assert flag in payload["reason"]
     assert list((tmp_path / "home").iterdir()) == []
     assert list(cwd.iterdir()) == []
@@ -493,3 +496,106 @@ def test_slash_commands_handles_tilde_expansion_and_unresolvable_user_home(
         assert payload["ok"] is False
         assert payload["schema_version"] == expected_schema
         assert expected_flag in payload["reason"]
+
+
+def test_slash_commands_dual_host_preflight_rejection_vs_partial_execution_failure(
+    tmp_path: Path,
+) -> None:
+    # 1) Preflight rejection on second host prevents any writes to the first host.
+    preflight_codex = tmp_path / "preflight-codex"
+    preflight_codex.mkdir()
+    preflight_proc = _run_cli(
+        [
+            "--format",
+            "json",
+            "slash-commands",
+            "--install",
+            "--surface",
+            "codex",
+            "--surface",
+            "claude-code",
+            "--codex-home",
+            str(preflight_codex),
+            "--claude-home",
+            "",
+        ],
+        tmp_path=tmp_path,
+    )
+    assert preflight_proc.returncode == 1, preflight_proc.stderr
+    assert "Traceback" not in preflight_proc.stderr
+    preflight_payload = json.loads(preflight_proc.stdout)
+    assert preflight_payload["ok"] is False
+    assert preflight_payload["schema_version"] == "loopx_slash_command_install_v0"
+    assert preflight_payload["failure_phase"] == "preflight_validation"
+    assert preflight_payload["partial_write_possible"] is False
+    assert preflight_payload["requested_surfaces"] == ["codex", "claude-code"]
+    assert preflight_payload["effective_surfaces"] == []
+    assert "--claude-home" in preflight_payload["reason"]
+    assert list(preflight_codex.iterdir()) == []
+    assert list((tmp_path / "home").iterdir()) == []
+
+    # 2) Mid-execution failure on second host preserves resolved effective_surfaces
+    #    and flags partial_write_possible=True so callers know first host may be written.
+    codex_dir = tmp_path / "host-a"
+    claude_dir = tmp_path / "host-b"
+    codex_dir.mkdir()
+    claude_dir.mkdir()
+    conflict_file = claude_dir / "skills"
+    conflict_sentinel = "user-owned-conflict-file\n"
+    conflict_file.write_text(conflict_sentinel, encoding="utf-8")
+
+    partial_proc = _run_cli(
+        [
+            "--format",
+            "json",
+            "slash-commands",
+            "--install",
+            "--surface",
+            "codex",
+            "--surface",
+            "claude-code",
+            "--codex-home",
+            str(codex_dir),
+            "--claude-home",
+            str(claude_dir),
+        ],
+        tmp_path=tmp_path,
+    )
+    assert partial_proc.returncode == 1, partial_proc.stderr
+    assert "Traceback" not in partial_proc.stderr
+    partial_payload = json.loads(partial_proc.stdout)
+    assert partial_payload["ok"] is False
+    assert partial_payload["schema_version"] == "loopx_slash_command_install_v0"
+    assert partial_payload["operation"] == "install"
+    assert partial_payload["execute"] is True
+    assert partial_payload["failure_phase"] == "execution"
+    assert partial_payload["partial_write_possible"] is True
+    assert partial_payload["requested_surfaces"] == ["codex", "claude-code"]
+    assert partial_payload["effective_surfaces"] == ["codex", "claude-code"]
+    assert (codex_dir / "skills" / "loopx" / "SKILL.md").is_file()
+    assert conflict_file.is_file()
+    assert conflict_file.read_text(encoding="utf-8") == conflict_sentinel
+
+    # Markdown output also surfaces failure_phase, partial_write_possible, and surfaces.
+    partial_md = _run_cli(
+        [
+            "--format",
+            "markdown",
+            "slash-commands",
+            "--install",
+            "--surface",
+            "codex",
+            "--surface",
+            "claude-code",
+            "--codex-home",
+            str(codex_dir),
+            "--claude-home",
+            str(claude_dir),
+        ],
+        tmp_path=tmp_path,
+    )
+    assert partial_md.returncode == 1, partial_md.stderr
+    assert "Traceback" not in partial_md.stderr
+    assert "- failure_phase: `execution`" in partial_md.stdout
+    assert "- partial_write_possible: `True`" in partial_md.stdout
+    assert "- surfaces: `codex,claude-code`" in partial_md.stdout
