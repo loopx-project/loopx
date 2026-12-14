@@ -440,7 +440,7 @@ test('replacing an owner credential clears its privileges before the link check 
   assert.equal(seen.at(-1), 'link_expired');
 });
 
-for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched']) {
+for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched', 'operator']) {
   test(`linked receiver handles a stalled ${stall} read without widening access`, async t => {
     const { ManagedConversation } = await import('../src/components/OriginalConversations');
     const { t: tr } = await import('../src/i18n');
@@ -479,7 +479,8 @@ for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched']) 
     });
     let ui!: ReactTestRenderer;
     await act(async () => { ui = create(React.createElement(ManagedConversation, {
-      handoff, active: true, readOnly: true, token: 'test',
+      handoff, active: true, readOnly: stall !== 'operator', token: 'test',
+      operatorLinkId: stall === 'operator' ? 'reader' : undefined,
     })); });
     t.after(async () => {
       await act(async () => ui.unmount());
@@ -507,7 +508,8 @@ for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched']) 
       await act(async () => alert.findByType('button').props.onClick());
     }
     assert.match(text(), /Verified result/);
-    assert.doesNotMatch(text(), /Hidden preparation|data-managed-(advance|continue)|textarea/);
+    assert.doesNotMatch(text(), /Hidden preparation|data-managed-(advance|continue)/);
+    assert.equal(ui.root.findAllByType('textarea').length, stall === 'operator' ? 1 : 0);
     assert.deepEqual(new Set(reads), new Set(['GET ' + directory, 'GET ' + base + '/received',
       'GET ' + base + '/received/native-turn?agent_id=editor']));
 
@@ -517,8 +519,48 @@ for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched']) 
     await act(async () => t.mock.timers.tick(10_000));
     assert.equal(checks, priorChecks + 1);
     assert.doesNotMatch(text(), /Verified result/);
+    assert.equal(ui.root.findAllByType('textarea').length, 0);
     assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
     await act(async () => t.mock.timers.tick(60_000));
     assert.equal(checks, priorChecks + 1, 'a denial stops background polling');
   });
 }
+
+test('operator link loads inline history once and loses both reply and text on revocation', async t => {
+  const { ManagedConversation } = await import('../src/components/OriginalConversations');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  Object.assign(globalThis, { React });
+  const reads: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    reads.push(path);
+    if (path.includes('native-turn?')) return Response.json({
+      ok: true, available: true, session_id: 'received', managed_agent_id: 'editor',
+    });
+    if (reads.length > 1) return new Response(null, { status: 403 });
+    assert.equal(new Headers(init.headers).get('X-LoopX-Managed-History'), '"edition"');
+    return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
+      managed_agent_id: 'editor', goal_instance_id: 'edition', sessions: [session],
+      history: { ok: true, session, schema_version: 'loopx_chat_store_v1', messages: [
+        { role: 'user', turn_id: 'receipt', message_id: 'prep', text: 'Private setup' },
+        { role: 'agent', turn_id: 'later', message_id: 'result', text: 'Visible chapter' },
+      ] } });
+  });
+  let ui!: ReactTestRenderer;
+  t.after(async () => {
+    await act(async () => ui?.unmount());
+    if (prior) Object.defineProperty(globalThis, 'React', prior);
+    else Reflect.deleteProperty(globalThis, 'React');
+  });
+  await act(async () => { ui = create(React.createElement(ManagedConversation, {
+    handoff, active: true, operatorLinkId: 'reader', token: 'test',
+  })); });
+  const text = () => JSON.stringify(ui.toJSON());
+  assert.match(text(), /Visible chapter/);
+  assert.doesNotMatch(text(), /Private setup|data-managed-controls/);
+  assert.equal(ui.root.findAllByType('textarea').length, 1);
+  assert.equal(reads.filter(path => !path.includes('native-turn?')).length, 1);
+  await act(async () => t.mock.timers.tick(10_000));
+  assert.doesNotMatch(text(), /Visible chapter|textarea/);
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+});

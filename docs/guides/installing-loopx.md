@@ -334,6 +334,32 @@ macOS LaunchAgent 确定运行目录，并持有升级激活共用的准入锁�
 或状态无法核验时保留原进程。空闲端口仍可正常启动；外部 `launchctl bootout` 和操作
 系统终止不受此入口拦截。
 
+**Rolling Chat updates on macOS (opt-in).** For a managed headless Chat
+service, run the following with a trusted installed snapshot. The first
+activation needs an idle service to install the listener.
+
+```sh
+LOOPX_CHAT_ROLLING=1 "$snapshot/scripts/loopx" --format json update activate \
+  --service chat --runtime-executable "$snapshot/scripts/loopx"
+```
+
+Repeat with a sibling snapshot under the same `releases` directory. Keep the
+bootstrap snapshot and the selected snapshot installed. The listener keeps
+the port and routes live controls to the worker finishing each active Turn.
+New Turns use the selected snapshot after the background scheduler hands off.
+A further version change during drain returns `chat_work_pending`. Retry
+after drain. Verify the selected revision at `/api/chat/readiness`. To roll
+back, select the previous snapshot. Set `LOOPX_CHAT_ROLLING=0` on activation
+to return to the single process. Changing interpreter or observer bindings
+still requires an idle window. Whole-service updates use the ordinary restart.
+
+**macOS 按会话滚动升级（可选）。** 首次用上面的命令接入托管 Chat 时需要空闲窗口。
+之后选择同一 `releases` 目录里的兼容版本，保留入口版本和当前版本。正在执行的轮次
+仍由原进程处理追问和停止，后台调度交接后新轮次使用新版。旧轮次结束前再次更换
+版本会返回 `chat_work_pending`，稍后重试。可从 `/api/chat/readiness` 核对版本，
+用同一命令选回前一版本，或设 `LOOPX_CHAT_ROLLING=0` 恢复单进程。更换解释器、
+账号观察进程绑定或更新全部服务仍需空闲窗口。
+
 **Isolated queue handoff check.** In a trusted source checkout, run
 `uv run --extra test python scripts/verify_chat_queue_rollover.py`. To check
 a different compatible worker, add `--successor PATH` with the root of a
@@ -341,15 +367,14 @@ trusted checkout or installation. Both workers must support queue rollover.
 The check runs two processes on a temporary store with a synthetic adapter.
 One session finishes on the original worker while a second session runs on
 the replacement. The queued follow-up must run exactly once on the replacement.
-This check does not change any installed service. Shared HTTP routing, stop and
-steering ownership, background scheduling and restart recovery still need
-service-level validation before a live switch.
+This check does not change any installed service. Run `tests/test_chat_rollout.py` with pytest
+for the two-process HTTP, steering, interrupt and failed-start checks.
 
 **隔离验证队列交接。** 在可信源码目录运行上面的命令，可用 `--successor PATH`
 指定另一份兼容的可信源码或安装目录。两端都需要支持队列交接。验证用两个进程、
 临时存储和模拟执行器，让旧进程完成当前轮，同时由新进程处理另一个会话，再检查
-已排队的下一轮只由新进程执行一次。验证不会修改已安装的服务。共享入口、停止与
-追问的归属、后台调度和重启恢复仍需通过服务级验证，才能用于在线切换。
+已排队的下一轮只由新进程执行一次。验证不会修改已安装的服务。用 pytest 运行
+`tests/test_chat_rollout.py` 可验证双进程 HTTP 交接、追问、停止和启动失败回退。
 
 The helper reads the full `/status.json` contract with a one-second connection
 deadline and a 15-second total deadline. A responding feed that takes longer

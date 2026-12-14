@@ -183,12 +183,8 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
     if (row.state !== 'turn_open') continue;
     const hostSurface = safe(row.host, 60);
     const updatedAt = row.lastEventAt ?? row.turnStartedAt ?? turns?.observedAt ?? null;
-    const request = entries.find(e => e.source === 'core_delegation' && e.active && e.agentId === row.agent && !e.hostSurface);
-    if (request) {
-      Object.assign(request, { hostSurface, updatedAt, live: true });
-      continue;
-    }
-    // An agent alone cannot disambiguate simultaneous host lanes or several local conversations.
+    // Host activity has no request identity. Only the original receipt can
+    // advance a delegation, even if the recipient has just one open Turn.
     const unique = turns?.threads.filter(th => th.agent === row.agent && th.state === 'turn_open').length === 1;
     const matches = localThreads.filter(th => {
       if (!threadMatches(th, goalId)) return false;
@@ -229,8 +225,12 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
 }
 
 export function filterSidebarDispatchedEntries(summary: GoalDispatchedActivitySummary, localThreads: readonly Thread[]) {
-  return summary.activeEntries.filter(entry => !representedHostTurn(entry, localThreads) && (entry.source === 'host_subagent' || !localThreads.some(th =>
-    threadMatches(th, entry.goalId) && (th.status === 'running' || th.waiting) && (th.agent === entry.agentId || th.loopx?.goalAgentId === entry.agentId))));
+  return summary.activeEntries.filter(entry => {
+    if (entry.source === 'core_delegation' || entry.source === 'host_subagent') return true;
+    return !representedHostTurn(entry, localThreads) && !localThreads.some(th =>
+      threadMatches(th, entry.goalId) && (th.status === 'running' || th.waiting)
+      && (th.agent === entry.agentId || th.loopx?.goalAgentId === entry.agentId));
+  });
 }
 
 /** Never merge parallel lanes or use an executor name to claim a native source. */

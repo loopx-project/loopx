@@ -92,6 +92,28 @@ if TYPE_CHECKING:
 DEFAULT_GOAL_AGENT_ID = "codex"
 
 
+def session_context(controller: ChatRuntimeController, session: dict[str, object],
+                    goal_context: Callable[[str], dict[str, object]]) -> dict[str, object]:
+    if session.get("project_context") is not None:
+        return controller.project_contexts.session_context(session)
+    if is_manager_channel(session.get("channel_id")):
+        channel_id = str(session["channel_id"])
+        raw_steward_ctx = session.get("steward_context")
+        steward_ctx = raw_steward_ctx if isinstance(raw_steward_ctx, dict) else None
+        private_global = is_private_global_manager_scope(conversation_scope(session))
+        return {
+            "project": manager_workspace(
+                controller.store.root,
+                channel_id,
+                steward_context=steward_ctx,
+                private_global_scope=private_global,
+            ),
+            "objective": manager_agent_objective(private_global_scope=private_global),
+            "title": "LoopX global manager",
+        }
+    return goal_context(str(session["goal_id"]))
+
+
 def require_regular_session_paths(chat_store: ChatSessionStore, session_id: str) -> None:
     """A redirected or incomplete reservation cannot identify an original."""
     directory, metadata = chat_store._session_dir(session_id), chat_store._session_path(session_id)

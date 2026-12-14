@@ -395,7 +395,12 @@ def handle_support_control_command(
             options = chat_server_options(args, registry_path=registry_path)
             if bool(getattr(args, "replace_existing_loopx_chat", False)):
                 replace_existing_loopx_chat(args.host, args.port)
-            serve_chat(**options)
+            import os
+            from ..hosts.chat_rollout import BINDING, serve_supervised
+            if BINDING in os.environ:
+                serve_supervised(args.host, args.port)
+            else:
+                serve_chat(**options)
         except Exception as exc:
             payload = {
                 "ok": False,

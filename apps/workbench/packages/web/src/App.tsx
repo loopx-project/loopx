@@ -138,7 +138,7 @@ import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal }
 import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
 import { useManagedSidebar } from './loopx/use-managed-sidebar';
-import { ContinuationSwitch, LaunchedConversation, ManagedConversation } from './components/OriginalConversations';
+import { ContinuationSwitch, LaunchedConversation, ManagedConversation, OriginalConversations } from './components/OriginalConversations';
 import { AttachedHistory } from './components/AttachedHistory';
 import { AgentHandoffDialog } from './components/AgentHandoffDialog';
 import { RenameGoalDialog } from './components/RenameGoalDialog';
@@ -1511,6 +1511,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const linkView = localView && authKind?.kind === 'link';
   const originals = useManagedSidebar(ownerView && goalReaderAvailable && !merging ? token : undefined,
     loopxStatus?.goals, listedThreads);
+  const openingOriginal = ownerView && !merging && !readerGoal && readerGoalId && goalRequest?.section === 'conversations'
+    ? originals?.get(readerGoalId)?.find(row => row.sessionId === goalRequest.original?.sessionId
+      && row.instance === goalRequest.original.instance && row.agentId === goalRequest.original.agentId)
+    : undefined;
   const [receiverSlot, setReceiverSlot] = useState<HTMLDivElement | null>(null);
   const receiverAccess = {
     replySlot: receiverSlot,
@@ -4868,9 +4872,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         ) : readerGoalId ? (
           <div key={readerGoalId} className="scroller">
             <article className="managed-goal-page">
-              {!readerGoal && dispatchEventsByGoal.has(readerGoalId) && <GoalDispatchOverview goalId={readerGoalId}
+              {!readerGoal && !openingOriginal && dispatchEventsByGoal.has(readerGoalId) && <GoalDispatchOverview goalId={readerGoalId}
                 threads={threadsByGoal.get(readerGoalId)} agents={agents} threadEvents={dispatchEventsByGoal.get(readerGoalId)} onOpenThread={pick} />}
-              {loopxRead.failure ? <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>
+              {loopxRead.failure && <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>}
+              {openingOriginal ? <OriginalConversations original={openingOriginal} agents={[openingOriginal.agentId]}
+                token={token} goalId={readerGoalId} goalStopped />
+                : loopxRead.failure ? null
                 : !readerGoal ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
                 : <GoalDetails machineAvailable={hostUp && (!hostId || hostsLoaded)} token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
                     delegations={delegationsByGoal?.get(readerGoalId)} threadEvents={dispatchEventsByGoal.get(readerGoalId)}

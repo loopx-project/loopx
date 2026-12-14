@@ -7,6 +7,7 @@ from .control_plane.goals.acceptance_http import GoalAcceptanceRequestMixin
 
 import json
 import mimetypes
+import os
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -54,13 +55,8 @@ from .chat_runtime import (
     ChatTurnAcceptanceUnavailableError,
     ChatSessionConfigurationRejectedError,
 )
-from .chat_manager import (
-    MANAGER_AGENT_GOAL_ID, is_manager_channel,
-    is_private_global_manager_scope, manager_agent_objective,
-    manager_capabilities_projection, manager_workspace,
-)
-from .control_plane.collaboration import conversation_scope
-from .chat.session_open import ManagedSessionConflict, open_chat_session
+from .chat_manager import MANAGER_AGENT_GOAL_ID, manager_capabilities_projection
+from .chat.session_open import ManagedSessionConflict, open_chat_session, session_context
 from .file_lock import LockAcquireTimeoutError
 from .chat.ssh_source_api import SshSourceRequestMixin
 from .capabilities.native_chat.turn_feedback import project_native_turn_feedback
@@ -433,25 +429,8 @@ class ChatRequestHandler(
         return _load_registry_and_goal(self.server.registry_path, goal_id)
 
     def _session_context(self, session: dict[str, object]) -> dict[str, object]:
-        if session.get("project_context") is not None:
-            return self.server.runtime_controller.project_contexts.session_context(session)
-        if is_manager_channel(session.get("channel_id")):
-            channel_id = str(session["channel_id"])
-            raw_steward_ctx = session.get("steward_context")
-            steward_ctx = raw_steward_ctx if isinstance(raw_steward_ctx, dict) else None
-            private_global = is_private_global_manager_scope(conversation_scope(session))
-            return {
-                "project": manager_workspace(
-                    self.server.chat_store.root,
-                    channel_id,
-                    steward_context=steward_ctx,
-                    private_global_scope=private_global,
-                ),
-                "objective": manager_agent_objective(private_global_scope=private_global),
-                "title": "LoopX global manager",
-            }
-        registry, goal = self._registry_and_goal(str(session["goal_id"]))
-        return _goal_public_context(registry, goal)
+        return session_context(self.server.runtime_controller, session,
+                               lambda goal: _goal_public_context(*self._registry_and_goal(goal)))
 
     def _serve_asset(self, path: str) -> None:
         relative = "index.html" if path in {"/chat", "/chat/"} else path.removeprefix("/chat/")
@@ -780,10 +759,10 @@ class ChatRequestHandler(
         return project_private_reply_history(store, session, rows)
 
     @effect_runtime_request_scope()
-    def _session_snapshot(self, session_id: str) -> None:
+    def _session_snapshot(self, session_id: str, *, directory: dict[str, Any] | None = None) -> None:
         try:
             store = self.server.chat_store
-            query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            query = {} if directory is not None else parse_qs(urlparse(self.path).query, keep_blank_values=True)
             selection = parse_chat_history_selection(query, store=store, session_id=session_id)
             session = prepare_chat_history_session(store, session_id, selection,
                 recover_turn=self.server.runtime_controller.recover_exited_turn)
@@ -808,10 +787,28 @@ class ChatRequestHandler(
                 payload["session"] = {**payload["session"], "steering_images": True}
             if markers and "session" in payload:
                 payload["session"] = media.summary(payload["session"], markers)
+            if directory is not None:
+                # Recovery and projection may race with a new Goal lifetime or revocation.
+                from .capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
+                current = store.load_session(session_id)
+                expected = directory["sessions"][0]
+                if (not current or current.get("session_id") != session_id
+                        or any(payload["session"].get(key) != expected.get(key) for key in
+                               ("session_id", "goal_id", "managed_agent_id", "goal_instance_id", "channel_id",
+                                "session_mode", "agent_id", "executor_endpoint_id", "subscription_slot"))
+                        or payload["session"].get("status") == "closed"):
+                    return self._send_error("Managed conversation changed.", status=409)
+                identity = registered_managed_session_identity(registry_path=self.server.registry_path,
+                    goal_id=directory["goal_id"], agent_id=directory["managed_agent_id"], session=current)
+                if identity["goal_instance_id"] != directory["goal_instance_id"]:
+                    return self._send_error("Managed conversation changed.", status=409)
+                payload = {**directory, "history": payload}
             self._send_json(payload)
         except KeyError:
             self._send_error("chat session was not found", status=404)
         except ValueError as exc:
+            if directory is not None:
+                return self._send_error("Managed conversation unavailable.", status=409)
             self._send_error(str(exc), status=400)
         except OSError as exc:
             if is_client_disconnect_error(exc):
@@ -1051,6 +1048,8 @@ class ChatRequestHandler(
         except CodexChatAgentError as exc:
             self._send_error(str(exc), status=424, error_code=exc.error_code, gate=exc.gate)
             return
+        except ChatTurnAcceptanceUnavailableError:
+            raise
         except Exception as exc:  # noqa: BLE001 - compact local validation error.
             self._send_error(str(exc), status=424, error_code="resume_failed")
             return
@@ -1686,6 +1685,12 @@ class ChatRequestHandler(
 
     @effect_runtime_request_scope()
     def do_POST(self) -> None:
+        try:
+            self._dispatch_post()
+        except ChatTurnAcceptanceUnavailableError:
+            self._send_error("Chat worker is switching. Retry this request.", status=503)
+
+    def _dispatch_post(self) -> None:
         if not self._require_loopback_origin():
             return
         path = urlparse(self.path).path
@@ -1843,7 +1848,11 @@ def serve_chat(
         runtime_root=runtime_root,
         explicit=lark_cli_bin,
     )
-    server = ChatHTTPServer((host, port), ChatRequestHandler)
+    from .hosts.chat_generation import WORKER_FD, serve_generation
+    worker_fd = os.environ.pop(WORKER_FD, None)
+    server = ChatHTTPServer((host, port), ChatRequestHandler, bind_and_activate=worker_fd is None)
+    if worker_fd is not None:
+        server.server_name, server.server_port = host, port
     server.registry_path = resolved_registry_path
     server.runtime_root = runtime_root
     # Account policy follows the registry's native owner. A separate Chat
@@ -1876,7 +1885,7 @@ def serve_chat(
             for app in list_lark_apps(runner=server.lark_runner, cli_bin=lark_cli_cmd)
         ),
     )
-    server.chat_store = ChatSessionStore(runtime_root, compact_on_init=False)
+    server.chat_store = ChatSessionStore(runtime_root, compact_on_init=False, startup_maintenance=worker_fd is None)
     server.action_store = ChatActionStore.for_runtime(runtime_root)
     from .presentation.request_control_api import bound_steward_inventory_scope
     from .chat.lark_api import manager_source_scope_resolver
@@ -1884,6 +1893,7 @@ def serve_chat(
         registry_path=resolved_registry_path, executor_runtime_root=runtime_root)
     server.scan_roots_file = str(scan_roots_file.expanduser().resolve()) if scan_roots_file is not None else None
     server.runtime_controller = ChatRuntimeController(
+        queue_rollover=worker_fd is not None,
         store=server.chat_store,
         registry_path=resolved_registry_path,
         project_contexts=ChatProjectContexts(
@@ -1953,20 +1963,12 @@ def serve_chat(
     def _wake_goal_context(session: dict[str, object]) -> dict[str, object]:
         return _goal_public_context(*_load_registry_and_goal(server.registry_path, str(session["goal_id"])))
 
-    server.delegation_wake_service = DelegationWakeService(
-        server.runtime_controller, goal_context=_wake_goal_context
-    ).start()
-    # Resume confirmed creation requests via Session queue (rechecking gates).
-    server.runtime_controller.resume_creation_requests()
-    url = f"http://{host}:{port}{DEFAULT_CHAT_PATH}"
-    print(f"Serving LoopX Chat at {url}", flush=True)
-    print(f"Agent boundary: local adapters, project grant {project_workspace_grant}, approval policy never", flush=True)
-    print("Todo writes: preview-locked on loopback", flush=True)
-    if enable_goal_subagent_configuration:
-        print("Goal sub-agent configuration: preview-locked opt-in enabled", flush=True)
-    if open_browser:
-        webbrowser.open(url)
-    try:
+    def start_services() -> None:
+        server.delegation_wake_service = DelegationWakeService(
+            server.runtime_controller, goal_context=_wake_goal_context
+        ).start()
+        # Resume confirmed creation requests via Session queue (rechecking gates).
+        server.runtime_controller.resume_creation_requests()
         bindings = server.runtime_controller.project_contexts.conversation_bindings
         if bindings is not None:
             bindings.reconcile_steward_executors()
@@ -1975,6 +1977,20 @@ def serve_chat(
         background_api.register_chat_background_services(server)
         server.background_services.start()
         server.chat_store.start_background_compaction()
+
+    try:
+        if worker_fd is not None:
+            serve_generation(server, int(worker_fd), start_services)
+            return
+        start_services()
+        url = f"http://{host}:{port}{DEFAULT_CHAT_PATH}"
+        print(f"Serving LoopX Chat at {url}", flush=True)
+        print(f"Agent boundary: local adapters, project grant {project_workspace_grant}, approval policy never", flush=True)
+        print("Todo writes: preview-locked on loopback", flush=True)
+        if enable_goal_subagent_configuration:
+            print("Goal sub-agent configuration: preview-locked opt-in enabled", flush=True)
+        if open_browser:
+            webbrowser.open(url)
         server.serve_forever()
     except KeyboardInterrupt:
         print("Stopping LoopX Chat", flush=True)

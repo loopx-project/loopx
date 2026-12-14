@@ -2513,6 +2513,88 @@ def test_builtin_dsh_session_selection_after_failed_start(tmp_path, monkeypatch,
         assert (successor[0], successor[2]) == (retry[1], True)
 
 
+@pytest.mark.parametrize("provider,late_swap", [("file", False), ("sqlite", True)])
+def test_dsh_retry_requires_original_native_session(tmp_path, monkeypatch, capsys, provider, late_swap):
+    from loopx.cli_commands import turn_dsh_host
+    from loopx.control_plane.runtime.document_io import atomic_write_private_json
+    from loopx.control_plane.turn_driver import host_binding
+    from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+    from loopx.hosts.dsh import turn_host_adapter
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _: True)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-only")
+    calls = []
+
+    def start(**options):
+        calls.append((options["session_id"], options["prompt"]))
+        if len(calls) == 2:
+            raise BuiltInHostError("fixture_capacity", failure_kind="provider_capacity")
+        if confirm := options.get("confirm_resume"):
+            confirm()
+        if store := options.get("store_created_session"):
+            store("native-original")
+        return json.dumps({"result_kind": "iteration_failed", "classification": "fixture_stop",
+                           "summary": "Fixture completed its observation.", "next_action": "Await next Turn."})
+
+    monkeypatch.setattr(turn_host_adapter, "run_dsh_turn", start)
+
+    def cli(command, *flags):
+        code = cli_main([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "turn", command, "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture", *flags,
+        ])
+        return code, json.loads(capsys.readouterr().out)
+
+    launch = ["--host", "dsh", "--project", str(project), "--no-global-sync", "--execute"]
+    assert cli("run-once", *launch, "--turn-instance-id", "first")[0] == 0
+    code, failure = cli("run-once", *launch, "--turn-instance-id", "second")
+    assert code == 1 and failure["status"] == "failed"
+    key = failure["resume_turn_key"]
+    goal = runtime / "goals" / "loopx-turn-fixture"
+    journal = goal / "turns" / (key.removeprefix("sha256:") + ".json")
+    path, = (goal / "turn-sessions").glob("*.dsh-sdk.json")
+    original = json.loads(path.read_bytes())
+    retry = [*launch, "--resume-turn-key", key, "--retry-failed-turn"]
+
+    def inspection():
+        before = journal.read_bytes(), path.read_bytes()
+        code, result = cli("inspect-journal", "--turn-key", key, "--retry-failed-turn")
+        assert code == 0 and result["effects"] == []
+        assert before == (journal.read_bytes(), path.read_bytes())
+        return result["recovery_decision"]["can_continue"]
+
+    def replace():
+        atomic_write_private_json(path, {**original, "session_id": "native-replacement"})
+
+    assert inspection()
+    if late_swap:
+        prepare = turn_dsh_host._prepare_dsh_session
+
+        def swap_before_launch(*args, **kwargs):
+            replace()
+            return prepare(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(turn_dsh_host, "_prepare_dsh_session", swap_before_launch)
+            assert cli("run-once", *retry)[0] != 0
+    else:
+        replace()
+    assert not inspection()
+    assert cli("run-once", *retry)[0] != 0
+    assert [sid for sid, _ in calls] == [None, "native-original"]
+    failed = json.loads(journal.read_bytes())
+    assert failed["host_attempt_count"] == (2 if late_swap else 1)
+    witness = failed["host_recovery"]["native_session_sha256"]
+    atomic_write_private_json(path, original)
+    assert inspection()
+    code, restored = cli("run-once", *retry)
+    assert code == 0 and restored["status"] == "stopped" and not restored["effects"]["quota_spent"]
+    assert len(calls) == 3 and calls[-1][0] == "native-original"
+    assert witness not in calls[-1][1]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="native pages use a verified private POSIX capture")
 @pytest.mark.parametrize("provider", ["sqlite"])
 @pytest.mark.parametrize("mode", ["active", "epoch", "wrong_turn"])
