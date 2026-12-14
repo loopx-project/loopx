@@ -812,9 +812,19 @@ def handle_registry_admin_command(
 
     if args.command == "register-agent":
         try:
+            if not isinstance(args.goal_id, str) or not args.goal_id.strip() or "\x00" in args.goal_id:
+                raise ValueError("--goal-id must be a non-empty string")
+            if args.runtime_root is not None:
+                from ..hosts.agy.hooks_sync import _expand_non_empty_path
+
+                runtime_root_arg: str | None = str(
+                    _expand_non_empty_path(args.runtime_root, label="--runtime-root")
+                )
+            else:
+                runtime_root_arg = None
             payload = register_agent_via_source_registry(
-                runtime_root_arg=args.runtime_root,
-                goal_id=args.goal_id,
+                runtime_root_arg=runtime_root_arg,
+                goal_id=args.goal_id.strip(),
                 agent_ids=args.agent_id,
                 execute=bool(args.execute),
                 require_new=bool(args.require_new),
@@ -843,6 +853,20 @@ def handle_registry_admin_command(
 
     if args.command in {"bind-agent-thread", "unbind-agent-thread"}:
         try:
+            from ..hosts.agy.hooks_sync import (
+                _expand_non_empty_path,
+                sync_antigravity_thread_binding,
+                validate_antigravity_thread_binding_args,
+            )
+
+            for field_val, flag_name in (
+                (args.goal_id, "--goal-id"),
+                (args.agent_id, "--agent-id"),
+                (args.thread_id, "--thread-id"),
+                (args.host_surface, "--host-surface"),
+            ):
+                if not isinstance(field_val, str) or not field_val.strip() or "\x00" in field_val:
+                    raise ValueError(f"{flag_name} must be a non-empty string")
             with_agy_hooks = bool(getattr(args, "with_agy_hooks", False))
             with_agy_watchdog = bool(getattr(args, "with_agy_watchdog", False))
             if with_agy_hooks and args.host_surface not in {"agy", "antigravity-app"}:
@@ -853,7 +877,15 @@ def handle_registry_admin_command(
                 raise ValueError(
                     "--with-agy-watchdog requires --host-surface agy or antigravity-app"
                 )
-            global_path = explicit_global_registry(args.runtime_root)
+            agy_options = validate_antigravity_thread_binding_args(
+                args, with_hooks=with_agy_hooks, with_watchdog=with_agy_watchdog
+            )
+            validated_runtime_root = (
+                str(_expand_non_empty_path(args.runtime_root, label="--runtime-root"))
+                if args.runtime_root is not None
+                else None
+            )
+            global_path = explicit_global_registry(validated_runtime_root)
             global_goal = _registry_goal(global_path, args.goal_id)
             source_registry = global_goal.get("source_registry")
             if not source_registry:
@@ -949,8 +981,6 @@ def handle_registry_admin_command(
             else:
                 payload["global_sync"] = {"enabled": bool(args.execute), "wrote": False}
             if with_agy_hooks or with_agy_watchdog:
-                from ..hosts.agy.hooks_sync import sync_antigravity_thread_binding
-
                 sync_antigravity_thread_binding(
                     args=args,
                     payload=payload,
@@ -959,6 +989,7 @@ def handle_registry_admin_command(
                     with_hooks=with_agy_hooks,
                     with_watchdog=with_agy_watchdog,
                     uninstall=(args.command == "unbind-agent-thread"),
+                    validated_options=agy_options,
                 )
         except Exception as exc:
             payload = {
