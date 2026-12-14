@@ -313,6 +313,7 @@ def direct_progress_in_gap(
 
 def _owned_execution(
     actor: Mapping[str, Any], turn: Mapping[str, Any], operation: str, choices: Mapping[str, str] | None,
+    *, todo_id: str | None = None,
 ) -> Mapping[str, Any]:
     """Check original Chat ownership before asking the Turn controller about a fresh wake."""
     result = completed_native_execution(turn)
@@ -320,7 +321,7 @@ def _owned_execution(
     client = turn.get("client_turn_id")
     if (not result or turn.get("session_id") != actor.get("session_id") or turn.get("origin") != "native_loopx"
             or turn.get("loopx_execution") is not True or turn.get("_automatic_continuation", True) is not True
-            or not isinstance(request, Mapping) or request.get("actor") != actor or request.get("todo_id") is not None
+            or not isinstance(request, Mapping) or request.get("actor") != actor or request.get("todo_id") != todo_id
             or request.get("operation") != "native_turn" or request.get("work_kind") != "native_turn"
             or request.get("advancement_choices") != choices or "registered_watch" in request or "creation_request" in request
             or not isinstance(client, str) or client not in {"managed." + operation + s for s in ADVANCEMENT_ATTEMPT_SUFFIXES}
@@ -465,11 +466,15 @@ def scheduled_followup(
     return checks[0] if checks else {}
 
 
+def replan_operation(obligation: str) -> str:
+    return "replan." + hashlib.sha256(obligation.encode()).hexdigest()[:40]
+
+
 def next_replan_attempt(
     service: Any, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str, *, now_ms: int,
 ) -> tuple[str | None, int | None]:
     """Recheck each stop or failed review under one current Quota snapshot."""
-    base = "replan." + hashlib.sha256(obligation.encode()).hexdigest()[:40]
+    base = replan_operation(obligation)
     recover = recovery_probe(service, actor, obligation=obligation)
     attempt = 0
     while True:
@@ -518,12 +523,14 @@ def choice_operation(revisions: Mapping[str, str]) -> str:
 
 def recent_automatic_turns(
     store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], revisions: Mapping[str, str],
+    *, before_turn_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Observe one bounded reply window for both retained choices and interrupted direct work."""
     if not revisions or not session.get("last_activity_at") or not session.get("continue_goal"):
         return []
     history = []
-    for turn in islice(store.previous_reply_turns(actor["session_id"]), 64):
+    before = {"before_turn_id": before_turn_id} if before_turn_id else {}
+    for turn in islice(store.previous_reply_turns(actor["session_id"], **before), 64):
         if (not automatic_advancement(turn) or not isinstance(turn.get("loopx_request"), Mapping)
                 or not completed_native_execution(turn)):
             break

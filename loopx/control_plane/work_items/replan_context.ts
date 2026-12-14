@@ -337,6 +337,25 @@ function plannedTodoIds(source: JsonObject): string[] {
   return [...new Set(declared.filter((id): id is string => typeof id === "string" && ID.test(id)))];
 }
 
+/** Work explicitly linked to an accepted, evidence-backed change of route.
+ * A historical description, an unmodified plan or a request for input cannot
+ * renew an exhausted segment. Selection and admission still belong to Quota. */
+export function reviewedPathTodos(row: JsonObject, context: string): string[] {
+  const source = objectOrNull(row._source_facts);
+  const decision = recordedDecision(row);
+  const path = objectOrNull(decision?.path_delta);
+  const stride = objectOrNull(decision?.stride_decision);
+  const vision = objectOrNull(source?.agent_vision);
+  const ack = objectOrNull(source?.autonomous_replan_ack);
+  const contract = objectOrNull(ack?.delta_contract);
+  if (!source || !decision || !hasFreshPathOutcome(source) || ack?.source !== "refresh_state" ||
+      contract?.delta_present !== true || contract.accepted_without_delta !== false ||
+      vision?.state !== "vision_patch_proposed" || (path?.outcome !== "continue" && path?.outcome !== "replan") ||
+      !context || stride?.reference_context_id !== context ||
+      stride.reference_obligation_id !== source.replan_obligation_id) return [];
+  return plannedTodoIds(source);
+}
+
 function observationTodo(row: JsonObject): string | null {
   const todo = objectOrNull(row.progress_observation)?.work_item_id ?? row.todo_id;
   return typeof todo === "string" && (row.todo_id == null || row.todo_id === todo) ? todo : null;

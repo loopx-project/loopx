@@ -525,6 +525,7 @@ def _resolve_managed_advancement_operation_id(
     actor: dict[str, Any],
     todo: dict[str, Any],
     *,
+    revision: str | None = None,
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: Callable[[str], Mapping[str, Any] | None] | None = None,
     on_wait: Callable[[bool], None] | None = None,
@@ -534,7 +535,7 @@ def _resolve_managed_advancement_operation_id(
 ) -> str | None:
     """Delegate bounded validated_progress continuation to control_plane.turn_driver.loop_controller."""
     return _next_advancement(
-        store, actor, base=advancement_turn_id(todo), todo_ids={str(todo.get("todo_id") or "")},
+        store, actor, base=revision or advancement_turn_id(todo), todo_ids={str(todo.get("todo_id") or "")},
         decision_for=lambda _, turn: quota_decision if quota_decision is not None else (
             decision_builder(turn) if decision_builder is not None else None
         ), max_turns=max_turns, on_wait=on_wait, on_limit=on_limit, recover=recover,
@@ -562,6 +563,26 @@ def _progress_after_wait(
             or not isinstance(effects, Mapping) or not has_no_turn_delivery_effects(effects)):
         return None
     return direct_progress_in_gap(store, actor, todo_id, waited, following)
+
+
+def _superseded_wait(
+    store: Any, actor: Mapping[str, Any], turn: Mapping[str, Any], following: Mapping[str, Any] | None,
+) -> bool:
+    """An explicit, validated same-task advance can replace a paged-out wait."""
+    observed = _completed_native_execution(turn) or {}
+    selected = observed.get("agent_selection")
+    tid = selected.get("todo_id") if isinstance(selected, Mapping) else None
+    if not isinstance(tid, str):
+        return False
+    progress = _progress_after_wait(store, actor, tid, turn, following)
+    if not progress:
+        return False
+    try:
+        receipt = ValidatedTurnReceipt.from_execution(progress)
+    except (TypeError, ValueError):
+        return False
+    return (receipt.status == "committed"
+            and receipt.lineage == {"goal_id": actor["goal_id"], "agent_id": actor["agent_id"], "todo_id": tid})
 
 
 def _pending_replan(
@@ -713,13 +734,22 @@ def current_advancement_choice(
         return False
     current = _todo_index(native_agent_todos(controller, actor))
     row = current.get(todo_id)
-    return bool(
-        row and advancement_turn_id(row) == revisions[todo_id]
-        and _is_runnable_advancement_row(
-            row, agent=actor["agent_id"], excluded_ids=_excluded_summary_todo_ids(dict(decision)), todos_by_id=current,
-        )
-        and _resolve_managed_advancement_operation_id(store, actor, row, quota_decision=decision) is not None
-    )
+    if not row or not _is_runnable_advancement_row(
+        row, agent=actor["agent_id"], excluded_ids=_excluded_summary_todo_ids(dict(decision)), todos_by_id=current,
+    ):
+        return False
+    from .managed_history import managed_history
+    from .managed_route import reviewed_revisions
+
+    session = store.load_session(actor["session_id"]) or {}
+    original = {todo_id: advancement_turn_id(row)}
+    active = session.get("active_turn_id")
+    history = recent_automatic_turns(store, session, actor, original, before_turn_id=active)
+    index = managed_history(store, actor["session_id"], original, active=active)
+    revision = reviewed_revisions(store, controller, actor, original, history, index=index).get(todo_id)
+    return revision is not None and revision == revisions[todo_id] and _resolve_managed_advancement_operation_id(
+        store, actor, row, revision=revision, quota_decision=decision,
+    ) is not None
 
 
 def _observations(controller: Any) -> dict[str, dict[str, Any]]:
@@ -945,7 +975,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     def operation_for(row: dict[str, object], *, allow_retry: bool) -> str | None:
         tid = str(row["todo_id"])
         return _resolve_managed_advancement_operation_id(
-            service.store, actor, row, on_wait=retained_wait, on_limit=reached_limit,
+            service.store, actor, row, revision=revisions[tid], on_wait=retained_wait, on_limit=reached_limit,
             recover=recovery_probe(service, actor, todo_id=tid) if allow_retry else None,
             decision_builder=lambda turn_id: decision_for(tid, turn_id),
         )
@@ -954,16 +984,30 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     observed = activity if isinstance(activity, str) else None
     choices: dict[str, str] | None = None
     bound: str | None = None
+    from .managed_history import managed_history
     from .managed_progress import settle_displaced_progress
+    from .managed_route import reviewed_revisions
     revisions = {str(row["todo_id"]): advancement_turn_id(row) for row in rows}
     history = recent_automatic_turns(service.store, session_row, actor, revisions)
+    index = managed_history(service.store, session, revisions)
+    revisions = reviewed_revisions(service.store, service.controller, actor, revisions, history, index=index)
+    if len(rows) != len(revisions):
+        record_check(service.controller, session, "admission_failed")
+        rows = [row for row in rows if row["todo_id"] in revisions]
     if settle_displaced_progress(service, actor, revisions, history):
         record_check(service.controller, session, "checking")
         return None
     # A previous choice stays stopped even when the remaining portfolio
     # no longer requires an explicit selection.
-    held = held_choice_ids(service.store, session_row, actor, guard, revisions,
-                           controller=service.controller, history=history)
+    selected_history = index.retained_choices(service.store, session, revisions, history)
+    # Explicit progress may occupy the gap immediately before the current
+    # automatic sequence. Keep the original budget across sibling selections.
+    if len(selected_history) > len(history):
+        following = history[-1] if history else None
+        selected_history = [*history, *(t for t in selected_history[len(history):]
+                                        if not _superseded_wait(service.store, actor, t, following))]
+    held = held_choice_ids(service.store, session_row, actor, guard, revisions, controller=service.controller,
+                           history=selected_history)
     if held:
         retained_wait(False)
         rows = [row for row in rows if row["todo_id"] not in held]
@@ -972,7 +1016,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         # candidate preserve the original bound continuation and retry identity.
         rows = [row for row in rows if operation_for(row, allow_retry=False) is not None]
         while len(rows) > 1:
-            revisions = {str(row["todo_id"]): advancement_turn_id(row) for row in rows}
+            revisions = {str(row["todo_id"]): revisions[str(row["todo_id"])] for row in rows}
             base = choice_operation(revisions)
             followup: dict[str, Any] = {}
 
