@@ -166,6 +166,49 @@ def test_successor_preserves_unstarted_input_until_old_native_writer_releases(tm
         assert calls == ["later"]
 
 
+def test_successor_does_not_claim_input_arriving_after_an_empty_writer_check(tmp_path, monkeypatch):
+    from loopx.capabilities.native_chat import codex_context
+
+    empty, enqueued, waiting, released = (threading.Event() for _ in range(4))
+    calls = []
+    with closing(_worker(tmp_path)) as worker:
+        sid = worker.store.create_session(goal_id="fixture", agent_id="codex", adapter_kind="fake",
+            upstream_thread_id="thread", upstream_mode="chat")["session_id"]
+        read = worker.store.queued_turns
+
+        def observe(*args, **kwargs):
+            snapshot = read(*args, **kwargs)
+            if threading.current_thread() is worker.session_queue_threads.get(sid):
+                if not snapshot and not empty.is_set():
+                    empty.set()
+                    assert enqueued.wait(5)
+            return snapshot
+
+        def check(*args):
+            if enqueued.is_set():
+                waiting.set()
+            return not released.is_set()
+
+        monkeypatch.setattr(codex_context, "cold_writer_busy", check)
+        monkeypatch.setattr(worker, "_ensure_adapter", lambda *a, **k: Adapter(calls.append))
+        monkeypatch.setattr(worker.store, "queued_turns", observe)
+        _wake(worker, sid)
+        try:
+            assert empty.wait(5)
+            turn, _ = worker.enqueue_turn(session_id=sid, client_turn_id="new", message="later",
+                work_dir=tmp_path, objective="fixture", origin="web")
+            enqueued.set()
+            assert waiting.wait(5)
+            assert worker.store.load_session(sid)["active_turn_id"] is None
+            assert worker.store.load_turn(sid, turn["turn_id"])["status"] == "queued"
+            assert not calls
+        finally:
+            enqueued.set()
+            released.set()
+        _complete(worker, sid, turn["turn_id"])
+        assert len(calls) == 1 and calls[0].splitlines()[-1] == "later"
+
+
 def test_retiring_idle_transport_keeps_only_its_session_fenced_until_close(tmp_path):
     closing_writer, release = threading.Event(), threading.Event()
     calls = []
