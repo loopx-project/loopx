@@ -14,6 +14,9 @@ def _isolated_env(tmp_path: Path) -> dict[str, str]:
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)
+    env.pop("HOMEDRIVE", None)
+    env.pop("HOMEPATH", None)
     env["CODEX_HOME"] = str(home / "codex-fallback")
     env["CLAUDE_HOME"] = str(home / "claude-fallback")
     env["OPENCODE_CONFIG_DIR"] = str(home / "opencode-fallback")
@@ -407,9 +410,10 @@ def test_slash_commands_valid_install_uninstall_and_inspect_roundtrip(
     assert inspect_payload["location"] == "absent"
 
 
-def test_slash_commands_handles_tilde_expansion_and_unresolvable_user_home(
+def test_slash_commands_expands_tilde_home_into_isolated_home(
     tmp_path: Path,
 ) -> None:
+    inherited_profile = os.environ.get("USERPROFILE")
     expanded_proc = _run_cli(
         [
             "--format",
@@ -426,7 +430,14 @@ def test_slash_commands_handles_tilde_expansion_and_unresolvable_user_home(
     assert expanded_proc.returncode == 0, expanded_proc.stderr
     assert json.loads(expanded_proc.stdout)["ok"] is True
     assert (tmp_path / "home" / "tilde-codex" / "skills" / "loopx" / "SKILL.md").is_file()
+    if inherited_profile and Path(inherited_profile) != (tmp_path / "home"):
+        assert not (Path(inherited_profile) / "tilde-codex").exists()
 
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ~user account lookup raises RuntimeError")
+def test_slash_commands_rejects_unresolvable_tilde_user_home_on_posix(
+    tmp_path: Path,
+) -> None:
     missing_home = "~loopx-missing-account/path"
     for cli_args, expected_schema, expected_flag in (
         (
