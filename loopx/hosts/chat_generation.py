@@ -62,8 +62,15 @@ def _stop_background(server: ChatHTTPServer, stopped: threading.Event) -> None:
 def _resume(server: ChatHTTPServer, sid: str) -> None:
     from ..chat.session_open import session_context
     from ..chat_server import _goal_public_context, _load_registry_and_goal
+    from ..capabilities.native_chat.creation_queue import queued_turn_unstarted
     session = server.chat_store.load_session(sid)
-    if session and server.chat_store.queued_turns(sid):
+    if not session or session.get("status") == "closed":
+        return
+    # queued_turns excludes the active reservation. A worker can disappear
+    # after claiming the head but before starting its adapter.
+    active = session.get("active_turn_id")
+    claim = server.chat_store.load_turn(sid, str(active)) if active else None
+    if (claim and queued_turn_unstarted(claim)) or server.chat_store.queued_turns(sid):
         context = session_context(server.runtime_controller, session,
             lambda goal: _goal_public_context(*_load_registry_and_goal(server.registry_path, goal)))
         server.runtime_controller.resume_session_queue(
