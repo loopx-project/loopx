@@ -39,6 +39,7 @@ from ..capabilities.pr_review_queue.multirepo_scan import (
 from ..file_lock import exclusive_file_lock
 from ..codex_app_thread_activity import current_codex_execution_identity
 from ..control_plane.projects.registry_codec import load_registry
+from ..paths import validate_goal_id_path_segment
 from ..pr_review import (
     build_pr_review_packet,
     load_pr_fixture,
@@ -65,6 +66,72 @@ PrintPayload = Callable[
 ]
 FormatSelector = Callable[..., str]
 CHECKPOINT_SCHEMA_VERSION = "pull_request_review_monitor_checkpoint_v0"
+
+
+def _require_optional_non_empty_text(
+    raw: object,
+    flag_name: str,
+) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        raise ValueError(f"{flag_name} must not be empty")
+    return text
+
+
+def _require_non_empty_list_entries(
+    values: Sequence[object],
+    flag_name: str,
+) -> list[str]:
+    cleaned: list[str] = []
+    for item in values:
+        text = str(item).strip()
+        if not text:
+            raise ValueError(f"{flag_name} entries must not be empty")
+        cleaned.append(text)
+    return cleaned
+
+
+def _require_positive_limit(raw: object) -> int:
+    if raw is None:
+        return 100
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise ValueError("--limit must be a positive integer")
+    return raw
+
+
+def _expand_cli_path(raw: str, flag_name: str) -> Path:
+    text = raw.strip()
+    if not text:
+        raise ValueError(f"{flag_name} must not be empty")
+    try:
+        return Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(
+            f"{flag_name} home directory could not be expanded"
+        ) from exc
+
+
+def _validate_checkpoint_target(path: Path) -> Path:
+    if path.is_dir():
+        raise ValueError(
+            "--observation-state-file must be a file path, not a directory"
+        )
+    if path.is_symlink() and not path.exists():
+        raise ValueError(
+            "--observation-state-file must not be a dangling symlink"
+        )
+    parent = path.parent
+    if parent.is_symlink() and not parent.exists():
+        raise ValueError(
+            "--observation-state-file parent must not be a dangling symlink"
+        )
+    if parent.exists() and not parent.is_dir():
+        raise ValueError(
+            "--observation-state-file parent must be a directory"
+        )
+    return path
 
 
 def _file_digest(path: Path) -> str | None:
@@ -258,26 +325,81 @@ def handle_pr_review_command(
     checkpoint_path: Path | None = None
     execution: dict[str, Any] | None = None
     resolved_review_priority = DEFAULT_REVIEW_PRIORITY
-    target_exact_heads = list(getattr(args, "target_exact_head", []) or [])
+    raw_target_exact_heads = list(getattr(args, "target_exact_head", []) or [])
+    target_exact_heads: list[str] = raw_target_exact_heads
     readiness_observations: dict[str, dict[str, object]] = {}
     resolved_state_filter = _resolve_pr_review_state_filter(
         getattr(args, "state", None),
-        target_exact_heads=target_exact_heads,
+        target_exact_heads=raw_target_exact_heads,
     )
+    resolved_limit = 100
     try:
+        resolved_limit = _require_positive_limit(getattr(args, "limit", 100))
+        goal_id = _require_optional_non_empty_text(
+            getattr(args, "goal_id", None), "--goal-id"
+        )
+        if goal_id is not None:
+            goal_id = validate_goal_id_path_segment(goal_id)
+        review_agent_id = _require_optional_non_empty_text(
+            getattr(args, "agent_id", None), "--agent-id"
+        )
+        requested_repo = _require_optional_non_empty_text(
+            getattr(args, "repo", None), "--repo"
+        )
+        requested_since = _require_optional_non_empty_text(
+            getattr(args, "since", None), "--since"
+        )
+        check_approval_closeout = _require_optional_non_empty_text(
+            getattr(args, "check_approval_closeout", None),
+            "--check-approval-closeout",
+        )
+        check_merge_readiness = _require_optional_non_empty_text(
+            getattr(args, "check_merge_readiness", None),
+            "--check-merge-readiness",
+        )
+        check_result_arg = _require_optional_non_empty_text(
+            getattr(args, "check_result", None), "--check-result"
+        )
+        packet_arg = _require_optional_non_empty_text(
+            getattr(args, "packet", None), "--packet"
+        )
+        fixture_arg = _require_optional_non_empty_text(
+            getattr(args, "fixture", None), "--fixture"
+        )
+        previous_observation_arg = _require_optional_non_empty_text(
+            getattr(args, "previous_observation_json", None),
+            "--previous-observation-json",
+        )
+        observation_state_arg = _require_optional_non_empty_text(
+            getattr(args, "observation_state_file", None),
+            "--observation-state-file",
+        )
+        target_exact_heads = _require_non_empty_list_entries(
+            raw_target_exact_heads, "--target-exact-head"
+        )
+        fresh_audit_exact_heads = _require_non_empty_list_entries(
+            list(getattr(args, "fresh_audit_exact_head", []) or []),
+            "--fresh-audit-exact-head",
+        )
+        projected_exact_heads = _require_non_empty_list_entries(
+            list(getattr(args, "projected_exact_head", []) or []),
+            "--projected-exact-head",
+        )
+        handled_exact_heads = _require_non_empty_list_entries(
+            list(getattr(args, "handled_exact_head", []) or []),
+            "--handled-exact-head",
+        )
         machine_configuration = (read_machine_configuration(
             runtime_root, registry=build_builtin_machine_configuration_registry(),
             namespace_ids=("pull_request_review",),
         ) if runtime_root is not None else None)
         goal = None
-        goal_id = getattr(args, "goal_id", None)
         if goal_id:
             if registry_path is None or not registry_path.exists():
                 raise ValueError("--goal-id requires an available Goal registry")
             goal = find_registry_goal(load_registry(registry_path), goal_id)
             if goal is None:
                 raise ValueError("PR review Goal was not found: " + goal_id)
-        review_agent_id = getattr(args, "agent_id", None)
         if review_agent_id and goal is None:
             raise ValueError("--agent-id requires --goal-id")
         thread = ambient_host_thread_id("codex-app")
@@ -293,21 +415,21 @@ def handle_pr_review_command(
         configured_repositories = list(review_configuration.get("repositories") or [])
         wait_for_ci = review_configuration["wait_for_ci"]
         ci_options: dict[str, Any] = {"wait_for_ci": False} if not wait_for_ci else {}
-        if getattr(args, "check_approval_closeout", None):
+        if check_approval_closeout:
             from ..capabilities.pr_review_queue.approval_closeout import read_github_approval_closeout
-            if any((args.check_result, args.packet, args.check_merge_readiness, args.fixture,
-                    args.autonomous_observation, args.observation_state_file,
-                    args.previous_observation_json, args.handled_exact_head,
-                    args.projected_exact_head, args.since, args.fresh_audit_exact_head, target_exact_heads)):
+            if any((check_result_arg, packet_arg, check_merge_readiness, fixture_arg,
+                    args.autonomous_observation, observation_state_arg,
+                    previous_observation_arg, handled_exact_heads,
+                    projected_exact_heads, requested_since, fresh_audit_exact_heads, target_exact_heads)):
                 raise ValueError("approval closeout cannot be combined with scan, fixture, result, or readiness options")
-            repository = args.repo or (
+            repository = requested_repo or (
                 configured_repositories[0]
                 if goal_id and len(configured_repositories) == 1
                 else resolve_current_github_repository()
             )
             if not repository:
                 raise ValueError("approval closeout requires a GitHub repository")
-            payload = read_github_approval_closeout(repository=repository, exact_head=args.check_approval_closeout)
+            payload = read_github_approval_closeout(repository=repository, exact_head=check_approval_closeout)
             if goal_id and runtime_root is not None:
                 from ..control_plane.agents.capability_memory import (
                     record_verified_agent_capability_observation,
@@ -330,31 +452,33 @@ def handle_pr_review_command(
                 runtime_root=runtime_root,
                 goal_id=goal_id,
             )
-        if args.check_result or args.packet:
-            if not (args.check_result and args.packet):
+        if check_result_arg or packet_arg:
+            if not (check_result_arg and packet_arg):
                 raise ValueError("--check-result and --packet must be used together")
             if (
                 args.autonomous_observation
-                or args.observation_state_file
-                or args.previous_observation_json
-                or args.handled_exact_head
-                or args.projected_exact_head
-                or args.fixture
-                or args.repo
-                or args.since
-                or args.fresh_audit_exact_head
+                or observation_state_arg
+                or previous_observation_arg
+                or handled_exact_heads
+                or projected_exact_heads
+                or fixture_arg
+                or requested_repo
+                or requested_since
+                or fresh_audit_exact_heads
                 or target_exact_heads
-                or args.check_merge_readiness
+                or check_merge_readiness
             ):
                 raise ValueError(
                     "result checking cannot be combined with scan or observation options"
                 )
+            packet_path = _expand_cli_path(packet_arg, "--packet")
+            result_path = _expand_cli_path(check_result_arg, "--check-result")
             try:
                 saved_packet = _read_json_object(
-                    Path(args.packet), label="review packet"
+                    packet_path, label="review packet"
                 )
                 saved_result = _read_json_object(
-                    Path(args.check_result), label="review result"
+                    result_path, label="review result"
                 )
             except OSError:
                 raise ValueError(
@@ -371,30 +495,30 @@ def handle_pr_review_command(
                 payload, output_format(args), lambda value: json.dumps(value, indent=2)
             )
             return 0 if payload["ok"] else 1
-        if args.check_merge_readiness:
+        if check_merge_readiness:
             if (
                 args.autonomous_observation
-                or args.observation_state_file
-                or args.previous_observation_json
-                or args.handled_exact_head
-                or args.projected_exact_head
-                or args.since
-                or args.fresh_audit_exact_head
+                or observation_state_arg
+                or previous_observation_arg
+                or handled_exact_heads
+                or projected_exact_heads
+                or requested_since
+                or fresh_audit_exact_heads
                 or target_exact_heads
             ):
                 raise ValueError(
                     "merge readiness cannot be combined with queue or observation options"
                 )
-            expected = normalize_fresh_audit_exact_heads([args.check_merge_readiness])
+            expected = normalize_fresh_audit_exact_heads([check_merge_readiness])
             if len(expected) != 1:
                 raise ValueError("merge readiness requires one exact NUMBER@HEAD_OID")
             expected_exact_head = next(iter(expected))
             number = int(expected_exact_head.split("@", 1)[0])
-            repository = args.repo
+            repository = requested_repo
             reviewer_login = None
-            if args.fixture:
+            if fixture_arg:
                 fixture_repository, pull_requests, reviewer_login = load_pr_fixture(
-                    Path(args.fixture).expanduser()
+                    _expand_cli_path(fixture_arg, "--fixture")
                 )
                 repository = repository or fixture_repository
                 matches = [
@@ -504,19 +628,19 @@ def handle_pr_review_command(
                 lambda value: json.dumps(value, indent=2),
             )
             return 0 if payload["ready"] else 1
-        if args.previous_observation_json and not args.autonomous_observation:
+        if previous_observation_arg and not args.autonomous_observation:
             raise ValueError(
                 "--previous-observation-json requires --autonomous-observation"
             )
-        if args.handled_exact_head and not args.autonomous_observation:
+        if handled_exact_heads and not args.autonomous_observation:
             raise ValueError("--handled-exact-head requires --autonomous-observation")
-        if args.projected_exact_head and not args.autonomous_observation:
+        if projected_exact_heads and not args.autonomous_observation:
             raise ValueError("--projected-exact-head requires --autonomous-observation")
-        if args.observation_state_file and not args.autonomous_observation:
+        if observation_state_arg and not args.autonomous_observation:
             raise ValueError(
                 "--observation-state-file requires --autonomous-observation"
             )
-        if args.observation_state_file and args.previous_observation_json:
+        if observation_state_arg and previous_observation_arg:
             raise ValueError(
                 "--observation-state-file cannot be combined with "
                 "--previous-observation-json"
@@ -525,7 +649,7 @@ def handle_pr_review_command(
             raise ValueError(
                 "--target-exact-head cannot be combined with --autonomous-observation"
             )
-        if target_exact_heads and args.since:
+        if target_exact_heads and requested_since:
             raise ValueError(
                 "--target-exact-head already defines the review window and "
                 "cannot be combined with --since"
@@ -540,23 +664,27 @@ def handle_pr_review_command(
             {"review_order": review_configuration["review_order"]}})["review_order"]
         previous_observation = None
         checkpoint_digest = None
-        if args.observation_state_file:
-            checkpoint_path = Path(args.observation_state_file).expanduser()
+        if observation_state_arg:
+            checkpoint_path = _validate_checkpoint_target(
+                _expand_cli_path(observation_state_arg, "--observation-state-file")
+            )
             previous_observation, checkpoint_digest = _read_checkpoint(checkpoint_path)
-        if args.previous_observation_json:
+        if previous_observation_arg:
             previous_observation = _read_json_object(
-                Path(args.previous_observation_json).expanduser(),
+                _expand_cli_path(
+                    previous_observation_arg, "--previous-observation-json"
+                ),
                 label="previous observation JSON",
             )
-        repository = args.repo
+        repository = requested_repo
         active_repositories: list[str] = []
         source = "github_cli"
         reviewer_login = None
         reviewer_model_family = None
         mount_status = resolve_private_verify_tree_mount(goal=goal)
-        if args.fixture:
+        if fixture_arg:
             repository_from_fixture, pull_requests, reviewer_login = load_pr_fixture(
-                Path(args.fixture).expanduser()
+                _expand_cli_path(fixture_arg, "--fixture")
             )
             repository = repository or repository_from_fixture
             if target_exact_heads:
@@ -598,9 +726,9 @@ def handle_pr_review_command(
                 source_scan, source, pull_requests = scan_multirepo_pull_requests(
                     active_repositories=active_repositories,
                     target_exact_heads=target_exact_heads,
-                    limit=args.limit,
+                    limit=resolved_limit,
                     state_filter=resolved_state_filter,
-                    since=args.since,
+                    since=requested_since,
                     scan_options=scan_options,
                     scan_github_pull_request_targets=scan_github_pull_request_targets,
                     scan_github_pull_requests=scan_github_pull_requests,
@@ -619,9 +747,9 @@ def handle_pr_review_command(
             else:
                 queue_scan = scan_github_pull_requests(
                     repo=repository,
-                    limit=max(1, args.limit) + 1,
+                    limit=resolved_limit + 1,
                     state_filter=resolved_state_filter,
-                    since=args.since,
+                    since=requested_since,
                     **scan_options,
                 )
                 source_scan = queue_scan
@@ -680,13 +808,13 @@ def handle_pr_review_command(
         payload = build_pr_review_packet(
             pull_requests=pull_requests,
             repository=repository,
-            limit=max(1, args.limit),
+            limit=resolved_limit,
             source=source,
             state_filter=resolved_state_filter,
-            since=args.since,
+            since=requested_since,
             source_scan=source_scan,
             reviewer_login=reviewer_login,
-            fresh_audit_exact_heads=args.fresh_audit_exact_head,
+            fresh_audit_exact_heads=fresh_audit_exact_heads,
             target_exact_heads=target_exact_heads,
             review_priority=resolved_review_priority,
             review_order=selected_order,
@@ -721,8 +849,8 @@ def handle_pr_review_command(
                 pull_requests=payload.get("pull_requests") or [],
                 result_completeness=payload.get("result_completeness") or {},
                 previous_observation=previous_observation,
-                handled_exact_heads=args.handled_exact_head,
-                projected_exact_heads=args.projected_exact_head,
+                handled_exact_heads=handled_exact_heads,
+                projected_exact_heads=projected_exact_heads,
                 authenticated_developer_login=reviewer_login,
                 review_priority=resolved_review_priority,
                 review_order=selected_order,
@@ -735,10 +863,10 @@ def handle_pr_review_command(
                 previous_observation
             )
             payload["request"]["handled_exact_head_count_supplied"] = len(
-                args.handled_exact_head
+                handled_exact_heads
             )
             payload["request"]["projected_exact_head_count_supplied"] = len(
-                args.projected_exact_head
+                projected_exact_heads
             )
             payload["request"]["observation_state_file_supplied"] = bool(
                 checkpoint_path
