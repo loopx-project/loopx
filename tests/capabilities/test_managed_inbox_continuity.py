@@ -117,6 +117,7 @@ def test_comparison_publication_failure_reuses_the_current_full_snapshot(tmp_pat
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_required_inbox_and_work_prompt_resume_independently(steward, tmp_path, monkeypatch, provider):
+    monkeypatch.delenv("LOOPX_CONTEXT_PAGE_OUTPUT_BYTES", raising=False)
     service, session, actor, todo, _, capture = managed_fixture(
         steward, tmp_path, monkeypatch, provider=provider, validator=False,
         candidate={"result_kind": "wait", "classification": "observation",
@@ -150,6 +151,9 @@ def test_required_inbox_and_work_prompt_resume_independently(steward, tmp_path, 
     first, second, cold, resumed = [
         row["params"]["input"][0]["text"] for row in calls if row["method"] == "turn/start"
     ]
+    for prompt in (first, cold):
+        frame = json.loads(prompt.split("# Manager Inbox\n")[-1].split("```json\n")[1].split("\n```")[0])
+        assert "--max-page-output-bytes 64000" in frame["command"]
     replacement, fresh_digest = _document(cold)
     following, _ = _document(resumed)
     assert fresh_digest and len(replacement["items"]) == 7
@@ -343,3 +347,36 @@ def test_initial_and_uncertain_requests_keep_complete_source_on_each_page(tmp_pa
         page = {"ok": True, "items": [{**row, **extra}]}
         assert _render(tmp_path / str(i), "one", page)[0] == page
     assert _render(tmp_path, "single", source["pages"][0])[0]["items"][0]["supporting_material_pointer"] == "/items/0"
+
+@pytest.mark.parametrize("limit", [None, 8000, 20000, 30000, "unknown"])
+def test_managed_reader_uses_retained_output_budget_only_for_followup_pages(tmp_path, monkeypatch, limit):
+    from loopx.control_plane.turn_driver.native_context_profile import managed_reader_profile
+
+    monkeypatch.delenv("LOOPX_CONTEXT_PAGE_OUTPUT_BYTES", raising=False)
+    config = {}
+    enabled = managed_reader_profile({"tool_output_token_limit": limit}, config)
+    assert enabled is (limit in (None, 20000, 30000))
+    assert config == ({"tool_output_token_limit": 20000} if limit is None else {})
+    small = {"tool_output_token_limit": 4000}
+    assert not managed_reader_profile({}, small) and small["tool_output_token_limit"] == 4000
+    original = {"ok": True, "items": [{"message": "Review all files. 核对全部记录。" * 3600}]}
+
+    def check(bulk, size):
+        body, ok = _read_markdown(original, runtime_root=tmp_path, bulk_context_reader=bulk)
+        assert ok and len(body.encode()) < 5000
+        opening = json.loads(body.split("```json\n")[1].split("\n```")[0])
+        assert ("max_output_tokens=22000" in opening["instruction"]) == (size == 64000)
+        for key in ("command", "recovery_command"):
+            argv = shlex.split(opening[key])
+            assert argv[argv.index("--page-bytes") + 1] == str(size)
+            assert argv[argv.index("--max-page-output-bytes") + 1] == str(size)
+        assert _document(body)[0] == original
+
+    check(enabled, 64000 if enabled else 5000)
+    check(False, 5000)
+    monkeypatch.setenv("LOOPX_CONTEXT_PAGE_OUTPUT_BYTES", "5000")
+    check(True, 5000)
+    monkeypatch.setenv("LOOPX_CONTEXT_PAGE_OUTPUT_BYTES", "64000")
+    check(False, 5000)
+    check(None, 64000)
+    check(True, 64000)

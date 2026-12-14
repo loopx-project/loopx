@@ -11,7 +11,7 @@ export type GoalCreationOutcome = {
 
 export function goalCreationOutcome(proposalId: string, parameters: Record<string, unknown>,
   todoIds: string[]): GoalCreationOutcome | undefined {
-  const criteria = parameters.completion_criteria, agent = parameters.agent_id;
+  const criteria = parameters.completion_criteria, agent = parameters.managed_agent_id ?? parameters.agent_id;
   if (typeof criteria !== "string" || !criteria.trim() || typeof agent !== "string" || !agent.trim()) return undefined;
   const operationId = `goal-create:${proposalId}:completion`;
   return {operationId, refinement: {

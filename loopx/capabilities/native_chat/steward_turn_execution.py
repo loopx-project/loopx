@@ -118,6 +118,7 @@ def _finalize_candidate_and_build_result(
     kernel_candidate = as_dict(candidate) if isinstance(candidate, Mapping) else None
     if kernel_candidate is not None and actor.get("schema_version") == "loopx_managed_session_actor_v0":
         kernel_candidate.pop("inbox_actions", None)
+        kernel_candidate.pop("inbox_read", None)
     if isinstance(adapter, ArkMaChatAdapter) and requires_remote_context_recovery(kernel_candidate):
         import uuid
 
@@ -793,8 +794,23 @@ def execute_steward_turn(
         delivery_policy = observation_policy() if local_inbox and dispatch_governance else managed_policy
         deliver_model_input = None
         prepare_inbox = None
-        if (managed_turn and delivery_policy is not None and isinstance(original_thread, str) and original_thread
-                and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter))):
+        progressive = compare = False
+        local_session = managed_turn and local_inbox and not remote_only_ma
+        file_session = (managed_turn and delivery_policy is not None and isinstance(original_thread, str)
+                        and bool(original_thread)
+                        and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter)))
+        if local_session or file_session:
+            from ..machine_configuration.context_delivery import read_context_delivery_defaults
+
+            try:
+                preferences, _ = read_context_delivery_defaults(host.controller.coordination_runtime_root)
+            except (OSError, ValueError):
+                # A missing preference has a registered default. A broken one
+                # must still permit the original full read.
+                preferences = {}
+            progressive = preferences.get("mode") == "on"
+            compare = preferences.get("delta_delivery") == "auto"
+        if file_session:
             from ...cli_commands.context_delivery_session_retention import maybe_prune_for_capture_location
             from ...control_plane.turn_driver.session_context import (
                 managed_session_inbox_delivery, managed_session_model_delivery,
@@ -808,16 +824,6 @@ def execute_steward_turn(
                 epoch=adapter.context_generation,
                 prune_root=maybe_prune_for_capture_location,
             )
-            from ..machine_configuration.context_delivery import read_context_delivery_defaults
-
-            try:
-                preferences, _ = read_context_delivery_defaults(host.controller.coordination_runtime_root)
-            except (OSError, ValueError):
-                # A missing preference has a registered default. A broken one
-                # must still permit the original full read.
-                preferences = {}
-            progressive = preferences.get("mode") == "on"
-            compare = preferences.get("delta_delivery") == "auto"
             if managed_policy is not None and compare:
                 deliver_model_input = managed_session_model_delivery(**delivery_scope, remote_sandbox=remote_only_ma)
             if local_inbox and not remote_only_ma and (progressive or compare):
@@ -842,11 +848,13 @@ def execute_steward_turn(
         )
         receiver = None
         if local_inbox:
-            receiver = ManagedInbox()
+            receiver = ManagedInbox(session_id if local_session and progressive else None)
 
             try:
                 prompt += managed_inbox_read(actor=actor, authority=authority, registry_path=registry_path,
                                              runtime_root=runtime_root, workspace=Path(str(admitted["workspace_path"])),
+                                             bulk_context_reader=local_session and
+                                                 getattr(adapter.session, "bulk_context_reader", False) is True,
                                              prepare_context=prepare_inbox, receiver=receiver,
                                              work_turn_key=(native_request.get("turn_key")
                                                  if managed_todo_execution and not observation_only else None))
@@ -1030,7 +1038,7 @@ def execute_steward_turn(
         if write_authorized_undeclared and built.get("result_kind") == "validated_completion":
             return as_dict(build_result(native_request, None,
                 fallback_reason="Undeclared tasks cannot settle validated_completion without independent completion validation."))
-        if receiver is not None and (receiver.items or receiver.peer_returns):
+        if receiver is not None and receiver.has_offers:
             key = str(built["turn_key"])
             receiver.propose(str(response.get("message") or ""), key)
             receivers[key] = receiver

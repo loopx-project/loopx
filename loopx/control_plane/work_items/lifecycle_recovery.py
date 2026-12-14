@@ -49,6 +49,7 @@ def attach_receipt_replan_context(
     explore_reader: Callable[[str, str | None], Mapping[str, Any] | None] | None,
     goal_acceptance_contract: Mapping[str, Any] | None,
     todo_items: Iterable[Mapping[str, Any]] | None = None,
+    staged_successor_id: str | None = None,
     receipt_bound_replan_obligation_id: str | None = None,
     preferred_todo_id: str | None = None,
     triaged_backlog_hygiene_digests: Iterable[str] | None = None,
@@ -75,11 +76,17 @@ def attach_receipt_replan_context(
     todos = list(todo_items) if todo_items is not None else None
     explore_context = explore_reader(goal_id, agent_id) if explore_reader else None
     for obligation in obligations:
+        # The frontier must see runnable work produced by this settlement.
+        # Its own staged output was absent from the input reviewed by the host.
+        review_items = todos
+        if (todos and staged_successor_id and receipt_bound_replan_obligation_id
+                and obligation.get("obligation_id") == receipt_bound_replan_obligation_id):
+            review_items = [todo for todo in todos if todo.get("todo_id") != staged_successor_id]
         obligation["replan_context"] = build_replan_context(
             obligation, goal_id=goal_id, agent_id=agent_id, newest_first_runs=(),
             source_status=source_status,
             explore_context=explore_context, goal_acceptance_contract=goal_acceptance_contract,
-            todo_items=todos, preferred_todo_id=preferred_todo_id,
+            todo_items=review_items, preferred_todo_id=preferred_todo_id,
             triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
         )
     if lifecycle_candidate:
