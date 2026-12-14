@@ -151,3 +151,13 @@ def test_jev_rejects_missing_recorded_review_api(tmp_path: Path, monkeypatch: py
     paths[:] = [str(tmp_path / "loopx/extensions")]
     with pytest.raises(ImportError, match="loopx.extensions.progress_review"):
         runpy.run_path(str(adapter))
+
+    # A second distribution can precede the active package on sys.path.
+    shadow = tmp_path / "shadow"
+    other = shadow / info.name
+    other.mkdir(parents=True)
+    (other / "METADATA").write_bytes((info / "METADATA").read_bytes())
+    (other / "RECORD").write_text("", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(shadow))
+    with pytest.raises(ImportError, match="loopx.extensions.progress_review"):
+        runpy.run_path(str(adapter))
