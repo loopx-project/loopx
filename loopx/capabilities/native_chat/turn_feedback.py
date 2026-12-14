@@ -3,7 +3,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from itertools import product
-from typing import Any
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ...chat_runtime import ChatRuntimeController
+    from ...chat_store import ChatSessionStore
 
 LEGACY_FALLBACK = "本轮任务尚未完成；执行状态已保留。"
 # Older execution receipts carry this public binding diagnostic only as text.
@@ -60,16 +64,19 @@ _FAILURE_COPIES = frozenset(
 _RECOVERED = "本轮进展已补写。首次写回未完成。"
 
 
-def _recovered(turn: Mapping[str, Any], store: Any, controller: Any) -> bool:
+def _recovered(
+    turn: Mapping[str, object], store: ChatSessionStore, controller: ChatRuntimeController | None,
+) -> bool:
     from .managed_progress import recovered_progress
 
+    session_id = turn.get("session_id")
     request = turn.get("loopx_request")
     actor = request.get("actor") if isinstance(request, Mapping) else None
     if (not isinstance(actor, Mapping) or turn.get("status") != "completed"
-            or actor.get("session_id") != turn.get("session_id")):
+            or not isinstance(session_id, str) or actor.get("session_id") != session_id):
         return False
     try:
-        session = store.load_session(turn["session_id"])
+        session = store.load_session(session_id)
         if not isinstance(session, Mapping) or any(session.get(field) != actor.get(key) for field, key in (
             ("session_id", "session_id"), ("goal_id", "goal_id"),
             ("managed_agent_id", "agent_id"), ("goal_instance_id", "goal_instance_id"),
@@ -81,7 +88,9 @@ def _recovered(turn: Mapping[str, Any], store: Any, controller: Any) -> bool:
         return False
 
 
-def _feedback(turn: Mapping[str, Any], text: str, *, store: Any, controller: Any) -> dict[str, object]:
+def _feedback(
+    turn: Mapping[str, object], text: str, *, store: ChatSessionStore | None, controller: ChatRuntimeController | None,
+) -> dict[str, object]:
     response = turn.get("response")
     if (turn.get("origin") != "native_loopx" or turn.get("loopx_execution") is not True
             or not isinstance(response, Mapping) or response.get("message") != text):
@@ -100,8 +109,8 @@ def _feedback(turn: Mapping[str, Any], text: str, *, store: Any, controller: Any
 
 def project_native_turn_feedback(
     rows: list[dict[str, object]], session_id: str,
-    load_turn: Callable[[str, str], Mapping[str, object] | None],
-    *, store: Any = None, controller: Any = None,
+    load_turn: Callable[[str, str], Mapping[str, object] | None] | None = None,
+    *, store: ChatSessionStore | None = None, controller: ChatRuntimeController | None = None,
 ) -> list[dict[str, object]]:
     projected = []
     for row in rows:
@@ -118,6 +127,10 @@ def project_native_turn_feedback(
         original = row.get("message_id") == f"managed.{turn_id}.completed" and row.get("origin") is None
         if text != LEGACY_FALLBACK and not (original and text in _FAILURE_COPIES):
             continue
+        if load_turn is None:
+            load_turn = getattr(store, "load_turn", None)
+            if not callable(load_turn):
+                continue
         try:
             turn = load_turn(session_id, turn_id)
         except (OSError, ValueError):
@@ -131,8 +144,9 @@ def project_native_turn_feedback(
 
 
 def project_native_terminal_feedback(
-    event: dict[str, Any], turn: Mapping[str, Any], session_id: str, turn_id: str, *, store: Any, controller: Any,
-) -> dict[str, Any]:
+    event: dict[str, object], turn: Mapping[str, object], session_id: str, turn_id: str,
+    *, store: ChatSessionStore, controller: ChatRuntimeController | None,
+) -> dict[str, object]:
     """Present the effective message on replay, preserving the original receipt and SSE cursor."""
     payload = event.get("payload")
     response = payload.get("response") if isinstance(payload, Mapping) else None

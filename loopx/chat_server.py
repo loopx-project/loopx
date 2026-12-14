@@ -383,7 +383,7 @@ class ChatRequestHandler(
         # concrete boundary instead of silently widening the HTTP contract.
         if unsupported:
             raise TypeError("unsupported error response options")
-        payload: dict[str, Any] = {"ok": False, "error": _compact_text(message)}
+        payload: dict[str, object] = {"ok": False, "error": _compact_text(message)}
         if error_code:
             payload["error_code"] = _compact_text(error_code, limit=80)
         if gate:
@@ -777,11 +777,7 @@ class ChatRequestHandler(
                 project_provider=lambda rows: self._link_history_images(
                     session_id, session, selection, project_private_reply_history(
                         store, session, project_native_turn_feedback(
-                            rows, session_id,
-                            lambda sid, tid: (
-                                loader(sid, tid) if callable(loader := getattr(store, "load_turn", None)) else None
-                            ),
-                            store=store, controller=self.server.runtime_controller,
+                            rows, session_id, store=store, controller=self.server.runtime_controller,
                         ))))
             if ("session" in payload and supports_steering_images(session)
                     and is_loopback_host(str(self.server.server_address[0]))):
@@ -933,11 +929,9 @@ class ChatRequestHandler(
                 for event in events:
                     cursor = str(event["event_id"])
                     event = public_activity_event(event)
-                    if terminal_kind == "turn.completed" and event.get("kind") == terminal_kind:
-                        event = project_native_terminal_feedback(
-                            event, turn, session_id, turn_id,
-                            store=self.server.chat_store, controller=self.server.runtime_controller,
-                        )
+                    if event["kind"] == "turn.completed":
+                        event = project_native_terminal_feedback(event, turn, session_id, turn_id,
+                            store=self.server.chat_store, controller=self.server.runtime_controller)
                     data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
                     self.wfile.write(
                         f"id: {cursor}\nevent: {event['kind']}\ndata: {data}\n\n".encode("utf-8")
