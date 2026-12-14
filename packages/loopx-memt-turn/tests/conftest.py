@@ -101,7 +101,7 @@ def config(tmp_path, provider):
     vocabulary = ["[UNK]", "[EOS]", provider.candidate, "not JSON", '{"result_kind":"wait"}']
     vocabulary += [json.dumps({"result_kind": "validated_progress", "classification": "recorded",
                               "next_action": "Validate the artifact.", "summary": summary})
-                   for summary in ("x" * 401, {"invalid": "type"})]
+                   for summary in ("x" * 400, "x" * 401, "x" * 401 + " token=" + "x" * 24, {"invalid": "type"})]
     vocabulary += [f"<tool_call><function=record_observation><parameter=observation>{text}</parameter></function></tool_call>"
                    for text in ("first", "one", "two")]
     codec = Tokenizer(models.WordLevel({text: index for index, text in enumerate(vocabulary)}, unk_token="[UNK]"))
