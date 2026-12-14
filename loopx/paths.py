@@ -404,6 +404,13 @@ def global_registry_path(runtime_root: Path | None = None) -> Path:
     return selected / GLOBAL_REGISTRY_FILENAME
 
 
+def _expand_user_path(value: str | Path, *, field: str) -> Path:
+    try:
+        return Path(value).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{field} could not expand home directory: {exc}") from exc
+
+
 def registry_project_root(registry_path: Path) -> Path:
     """Return the project root that owns a registry path.
 
@@ -413,7 +420,7 @@ def registry_project_root(registry_path: Path) -> Path:
     depending on the caller's current working directory.
     """
 
-    expanded = registry_path.expanduser().resolve()
+    expanded = _expand_user_path(registry_path, field="registry_path").resolve()
     parent = expanded.parent
     return parent.parent if parent.name == ".loopx" else parent
 
@@ -466,14 +473,16 @@ def resolve_runtime_root(
     *,
     registry_path: Path | None = None,
 ) -> Path:
-    value = _validated_runtime_root_value(override, field="runtime_root")
+    field = "runtime_root"
+    value = _validated_runtime_root_value(override, field=field)
     if value is None:
+        field = "common_runtime_root"
         raw_declared = registry.get("common_runtime_root") if isinstance(registry, dict) else None
-        value = _validated_runtime_root_value(raw_declared, field="common_runtime_root")
+        value = _validated_runtime_root_value(raw_declared, field=field)
     if value is None:
         return select_default_runtime_root()
 
-    runtime_root = Path(value).expanduser()
+    runtime_root = _expand_user_path(value, field=field)
     if runtime_root.is_absolute() or registry_path is None:
         return runtime_root
     return registry_project_root(registry_path) / runtime_root

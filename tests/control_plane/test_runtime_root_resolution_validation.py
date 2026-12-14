@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -114,3 +115,61 @@ def test_cli_commands_reject_whitespace_runtime_root_fail_closed(
     payload = json.loads(completed.stdout)
     assert payload["ok"] is False
     assert "whitespace-only" in payload["error"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ~user home lookup raises RuntimeError")
+def test_runtime_root_resolution_translates_missing_user_home_expansion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    assert resolve_runtime_root({}, "~/runtime") == fake_home / "runtime"
+    with pytest.raises(ValueError, match="runtime_root could not expand home directory"):
+        resolve_runtime_root({}, "~loopx-missing-account/runtime")
+    with pytest.raises(ValueError, match="common_runtime_root could not expand home directory"):
+        resolve_runtime_root({"common_runtime_root": "~loopx-missing-account/runtime"}, None)
+    with pytest.raises(ValueError, match="runtime_root could not expand home directory"):
+        effective_runtime_root(tmp_path / "registry.json", "~loopx-missing-account/runtime")
+
+    route = configured_runtime_route(
+        registry_path=tmp_path / "missing.json",
+        runtime_root_override="~loopx-missing-account/runtime",
+    )
+    assert route["status"] == "invalid"
+    assert "runtime_root" in str(route["recommended_action"])
+
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps({"goals": [{"id": "g1", "domain": "engineering", "status": "active"}]}),
+        encoding="utf-8",
+    )
+    registry_bytes_before = registry.read_bytes()
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            "~loopx-missing-account/runtime",
+            "automation-cadence",
+            "--goal-id",
+            "g1",
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 1, completed.stderr
+    assert "Traceback" not in completed.stderr
+    payload = json.loads(completed.stdout)
+    assert payload["ok"] is False
+    assert "runtime_root" in payload["error"]
+    assert registry.read_bytes() == registry_bytes_before
