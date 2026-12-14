@@ -816,6 +816,33 @@ and Turn overhead separately; observer failure does not rewrite committed
 results, while required evidence/delivery receipts remain governed by their
 owner. Capacity/backpressure and recovery retain existing work/host contracts.
 
+### R1 native runtime exit
+
+On a standalone install from `01051e4013`, killing Codex during tool execution
+left a saved Session but no recovery instruction in the failed Turn journal.
+Retrying the same key conflicted with the existing binding. The candidate wheel
+maps OAR `runtime_exited` to the existing `resume_session` path. Recovery
+requires a saved native identity and still checks binding and retry policy.
+In the SQLite hard-lease case, SIGKILL stopped the dedicated Codex process
+before artifact creation. The same Session resumed, independent validation
+passed and the Todo read back done. Two attempts spent one LoopX slot and
+replay had no effects. LoopX remained alive to record the failure. Machine
+crashes, deduplication of prior external effects and provider billing are outside
+this evidence.
+
+**Controller loss during execution.** A local wheel combining #11026, #11027,
+#11028 and #11030 was tested by killing both the Turn controller and Codex
+before artifact creation. The direct built-in route had no durable Session
+binding or result. Restart refused retry with `host_outcome_unknown`. Process
+exit alone cannot establish absence of external effects. A separate isolated
+run used `generic-cli` with an independent host retaining the original request
+and Session identity. After confirming no fixture artifact had been written,
+the host explicitly resumed that native Session. Without a receipt settlement
+remained blocked. Read-only lookup of the original Turn result allowed
+independent validation, done Todo readback and one slot spent after replay.
+This depends on a surviving host witness. Direct recovery after losing both
+processes remains open.
+
 ## 11. Normative delivery plan
 
 | Milestone | Deliverable | Entry gate | Exit evidence | Rollback |
