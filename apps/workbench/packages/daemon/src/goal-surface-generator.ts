@@ -56,7 +56,7 @@ interface GeneratorOptions {
   loops: ProductLoopsService;
   manager: Pick<ThreadManager, 'askOnce' | 'listAgents' | 'listModels' | 'personal'>;
   store?: Pick<Store, 'hubSetting'> & { getThread(id: string): Candidate | null };
-  bindings?: Pick<LoopxBindings, 'latest'>;
+  bindings?: Pick<LoopxBindings, 'only'>;
   ask?: ThreadManager['askOnce'];
   timeoutMs?: number;
   activeStreamClients?: (goalId: string) => number;
@@ -253,7 +253,7 @@ export class GoalSurfaceGenerator {
       if (agent && candidates.length < limit && available.delete(agent)) candidates.push({ agent, model: model ?? null });
     };
     const loop = loops.latestLoopForGoal(goalId);
-    const binding = bindings?.latest(goalId);
+    const binding = bindings?.only(goalId);
     const thread = binding && !binding.binding.goalMissing ? store?.getThread(binding.threadId) : null;
     if (explicit) {
       add(explicit, [loop, thread].find(item => item?.agent === explicit)?.model);

@@ -33,8 +33,9 @@ export function managedFixture() {
     if (path === base + '?goal_id=' + session.goal_id + '&managed_agent_id=' + session.managed_agent_id) {
       return json({ goal_id: session.goal_id, goal_instance_id: 'instance', managed_agent_id: session.managed_agent_id, sessions });
     }
-    const current = sessions.find(item => path === base + '/' + encodeURIComponent(item.session_id));
-    if (current) return json({ session: current, messages: current.messages ?? (current.session_id === 'original' ? [
+    const current = sessions.find(item => path.split('?')[0] === base + '/' + encodeURIComponent(item.session_id));
+    if (current) return json({ session: current, message_page: current.message_page,
+      messages: current.pages?.[new URL(path, 'http://localhost').searchParams.get('turn_id') ?? 'tail'] ?? current.messages ?? (current.session_id === 'original' ? [
       { turn_id: 'chat', role: 'user', origin: 'web', text: 'Not a native turn', created_at: '2026-01-01T00:00:00Z' },
       { turn_id: 'past', role: 'user', origin: 'native_loopx', created_at: '2026-01-02T00:00:00Z' },
       { turn_id: 'past', role: 'agent', text: 'Verified the projection', created_at: '2026-01-02T00:00:04Z' },

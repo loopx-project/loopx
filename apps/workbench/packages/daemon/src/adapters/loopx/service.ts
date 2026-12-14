@@ -334,9 +334,12 @@ export class LoopxService implements LoopxHooks {
       const adapter = this.deps.adapters.get(thread.agent);
       const goalAgentId = adapter ? goalAgentFor(adapter.id) : null;
       if (!adapter || !goalAgentId) continue;
-      const earlier = this.bindings.latest(info.goalId)?.binding;
-      // The core's grant is read from an earlier conversation of the Goal; a Goal with none joins read-only.
-      const permission: LoopxPermission = earlier?.permission === 'workspace_auto' && permissionAvailable(adapter, 'workspace_auto').ok ? 'workspace_auto' : permissionAvailable(adapter, 'read_only').ok ? 'read_only' : 'workspace_auto';
+      const earlier = this.bindings.joinDefaults(info.goalId);
+      // Native imports keep their host mode. An explicit read-only ceiling must never widen.
+      const readOnly = permissionAvailable(adapter, 'read_only').ok;
+      if (earlier?.permission === 'read_only' && !readOnly) continue;
+      const permission: LoopxPermission = earlier?.permission === 'workspace_auto' || !readOnly
+        ? 'workspace_auto' : 'read_only';
       let workspace = thread.cwd;
       const root = await registeredGoalRoot(info.goalId, this.cli).catch(() => null);
       try { if (root) workspace = realpathSync(root); } catch { /* the root is gone; the thread's own directory stands */ }
@@ -485,8 +488,10 @@ export class LoopxService implements LoopxHooks {
   private async changePermission(threadId: string, binding: LoopxBinding, permission: LoopxPermission) {
     if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
     await this.manager.changeGoalPermission(threadId, permission, () => {
+      this.requireLocalOwner(threadId);
       const current = this.binding(threadId);
-      if (!current || current.goalMissing || current.goalId !== binding.goalId || current.permission !== binding.permission
+      if (!current || current.workspace !== binding.workspace || current.goalMissing
+        || current.goalId !== binding.goalId || current.permission !== binding.permission
         || (current.goalInstanceId ?? null) !== (binding.goalInstanceId ?? null)) {
         throw new HttpError(409, 'goal_permission_changed');
       }
@@ -725,12 +730,12 @@ export class LoopxService implements LoopxHooks {
 
   /**
    * Shared join/attach invariant enforcement:
-   * - Permission ceiling comes from an earlier conversation of this Goal (`read_only` by default);
+   * - Permission ceiling is shared by the existing conversations of this Goal (`read_only` by default);
    *   callers may never escalate above the ceiling or silently fall back from `read_only` to `workspace_auto`.
    * - Adapter capability is checked fail-closed via `this.pick()`.
    */
   private resolveGoalPermission(goalId: string, agent: unknown, requestedPermission: unknown) {
-    const earlier = this.bindings.latest(goalId)?.binding;
+    const earlier = this.bindings.joinDefaults(goalId);
     const ceiling: LoopxPermission = earlier?.permission ?? 'read_only';
     const asked = requestedPermission === undefined
       ? ceiling === 'full_access' ? 'workspace_auto' : ceiling
@@ -877,7 +882,7 @@ export class LoopxService implements LoopxHooks {
       this.bindings.set(thread.id, {
         goalId,
         goalAgentId,
-        managedAgentId: explicitManagedAgentId ?? earlier?.managedAgentId ?? null,
+        managedAgentId: explicitManagedAgentId ?? (earlier?.goalAgentId === goalAgentId ? earlier.managedAgentId : null),
         goalInstanceId: earlier?.goalInstanceId ?? null,
         workspace,
         permission,
@@ -1495,14 +1500,8 @@ export class LoopxService implements LoopxHooks {
       if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
       const id = decodeURIComponent(permissionRoute[1]);
       const input = await body(req, 1024);
-      this.requireLocalOwner(id);
-      const binding = this.binding(id);
-      if (!binding) throw new HttpError(404, 'Goal binding not found');
-      if (input?.goalInstanceId !== undefined
-        && (binding.goalInstanceId ?? null) !== (input.goalInstanceId ?? null)) throw new HttpError(409, 'goal_permission_changed');
-      if (binding.permission !== input?.expectedPermission) throw new HttpError(409, 'goal_permission_changed');
-      const { permission } = this.pick(this.manager.getThread(id).agent, input.permission);
-      await this.changePermission(id, binding, permission);
+      if (!this.binding(id)) throw new HttpError(404, 'Goal binding not found');
+      await this.setGoalPermission(input?.goalId, { ...input, threadId: id });
       send(res, 200, { binding: this.binding(id) });
       return true;
     }

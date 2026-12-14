@@ -51,6 +51,8 @@ test('conversation-only progress stays scoped without dispatch and does not inve
     store.db.prepare("INSERT INTO turn_text VALUES (?, 'answer', 'assistant', '01', ?)").run(id,
       'intro'.repeat(600) + '\n[进度] ' + id + ' /data00/example/test ' + 'report '.repeat(55));
   }
+  assert.equal(loops.buildGoalSurfaceDataModel('g', { acceptanceRead: true }).latestProgress, undefined);
+  bindings.delete('older');
   const model = loops.buildGoalSurfaceDataModel('g', { acceptanceRead: true });
   assert.equal(model.latestProgress?.length, 220);
   assert.match(model.latestProgress!, /^current report/);

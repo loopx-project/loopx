@@ -727,6 +727,8 @@ export function createHttpServer(deps: HttpDeps): Server {
         allowedWorkdirs, onGoalTitle: deps.loopx?.syncGoalTitle.bind(deps.loopx),
       });
     }
+    if (method === 'POST' && /^\/api\/loopx\/(?:goal\/[^/]+\/permission|goals\/[^/]+\/gates\/[^/]+\/resolve)$/.test(path)
+      && !authCtx.isPermanentToken && !authCtx.isLinkToken) throw new HttpError(401, 'unauthorized');
     const permission = /^\/api\/loopx\/goals\/([^/]+)\/permission$/.exec(path);
     if (permission && method === 'POST') {
       // As for one-shot escalations, a local transport alone cannot grant a wider sandbox.

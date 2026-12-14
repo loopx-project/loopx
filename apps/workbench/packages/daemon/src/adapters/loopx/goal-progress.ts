@@ -104,7 +104,7 @@ const countsSql = (review: string) => `SELECT count(*) total, max(updated_at) up
   count(*) FILTER (WHERE status = 'completed') completed,
   count(*) FILTER (WHERE status = 'failed') failed,
   count(*) FILTER (WHERE ${review}) awaitingReview
-  FROM steward_tasks WHERE parent_goal_id = ? OR parent_thread_id = ? LIMIT 1`;
+  FROM steward_tasks WHERE parent_goal_id = ? OR (parent_goal_id IS NULL AND parent_thread_id = ?) LIMIT 1`;
 
 // Bound each ordered index walk before merging, then fetch text only for the winning rows.
 const fields = (review: string) => `SELECT id, title, status, agent, model, (${review}) AS awaitingReview,
@@ -114,7 +114,7 @@ const tasksSql = (review: string) => `${fields(review)} WHERE rowid IN (
     SELECT rid FROM (
       SELECT * FROM (SELECT rowid rid, updated_at FROM steward_tasks WHERE parent_goal_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 20)
       UNION
-      SELECT * FROM (SELECT rowid rid, updated_at FROM steward_tasks WHERE parent_thread_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 20)
+      SELECT * FROM (SELECT rowid rid, updated_at FROM steward_tasks WHERE parent_goal_id IS NULL AND parent_thread_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 20)
     ) ORDER BY updated_at DESC, rid DESC LIMIT 20
   ) ORDER BY updated_at DESC, rowid DESC LIMIT 20`;
 
@@ -122,7 +122,7 @@ export class GoalProgressReader {
   constructor(private readonly store: Store, private readonly bindings?: LoopxBindings) {}
 
   private threadFor(goalId: string) {
-    const main = this.bindings?.latest(goalId);
+    const main = this.bindings?.only(goalId);
     return main && !main.binding.goalMissing ? main.threadId : null;
   }
 
@@ -157,7 +157,7 @@ export class GoalProgressReader {
     return {
       counts: db.prepare(countsSql(review)),
       items: db.prepare(tasksSql(review)),
-      focus: db.prepare(`${fields(review)} WHERE (parent_goal_id = ? OR parent_thread_id = ?)
+      focus: db.prepare(`${fields(review)} WHERE (parent_goal_id = ? OR (parent_goal_id IS NULL AND parent_thread_id = ?))
         AND (status = 'failed' OR ${review} OR status = 'running')
         ORDER BY CASE status WHEN 'failed' THEN 1 WHEN 'idle' THEN 2 ELSE 3 END, updated_at DESC, rowid DESC LIMIT 1`),
     };
