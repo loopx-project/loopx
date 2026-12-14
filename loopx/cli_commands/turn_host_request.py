@@ -311,6 +311,11 @@ def bind_codex_role_preview(
     if operator_input:
         from ..control_plane.turn_driver.host_process_transport import HOST_PROCESS_RECORD_ENV
 
+        if not args.execute and pinned is None and plan.get("goal_ref") is None:
+            # Preview has no launch witness. Execution still verifies the current registration.
+            from ..control_plane.turn_driver.codex_role_continuity import role_creation_receipt_binding
+
+            creation_binding = role_creation_receipt_binding(runtime_root, registry_path, args.goal_id, goal_identity[1])
         if creation_binding is None and plan.get("goal_ref") is None:
             raise ValueError("Native role input requires the original canonical Goal creation")
         if os.environ.get(HOST_PROCESS_RECORD_ENV):
