@@ -11,6 +11,8 @@ import type { HomeDestination, HomeTarget } from '../loopx/goal-home';
 import { statusWord } from '../loopx/launch';
 import { hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
 import { formatDateTime, t } from '../i18n';
+import { GoalReaderMenu } from './GoalReaderMenu';
+import { goalDisplayTitle } from '../loopx/goal-summary';
 import { GoalTasks } from './GoalTasks';
 import { GoalControllerProfile } from './GoalControllerProfile';
 import { OriginalConversations } from './OriginalConversations';
@@ -328,12 +330,13 @@ function GoalOverviewRead({
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ headerSlot, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: {
+export function GoalDetails({ headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: {
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
   goalTurns?: GoalTurns;
   headerSlot?: HTMLElement | null;
+  onRenameGoal?: (goalId: string, title: string) => void;
   surfaceEvent?: GoalSurfaceChangedEvent;
   hostId?: string | null;
   machineAvailable?: boolean;
@@ -593,6 +596,8 @@ export function GoalDetails({ headerSlot, cadenceThreadId, onOpenCadenceThread, 
   </button>;
 
   const tree = goal?.acceptance?.goalId === goalId ? resolveAcceptanceTreeView(goal.acceptance.contract) : null;
+  const rename = machineAvailable && token && !hostId && goal?.goalId === goalId && onRenameGoal
+    ? () => onRenameGoal(goalId, goalDisplayTitle(goal.title || goalId)) : undefined;
   const surfacePanel = showSurface && surfaceApi && <Suspense fallback={<div className="gs gs-skeleton" role="status" aria-busy="true">{t('a2ui.state.loading')}</div>}>
       <GoalSurfaceRenderer
         key={`${hostId ?? ''}:${goalId}`}
@@ -604,6 +609,7 @@ export function GoalDetails({ headerSlot, cadenceThreadId, onOpenCadenceThread, 
         goalTitle={goal?.title}
         refreshKey={snapshot.version}
         headerSlot={headerSlot}
+        onRenameGoal={rename}
         reader={(directReader || compactOverview) && goal?.goalId === goalId
           ? { goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl, onOpen: openFromHome } : undefined}
         tools={<>{surfaceSwitch}{permission}</>}
@@ -618,6 +624,7 @@ export function GoalDetails({ headerSlot, cadenceThreadId, onOpenCadenceThread, 
     </Suspense>;
 
   return <div className="goal-details" data-goal-detail={goalId}>
+    {!showSurface && headerSlot && <GoalReaderMenu headerSlot={headerSlot} onRenameGoal={rename} />}
     {draft && <ExplorationDraft direction={draft} objective={goal?.objective} initialEdit={draftEdits[draft.id]}
       onClose={edit => {
         if (edit !== draftEdits[draft.id]) setDraftEdits(previous => {

@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 """Real DeepSeek Harness end-to-end qualification for both LoopX DSH hosts.
 
-This smoke uses the actual ``deepseek-harness-sdk`` and the bundled dsh runtime
-binary. It does not call a real DeepSeek model endpoint: a local mock
-OpenAI-compatible SSE server stands in for the LLM, so the test is hermetic and
-does not require DEEPSEEK_API_KEY. It proves that the adapter can start a real
-dsh JSON-RPC runtime, run one bounded turn, receive a typed JSON final message,
-and let LoopX validate/writeback/spend through the normal Turn chain. The
-smoke clears ambient DSH home variables and supplies one explicit local home,
-so a passing run proves the SDK launch prerequisite is wired by the adapter.
+The installed dsh executable runs through OAR against a loopback Messages
+provider. The provider writes the marker, so this qualifies native launch,
+validation, settlement and replay without testing model or tool quality.
 """
 
 from __future__ import annotations
@@ -18,6 +13,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -143,38 +139,6 @@ def _write_fixture(root: Path) -> tuple[Path, Path, Path, Path]:
     return project, runtime, workspace, registry
 
 
-def _write_minimal_cordis(session_root: Path) -> Path:
-    """A dsh JSON-RPC composition that avoids node-pty/subprocess.
-
-    The bundled runtime can load this on machines where the default bash/pty
-    native addon is unavailable, while still exercising the real agent core,
-    JSON-RPC server, persistence, and LLM adapter.
-    """
-    path = session_root.parent / "no-pty.cordis.yml"
-    path.write_text(
-        "\n".join(
-            [
-                "- id: sdk-jsonrpc-server",
-                "  name: '@deepseek-ai/dsh-sdk-jsonrpc-server'",
-                "- id: agent-core",
-                "  name: '@deepseek-ai/dsh-agent-spine-demo'",
-                "  config:",
-                "    workspaceContext:",
-                "      maxBytes: 65536",
-                "- id: llm-deepseek",
-                "  name: '@deepseek-ai/dsh-llm-deepseek'",
-                "- id: sessions",
-                "  name: '@deepseek-ai/dsh-session-persistence-jsonl'",
-                "  config:",
-                f"    root: {session_root}",
-                "",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    return path
-
-
 def _validator_command() -> list[str]:
     program = (
         "import json,pathlib,sys; "
@@ -201,7 +165,7 @@ def _base_argv(
     runtime: Path,
     workspace: Path,
     dsh_home: Path,
-    cordis: Path,
+    executable: str,
     host: str,
     timeout_seconds: float,
 ) -> list[str]:
@@ -209,8 +173,8 @@ def _base_argv(
         [
             sys.executable,
             str(ADAPTER),
-            "--cordis",
-            str(cordis),
+            "--runtime-bin",
+            executable,
             "--dsh-home",
             str(dsh_home),
             "--request-timeout-seconds",
@@ -251,8 +215,8 @@ def _base_argv(
             [
                 "--dsh-home",
                 str(dsh_home),
-                "--dsh-cordis",
-                str(cordis),
+                "--dsh-runtime-bin",
+                executable,
                 "--dsh-model",
                 "mock-model",
             ]
@@ -293,12 +257,12 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    try:
-        import deepseek_harness  # noqa: F401
-    except ImportError:
-        print("skip: deepseek-harness-sdk is not installed")
+    executable = shutil.which("dsh")
+    if executable is None:
+        print("skip: dsh executable is not on PATH")
         return 0
 
+    requests = []
     result_block = json.dumps(
         {
             "result_kind": "validated_progress",
@@ -315,23 +279,30 @@ def main() -> int:
     class MockHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             length = int(self.headers.get("content-length", "0"))
-            self.rfile.read(length)
-            # The mock LLM is the only "tool" this composition has. It writes
-            # the same marker an independent validator later checks.
+            body = json.loads(self.rfile.read(length))
+            if not self.path.rstrip("/").endswith("/messages") or MARKER_NAME not in json.dumps(body["messages"]):
+                self.send_error(400)
+                return
+            requests.append(body["model"])
             marker_path.write_text(MARKER_VALUE, encoding="utf-8")
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
             self.end_headers()
-            payload = (
-                'data: {"choices":[{"delta":{"role":"assistant","content":'
-                + json.dumps(result_block)
-                + "}}]}\n\n"
-            ).encode("utf-8")
-            self.wfile.write(payload)
-            self.wfile.write(
-                b'data: {"choices":[{"delta":{"content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}\n\n'
-            )
-            self.wfile.write(b"data: [DONE]\n\n")
+            events = [
+                ("message_start", {"message": {
+                    "id": "msg_fixture", "type": "message", "role": "assistant", "content": [],
+                    "model": body["model"], "stop_reason": None, "stop_sequence": None,
+                    "usage": {"input_tokens": 2, "output_tokens": 0},
+                }}),
+                ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+                ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": result_block}}),
+                ("content_block_stop", {"index": 0}),
+                ("message_delta", {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}),
+                ("message_stop", {}),
+            ]
+            for kind, fields in events:
+                data = json.dumps({"type": kind, **fields})
+                self.wfile.write(f"event: {kind}\ndata: {data}\n\n".encode())
 
         def log_message(self, _format: str, *args: object) -> None:
             return
@@ -361,10 +332,7 @@ def main() -> int:
         ):
             root = Path(directory)
             project, runtime, workspace, registry = _write_fixture(root)
-            session_root = root / "sessions"
-            session_root.mkdir(parents=True)
             dsh_home = root / "dsh-home"
-            cordis = _write_minimal_cordis(session_root)
             marker_path = workspace / MARKER_NAME
 
             base = _base_argv(
@@ -372,7 +340,7 @@ def main() -> int:
                 runtime=runtime,
                 workspace=workspace,
                 dsh_home=dsh_home,
-                cordis=cordis,
+                executable=executable,
                 host=args.host,
                 timeout_seconds=args.timeout_seconds,
             )
@@ -397,7 +365,8 @@ def main() -> int:
 
             summary = {
                 "schema_version": "loopx_turn_dsh_real_e2e_v1",
-                "real_dsh_invoked": True,
+                "real_dsh_invoked": bool(requests),
+                "provider_requests": len(requests),
                 "host": args.host,
                 "ambient_dsh_home_cleared": True,
                 "configured_dsh_home_created": dsh_home.is_dir(),
@@ -447,6 +416,7 @@ def main() -> int:
         and (summary["validation"] or {}).get("status") == "passed"
         and effects == expected_effects
         and marker_valid
+        and requests == ["mock-model"]
         and summary["quota_slot_spend_count"] == 1
         and replay_exit_code == 0
         and replay_effects == expected_replay_effects

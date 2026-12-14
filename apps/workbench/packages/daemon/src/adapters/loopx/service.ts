@@ -10,7 +10,7 @@ import type { ThreadManager, ThreadView } from '../../threads.js';
 import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding, type LoopxPermission } from './binding.js';
 import { imagePathNote } from '../../attachments.js';
 import { goalContextBlock } from './context.js';
-import { applyProposal, boundedVisibleText, CoreError, coreJson, fitsManagedObjective, goalLocale, managedLaunchLimits, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
+import { applyProposal, boundedVisibleText, defaultGoalTitle, CoreError, coreJson, fitsManagedObjective, goalLocale, managedLaunchLimits, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
 import { AttachedSessions, handoffHost, nativeHost } from './attached-sessions.js';
 import { ManagedSessions, localCore, type ManagedAddress } from './managed-sessions.js';
 import { AgentHandoff } from './agent-handoff.js';
@@ -172,6 +172,15 @@ export class LoopxService implements LoopxHooks {
 
   get coreEndpoint(): URL { return this.core; }
 
+  syncGoalTitle(goalId: string, title: string): void {
+    this.states.syncTitle(goalId, title);
+    for (const id of this.bindings.threadsOf(goalId)) {
+      if (this.bindings.get(id)?.goalTitle === title) continue;
+      this.bindings.update(id, { goalTitle: title });
+      this.manager?.announceLoopx(id);
+    }
+  }
+
   binding(threadId: string, sessionId?: string | null): LoopxBinding | null {
     const binding = this.bindings.get(threadId);
     const host = binding && handoffHost(binding);
@@ -295,7 +304,7 @@ export class LoopxService implements LoopxHooks {
     // Bindings made here or earlier follow the core: a renamed Goal is renamed, a deleted one is marked.
     for (const [threadId, binding] of this.bindings.entries()) {
       const found = await this.lookup().goal(binding.goalId);
-      if (found === null) continue;
+      if (found === null || this.bindings.get(threadId) !== binding) continue;
       const patch: Partial<LoopxBinding> = found === 'missing' ? { goalMissing: true } : { goalMissing: undefined, goalTitle: found.title };
       if (Boolean(binding.goalMissing) !== Boolean(patch.goalMissing) || (found !== 'missing' && binding.goalTitle !== found.title)) { this.bindings.update(threadId, patch); manager.announceLoopx(threadId); }
     }
@@ -520,7 +529,7 @@ export class LoopxService implements LoopxHooks {
       throw new HttpError(400, 'This Goal needs a Workbench conversation', { code: 'managed_launch_unavailable' });
     }
     const operationId = randomUUID();
-    const title = (typeof input.title === 'string' ? boundedVisibleText(input.title, 200) : '') || boundedVisibleText(objective, 80);
+    const title = boundedVisibleText(input.title ?? '', 200) || defaultGoalTitle(objective);
     const draft: GoalDraft = {
       goalId: `goal-${operationId}`,
       title,
@@ -629,9 +638,10 @@ export class LoopxService implements LoopxHooks {
       });
       const defaultPrompt = `开始推进 Goal「${params.title}」。先核对目标边界和现有待办，再汇报你的计划；遇到权限边界时停下来说明。`;
       const fullObjective = asked.fullObjective?.trim();
+      const launchTitle = String(params.title ?? '').trim();
       const text = typeof input.text === 'string' && input.text.trim()
         ? input.text.trim()
-        : fullObjective && fullObjective !== String(params.title ?? '').trim()
+        : fullObjective && fullObjective !== launchTitle && fullObjective !== launchTitle.replace(/^\d{2}-\d{2} \| /, '')
           ? `${defaultPrompt}\n\n${fullObjective}`
           : defaultPrompt;
       this.bindings.set(thread.id, {
@@ -1111,7 +1121,7 @@ export class LoopxService implements LoopxHooks {
     }
     const objective = asText(input.objective, 'objective', 32000);
     if (!boundedVisibleText(objective, 1)) throw new HttpError(400, 'objective must be bounded visible text');
-    const title = boundedVisibleText(input.title ?? '', 200) || boundedVisibleText(objective, 80);
+    const title = boundedVisibleText(input.title ?? '', 200) || defaultGoalTitle(objective);
     const completion = (input.completion ?? '').trim();
     const boundary = (input.boundary ?? '').trim();
     const operationId = randomUUID();
@@ -1169,7 +1179,11 @@ export class LoopxService implements LoopxHooks {
     const binding = this.bindings.get(threadId);
     if (!binding) throw new HttpError(404, 'not a LoopX Goal conversation');
     const observedAt = new Date().toISOString();
-    try { return { binding, state: await this.states.get(binding.goalId, refresh), freshness: 'fresh', observedAt }; }
+    try {
+      const state = await this.states.get(binding.goalId, refresh);
+      if (state.title !== binding.goalTitle) this.syncGoalTitle(binding.goalId, state.title);
+      return { binding: { ...binding, goalTitle: state.title }, state, freshness: 'fresh', observedAt };
+    }
     catch (err) { return { binding, state: null, freshness: 'unavailable', observedAt, error: err instanceof Error ? err.message : String(err) }; }
   }
 

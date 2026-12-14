@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { realPath } from '../../workdirs.js';
 import { promisify } from 'node:util';
+import { compactGoalText } from './goal-title.js';
 import { coreUrl } from './proxy.js';
 import type { LoopxCli } from './status.js';
 
@@ -228,6 +229,13 @@ export function boundedVisibleText(value: string, maxLen: number): string {
     len += ch.length;
   }
   return `${out.trimEnd()}…`;
+}
+
+export function defaultGoalTitle(objective: string, now = new Date()): string {
+  const cleaned = compactGoalText(boundedVisibleText(objective, objective.length));
+  const date = /^((?:\d{4}-)?\d{2}-\d{2})\s*\|\s*/.exec(cleaned);
+  const prefix = date?.[1] ?? [now.getMonth() + 1, now.getDate()].map(n => String(n).padStart(2, '0')).join('-');
+  return boundedVisibleText(`${prefix} | ${cleaned.slice(date?.[0].length ?? 0)}`, 80);
 }
 
 /** The goal.create review request, shaped as the dashboard shapes it, plus open_session:false (workbench opens the thread). */

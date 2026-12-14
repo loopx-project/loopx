@@ -507,9 +507,8 @@ export function buildGoalChannelProjection(params: JsonObject): JsonObject {
     goal_id: goalId,
     mode: "read_only",
     generated_at: compactChannelText(generatedAt, 80),
-    display_name: firstText(
+    display_name: compactChannelText(runHistoryGoal.display_name, 200) ?? firstText(
       [
-        runHistoryGoal.display_name,
         projectAsset.display_name,
         statusItem.display_name,
         statusItem.domain,

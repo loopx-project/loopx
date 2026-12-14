@@ -154,6 +154,15 @@ const interrupted = (turnId: string) => ({ type: 'turn.error', turnId, data: { c
 const rejects = (p: Promise<unknown>, status: number, code?: string) =>
   assert.rejects(p, (err: any) => err.status === status && (code === undefined || err.details?.code === code));
 
+test('launch preserves explicit titles and derives a date and filename only for a blank title', async () => {
+  const { service } = harness();
+  const input = { ...launch, cwd: granted, permission: 'workspace_auto', objective: 'Review /workspace/demo/SPEC.md' };
+  assert.equal((await service.preview({ ...input, title: 'Owner choice' })).title, 'Owner choice');
+  const preview = await service.preview({ ...input, title: '  ' });
+  assert.match(preview.title, /^\d{2}-\d{2} \| Review SPEC\.md$/);
+  assert.equal(preview.objective, input.objective);
+});
+
 test('a directory inside LOOPX_WORKBENCH_WORKDIRS works with or without pre-granted --scan-path, while outside or missing dirs are rejected', async () => {
   const { service } = harness();
   const preview = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
