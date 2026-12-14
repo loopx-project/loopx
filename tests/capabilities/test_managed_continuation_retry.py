@@ -192,7 +192,9 @@ def test_retry_never_rebinds_original_request_or_bypasses_missing_evidence(monke
              "loopx_request": {**request, **({"advancement_choices": choices} if choices else {})},
              "response": {"native_loopx": native}, "completed_at": "2020-01-01T00:00:00Z"}
     events = [{"kind": "turn.queued"}, {"kind": "agent.phase", "payload": {"phase": "manager_context"}},
-              {"kind": "manager.context"}, {"kind": "native_loopx.result", "payload": native}, {"kind": "turn.completed"}]
+              {"kind": "manager.context"}, {"kind": "native_loopx.result", "payload": native},
+              {"kind": "turn.completed", "payload": {"response": prior["response"]}}]
+    events = [{**e, "sequence": i, "event_id": str(i)} for i, e in enumerate(events, 1)]
     service, store = Mock(), Mock()
     service.store = store
     service._request.side_effect = lambda *a: dict(request)
@@ -201,11 +203,12 @@ def test_retry_never_rebinds_original_request_or_bypasses_missing_evidence(monke
     monkeypatch.setattr(managed_retry, "native_goal_source", lambda *a: (None, tmp_path))
     monkeypatch.setattr(managed_retry, "_inspect_turn_native_journals", lambda *a, **kw: "absent")
     probe = managed_retry.recovery_probe(service, actor, choices=choices)
-    for history in (events[:-1], events + [{"kind": "turn.started"}], events[:3] + [
+    for history in (events[:-1], events[:-1] + [{**events[-1], "payload": {}}],
+                    events + [{"kind": "turn.started"}], events[:3] + [
             {"kind": "native_loopx.result", "payload": {}}, events[-1]]):
-        store.events_after.return_value = history
+        store.recovery_events.return_value = history
         assert not probe(operation, prior)
-    store.events_after.return_value = events
+    store.recovery_events.return_value = events
     assert not probe(operation, {**prior, "loopx_request": {}})
     assert not probe(operation, {**prior, "completed_at": None})
     service.admit.assert_not_called()
@@ -224,6 +227,51 @@ def test_retry_never_rebinds_original_request_or_bypasses_missing_evidence(monke
     with pytest.raises(ValueError, match="exhausted"):
         managed_retry.retry_candidate(store, actor, operation, prior, probe)
     assert managed_retry.retry_candidate(store, actor, retry, existing, probe)[0] is None
+
+
+@pytest.mark.parametrize("damage", ["truncated", "missing", "phase", "activity", "sequence", "trailing", "torn_tail"])
+def test_retention_cannot_repair_a_malformed_selection(tmp_path, damage):
+    from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
+
+    failure = {"ok": False, "resume_turn_key": "original"}
+    turn = {"schema_version": CHAT_TURN_SCHEMA_VERSION, "session_id": "s", "turn_id": "t", "status": "completed",
+            "completed_at": "2020-01-01T00:00:00Z", "response": {"native_loopx": failure}}
+    path = tmp_path / "chat/sessions/s/turns/t.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(turn))
+    events = [
+        {"sequence": 1, "event_id": "1", "kind": "turn.queued"},
+        {"sequence": 2, "event_id": "2", "kind": "agent.phase", "payload": {"phase": "manager_context"}},
+        {"sequence": 3, "event_id": "3", "kind": "manager.context"},
+        {"sequence": 4, "event_id": "4", "kind": "native_loopx.result", "payload": failure},
+        {"sequence": 5, "event_id": "5", "kind": "turn.completed", "payload": {"response": turn["response"]}},
+    ]
+    lines = [json.dumps(e) for e in events]
+    if damage == "sequence":
+        lines[1] = json.dumps({**events[1], "sequence": 77, "event_id": "77"})
+    elif damage == "truncated":
+        lines[1] = '{"sequence":'
+    elif damage == "missing":
+        del lines[1]
+    elif damage == "phase":
+        lines[1] = json.dumps({**events[1], "payload": {"phase": "work"}})
+    elif damage == "activity":
+        lines[1] = json.dumps({**events[1], "kind": "turn.activity"})
+    else:
+        lines.append('{"sequence":' if damage == "torn_tail" else json.dumps(
+            {"sequence": 6, "event_id": "6", "kind": "assistant.delta", "payload": {"text": "extra"}}))
+    log = path.with_name("t.events.jsonl")
+    original = "\n".join(lines) + "\n"
+    log.write_text(original)
+    store = ChatSessionStore(tmp_path)
+    assert store.compact_completed_events() == 0
+    assert log.read_text() == original
+    assert "event_compaction_revision" not in json.loads(path.read_text())
+    restarted = ChatSessionStore(tmp_path)
+    assert not managed_retry._only_selection_or_preparation(restarted.recovery_events("s", "t"), failure)
+    assert not managed_retry._settled_selection_events(
+        restarted, turn, failure, following=None, actor={}, choices={}, root=tmp_path,
+    )
 
 
 def test_only_matching_failed_preparations_can_yield_to_later_settled_work(tmp_path, monkeypatch):

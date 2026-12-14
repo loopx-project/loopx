@@ -99,7 +99,49 @@ def _only_selection_or_preparation(events: list[Any], result: Mapping[str, Any])
     return (
         [event.get("kind") for event in events]
         == ["turn.queued", "agent.phase", "manager.context", "native_loopx.result", "turn.completed"]
-        and events[1]["payload"].get("phase") == "manager_context" and events[-2]["payload"] == result
+        and all(row.get("sequence") == i and row.get("event_id") == str(i)
+                for i, row in enumerate(events, 1))
+        and isinstance(events[1].get("payload"), Mapping)
+        and events[1]["payload"].get("phase") == "manager_context"
+        and events[-2].get("payload") == result
+    )
+
+
+def _settled_selection_events(
+    store: Any, turn: Mapping[str, Any], failure: Mapping[str, Any], *,
+    following: Mapping[str, Any] | None, actor: Mapping[str, Any], choices: Mapping[str, str], root: Path,
+) -> bool:
+    """Only a previously settled successor can corroborate a legacy compacted choice."""
+    from .steward_turn_common import committed_steward_result_matches_request
+
+    revision = turn.get("event_compaction_revision")
+    events = store.recovery_events(turn["session_id"], turn["turn_id"], compaction_revision=revision)
+    if (not events or events[-1].get("payload") != {"response": turn["response"]}
+            or "step_outcomes" in events[-1]):
+        return False
+    if _only_selection_or_preparation(events, failure):
+        return True
+    # Older cleanup dropped the display phase before manager.context. Never
+    # infer a first continuation or a retry from a gap in the event log.
+    if (not following or not revision or following.get("_automatic_continuation") is not True
+            or [row.get("kind") for row in events] != [
+                "turn.queued", "manager.context", "native_loopx.result", "turn.completed",
+            ] or events[2].get("payload") != failure
+            or any(row.get("sequence") != seq or row.get("event_id") != str(seq)
+                   for row, seq in zip(events, (1, 3, 4, 5), strict=True))):
+        return False
+    end = parse_timestamp(following.get("completed_at"))
+    if not end or int(end.timestamp() * 1_000_000_000) >= revision[2]:
+        return False
+    result = completed_native_execution(following)
+    selection = result.get("agent_selection") if result else None
+    selected = selection.get("todo_id") if isinstance(selection, Mapping) else None
+    request = following.get("loopx_request")
+    return (
+        isinstance(selected, str) and selected in choices and isinstance(request, Mapping)
+        and request.get("actor") == actor and request.get("advancement_choices") == choices
+        and following.get("session_id") == actor["session_id"] and following.get("origin") == "native_loopx"
+        and committed_steward_result_matches_request(result, {**request, "todo_id": selected}, runtime_root=root)
     )
 
 
@@ -132,7 +174,9 @@ def recovery_probe(
             original = retained_choice_owner(service.store, service.store.load_session(sid) or {}, actor, prior)
             if prior.get("loopx_request") != {**request, "actor": original}:
                 return False
-        events = service.store.events_after(sid, prior["turn_id"], None)
+        events = service.store.recovery_events(
+            sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
+        )
         preparing = prior.get("status") == "failed"
         native = (prior.get("response") or {}).get("native_loopx") or {}
         # A missing/extra event or any upstream start leaves the original attempt in place.
@@ -141,7 +185,8 @@ def recovery_probe(
             if (prior.get("response") is not None or kinds != ["turn.queued", "turn.failed"]
                     or events[-1]["payload"].get("error_code") != prior.get("error_code")):
                 return False
-        elif not _only_selection_or_preparation(events, native):
+        elif (not _only_selection_or_preparation(events, native)
+              or events[-1].get("payload") != {"response": prior.get("response")}):
             return False
         _, root = native_goal_source(service.controller, actor["goal_id"])
         if root is None:
@@ -387,7 +432,8 @@ def progress_after_failed_choice(
     # instance lookup. Missing evidence alone never lets this work proceed.
     progress = direct_progress_in_gap(store, actor, tid, turn, following, runtime_root=root)
     if (not progress or progress.get("resume_turn_key") == key
-            or not _only_selection_or_preparation(store.events_after(actor["session_id"], turn["turn_id"], None), failed)):
+            or not _settled_selection_events(store, turn, failed, following=following,
+                                             actor=actor, choices=choices, root=root)):
         return None
     request = turn["loopx_request"]
     actual = _inspect_turn_native_journals(

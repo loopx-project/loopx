@@ -53,6 +53,12 @@ export interface ManagedTurnControlState {
 
 export class OriginalSessionUnavailableError extends Error {}
 
+export class OriginalConversationReadError extends Error {
+  constructor(readonly status: number) {
+    super('Core conversation read failed');
+  }
+}
+
 const base = '/api/loopx/api/chat/sessions';
 const capabilitiesPath = '/api/loopx/api/chat/capabilities';
 const goalAgentsPath = '/api/loopx/api/chat/goals/agents';
@@ -135,7 +141,7 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
 async function get(path: string, token: string | undefined, signal: AbortSignal, hostId?: string | null, priority?: RequestInit['priority'], legacyPath?: string): Promise<Row> {
   const response = await fetch(loopxApiPath(path, hostId), { priority, headers: { Authorization: `Bearer ${token ?? ''}` }, signal });
   if (response.status === 400 && legacyPath && !signal.aborted) return get(legacyPath, token, signal, hostId, priority);
-  if (!response.ok) throw new Error('Core conversation read failed');
+  if (!response.ok) throw new OriginalConversationReadError(response.status);
   const result: unknown = await response.json();
   if (!object(result) || result.ok !== true) throw new Error('Invalid Core reply');
   return result;
@@ -308,18 +314,20 @@ export async function registerGoalAgent(params: {
     payload.schema_version !== 'loopx_chat_goal_agent_register_v1'
     || payload.goal_id !== params.goalId
     || typeof payload.agent_id !== 'string'
-    || !payload.agent_id.trim()
+    || payload.agent_id !== normalizeAgentIdDraft(params.agentId)
     || !Array.isArray(payload.registered_agents)
+    || !payload.registered_agents.every((id): id is string => typeof id === 'string' && AGENT_ID_PATTERN.test(id))
+    || new Set(payload.registered_agents).size !== payload.registered_agents.length
+    || !payload.registered_agents.includes(payload.agent_id)
+    || !(res.status === 201 && payload.changed === true && payload.written === true
+      || params.requireNew === false && res.status === 200 && payload.changed === false && payload.written === false)
   ) {
     throw new RegisterGoalAgentError('Unverified agent registration response', res.status, 'unverified_response');
   }
-  const registeredAgents = payload.registered_agents
-    .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
-    .map(item => item.trim());
   return {
     goalId: params.goalId,
-    agentId: payload.agent_id.trim(),
-    registeredAgents,
+    agentId: payload.agent_id,
+    registeredAgents: payload.registered_agents,
     changed: payload.changed === true,
     written: payload.written === true,
   };

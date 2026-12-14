@@ -946,6 +946,24 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
   }
   assert.equal(check({prior: interrupted, journal: "zero_write"}), false);
 
+  const review = (suffix: string, previous: object, automatic: unknown = true, obligation = "due") => {
+    const attempt = {...request, turn_instance_id: request.turn_instance_id + suffix};
+    return admitManagedSessionTurn({goal, session, request: attempt, goal_active: true, queued_turn_count: 0,
+      continuation_retry: {...basis, obligation, prior: {...previous, client_turn_id: prior.client_turn_id + suffix,
+        automatic_advancement: automatic, loopx_request: attempt}}}).retry_allowed;
+  };
+  for (const previous of [prior, interrupted]) {
+    assert.equal(review(".review.12", previous), true);
+    assert.equal(review(".review.12", previous, true, "other"), false);
+    for (const automatic of [false, 1, "true", null]) assert.equal(review(".review.12", previous, automatic), false);
+    for (const suffix of [".review.0", ".review.01", ".review.9007199254740992", ".review.1.review.1",
+      ".review.1.admission-retry", ".review.1.precommit-retry.precommit-retry"]) {
+      assert.equal(review(suffix, previous), false);
+    }
+  }
+  assert.equal(review(".review.12.precommit-retry", interrupted), true);
+  assert.equal(review(".review.12.precommit-retry", prior), false);
+
   // A pre-execution timeout can predate automatic worktree isolation.
   // Retain the old actor for proof only. The new request uses the observed directory.
   const path = "/worktrees/chapter";

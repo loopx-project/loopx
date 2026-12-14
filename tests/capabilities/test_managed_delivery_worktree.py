@@ -100,10 +100,12 @@ def _prior_choice_timeout(service, runtime, sid, agent, actor, todos):
               "effects": {"host_invoked": False, "state_written": False, "scheduler_acknowledged": False,
                           "quota_spent": False}}
     for kind, payload in (("agent.phase", {"phase": "manager_context"}), ("manager.context", {}),
-                          ("native_loopx.result", native), ("turn.completed", {})):
+                          ("native_loopx.result", native)):
         store.append_event(sid, tid, kind=kind, payload=payload)
+    response = {"native_loopx": native}
+    store.append_completed_response_events(sid, tid, response=response)
     store.update_turn(sid, tid, status="completed", completed_at="2020-01-01T00:00:00Z", delta_count=0,
-                      response={"native_loopx": native})
+                      response=response)
     store.update_session(sid, active_turn_id=None)
     return store.load_turn(sid, tid)
 

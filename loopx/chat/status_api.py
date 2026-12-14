@@ -188,6 +188,18 @@ class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
     def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
         raise NotImplementedError
 
+    def _chat_status(self) -> None:
+        try:
+            registry = load_registry(self.server.registry_path)
+            selected = self.server.selected_goal_id
+            if selected:
+                registry = {**registry, "goals": [g for g in registry_goals(registry) if g["id"] == selected]}
+            projection = build_bounded_chat_status_projection(registry=registry, selected_goal_id=selected)
+        except (OSError, ValueError):
+            self._send_error("Goal status is unavailable.", status=503)
+            return
+        self._send_json(projection)
+
     def _agent_decision(self) -> None:
         """Read one registered local lane through the scheduler's effect-free preview."""
         from ..agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
@@ -536,7 +548,7 @@ def build_chat_status_projection(
         raw_next_action = asset.get("next_action") or item.get("recommended_action")
         goals.append({
             "goal_id": goal_id,
-            "title": context["title"],
+            "title": redact_local_paths(context["title"], protected_paths=protected_paths),
             "objective": redact_local_paths(context["objective"], protected_paths=protected_paths),
             "status": _compact_status_text(item.get("status"), limit=100),
             "waiting_on": _compact_status_text(item.get("waiting_on"), limit=80) or None,

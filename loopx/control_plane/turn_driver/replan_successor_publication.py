@@ -33,6 +33,7 @@ from ..runtime.runtime_projection_route import resolve_goal_source_runtime_route
 from ..todos.contract import normalize_todo_id
 from ..todos.list_readback import list_goal_todos
 from ..todos.mutation_api import update_goal_todo
+from ..todos.text import plan_todo_priority
 from .journal_store import TURN_KEY_RE, load_turn_journal, turn_journal_path
 
 STAGED_REPLAN_SUCCESSOR_RESUME_WHEN = "resume_at:9999-12-31T23:59:59Z"
@@ -580,7 +581,7 @@ def _read_candidate_todo(
     return todo
 
 
-def _is_staged_deferred_candidate(todo: Mapping[str, Any] | None) -> bool:
+def is_staged_deferred_candidate(todo: Mapping[str, Any] | None) -> bool:
     return (
         isinstance(todo, Mapping)
         and todo.get("role") == "agent"
@@ -590,6 +591,35 @@ def _is_staged_deferred_candidate(todo: Mapping[str, Any] | None) -> bool:
         and bool(todo.get("replan_obligation_id"))
         and bool(todo.get("claimed_by"))
     )
+
+
+def matches_staged_successor(
+    todo: Mapping[str, Any], spec: object, *, agent_id: str, replan_obligation_id: str | None,
+) -> bool:
+    """Check the pending body against the same proposal at settlement and publication."""
+    if not (
+        is_staged_deferred_candidate(todo)
+        and todo.get("claimed_by") == agent_id
+        and todo.get("replan_obligation_id") == replan_obligation_id
+        and todo.get("task_class") == "advancement_task"
+        and isinstance(spec, Mapping) and spec.get("mode") == "create_successor"
+        and isinstance(spec.get("text"), str)
+        and todo.get("action_kind") == spec.get("action_kind")
+        and todo.get("target_key") == spec.get("target_key")
+        # The create_successor contract supplies only an action and target.
+        # Newly bound execution requirements must receive their own review.
+        and all(todo.get(key) is None for key in ("task_repository", "task_domain", "continuation_policy"))
+        and all(todo.get(key) in (None, []) for key in (
+            "required_write_scopes", "required_capabilities", "target_capabilities", "explore_result_node_refs",
+        ))
+    ):
+        return False
+    try:
+        # Use the Todo author's typed planner, including legacy priority prefixes.
+        expected = plan_todo_priority({}, {"text": spec["text"], "priority": spec.get("priority") or "P1"})
+    except ValueError:
+        return False
+    return todo.get("text") == expected["text"] and todo.get("priority") == expected["priority"]
 
 
 def _is_published_replan_successor_candidate(
@@ -606,7 +636,8 @@ def _is_published_replan_successor_candidate(
     return (
         todo.get("status") in {"open", "deferred", "blocked", "done"}
         and (not is_archived or todo.get("done") is True or todo.get("status") == "done")
-        and not _is_staged_deferred_candidate(todo)
+        # Losing a claim cannot turn an unpublished placeholder into a published task.
+        and todo.get("resume_when") != STAGED_REPLAN_SUCCESSOR_RESUME_WHEN
         and bool(todo.get("replan_obligation_id"))
         and (replan_obligation_id is None or todo.get("replan_obligation_id") == replan_obligation_id)
     )
@@ -757,11 +788,10 @@ def publish_settled_replan_successor(
                 and current.get("archive_state") != "archive"
             ),
         )
-    if (
-        current.get("archive_state") == "archive"
-        or current.get("status") != "deferred"
-        or current.get("resume_when") != STAGED_REPLAN_SUCCESSOR_RESUME_WHEN
-        or not expected_provider_revision
+    host_result = committed_journal.get("host_result")
+    if not expected_provider_revision or not matches_staged_successor(
+        current, host_result.get("replan_successor") if isinstance(host_result, Mapping) else None,
+        agent_id=settlement_identity.agent_id, replan_obligation_id=settlement_identity.replan_obligation_id,
     ):
         return None
     resolved_oid = (
@@ -922,7 +952,7 @@ def reconcile_settled_replan_successors(
     candidates_by_id: dict[str, Mapping[str, Any]] = {
         str(t["todo_id"]): t
         for t in (listed.get("todos") or [])
-        if _is_staged_deferred_candidate(t)
+        if is_staged_deferred_candidate(t)
         and t.get("todo_id")
         and (agent_id is None or t.get("claimed_by") == agent_id)
     }
@@ -1054,7 +1084,7 @@ def is_settled_unpublished_replan_successor_todo(
         goal_id=goal_id,
         todo_id=todo_id,
     )
-    if not _is_staged_deferred_candidate(todo):
+    if not is_staged_deferred_candidate(todo):
         return False
     assert todo is not None
     return todo_id in _settled_unpublished_ready_ids(
@@ -1094,7 +1124,7 @@ def projected_settled_unpublished_selected_todo_context_result(
         include_acceptance=False,
     )
     raw = listed.get("todo")
-    if not _is_staged_deferred_candidate(raw):
+    if not is_staged_deferred_candidate(raw):
         return None
     assert isinstance(raw, Mapping)
     if todo_id not in _settled_unpublished_ready_ids(
@@ -1142,7 +1172,7 @@ def project_settled_unpublished_replan_todo_fields(
     """Read-only projection opening settled-but-unpublished staged replan successors in memory."""
     rows = canonical.get("todo_contract_rows") if "todo_contract_rows" in canonical else canonical.get("todos")
     if registry_path is None or not any(
-        _is_staged_deferred_candidate(row) for row in (rows or [])
+        is_staged_deferred_candidate(row) for row in (rows or [])
     ):
         return dict(canonical["_todo_fields"])
     active, effective_runtime = _active_goal_runtime(
@@ -1166,7 +1196,7 @@ def project_settled_unpublished_replan_todo_fields(
     candidates_by_id = {
         str(t["todo_id"]): t
         for t in full_todos
-        if _is_staged_deferred_candidate(t) and t.get("todo_id")
+        if is_staged_deferred_candidate(t) and t.get("todo_id")
     }
     if not candidates_by_id:
         return dict(canonical["_todo_fields"])

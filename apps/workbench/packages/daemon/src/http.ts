@@ -723,7 +723,9 @@ export function createHttpServer(deps: HttpDeps): Server {
     const core = corePath(path);
     if (core !== null) {
       const allowedWorkdirs = Array.isArray(manager.allowedWorkdirs) ? manager.allowedWorkdirs : [];
-      return proxyToCore(req, res, core, url.search, deps.coreUrl ?? deps.loopx?.coreEndpoint, { allowedWorkdirs });
+      return proxyToCore(req, res, core, url.search, deps.coreUrl ?? deps.loopx?.coreEndpoint, {
+        allowedWorkdirs, onGoalTitle: deps.loopx?.syncGoalTitle.bind(deps.loopx),
+      });
     }
     const permission = /^\/api\/loopx\/goals\/([^/]+)\/permission$/.exec(path);
     if (permission && method === 'POST') {
