@@ -153,7 +153,15 @@ def test_pr_review_rejects_invalid_observation_state_file_targets(
         (dangling_target, "--observation-state-file must not be a dangling symlink"),
         (file_parent / "state.json", "--observation-state-file parent must be a directory"),
         (
+            file_parent / "nested" / "state.json",
+            "--observation-state-file parent must be a directory",
+        ),
+        (
             dangling_parent / "state.json",
+            "--observation-state-file parent must not be a dangling symlink",
+        ),
+        (
+            dangling_parent / "nested" / "state.json",
             "--observation-state-file parent must not be a dangling symlink",
         ),
     ]
@@ -258,3 +266,21 @@ def test_pr_review_positive_parity_and_tilde_expansion(tmp_path: Path) -> None:
     check_payload = json.loads(check_res.stdout)
     assert check_payload["ok"] is False
     assert "unreadable" not in str(check_payload.get("error") or "")
+
+    # Preserve non-empty paths containing trailing spaces and allow valid symlink parent dirs.
+    real_dir = tmp_path / "real-dir"
+    real_dir.mkdir()
+    symlink_dir = tmp_path / "symlink-dir"
+    symlink_dir.symlink_to(real_dir)
+    spaced_fixture = _write_fixture(tmp_path / "fixture-trailing ")
+    symlink_res = _run_pr_review_cli(
+        "--fixture",
+        str(spaced_fixture),
+        "--autonomous-observation",
+        "--observation-state-file",
+        str(symlink_dir / "nested" / "state.json"),
+        cwd=tmp_path,
+    )
+    assert symlink_res.returncode == 0, (symlink_res.stdout, symlink_res.stderr)
+    assert json.loads(symlink_res.stdout)["ok"] is True
+    assert (real_dir / "nested" / "state.json").is_file()

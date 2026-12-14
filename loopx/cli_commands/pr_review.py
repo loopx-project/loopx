@@ -80,6 +80,18 @@ def _require_optional_non_empty_text(
     return text
 
 
+def _require_optional_path_text(
+    raw: object,
+    flag_name: str,
+) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw)
+    if not text.strip():
+        raise ValueError(f"{flag_name} must not be empty")
+    return text
+
+
 def _require_non_empty_list_entries(
     values: Sequence[object],
     flag_name: str,
@@ -102,11 +114,10 @@ def _require_positive_limit(raw: object) -> int:
 
 
 def _expand_cli_path(raw: str, flag_name: str) -> Path:
-    text = raw.strip()
-    if not text:
+    if not raw.strip():
         raise ValueError(f"{flag_name} must not be empty")
     try:
-        return Path(text).expanduser()
+        return Path(raw).expanduser()
     except RuntimeError as exc:
         raise ValueError(
             f"{flag_name} home directory could not be expanded"
@@ -122,15 +133,15 @@ def _validate_checkpoint_target(path: Path) -> Path:
         raise ValueError(
             "--observation-state-file must not be a dangling symlink"
         )
-    parent = path.parent
-    if parent.is_symlink() and not parent.exists():
-        raise ValueError(
-            "--observation-state-file parent must not be a dangling symlink"
-        )
-    if parent.exists() and not parent.is_dir():
-        raise ValueError(
-            "--observation-state-file parent must be a directory"
-        )
+    for ancestor in path.parents:
+        if ancestor.is_symlink() and not ancestor.exists():
+            raise ValueError(
+                "--observation-state-file parent must not be a dangling symlink"
+            )
+        if ancestor.exists() and not ancestor.is_dir():
+            raise ValueError(
+                "--observation-state-file parent must be a directory"
+            )
     return path
 
 
@@ -357,20 +368,20 @@ def handle_pr_review_command(
             getattr(args, "check_merge_readiness", None),
             "--check-merge-readiness",
         )
-        check_result_arg = _require_optional_non_empty_text(
+        check_result_arg = _require_optional_path_text(
             getattr(args, "check_result", None), "--check-result"
         )
-        packet_arg = _require_optional_non_empty_text(
+        packet_arg = _require_optional_path_text(
             getattr(args, "packet", None), "--packet"
         )
-        fixture_arg = _require_optional_non_empty_text(
+        fixture_arg = _require_optional_path_text(
             getattr(args, "fixture", None), "--fixture"
         )
-        previous_observation_arg = _require_optional_non_empty_text(
+        previous_observation_arg = _require_optional_path_text(
             getattr(args, "previous_observation_json", None),
             "--previous-observation-json",
         )
-        observation_state_arg = _require_optional_non_empty_text(
+        observation_state_arg = _require_optional_path_text(
             getattr(args, "observation_state_file", None),
             "--observation-state-file",
         )
