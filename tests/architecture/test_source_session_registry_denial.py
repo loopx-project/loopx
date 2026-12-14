@@ -155,7 +155,7 @@ def test_direct_project_registry_loaders_have_source_session_denial() -> None:
     closeout_tree = ast.parse(
         (REPO_ROOT / "loopx/control_plane/quota/execution_preparation.py").read_text(encoding="utf-8")
     )
-    _assert_direct_loader_functions(closeout_tree, {"commit_execution_loss_closeout"})
+    _assert_direct_loader_functions(closeout_tree, {"_run_administrative_closeout_commit"})
     # Metadata discovery and named lifecycle/settings owners grant no generic
     # runtime admission. Keep every exception at its exact function; HTTP and
     # native creation tests additionally prove the executable refusal boundary.
