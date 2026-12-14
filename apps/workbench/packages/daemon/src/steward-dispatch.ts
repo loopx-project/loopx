@@ -109,6 +109,7 @@ export interface StewardTaskRecord {
   promotedGoalId: string | null;
   promotedAt: string | null;
   supervisionFenced: boolean;
+  approvalDeferred?: boolean;
   pendingPromotionProposalId?: string | null;
   mainWakeFingerprint?: string | null;
   mainWokenAt?: string | null;
@@ -317,6 +318,7 @@ interface StewardTaskRow {
   status: string;
   last_turn_id: string | null;
   has_expected_last_turn_id: number;
+  approval_deferral?: string | null;
   expected_last_turn_id: string | null;
   queue_if_thread_busy: number;
   return_route_json: string | null;
@@ -517,6 +519,7 @@ function rowToTask(row: StewardTaskRow): StewardTaskRecord {
     // Older queues stored the previous turn here even before admission.
     lastTurnId: row.status === 'queued_workspace' || row.status === 'awaiting_approval' ? null : row.last_turn_id,
     ...(row.queue_if_thread_busy === 1 ? { queueIfThreadBusy: true } : {}),
+    ...(row.status === 'awaiting_approval' && row.approval_deferral ? { approvalDeferred: true } : {}),
     ...(row.has_expected_last_turn_id === 1 ? { expectedLastTurnId: row.expected_last_turn_id } : {}),
     returnRoute,
     ...(row.client_request_id ? { clientRequestId: row.client_request_id } : {}),
@@ -584,10 +587,14 @@ export class StewardDispatchService {
       startedAtMs: deps.wakeStartedAtMs,
       maxStaleAgeMs: deps.maxWakeStaleAgeMs,
     });
+    if (deps.loopx?.inlineTurns) deps.loopx.inlineTurns.dispatch = this;
     this.reconcileOnStart();
     this.deps.manager.withdrawQueuedHandoffs = this.withdrawQueuedHandoffs;
     this.unsubscribe = this.deps.manager.subscribe((ev) => {
       this.onThreadEvent(ev);
+      if (deps.loopx?.inlineTurns && ['approval.request', 'approval.resolved', 'input.request', 'input.resolved'].includes(ev.type)) {
+        deps.loopx.inlineTurns.changed(this.latestTaskForThread(ev.threadId)?.returnRoute?.goalId);
+      }
     });
   }
 
@@ -658,6 +665,7 @@ export class StewardDispatchService {
 
   dispose(): void {
     this.disposed = true;
+    if (this.deps.loopx?.inlineTurns?.dispatch === this) this.deps.loopx.inlineTurns.dispatch = undefined;
     this.mainWake.dispose();
     this.unsubscribe();
     if (this.deps.manager.withdrawQueuedHandoffs === this.withdrawQueuedHandoffs) {
@@ -718,6 +726,9 @@ export class StewardDispatchService {
         (col) => col.name,
       ),
     );
+    if (!cols.has('approval_deferral')) {
+      this.deps.store.db.exec('ALTER TABLE steward_tasks ADD COLUMN approval_deferral TEXT');
+    }
     if (!cols.has('has_expected_last_turn_id')) {
       this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN has_expected_last_turn_id INTEGER NOT NULL DEFAULT 0`);
     }
@@ -776,6 +787,8 @@ export class StewardDispatchService {
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_promoted_goal ON steward_tasks(promoted_goal_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_parent_goal ON steward_tasks(parent_goal_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_parent_thread ON steward_tasks(parent_thread_id);
+      CREATE INDEX IF NOT EXISTS idx_steward_goal_recent ON steward_tasks(parent_goal_id, updated_at);
+      CREATE INDEX IF NOT EXISTS idx_steward_parent_recent ON steward_tasks(parent_thread_id, updated_at);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_steward_tasks_client_req
         ON steward_tasks(COALESCE(parent_thread_id, ''), client_request_id)
         WHERE client_request_id IS NOT NULL;
@@ -1043,6 +1056,7 @@ export class StewardDispatchService {
         task.promotedAt,
         task.supervisionFenced ? 1 : 0,
       );
+    this.deps.loopx?.inlineTurns?.changed(parentGoalId ?? undefined);
   }
 
   // Goal promotion has its own atomic writes. A stale launch snapshot must
@@ -1084,6 +1098,7 @@ export class StewardDispatchService {
         task.settledAt,
         task.id,
       );
+    this.deps.loopx?.inlineTurns?.changed(task.returnRoute?.goalId);
   }
 
   /** True when any Steward task bound to `threadId` has fenced local supervision for Core Goal handoff. */
@@ -1518,6 +1533,24 @@ export class StewardDispatchService {
       args.push(goalId);
     }
     return { where, args };
+  }
+  goalTasks(goalId: string): StewardTaskRecord[] {
+    const rows = this.deps.store.db.prepare('SELECT * FROM steward_tasks WHERE parent_goal_id = ? ORDER BY created_at, rowid')
+      .all(goalId) as unknown as StewardTaskRow[];
+    return rows.map(rowToTask);
+  }
+
+  taskTokens({ threadId, lastTurnId }: StewardTaskRecord): number | null {
+    return threadId && lastTurnId ? this.deps.store.telemetry.tokenSumsByTurn(threadId).get(lastTurnId)?.total ?? null : null;
+  }
+
+  /** Defer just this approval. The original plan stays approvable and grants no authority. */
+  deferTask(task: StewardTaskRecord, note?: string) {
+    const at = new Date().toISOString();
+    const result = this.deps.store.db.prepare(`UPDATE steward_tasks SET approval_deferral = ?, updated_at = ?
+      WHERE id = ? AND status = 'awaiting_approval' AND supervision_fenced = 0 AND promoted_goal_id IS NULL`)
+      .run(JSON.stringify({ at, note }), at, task.id);
+    if (!result.changes) throw new HttpError(409, 'Approval is no longer pending');
   }
 
   listTasks(opts: {
@@ -2203,7 +2236,7 @@ export class StewardDispatchService {
    * Main-chat direct start: starts immediately unless any task declares `ownerStep`
    * (`money` | `outward` | `irreversible`) or `requireApproval` is explicitly true.
    */
-  async taskPlan(input: StewardTaskPlanInput): Promise<StewardTaskPlanResult> {
+  async taskPlan(input: StewardTaskPlanInput, permissionCeiling?: LoopxPermission): Promise<StewardTaskPlanResult> {
     if (!Array.isArray(input.tasks) || input.tasks.length === 0) {
       throw new HttpError(400, 'tasks_required');
     }
@@ -2242,7 +2275,7 @@ export class StewardDispatchService {
       const agent = resolved.agent;
       const permissionMode = resolved.permissionMode;
       // Validate permission compatibility before persisting any task row.
-      this.permissionModeFor(agent, readonly, permissionMode);
+      if (!permissionCeiling) this.permissionModeFor(agent, readonly, permissionMode);
 
       const taskId = `task_${randomUUID().slice(0, 12)}`;
       if (item.skipProjectMemory === true) {
@@ -2289,6 +2322,20 @@ export class StewardDispatchService {
     }
 
     const requiresApproval = input.requireApproval === true || ownerSteps.size > 0;
+    if (permissionCeiling) {
+      // Agent selection awaits I/O. Validate the binding last.
+      const binding = returnRoute?.parentThreadId && this.deps.loopx?.binding(returnRoute.parentThreadId);
+      if (!binding || binding.goalId !== returnRoute?.goalId || binding.permission !== permissionCeiling) {
+        throw new HttpError(409, 'goal_permission_changed');
+      }
+      for (const task of prepared) {
+        if (!isWithinWorkdirs(task.sourceCwd, [binding.workspace])) throw new HttpError(403, 'cwd_outside_goal_workspace');
+        const mode = this.permissionModeFor(task.agent, task.readonly, task.permissionMode);
+        if ((permissionCeiling === 'read_only' && !task.readonly) || (permissionCeiling !== 'full_access' && mode === 'full_access')) {
+          throw new HttpError(403, 'permission_escalation_denied');
+        }
+      }
+    }
     for (const task of prepared) {
       this.insertTask(task);
     }
@@ -2577,10 +2624,10 @@ export class StewardDispatchService {
         }
 
         const explicitAgent = Boolean(input.agent && input.agent.trim());
-        // First-time writable main-conversation dispatch without explicit --agent and without
-        // a remembered thread/global auto-dispatch preset pauses on an inline Plan Card.
+        // Only the authenticated main socket supplies a ceiling. A caller-provided route is not authority.
         const needsFirstTimePlanApproval =
           returnRoute?.channel === 'main_conversation' &&
+          !permissionCeiling &&
           !explicitAgent &&
           !readonly &&
           input.requireApproval !== false &&
@@ -2606,7 +2653,7 @@ export class StewardDispatchService {
           ],
           requireApproval: effectiveRequireApproval,
           returnRoute,
-        });
+        }, permissionCeiling);
         const task = plan.tasks[0]!;
         if (parentThreadId && parentThreadId !== task.threadId) {
           this.deps.manager.notifyCoordination(parentThreadId);
@@ -2654,6 +2701,9 @@ export class StewardDispatchService {
       if (!isWithinWorkdirs(thread.cwd, this.deps.manager.allowedWorkdirs)) {
         throw new HttpError(400, `cwd_outside_workdirs:${thread.cwd}`);
       }
+      const prior = this.latestTaskForThread(thread.id);
+      const targetGoal = prior?.returnRoute?.goalId ?? this.deps.loopx?.binding(thread.id)?.goalId;
+      if (targetGoal && returnRoute?.goalId && targetGoal !== returnRoute.goalId) throw new HttpError(409, 'parent_goal_mismatch');
       if (permissionMode) {
         this.permissionModeFor(thread.agent, readonly, permissionMode);
       }
@@ -2743,7 +2793,7 @@ export class StewardDispatchService {
         lastTurnId: null,
         ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}),
         ...(input.queue === true ? { queueIfThreadBusy: true } : {}),
-        returnRoute,
+        returnRoute: targetGoal && !returnRoute?.goalId ? { ...returnRoute, goalId: targetGoal } : returnRoute,
         ...(clientRequestId ? { clientRequestId } : {}),
         queueSeq: null,
         errorMessage: null,
@@ -3074,6 +3124,7 @@ export class StewardDispatchService {
           now,
           row.id,
         );
+      this.deps.loopx?.inlineTurns?.changed(row.parent_goal_id ?? undefined);
       settledForWake.push({ id: row.id, nextStatus });
       if (row.lock_dir) lockDirs.add(row.lock_dir);
       if (row.parent_thread_id && row.parent_thread_id !== ev.threadId) {

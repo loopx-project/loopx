@@ -35,6 +35,10 @@ export class DemoApi extends Api {
     super('');
   }
 
+  override async generateGoalSurface(..._args: Parameters<Api['generateGoalSurface']>): Promise<never> {
+    throw new DemoError(true);
+  }
+
   private workspace(): Promise<DemoData> {
     return (this.data ??= this.load());
   }
@@ -94,7 +98,7 @@ export class DemoApi extends Api {
   }
 
   /**
-   * The made-up workspace's Goal surfaces and Stitch Loops. Reads come from the fixtures; a write
+   * The made-up workspace's Goal surfaces and monitoring loops. Reads come from the fixtures; a write
    * is left for `send` to refuse, like every other change, because a real loop would run probes
    * and spend quota. A Goal the fixtures have no surface for answers 404, as a hub without one does.
    */
@@ -387,7 +391,7 @@ function search(data: DemoData, query: string): SearchHit[] {
 }
 
 // ---------------------------------------------------------------------------------------
-// Goal surfaces and Stitch Loops of the made-up workspace.
+// Goal surfaces and monitoring loops of the made-up workspace.
 //
 // Four Goals, each showing a different state the surface can be in: one with a saved surface for
 // every stage, a research Goal built from hypotheses and a comparison table, one whose telemetry
@@ -504,7 +508,7 @@ const checkoutModel = (stage: GoalSurfaceStage): GoalSurfaceDataModel => ({
 
 const checkoutSurfaces: Record<GoalSurfaceStage, A2UISurfaceSpec> = {
   explore: surface('demo-checkout', 'explore', [
-    { id: 'banner', type: 'StatusBanner', tone: 'warn', title: 'Locating what pulled checkout conversion down', subtitle: bind('/goal/sinceDelta') },
+    { id: 'banner', type: 'StatusBanner', tone: 'warning', title: 'Locating what pulled checkout conversion down', subtitle: bind('/goal/sinceDelta') },
     { id: 'kpis', type: 'Grid', columns: 2, children: ['metric', 'secondary'] },
     metricCard('metric', '/metric', 'current'),
     metricCard('secondary', '/secondaryMetric', 'current'),
@@ -513,7 +517,7 @@ const checkoutSurfaces: Record<GoalSurfaceStage, A2UISurfaceSpec> = {
     { id: 'actions', type: 'ActionBar', actions: [{ actionId: 'advance_stage', style: 'primary' }, { actionId: 'run_probe' }] },
   ]),
   decide: surface('demo-checkout', 'decide', [
-    { id: 'banner', type: 'StatusBanner', tone: 'warn', title: 'Pick the direction; the build starts in a sandbox afterwards' },
+    { id: 'banner', type: 'StatusBanner', tone: 'warning', title: 'Pick the direction; the build starts in a sandbox afterwards' },
     { id: 'kpis', type: 'Grid', columns: 2, children: ['metric', 'secondary'] },
     metricCard('metric', '/metric', 'current'),
     metricCard('secondary', '/secondaryMetric', 'current'),
@@ -529,7 +533,7 @@ const checkoutSurfaces: Record<GoalSurfaceStage, A2UISurfaceSpec> = {
     { id: 'actions', type: 'ActionBar', actions: [{ actionId: 'advance_stage', style: 'primary' }] },
   ]),
   watch: surface('demo-checkout', 'watch', [
-    { id: 'banner', type: 'StatusBanner', tone: 'positive', title: 'Near the target: the page has settled into a quiet watch', subtitle: 'The last cycle measured +0.74pp. A drop below 3.90% wakes a new cycle.' },
+    { id: 'banner', type: 'StatusBanner', tone: 'success', title: 'Near the target: the page has settled into a quiet watch', subtitle: 'The last cycle measured +0.74pp. A drop below 3.90% wakes a new cycle.' },
     metricCard('metric', '/metric', 'after'),
     trendChart('trend', 'watchHistory'),
     { id: 'memory', type: 'MemoryList', items: bind('/memory') },
@@ -594,7 +598,7 @@ const researchSurfaces: Record<GoalSurfaceStage, A2UISurfaceSpec> = {
     { id: 'actions', type: 'ActionBar', actions: [{ actionId: 'advance_stage', style: 'primary' }] },
   ]),
   watch: surface('demo-research', 'watch', [
-    { id: 'banner', type: 'StatusBanner', tone: 'positive', title: 'Conclusions accepted and archived, including what did not work' },
+    { id: 'banner', type: 'StatusBanner', tone: 'success', title: 'Conclusions accepted and archived, including what did not work' },
     { id: 'memory', type: 'MemoryList', items: bind('/memory') },
     { id: 'archive', type: 'Section', title: 'Full experiment matrix', open: false, children: ['table'] },
     { id: 'table', type: 'DataTable', title: 'Baseline', table: bind('/table') },
@@ -662,7 +666,7 @@ const refusedDocument = {
     evidence: [], selectedSolutionId: null, solutions: [], checklist: [], hypotheses: [], memory: [], loop: null,
   },
   surface: surface('demo-refused', 'explore', [
-    { id: 'banner', type: 'StatusBanner', tone: 'warn', title: 'Grounded observations and open hypotheses', subtitle: bind('/goal/sinceDelta') },
+    { id: 'banner', type: 'StatusBanner', tone: 'warning', title: 'Grounded observations and open hypotheses', subtitle: bind('/goal/sinceDelta') },
     { id: 'kpis', type: 'Grid', columns: 1, children: ['m1'] },
     {
       id: 'm1', type: 'MetricCard', label: bind('/metric/label'), value: bind('/metric/current'), unit: bind('/metric/unit'),

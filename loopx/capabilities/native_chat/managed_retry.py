@@ -79,8 +79,11 @@ def retry_candidate(
                 and existing.get("error_code") == "model_auth_unavailable"):
             attempts.append((retry, existing))
             continue
+        existing_native = completed_native_execution(existing) or {}
         if (operation.startswith("monitor.") and expected.get("registered_watch")
-                and (completed_native_execution(existing) or {}).get("result_kind") == "host_failure"):
+                and (existing_native.get("result_kind") == "host_failure"
+                     or (existing_native.get("result_kind") == "validation_failed"
+                         and existing_native.get("validation_stage") == "host_result_contract"))):
             # This attempt cannot be retried again. Its own receipt must qualify
             # separately before a later observation window may open.
             return None, existing
@@ -437,13 +440,19 @@ def _journal_observation(
         if watch:
             selected = plan["route"]["selected_todo"]
             facts.update(
-                host=journal["host"], host_failure=journal["host_failure"],
+                host=journal["host"],
                 attempt=journal["host_attempt_count"],
                 cadence=plan["work_contract"]["automation_cadence_readback"],
                 completed_phases=journal["completed_phases"],
                 has_result="host_result" in journal, has_attempted_effect="effect_attempts" in journal,
                 selected={k: selected[k] for k in ("todo_id", "claimed_by", "task_class", "next_due_at", "status")},
             )
+            if "host_failure" in journal:
+                facts["host_failure"] = journal["host_failure"]
+            if "validation_stage" in journal:
+                facts["validation_stage"] = journal["validation_stage"]
+            if "task_validation" in journal:
+                facts["task_validation"] = journal["task_validation"]
             if "admission" in journal:
                 facts["admission"] = journal["admission"]
         if review:

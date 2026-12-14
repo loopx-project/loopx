@@ -4,7 +4,7 @@ import { jsonObject, requireBoolean, requireJsonObject, requireStringLiteral } f
 import {receiverDecision, sameRequest} from "./semantic_request.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {requestControlView} from "./request_control.ts";
-import {collaborationResultObservations, resultRemainingWork} from "./result_publication.ts";
+import {collaborationResultObservations, latestReceiverResult, resultRemainingWork} from "./result_publication.ts";
 
 type Observation =
   | Readonly<{ state: "absent" | "unavailable" }>
@@ -99,17 +99,16 @@ function inspect(value: unknown): JsonObject {
         card_read_status: readUnavailable ? "unavailable" : readAt !== null ? "supplied" : "pending",
         card_decision: recorded ?? (view.assessment_readback === "unavailable" ? "unavailable" : "pending")};
       const results = collaborationResultObservations(request, row.results, recorded, legacy);
-      const latest = results.filter(result => result.value.phase === "conclusion"
-        && (result.value.request_revision ?? 1) === view!.revision)
-        .sort((a, b) => a.key.localeCompare(b.key)).at(-1);
+      const latest = latestReceiverResult(results, view.revision);
       const remaining = latest?.remainingWork;
-      const answered = latest !== undefined && !remaining;
+      const answered = latest?.value.phase === "conclusion" && !remaining;
       const warnings: Warning[] = view.assessment_readback === "unavailable" ? ["decision_unreadable_or_conflicting"] : [];
       const kind: InboxState = warnings.length ? "receipt_unavailable"
         : view.control_state === "cancelled" ? "settled"
         : view.active_reservation !== null ? "awaiting_conclusion"
         : !recorded ? "pending" : answered ? "settled" : "awaiting_conclusion";
       return {kind, recorded_decision: recorded, warnings, request_control_view: view, readback,
+        ...(kind === "awaiting_conclusion" && latest ? {latest_result_key: latest.key} : {}),
         ...(remaining ? {remaining_work: remaining} : {}),
         result_revisions: results.map(result => ({result_key: result.key, request_revision: result.value.request_revision ?? 1}))};
     } catch (error) {
@@ -123,6 +122,7 @@ function inspect(value: unknown): JsonObject {
     ? receiverDecision(decision.value.decision) : null;
   const warnings: Warning[] = [];
   let remaining: JsonObject | null = null;
+  let latestKey: string | undefined;
   if (decision.state !== "absent" && !recorded) warnings.push("decision_unreadable_or_conflicting");
   if (conclusion.state !== "absent") {
     const result = conclusion.state === "read" ? conclusion.value : null;
@@ -138,9 +138,8 @@ function inspect(value: unknown): JsonObject {
     // An explicit partial result stays owed even after its reply is delivered.
     // Later append-only results supersede its scope, never its stored receipt.
     if (row.results !== undefined) {
-      const latest = collaborationResultObservations(request, row.results, recorded)
-        .filter(result => result.value.phase === "conclusion")
-        .sort((a, b) => a.key.localeCompare(b.key)).at(-1);
+      const latest = latestReceiverResult(collaborationResultObservations(request, row.results, recorded), 1);
+      latestKey = latest?.key;
       remaining = latest?.remainingWork ?? null;
     } else if (conclusion.state === "read" && conclusion.value) remaining = resultRemainingWork(conclusion.value.remaining_work);
   } catch (error) {
@@ -153,7 +152,8 @@ function inspect(value: unknown): JsonObject {
     : !recorded ? "pending"
     : remaining ? "awaiting_conclusion"
     : conclusion.state === "read" || !routePresent ? "settled" : "awaiting_conclusion";
-  return { kind, recorded_decision: recorded, warnings, ...(remaining ? {remaining_work: remaining} : {}) };
+  return { kind, recorded_decision: recorded, warnings, ...(remaining ? {remaining_work: remaining} : {}),
+    ...(kind === "awaiting_conclusion" && latestKey ? {latest_result_key: latestKey} : {}) };
 }
 
 /** One bounded read-model batch; no store writes, execution or authority. */

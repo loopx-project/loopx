@@ -1801,13 +1801,59 @@ for line in sys.stdin:
             outcome = {"result_kind": "wait", "classification": "observation",
                        "summary": "Reviewed the workspace.", "next_action": "Await review."}
         incoming = Path(__file__).with_suffix(".request")
+        expected = incoming.with_suffix(".return")
+        segment = Path(__file__).with_suffix(".progress")
+        if expected.exists() or segment.exists():
+            import hashlib
+            import shlex
+
+            message, = [x["text"] for x in params["input"] if "# Manager Inbox" in x.get("text", "")]
+            packet = json.loads(message.split("# Manager Inbox", 1)[1].split("\n```json\n")[1].split("\n```")[0])
+            if packet.get("read_complete") is False:
+                command = shlex.split(packet["command"])
+                if "--reference-file" in command:
+                    reference = Path(command[command.index("--reference-file") + 1])
+                    path = Path(json.loads(reference.read_text())["path"])
+                else:
+                    path = Path(command[command.index("--capture-file") + 1])
+                source = path.read_bytes()
+                assert hashlib.sha256(source).hexdigest() == packet["sha256"]
+                packet = json.loads(source)
+            if segment.exists():
+                warm = packet.get("continuity_basis") == "captured_file"
+                if warm:
+                    command = shlex.split(packet["recovery"]["command"])
+                    source = Path(command[command.index("--capture-file") + 1]).read_bytes()
+                    assert hashlib.sha256(source).hexdigest() == packet["recovery"]["sha256"]
+                    packet = json.loads(source)
+                item, = packet["items"]
+                assert item["brief"]["context"].endswith("Check the final appendix.")
+                assert item["recorded_decision"] is None
+                with segment.with_suffix(".continuity").open("a") as reads:
+                    print("warm" if warm else "full", file=reads)
+        if expected.exists():
+            pages = packet.get("pages", [packet])
+            received, = [r for page in pages for r in page.get("peer_returns", {}).get("items", [])]
+            assert received["request_id"] == expected.read_text()
+            assert received["text"] == "The original introduction needs the checked line."
         if incoming.exists():
             rid = incoming.read_text()
-            prompt = json.dumps(params["input"])
+            prompt = json.dumps(packet if expected.exists() else params["input"])
             assert rid in prompt and "Return the introduction check" in prompt
-            outcome["inbox_actions"] = [{"request_id": rid, "decision": "adopt",
-                "reason": "The current check covers the request.", "link_current_todo": True,
-                "phase": "conclusion", "reply_text": "Verified the introduction."}]
+            if policy.get("type") == "readOnly":
+                assert "Check the follow-up." in prompt and "latest_result_key" in prompt
+                outcome["inbox_actions"] = [{"request_id": rid, "phase": "conclusion",
+                    "reply_text": "Confirmed the follow-up."}]
+            else:
+                action = {"request_id": rid, "decision": "adopt",
+                    "reason": "The current check covers the request.", "link_current_todo": True,
+                    "phase": "conclusion", "reply_text": "Verified the introduction."}
+                if incoming.with_suffix(".partial").exists():
+                    action["remaining_work"] = {"summary": "Check the follow-up.", "resume_when": "At review."}
+                outcome["inbox_actions"] = [action]
+        if expected.exists():
+            outcome["inbox_actions"].append({"request_id": received["request_id"], "result_key": "conclusion",
+                "read_token": received["read_token"], "disposition": "accepted"})
         response = "<loopx-review-json>" + json.dumps({"schema_version": "loopx_chat_agent_response_v0",
             "message": json.dumps(outcome), "proposals": [], "gate": None}) + "</loopx-review-json>"
         send(method="item/agentMessage/delta", params={"threadId": thread, "turnId": key, "delta": response})
@@ -1903,7 +1949,9 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
         route = f"/{sid}/native-turn"
         checked = request(route, {"agent_id": owner, "prepare_continuation": True})
         assert checked["continuation"]["independent_worktree"] and not trace.exists(), checked
-        if scope in ("repository", "dirty"):
+        if scope in ("repository", "dirty", "replan"):
+            if scope == "replan":
+                trace.with_suffix(".partial").touch()
             brief = root / "brief.json"
             brief.write_text(json.dumps({
                 "schema_version": "collaboration_brief_v0", "purpose": "Verify the project introduction",
@@ -1917,6 +1965,22 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             )
             assert code == 0 and receipt["ok"], receipt
             trace.with_suffix(".request").write_text(receipt["request_id"])
+        if scope in ("repository", "dirty"):
+            code, asked, _ = _run_json(
+                *base, "manager-inbox", "request", "--goal-id", goal_id, "--agent-id", owner,
+                "--peer-agent-id", "peer", "--operation-id", "independent", "--brief-file", str(brief),
+                cwd=project, home_dir=home,
+            )
+            assert code == 0 and asked["ok"], asked
+            trace.with_suffix(".return").write_text(asked["request_id"])
+            address = ("--goal-id", goal_id, "--agent-id", "peer", "--request-id", asked["request_id"])
+            for action, args in [
+                ("acknowledge", ["--decision", "adopt", "--reason", "Check the source."]),
+                ("report", ["--reply-text", "The original introduction needs the checked line."]),
+            ]:
+                code, replied, _ = _run_json(*base, "manager-inbox", action, *address, *args,
+                                             cwd=project, home_dir=home)
+                assert code == 0 and replied["ok"], replied
         body = {"agent_id": owner, "operation_id": "introduction", "todo_id": todo["todo_id"]}
         launched = request(route, body)
         assert launched["created"]
@@ -1955,7 +2019,7 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             assert record["policy"] == {"type": "readOnly", "networkAccess": False}
             assert (checkout / "README.md").read_text() == "VerifyTree turn driver fixture.\n"
 
-        if scope in ("repository", "dirty"):
+        if scope in ("repository", "dirty", "replan"):
             # The original peer sees the result exactly once on replay. A failed
             # integration must not publish even a model-reported completion.
             code, inbox, _ = _run_json(
@@ -1965,10 +2029,13 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             assert code == 0 and inbox["ok"], inbox
             returned = inbox.get("peer_returns", {"items": []})
             returns = [(item["request_id"], item["text"]) for item in returned["items"]]
-            if scope == "repository":
+            if scope != "dirty":
                 assert returns == [(receipt["request_id"], "Verified the introduction.")]
+                if scope == "replan":
+                    assert returned["items"][0]["remaining_work"]["summary"] == "Check the follow-up."
                 assert result["receiver_followthrough"] == {
                     "decisions": 1, "linked": 1, "queued": 1, "unconfirmed": 0,
+                    **({"consumed": 1} if scope == "repository" else {}),
                 }
             else:
                 assert returns == [] and "receiver_followthrough" not in result
@@ -1980,6 +2047,13 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
                 item, = original["items"]
                 assert item["inbox_state"] == "pending" and not item.get("recorded_decision")
             assert "The current check covers the request." not in json.dumps(turn["response"])
+        if scope in ("repository", "dirty"):
+            assert "read_token" not in json.dumps(turn["response"])
+            code, check, _ = _run_json(*base, "manager-inbox", "read", "--goal-id", goal_id,
+                                        "--agent-id", owner, cwd=project, home_dir=home)
+            assert code == 0 and check["ok"], check
+            pending = [r["request_id"] for r in check.get("peer_returns", {}).get("items", [])]
+            assert pending == ([asked["request_id"]] if scope == "dirty" else [])
 
         if scope == "replan":
             code, successor, _ = _run_json(
@@ -1989,6 +2063,20 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             )
             assert code == 0 and successor["ok"], successor
             _check_managed_replan_wake(request, route, owner, trace)
+            # The read-only review can return a final result on the same
+            # request without replacing the original partial or spending a task.
+            code, inbox, _ = _run_json(
+                *base, "manager-inbox", "read", "--goal-id", goal_id, "--agent-id", "peer",
+                cwd=project, home_dir=home,
+            )
+            assert code == 0 and inbox["ok"], inbox
+            replies = inbox["peer_returns"]["items"]
+            assert sorted((r["request_id"], r["text"]) for r in replies) == [
+                (receipt["request_id"], "Confirmed the follow-up."),
+                (receipt["request_id"], "Verified the introduction."),
+            ]
+            final, = [r for r in replies if r.get("result_key") == "conclusion-00000001"]
+            assert not final.get("remaining_work") and final["text"] == "Confirmed the follow-up."
 
 
 def _check_managed_replan_wake(request, route, owner, trace):
@@ -2137,8 +2225,22 @@ def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, p
     goal, worker = "bounded-review", "vt-worker"
     root = tmp_path.resolve()
     project, home, _, runtime, base = _bootstrap_goal(
-        root, goal_id=goal, agents=(worker,), init_git=True, provider=provider, write_scopes=("**",),
+        root, goal_id=goal, agents=(worker, "peer"), init_git=True, provider=provider, write_scopes=("**",),
     )
+    # Multiple registered members use independent checkouts, including the
+    # offline project whose synthetic origin has no remote tracking refs.
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=project, check=True)
+    brief = root / "brief.json"
+    brief.write_text(json.dumps({
+        "schema_version": "collaboration_brief_v0", "purpose": "Check the handbook",
+        "context": "Review the printed section. " * 180 + "Check the final appendix.",
+        "inputs": [], "constraints": [], "acceptance": ["Check retained sections"],
+        "return_requirement": "Report verified differences",
+    }))
+    code, sent, _ = _run_json(*base, "manager-inbox", "request", "--goal-id", goal, "--agent-id", "peer",
+        "--peer-agent-id", worker, "--operation-id", "verify", "--brief-file", str(brief),
+        cwd=project, home_dir=home)
+    assert code == 0 and sent["ok"], sent
     for args in (
         ["configure-goal", "--goal-id", goal, "--execution-replan-after-turns", "6"],
         ["todo", "add", "--goal-id", goal, "--role", "agent", "--claimed-by", worker,
@@ -2172,6 +2274,11 @@ def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, p
         calls = [json.loads(line) for line in trace.read_text().splitlines()]
         assert [call["policy"]["type"] for call in calls] == ["workspaceWrite"] * 6 + ["readOnly"] + ["workspaceWrite"] * 2 + ["readOnly"]
         assert len({call["thread"] for call in calls}) == 1
+        # Reuse within a work segment. Each policy transition starts cold,
+        # even on the same thread. Every supplied snapshot retained the request.
+        reads = trace.with_suffix(".continuity").read_text().splitlines()
+        assert len(reads) == len(calls) and reads[0] == "full" and "warm" in reads[1:6]
+        assert reads[6:] == ["full", "full", "warm", "full"], reads
         charges = _spend_run_rows(runtime, goal)
         assert len(charges) == len({row["turn_instance_id"] for row in charges}) == 9
         assert [row.get("todo_id") for row in charges] == [todo] * 6 + [None] + [todo] * 2

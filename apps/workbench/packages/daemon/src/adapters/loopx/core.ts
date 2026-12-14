@@ -26,7 +26,14 @@ export async function coreJson<T = any>(path: string, init: { method?: string; b
   } catch (err) {
     throw new CoreError(502, `LoopX 核心不可用（${core.origin}）：${err instanceof Error ? err.message : err}`, 'loopx_core_unavailable');
   }
-  const text = await res.text();
+  let text: string;
+  try { text = await res.text(); }
+  catch {
+    // A lost response body leaves a successful write uncertain. Preserve
+    // an explicit refusal so callers cannot recover through a conflict.
+    if (!res.ok) throw new CoreError(res.status, `LoopX 核心返回 HTTP ${res.status}`);
+    throw new CoreError(502, 'LoopX 核心响应中断', 'loopx_core_unavailable');
+  }
   let body: any = null;
   try { body = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
   if (!res.ok) throw new CoreError(res.status, String(body?.error ?? body?.message ?? text.slice(0, 200) ?? res.status), body?.error_code, body);

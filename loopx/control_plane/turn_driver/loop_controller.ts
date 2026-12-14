@@ -607,13 +607,17 @@ function changedReview(result: JsonObject, evidence: unknown, decision: JsonObje
 function closedWatch(result: JsonObject, evidence: unknown, decision: JsonObject, actor: JsonObject): boolean {
   const facts = object(evidence), source = object(facts.source), selected = object(decision.selected_todo);
   const receipt = object(result.receipt), origin = object(receipt.lineage);
-  const failed = result.result_kind === "host_failure";
+  const hostFailed = result.result_kind === "host_failure";
+  const contractValidationFailed = result.result_kind === "validation_failed"
+    && result.validation_stage === "host_result_contract";
+  const failed = hostFailed || contractValidationFailed;
   const matches = (todo: JsonObject) => todo.task_class === "continuous_monitor" && todo.status === "open"
     && todo.claimed_by === actor.agent_id && todo.todo_id === source.todo_id && todo.next_due_at === source.next_due_at;
   if (decision.effective_action !== EffectiveAction.NORMAL_RUN || !matches(selected)
       || !text(source.todo_id) || !text(source.target_key) || source.target_key !== selected.target_key
       || !text(source.next_due_at) || !text(source.cadence) || source.todo_id !== origin.todo_id
-      || facts.host !== "codex-app-server" || object(result.host).kind !== facts.host
+      || (facts.host !== "codex-app-server" && facts.host !== "ark-managed-agent")
+      || object(result.host).kind !== facts.host
       || object(result.scheduler).completed === true
       || !originalScheduledExecution(result, actor, !failed) || result.mode !== "run_once"
       || result.agent_selection != null || result.settlement_result != null || result.quota_slot_spend_count !== 0
@@ -622,13 +626,21 @@ function closedWatch(result: JsonObject, evidence: unknown, decision: JsonObject
       || object(receipt.commit_eligibility).scheduler_ack !== false) return false;
   if (!failed) return result.result_kind === "wait" && unspentStop(result, null);
   const observed = object(facts.journal), binding = unspentBinding(result, observed);
+  const expectedPhases = hostFailed ? [] : ["host_execute", "typed_result"];
+  const expectedFailedPhase = hostFailed ? "host_execute" : "validation";
   if (binding?.binding_kind !== "todo" || binding.todo_id !== source.todo_id
       || result.status !== "failed" || result.resume_turn_key !== receipt.turn_key
-      || receipt.failed_phase !== "host_execute" || !isDeepStrictEqual(receipt.completed_phases, [])
+      || receipt.failed_phase !== expectedFailedPhase || !isDeepStrictEqual(receipt.completed_phases, expectedPhases)
       || object(receipt.commit_eligibility).writeback !== false || object(receipt.commit_eligibility).quota_spend !== false
       || !matches(object(observed.selected)) || observed.has_result !== false
-      || observed.has_attempted_effect !== false || !isDeepStrictEqual(observed.completed_phases, [])
-      || !isDeepStrictEqual(observed.host, result.host) || !isDeepStrictEqual(observed.host_failure, result.host_failure))
+      || observed.has_attempted_effect !== false || !isDeepStrictEqual(observed.completed_phases, expectedPhases)
+      || !isDeepStrictEqual(observed.host, result.host))
+    return false;
+  if (hostFailed && !isDeepStrictEqual(observed.host_failure, result.host_failure)) return false;
+  if (contractValidationFailed && (
+      observed.validation_stage !== "host_result_contract"
+      || has(observed, "host_failure") || has(result, "host_failure")
+      || has(observed, "task_validation") || result.validation != null))
     return false;
   try {
     const cadence = requireAgentCadenceReadback(observed.cadence, actor);
@@ -641,6 +653,9 @@ function closedWatch(result: JsonObject, evidence: unknown, decision: JsonObject
     } else if (object(cadence.eligibility).state !== "eligible" || !cadence.min_interval_minutes
         || admission.admitted !== true || admission.reserved !== true
         || admission.min_interval_minutes !== cadence.min_interval_minutes) return false;
+    if (contractValidationFailed) {
+      return typeof observed.attempt === "number" && Number.isInteger(observed.attempt) && observed.attempt >= 1;
+    }
     const failure = normalizeHostFailure(result.host_failure);
     return failure.attempt === observed.attempt && (failure.retryable === true || failure.kind === "unknown");
   } catch (error) {

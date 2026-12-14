@@ -301,6 +301,75 @@ def test_managed_receiver_replies_only_on_the_registered_private_route(
     assert "Only for the original requester." not in json.dumps(done["response"])
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_progress_follows_the_private_decision_until_the_last_delivery(
+    steward, tmp_path, monkeypatch, provider,
+):
+    from loopx.capabilities.manager_context.roundtrip import drain
+    from loopx.capabilities.manager_context.tracking import query
+
+    _, _, actor, todo, _, _ = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    _, runtime, *_ = steward
+    root, registry = runtime.coordination_runtime_root, runtime.registry_path
+    owner, _, rid = _owner_request(root, registry, actor, "manager")
+    identity = {"goal_id": actor["goal_id"], "agent_id": actor["agent_id"], "todo_id": todo}
+    hook = {"kind": "operator_inbox", "source": "turn_start_capability_hook", "ordering": "before_work",
+            "hook_id": "manager.context_inbox", "capability_id": "manager-context"}
+    authority = {"_work_identity": identity, "interaction_contract": {"agent_channel": {"required_reads": [hook]}}}
+
+    def receive():
+        receiver = inbox.ManagedInbox()
+        message = inbox.managed_inbox_read(actor=actor, authority=authority, registry_path=registry,
+                                           runtime_root=root, workspace=tmp_path, receiver=receiver)
+        assert "Check the original signal" in message and "remaining_work" in message
+        return receiver
+
+    def reply(receiver, **fields):
+        result = {"ok": True, "result_kind": "validated_progress", "status": "committed",
+                  "resume_turn_key": "current", "effects": {"host_invoked": True}}
+        receiver.propose(json.dumps({"result_kind": result["result_kind"],
+                                     "inbox_actions": [{"request_id": rid, **fields}]}), "current")
+        return receiver.apply(result, actor, registry_path=registry, runtime_root=root, recheck=lambda: None)
+
+    def history():
+        row, = query(root, registry, goal_ids=[actor["goal_id"]], owner_scope=True, request_id=rid)["rows"]
+        return row
+
+    assert reply(receive(), decision="adopt", reason="Matching task.", phase="decision",
+                 reply_text="Accepted.")["decisions"] == 1
+    assert drain(root, registry, owner, None) == 1
+    accepted = receive()
+    assert accepted.items[rid]["latest_result_key"] == "decision"
+    repeated = reply(accepted, phase="decision", reply_text="Accepted.")
+    assert repeated["queued"] == repeated["unconfirmed"] == 0
+    assert drain(root, registry, owner, None) == 0
+    assert reply(accepted, phase="decision", reply_text="Cannot replace.")["unconfirmed"] == 1
+    milestone = dict(phase="conclusion", reply_text="First check passed.",
+                     remaining_work={"summary": "Verify the second file.", "resume_when": "File supplied."})
+    assert reply(receive(), **milestone)["queued"] == 1
+    assert drain(root, registry, owner, None) == 1
+    # Keep normal attention reads compact after delivery. Only the managed
+    # execution reader needs the full brief in order to reply.
+    compact = inbox.read_inbox(root, registry, actor["goal_id"], actor["agent_id"], attention_only=True)
+    assert not compact["items"] and compact["open_request_summaries"][0]["request_id"] == rid
+    previous = receive()
+    assert previous.items[rid]["remaining_work"] == milestone["remaining_work"]
+    assert previous.items[rid]["latest_result_key"] == "conclusion"
+    assert reply(receive(), **milestone) == {"decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 0}
+    assert drain(root, registry, owner, None) == 0
+    assert reply(receive(), **(milestone | {"reply_text": "Second file supplied."}))["queued"] == 1
+    assert drain(root, registry, owner, None) == 1
+    assert reply(previous, phase="conclusion", reply_text="Stale answer.")["unconfirmed"] == 1
+    assert history()["inbox_state"] == "awaiting_conclusion"
+    last = receive()
+    assert last.items[rid]["latest_result_key"] == "conclusion-00000001"
+    assert reply(last, phase="conclusion", reply_text="Both verified.")["queued"] == 1
+    assert drain(root, registry, owner, None) == 1
+    returned = history()
+    assert returned["inbox_state"] == "settled" and returned["agenda"] is None
+    assert [reply["status"] for reply in returned["return_replies"]] == ["delivered"] * 4
+
+
 def test_deliberate_observation_wait_can_defer_without_changing_the_todo(steward, tmp_path, monkeypatch):
     from loopx.capabilities.manager_context.tracking import query
 

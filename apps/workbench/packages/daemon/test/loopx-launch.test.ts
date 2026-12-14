@@ -19,7 +19,7 @@ const granted = join(root, 'a'), other = join(root, 'b');
 mkdirSync(granted); mkdirSync(other);
 const proposals = new Map<string, any>();
 let applies = 0;
-let receiver: { opens: number; enables: number; enabled: boolean; wrongInstance: boolean; lost: boolean };
+let receiver: { earlyPause: boolean; opens: number; enables: number; enabled: boolean; wrongInstance: boolean; lost: boolean; truncated?: number };
 const sessionId = '5'.repeat(32);
 let server: Server;
 let core: URL;
@@ -42,11 +42,12 @@ before(async () => {
       if (url === '/api/chat/sessions') {
         receiver.opens++;
         assert.deepEqual(body, { mode: 'new', goal_id, agent_id: 'codex', managed_agent_id: 'codex', agent_model_id: 'large', agent_reasoning_effort: 'high' });
-        return send(200, { ...ok, resumed: false, session: address });
+        return send(200, { ...ok, resumed: false, session: { ...address, updated_at: 'created' } });
       }
       if (url.startsWith(`/api/chat/sessions/${sessionId}?`)) return send(200, {
         ...ok, schema_version: 'loopx_chat_store_v1', messages: [], session: { ...address, goal_id, status: 'ready',
           channel_id: 'agent.codex', agent_id: 'codex', executor_endpoint_id: 'codex', session_mode: 'managed_runtime',
+          updated_at: receiver.earlyPause ? 'paused' : 'created', continue_goal: receiver.enabled,
           goal_instance_id: receiver.wrongInstance ? 'v2' : 'v1', agent_model_id: 'large', agent_reasoning_effort: 'high' } });
       if (url.startsWith(`/api/chat/sessions/${sessionId}/native-turn?`)) return send(200,
         { ...ok, available: true, continue_goal: receiver.enabled, can_prepare_continuation: true });
@@ -55,6 +56,14 @@ before(async () => {
         assert.deepEqual(body, { agent_id: 'codex', continue_goal: true });
         receiver.enables++;
         receiver.enabled = true;
+        if (receiver.truncated) {
+          // The headers reached the caller, then the connection broke. On a
+          // conflict only a different caller may have enabled the session.
+          res.writeHead(receiver.truncated, { 'Content-Type': 'application/json', 'Content-Length': 64 });
+          res.write('{"ok":');
+          setTimeout(() => res.destroy(), 50);
+          return;
+        }
         return receiver.lost ? send(503, {}) : send(200, { ...ok, continue_goal: true });
       }
     }
@@ -96,13 +105,13 @@ before(async () => {
 });
 after(() => server.close());
 
-type Manager = { threads: { id: string; cwd: string }[]; turns: string[]; events: Map<string, { type: string; turnId: string; data?: Record<string, unknown> }[]>; fail: 'none' | 'before' | 'after' };
+type Manager = { threads: { id: string; cwd: string; permissionMode?: string }[]; turns: string[]; events: Map<string, { type: string; turnId: string; data?: Record<string, unknown> }[]>; fail: 'none' | 'before' | 'after' };
 
 function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Manager & { api: unknown } {
   const m: Manager = { threads: [], turns: [], events: new Map(), fail };
   const api = {
     // Slow enough that two confirmations of one proposal overlap here.
-    createThread: async (o: { cwd: string }) => { await new Promise((r) => setTimeout(r, 20)); const t = { id: `t${m.threads.length + 1}`, cwd: o.cwd }; m.threads.push(t); return t; },
+    createThread: async (o: { cwd: string; permissionMode?: string }) => { await new Promise((r) => setTimeout(r, 20)); const t = { id: `t${m.threads.length + 1}`, cwd: o.cwd, permissionMode: o.permissionMode }; m.threads.push(t); return t; },
     startTurn: async (id: string) => {
       if (m.fail === 'before') { m.fail = 'none'; throw new Error('agent offline'); }
       m.turns.push(id);
@@ -245,7 +254,9 @@ test('joining a Goal works in its registered root, read-only unless the Goal was
   await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' }), 409, 'permission_mismatch');
   service.bindings.update(joined.threadId, { permission: 'full_access' });
   assert.equal((await service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' })).permission, 'full_access');
-  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex' })).permission, 'workspace_auto');
+  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex' })).permission, 'full_access');
+  assert.equal(threads.at(-1)!.permissionMode, 'full_access');
+  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex', permission: 'read_only' })).permission, 'read_only');
   await rejects(service.join({ goalId: 'g-unknown', agent: 'codex' }), 409, 'goal_root_unknown');
 });
 
@@ -453,8 +464,9 @@ test('pi and opencode adapters support workspace_auto Goal launch while rejectin
 });
 
 test('the reviewed Core launcher opens one receiver and never runs a competing local Turn, including after a pause', async () => {
-  for (const scenario of ['normal', 'lost', 'wrongInstance']) {
-    receiver = { opens: 0, enables: 0, enabled: false, lost: scenario === 'lost', wrongInstance: scenario === 'wrongInstance' };
+  for (const scenario of ['normal', 'lost', 'wrongInstance', 'earlyPause', 'partialSuccess', 'partialConflict']) {
+    receiver = { earlyPause: scenario === 'earlyPause', opens: 0, enables: 0, enabled: false, lost: scenario === 'lost', wrongInstance: scenario === 'wrongInstance',
+      truncated: scenario === 'partialSuccess' ? 200 : scenario === 'partialConflict' ? 409 : 0 };
     const { service, threads, turns, manager, dataDir } = harness();
     const request = { ...launch, cwd: granted, permission: 'workspace_auto', executionOwner: 'core_turn' };
     const { proposalId } = await service.preview(request);
@@ -466,16 +478,23 @@ test('the reviewed Core launcher opens one receiver and never runs a competing l
     const [opened, replay] = await Promise.all([service.apply(input), service.apply(input)]);
     assert.equal(threads.length, 1);
     assert.equal(opened.threadId, replay.threadId);
-    assert.equal(receiver.enabled, !receiver.wrongInstance);
+    const noWake = receiver.earlyPause || receiver.wrongInstance;
+    assert.equal(receiver.enabled, !noWake);
     assert.equal(service.binding(opened.threadId)?.managedLaunch?.sessionId, receiver.wrongInstance ? undefined : sessionId);
-    assert.equal('delivery' in opened && opened.delivery === 'uncertain', receiver.wrongInstance);
+    const uncertain = noWake || scenario === 'partialConflict';
+    assert.equal(!!service.binding(opened.threadId)?.managedLaunch?.confirmed, !uncertain);
+    for (const result of [opened, replay]) {
+      assert.equal('delivery' in result && result.delivery === 'uncertain', uncertain, scenario);
+    }
     receiver.enabled = false; // An explicit pause after a successful write.
     const restart = harness('none', { manager, dataDir });
-    assert.equal((await restart.service.apply(input)).threadId, opened.threadId);
+    const afterRestart = await restart.service.apply(input);
+    assert.equal(afterRestart.threadId, opened.threadId);
+    assert.equal('delivery' in afterRestart && afterRestart.delivery === 'uncertain', uncertain, scenario);
     assert.equal(restart.service.handoffLocked(opened.threadId), true);
     assert.equal(receiver.enabled, false);
     assert.equal(receiver.opens, 1);
-    assert.equal(receiver.enables, receiver.wrongInstance ? 0 : 1);
+    assert.equal(receiver.enables, noWake ? 0 : 1);
     assert.deepEqual(turns, []);
   }
 });

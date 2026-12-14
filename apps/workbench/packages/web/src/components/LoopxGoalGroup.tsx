@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { fetchGoalBar, goalOf, type GoalBarRead } from '../loopx/launch';
-import { goalStatusInfo, goalTodoProgress, selectGoalSummary } from '../loopx/goal-summary';
+import { goalDisplayTitle, goalStatusInfo, goalTodoProgress, hasMeaningfulGoalProgress, selectGoalSummary } from '../loopx/goal-summary';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import type { Thread } from '../api';
 import { t } from '../i18n';
@@ -69,7 +69,7 @@ export function LoopxGoalGroup({
     attention,
     freshness: read?.freshness ?? null,
   });
-  const hint = selectGoalSummary(title, [state?.summary, attention?.topTodo?.text, attention?.nextAction]);
+  const hint = selectGoalSummary(title, [goal?.latestOutcome, state?.summary, attention?.topTodo?.text, attention?.nextAction]);
   const progress = goalTodoProgress(state, attention);
   const changed = () => { setRevision((value) => value + 1); onChanged(); };
 
@@ -91,11 +91,11 @@ export function LoopxGoalGroup({
             </span>
           )}
         </div>
-        <strong className={`loopx-group-name${info.missing ? ' gone' : ''}`} title={title}>{title}</strong>
+        <strong className={`loopx-group-name${info.missing ? ' gone' : ''}`} title={title}>{title && goalDisplayTitle(title)}</strong>
         {!info.missing && (
           <div className="loopx-group-body">
             {hint && <div className="loopx-card-hint" title={hint}>{hint}</div>}
-            {progress && (
+            {hasMeaningfulGoalProgress(progress) && (
               <div
                 className="loopx-card-progress"
                 aria-label={t('loopx.overview.todoProgress', progress.done, progress.total)}

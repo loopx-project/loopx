@@ -130,6 +130,9 @@ test('link tokens default to read-only, reject invalid scopes, and report scope 
   assert.equal((await req('/api/threads', issued.token)).status, 200);
   assert.equal((await req('/api/sections', issued.token, { method: 'POST', body: JSON.stringify({ name: 'nope' }) })).status, 403);
   assert.equal((await req('/api/threads', issued.token, { method: 'POST', body: JSON.stringify({ agent: 'claude', cwd: workdir }) })).status, 403);
+  assert.equal((await req('/api/loopx/goal-surfaces/demo/generate', issued.token, { method: 'POST', body: JSON.stringify({}) })).status, 403);
+  assert.equal((await req('/api/loopx/goal-surfaces/demo/actions', issued.token, { method: 'POST', body: JSON.stringify({ actionId: 'reset_surface' }) })).status, 403);
+  assert.equal((await req('/api/loopx/goals/demo/permission', issued.token, { method: 'POST', body: JSON.stringify({ permission: 'full_access' }) })).status, 403);
   assert.equal((await req('/api/auth/link-tokens', issued.token)).status, 403);
   assert.equal((await req('/api/auth/link-tokens', issued.token, { method: 'POST', body: '{}' })).status, 403);
 });

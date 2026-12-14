@@ -52,8 +52,8 @@ export function GoalSurfaceInspector({ api, hostId = null, goalId, stage, shown,
   goalId: string;
   /** The stage a saved layout belongs to: the one on screen. */
   stage: GoalSurfaceStage;
-  /** The layout and data on screen. */
-  shown: GoalSurfaceDocument;
+  /** No document is shown while a Goal refresh is pending or failed. */
+  shown: GoalSurfaceDocument | null;
   /** The refused saved layout, when this page still has it and another one is on screen. */
   refused: { surface: unknown | null } | null;
   /** False when the hub stores no layouts: the JSON is then there to read. */
@@ -65,7 +65,7 @@ export function GoalSurfaceInspector({ api, hostId = null, goalId, stage, shown,
 }) {
   const hostKey = hostId ?? '';
   const activeKey = scopeKey(hostKey, goalId, stage);
-  const base = pretty(refused?.surface ?? shown.surface);
+  const base = shown ? pretty(refused?.surface ?? shown.surface) : null;
 
   const [tab, setTab] = useState<Tab>('surface');
   const [drafts, setDrafts] = useState<Record<string, DraftRecord>>({});
@@ -83,6 +83,7 @@ export function GoalSurfaceInspector({ api, hostId = null, goalId, stage, shown,
 
   // Once the parent's live document catches up past the pre-save base, drop the optimistic committed snapshot.
   useEffect(() => {
+    if (base === null) return;
     setCommitted(prev => {
       const entry = hasOwn(prev, activeKey) ? prev[activeKey] : undefined;
       if (!entry || entry.previousBase === base) return prev;
@@ -91,6 +92,9 @@ export function GoalSurfaceInspector({ api, hostId = null, goalId, stage, shown,
       return next;
     });
   }, [activeKey, base]);
+
+  // Preserve per-stage edits without exposing stale data or save controls.
+  if (!shown || base === null) return null;
 
   const committedEntry = hasOwn(committed, activeKey) ? committed[activeKey] : undefined;
   const effectiveBase = committedEntry && committedEntry.previousBase === base ? committedEntry.surfaceText : base;

@@ -98,6 +98,7 @@ test('interleaveTimelineOverlays anchors dispatches at their chronological turn 
   const plan = interleaveTimelineOverlays(groups, tasks);
   // Historical task predates Turn 1
   assert.equal(plan.beforeFirst.length, 1);
+  assert.equal(plan.beforeFirst[0]!.kind, 'dispatch');
   assert.equal(plan.beforeFirst[0]!.item.task.id, 'task_hist');
   assert.deepEqual(plan.afterGroup.get(0)?.map((e) => e.key), ['dispatch:task_a', 'dispatch:task_b']);
   assert.equal(plan.afterGroup.get(1), undefined);
