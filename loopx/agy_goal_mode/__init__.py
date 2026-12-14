@@ -8,6 +8,13 @@ import warnings
 from ..hosts import agy as _target
 
 _SUBMODULES = frozenset({"host_runtime", "launchd_watchdog"})
+# Imported children are attached to their parent dynamically. Keep the
+# package's exports independent of which child the caller loaded first.
+__all__ = [
+    name
+    for name in vars(_target)
+    if not name.startswith("_") and name not in _SUBMODULES
+]
 
 
 # Reloads reuse this module's namespace.
