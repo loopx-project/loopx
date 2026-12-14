@@ -1062,7 +1062,14 @@ def _refresh_running_workbench(
     if status is None:
         return {**workbench, "daemon_restart": "status_unavailable"}
     state = status.get("state")
-    if status.get("service") != "loopx-workbench" or state not in {"running", "stopping"}:
+    managed_core_running = state == "stopped" and _managed_core_still_running(status)
+    if (
+        not managed_core_running
+        and (
+            status.get("service") != "loopx-workbench"
+            or state not in {"running", "stopping"}
+        )
+    ):
         return {**workbench, "daemon_restart": "not_running"}
 
     try:
@@ -1070,6 +1077,34 @@ def _refresh_running_workbench(
         release_root_resolved = release_root.resolve()
     except OSError:
         return {**workbench, "daemon_restart": "status_unavailable"}
+
+    if managed_core_running:
+        state_dir = (
+            status.get("state_dir")
+            if isinstance(status.get("state_dir"), str)
+            else None
+        )
+        launch_record = _read_workbench_launch_record(state_dir)
+        saved_app_raw = launch_record.get("appDir")
+        if isinstance(saved_app_raw, str) and saved_app_raw.strip():
+            try:
+                saved_app_dir = Path(saved_app_raw).resolve()
+            except OSError:
+                saved_app_dir = None
+            if saved_app_dir is not None:
+                same_app_dir = saved_app_dir == upgraded_app_dir
+                unpinned_bundled = _is_unpinned_bundled_transition(
+                    workbench,
+                    launch_record,
+                    running_app_dir=saved_app_dir,
+                    release_root_resolved=release_root_resolved,
+                )
+                if not (same_app_dir or unpinned_bundled):
+                    return {**workbench, "daemon_restart": "skipped_different_app_dir"}
+        return _workbench_stop_timed_out_result(
+            workbench,
+            reason="Workbench stopped, but its managed Core is still shutting down",
+        )
 
     if state == "stopping":
         skip_reason, _ = _workbench_restart_eligibility(

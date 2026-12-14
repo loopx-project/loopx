@@ -2557,6 +2557,56 @@ def test_finish_upgrade_stop_to_start_concurrent_launch_verifies_adoption(
                 stop_b_holder[0]()
 
 
+def _start_stub_core_process(*, managed_argv: bool) -> tuple[subprocess.Popen[str], int]:
+    """Start a lightweight loopback /healthz server matching Core health checks."""
+    import socket as sock_mod
+    import time
+    import urllib.request
+
+    with sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = int(probe.getsockname()[1])
+
+    script = (
+        "import http.server\n"
+        f"port = {port}\n"
+        "class H(http.server.BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        body = b'{\"ok\": true}'\n"
+        "        self.send_response(200)\n"
+        "        self.send_header('Content-Type', 'application/json')\n"
+        "        self.send_header('Content-Length', str(len(body)))\n"
+        "        self.end_headers()\n"
+        "        self.wfile.write(body)\n"
+        "    def log_message(self, *args):\n"
+        "        pass\n"
+        "srv = http.server.HTTPServer(('127.0.0.1', port), H)\n"
+        "srv.serve_forever()\n"
+    )
+    argv = [sys.executable, "-c", script]
+    if managed_argv:
+        argv.extend(["-m", "loopx.cli", "chat", "--port", str(port)])
+    proc = subprocess.Popen(
+        argv,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"stub core process exited early with code {proc.returncode}")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=0.5) as resp:
+                if resp.status == 200:
+                    return proc, port
+        except OSError:
+            time.sleep(0.05)
+    proc.terminate()
+    proc.wait(timeout=5)
+    raise RuntimeError("timed out waiting for stub core health endpoint")
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix domain sockets test")
 @pytest.mark.parametrize(
     "scenario,expected_retry_ok,expected_restart,expected_status",
@@ -2659,6 +2709,20 @@ def test_finish_upgrade_retry_while_workbench_stopping_preserves_incomplete_unti
             },
             "desktop_upgrade": {"status": "planned"},
         }
+        core_proc: subprocess.Popen[str] | None = None
+        if not expected_retry_ok:
+            core_proc, core_port = _start_stub_core_process(managed_argv=True)
+            (state_dir / "core.json").write_text(
+                json.dumps({
+                    "managed": True,
+                    "pid": core_proc.pid,
+                    "url": f"http://127.0.0.1:{core_port}",
+                    "port": core_port,
+                    "started_at": "2026-12-14T00:00:00Z",
+                    "log": str(state_dir / "core.log"),
+                }),
+                encoding="utf-8",
+            )
         try:
             # First accept one /stop while keeping the listener alive in `stopping` state.
             with sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as client:
@@ -2687,8 +2751,25 @@ def test_finish_upgrade_retry_while_workbench_stopping_preserves_incomplete_unti
                 assert md.startswith("LoopX upgrade incomplete.")
                 assert "LoopX upgrade completed." not in md
 
-                # Once the draining listener closes, retrying upgrade completes cleanly.
+                # Stage 2: Workbench listener exits, but its managed Core is still reachable.
                 stop_srv()
+                while_core_alive = finish_upgrade(dict(upgrade_input), timeout_seconds=10)
+                assert while_core_alive["ok"] is False
+                assert while_core_alive["upgrade_complete"] is False
+                assert while_core_alive["workbench_upgrade"]["ok"] is False
+                assert while_core_alive["workbench_upgrade"]["status"] == "stop_timed_out"
+                assert while_core_alive["workbench_upgrade"]["daemon_restart"] == "stop_timed_out"
+                assert while_core_alive["workbench_upgrade"]["restart_required"] is True
+                assert "managed Core" in while_core_alive["workbench_upgrade"]["reason"]
+                assert core_proc is not None and core_proc.poll() is None
+                assert not start_log.exists()
+                md_core = render_upgrade_markdown(while_core_alive)
+                assert md_core.startswith("LoopX upgrade incomplete.")
+                assert "LoopX upgrade completed." not in md_core
+
+                # Stage 3: Managed Core exits; retrying upgrade now completes cleanly.
+                core_proc.terminate()
+                core_proc.wait(timeout=5)
                 recovered = finish_upgrade(dict(upgrade_input), timeout_seconds=10)
                 assert recovered["ok"] is True
                 assert recovered["upgrade_complete"] is True
@@ -2697,3 +2778,90 @@ def test_finish_upgrade_retry_while_workbench_stopping_preserves_incomplete_unti
                 assert render_upgrade_markdown(recovered).startswith("LoopX upgrade completed.")
         finally:
             stop_srv()
+            if core_proc is not None and core_proc.poll() is None:
+                core_proc.terminate()
+                core_proc.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix domain socket lifecycle listener")
+def test_finish_upgrade_completes_when_workbench_stopped_and_only_external_core_reachable(
+    tmp_path: Path,
+    monkeypatch,
+):
+    import tempfile
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    repo_root = Path(__file__).resolve().parents[1]
+    releases_dir = tmp_path / "releases"
+    old_release = releases_dir / "20261213T171903Z"
+    new_release = releases_dir / "20261214T042211Z"
+    (new_release / "scripts").mkdir(parents=True)
+    wrapper = new_release / "scripts/loopx"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f"PYTHONPATH={repo_root} exec {sys.executable} -m loopx.cli \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    old_bundled_dir = old_release / "apps/workbench"
+    new_bundled_dir = new_release / "apps/workbench"
+    _make_built_workbench(old_bundled_dir)
+    _make_built_workbench(new_bundled_dir)
+
+    external_core, ext_port = _start_stub_core_process(managed_argv=False)
+    try:
+        with tempfile.TemporaryDirectory(prefix="wb-ext-core-", dir="/tmp") as raw_state:
+            state_dir = Path(raw_state)
+            (state_dir / "launch.json").write_text(
+                json.dumps({
+                    "appDir": str(old_bundled_dir),
+                    "appDirPinned": False,
+                    "sourceRoot": str(old_release),
+                }),
+                encoding="utf-8",
+            )
+            (state_dir / ".env").write_text(
+                f"LOOPX_WORKBENCH_LOOPX_CORE_URL=http://127.0.0.1:{ext_port}\n",
+                encoding="utf-8",
+            )
+            monkeypatch.setenv("LOOPX_RELEASES_DIR", str(releases_dir))
+            monkeypatch.setenv("WORKBENCH_STATE_DIR", str(state_dir))
+            monkeypatch.setattr(
+                upgrade_mod,
+                "_sync_workbench_for_upgrade",
+                lambda *_args, **_kwargs: {
+                    "ok": True,
+                    "status": "bundled",
+                    "revision": "a" * 40,
+                    "workbench_dir": str(new_bundled_dir),
+                    "changes_applied": False,
+                },
+            )
+            monkeypatch.setattr(
+                upgrade_mod,
+                "_upgrade_desktop",
+                lambda *_args, **_kwargs: {"ok": True, "status": "ready", "readback": {"app_version": "2.0.0"}},
+            )
+            result = finish_upgrade(
+                {
+                    "ok": True,
+                    "execute_requested": True,
+                    "execution": {
+                        "installed_runtime_identity": {
+                            "package_version": "2.4.3",
+                            "release_id": "20261214T042211Z",
+                        }
+                    },
+                    "desktop_upgrade": {"status": "planned"},
+                },
+                timeout_seconds=10,
+            )
+            assert result["ok"] is True
+            assert result["upgrade_complete"] is True
+            assert result["workbench_upgrade"]["daemon_restart"] == "not_running"
+            assert external_core.poll() is None
+            assert render_upgrade_markdown(result).startswith("LoopX upgrade completed.")
+    finally:
+        if external_core.poll() is None:
+            external_core.terminate()
+            external_core.wait(timeout=5)
