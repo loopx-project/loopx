@@ -613,3 +613,82 @@ def test_list_expands_tilde_execution_config_from_external_cwd(
         {"id": "analysis", "agent_id": "analyst", "todo_id": "todo_analyst-initial"}
     ]
     assert list(outside.iterdir()) == []
+
+
+def test_delegation_rejects_broken_and_file_parent_ancestors_allows_valid_symlink_parent(
+    service: tuple[Path, Any],
+    tmp_path: Path,
+) -> None:
+    _root, runner = service
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    broken_link = tmp_path / "broken-parent"
+    broken_link.symlink_to(tmp_path / "missing-target")
+    regular_file = tmp_path / "regular-parent"
+    regular_file.write_text("file\n", encoding="utf-8")
+    valid_target = tmp_path / "valid-target"
+    valid_target.mkdir()
+    valid_link = tmp_path / "valid-parent"
+    valid_link.symlink_to(valid_target)
+    copied_cfg = valid_target / "bindings.json"
+    copied_cfg.write_text(runner.config.read_text(encoding="utf-8"), encoding="utf-8")
+
+    for parent, fragment in ((broken_link, "broken symbolic link"), (regular_file, "regular file")):
+        proc_cfg, payload_cfg = _run_cli(
+            "--registry",
+            str(runner.registry),
+            "--runtime-root",
+            str(runner.root),
+            "delegation",
+            "list",
+            "--goal-id",
+            runner.goal_id,
+            "--agent-id",
+            runner.agent_id,
+            "--execution-config",
+            str(parent / "bindings.json"),
+            cwd=outside,
+        )
+        assert proc_cfg.returncode == 1
+        assert payload_cfg["ok"] is False
+        assert "--execution-config" in payload_cfg["error"]
+        assert fragment in payload_cfg["error"]
+
+        proc_rt, payload_rt = _run_cli(
+            "--registry",
+            str(runner.registry),
+            "--runtime-root",
+            str(parent / "rt"),
+            "delegation",
+            "list",
+            "--goal-id",
+            runner.goal_id,
+            "--agent-id",
+            runner.agent_id,
+            "--execution-config",
+            str(runner.config),
+            cwd=outside,
+        )
+        assert proc_rt.returncode == 1
+        assert payload_rt["ok"] is False
+        assert "--runtime-root" in payload_rt["error"]
+        assert fragment in payload_rt["error"]
+
+    proc_ok, payload_ok = _run_cli(
+        "--registry",
+        str(runner.registry),
+        "--runtime-root",
+        str(runner.root),
+        "delegation",
+        "list",
+        "--goal-id",
+        runner.goal_id,
+        "--agent-id",
+        runner.agent_id,
+        "--execution-config",
+        str(valid_link / "bindings.json"),
+        cwd=outside,
+    )
+    assert proc_ok.returncode == 0
+    assert payload_ok["ok"] is True
+    assert list(outside.iterdir()) == []
