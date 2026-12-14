@@ -213,25 +213,22 @@ def _goal_public_context(registry: dict[str, Any], goal: dict[str, Any]) -> dict
     goal_id = str(goal.get("id") or "")
     project = Path(str(goal.get("repo") or ".")).expanduser().resolve()
     objective = ""
-    title = goal_id
+    title = str(goal.get("display_name") or "").strip()
     state_path = resolve_state_file(project, goal.get("state_file"))
     if state_path is not None and state_path.exists():
         try:
             state_text = state_path.read_text(encoding="utf-8")
             objective = _compact_text(active_state_section_text(state_text, "Objective"))
-            title_line = next(
-                (line[2:].strip() for line in state_text.splitlines() if line.startswith("# ")),
-                "",
-            )
-            projected_title = _compact_text(title_line, limit=160)
-            if projected_title.casefold() in {"active goal state", "active state"}:
-                projected_title = goal_id
-            title = projected_title or title
+            if not title:
+                heading = next((line[2:] for line in state_text.splitlines() if line.startswith("# ")), "")
+                title = _compact_text(heading, limit=160)
+                if title.casefold() in {"active goal state", "active state"}:
+                    title = goal_id
         except OSError:
             pass
     return {
         "goal_id": goal_id,
-        "title": title,
+        "title": title or goal_id,
         "objective": objective or _compact_text(goal.get("domain"), limit=200),
         "project": project,
         "runtime_root": resolve_runtime_root(registry),
@@ -1664,6 +1661,7 @@ class ChatRequestHandler(
             CHAT_GOAL_CHANNEL_TARGETS_PATH: self._goal_channel_targets,
             **self._configuration_get_routes(),
             DEFAULT_CHAT_STATUS_PATH: self._status,
+            "/api/chat/status": self._chat_status,
             "/api/chat/agent-decision": self._agent_decision,
             "/api/chat/delivery-review": self._delivery_review,
             "/api/chat/goal-acceptance": self._goal_acceptance_inspect,

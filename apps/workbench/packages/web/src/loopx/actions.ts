@@ -5,7 +5,7 @@
  * `applyLifecycle` 100% backward compatibility.
  */
 
-import { loopxApiPath } from './host-url';
+import { getLoopxHostId, loopxApiPath } from './host-url';
 
 export const CORE_ACTION_KINDS = [
   'goal.acceptance.check',
@@ -701,6 +701,45 @@ export async function executeCoreActionProposal(
   }
   const applied = await applyCoreAction(token, refreshed.proposalId, opts);
   return { outcome: 'applied', proposal: applied };
+}
+
+export const CORE_GOAL_TITLE_MAX = 200;
+
+export async function renameGoal(token: string | undefined, goalId: string, title: string): Promise<{ status: string; title: string }> {
+  const trimmed = title.trim();
+  if (!trimmed || trimmed.length > CORE_GOAL_TITLE_MAX) {
+    throw new ActionError(400, 'invalid_title', `Goal name must contain 1–${CORE_GOAL_TITLE_MAX} characters`);
+  }
+  const host = getLoopxHostId();
+  const checkHost = () => {
+    if (getLoopxHostId() !== host) throw new ActionError(409, 'host_changed', 'The selected host changed');
+  };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      checkHost();
+      const proposal = await previewCoreAction(token, {
+        actionKind: 'goal.update', goalId, summary: `Rename goal to ${trimmed}`,
+        parameters: { goal_id: goalId, title: trimmed },
+      });
+      checkHost();
+      if (proposal.status !== 'preview_ready' || proposal.actionKind !== 'goal.update'
+          || proposal.goalId !== goalId || proposal.parameters.goal_id !== goalId
+          || proposal.parameters.title !== trimmed.replace(/\s+/g, ' ') || Object.keys(proposal.parameters).length !== 2) {
+        throw new ActionError(409, 'invalid_preview', proposal.error ?? 'Core did not confirm this rename', { proposal });
+      }
+      const applied = await applyCoreAction(token, proposal.proposalId);
+      if (applied.status !== 'applied' || applied.proposalId !== proposal.proposalId) {
+        throw new ActionError(409, 'rename_failed', applied.error ?? 'Goal rename was not applied', { proposal: applied });
+      }
+      return { status: applied.status, title: proposal.parameters.title };
+    } catch (error) {
+      if (!(error instanceof ActionError)) {
+        throw new ActionError(502, 'loopx_core_unavailable', error instanceof Error ? error.message : String(error));
+      }
+      if (attempt || error.status !== 409 || error.isGated || error.code === 'host_changed'
+          || (error.proposal && !error.isStale)) throw error;
+    }
+  }
 }
 
 /** Preview one lifecycle transition. Nothing changes on the Goal until the apply. */
