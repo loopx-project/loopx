@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -228,19 +230,158 @@ def register_benchmark_concurrency_commands(
     )
 
 
-def _read_json_argument(value: str) -> Any:
-    if value == "-":
-        return json.load(sys.stdin)
-    return json.loads(Path(value).expanduser().read_text(encoding="utf-8"))
+_MAX_BENCHMARK_JSON_BYTES = 16 * 1024 * 1024
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _validate_non_empty_text(value: str | None, *, flag: str) -> str | None:
+    if value is None:
+        return None
+    if not value.strip() or _has_control_chars(value):
+        raise ValueError(f"{flag} must be a non-empty value without control characters")
+    return value
+
+
+def _expand_non_empty_path(raw: str, *, flag: str) -> Path:
+    if not raw.strip() or _has_control_chars(raw):
+        raise ValueError(f"{flag} must be a non-empty path without control characters")
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} contains an unexpandable home directory") from exc
+
+
+def _read_bounded_stdin_bytes(max_bytes: int = _MAX_BENCHMARK_JSON_BYTES) -> bytes:
+    binary_stdin = getattr(sys.stdin, "buffer", None)
+    if binary_stdin is not None:
+        raw = bytes(binary_stdin.read(max_bytes + 1))
+    else:
+        raw = sys.stdin.read(max_bytes + 1).encode("utf-8")
+    if len(raw) > max_bytes:
+        raise ValueError("stdin JSON input exceeds maximum allowed size")
+    return raw
+
+
+def _read_bounded_regular_file_bytes(
+    raw_path: str,
+    *,
+    flag: str,
+    max_bytes: int = _MAX_BENCHMARK_JSON_BYTES,
+) -> bytes:
+    expanded = _expand_non_empty_path(raw_path, flag=flag)
+    try:
+        st = os.lstat(expanded)
+    except FileNotFoundError as exc:
+        raise ValueError(f"{flag} does not exist") from exc
+    except NotADirectoryError as exc:
+        raise ValueError(f"{flag} parent path must be a directory") from exc
+    except OSError as exc:
+        raise ValueError(f"{flag} cannot be accessed") from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target_st = os.stat(expanded)
+        except FileNotFoundError as exc:
+            raise ValueError(f"{flag} is a broken symlink") from exc
+        except NotADirectoryError as exc:
+            raise ValueError(f"{flag} parent path must be a directory") from exc
+        except OSError as exc:
+            raise ValueError(f"{flag} cannot be accessed") from exc
+        if not stat.S_ISREG(target_st.st_mode):
+            raise ValueError(f"{flag} must be a regular file")
+    elif not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{flag} must be a regular file")
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(expanded, open_flags)
+    except OSError as exc:
+        raise ValueError(f"{flag} cannot be read") from exc
+    try:
+        fd_stat = os.fstat(fd)
+        if not stat.S_ISREG(fd_stat.st_mode):
+            raise ValueError(f"{flag} must be a regular file")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            raw = stream.read(max_bytes + 1)
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"{flag} cannot be read") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if len(raw) > max_bytes:
+        raise ValueError(f"{flag} exceeds maximum allowed size")
+    return raw
+
+
+def _validate_writable_output_path(raw_path: str) -> Path:
+    expanded = _expand_non_empty_path(raw_path, flag="--output")
+    try:
+        st = os.lstat(expanded)
+    except FileNotFoundError:
+        for ancestor in expanded.parents:
+            try:
+                anc_st = os.lstat(ancestor)
+            except FileNotFoundError:
+                continue
+            except NotADirectoryError as exc:
+                raise ValueError("--output parent path must be a directory") from exc
+            except OSError as exc:
+                raise ValueError("--output cannot be accessed") from exc
+            if stat.S_ISLNK(anc_st.st_mode):
+                try:
+                    target_st = os.stat(ancestor)
+                except FileNotFoundError as exc:
+                    raise ValueError("--output parent path is a broken symlink") from exc
+                except OSError as exc:
+                    raise ValueError("--output cannot be accessed") from exc
+                if not stat.S_ISDIR(target_st.st_mode):
+                    raise ValueError("--output parent path must be a directory")
+            elif not stat.S_ISDIR(anc_st.st_mode):
+                raise ValueError("--output parent path must be a directory")
+            break
+        return expanded
+    except NotADirectoryError as exc:
+        raise ValueError("--output parent path must be a directory") from exc
+    except OSError as exc:
+        raise ValueError("--output cannot be accessed") from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target_st = os.stat(expanded)
+        except FileNotFoundError as exc:
+            raise ValueError("--output is a broken symlink") from exc
+        except OSError as exc:
+            raise ValueError("--output cannot be accessed") from exc
+        if not stat.S_ISREG(target_st.st_mode):
+            raise ValueError("--output must be a regular file")
+    elif not stat.S_ISREG(st.st_mode):
+        raise ValueError("--output must be a regular file")
+    return expanded
+
+
+def _read_json_argument(value: str, *, flag: str = "JSON input") -> Any:
+    raw = (
+        _read_bounded_stdin_bytes()
+        if value == "-"
+        else _read_bounded_regular_file_bytes(value, flag=flag)
+    )
+    return json.loads(raw.decode("utf-8-sig"))
 
 
 def _tune_payload(args: argparse.Namespace, *, path: Path) -> dict[str, Any]:
     if args.feedback_json == "-" and args.resource_headroom_json == "-":
         raise ValueError("only one JSON input may use stdin")
-    feedback = _read_json_argument(args.feedback_json)
+    feedback = _read_json_argument(args.feedback_json, flag="--feedback-json")
     resource_headroom_receipt = (
-        _read_json_argument(args.resource_headroom_json)
-        if args.resource_headroom_json
+        _read_json_argument(args.resource_headroom_json, flag="--resource-headroom-json")
+        if args.resource_headroom_json is not None
         else None
     )
     policy = build_benchmark_adaptive_concurrency_policy(
@@ -270,9 +411,24 @@ def handle_benchmark_concurrency_command(
         return None
     if args.benchmark_command == "resource-headroom-probe":
         try:
+            persistent_path = (
+                str(_expand_non_empty_path(args.persistent_path, flag="--persistent-path"))
+                if args.persistent_path is not None
+                else None
+            )
+            temporary_path = (
+                str(_expand_non_empty_path(args.temporary_path, flag="--temporary-path"))
+                if args.temporary_path is not None
+                else None
+            )
+            output_path = (
+                _validate_writable_output_path(args.output)
+                if args.output is not None
+                else None
+            )
             probe_payload = probe_benchmark_resource_headroom(
-                persistent_path=args.persistent_path,
-                temporary_path=args.temporary_path,
+                persistent_path=persistent_path,
+                temporary_path=temporary_path,
                 provider_capacity_state=args.provider_capacity_state,
                 ttl_seconds=args.ttl_seconds,
                 min_available_memory_bytes=args.min_available_memory_bytes,
@@ -283,9 +439,9 @@ def handle_benchmark_concurrency_command(
                 min_file_descriptors=args.min_file_descriptors,
                 min_process_headroom=args.min_process_headroom,
             )
-            if args.output:
-                atomic_write_json(Path(args.output).expanduser(), probe_payload)
-        except (OSError, TypeError, ValueError):
+            if output_path is not None:
+                atomic_write_json(output_path, probe_payload)
+        except (OSError, RuntimeError, TypeError, ValueError):
             args.benchmark_concurrency_parser.error(
                 "invalid benchmark resource headroom probe input"
             )
@@ -307,6 +463,8 @@ def handle_benchmark_concurrency_command(
     try:
         if project is None:
             raise ValueError("benchmark project route is required")
+        _validate_non_empty_text(args.goal_id, flag="--goal-id")
+        _validate_non_empty_text(getattr(args, "agent_id", None), flag="--agent-id")
         path = default_benchmark_concurrency_envelope_path(
             project=project,
             goal_id=args.goal_id,
@@ -333,10 +491,13 @@ def handle_benchmark_concurrency_command(
                 agent_id=args.agent_id,
             )
         elif args.benchmark_command == "concurrency-admit":
+            _validate_non_empty_text(args.run_id, flag="--run-id")
+            _validate_non_empty_text(args.case_id, flag="--case-id")
             resource_headroom_receipt = None
-            if args.resource_headroom_json:
+            if args.resource_headroom_json is not None:
                 resource_headroom_receipt = _read_json_argument(
-                    args.resource_headroom_json
+                    args.resource_headroom_json,
+                    flag="--resource-headroom-json",
                 )
             payload = admit_benchmark_case(
                 path,
@@ -348,6 +509,7 @@ def handle_benchmark_concurrency_command(
                 resource_headroom_receipt=resource_headroom_receipt,
             )
         elif args.benchmark_command == "concurrency-release":
+            _validate_non_empty_text(args.run_id, flag="--run-id")
             payload = release_benchmark_case(
                 path,
                 run_id=args.run_id,
@@ -357,7 +519,7 @@ def handle_benchmark_concurrency_command(
         elif args.benchmark_command == "terminal-reconcile":
             from ..capabilities.benchmark_toolkit.terminal_followthrough import reconcile_benchmark_terminal
 
-            request = _read_json_argument(args.request_json)
+            request = _read_json_argument(args.request_json, flag="--request-json")
             if not isinstance(request, dict) or set(request) != {"admission_receipt", "identity", "terminal"}:
                 raise ValueError("invalid benchmark terminal request")
             payload = reconcile_benchmark_terminal(
@@ -368,7 +530,7 @@ def handle_benchmark_concurrency_command(
             payload = _tune_payload(args, path=path)
         payload["goal_id"] = args.goal_id
         payload["path_recorded"] = False
-    except (OSError, TypeError, ValueError):
+    except (OSError, RuntimeError, TypeError, ValueError):
         args.benchmark_concurrency_parser.error(
             "terminal reconciliation did not complete; check input and runtime, then retry the original proof"
             if args.benchmark_command == "terminal-reconcile"
