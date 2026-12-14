@@ -350,6 +350,22 @@ identify a Core delegation. At `eab38c22db` in #11200, Chat kept the answer
 when the reminder lacked a binding. After binding, the receiver saw one
 reminder. Reading that history in Workbench does not prove daemon delivery.
 
+Two subsequent checks distinguish the Host task from the Core return.
+
+- **Host approval.** At `5ff19b4fdd` in #11177, replacing the parent Goal
+  instance blocked approval (HTTP 409) and prevented queued workspace and
+  thread work from starting. Across four daemon processes with SQLite and
+  synthetic adapters, restoring the original binding allowed one Turn.
+  Approving the same plan again returned 404.
+- **Core return.** At `74620eeebe` in #11200 with
+  [#11257](https://github.com/loopx-project/loopx/pull/11257) at `8fa5630850`,
+  a receiver adopted revision two and linked its leased Todo. On File and
+  SQLite the conclusion waited for the original Turn to complete. After
+  the return worker exited just after appending the message, recovery
+  rejected a different Turn and reconciled the original without a second
+  append. The Web client read one return through the local proxy and Chat
+  HTTP server. An unrelated open Host Turn supplied no request identity.
+
 **Acceptance examples.** Enable supervision with no child tasks, explicitly
 authorize future tasks, close the page, dispatch a task, restart the daemon
 and reopen the page.
@@ -737,6 +753,20 @@ differed. Artifact Brier scores tied and settlement Brier was worse with
 Recall (0.00820 / 0.00745). These observations leave calibration and stable
 transfer open. Billing, human effort and operating costs remain incomplete.
 
+**Could the forecasts still hold when submitted?** All eight estimates fell
+short of total Host time. The archived notification and reservation release
+controls each predicted 45 seconds. By the call that recorded the prediction,
+49.955 and 51.120 seconds respectively had elapsed since native task start.
+The call tells us when the estimate was submitted, not when it was formed.
+
+For a retrospective comparison without arm labels, subtract native time to
+that call from Host time for each earlier notification, including the failed
+control. The mean difference of 45.438 seconds includes overhead outside the
+native session. Adding it to native elapsed time at each retry submission
+gave mean absolute errors of 6.52 / 4.82 seconds. Using the earlier pooled
+Host mean alone gave 9.07 / 13.14 seconds. Both estimates beat the submitted
+forecasts on these two cases per arm. Neither was selected prospectively.
+
 **What changes when both original Turns must settle?** Keep the failed
 control in the registered results above. In the three pairs where both Turns
 settled, Recall used 8 fewer requests, 4,559 fewer uncached input tokens,
@@ -765,6 +795,72 @@ unallocated, including checks and possible idle time. Charging more than
 52.06 s of extra overhead to Recall would reverse the comparison. The
 aborted control recorded 17 distinct responses. Its repeated final token
 count adds no usage and cannot rule out an unmetered request.
+
+**What changes when both tasks settle?** After the
+[final-answer transport fix](https://github.com/loopx-project/loopx/pull/10518),
+both arms settled both tasks and passed 24 frozen checks each. The tasks,
+order, model and Host binary were unchanged. This was a repeat on changed
+code, so the two first-round failures still count.
+
+| Second round, both tasks | Recall on | Recall off |
+| --- | ---: | ---: |
+| Execution including setup, evaluation and receipt verification | 148.25 s | 243.90 s |
+| Measured preflight setup | 15.98 s | 6.81 s |
+| Recorded model requests | 17 | 26 |
+
+The second round spanned 496.99 s from creation of the first provider PID
+file through the last shutdown log write. The first launch failed during
+seeding. It took 23.47 s, followed by 32.02 s before restart. Assigning all
+82.04 s outside the two timed rows to Recall leaves it **4.44 s faster**
+in this window. That allocation includes the failed launch, the gap, the
+successful startup and audit overhead. Adding them again would double count.
+
+**First delivery across both rounds gives a different answer.** Count six
+attempts through each arm's first settlement of each task. Before shared
+setup and preflight, Recall was 170.11 s faster on current receipts and
+53.10 s slower on legacy omissions. Charge Recall the first cold start,
+the 38.08 s seed window and the second round's entire residual above.
+With preflight setup for those six attempts, Recall was **38.02 s slower**.
+Including all eight preflight setups makes it **42.21 s slower**. These
+retrospective allocations leave 224.35 s of first-round time unassigned.
+The aborted request tail, service CPU, repair effort, labor and billing
+remain unknown. Neither comparison establishes a full-cost advantage.
+
+**Opening cache hits changed the comparison.** We matched 89 recorded
+requests to native token checkpoints. In round one, Recall sent 5,068
+more input tokens on opening requests and had 25,856 fewer cached
+input tokens. Across all requests in that round it used 10,726 more uncached
+input tokens. In round two the opening cache difference reversed to
+12,928 more cached tokens and Recall used 34,276 fewer uncached tokens.
+
+Holding later requests fixed and assigning equal opening cache hits to
+both arms would give Recall 15,130 fewer uncached input tokens in round
+one and 21,348 fewer in round two. This sensitivity check changes the
+sign in round one. It cannot recover the aborted tail or price a new run.
+Record opening cache hits separately in future matched trials.
+
+**A missing lease exposes a transfer limit.** We replayed the four saved
+second-round readers on all 48 frozen checks, then removed both lease
+fields from an otherwise eligible record. The current-schema Recall reader
+retried while the control held. With both fields null, both current readers
+retried. Both legacy readers held in either case. Without evidence of the
+same lease, a retry is unsupported. These extra probes do not change the
+frozen scores. The legacy Recall judgment also included an explanation in
+the enum field, so it cannot count as an exact adoption decision.
+
+**Which checks required a new retry decision?** In the second round, eight
+of the 48 checks repeated visible examples, counting both arms. These
+included every positive case. The other 40 all expected a hold. A lookup
+that returned the visible answer for an exact typed JSON match and held
+otherwise passed all 48. Always holding passed 44.
+
+We then changed both lease IDs on each eligible record to a new matching
+pair and changed only the active ID to create a mismatch. All four saved
+readers retried the match and held the mismatch. The lookup missed all
+four retries. This retrospective check distinguishes the readers from
+the lookup. Both arms passed, so it gives no evidence of a Recall advantage.
+Future comparisons should reserve unseen matches and mismatches before
+execution and score them separately from visible examples.
 
 ### C1 cold full-context comparison on the native Host
 
