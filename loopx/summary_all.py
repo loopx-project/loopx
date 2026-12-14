@@ -8,6 +8,7 @@ from .control_plane.presentation.global_manager_contract import (
     GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION as SCHEMA_VERSION,
 )
 from .control_plane.effect_runtime import effect_runtime_result
+from .control_plane.goals.contract_health import scoped_status_failure
 from .control_plane.projection_envelope_facts import (
     render_projection_envelope_markdown,
 )
@@ -399,6 +400,7 @@ def _status_source_facts(
     status: dict[str, Any],
     *,
     include_history: bool,
+    eligible_goals: set[str] | None = None,
 ) -> dict[str, Any]:
     projected = _copy_present_keys(status, ("ok",))
     raw_envelope = status.get("projection_envelope")
@@ -437,6 +439,10 @@ def _status_source_facts(
                     _copy_present_keys(row, ("goal_id",))
                     for row in raw_items
                     if isinstance(row, dict)
+                    and (
+                        eligible_goals is None
+                        or str(row.get("goal_id") or "").strip() in eligible_goals
+                    )
                 ]
             }
     if include_history:
@@ -476,7 +482,8 @@ def _gate_source_facts(item: dict[str, Any], quota: dict[str, Any],
 
 
 def _read_samples(status: dict[str, Any], *, agent_id: str | None,
-                  limit: int, gates_only: bool) -> list[dict[str, Any]]:
+                  limit: int, gates_only: bool,
+                  eligible_goals: set[str] | None = None) -> list[dict[str, Any]]:
     queue = [item for item in _as_list(_as_dict(status.get("attention_queue")).get("items"))
              if isinstance(item, dict)]
     samples = []
@@ -485,6 +492,8 @@ def _read_samples(status: dict[str, Any], *, agent_id: str | None,
     for item in queue if gates_only else queue[:max(limit * 4, 40)]:
         goal_id = str(item.get("goal_id") or "").strip()
         if not goal_id or goal_id in seen:
+            continue
+        if eligible_goals is not None and goal_id not in eligible_goals:
             continue
         seen.add(goal_id)
         quotas, scoped_reads = _build_goal_quotas(status, goal_id=goal_id, agent_id=agent_id)
@@ -534,16 +543,58 @@ def build_global_gates(*, registry_path: Path, runtime_root_override: str | None
     normalized_limit = max(1, limit)
     status = collect_status(registry_path=registry_path,
                             runtime_root_override=runtime_root_override, limit=normalized_limit)
-    healthy = status.get("ok") is True
+    status_ok = status.get("ok") is True
+    scoped_failure = None if status_ok else scoped_status_failure(status)
+    registered_goals, failed_status_goals = scoped_failure or (set(), set())
+    eligible_goals = (
+        registered_goals - failed_status_goals if scoped_failure is not None else None
+    )
+    queue_items = _as_list(_as_dict(status.get("attention_queue")).get("items"))
+    has_eligible_queue_goal = bool(eligible_goals) and any(
+        isinstance(item, dict)
+        and str(item.get("goal_id") or "").strip() in eligible_goals
+        for item in queue_items
+    )
+    scoped_degraded = not status_ok and has_eligible_queue_goal
+    healthy = status_ok or scoped_degraded
     # The unhealthy path previously generated the error before sealing its envelope.
     error_at = _now_iso() if not healthy else None
     read_at = _now_iso() if healthy else None
-    samples = (_read_samples(status, agent_id=agent_id, limit=normalized_limit, gates_only=True)
-               if healthy else [])
-    return effect_runtime_result("presentation.global_gates.project", {
+    samples = (
+        _read_samples(
+            status,
+            agent_id=agent_id,
+            limit=normalized_limit,
+            gates_only=True,
+            eligible_goals=eligible_goals if scoped_degraded else None,
+        )
+        if healthy
+        else []
+    )
+    request: dict[str, Any] = {
         "schema_version": "global_manager_read_request_v0",
-        "status": _read_facts(_status_source_facts(status, include_history=False)),
+        "status": _read_facts(
+            _status_source_facts(
+                status,
+                include_history=False,
+                eligible_goals=eligible_goals if scoped_degraded else None,
+            )
+        ),
         "samples": samples, "agent_id": agent_id, "limit": normalized_limit,
         "quota_read_at": read_at, "observed_at": _now_iso(),
         "generated_at": error_at or _now_iso(), "boundary": BOUNDARY,
-    }, large_local_snapshot=True)
+    }
+    if scoped_degraded:
+        request["failed_status_goals"] = list(
+            dict.fromkeys(
+                text
+                for text in (
+                    _redact_text(goal_id, limit=120)
+                    for goal_id in sorted(failed_status_goals)
+                )
+                if text
+            )
+        )
+    return effect_runtime_result(
+        "presentation.global_gates.project", request, large_local_snapshot=True
+    )

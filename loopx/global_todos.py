@@ -7,10 +7,7 @@ from typing import Any
 from .control_plane.presentation.global_manager_contract import (
     GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION as SCHEMA_VERSION,
 )
-from .control_plane.goals.contract_health import (
-    CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION,
-    contract_error_views,
-)
+from .control_plane.goals.contract_health import scoped_status_failure
 from .control_plane.projection_envelope_facts import (
     render_projection_envelope_markdown,
     seal_projection_envelope,
@@ -398,45 +395,6 @@ def _deduplicate_todos(
     return list(deduplicated.values())
 
 
-def _scoped_status_failure(
-    status_payload: dict[str, Any],
-) -> tuple[set[str], set[str]] | None:
-    registry = as_dict(status_payload.get("global_registry"))
-    contract = as_dict(status_payload.get("contract"))
-    diagnostics = contract.get("error_diagnostics")
-    if (
-        registry.get("available") is not True
-        or registry.get("ok") is not True
-        or contract.get("ok") is not False
-        or contract.get("global_errors")
-        or not isinstance(diagnostics, list)
-        or not diagnostics
-        or not all(
-            isinstance(row, dict)
-            and row.get("schema_version") == CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION
-            for row in diagnostics
-        )
-    ):
-        return None
-    views = contract_error_views(diagnostics)
-    if (
-        views["global_errors"]
-        or views["errors"] != contract.get("errors")
-        or len(views["error_diagnostics"]) != len(diagnostics)
-    ):
-        return None
-    failed_goals = set(views["goal_errors"])
-    registered_goals = {
-        row["id"]
-        for row in as_list(as_dict(status_payload.get("run_history")).get("goals"))
-        if isinstance(row, dict) and row.get("registry_member") is True
-        and isinstance(row.get("id"), str) and row["id"]
-    }
-    if not failed_goals or not failed_goals <= registered_goals:
-        return None
-    return registered_goals, failed_goals
-
-
 def _queue_goal_ids(
     status_payload: dict[str, Any],
     *,
@@ -614,7 +572,7 @@ def build_global_todos(
     )
     status_read_at = now_utc_iso()
     status_ok = status_payload.get("ok") is True
-    scoped_failure = None if status_ok else _scoped_status_failure(status_payload)
+    scoped_failure = None if status_ok else scoped_status_failure(status_payload)
     registered_goals, failed_status_goals = scoped_failure or (set(), set())
     goal_ids, available_goal_count = _queue_goal_ids(
         status_payload,

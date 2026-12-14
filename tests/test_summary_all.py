@@ -14,6 +14,10 @@ from control_plane.canonical_authority_fixture import (
 
 import loopx.summary_all as summary_all
 from loopx.control_plane.effect_runtime import MAX_REQUEST_BYTES
+from loopx.control_plane.goals.contract_health import (
+    contract_error_diagnostic,
+    contract_error_views,
+)
 from loopx.paths import global_registry_path
 
 
@@ -1107,3 +1111,169 @@ def test_global_summary_and_gates_compact_oversized_source_payloads(
     assert gates_payload["ok"] is True
     assert gates_payload["summary"]["open_gate_count"] == 1
     assert gates_payload["gates"][0]["question"] == "Approve synthetic migration?"
+
+
+def test_global_gates_preserves_healthy_gates_across_scoped_status_failure(
+    monkeypatch, tmp_path
+) -> None:
+    diagnostic = contract_error_diagnostic(
+        code="canonical_authority_required",
+        message="cold: canonical Todo contract unavailable",
+        goal_id="cold",
+    )
+    status_payload = {
+        "ok": False,
+        "global_registry": {"available": True, "ok": True, "global_goal_count": 2},
+        "contract": {"ok": False, **contract_error_views([diagnostic])},
+        "run_history": {
+            "goals": [
+                {"id": "ready", "registry_member": True},
+                {"id": "cold", "registry_member": True},
+            ]
+        },
+        "attention_queue": {
+            "items": [
+                {"goal_id": "loopx-contract", "waiting_on": "controller"},
+                {"goal_id": "cold", "waiting_on": "controller"},
+                {"goal_id": "ready", "waiting_on": "controller"},
+            ]
+        },
+    }
+    quota_calls: list[tuple[str, str | None]] = []
+
+    def fake_quota(_status, *, goal_id, agent_id):
+        quota_calls.append((goal_id, agent_id))
+        assert goal_id == "ready"
+        return controller_quota("ready")
+
+    monkeypatch.setattr(summary_all, "collect_status", lambda **_: status_payload)
+    monkeypatch.setattr(summary_all, "build_quota_should_run", fake_quota)
+
+    payload = build_global_gates(tmp_path)
+
+    assert payload["ok"] is True
+    assert quota_calls == [("ready", None)]
+    assert [gate["goal_id"] for gate in payload["gates"]] == ["ready"]
+    envelope = payload["projection_envelope"]
+    assert envelope["complete"] is False
+    assert envelope["alert"] is True
+    assert envelope["coverage"]["expected_count"] == 2
+    assert envelope["coverage"]["included_count"] == 1
+    assert envelope["coverage"]["omitted"] == [
+        {"reason": "status_unavailable", "count": 1, "refs": ["cold"]}
+    ]
+    quota_source = next(
+        row for row in envelope["sources"] if row["source_id"] == "goal_quota"
+    )
+    assert (quota_source["read_status"], quota_source["item_count"], quota_source["unreadable_count"]) == (
+        "read",
+        1,
+        1,
+    )
+    assert "🔴" in summary_all.render_global_gates_markdown(payload)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["global_contract", "unknown_goal", "registry", "all_goals_failed", "empty_eligible_queue"],
+)
+def test_global_gates_keeps_unverified_or_empty_scoped_failure_unavailable(
+    monkeypatch, tmp_path, failure
+) -> None:
+    diagnostics = [
+        contract_error_diagnostic(
+            code="canonical_authority_required",
+            message="Unavailable canonical source.",
+            goal_id="unknown" if failure == "unknown_goal" else "cold",
+        )
+    ]
+    if failure == "global_contract":
+        diagnostics.append(
+            contract_error_diagnostic(
+                code="registry_contract", message="Global contract failed."
+            )
+        )
+    elif failure == "all_goals_failed":
+        diagnostics.append(
+            contract_error_diagnostic(
+                code="canonical_authority_required",
+                message="Unavailable canonical source.",
+                goal_id="ready",
+            )
+        )
+    queue_items = (
+        [{"goal_id": "loopx-contract", "waiting_on": "controller"}]
+        if failure == "empty_eligible_queue"
+        else [
+            {"goal_id": "loopx-contract", "waiting_on": "controller"},
+            {"goal_id": "ready", "waiting_on": "controller"},
+        ]
+    )
+    status_payload = {
+        "ok": False,
+        "global_registry": {"available": True, "ok": failure != "registry", "global_goal_count": 2},
+        "contract": {"ok": False, **contract_error_views(diagnostics)},
+        "run_history": {
+            "goals": [
+                {"id": "ready", "registry_member": True},
+                {"id": "cold", "registry_member": True},
+            ]
+        },
+        "attention_queue": {"items": queue_items},
+    }
+    quota_calls: list[str] = []
+    monkeypatch.setattr(summary_all, "collect_status", lambda **_: status_payload)
+    monkeypatch.setattr(
+        summary_all,
+        "build_quota_should_run",
+        lambda _status, *, goal_id, agent_id: quota_calls.append(goal_id) or controller_quota(goal_id),
+    )
+
+    payload = build_global_gates(tmp_path)
+
+    assert payload["ok"] is False
+    assert payload["error"] == "Global status source unavailable."
+    assert "gates" not in payload
+    assert quota_calls == []
+
+
+def test_global_gates_scoped_failure_with_unmatched_agent_returns_empty_ok(
+    monkeypatch, tmp_path
+) -> None:
+    diagnostic = contract_error_diagnostic(
+        code="canonical_authority_required",
+        message="cold: canonical Todo contract unavailable",
+        goal_id="cold",
+    )
+    status_payload = {
+        "ok": False,
+        "global_registry": {"available": True, "ok": True, "global_goal_count": 2},
+        "contract": {"ok": False, **contract_error_views([diagnostic])},
+        "run_history": {
+            "goals": [
+                {"id": "ready", "registry_member": True},
+                {"id": "cold", "registry_member": True},
+            ]
+        },
+        "attention_queue": {"items": [{"goal_id": "ready", "waiting_on": "codex"}]},
+    }
+    monkeypatch.setattr(summary_all, "collect_status", lambda **_: status_payload)
+    monkeypatch.setattr(
+        summary_all,
+        "build_quota_should_run",
+        lambda _status, *, goal_id, agent_id: {
+            "ok": False,
+            "goal_id": goal_id,
+            "error_code": "QUOTA_AGENT_NOT_REGISTERED",
+            "state": "blocked_validation",
+        },
+    )
+
+    payload = build_global_gates(tmp_path, agent_id="other-agent")
+
+    assert payload["ok"] is True
+    assert payload["gates"] == []
+    assert payload["projection_envelope"]["complete"] is False
+    assert payload["projection_envelope"]["coverage"]["omitted"] == [
+        {"reason": "status_unavailable", "count": 1, "refs": ["cold"]}
+    ]

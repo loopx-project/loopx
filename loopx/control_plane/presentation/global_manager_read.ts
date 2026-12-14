@@ -108,7 +108,7 @@ function globalGate(item: JsonObject, quota: JsonObject, facts: GateSourceFacts)
     question: display([channel, "question"], [item, "operator_question"], [formal ?? {}, "text"], [formal ?? {}, "title"], [quota, "recommended_action"], [item, "recommended_action"]),
     next_safe_action: waitAction};
 }
-function envelope(input: JsonObject, projection: string, evaluated: number, unavailable: number, shown: number, available: number): JsonObject {
+function envelope(input: JsonObject, projection: string, evaluated: number, unavailable: number, shown: number, available: number, failedStatusGoals: string[] = []): JsonObject {
   const status = object(input.status), registry = object(status.global_registry), upstream = object(status.projection_envelope);
   const expected = truth(registry.available) ? Number(or(registry.global_goal_count, 0)) : null;
   const excluded = truth(registry.available) ? Number(or(registry.current_registry_excluded_goal_count, 0)) : 0;
@@ -116,14 +116,19 @@ function envelope(input: JsonObject, projection: string, evaluated: number, unav
   const global = rows(upstream.sources).find(row => row.source_id === "global_registry") ?? {};
   const source = (source_id: string, read_status: string, last_read_at: unknown, item_count: unknown = null, unreadable_count = 0): JsonObject =>
     ({source_id, read_status, last_read_at, required: true, source_updated_at: null, item_count, missing_count: 0, unreadable_count});
+  const omitted: JsonObject[] = [];
+  if (excluded) omitted.push({reason: "outside_current_registry", count: excluded, refs: refs.slice(0, 8)});
+  if (failedStatusGoals.length) {
+    omitted.push({reason: "status_unavailable", count: failedStatusGoals.length, refs: failedStatusGoals.slice(0, 8)});
+  }
   return sealProjectionEnvelope({schema_version: "loopx_projection_envelope_seal_request_v0", projection, observed_at: input.observed_at,
     sources: [source("global_registry", str(or(global.read_status, truth(registry.available) ? "read" : "not_read")),
-      or(global.last_read_at, truth(registry.available) ? input.quota_read_at : null) ?? null, expected),
+      or(global.last_read_at, truth(registry.available) ? or(input.quota_read_at, input.observed_at) : null) ?? null, expected),
     source("goal_quota", input.quota_read_at ? "read" : "not_read", input.quota_read_at, evaluated, unavailable),
     ...(Object.keys(upstream).length ? [] : [source("status", "not_read", null)])],
     coverage: {scope: "global", expected_count: expected,
-      included_count: expected !== null ? Math.max(0, expected - excluded) : Number(or(object(upstream.coverage).included_count, 0)),
-      omitted: excluded ? [{reason: "outside_current_registry", count: excluded, refs: refs.slice(0, 8)}] : [], shown_count: shown, available_count: available},
+      included_count: expected !== null ? Math.max(0, expected - excluded - failedStatusGoals.length) : Number(or(object(upstream.coverage).included_count, 0)),
+      omitted, shown_count: shown, available_count: available},
     upstream: Object.keys(upstream).length ? [upstream] : []});
 }
 const queueCount = (status: JsonObject): number => new Set(rows(object(status.attention_queue).items).map(row => field(row, "goal_id").trim()).filter(Boolean)).size;
@@ -135,18 +140,32 @@ function decodeGateSourceFacts(value: unknown): GateSourceFacts {
   return {eligible: facts.eligible, formal_gate: facts.formal_gate === null ? null
     : requireJsonObject(facts.formal_gate, "gate_source_facts.formal_gate")};
 }
-function decode(input: JsonObject): {status: JsonObject; samples: {item: JsonObject; quota: JsonObject; gate_source_facts: unknown}[]; limit: number} {
+function decodeFailedStatusGoals(value: unknown): string[] {
+  if (value === undefined) return [];
+  const raw = requireStringArray(value, "failed_status_goals");
+  const normalized: string[] = [], seen = new Set<string>();
+  for (const item of raw) {
+    const goal = item.trim();
+    if (!goal) throw new Error("failed_status_goals entries must be non-empty strings");
+    if (seen.has(goal)) throw new Error("failed_status_goals entries must be unique");
+    seen.add(goal);
+    normalized.push(goal);
+  }
+  return normalized;
+}
+function decode(input: JsonObject): {status: JsonObject; samples: {item: JsonObject; quota: JsonObject; gate_source_facts: unknown}[]; limit: number; failedStatusGoals: string[]} {
   if (input.schema_version !== "global_manager_read_request_v0") throw new Error("Unsupported global manager read schema");
   const status = requireJsonObject(input.status, "status"), limit = requireInteger(input.limit, "limit");
   requireNonEmptyString(input.observed_at, "observed_at");
   requireNonEmptyString(input.generated_at, "generated_at");
   requireJsonObject(input.boundary, "boundary");
+  const failedStatusGoals = decodeFailedStatusGoals(input.failed_status_goals);
   if (!Array.isArray(input.samples)) throw new Error("samples must be an array");
   const samples = input.samples.map(value => {
     const row = requireJsonObject(value, "sample");
     return {item: requireJsonObject(row.item, "item"), quota: requireJsonObject(row.quota, "quota"), gate_source_facts: row.gate_source_facts};
   });
-  return {status, limit, samples};
+  return {status, limit, samples, failedStatusGoals};
 }
 const action = (action_id: string, kind: string, preview: string): JsonObject =>
   ({action_id, kind, requires_user_approval: false, requires_maintainer_authority: false, preview});
@@ -220,13 +239,24 @@ export function projectGlobalSummary(input: JsonObject): JsonObject {
     omissions: [omission, "Status health findings are summarized without filesystem paths."], projection_envelope: sealed, boundary: input.boundary};
 }
 export function projectGlobalGates(input: JsonObject): JsonObject {
-  const {status, samples, limit} = decode(input);
+  const {status, samples, limit, failedStatusGoals} = decode(input);
+  if (status.ok === true && failedStatusGoals.length > 0) {
+    throw new Error("failed_status_goals cannot be set when status.ok is true");
+  }
   const gateSamples = samples.map(sample => ({...sample, facts: decodeGateSourceFacts(sample.gate_source_facts)}));
   const request = {schema_version: "global_manager_command_request_v0", command: GLOBAL_GATES_COMMAND, legacy_aliases: ["/loop-global-gates"],
     cli_command: "loopx global-gates", include: ["gates", "blocked_work", "next_questions"], privacy_mode: "public_safe_summary", dry_run: true};
-  if (status.ok !== true) return {ok: false, schema_version: SCHEMA_VERSION, request, generated_at: input.generated_at,
+  const availableQueueGoals = queueCount(status);
+  const scopedDegraded = status.ok !== true && failedStatusGoals.length > 0 && availableQueueGoals > 0;
+  if (status.ok !== true && !scopedDegraded) return {ok: false, schema_version: SCHEMA_VERSION, request, generated_at: input.generated_at,
     error: "Global status source unavailable.", omissions: ["Raw/private failure details and local paths were intentionally omitted."], boundary: input.boundary,
     projection_envelope: envelope(input, "global_gates", 0, 0, 0, 0)};
+  const failedGoalSet = new Set(failedStatusGoals);
+  for (const {item} of gateSamples) {
+    if (failedGoalSet.has(field(item, "goal_id").trim())) {
+      throw new Error("failed_status_goals cannot overlap sampled goals");
+    }
+  }
   const gates: JsonObject[] = [], lanes: JsonObject[] = [], seenGates = new Set<string>();
   const agent = input.agent_id == null ? null : requireNonEmptyString(input.agent_id, "agent_id");
   for (const {item, quota, facts} of gateSamples) {
@@ -243,8 +273,9 @@ export function projectGlobalGates(input: JsonObject): JsonObject {
     if (gates.length >= limit) break;
   }
   const evaluated = new Set(samples.map(({item}) => field(item, "goal_id").trim())).size;
-  const unavailable = new Set(samples.filter(({quota}) => quota.state === "quota_unavailable").map(({item}) => field(item, "goal_id").trim())).size;
-  const sealed = envelope(input, "global_gates", evaluated, unavailable, evaluated, queueCount(status));
+  const quotaUnavailable = new Set(samples.filter(({quota}) => quota.state === "quota_unavailable").map(({item}) => field(item, "goal_id").trim())).size;
+  const unavailable = quotaUnavailable + failedStatusGoals.length;
+  const sealed = envelope(input, "global_gates", evaluated, unavailable, evaluated, availableQueueGoals, failedStatusGoals);
   return {ok: true, schema_version: SCHEMA_VERSION, request, generated_at: input.generated_at,
     summary: {headline: `${gates.length} open user/controller ${gates.length === 1 ? "gate requires" : "gates require"} a decision.`,
       open_gate_count: gates.length, blocked_lane_count: lanes.length, source_surfaces: GLOBAL_GATES_SOURCE_SURFACES},

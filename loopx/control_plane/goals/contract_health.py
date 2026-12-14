@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Iterable, cast
 
 
@@ -130,3 +131,51 @@ def project_contract_health_for_goal(
         "ok": not error_views["errors"],
         "summary": summary,
     }
+
+
+def scoped_status_failure(
+    status_payload: Mapping[str, Any],
+) -> tuple[set[str], set[str]] | None:
+    """Return ``(registered_goals, failed_goals)`` only for typed per-goal status failures."""
+    raw_registry = status_payload.get("global_registry")
+    registry = raw_registry if isinstance(raw_registry, Mapping) else {}
+    raw_contract = status_payload.get("contract")
+    contract = raw_contract if isinstance(raw_contract, Mapping) else {}
+    diagnostics = contract.get("error_diagnostics")
+    if (
+        registry.get("available") is not True
+        or registry.get("ok") is not True
+        or contract.get("ok") is not False
+        or contract.get("global_errors")
+        or not isinstance(diagnostics, list)
+        or not diagnostics
+        or not all(
+            isinstance(row, dict)
+            and row.get("schema_version") == CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION
+            for row in diagnostics
+        )
+    ):
+        return None
+    views = contract_error_views(diagnostics)
+    if (
+        views["global_errors"]
+        or views["errors"] != contract.get("errors")
+        or len(views["error_diagnostics"]) != len(diagnostics)
+    ):
+        return None
+    failed_goals = set(views["goal_errors"])
+    raw_history = status_payload.get("run_history")
+    history = raw_history if isinstance(raw_history, Mapping) else {}
+    raw_goals = history.get("goals")
+    goal_rows = raw_goals if isinstance(raw_goals, list) else []
+    registered_goals = {
+        row["id"]
+        for row in goal_rows
+        if isinstance(row, Mapping)
+        and row.get("registry_member") is True
+        and isinstance(row.get("id"), str)
+        and row["id"]
+    }
+    if not failed_goals or not failed_goals <= registered_goals:
+        return None
+    return registered_goals, failed_goals

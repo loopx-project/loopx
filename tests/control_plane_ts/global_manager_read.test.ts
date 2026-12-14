@@ -153,3 +153,86 @@ test("a formal gate survives foreign Todo scope counts", () => {
     assert.deepEqual(gates[0].blocks, ["todo_current_work"]);
   }
 });
+
+test("global gates preserve healthy gates across scoped status failures with incomplete coverage", () => {
+  const gate = {todo_id: "todo_gate", task_class: "user_gate", text: "Approve release?",
+    _display: {text: "Approve release?"}};
+  const status: JsonObject = {
+    ok: false,
+    global_registry: {available: true, global_goal_count: 4,
+      current_registry_excluded_goal_count: 1, current_registry_excluded_goal_ids: ["outside-goal"]},
+    attention_queue: {items: [{goal_id: "healthy-gate"}, {goal_id: "healthy-unavailable"}]},
+    projection_envelope: {schema_version: "loopx_projection_envelope_v0", projection: "status",
+      observed_at: "2026-11-02T12:00:00+00:00", served_at: "2026-11-02T12:00:00+00:00",
+      age_seconds: 0, served_from_cache: false, fresh: true, complete: true, alert: false,
+      alert_reasons: [], alert_source_ids: [],
+      sources: [{source_id: "global_registry", required: true, read_status: "read",
+        last_read_at: "2026-11-02T12:00:00+00:00", source_updated_at: null, window_seconds: 300,
+        staleness_seconds: 0, status: "fresh", item_count: 4, missing_count: 0, unreadable_count: 0,
+        alert: false, alert_reasons: []}],
+      coverage: {scope: "global", expected_count: 4, included_count: 3, omitted: [],
+        shown_count: 2, available_count: 2, truncated: false, complete: true}, upstream: []},
+  };
+  const payload = projectGlobalGates({
+    ...request(),
+    status,
+    failed_status_goals: ["stopped-unmigrated"],
+    samples: [
+      {item: {goal_id: "healthy-gate", waiting_on: "user"},
+        quota: {ok: true, goal_id: "healthy-gate", state: "operator_gate", gate_id: "todo_gate",
+          user_todo_summary: {open_count: 1, first_open_items: [gate], gate_open_items: [gate]}},
+        gate_source_facts: {formal_gate: gate, eligible: true}},
+      {item: {goal_id: "healthy-unavailable"},
+        quota: {ok: false, goal_id: "healthy-unavailable", state: "quota_unavailable"},
+        gate_source_facts: {formal_gate: null, eligible: false}},
+    ],
+  });
+  assert.equal(payload.ok, true);
+  assert.deepEqual((payload.gates as JsonObject[]).map(row => row.goal_id), ["healthy-gate"]);
+  const envelope = payload.projection_envelope as JsonObject;
+  assert.equal(envelope.complete, false);
+  assert.equal(envelope.alert, true);
+  const coverage = envelope.coverage as JsonObject;
+  assert.equal(coverage.expected_count, 4);
+  assert.equal(coverage.included_count, 2);
+  assert.deepEqual(coverage.omitted, [
+    {reason: "outside_current_registry", count: 1, refs: ["outside-goal"]},
+    {reason: "status_unavailable", count: 1, refs: ["stopped-unmigrated"]},
+  ]);
+  const quotaSource = (envelope.sources as JsonObject[]).find(row => row.source_id === "goal_quota")!;
+  assert.equal(quotaSource.item_count, 2);
+  assert.equal(quotaSource.unreadable_count, 2);
+});
+
+test("global gates stay fail-closed when scoped failure has no eligible queue goals or malformed inputs", () => {
+  const unavailable = projectGlobalGates({
+    ...request(),
+    status: {ok: false, global_registry: {available: true, global_goal_count: 1}, attention_queue: {items: []}},
+    failed_status_goals: ["stopped-unmigrated"],
+    quota_read_at: null,
+    samples: [],
+  });
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.error, "Global status source unavailable.");
+
+  const filteredEmpty = projectGlobalGates({
+    ...request(),
+    status: {ok: false, attention_queue: {items: [{goal_id: "healthy-goal"}]}},
+    failed_status_goals: ["stopped-unmigrated"],
+    agent_id: "other-agent",
+    samples: [],
+  });
+  assert.equal(filteredEmpty.ok, true);
+  assert.deepEqual(filteredEmpty.gates, []);
+
+  for (const bad of [
+    {status: {ok: true}, failed_status_goals: ["stopped"]},
+    {status: {ok: false}, failed_status_goals: [""]},
+    {status: {ok: false}, failed_status_goals: ["dup", "dup"]},
+    {status: {ok: false, attention_queue: {items: [{goal_id: "overlap"}]}},
+      failed_status_goals: ["overlap"],
+      samples: [{item: {goal_id: "overlap"}, quota: {ok: true}, gate_source_facts: {formal_gate: null, eligible: false}}]},
+  ]) {
+    assert.throws(() => projectGlobalGates({...request(), ...bad}));
+  }
+});
