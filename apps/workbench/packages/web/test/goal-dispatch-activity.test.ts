@@ -115,16 +115,35 @@ test('ignore prose, lookalike tools, unpaired results, and invalid destinations'
   }
 });
 
+test('an open host Turn does not establish which request an agent is working on', () => {
+  const a = delegation({ requestId: 'a' });
+  const b = delegation({ requestId: 'b', readStatus: 'supplied' });
+  for (const delegations of [[a], [a, b], [b, a]]) {
+    const result = derive({ goalId, delegations, goal: goal(turn('turn_open')) });
+    const requests = result.entries.filter(e => e.source === 'core_delegation');
+    assert.equal(requests.length, delegations.length);
+    for (const row of requests) {
+      assert.equal(row.state, row.requestId === 'a' ? 'delivered' : 'read');
+      assert.equal(row.hostSurface, null);
+      assert.equal(row.updatedAt, null);
+      assert.equal(row.live, false);
+      assert.equal(row.target.kind, 'steward');
+    }
+    const running = result.entries.filter(e => e.live);
+    assert.deepEqual(running.map(e => [e.source, e.hostSurface, e.requestId]), [['core_turn', 'acp', null]]);
+  }
+});
+
 test('deduplicate only represented work, keeping the native call distinct and using exact thread targets', () => {
   const local = { id: 'local', agent: 'worker', status: 'running' } as Thread;
   const task = { agent: 'worker', threadId: 'local', status: 'running' } as StewardTaskRecord;
   const params = { goalId, goal: goal(turn('turn_open')), threadEvents: [start], localThreads: [local] };
   const result = derive({ ...params, delegations: [delegation({ decision: 'adopt' })] });
-  assert.equal(result.entries.length, 2);
-  assert.equal(result.entries.find(e => e.source === 'core_delegation')?.hostSurface, 'acp');
+  assert.equal(result.entries.length, 3);
+  assert.equal(result.entries.find(e => e.source === 'core_delegation')?.hostSurface, null);
   assert.equal(filterDockDispatchedEntries(result, [task]).entries.length, 2);
   for (const th of [local, { ...local, status: 'idle' as const, waiting: true }]) {
-    assert.deepEqual(filterSidebarDispatchedEntries(result, [th]).map(e => e.source), ['host_subagent']);
+    assert.deepEqual(filterSidebarDispatchedEntries(result, [th]).map(e => e.source).sort(), ['core_delegation', 'host_subagent']);
   }
   const plain = derive(params);
   assert.equal(filterDockDispatchedEntries(plain, [{ ...task, threadId: 'other' }]).activeCount, 2);
@@ -143,4 +162,21 @@ test('the same agent on distinct Core hosts is never collapsed onto one local ta
   const end = ev(2, 'tool.end', { id: 'worker', status: 'completed', output: { conversationId: 'session-1' } });
   assert.equal(extract([start, end], goalId, [collision])[0].target.kind, 'none');
   assert.equal(extract([start, { ...end, threadId: 'other' }], goalId)[0].state, 'running');
+});
+
+test('one attached native role can be live while its local shell is idle; preserve distinct hosts and handoffs', () => {
+  const source = { id: 'review', status: 'idle', agent: 'adapter',
+    loopx: { goalId, nativeHistory: true, source: 'acp', attachedAgentId: 'reviewer' } } as Thread;
+  const live = turn('turn_open', 'reviewer');
+  const project = (threads: Thread[], ...turns: HostTurnThread[]) => {
+    const summary = derive({ goalId, localThreads: threads, goal: goal(...turns) });
+    return filterSidebarDispatchedEntries(summary, threads);
+  };
+  assert.deepEqual(project([source], live), []);
+  assert.equal(project([source], { ...live, host: 'other' }).length, 1);
+  assert.equal(project([source], live, { ...live, host: 'other' }).length, 2);
+  assert.equal(project([source, { ...source, id: 'other' }], live).length, 1);
+  assert.equal(project([{ ...source, loopx: { ...source.loopx!, attachedAgentId: null } }], live).length, 1);
+  const transferred = { ...source, loopx: { ...source.loopx, handoff: { phase: 'completed' } } } as Thread;
+  assert.equal(project([transferred], live).length, 1);
 });

@@ -1,4 +1,4 @@
-"""Bind a Chat stop request to the specific OAR prompt it was issued for."""
+"""Check Chat session reuse and bind cancellation to a specific OAR prompt."""
 
 from __future__ import annotations
 
@@ -18,6 +18,26 @@ from ..hosts.oar_client import (
     _call_abort_with_fence,
     abort_streaming_oar_turn,
 )
+
+
+def oar_session_is_live(
+    client: OarSessionClient, session_key: str, *,
+    expected_model: str | None = None, expected_effort: str | None = None,
+) -> bool:
+    """Check a bound handle and its idle settings in a single status read."""
+    try:
+        telemetry = client.session_telemetry(session_key, status_only=True, timeout=5.0)
+    except (OarHostError, OSError):
+        return False
+    status = _bound_live_status(telemetry, session_key)
+    if status is None:
+        return False
+    # An active provider still owns its work. Only idle handles can be
+    # replaced through normal resume to recover a changed selection.
+    return status["kind"] == "running" or (
+        (expected_model is None or telemetry.get("model") == expected_model)
+        and (expected_effort is None or telemetry.get("effort") == expected_effort)
+    )
 
 
 def _accepts_kwarg(fn: object, name: str) -> bool:

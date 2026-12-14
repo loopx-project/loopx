@@ -23,6 +23,11 @@ let receiver: { earlyPause: boolean; opens: number; enables: number; enabled: bo
 const sessionId = '5'.repeat(32);
 let server: Server;
 let core: URL;
+const agy = { agent_id: 'agy-cli', adapter_kind: 'oar_runtime', source: 'builtin_oar', trust_scope: 'unrestricted_native',
+  managed_session_supported: true, managed_unrestricted_available: true, available: false, tool_calls: true,
+  unavailable_reason: 'oar_read_only_unavailable' };
+let endpoint = agy;
+let mode = 'confirmed';
 
 before(async () => {
   server = createServer(async (req, res) => {
@@ -31,18 +36,56 @@ before(async () => {
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
     const send = (status: number, value: unknown) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
     const url = req.url ?? '';
-    if (url === '/api/chat/capabilities') return send(200, { ok: true, adapters: [
+    if (url === '/api/chat/capabilities') return send(200, { ok: true, adapters: [endpoint,
       { agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only' }] });
     if (url.startsWith('/api/chat/sessions')) {
       const goal_id = [...proposals.values()].at(-1).normalized_parameters.goal_id;
+      if ([...proposals.values()].at(-1).normalized_parameters.agent_id === 'agy-cli') {
+        const member = [...proposals.values()].at(-1).normalized_parameters.managed_agent_id ?? 'agy-cli';
+        const address = { session_id: sessionId, managed_agent_id: member, goal_id, goal_instance_id: 'v1' };
+        const session = { ...address, updated_at: 'initial', channel_id: 'agent.' + member, agent_id: 'agy-cli',
+          executor_endpoint_id: mode === 'replacement' ? 'codex' : 'agy-cli', session_mode: 'managed_runtime',
+          agent_model_id: 'gemini', agent_reasoning_effort: null, continue_goal: receiver.enabled, status: 'ready', active_turn_id: null };
+        const ok = { ...address, ok: true };
+        if (url.startsWith('/api/chat/sessions?') && mode === 'offline') return send(503, { ok: false });
+        if (url.startsWith('/api/chat/sessions?')) return send(200, { ...ok, schema_version: 'loopx_chat_session_list_v1',
+          sessions: url.includes('session_id=') ? [{ ...session,
+            ...(mode === 'model-drift' && { agent_model_id: 'replacement' }),
+            ...(mode === 'member-drift' && { managed_agent_id: 'another' }),
+            ...(receiver.enabled && mode === 'late-pause' && { continue_goal: undefined, updated_at: 'paused' }),
+            ...(receiver.enabled && mode === 'late-failure' && { status: 'resume_failed' }),
+            ...(receiver.enabled && mode === 'late-busy' && { status: 'busy', updated_at: 'working' }),
+            managed_permission: {
+            required_mode: 'unrestricted_explicit', adapter_mode: mode === 'unverified' ? null : 'unrestricted_explicit' } }] : [] });
+        if (url === '/api/chat/sessions') {
+          receiver.opens++;
+          assert.deepEqual(body, { mode: 'new', goal_id, agent_id: 'agy-cli', managed_agent_id: member,
+            if_no_managed_session: { goal_instance_id: 'v1', subscription_slot: null }, agent_model_id: 'gemini' });
+          return send(200, { ...ok, resumed: false, schema_version: 'loopx_chat_session_v1', session,
+            agent_id: 'agy-cli', agent_model_id: 'gemini' });
+        }
+        if (url.startsWith(`/api/chat/sessions/${sessionId}?`)) return send(200,
+          { ...ok, schema_version: 'loopx_chat_store_v1', messages: [], session });
+        if (!body) return send(200, { ...ok, available: true, continue_goal: receiver.enabled, can_prepare_continuation: true });
+        if (body.prepare_continuation) return send(200,
+          { ...ok, can_guard_launch: mode !== 'legacy', continuation: { state: 'eligible' } });
+        assert.deepEqual(body, { agent_id: member, continue_goal: true, if_session_updated_at: 'initial' });
+        receiver.enables++;
+        receiver.enabled = true;
+        return send(200, { ...ok, continue_goal: true });
+      }
       const address = { session_id: sessionId, managed_agent_id: 'codex' };
       const ok = { ok: true, ...address };
       if (url.startsWith('/api/chat/sessions?')) return send(200, { ...ok, goal_id, goal_instance_id: 'v1',
         schema_version: 'loopx_chat_session_list_v1', sessions: [] });
       if (url === '/api/chat/sessions') {
         receiver.opens++;
-        assert.deepEqual(body, { mode: 'new', goal_id, agent_id: 'codex', managed_agent_id: 'codex', agent_model_id: 'large', agent_reasoning_effort: 'high' });
-        return send(200, { ...ok, resumed: false, session: { ...address, updated_at: 'created' } });
+        assert.deepEqual(body, { mode: 'new', goal_id, agent_id: 'codex', managed_agent_id: 'codex',
+          if_no_managed_session: { goal_instance_id: 'v1', subscription_slot: null }, agent_model_id: 'large', agent_reasoning_effort: 'high' });
+        return send(200, { ...ok, resumed: false, schema_version: 'loopx_chat_session_v1', goal_id, agent_id: 'codex',
+          agent_model_id: 'large', session: { ...address, updated_at: 'created', goal_id, goal_instance_id: 'v1',
+            channel_id: 'agent.codex', agent_id: 'codex', executor_endpoint_id: 'codex', session_mode: 'managed_runtime',
+            agent_model_id: 'large', agent_reasoning_effort: 'high', status: 'ready', active_turn_id: null } });
       }
       if (url.startsWith(`/api/chat/sessions/${sessionId}?`)) return send(200, {
         ...ok, schema_version: 'loopx_chat_store_v1', messages: [], session: { ...address, goal_id, status: 'ready',
@@ -93,9 +136,10 @@ before(async () => {
     const m = /^\/api\/actions\/([^/]+)(\/apply)?$/.exec(url);
     if (m && proposals.has(m[1]!)) {
       const p = proposals.get(m[1]!);
+      const member = p.normalized_parameters.managed_agent_id ?? p.normalized_parameters.agent_id;
       if (m[2]) { applies++; Object.assign(p, { status: 'applied', receipt: { outcome: 'goal_created', resource_ids: {
-        goal_id: p.normalized_parameters.goal_id, creation_operation_id: p.proposal_id, managed_agent_id: p.normalized_parameters.agent_id,
-        goal_instance_id: 'v1', channel_id: 'agent.' + p.normalized_parameters.agent_id, todo_ids: ['initial'] } } }); }
+        goal_id: p.normalized_parameters.goal_id, creation_operation_id: p.proposal_id, agent_id: p.normalized_parameters.agent_id, managed_agent_id: member,
+        goal_instance_id: 'v1', channel_id: 'agent.' + member, todo_ids: ['initial'] } } }); }
       return send(200, { proposal: p });
     }
     send(404, { error: 'unknown path' });
@@ -110,6 +154,7 @@ type Manager = { threads: { id: string; cwd: string; permissionMode?: string }[]
 function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Manager & { api: unknown } {
   const m: Manager = { threads: [], turns: [], events: new Map(), fail };
   const api = {
+    validateThreadModel: async () => {},
     // Slow enough that two confirmations of one proposal overlap here.
     createThread: async (o: { cwd: string; permissionMode?: string }) => { await new Promise((r) => setTimeout(r, 20)); const t = { id: `t${m.threads.length + 1}`, cwd: o.cwd, permissionMode: o.permissionMode }; m.threads.push(t); return t; },
     startTurn: async (id: string) => {
@@ -140,6 +185,8 @@ function harness(fail: Manager['fail'] = 'none', opts: { dataDir?: string; manag
   const service = new LoopxService({
     dataDir, core,
     adapters: new Map([['codex', { id: 'codex', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
+      ['agy', { id: 'agy', capabilities: { permissionModes: [] } }],
+      ['agy-other', { id: 'agy', capabilities: { permissionModes: [] } }],
       ['codex-custom', { id: 'codex', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
       ['claude', { id: 'claude', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }]]) as never,
     dirs: { all: () => [root] } as never,
@@ -622,6 +669,8 @@ test('the reviewed Core launcher opens one receiver and never runs a competing l
     const [opened, replay] = await Promise.all([service.apply(input), service.apply(input)]);
     assert.equal(threads.length, 1);
     assert.equal(opened.threadId, replay.threadId);
+    await rejects(service.apply({ ...input, agent: 'agy' }), 409);
+    await rejects(service.apply({ ...input, permission: 'full_access' }), 409);
     const noWake = receiver.earlyPause || receiver.wrongInstance;
     assert.equal(receiver.enabled, !noWake);
     assert.equal(service.binding(opened.threadId)?.managedLaunch?.sessionId, receiver.wrongInstance ? undefined : sessionId);
@@ -648,4 +697,138 @@ test('Core launch cannot replace a different account, permission, or longer init
   for (const change of [{ agent: 'codex-custom' }, { permission: 'read_only' }, { permission: 'full_access' }, { objective: 'a'.repeat(1001) }]) {
     await rejects(service.preview({ ...launch, cwd: granted, permission: 'workspace_auto', executionOwner: 'core_turn', ...change }), 400);
   }
+});
+
+test('reject an unavailable model before creating a managed Goal, including a change since preview', async () => {
+  const manager = fakeManager();
+  let offered = 'current';
+  let refreshes = 0;
+  Object.assign(manager.api as object, {
+    validateThreadModel: async (agent: string, selection: { model?: string; effort?: string }, refresh = false) => {
+      if (refresh) refreshes++;
+      assert.equal(agent, 'agy');
+      if (selection.model !== offered || selection.effort !== 'high') throw new HttpError(400, 'unavailable choice');
+    },
+  });
+  const { service, threads } = harness('none', { manager });
+  const input = { agent: 'agy', cwd: granted, permission: 'workspace_auto', objective: 'Inspect cart',
+    executionOwner: 'core_turn', unrestrictedExecutor: 'agy-cli', model: offered, effort: 'high' };
+  const before = applies;
+  const prior = proposals.size;
+  await rejects(service.preview({ ...input, model: 'stale' }, undefined, true), 400);
+  await rejects(service.preview({ ...input, effort: 'low' }, undefined, true), 400);
+  assert.equal(proposals.size, prior);
+  const { proposalId } = await service.preview(input, undefined, true);
+  assert.equal(refreshes, 0);
+  offered = 'another';
+  await rejects(service.apply({ ...input, proposalId }, true), 400);
+  assert.equal(applies, before);
+  assert.equal(threads.length, 0);
+  assert.equal(refreshes, 1);
+});
+
+test('only the owner can confirm a reviewed initial managed executor, without a local fallback', async () => {
+  const { service, turns, threads } = harness();
+  const request = { agent: 'agy', cwd: granted, permission: 'workspace_auto', objective: 'Inspect cart',
+    executionOwner: 'core_turn', unrestrictedExecutor: 'agy-cli', model: 'gemini' };
+  assert.equal(service.capabilities(true).find(a => a.agent === 'agy')?.reviewedLaunch?.executorId, 'agy-cli');
+  assert.ok(!service.capabilities(true).find(a => a.agent === 'agy')?.managedLaunch);
+  assert.ok(!service.capabilities(false).some(a => a.reviewedLaunch));
+  await rejects(service.preview(request), 403);
+  for (const patch of [{ unrestrictedExecutor: undefined }, { agent: 'agy-other' }, { permission: 'read_only' },
+    { unrestrictedExecutor: 'codex' }, { executionOwner: undefined }]) {
+    await rejects(service.preview({ ...request, ...patch }, undefined, true), 400);
+  }
+  const before = applies;
+  const preview = await service.preview(request, undefined, true);
+  const confirm = { ...request, proposalId: preview.proposalId };
+  await rejects(service.apply(confirm), 403);
+  for (const patch of [{ model: 'other' }, { effort: 'high' }, { unrestrictedExecutor: undefined }]) {
+    await rejects(service.apply({ ...confirm, ...patch }, true), 409);
+  }
+  try {
+    for (const patch of [{ managed_session_supported: false }, { source: 'registered' }, { tool_calls: false },
+      { unavailable_reason: 'login_required' }, { managed_unrestricted_available: false }]) {
+      endpoint = { ...agy, ...patch };
+      await rejects(service.apply(confirm, true), 409);
+    }
+  } finally { endpoint = agy; }
+  assert.equal(applies, before);
+  assert.equal(threads.length, 0);
+  for (mode of ['confirmed', 'replacement', 'unverified', 'legacy', 'late-pause', 'late-failure', 'late-busy']) {
+    receiver = { earlyPause: false, opens: 0, enables: 0, enabled: false, lost: false, wrongInstance: false };
+    const { proposalId } = await service.preview(request, undefined, true);
+    const input = { ...request, proposalId };
+    const [first, replay] = await Promise.all([service.apply(input, true), service.apply(input, true)]);
+    assert.equal(first.threadId, replay.threadId);
+    await rejects(service.apply({ ...input, unrestrictedExecutor: undefined }, true), 409);
+    await rejects(service.apply({ ...input, unrestrictedExecutor: undefined }), 403);
+    assert.equal(service.binding(first.threadId)?.managedAgentId, 'agy-cli');
+    assert.equal(receiver.opens, 1);
+    const confirmed = mode === 'confirmed' || mode === 'late-busy';
+    assert.equal(receiver.enables, mode === 'confirmed' || mode.startsWith('late-') ? 1 : 0);
+    for (const receipt of [first, replay]) {
+      assert.equal('delivery' in receipt && receipt.delivery === 'uncertain', !confirmed, mode);
+    }
+    assert.equal(!!service.binding(first.threadId)?.managedLaunch?.confirmed, confirmed);
+  }
+  assert.deepEqual(turns, []);
+});
+
+test('a named member stays bound to the reviewed executor across confirmation and restart', async () => {
+  const { service, manager, dataDir, turns } = harness();
+  mode = 'confirmed';
+  receiver = { earlyPause: false, opens: 0, enables: 0, enabled: false, lost: false, wrongInstance: false };
+  const request = { agent: 'agy', cwd: granted, permission: 'workspace_auto', objective: 'Inspect cart',
+    managedAgentId: 'cart-reviewer', executionOwner: 'core_turn', unrestrictedExecutor: 'agy-cli', model: 'gemini' };
+  await rejects(service.preview({ ...request, executionOwner: undefined, unrestrictedExecutor: undefined }, 'en', true), 400);
+  const { proposalId, managedAgentId } = await service.preview(request, 'en', true);
+  assert.equal(managedAgentId, 'cart-reviewer');
+  const input = { ...request, proposalId };
+  const params = proposals.get(proposalId).normalized_parameters;
+  assert.equal(params.agent_id, 'agy-cli');
+  assert.equal(params.managed_agent_id, 'cart-reviewer');
+  const before = applies;
+  await rejects(service.apply({ ...input, managedAgentId: undefined }, true), 409);
+  await rejects(service.apply({ ...input, managedAgentId: 'other' }, true), 409);
+  params.managed_agent_id = 'other';
+  await rejects(service.apply(input, true), 409);
+  assert.equal(applies, before);
+  params.managed_agent_id = 'cart-reviewer';
+  const opened = await service.apply(input, true);
+  const binding = service.binding(opened.threadId);
+  assert.equal(binding?.managedAgentId, 'cart-reviewer');
+  assert.equal(binding?.goalAgentId, 'agy-cli');
+  assert.equal(binding?.managedLaunch?.confirmed, true);
+  const restart = harness('none', { manager, dataDir });
+  await rejects(restart.service.apply({ ...input, managedAgentId: 'other' }, true), 409);
+  assert.equal((await restart.service.apply(input, true)).threadId, opened.threadId);
+  assert.equal(receiver.opens, 1);
+  assert.equal(receiver.enables, 1);
+  assert.deepEqual(turns, []);
+});
+
+test('replaying an unrestricted launch checks the current receiver without waking it', async () => {
+  const { service, manager, dataDir, turns } = harness();
+  mode = 'confirmed';
+  receiver = { earlyPause: false, opens: 0, enables: 0, enabled: false, lost: false, wrongInstance: false };
+  const request = { agent: 'agy', cwd: granted, permission: 'workspace_auto', objective: 'Inspect cart',
+    managedAgentId: 'cart-reviewer', executionOwner: 'core_turn', unrestrictedExecutor: 'agy-cli', model: 'gemini' };
+  const { proposalId } = await service.preview(request, 'en', true);
+  const input = { ...request, proposalId };
+  const opened = await service.apply(input, true);
+  const restart = harness('none', { manager, dataDir }).service;
+  const before = applies;
+  for (mode of ['paused', 'unverified', 'replacement', 'member-drift', 'model-drift', 'late-failure', 'offline', 'late-busy', 'confirmed']) {
+    receiver.enabled = mode !== 'paused';
+    const replay = await restart.apply(input, true);
+    assert.equal(replay.threadId, opened.threadId);
+    assert.equal(replay.reused, true);
+    assert.equal('delivery' in replay && replay.delivery === 'uncertain', !['late-busy', 'confirmed'].includes(mode), mode);
+    assert.equal(receiver.enabled, mode !== 'paused');
+  }
+  assert.equal(applies, before);
+  assert.equal(receiver.opens, 1);
+  assert.equal(receiver.enables, 1);
+  assert.deepEqual(turns, []);
 });

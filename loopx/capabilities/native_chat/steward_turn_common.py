@@ -93,6 +93,9 @@ class AcceptedTurnProtocol(Protocol):
     @property
     def created(self) -> bool: ...
 
+    @property
+    def dispatch_required(self) -> bool: ...
+
 
 class MonitorRestartCarrier(TypedDict, total=False):
     """Typed carrier returned by monitor_restart_carrier while preserving dict keys."""
@@ -116,6 +119,7 @@ class StewardStoreProtocol(Protocol):
         expected_statuses: set[str] | None = None,
         expected_upstream_thread_id: str | None = None,
         metadata_review: bool = False,
+        expected_updated_at: str | None = None,
         quota_recovery: bool = False,
         preparation_recovery_attempt: int | None = None,
         answer_review_admission: bool = False,
@@ -142,6 +146,8 @@ class StewardStoreProtocol(Protocol):
         origin: str = "web",
         loopx_execution: bool = False,
         loopx_request: dict[str, object] | None = None,
+        automatic_continuation: bool | None = None,
+        expected_updated_at: str | None = None,
     ) -> AcceptedTurnProtocol: ...
 
     def append_event(

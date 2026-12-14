@@ -111,7 +111,10 @@ def test_register_goal_agent_single_project_registry_and_collision(tmp_path: Pat
         close()
 
 
-def test_register_goal_agent_routes_global_registry_to_source_and_syncs(tmp_path: Path) -> None:
+@pytest.mark.parametrize("separate_chat_store", [False, True])
+def test_register_goal_agent_routes_global_registry_to_source_and_syncs(
+    tmp_path: Path, separate_chat_store: bool,
+) -> None:
     repo = tmp_path / "repo"
     runtime_root = tmp_path / "runtime"
     source_reg = _write_project_registry(repo, "shared-goal", ["owner-a"])
@@ -125,7 +128,13 @@ def test_register_goal_agent_routes_global_registry_to_source_and_syncs(tmp_path
     global_reg = runtime_root / "registry.global.json"
     assert global_reg.exists()
 
-    post, close = _start_server(global_reg, runtime_root)
+    chat_root = tmp_path / "chat" if separate_chat_store else runtime_root
+    if separate_chat_store:
+        chat_root.mkdir()
+        sibling = chat_root / global_reg.name
+        sibling.write_bytes(global_reg.read_bytes())
+        prior = sibling.read_bytes()
+    post, close = _start_server(global_reg, chat_root)
     try:
         status, payload = post({"goal_id": "shared-goal", "agent_id": "pi-worker"})
         assert status == 201, payload
@@ -136,6 +145,8 @@ def test_register_goal_agent_routes_global_registry_to_source_and_syncs(tmp_path
         global_goal = registry_goals(load_registry(global_reg))[0]
         assert source_goal["coordination"]["registered_agents"] == ["owner-a", "pi-worker"]
         assert global_goal["coordination"]["registered_agents"] == ["owner-a", "pi-worker"]
+        if separate_chat_store:
+            assert sibling.read_bytes() == prior
     finally:
         close()
 
@@ -285,3 +296,72 @@ def test_registration_requires_live_source_activation(
             assert registry.read_bytes() == view
     finally:
         close()
+
+
+def test_exact_managed_open_projects_one_verified_history_and_rechecks_registration(tmp_path, monkeypatch):
+    from loopx.chat_runtime import ChatRuntimeController
+
+    registry = tmp_path / "registry.json"
+    goal = {"id": "book", "repo": str(tmp_path.resolve()), "status": "active",
+            "goal_instance_id": "edition", "coordination": {"registered_agents": ["editor", "peer"]}}
+    registry.write_text(json.dumps({"goals": [goal]}))
+    store = ChatSessionStore(tmp_path)
+    sid = "received"
+    store.create_session(session_id=sid, goal_id="book", goal_instance_id="edition", agent_id="codex",
+                         adapter_kind="codex_app_server", managed_agent_id="editor", channel_id="agent.editor",
+                         upstream_thread_id="example", managed_workspace_path=goal["repo"])
+    for i in range(43):
+        store.append_message(sid, role="agent", text=f"Chapter {i}")
+    base = "/api/chat/sessions?goal_id=book&managed_agent_id=editor"
+    target = base + "&session_id=" + sid
+    controller = ChatRuntimeController(store=store, codex_bin="codex")
+    with chat_server.ChatHTTPServer(("127.0.0.1", 0), chat_server.ChatRequestHandler) as server:
+        server.verbose = False
+        server.chat_store, server.registry_path, server.runtime_controller = store, registry, controller
+        server.runtime_root_override, server.selected_goal_id = tmp_path, "book"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def read(path, instance='"edition"'):
+            conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+            try:
+                headers = {} if instance is None else {"X-LoopX-Managed-History": instance}
+                conn.request("GET", path, headers=headers)
+                res = conn.getresponse()
+                return res.status, json.loads(res.read())
+            finally:
+                conn.close()
+
+        try:
+            status, plain = read("/api/chat/sessions/" + sid, None)
+            assert status == 200 and len(plain["messages"]) == 43
+            assert "history" not in read(base)[1]
+            monkeypatch.setattr(store, "list_sessions", lambda **_: pytest.fail("enumerated siblings"))
+            status, directory = read(target, None)
+            assert status == 200 and "history" not in directory
+            status, combined = read(target)
+            assert status == 200 and combined.pop("history") == plain and combined == directory
+            original = store.session_snapshot
+            projections = []
+
+            def revoke(*args, **kwargs):
+                projections.append(args[0])
+                result = original(*args, **kwargs)
+                goal["coordination"]["registered_agents"] = ["peer"]
+                registry.write_text(json.dumps({"goals": [goal]}))
+                return result
+
+            monkeypatch.setattr(store, "session_snapshot", revoke)
+            for path, instance in ((target, '"old"'), (target, 'null'), (target.replace("editor", "peer"), '"edition"'),
+                                   (target.replace(sid, "missing"), '"edition"'), (target + "&session_id=other", '"edition"')):
+                status, denied = read(path, instance)
+                assert status in (400, 409) and "Chapter" not in json.dumps(denied)
+            assert projections == []
+            for _ in range(2):
+                status, denied = read(target)
+                assert status == 409 and "Chapter" not in json.dumps(denied)
+            assert projections == [sid]
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            controller.close()

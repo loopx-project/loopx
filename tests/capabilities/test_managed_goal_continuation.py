@@ -914,7 +914,7 @@ def test_adopt_claim_lease_transfer_blocks_second_live_turn_and_preserves_first_
 
         # CLI Turn 1 still executes its real `refresh-state` writeback cleanly using its original proof.
         rc, wb = run_cli(
-            "refresh-state", "--goal-id", "g1", "--agent-id", "worker",
+            "refresh-state", "--delivery-workspace-path", str(proj), "--goal-id", "g1", "--agent-id", "worker",
             "--turn-instance-id", "cli-turn-1",
             "--todo-id", todo3,
             "--task-lease-expected-version", str(lease3["version"]),
@@ -984,7 +984,7 @@ def test_adopt_claim_lease_transfer_blocks_second_live_turn_and_preserves_first_
         assert insp4_after["lease"]["idempotency_key"] == orig_key4
         assert insp4_after["lease"]["version"] == 1 and insp4_after["lease"]["lease_epoch"] == 1
         rc, wb4 = run_cli(
-            "refresh-state", "--goal-id", "g1", "--agent-id", "worker-race",
+            "refresh-state", "--delivery-workspace-path", str(proj), "--goal-id", "g1", "--agent-id", "worker-race",
             "--turn-instance-id", "cli-interleaved-1",
             "--todo-id", todo4,
             "--task-lease-expected-version", str(lease4["version"]),

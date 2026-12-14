@@ -265,6 +265,7 @@ export interface GoalDraft {
   completion: string;
   boundary: string;
   goalAgentId: string;
+  managedAgentId?: string;
   workspaceRef: string;
   /** Verified absolute directory inside LOOPX_WORKBENCH_WORKDIRS, passed when the Core has not pre-granted it via --scan-path. */
   workspacePath?: string;
@@ -368,6 +369,7 @@ export function goalCreateRequest(d: GoalDraft) {
       ...(boundary ? { execution_boundary: boundary } : {}),
       initial_todos: [initialTodo],
       agent_id: d.goalAgentId,
+      ...(d.managedAgentId && { managed_agent_id: d.managedAgentId }),
       permission: d.permission,
       workspace_ref: d.workspaceRef,
       ...(d.workspacePath ? { workspace_path: d.workspacePath } : {}),

@@ -121,7 +121,13 @@ def test_jev_uses_the_installed_review_api_or_fails(monkeypatch: pytest.MonkeyPa
     from loopx.extensions import progress_review
 
     adapter = PACKAGES_ROOT / "loopx-jev" / "src" / "loopx_jev" / "_review.py"
-    operations = runpy.run_path(str(adapter))
+    # Once Core has provided its public API, JEV must not reach back into
+    # private modules even when those imports would return identical objects.
+    public = {"loopx.entrypoint", "loopx.file_lock", progress_review.__name__}
+    with monkeypatch.context() as isolated:
+        for module in set(_pins()["imports"]["loopx-jev"]) - public:
+            isolated.setitem(sys.modules, module, None)
+        operations = runpy.run_path(str(adapter))
     for name in operations["__all__"]:
         assert operations[name] is getattr(progress_review, name)
 

@@ -68,7 +68,7 @@ from loopx.capabilities.native_chat.steward_monitor_turns import (
     StewardTodoRecord,
 )
 from loopx.capabilities.native_chat.steward_turn import native_steward_client_id
-from loopx.chat_store import ChatSessionStore
+from loopx.chat_store import ChatSessionStore, _atomic_write_json
 from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRejected
 from loopx.control_plane.todos import provider_create
 from loopx.control_plane.todos.list_readback import list_goal_todos
@@ -1722,7 +1722,11 @@ def _write_test_registry_envelope(path: Path, goals: list[dict[str, object]]) ->
         },
         payload,
     ]
-    path.write_text(json.dumps(envelope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # Match the registry writer. Equal-size in-place edits can share the
+    # same inode and timestamp on Linux and hide the target Goal update.
+    from loopx.control_plane.projects.registry_codec import _atomic_write_bytes
+
+    _atomic_write_bytes(path, (json.dumps(envelope, ensure_ascii=False, indent=2) + "\n").encode(), mode=None)
 
 
 def test_witness_backoff_ignores_unrelated_goal_and_binding_edits(
@@ -1988,14 +1992,14 @@ def test_per_task_witness_backoff_invalidated_by_sqlite_cadence_and_snapshot_cha
     assert submitted == ["todo-a", "todo-b", "todo-a", "todo-b", "todo-a", "todo-b"]
 
     # t=1243 (inside 240s task backoff, past 60s outer binding throttle): mutating todo-b wakes neither report nor todo-a.
-    snap_b.write_text('{"v":2}', encoding="utf-8")
+    _atomic_write_json(snap_b, {"v": 2})
     clock["now"] = 1243.0
     steward_monitor_pump.pump_steward_monitors(_as_controller(ctrl))
     assert report_calls == [1000.0, 1061.0, 1182.0]
     assert submitted == ["todo-a", "todo-b", "todo-a", "todo-b", "todo-a", "todo-b", "todo-b"]
 
     # t=1304 (still inside report's 1422 backoff): mutating snap_a wakes ONLY todo-a, leaving report backed off.
-    snap_a.write_text('{"v":2}', encoding="utf-8")
+    _atomic_write_json(snap_a, {"v": 2})
     clock["now"] = 1304.0
     steward_monitor_pump.pump_steward_monitors(_as_controller(ctrl))
     assert report_calls == [1000.0, 1061.0, 1182.0]

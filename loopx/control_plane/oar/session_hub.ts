@@ -124,6 +124,8 @@ export interface SendPromptParams {
   readonly inputId?: string;
   readonly turnId?: string;
   readonly codexChatAnswer?: boolean;
+  readonly expectedModel?: string;
+  readonly expectedEffort?: string;
   readonly images?: readonly InputImage[];
   readonly timeoutMs?: number;
   readonly grant?: TurnCapabilityGrantInput;
@@ -636,6 +638,8 @@ export function decodeSendPromptParams(raw: Record<string, unknown>): SendPrompt
     throw new EffectRuntimeRequestError("timeout_ms must be a positive number", "invalid_request");
   }
   const { input, images } = decodePromptInput(raw);
+  const expectedModel = optionalStringField(raw, "expected_model", "expectedModel");
+  const expectedEffort = optionalStringField(raw, "expected_effort", "expectedEffort");
   const grant = raw.grant !== undefined && raw.grant !== null ? decodeTurnGrantInput(raw.grant) : undefined;
   return {
     sessionKey,
@@ -643,6 +647,8 @@ export function decodeSendPromptParams(raw: Record<string, unknown>): SendPrompt
     ...(inputId !== undefined ? { inputId } : {}),
     ...(turnId !== undefined ? { turnId } : {}),
     ...(optionalBooleanField(raw, "codex_chat_answer", "codexChatAnswer") ? { codexChatAnswer: true } : {}),
+    ...(expectedModel !== undefined ? { expectedModel } : {}),
+    ...(expectedEffort !== undefined ? { expectedEffort } : {}),
     ...(images !== undefined && images.length > 0 ? { images } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(grant !== undefined ? { grant } : {}),
@@ -1429,6 +1435,15 @@ export class OarSessionHub {
       throw new EffectRuntimeRequestError(
         `OAR session '${entry.sessionKey}' already has an active prompt in flight`,
         "oar_session_busy",
+      );
+    }
+    // A provider can push a configuration update after the caller's status
+    // check. Compare again before claiming a Turn or issuing its tool grant.
+    if ((params.expectedModel !== undefined && entry.session.model().value !== params.expectedModel)
+        || (params.expectedEffort !== undefined && entry.session.effort().value !== params.expectedEffort)) {
+      throw new EffectRuntimeRequestError(
+        "OAR could not confirm the requested model or reasoning effort before dispatch",
+        "oar_model_confirmation_failed",
       );
     }
     entry.lastActivityMs = Date.now();

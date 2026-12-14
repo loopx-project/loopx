@@ -26,10 +26,9 @@ from ..hosts.oar_client import (
     _bound_live_status,
     default_oar_client,
     is_oar_root_event,
-    oar_session_is_live,
 )
 
-from .oar_turn import OarChatTurn, OarChatTurns
+from .oar_turn import OarChatTurn, OarChatTurns, oar_session_is_live
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
@@ -450,7 +449,12 @@ class OarChatAdapter:
             prompt_result = turn.prompt(
                 client,
                 session_key,
-                lambda: {"sessionKey": session_key, "input": prompt},
+                lambda: {
+                    "sessionKey": session_key, "input": prompt,
+                    **({"expectedModel": self.requested_model} if raw_prompt and self.requested_model else {}),
+                    **({"expectedEffort": self.requested_reasoning_effort}
+                       if raw_prompt and self.requested_reasoning_effort else {}),
+                },
                 on_event=on_stream_event,
                 timeout=self.hard_timeout_sec,
                 idle_timeout=self.idle_timeout_sec,
@@ -605,14 +609,21 @@ class OarChatAdapter:
                     self._unhealthy = False
 
     def close_session(self) -> None:
+        self.close_session_confirmed()
+
+    def close_session_confirmed(self) -> bool:
+        """Only a matching Hub disposal receipt can release an unpublished checkout."""
         with self.lock:
             session_key = self._oar_session_key
             self._oar_session_key = None
-        if session_key is not None:
-            try:
-                (self.oar_client or default_oar_client()).close_session(session_key, existing_host_only=True)
-            except Exception:
-                pass
+        if not session_key:
+            return False
+        try:
+            receipt = (self.oar_client or default_oar_client()).close_session(session_key, existing_host_only=True)
+        except Exception:
+            return False
+        return (isinstance(receipt, Mapping) and receipt.get("schema_version") == "loopx_oar_session_closed_v0"
+                and receipt.get("session_key") == session_key and receipt.get("closed") is True)
 
     def healthcheck(self) -> bool:
         with self.lock:
@@ -620,6 +631,11 @@ class OarChatAdapter:
             if self._unhealthy or session_key is None:
                 return False
             client = self.oar_client or default_oar_client()
-        live = oar_session_is_live(client, session_key)
+        managed = self.permission_mode == "unrestricted_explicit"
+        live = oar_session_is_live(
+            client, session_key,
+            expected_model=self.requested_model if managed else None,
+            expected_effort=self.requested_reasoning_effort if managed else None,
+        )
         with self.lock:
             return live and not self._unhealthy and self._oar_session_key == session_key

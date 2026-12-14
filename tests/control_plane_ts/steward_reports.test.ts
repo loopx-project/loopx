@@ -47,6 +47,20 @@ test("a managed work identity is registration-bound and never chosen from the ex
     {workspace_repair: {...repair.workspace_repair, should_run: false}}]) {
     assert.throws(() => admitManagedSessionTurn({...repair, ...changed}));
   }
+  const opening = {executor: "agy-cli", session_id: session.session_id, goal_instance_id: "original",
+    registered_repository: repair.registered_repository, workspace_repair: repair.workspace_repair};
+  const first = {...input, opening_worktree: opening};
+  assert.deepEqual(admitManagedSessionIdentity(first), {...identity, prepare_worktree: true});
+  for (const changed of [{session}, {request}, {turn: {}}, {managed_agent_id: "reviewer"}, {goal_active: false},
+    {goal: {...goal, registered_agents: ["writer"]}}]) {
+    assert.throws(() => admitManagedSessionIdentity({...first, ...changed}));
+  }
+  for (const changed of [{session_id: "../other"}, {executor: "codex"}, {goal_instance_id: "later"},
+    {registered_repository: "other"}, {workspace_repair: undefined},
+    {workspace_repair: {...opening.workspace_repair, workspace_repair_allowed: false}},
+    {workspace_repair: {...opening.workspace_repair, should_run: false}}]) {
+    assert.throws(() => admitManagedSessionIdentity({...input, opening_worktree: {...opening, ...changed}}));
+  }
   for (const mismatch of [{session}, {request}, {observed_worktree: undefined}, {observed_worktree: "/elsewhere"},
     {session: {...scoped.session, managed_workspace_path: path}}]) {
     assert.throws(() => admitManagedSessionTurn({...scoped, ...mismatch}));

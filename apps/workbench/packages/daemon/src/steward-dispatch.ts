@@ -68,6 +68,7 @@ export interface StewardReturnRoute {
   laneKey?: string;
   originId?: string;
   goalId?: string;
+  goalInstanceId?: string;
   parentThreadId?: string;
 }
 
@@ -580,6 +581,12 @@ export class StewardDispatchService {
       loopx: deps.loopx,
       getTask: (taskId) => this.getTask(taskId),
       latestTaskForThread: (threadId) => this.latestTaskForThread(threadId),
+      hasDeferral: (id, turnId) => Boolean(deps.store.db.prepare(
+        'SELECT 1 FROM steward_tasks WHERE id = ? AND deferred_wake_turn_id = ? AND last_turn_id = ?',
+      ).get(id, turnId, turnId)),
+      takeDeferral: (id, turnId) => Boolean(deps.store.db.prepare(
+        'UPDATE steward_tasks SET deferred_wake_turn_id = NULL WHERE id = ? AND deferred_wake_turn_id = ? AND last_turn_id = ?',
+      ).run(id, turnId, turnId).changes),
       markDelivered: (taskId, fingerprint, wokenAt) => this.markMainWakeDelivered(taskId, fingerprint, wokenAt),
       enabled: deps.wakeEnabled,
       debounceMs: deps.wakeDebounceMs,
@@ -606,6 +613,36 @@ export class StewardDispatchService {
   setSupervisionWakePolicy(policy: SupervisionWakePolicy | null): void {
     this.supervisionWakePolicy = policy;
     this.mainWake.setSupervisionPolicy(policy);
+    if (policy) this.restoreDeferredWakes(policy);
+  }
+
+  private restoreDeferredWakes(policy: SupervisionWakePolicy): void {
+    // Only recover a handoff recorded when both supervision and parent wake were active.
+    // A missing delivery fingerprint alone is never evidence that a wake was owed.
+    const db = this.deps.store.db;
+    if (!this.mainWake.isEnabled()) {
+      db.exec('UPDATE steward_tasks SET deferred_wake_turn_id = NULL WHERE deferred_wake_turn_id IS NOT NULL');
+      return;
+    }
+    const deferred = db.prepare(
+      `SELECT id FROM steward_tasks WHERE deferred_wake_turn_id IS NOT NULL AND deferred_wake_turn_id = last_turn_id AND status IN ('idle', 'failed')`,
+    ).all() as Array<{ id: string }>;
+    for (const { id } of deferred) {
+      const task = this.getTask(id);
+      if (!task?.threadId || !task.lastTurnId || (task.status !== 'idle' && task.status !== 'failed')) continue;
+      if (this.deps.store.latestStartedTurn(task.threadId)?.turnId !== task.lastTurnId) continue;
+      if (task.promotedGoalId || task.supervisionFenced || this.latestTaskForThread(task.threadId)?.id !== id) continue;
+      policy.queueRecovery(task);
+      if (!policy.hasPendingRecovery(task)) {
+        const review = policy.currentTaskEvidence(task)?.review;
+        this.notifyMainWake(task.id, {
+          reason: task.status,
+          turnId: task.lastTurnId,
+          ...(task.status === 'idle' && review?.reviewStatus === 'pending_verification'
+            ? { reviewSummary: review.lastSummary } : {}),
+        });
+      }
+    }
   }
 
   /** Schedule a debounced Main Conversation wake for a task (no-op for non-main or ineligible tasks). */
@@ -713,6 +750,7 @@ export class StewardDispatchService {
         promoted_at TEXT,
         supervision_fenced INTEGER NOT NULL DEFAULT 0,
         pending_promotion_json TEXT,
+        deferred_wake_turn_id TEXT,
         main_wake_fingerprint TEXT,
         main_woken_at TEXT
       );
@@ -765,6 +803,9 @@ export class StewardDispatchService {
     if (!cols.has('result_summary')) {
       this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN result_summary TEXT`);
     }
+    if (!cols.has('deferred_wake_turn_id')) {
+      this.deps.store.db.exec('ALTER TABLE steward_tasks ADD COLUMN deferred_wake_turn_id TEXT');
+    }
     const migratedMainWake = !cols.has('main_wake_fingerprint');
     if (migratedMainWake) {
       this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN main_wake_fingerprint TEXT`);
@@ -784,6 +825,7 @@ export class StewardDispatchService {
       `);
     }
     this.deps.store.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_steward_deferred_wake ON steward_tasks(deferred_wake_turn_id) WHERE deferred_wake_turn_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_promoted_goal ON steward_tasks(promoted_goal_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_parent_goal ON steward_tasks(parent_goal_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_parent_thread ON steward_tasks(parent_thread_id);
@@ -935,6 +977,7 @@ export class StewardDispatchService {
     const channel = typeof raw.channel === 'string' && raw.channel.trim() ? raw.channel.trim() : undefined;
     const laneKey = typeof raw.laneKey === 'string' && raw.laneKey.trim() ? raw.laneKey.trim() : undefined;
     const originId = typeof raw.originId === 'string' && raw.originId.trim() ? raw.originId.trim() : undefined;
+    let goalInstanceId: string | undefined;
     let goalId = typeof raw.goalId === 'string' && raw.goalId.trim() ? raw.goalId.trim() : undefined;
     const parentThreadId =
       typeof raw.parentThreadId === 'string' && raw.parentThreadId.trim()
@@ -959,6 +1002,8 @@ export class StewardDispatchService {
             throw new HttpError(409, 'parent_goal_mismatch');
           }
           goalId = binding.goalId;
+          // Only the original parent binding can supply the lifetime, never the caller.
+          if (channel === 'main_conversation') goalInstanceId = binding.goalInstanceId ?? undefined;
         }
       }
     }
@@ -968,6 +1013,7 @@ export class StewardDispatchService {
       ...(laneKey ? { laneKey } : {}),
       ...(originId ? { originId } : {}),
       ...(goalId ? { goalId } : {}),
+      ...(goalInstanceId ? { goalInstanceId } : {}),
       ...(parentThreadId ? { parentThreadId } : {}),
     };
   }
@@ -980,7 +1026,9 @@ export class StewardDispatchService {
     goalId: string | null;
     parentThreadId: string | null;
     scoped: boolean;
+    goalInstanceId: string | null;
   } {
+    let goalInstanceId: string | null = null;
     let goalId = scope.goalId?.trim() || null;
     const parentThreadId = scope.parentThreadId?.trim() || null;
     if (parentThreadId) {
@@ -995,9 +1043,10 @@ export class StewardDispatchService {
           throw new HttpError(409, 'parent_goal_mismatch');
         }
         goalId = binding.goalId;
+        goalInstanceId = binding.goalInstanceId ?? null;
       }
     }
-    return { goalId, parentThreadId, scoped: Boolean(goalId || parentThreadId) };
+    return { goalId, parentThreadId, goalInstanceId, scoped: Boolean(goalId || parentThreadId) };
   }
 
   private insertTask(task: StewardTaskRecord): void {
@@ -1517,16 +1566,20 @@ export class StewardDispatchService {
     return row ? this.hydrateTask(rowToTask(row)) : null;
   }
 
-  // Multiple conversations can share one Goal. A parent query only owns its
-  // own children, including older rows carrying a parent but no Goal. Only an
-  // explicit Goal-only query can aggregate across conversations.
+  // A parent can be rebound to a new instance of the same Goal. Keep both
+  // history and supervision scoped to the dispatch lifetime. Only a Goal-only
+  // query aggregates across conversations.
   private taskScopeFilter(input: { goalId?: string | null; parentThreadId?: string | null }) {
-    const { goalId, parentThreadId } = this.resolveMainScope(input);
+    const { goalId, parentThreadId, goalInstanceId } = this.resolveMainScope(input);
     const where: string[] = [];
-    const args: string[] = [];
+    const args: Array<string | null> = [];
     if (parentThreadId) {
       where.push('parent_thread_id = ?');
       args.push(parentThreadId);
+      // Other channels never record a Main binding. IS also matches two legacy nulls.
+      where.push(`(json_extract(return_route_json, '$.channel') IS NOT 'main_conversation'
+        OR json_extract(return_route_json, '$.goalInstanceId') IS ?)`);
+      args.push(goalInstanceId);
     }
     if (goalId) {
       where.push(parentThreadId ? '(parent_goal_id = ? OR parent_goal_id IS NULL)' : 'parent_goal_id = ?');
@@ -1617,15 +1670,36 @@ export class StewardDispatchService {
     return rows.map((r) => r.parent_thread_id).filter(Boolean);
   }
 
-  private findTaskByClientRequest(parentThreadId: string | null, clientRequestId: string): StewardTaskRecord | null {
+  // The parent thread can be rebound while the same client key is still in use.
+  private mainRequestBinding(route: StewardReturnRoute | null): string | null {
+    return route?.channel === 'main_conversation'
+      ? JSON.stringify([route.goalId, route.goalInstanceId])
+      : null;
+  }
+
+  assertMainRouteBinding(route: StewardReturnRoute | null): void {
+    if (route?.channel !== 'main_conversation' || !route.parentThreadId || !this.deps.loopx) return;
+    const live = this.deps.loopx.binding(route.parentThreadId);
+    if (!live || live.goalMissing || live.goalId !== route.goalId ||
+        (live.goalInstanceId ?? null) !== (route.goalInstanceId ?? null)) {
+      throw new HttpError(409, 'parent_goal_mismatch', { code: 'parent_goal_mismatch' });
+    }
+  }
+
+  private findTaskByClientRequest(route: StewardReturnRoute | null, clientRequestId: string): StewardTaskRecord | null {
     const row = this.deps.store.db
       .prepare(
         `SELECT * FROM steward_tasks
          WHERE COALESCE(parent_thread_id, '') = ? AND client_request_id = ?
          LIMIT 1`,
       )
-      .get(parentThreadId ?? '', clientRequestId) as unknown as StewardTaskRow | undefined;
-    return row ? this.hydrateTask(rowToTask(row)) : null;
+      .get(route?.parentThreadId ?? '', clientRequestId) as unknown as StewardTaskRow | undefined;
+    if (!row) return null;
+    const task = rowToTask(row);
+    if (this.mainRequestBinding(task.returnRoute) !== this.mainRequestBinding(route)) {
+      throw new HttpError(409, 'client_request_id_conflict');
+    }
+    return this.hydrateTask(task);
   }
 
   private releaseClientRequestKey(taskId: string): void {
@@ -2053,6 +2127,8 @@ export class StewardDispatchService {
     const now = new Date().toISOString();
     const prevStartedAt = task.startedAt;
     try {
+      // Workspace admission can outlive the parent binding.
+      this.assertMainRouteBinding(task.returnRoute);
       const targetThreadId = task.threadId;
       const thread: ThreadView = targetThreadId
         ? this.deps.manager.threadView(targetThreadId)
@@ -2110,6 +2186,8 @@ export class StewardDispatchService {
         ...(task.expectedLastTurnId !== undefined ? { expectedLastTurnId: task.expectedLastTurnId } : {}),
       }, undefined, false, undefined, {
         beforeStart: (id) => {
+          // A busy thread holds the admission hook until the actual Turn.
+          this.assertMainRouteBinding(task.returnRoute);
           const at = new Date().toISOString();
           const bound = this.deps.store.db.prepare(
             `UPDATE steward_tasks SET last_turn_id = ?, started_at = ?, updated_at = ?
@@ -2321,6 +2399,7 @@ export class StewardDispatchService {
       });
     }
 
+    this.assertMainRouteBinding(returnRoute);
     const requiresApproval = input.requireApproval === true || ownerSteps.size > 0;
     if (permissionCeiling) {
       // Agent selection awaits I/O. Validate the binding last.
@@ -2403,6 +2482,7 @@ export class StewardDispatchService {
       });
     }
 
+    for (const task of tasks) this.assertMainRouteBinding(task.returnRoute);
     const overrideById = new Map<string, StewardPlanTaskOverride>();
     if (Array.isArray(overrides)) {
       for (const item of overrides) {
@@ -2454,6 +2534,13 @@ export class StewardDispatchService {
         workspacePolicy,
         updatedAt: now,
       };
+      prepared.push(updated);
+    }
+
+    // Resolve all overrides before writing any of them. Selection can await I/O.
+    for (const task of prepared) this.assertMainRouteBinding(task.returnRoute);
+    for (const updated of prepared) {
+      if (!overrideById.has(updated.id)) continue;
       this.deps.store.db
         .prepare(
           `UPDATE steward_tasks
@@ -2470,7 +2557,6 @@ export class StewardDispatchService {
           now,
           updated.id,
         );
-      prepared.push(updated);
     }
 
     const started: StewardTaskRecord[] = [];
@@ -2564,6 +2650,7 @@ export class StewardDispatchService {
           readonly,
           parentThreadId,
         });
+        this.assertMainRouteBinding(returnRoute);
         const resolvedAgent = resolved.agent;
         const resolvedPermissionMode = resolved.permissionMode;
         // Validate adapter permission compatibility up front before creating any row or checking retries.
@@ -2573,7 +2660,7 @@ export class StewardDispatchService {
         }
 
         if (clientRequestId) {
-          const existing = this.findTaskByClientRequest(parentThreadId, clientRequestId);
+          const existing = this.findTaskByClientRequest(returnRoute, clientRequestId);
           if (existing) {
             if (existing.status === 'failed' && existing.threadId === null) {
               this.releaseClientRequestKey(existing.id);
@@ -2701,6 +2788,7 @@ export class StewardDispatchService {
       if (!isWithinWorkdirs(thread.cwd, this.deps.manager.allowedWorkdirs)) {
         throw new HttpError(400, `cwd_outside_workdirs:${thread.cwd}`);
       }
+      this.assertMainRouteBinding(returnRoute);
       const prior = this.latestTaskForThread(thread.id);
       const targetGoal = prior?.returnRoute?.goalId ?? this.deps.loopx?.binding(thread.id)?.goalId;
       if (targetGoal && returnRoute?.goalId && targetGoal !== returnRoute.goalId) throw new HttpError(409, 'parent_goal_mismatch');
@@ -2719,7 +2807,7 @@ export class StewardDispatchService {
       // Check idempotency BEFORE expectedLastTurnId so retries of an already-succeeded/threaded continue
       // return the same child task without restarting or spuriously failing with 409 user_intervened.
       if (clientRequestId) {
-        const existing = this.findTaskByClientRequest(parentThreadId, clientRequestId);
+        const existing = this.findTaskByClientRequest(returnRoute, clientRequestId);
         if (existing) {
           if (existing.status === 'failed' && existing.threadId === null) {
             this.releaseClientRequestKey(existing.id);
@@ -2836,6 +2924,7 @@ export class StewardDispatchService {
     if (clientRequestId) {
       const key = `${parentThreadId ?? ''}::${clientRequestId}`;
       const rawFingerprint = JSON.stringify({
+        mainBinding: this.mainRequestBinding(returnRoute),
         mode: input.mode,
         agent: (input.agent ?? '').trim(),
         cwd: (input.cwd ?? '').trim(),
@@ -3148,7 +3237,14 @@ export class StewardDispatchService {
         continue;
       }
       this.supervisionWakePolicy?.queueRecovery(updated);
-      if (this.supervisionWakePolicy?.hasPendingRecovery(updated)) continue;
+      if (this.supervisionWakePolicy?.hasPendingRecovery(updated)) {
+        if (this.mainWake.isEnabled()) {
+          this.deps.store.db.prepare(
+            'UPDATE steward_tasks SET deferred_wake_turn_id = last_turn_id WHERE id = ? AND last_turn_id = ?',
+          ).run(updated.id, updated.lastTurnId);
+        }
+        continue;
+      }
       const turnId = ev.turnId ?? updated.lastTurnId;
       if (settled.nextStatus === 'idle') {
         this.mainWake.schedule(updated, { reason: 'idle', turnId });

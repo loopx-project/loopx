@@ -5060,7 +5060,19 @@
   white-space: nowrap;
   cursor: pointer;
 }
-.loop-goal-dispatch-row:hover { background: var(--hover); }
+.loop-goal-dispatch-row:hover, .loop-goal-dispatch-row[aria-current="page"] { background: var(--hover); }
+.loop-host-turn > summary::-webkit-details-marker { display: none; }
+.loop-host-turn[open] > summary > svg { transform: rotate(90deg); }
+.loop-host-turn > small {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 7px;
+  padding: 0 9px 7px 28px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.loop-previous > summary { cursor: pointer; padding: 7px 10px; font-size: 12px; color: var(--muted); }
+.loop-previous > summary:hover { color: inherit; }
 .wb-dispatch-name, .wb-dispatch-note, .wb-sup-pill.is-dispatched > span:last-child {
   min-width: 0;
   white-space: nowrap;
