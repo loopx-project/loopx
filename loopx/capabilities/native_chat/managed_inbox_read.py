@@ -8,21 +8,16 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from functools import partial
 import json
-import os
 from pathlib import Path
-from secrets import token_hex
 from typing import TYPE_CHECKING, Any
 
 from ...control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
 from ...control_plane.collaboration.peers import read_inbox
+from ...control_plane.collaboration.inbox_attention import InboxOpening, read_pages as _read_pages
 from .steward_turn_common import as_mapping
 
 if TYPE_CHECKING:
     from ...control_plane.turn_driver.session_context import InboxDelivery
-
-# Bound work before a foreground launch. A partial read cannot satisfy the gate.
-_MAX_INBOX_PAGES = 32
-
 
 def _requires_attention_read(authority: Mapping[str, object]) -> bool:
     channel = as_mapping(as_mapping(authority.get("interaction_contract")).get("agent_channel"))
@@ -34,40 +29,6 @@ def _requires_attention_read(authority: Mapping[str, object]) -> bool:
         and item.get("ordering") == "before_work"
         for item in reads
     )
-
-
-def _checked(page: dict[str, Any]) -> dict[str, Any]:
-    if page.get("ok") is not True:
-        raise ValueError("managed Inbox page unavailable")
-    for source in (page, page.get("peer_returns", {}), page.get("native_child_results", {})):
-        if not isinstance(source, dict) or source.get("unavailable_count") or source.get("scan_complete") is False:
-            raise ValueError("incomplete managed Inbox page")
-        if source.get("has_more") and not source.get("next_cursor"):
-            raise ValueError("missing managed Inbox cursor")
-    return page
-
-
-def _next(page: dict[str, Any], section: str) -> str | None:
-    if section == "operation_handoffs":
-        return page.get("operation_handoff_next_cursor")
-    source = page.get(section, {}) if section else page
-    return source.get("next_cursor")
-
-
-def _read_pages(read: Callable[..., dict[str, Any]]) -> list[dict[str, Any]]:
-    # Each stream starts on the opening page. Other sections may repeat on a
-    # continuation page, so follow only the stream that owns that cursor.
-    pages = [_checked(read())]
-    seen: set[str] = set()
-    for section in ("", "peer_returns", "native_child_results", "operation_handoffs"):
-        page = pages[0]
-        while (cursor := _next(page, section)) is not None:
-            if not isinstance(cursor, str) or not cursor or cursor in seen or len(pages) >= _MAX_INBOX_PAGES:
-                raise ValueError("invalid or unbounded managed Inbox cursor")
-            seen.add(cursor)
-            page = read(operation_cursor=cursor) if section == "operation_handoffs" else read(cursor=cursor)
-            pages.append(_checked(page))
-    return pages
 
 
 class ManagedInbox:
@@ -89,40 +50,12 @@ class ManagedInbox:
     def opening(
         self, pages: list[dict[str, Any]], *, actor: Mapping[str, object], runtime_root: Path,
     ) -> list[dict[str, Any]]:
-        """Offer optional old rows only when a current, private source can be selected."""
         from ...cli_commands.context_machine import capture_context_recovery
-        from ...control_plane.effect_runtime import effect_runtime_result
-        from ...control_plane.turn_driver.codex_context import inbox_read_checkpoint
-        from ...control_plane.turn_driver.native_context_profile import private_capture_supported
 
-        instance = actor.get("goal_instance_id")
-        if (not self.session_id or actor.get("session_id") != self.session_id
-                or not any(p.get("items") or p.get("open_request_summaries")
-                           or as_mapping(p.get("peer_returns")).get("items") for p in pages)
-                or (instance is not None and (not isinstance(instance, str) or not instance))
-                or not private_capture_supported() or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off"):
-            return pages
-        try:
-            confirmed, confirm = inbox_read_checkpoint(
-                runtime_root / "context-delivery", session=self.session_id, goal_instance_id=instance,
-                goal_id=str(actor["goal_id"]), agent_id=str(actor["agent_id"]))
-            plan = effect_runtime_result("collaboration.inbox.attention", {"pages": pages, "confirmed": confirmed})
-            current = plan["current"]
-            view = plan["pages"] or pages
-            if plan["history"]:
-                source = capture_context_recovery({"pages": pages, "history": plan["history"]}, runtime_root=runtime_root)
-                if source.get("available") is False:
-                    return pages
-                view[0]["previously_read"] = {**plan["earlier"], "index_pointer": "/history",
-                                              "sha256": source["sha256"], "select_command": source["select_command"]}
-            if plan["unread_count"]:
-                self.read_confirmation = token_hex(8)
-                self.confirm_read = partial(confirm, current)
-                view = [*view[:-1], {**view[-1], "read_confirmation": self.read_confirmation}]
-            return view
-        except (IndexError, KeyError, OSError, RuntimeError, TypeError, ValueError):
-            # Optional presentation must never repeat the scoped read or block a Turn.
-            return pages
+        delivery = InboxOpening(self.session_id)
+        view = delivery.opening(pages, actor=actor, runtime_root=runtime_root, capture=capture_context_recovery)
+        self.read_confirmation, self.confirm_read = delivery.read_confirmation, delivery.confirm_read
+        return view
 
     @staticmethod
     def read_guidance() -> str:

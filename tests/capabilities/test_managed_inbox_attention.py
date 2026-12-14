@@ -25,7 +25,7 @@ def _original(view):
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_only_new_requests_need_reading_after_confirmed_observation(steward, tmp_path, monkeypatch, provider):
     confirmation = "f" * 16
-    monkeypatch.setattr(inbox, "token_hex", lambda _: confirmation)
+    monkeypatch.setattr("loopx.control_plane.collaboration.inbox_attention.token_hex", lambda _: confirmation)
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
     service, session, actor, todo, _, capture = managed_fixture(
         steward, tmp_path, monkeypatch, provider=provider, validator=False,
@@ -142,3 +142,34 @@ def test_missing_or_invalid_checkpoint_defaults_to_full_and_cannot_affect_receip
     assert _read(tmp_path, _rows())[1] == _rows()[0]
     path.unlink()
     assert _read(tmp_path, _rows())[1]["peer_returns"]["items"]
+
+
+def test_quota_and_managed_turn_use_same_message_versions(tmp_path, monkeypatch):
+    from loopx.cli_commands.context_machine import capture_context_recovery
+    from loopx.control_plane.collaboration.inbox_attention import InboxOpening, confirm_read
+
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    actor = _actor(session_id="codex-app:thread")
+    scope = dict(session=actor["session_id"], goal_id="g", goal_instance_id="life", agent_id="member")
+
+    def quota(pages, turn="t1"):
+        return InboxOpening(actor["session_id"]).opening(
+            pages, actor=actor, runtime_root=tmp_path, capture=capture_context_recovery, turn=turn)[0]
+
+    managed, first = _read(tmp_path, _rows())
+    offered = quota(_rows())
+    assert first["peer_returns"] == offered["peer_returns"]
+    token = offered["read_confirmation"]
+    for change in ({"session": "another"}, {"agent_id": "peer"}, {"goal_instance_id": "new"}, {"turn": "t2"}):
+        with pytest.raises(ValueError):
+            confirm_read(tmp_path, **{**scope, "turn": "t1", **change}, token=token)
+    confirm_read(tmp_path, **scope, turn="t1", token=token)
+    # Quota confirmation cannot suppress the same member's other session.
+    assert _read(tmp_path, _rows())[1]["peer_returns"]["items"]
+    _settle(managed, tmp_path)
+    for pages, changed in ((_rows(version=2), False), (_rows(text="A replacement."), True)):
+        native = quota(pages, turn="t2")
+        turn = _read(tmp_path, pages)[1]
+        assert bool(native["peer_returns"]["items"]) == bool(turn["peer_returns"]["items"]) == changed
+        if not changed:
+            assert _original(native)["pages"] == _original(turn)["pages"] == pages
