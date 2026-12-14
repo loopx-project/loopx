@@ -13,7 +13,7 @@ core consumes typed booleans, never prose or raw probabilities it must interpret
 from __future__ import annotations
 from typing import Any
 
-from loopx.capabilities.progress_review.receipt import (
+from ._review import (
     choice_drift_signal,
     noul_drift_signal,
 )

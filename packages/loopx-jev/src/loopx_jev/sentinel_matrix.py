@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from loopx.control_plane.work_items.progress_result import ProgressResultClass
+from ._review import ProgressResultClass
 
 from .config import read_json
 

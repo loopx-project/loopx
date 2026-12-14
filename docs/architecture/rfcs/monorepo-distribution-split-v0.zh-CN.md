@@ -261,6 +261,13 @@ import ratchet 只记录这一条受支持公开边；它不授予停止服务�
 Turn，而该栅栏也不读取入口收据账本。于是只有一条待处理的 `loopx_queue` 或
 `loopx_inbox` 收据会被放行，而 queued Turn 会以 `chat_work_pending` 被拒绝。
 
+独立安装的 JEV 通过公开的 `loopx.extensions.progress_review` 接口调用类型化
+触发判断、写入回执、读取完成要求、查询验收标准依据并校验证据范围。Core
+保留既有回执和 TypeScript 决策职责。观察行为不授予结算 Turn 或确认义务的
+权限。仅当该模块不存在时，JEV 才能使用集中在 `loopx_jev._review` 的七项
+已登记私有导入。接口不完整或损坏时导入失败。停止支持接口引入前的版本后，
+同步移除这些私有导入及其登记。
+
 stdio relay 在父进程 EOF、SIGTERM 或 SIGINT 时取消所持进程组，并等待已有
 监督器完成回收再退出。POSIX 进程组行为与 Windows 尽力而为的进程树回收仍沿用
 原资格边界。这是进程监督，不是沙箱；操作者选择的工具只保有原先获准的效果。

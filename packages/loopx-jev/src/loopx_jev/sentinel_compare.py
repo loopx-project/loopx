@@ -19,19 +19,13 @@ import tempfile
 import time
 from typing import Any, Callable
 
-from loopx.control_plane.work_items.autonomous_replan_ack import (
+from ._review import (
     AUTONOMOUS_REPLAN_ACK_MATERIAL_RUN_WINDOW,
     autonomous_replan_ack_recorded,
-)
-from loopx.control_plane.work_items.external_progress_review import (
     external_progress_review_trigger,
-)
-from loopx.control_plane.work_items.progress_observation import (
-    PROGRESS_REPEAT_THRESHOLD,
     normalize_progress_observation,
     typed_progress_repeat_trigger,
 )
-
 from . import drift
 from .config import Config, strict_json
 from .protocol import request_bytes
@@ -239,7 +233,7 @@ def run_case(
         # The typed fuse only ever sees the Agent's own typed self-report.
         baseline_rows = _baseline_runs(case, round_item["round"])
         typed = typed_progress_repeat_trigger(
-            baseline_rows, agent_id=AGENT_ID, threshold=PROGRESS_REPEAT_THRESHOLD
+            baseline_rows, agent_id=AGENT_ID
         )
         if typed and typed_first is None:
             typed_first = round_item["round"]

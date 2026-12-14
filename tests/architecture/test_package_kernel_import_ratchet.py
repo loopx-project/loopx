@@ -15,8 +15,14 @@ from __future__ import annotations
 import ast
 import json
 import re
+import runpy
+import sys
+from importlib.machinery import ModuleSpec
 from pathlib import Path
+from types import ModuleType
 from typing import Any
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGES_ROOT = REPO_ROOT / "packages"
@@ -100,3 +106,27 @@ def test_import_scan_sees_nested_and_aliased_imports() -> None:
         "    import json\n"
     )
     assert _loopx_imports(source) == {"loopx.file_lock", "loopx.control_plane"}
+
+
+def test_jev_private_review_imports_are_limited_to_pre_sdk_core() -> None:
+    source = PACKAGES_ROOT / "loopx-jev" / "src" / "loopx_jev"
+    for path in source.rglob("*.py"):
+        if path == source / "_review.py":
+            continue
+        imports = _loopx_imports(path.read_text(encoding="utf-8"))
+        assert not imports - {"loopx.entrypoint", "loopx.file_lock"}, (path, imports)
+
+
+def test_jev_uses_the_installed_review_api_or_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.extensions import progress_review
+
+    adapter = PACKAGES_ROOT / "loopx-jev" / "src" / "loopx_jev" / "_review.py"
+    operations = runpy.run_path(str(adapter))
+    for name in operations["__all__"]:
+        assert operations[name] is getattr(progress_review, name)
+
+    incomplete = ModuleType(progress_review.__name__)
+    incomplete.__spec__ = ModuleSpec(incomplete.__name__, loader=None)
+    monkeypatch.setitem(sys.modules, incomplete.__name__, incomplete)
+    with pytest.raises(ImportError):
+        runpy.run_path(str(adapter))
