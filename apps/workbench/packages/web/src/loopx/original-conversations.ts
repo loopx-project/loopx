@@ -211,6 +211,32 @@ export async function readManagedDirectory(
   return { rows, instance, history: result.history };
 }
 
+/** A general list is a hint only. The registered directory owns membership and incarnation. */
+export async function managedSidebarSessions(
+  goalId: string, members: readonly string[], bound: ReadonlySet<string>, token: string, signal: AbortSignal,
+): Promise<OriginalConversation[]> {
+  const index = await get(`${base}?${new URLSearchParams({ goal_id: goalId })}`, token, signal, null, 'low');
+  if (index.schema_version !== 'loopx_chat_session_list_v1' || !Array.isArray(index.sessions)) {
+    throw new Error('Invalid session index');
+  }
+  const candidates = new Map<string, Set<string>>();
+  for (const item of index.sessions) {
+    if (!object(item) || typeof item.managed_agent_id !== 'string' || !members.includes(item.managed_agent_id)
+        || typeof item.session_id !== 'string' || !item.session_id || bound.has(item.session_id)
+        || item.goal_id !== goalId || item.session_mode !== 'managed_runtime' || item.status === 'closed') continue;
+    const ids = candidates.get(item.managed_agent_id) ?? new Set<string>();
+    ids.add(item.session_id);
+    candidates.set(item.managed_agent_id, ids);
+  }
+  const rows: OriginalConversation[] = [];
+  for (const [agentId, ids] of candidates) {
+    signal.throwIfAborted();
+    const current = await originalConversations(goalId, agentId, token, signal, null);
+    for (const row of current) if (ids.delete(row.sessionId)) rows.push(row);
+  }
+  return rows;
+}
+
 export type OriginalConversationsProbe = 'available' | 'empty' | 'error';
 
 /** Lightweight read-only probe distinguishing active Core sessions, confirmed empty, and read failure. */

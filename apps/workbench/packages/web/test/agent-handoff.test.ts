@@ -440,7 +440,7 @@ test('replacing an owner credential clears its privileges before the link check 
   assert.equal(seen.at(-1), 'link_expired');
 });
 
-for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched']) {
+for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched', 'operator']) {
   test(`linked receiver handles a stalled ${stall} read without widening access`, async t => {
     const { ManagedConversation } = await import('../src/components/OriginalConversations');
     const { t: tr } = await import('../src/i18n');
@@ -479,7 +479,8 @@ for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched']) 
     });
     let ui!: ReactTestRenderer;
     await act(async () => { ui = create(React.createElement(ManagedConversation, {
-      handoff, active: true, readOnly: true, token: 'test',
+      handoff, active: true, readOnly: stall !== 'operator', token: 'test',
+      operatorLinkId: stall === 'operator' ? 'reader' : undefined,
     })); });
     t.after(async () => {
       await act(async () => ui.unmount());
@@ -507,7 +508,8 @@ for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched']) 
       await act(async () => alert.findByType('button').props.onClick());
     }
     assert.match(text(), /Verified result/);
-    assert.doesNotMatch(text(), /Hidden preparation|data-managed-(advance|continue)|textarea/);
+    assert.doesNotMatch(text(), /Hidden preparation|data-managed-(advance|continue)/);
+    assert.equal(ui.root.findAllByType('textarea').length, stall === 'operator' ? 1 : 0);
     assert.deepEqual(new Set(reads), new Set(['GET ' + directory, 'GET ' + base + '/received',
       'GET ' + base + '/received/native-turn?agent_id=editor']));
 
@@ -517,6 +519,7 @@ for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched']) 
     await act(async () => t.mock.timers.tick(10_000));
     assert.equal(checks, priorChecks + 1);
     assert.doesNotMatch(text(), /Verified result/);
+    assert.equal(ui.root.findAllByType('textarea').length, 0);
     assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
     await act(async () => t.mock.timers.tick(60_000));
     assert.equal(checks, priorChecks + 1, 'a denial stops background polling');

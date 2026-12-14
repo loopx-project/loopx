@@ -15,6 +15,8 @@ const goalSection = (value: string | null | undefined): GoalSection | null =>
 
 /** A Goal the overview should open, and the section a link named (the old page's tab, or `section=`). */
 export interface GoalRequest {
+  /** Local navigation only. Never serialize a managed receiver into a shared URL. */
+  original?: import('./original-conversations').OriginalConversation;
   goalId: string | null;
   section?: GoalSection | null;
   reportId?: string | null;

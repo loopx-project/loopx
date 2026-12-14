@@ -723,6 +723,15 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
     def run(instance, context, *extra, resume_key=None):
         return smoke["_run_cli"](arguments(instance, context, *extra, resume_key=resume_key))
 
+    if not recover_first:
+        preview = arguments("initial-role-pair", "fresh", "--codex-controller-input")
+        preview.remove("--execute")
+        code, plan = smoke["_run_cli"](preview)
+        assert code == 0 and plan["status"] == "preview", plan
+        assert not list((runtime / "goals" / goal / "turns").glob("*.json"))
+        assert smoke["_quota_spend_count"](runtime) == 0
+        assert not list(probe.iterdir())
+
     if recover_first:
         from loopx.control_plane.turn_driver import codex_roles
 
@@ -764,6 +773,10 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
     different_creation["goals"][0]["creation_operation_id"] = "goal-create:replacement"
     registry.write_text(json.dumps(different_creation))
     try:
+        preview = arguments("changed-role-creation", "fresh", "--codex-controller-input")
+        preview.remove("--execute")
+        code, rejected = smoke["_run_cli"](preview)
+        assert code == 1 and "requires the original canonical Goal creation" in rejected["error"]
         code, creation_changed = run("changed-role-creation", "resume", *continuation)
         assert code == 1 and "requires the original canonical Goal creation" in creation_changed["error"]
         assert activity.read_bytes() == before and smoke["_quota_spend_count"](runtime) == 1

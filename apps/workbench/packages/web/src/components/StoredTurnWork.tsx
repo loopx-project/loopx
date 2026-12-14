@@ -82,11 +82,11 @@ function StoredTurnWork({ sessionId, turnId, token, onResize }: {
         <div ref={body} className="work-body core-work-timeline" id={panelId} aria-busy={result === undefined}>
           <ResourceStatus resource={{ loading: result === undefined, error: result === null, retry: () => setLoaded(undefined) }} />
           {result && (result.outcomes ? <span className="muted">{t('loopx.workSteps.outcomes')}</span>
-            : !result.count ? <span className="muted">{t('loopx.workSteps.empty')}</span>
+            : !result.steps.length ? <span className="muted">{t('loopx.workSteps.empty')}</span>
             : <>
               {result.partial && <span className="muted">{t('loopx.workSteps.partial')}</span>}
               <CoreWorkTimeline steps={result.steps.slice(0, visible)} live={false} />
-              {result.count > visible && <HistoryMore onClick={() => setVisible(n => n + PAGE_SIZE)} />}
+              {result.steps.length > visible && <HistoryMore onClick={() => setVisible(n => n + PAGE_SIZE)} />}
             </>)}
         </div>
       )}

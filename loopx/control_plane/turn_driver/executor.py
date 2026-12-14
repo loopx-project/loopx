@@ -115,7 +115,7 @@ from .replan_successor import (
 from .post_settlement import PostSettlement, recover_post_settlement, run_post_settlement_callback
 from ..capability_hooks import capability_result_fields, project_turn_context
 from ..reward_memory import reward_memory_automation_enabled
-from .session_recovery import SessionBindingResolver
+from .session_recovery import HostResultWithStoredSession, SessionBindingResolver, build_host_recovery_record
 from .settlement import (
     SourceJournalPersist,
     TurnEffectResolver,
@@ -510,6 +510,9 @@ def validate_loopx_turn_host_result(
             field,
             limit=limit,
             required=material and field not in {"summary", "vision_unchanged_reason"},
+            # Fresh material results can use the existing classification fallback.
+            # Never normalize away a malformed persisted receipt.
+            omit_if_overlong=field == "summary" and material and not from_journal,
             errors=errors,
         )
         if text:
@@ -934,6 +937,7 @@ def _host_result_stage(
         if isinstance(journal.get("host_result"), dict)
         else None
     )
+    stored_session_digest = None
     candidate = None
     checked_role_receipt: tuple[dict[str, Any], dict[str, Any]] | None = None
     if "typed_result" not in completed_phases:
@@ -1061,6 +1065,8 @@ def _host_result_stage(
                 terminal["error_code"] = rejected_launch
             return None, [], terminal
         value = host_observation["value"]
+        if isinstance(value, HostResultWithStoredSession):
+            stored_session_digest = value.native_session_sha256
         candidate = value.candidate if isinstance(value, HostResultWithSessionCandidate) else None
         result = dict(value)
         completed_phases = list(TRANSACTION_PHASES[:2])
@@ -1093,6 +1099,10 @@ def _host_result_stage(
             result_kind=LoopXTurnResultKind.VALIDATION_FAILED.value,
             validation_stage="host_result_contract",
         )
+        if stored_session_digest is not None:
+            journal["host_recovery"] = build_host_recovery_record(
+                "resume_session", native_session_sha256=stored_session_digest,
+            )
         persist_journal(journal)
         return (
             None,

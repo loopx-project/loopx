@@ -57,6 +57,8 @@ export interface LoopxBinding {
   /** Only on live views. Retained checkpoints never hold a service restart. */
   handoffInProgress?: boolean;
   nativeHistory?: boolean;
+  /** Read projection only. Null means absent from a complete Core attachment scan. */
+  attachedAgentId?: string | null;
 }
 
 /** Bindings live in their own file, so removing this adapter leaves the thread store untouched. */
