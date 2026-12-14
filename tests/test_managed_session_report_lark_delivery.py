@@ -695,6 +695,7 @@ def test_resolve_managed_session_report_lark_target_real_extension_activation(
     tmp_path: Path,
 ) -> None:
     """Real resolve_extension_activation returns enabled+doctor_verified (not active) and must resolve."""
+    from loopx.extensions import lark
     from loopx.extensions.runtime import (
         default_extension_state_file,
         disable_extension,
@@ -756,7 +757,7 @@ def test_resolve_managed_session_report_lark_target_real_extension_activation(
     )
     runtime_root = tmp_path / "runtime"
     state_file = default_extension_state_file(str(runtime_root))
-    manifest = Path(__file__).resolve().parents[1] / "loopx/extensions/lark/extension.toml"
+    manifest = Path(lark.__file__).with_name("extension.toml")
     install_extension(manifest, state_file=state_file, execute=True)
 
     resolved = resolve_managed_session_report_lark_target(
