@@ -38,6 +38,8 @@ import { cadenceLabel } from './AgentHandoffDialog';
 import { clockLabel } from '../timeline';
 import { ChatMessagePreview, TurnResultMessage } from './ChatMessagePreview';
 import { EntityMarkdown } from './EntityMarkdown';
+import { StewardWorkSteps } from './StewardWorkSteps';
+import { storedTurnWork } from './StoredTurnWork';
 
 export const ORIGINAL_POLL_BASE_MS = 10_000;
 export const ORIGINAL_POLL_MAX_MS = 60_000;
@@ -94,12 +96,8 @@ type View =
   | { kind: 'list'; rows: OriginalConversation[] }
   | { kind: 'history'; messages: ManagerMessage[]; imagesEnabled: boolean };
 
-type LiveTurnView = {
-  turnId: string;
-  answer: string;
-  steps: string[];
+type LiveTurnView = Pick<ManagerTurn, 'turnId' | 'startedAt' | 'answer' | 'steps' | 'workSteps' | 'earlierSteps' | 'error'> & {
   steered: SteeringUpdate[];
-  error: string | null;
 };
 
 export function ContinuationSwitch({ checked, disabled, onChange, launching, handoff }: {
@@ -128,7 +126,7 @@ function initialManagerTurn(turn: ManagerActiveTurn): ManagerTurn {
     workSteps: [],
     state: 'streaming',
     error: null,
-    startedAt: turn.startedAt ?? new Date().toISOString(),
+    startedAt: turn.startedAt ?? undefined,
     endedAt: null,
   };
 }
@@ -460,7 +458,7 @@ function AgentConversations({
     const streamController = new AbortController();
     pausePollingRef.current?.();
     let fold = initialManagerTurn(activeTurn);
-    setLiveTurn({ turnId: activeTurn.turnId, answer: '', steps: [], steered: [], error: null });
+    setLiveTurn({ ...fold, steered: [] });
 
     void (async () => {
       try {
@@ -474,12 +472,12 @@ function AgentConversations({
             const message = typeof payload?.message === 'string' && payload.message.trim()
               ? payload.message.trim() : t('loopx.original.steerSent');
             fold = applyManagerEvent(fold, event);
-            const { answer, steps, error } = fold;
+            const { answer, steps, workSteps, earlierSteps, startedAt, error } = fold;
             setLiveTurn(prev => {
               if (prev?.turnId !== activeTurn.turnId) return prev;
               const steered = payload && (!id || !prev.steered.some(update => update.id === id))
                 ? [...prev.steered, { id, message, messageId }] : prev.steered;
-              return { ...prev, answer, steps, error, steered };
+              return { ...prev, answer, steps, workSteps, earlierSteps, startedAt, error, steered };
             });
           },
         });
@@ -720,13 +718,18 @@ function AgentConversations({
     }
   }
 
-  const liveBubble = view.kind === 'history' && liveTurn ? (
+  const liveBubble = view.kind === 'history' && liveTurn && !preparationIds.has(liveTurn.turnId) ? (
     <div className="row assistant streaming original-live-turn" data-live-turn={liveTurn.turnId} role="status">
-      <header className="original-message-meta">
-        <span className="loopx-status-dot is-live" aria-hidden="true" />
-        <strong>{agentId}</strong>
-        <span className="original-live-phase">{liveTurn.steps.at(-1) || t('loopx.original.liveStreaming')}</span>
-      </header>
+      <StewardWorkSteps
+        key={liveTurn.turnId}
+        initiallyOpen
+        live
+        turnState={activeTurn?.status === 'interrupting' ? 'stopping' : 'streaming'}
+        startedAt={liveTurn.startedAt}
+        statusSteps={liveTurn.steps}
+        steps={liveTurn.workSteps ?? []}
+        earlierSteps={liveTurn.earlierSteps}
+      />
       {liveTurn.steered.filter(item => !item.messageId || view.kind !== 'history'
         || !view.messages.some(message => message.id === item.messageId)).map((item, idx) => (
         <div key={item.id || idx} className="original-live-steered">
@@ -739,6 +742,7 @@ function AgentConversations({
   ) : null;
 
   const history = view.kind === 'history' ? view.messages : undefined;
+  const processFor = storedTurnWork(history, token, selected?.sessionId, activeTurn?.turnId);
   const notice = !activeTurn && control?.continueGoal
     ? continuationNotice(control.continuation, Date.now(), history) : null;
   const lastMessageAt = history?.at(-1)?.createdAt;
@@ -890,6 +894,7 @@ function AgentConversations({
     {directReader && !initial && liveBubble}
     {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader && !initial ? newestTurnsFirst(view.messages) : view.messages).map((message, index) =>
       <li key={message.id} className={message.role === 'user' ? 'row user' : 'row assistant'}>
+        {active && message.turnId && !preparationIds.has(message.turnId) && processFor(message)}
         {message.role === 'user' ? <div className="bubble">
           <ConversationImages images={message.images} />
           {message.origin === 'native_loopx' && <span className="term-chip">LoopX</span>}

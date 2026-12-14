@@ -25,6 +25,7 @@ import type {
 } from '../loopx/steward-board';
 import { formatScopeFolderTail } from '../loopx/supervision';
 import { StewardWorkSteps } from './StewardWorkSteps';
+import { storedTurnWork } from './StoredTurnWork';
 import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
   hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, openGoalStewardSession, openManagerSession,
@@ -1160,6 +1161,7 @@ export function StewardConversation({
   const hasInlineCards = streamCards.length > 0 || retainedEscalationReceipts.length > 0;
   const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
   const groupedMessages = messages ? groupStewardMessages(messages) : null;
+  const processFor = storedTurnWork(messages, token, sessionId, turn?.turnId);
   const handleEntityOpen = (target: EntityTarget) => {
     if (onOpenEntity) {
       onOpenEntity(target);
@@ -1231,6 +1233,7 @@ export function StewardConversation({
               <div className="steward-bg-fold-body">
                 {entry.messages.map(m => (
                   <div key={m.id} className={`row ${m.role === 'user' ? 'user' : 'assistant'}`}>
+                    {processFor(m)}
                     <EntityMarkdown
                       text={m.text}
                       entityIndex={entityIndex}
@@ -1246,6 +1249,7 @@ export function StewardConversation({
           )
           : entry.message.role === 'error' ? (
               <div key={entry.message.id} className="row assistant" data-message-key={entry.message.id}>
+                {processFor(entry.message)}
                 <p className="goal-failure"><strong>{t('status.error')}</strong> · {entry.message.text}</p>
               </div>
             ) : entry.message.role === 'user'
@@ -1267,6 +1271,7 @@ export function StewardConversation({
                 );
               })()
             : <Fragment key={entry.message.id}>
+                {processFor(entry.message)}
                 <div className="row assistant" data-message-key={entry.message.id}>
                   <EntityMarkdown
                     text={entry.message.text}
@@ -1290,6 +1295,7 @@ export function StewardConversation({
             key={turn.turnId}
             statusSteps={turn.steps}
             steps={turn.workSteps ?? []}
+            earlierSteps={turn.earlierSteps}
             turnState={turn.state}
             live={turn.state === 'sending' || turn.state === 'streaming' || turn.state === 'stopping'}
             stopping={turn.state === 'stopping'}

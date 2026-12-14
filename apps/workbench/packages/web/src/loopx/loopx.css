@@ -1314,12 +1314,6 @@
   margin: 16px 0;
 }
 
-.original-message-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.original-live-phase {
-  font-size: 12px;
-  color: var(--muted);
-}
-
 .original-live-steered {
   margin: 6px 0 4px;
   padding-left: 8px;
@@ -2805,7 +2799,7 @@ button.goal-distance-chip:hover {
    Slice 5: ThreadView-aligned borderless Steward execution row & hairline
    compact tool timeline (zero card shell, zero status waterfall, >= 12px).
    ========================================================================== */
-.steward-work-steps {
+.row.work.steward-work-steps {
   min-width: 0;
   max-width: 100%;
   margin: 2px 0;
@@ -2899,6 +2893,24 @@ button.goal-distance-chip:hover {
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
+}
+
+.core-work-timeline,
+.core-work-timeline .work-note,
+.core-work-timeline .step-run {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.original-messages .row.stored-turn-work,
+.original-live-turn .row.steward-work-steps {
+  margin-bottom: 6px;
+}
+
+.stored-turn-work .steward-work-steps-trigger {
+  flex-wrap: wrap;
+  white-space: normal;
 }
 
 .steward-work-steps-list {

@@ -914,6 +914,22 @@ test('live steward turn merges 16 noisy status events and work steps into one co
     });
     assert.equal(renderer!.root.findAllByProps({ 'data-steward-progress-bar': 'steps' }).length, 0);
     assert.match(JSON.stringify(renderer!.toJSON()), /Final stored reply/);
+    const history = renderer!.root.findByProps({ 'data-stored-turn-work': 't-s5' });
+    assert.equal(history.props['aria-expanded'], false);
+    await act(async () => { history.props.onClick(); await tick(); });
+    await act(async () => {
+      emit('answer.delta', { text: 'Read the plan' });
+      emit('agent.phase', { step: { id: 's1', kind: 'command', state: 'completed', title: 'npm test' } });
+      emit('turn.completed', { response: { message: 'Other reply' } });
+      streamController.close();
+      await tick();
+    });
+    const replay = JSON.stringify(renderer!.toJSON());
+    assert.match(replay, /Read the plan.*运行测试.*Final stored reply/);
+    const command = renderer!.root.findByProps({ 'data-work-step': 's1' });
+    await act(async () => command.findByType('button').props.onClick());
+    assert.match(JSON.stringify(renderer!.toJSON()), /npm test/);
+    assert.doesNotMatch(replay, /Other reply/);
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;

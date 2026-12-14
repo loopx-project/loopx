@@ -1316,7 +1316,11 @@ export function durationLabel(startedAt: string, endedAt: string | null): string
 /** A tool call's own duration. Short calls keep one decimal, so instant calls do not all read "0s". */
 export function stepDurationLabel(startedAt?: string, endedAt?: string): string {
   if (!startedAt || !endedAt) return '';
-  const secs = Math.max(0, (Date.parse(endedAt) - Date.parse(startedAt)) / 1000);
+  return stepElapsedLabel(Date.parse(endedAt) - Date.parse(startedAt));
+}
+
+export function stepElapsedLabel(milliseconds: number): string {
+  const secs = Math.max(0, milliseconds / 1000);
   if (secs < 10) return t('duration.seconds', secs.toFixed(1));
   return wholeDurationLabel(secs);
 }

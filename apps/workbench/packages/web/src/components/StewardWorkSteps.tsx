@@ -1,6 +1,8 @@
-import { useEffect, useId, useMemo, useState } from 'react';
+import { Fragment, memo, useId, useMemo, useState } from 'react';
 import { t } from '../i18n';
-import { durationLabel } from '../timeline';
+import { stepElapsedLabel, workSections, type WorkEntry } from '../timeline';
+import { EntityMarkdown } from './EntityMarkdown';
+import { RUN_FOLD_MIN, WorkRun, useWorkDuration } from './WorkTimeline';
 import type { ManagerTurnState } from '../loopx/manager';
 import type { ManagerWorkStep } from '../loopx/manager-steps';
 import {
@@ -26,21 +28,7 @@ function StewardWorkLabel({
   endedAt?: string | null;
   phaseLabel?: string;
 }) {
-  const [now, setNow] = useState(() => new Date(Date.now()).toISOString());
-  useEffect(() => {
-    if (!live || !startedAt) return;
-    const tick = () => setNow(new Date(Date.now()).toISOString());
-    tick();
-    const timer = setInterval(tick, 1000);
-    const hasDoc = typeof document !== 'undefined' && typeof document.addEventListener === 'function';
-    if (hasDoc) document.addEventListener('visibilitychange', tick);
-    return () => {
-      clearInterval(timer);
-      if (hasDoc) document.removeEventListener('visibilitychange', tick);
-    };
-  }, [live, startedAt]);
-
-  const time = startedAt ? durationLabel(startedAt, live ? now : (endedAt ?? now)) : '';
+  const time = useWorkDuration(live, startedAt, endedAt);
   let label: string;
   if (stopping) {
     label = time ? `${t('loopx.stopping')} · ${time}` : t('loopx.stopping');
@@ -59,7 +47,9 @@ function StewardWorkLabel({
 export interface StewardWorkStepsProps {
   /** Raw activity phase labels from turn.steps; protocol-ack noise is filtered out. */
   statusSteps?: readonly string[];
-  /** Bounded live-only Core work steps; stored history remains authoritative once the turn ends. */
+  initiallyOpen?: boolean;
+  earlierSteps?: boolean;
+  /** Visible, bounded steps from the Core stream. */
   steps: readonly ManagerWorkStep[];
   live: boolean;
   stopping?: boolean;
@@ -69,11 +59,10 @@ export interface StewardWorkStepsProps {
   endedAt?: string | null;
 }
 
-/**
- * ThreadView-aligned borderless execution line and hairline compact tool timeline for the steward.
- * Live preview only: terminal readback replaces this with the Core's stored conversation.
- */
+/** Live progress for both steward and managed turns. */
 export function StewardWorkSteps({
+  initiallyOpen = false,
+  earlierSteps = false,
   statusSteps = [],
   steps,
   live,
@@ -82,8 +71,9 @@ export function StewardWorkSteps({
   startedAt = null,
   endedAt = null,
 }: StewardWorkStepsProps) {
-  const [open, setOpen] = useState(false);
-  const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [expanded, setExpanded] = useState<boolean>();
+  const chronological = initiallyOpen || steps.some(step => step.note);
+  const open = expanded ?? chronological;
   const panelId = useId();
   const isStopping = stopping || turnState === 'stopping';
 
@@ -105,7 +95,7 @@ export function StewardWorkSteps({
       headline === t('loopx.stewardSending') ||
       headline === t('loopx.stewardThinking');
     return (
-      <section className="row work steward-work-steps is-status-only" aria-label={t('loopx.stewardSteps')}>
+      <section className="row work steward-work-steps is-status-only" aria-label={t('loopx.workSteps.inspect')}>
         <div
           className="work-toggle steward-work-steps-bar"
           role="status"
@@ -138,17 +128,8 @@ export function StewardWorkSteps({
   const showActiveSummary = live && !open && activeCount > 0 && Boolean(activeTitle);
   const showStatusHeadline = live && !open && !showActiveSummary && Boolean(activeTitle) && activeTitle !== t('loopx.workSteps.working');
 
-  const toggleRow = (id: string) => {
-    setExpandedIds(current => {
-      const next = new Set(current);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
   return (
-    <section className="row work steward-work-steps" aria-label={t('loopx.stewardSteps')}>
+    <section className="row work steward-work-steps" aria-label={t('loopx.workSteps.inspect')}>
       <button
         type="button"
         className={`work-toggle steward-work-steps-trigger${open ? ' is-open' : ''}`}
@@ -156,7 +137,7 @@ export function StewardWorkSteps({
         {...(turnState ? { 'data-turn-state': turnState } : {})}
         aria-expanded={open}
         aria-controls={panelId}
-        onClick={() => setOpen(value => !value)}
+        onClick={() => setExpanded(!open)}
       >
         {live ? <span className="steward-work-breath-dot" aria-hidden="true" /> : null}
         <StewardWorkLabel
@@ -167,7 +148,7 @@ export function StewardWorkSteps({
           endedAt={endedAt}
         />
         {!showActiveSummary ? (
-          <span className="muted steward-work-steps-count">· {t('view.steps', steps.length)}</span>
+          <span className="muted steward-work-steps-count">· {t(earlierSteps ? 'loopx.workSteps.recent' : 'view.steps', steps.length)}</span>
         ) : null}
         {showActiveSummary ? (
           <span className="work-active" title={activeTitle}>· {t('view.runningSteps', activeCount, activeTitle)}</span>
@@ -182,109 +163,165 @@ export function StewardWorkSteps({
       </button>
 
       {open ? (
-        <div id={panelId} className="work-body steward-work-steps-panel" data-steward-steps-panel="true">
-          <ul className="steward-work-steps-list">
-            {groups.map(group => {
-              const single = group.items.length === 1 ? group.items[0]! : null;
-              const isExpanded = group.expandable && expandedIds.has(group.id);
-              const detailId = `${panelId}-detail-${group.id}`;
-              const badge = group.state === 'failed'
-                ? (group.exitCode !== undefined && group.exitCode !== 0
-                  ? t('loopx.workSteps.exit', group.exitCode)
-                  : t('loopx.workSteps.failed'))
-                : group.state === 'unknown'
-                  ? t('loopx.workSteps.unknown')
-                  : group.state === 'running'
-                    ? t('step.running')
-                    : null;
-
-              const rowInner = (
-                <>
-                  <span className={`steward-step-ico is-${group.state}`} aria-hidden="true">
-                    <ActivityIcon kind={group.activityKind} size={15} />
-                  </span>
-                  <span className="step-title steward-work-step-title" title={group.title}>{group.title}</span>
-                  {group.items.length > 1 ? (
-                    <span className="steward-work-step-mult">×{group.items.length}</span>
-                  ) : null}
-                  {badge ? (
-                    <span className={`step-status steward-work-step-badge is-${group.state}`}>{badge}</span>
-                  ) : null}
-                </>
-              );
-
-              return (
-                <li
-                  key={group.id}
-                  className={`step ${group.state} steward-work-step-item is-${group.state}${isExpanded ? ' is-expanded' : ''}`}
-                  data-step-state={group.state}
-                  {...(single
-                    ? { 'data-work-step': single.step.id }
-                    : { 'data-work-step-group': group.groupKey, 'data-work-step-count': group.items.length })}
-                >
-                  {group.expandable ? (
-                    <button
-                      type="button"
-                      className="step-head steward-work-step-row is-expandable"
-                      aria-expanded={isExpanded}
-                      aria-controls={detailId}
-                      onClick={() => toggleRow(group.id)}
-                    >
-                      {rowInner}
-                    </button>
-                  ) : (
-                    <div className="step-head steward-work-step-row">{rowInner}</div>
-                  )}
-
-                  {isExpanded ? (
-                    single ? (
-                      <div id={detailId} className="step-detail steward-work-step-detail">
-                        <div className="step-detail-content">
-                          {single.fullTarget ? (
-                            <div className="steward-work-step-target">{single.fullTarget}</div>
-                          ) : null}
-                          {single.rawDetail ? (
-                            <pre className={single.isShellCommand ? 'step-command steward-work-step-code' : 'steward-work-step-code'}>
-                              <code>{single.rawDetail}</code>
-                            </pre>
-                          ) : null}
-                        </div>
-                      </div>
-                    ) : (
-                      <div id={detailId} className="step-detail steward-work-step-detail is-group">
-                        <div className="step-detail-content">
-                          <ul className="steward-work-step-sublist">
-                            {group.items.map((item, idx) => (
-                              <li
-                                key={item.step.id}
-                                className="steward-work-step-subitem"
-                                data-work-step={item.step.id}
-                              >
-                                <div className="steward-work-step-subhead">
-                                  <span className={`steward-step-ico is-${item.step.state === 'running' && !live ? 'unknown' : item.step.state}`} aria-hidden="true">
-                                    <ActivityIcon kind={item.activityKind} size={13} />
-                                  </span>
-                                  <span className="steward-work-step-sublabel">{item.step.title || item.title}</span>
-                                  <span className="steward-work-step-subidx">#{idx + 1}</span>
-                                </div>
-                                {item.rawDetail && item.rawDetail !== item.step.title ? (
-                                  <pre className={item.isShellCommand ? 'step-command steward-work-step-code' : 'steward-work-step-code'}>
-                                    <code>{item.rawDetail}</code>
-                                  </pre>
-                                ) : null}
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      </div>
-                    )
-                  ) : null}
-                </li>
-              );
-            })}
-          </ul>
+        <div id={panelId} className={chronological ? 'work-body core-work-timeline' : 'work-body steward-work-steps-panel'} data-steward-steps-panel="true">
+          {chronological
+            ? <CoreWorkTimeline steps={steps} live={live} />
+            : <StepList groups={groups} live={live} />}
         </div>
       ) : null}
     </section>
+  );
+}
+
+const WorkNote = memo(function WorkNote({ text }: { text: string }) {
+  return <EntityMarkdown className="markdown work-note" text={text} />;
+});
+
+/** Use the chat timeline's note boundaries and call counts, keeping Core's own detail renderer. */
+export const CoreWorkTimeline = memo(function CoreWorkTimeline({ steps, live }: { steps: readonly ManagerWorkStep[]; live: boolean }) {
+  const byId = new Map(steps.map(step => [step.id, step]));
+  const entries: WorkEntry[] = [];
+  for (const step of steps) {
+    const { id, title, state: status, note } = step;
+    if (note) entries.push({ kind: 'note', key: 'note-' + id, text: note });
+    const kind = step.kind === 'command'
+      ? step.verb === 'read' || step.verb === 'search' ? step.verb : 'execute'
+      : step.kind === 'file_change' ? 'edit' : step.kind;
+    entries.push({ kind: 'step', step: { id, title, kind, status, diffs: [] } });
+  }
+  const rows = (items: typeof steps) => <StepList groups={groupStewardWorkSteps(items, live)} live={live} />;
+  return <>{workSections(entries).map(section => {
+    if (section.kind === 'note') return <WorkNote key={section.key} text={section.text} />;
+    if (section.kind !== 'run') return null;
+    // Split at failures and active commands so folding never reorders them.
+    const spans: (typeof section.steps)[] = [];
+    for (const step of section.steps) {
+      const previous = spans.at(-1);
+      if (previous && (previous[0].status === 'completed') === (step.status === 'completed')) previous.push(step);
+      else spans.push([step]);
+    }
+    return spans.map(span => {
+      const key = span[0].id;
+      const render = () => rows(span.map(step => byId.get(step.id)!));
+      return span.length >= RUN_FOLD_MIN && span[0].status === 'completed'
+        ? <WorkRun key={key} steps={span}>{render}</WorkRun>
+        : <Fragment key={key}>{render()}</Fragment>;
+    });
+  })}</>;
+});
+
+function StepList({ groups, live }: { groups: ReturnType<typeof groupStewardWorkSteps>; live: boolean }) {
+  const panelId = useId();
+  const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleRow = (id: string) => {
+    setExpandedIds(current => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  return (
+    <ul className="steward-work-steps-list">
+      {groups.map(group => {
+        const single = group.items.length === 1 ? group.items[0]! : null;
+        const isExpanded = group.expandable && expandedIds.has(group.id);
+        const detailId = `${panelId}-detail-${group.id}`;
+        const badge = group.state === 'failed'
+          ? (group.exitCode !== undefined && group.exitCode !== 0
+            ? t('loopx.workSteps.exit', group.exitCode)
+            : t('loopx.workSteps.failed'))
+          : group.state === 'unknown'
+            ? t('loopx.workSteps.unknown')
+            : group.state === 'running'
+              ? t('step.running')
+              : single?.step.duration_ms === undefined ? null : stepElapsedLabel(single.step.duration_ms);
+
+        const rowInner = (
+          <>
+            <span className={`steward-step-ico is-${group.state}`} aria-hidden="true">
+              <ActivityIcon kind={group.activityKind} size={15} />
+            </span>
+            <span className="step-title steward-work-step-title" title={group.title}>{group.title}</span>
+            {group.items.length > 1 ? (
+              <span className="steward-work-step-mult">×{group.items.length}</span>
+            ) : null}
+            {badge ? (
+              <span className={`step-status steward-work-step-badge is-${group.state}`}>{badge}</span>
+            ) : null}
+          </>
+        );
+
+        return (
+          <li
+            key={group.id}
+            className={`step ${group.state} steward-work-step-item is-${group.state}${isExpanded ? ' is-expanded' : ''}`}
+            data-step-state={group.state}
+            {...(single
+              ? { 'data-work-step': single.step.id }
+              : { 'data-work-step-group': group.groupKey, 'data-work-step-count': group.items.length })}
+          >
+            {group.expandable ? (
+              <button
+                type="button"
+                className="step-head steward-work-step-row is-expandable"
+                aria-expanded={isExpanded}
+                aria-controls={detailId}
+                onClick={() => toggleRow(group.id)}
+              >
+                {rowInner}
+              </button>
+            ) : (
+              <div className="step-head steward-work-step-row">{rowInner}</div>
+            )}
+
+            {isExpanded ? (
+              single ? (
+                <div id={detailId} className="step-detail steward-work-step-detail">
+                  <div className="step-detail-content">
+                    {single.fullTarget ? (
+                      <div className="steward-work-step-target">{single.fullTarget}</div>
+                    ) : null}
+                    {single.rawDetail ? (
+                      <pre className={single.isShellCommand ? 'step-command steward-work-step-code' : 'steward-work-step-code'}>
+                        <code>{single.rawDetail}</code>
+                      </pre>
+                    ) : null}
+                  </div>
+                </div>
+              ) : (
+                <div id={detailId} className="step-detail steward-work-step-detail is-group">
+                  <div className="step-detail-content">
+                    <ul className="steward-work-step-sublist">
+                      {group.items.map((item, idx) => (
+                        <li
+                          key={item.step.id}
+                          className="steward-work-step-subitem"
+                          data-work-step={item.step.id}
+                        >
+                          <div className="steward-work-step-subhead">
+                            <span className={`steward-step-ico is-${item.step.state === 'running' && !live ? 'unknown' : item.step.state}`} aria-hidden="true">
+                              <ActivityIcon kind={item.activityKind} size={13} />
+                            </span>
+                            <span className="steward-work-step-sublabel">{item.step.title || item.title}</span>
+                            <span className="steward-work-step-subidx">#{idx + 1}</span>
+                          </div>
+                          {item.rawDetail && item.rawDetail !== item.step.title ? (
+                            <pre className={item.isShellCommand ? 'step-command steward-work-step-code' : 'steward-work-step-code'}>
+                              <code>{item.rawDetail}</code>
+                            </pre>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              )
+            ) : null}
+          </li>
+        );
+      })}
+    </ul>
   );
 }
