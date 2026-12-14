@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ...agent_registry import registered_agent_ids_for_goal
+from ...paths import registry_project_root
 from ..projects.registry_codec import source_session_registry_transaction, load_project_registry
 from ..quota.accounting_admission import quota_accounting_admission
 from ..coordination.local_authority import local_authority_is_promoted
@@ -56,6 +57,31 @@ def _replan_readback(derived: Mapping[str, Any], inventory: list[dict[str, Any]]
     return rows
 
 
+def _configured_source_runtime_root(
+    registry: Mapping[str, Any],
+    *,
+    registry_path: Path,
+) -> Path:
+    configured = registry.get("common_runtime_root")
+    if not isinstance(configured, str) or not configured.strip():
+        raise ValueError("source Goal requires its configured runtime root")
+    candidate = Path(configured.strip()).expanduser()
+    if not candidate.is_absolute():
+        candidate = registry_project_root(registry_path) / candidate
+    return candidate.resolve()
+
+
+def _anchor_explicit_runtime_root(
+    runtime_root: Path,
+    *,
+    registry_path: Path,
+) -> Path:
+    candidate = runtime_root.expanduser()
+    if not candidate.is_absolute():
+        candidate = registry_project_root(registry_path) / candidate
+    return candidate.resolve()
+
+
 @effect_runtime_request_scope()
 def _execute_goal_amendment(
     *, registry_path: Path, goal_id: str, goal_instance_id: str,
@@ -71,10 +97,7 @@ def _execute_goal_amendment(
     # Preserve quota's index -> source -> canonical-writer lock order. The
     # runtime borrows these guards so caller timeout cannot discard its basis.
     initial = load_project_registry(registry_path)
-    configured_root = initial.get("common_runtime_root")
-    if not isinstance(configured_root, str) or not configured_root:
-        raise ValueError("source Goal requires its configured runtime root")
-    root = Path(configured_root).expanduser().resolve()
+    root = _configured_source_runtime_root(initial, registry_path=registry_path)
     lock_goal_ref = requested
     if operation in {"inspect", "request_basis", "receipt"}:
         lock_goal_ref, _ = current_goal_ref(initial, goal_id=goal_id, require_active=False)
@@ -83,12 +106,9 @@ def _execute_goal_amendment(
         with source_session_registry_transaction(registry_path, operation="goal_amendment_source_read") as transaction:
             registry = transaction.payload_copy()
             goal_ref, goal = current_goal_ref(registry, goal_id=goal_id, require_active=operation not in {"inspect", "request_basis", "receipt", "abort_request"})
-            configured = registry.get("common_runtime_root")
-            if not isinstance(configured, str) or not configured:
-                raise ValueError("source Goal requires its configured runtime root")
-            if root != Path(configured).expanduser().resolve():
+            if root != _configured_source_runtime_root(registry, registry_path=registry_path):
                 raise ValueError("source Goal runtime changed while acquiring its read guards")
-            if runtime_root is not None and runtime_root.expanduser().resolve() != root:
+            if runtime_root is not None and _anchor_explicit_runtime_root(runtime_root, registry_path=registry_path) != root:
                 raise ValueError("amendment runtime root does not match source Goal routing")
             if not local_authority_is_promoted(runtime_root=root, goal_id=goal_id):
                 raise ValueError("amendment requires existing canonical authority; it never promotes a provider")

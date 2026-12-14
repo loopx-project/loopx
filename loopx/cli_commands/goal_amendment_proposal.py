@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,7 @@ from ..control_plane.status.autonomous_replan_projection import (
 from ..control_plane.todos.contract import normalize_todo_claimed_by
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
 from ..history import load_registry
+from ..paths import registry_project_root
 from ..presentation.markdown import markdown_scalar
 from ..registry import find_registry_goal
 from ..runtime import validate_goal_id_path_segment
@@ -107,9 +109,16 @@ def admit_goal_amendment_proposal(
         ) from None
 
     effective_runtime_root = (
-        runtime_root
+        _anchor_runtime_root(
+            runtime_root,
+            registry_path=effective_registry_path,
+            field="runtime_root",
+        )
         if runtime_root is not None
-        else _runtime_root_from_registry(registry_payload)
+        else _runtime_root_from_registry(
+            registry_payload,
+            registry_path=effective_registry_path,
+        )
     )
     if effective_runtime_root is None:
         raise ValueError(
@@ -300,36 +309,67 @@ def handle_goal_amendment_proposal_command(
         return None
     goal_id: str | None = getattr(args, "goal_id", None)
     try:
-        runtime_root = Path(runtime_root_arg).expanduser() if runtime_root_arg else None
-        if getattr(args, "governed", None):
+        runtime_root = (
+            _anchor_runtime_root(
+                runtime_root_arg,
+                registry_path=registry_path,
+                field="--runtime-root",
+            )
+            if runtime_root_arg is not None
+            else None
+        )
+        raw_governed = getattr(args, "governed", None)
+        if raw_governed is not None:
             from ..control_plane.goals.goal_amendment_runtime import execute_goal_amendment
-            if args.list or args.proposal_json or args.project:
+
+            operation = _require_non_blank_str(raw_governed, flag="--governed")
+            if args.list or args.proposal_json is not None or args.project is not None:
                 raise ValueError("--governed cannot replace legacy submit/list/project routing")
-            if not goal_id or not args.goal_instance_id:
+            if goal_id is None or not goal_id.strip() or args.goal_instance_id is None or not args.goal_instance_id.strip():
                 raise ValueError("--governed requires --goal-id and --goal-instance-id")
-            parameters = {}
-            if args.request_json:
-                with Path(args.request_json).expanduser().open("rb") as stream:
+            safe_goal_id = validate_goal_id_path_segment(goal_id)
+            safe_instance_id = _require_non_blank_str(args.goal_instance_id, flag="--goal-instance-id")
+            actor_agent_id = (
+                _require_non_blank_str(args.agent_id, flag="--agent-id")
+                if args.agent_id is not None
+                else None
+            )
+            parameters: dict[str, Any] = {}
+            if args.request_json is not None:
+                request_json_path = _require_non_blank_str(args.request_json, flag="--request-json")
+                with Path(request_json_path).expanduser().open("rb") as stream:
                     raw = stream.read(256 * 1024 + 1)
                 if len(raw) > 256 * 1024:
                     raise ValueError("amendment request exceeds the complete 256 KiB limit")
                 parameters = json.loads(raw)
                 if not isinstance(parameters, dict):
                     raise ValueError("amendment request must be an object")
-            if args.operation_id:
+            if args.operation_id is not None:
+                operation_id = _require_non_blank_str(args.operation_id, flag="--operation-id")
                 if "operation_id" in parameters:
                     raise ValueError("supply operation_id once")
-                parameters["operation_id"] = args.operation_id
-            payload = execute_goal_amendment(registry_path=registry_path, goal_id=goal_id,
-                goal_instance_id=args.goal_instance_id, operation=args.governed,
-                actor_agent_id=args.agent_id, parameters=parameters,
-                runtime_root=runtime_root, execute=args.execute)
+                parameters["operation_id"] = operation_id
+            payload = execute_goal_amendment(
+                registry_path=registry_path,
+                goal_id=safe_goal_id,
+                goal_instance_id=safe_instance_id,
+                operation=operation,
+                actor_agent_id=actor_agent_id,
+                parameters=parameters,
+                runtime_root=runtime_root,
+                execute=args.execute,
+            )
             accepted = payload.get("ok") is True
             print_payload(payload, output_format(args), render_goal_amendment_proposal_markdown)
             return 0 if accepted else 1
-        if any(getattr(args, name, None) for name in ("goal_instance_id", "agent_id", "request_json", "operation_id", "execute")):
+        if any(
+            getattr(args, name, None) is not None and getattr(args, name, None) is not False
+            for name in ("goal_instance_id", "agent_id", "request_json", "operation_id", "execute")
+        ):
             raise ValueError("governed-operation flags require --governed")
         if args.list:
+            if getattr(args, "project", None) is not None:
+                _require_non_blank_str(args.project, flag="--project")
             payload = _handle_list(
                 goal_id=goal_id,
                 registry_path=registry_path,
@@ -356,14 +396,43 @@ def handle_goal_amendment_proposal_command(
     return exit_code
 
 
+def _require_non_blank_str(raw: str, *, flag: str) -> str:
+    value = raw.strip()
+    if not value:
+        raise ValueError(f"{flag} must not be blank")
+    return value
+
+
+def _anchor_runtime_root(
+    raw: Path | str,
+    *,
+    registry_path: Path,
+    field: str,
+) -> Path:
+    if isinstance(raw, Path):
+        text = os.fspath(raw)
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise ValueError(f"{field} must be a non-empty string path")
+    stripped = text.strip()
+    if not stripped:
+        raise ValueError(f"{field} must not be blank")
+    candidate = Path(stripped).expanduser()
+    if not candidate.is_absolute():
+        candidate = registry_project_root(registry_path) / candidate
+    return candidate.resolve()
+
+
 def _resolve_project(
     args: argparse.Namespace,
     *,
     goal_id: str | None,
     registry_path: Path,
 ) -> Path:
-    if getattr(args, "project", None):
-        return Path(args.project).expanduser()
+    raw_project = getattr(args, "project", None)
+    if raw_project is not None:
+        return Path(_require_non_blank_str(raw_project, flag="--project")).expanduser()
     if goal_id:
         resolved_project, _ = resolve_todo_state_path(
             registry_path=registry_path,
@@ -380,9 +449,21 @@ def _resolve_project(
 
 def _runtime_root_from_registry(
     registry_payload: dict[str, object],
+    *,
+    registry_path: Path,
 ) -> Path | None:
-    text = str(registry_payload.get("common_runtime_root") or "").strip()
-    return Path(text).expanduser() if text else None
+    raw = registry_payload.get("common_runtime_root")
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("registry common_runtime_root must be a string path")
+    if not raw.strip():
+        raise ValueError("registry common_runtime_root must not be blank")
+    return _anchor_runtime_root(
+        raw,
+        registry_path=registry_path,
+        field="registry common_runtime_root",
+    )
 
 
 def _resolve_goal_routing(
@@ -407,7 +488,8 @@ def _resolve_goal_routing(
        even though nothing failed. ``--project`` selects the Goal state
        directory for submit, not the registry.
     2. Runtime root: an explicit ``--runtime-root`` wins; otherwise the
-       selected registry's ``common_runtime_root``.
+       selected registry's ``common_runtime_root``. Relative roots anchor to
+       the selected registry's project root before passing to the runtime.
 
     Raises the same unreadable/invalid-registry and missing-runtime-root
     errors for both modes, before any journal read or write.
@@ -419,9 +501,18 @@ def _resolve_goal_routing(
         raise ValueError(f"goal registry is unreadable: {registry_path}") from None
     _require_registered_goal(registry_payload, goal_id=goal_id)
 
-    effective_runtime_root = runtime_root
-    if effective_runtime_root is None:
-        effective_runtime_root = _runtime_root_from_registry(registry_payload)
+    effective_runtime_root = (
+        _anchor_runtime_root(
+            runtime_root,
+            registry_path=registry_path,
+            field="runtime_root",
+        )
+        if runtime_root is not None
+        else _runtime_root_from_registry(
+            registry_payload,
+            registry_path=registry_path,
+        )
+    )
     if effective_runtime_root is None:
         raise ValueError(
             "proposal journal routing requires a runtime root "
@@ -436,7 +527,7 @@ def _handle_list(
     registry_path: Path,
     runtime_root: Path | None,
 ) -> dict[str, object]:
-    if not goal_id:
+    if goal_id is None or not goal_id.strip():
         raise ValueError("--list requires --goal-id")
     safe_goal_id = validate_goal_id_path_segment(goal_id)
 
@@ -461,17 +552,22 @@ def _handle_submit(
     registry_path: Path,
     runtime_root: Path | None,
 ) -> dict[str, object]:
-    if not getattr(args, "proposal_json", None):
+    raw_proposal_json = getattr(args, "proposal_json", None)
+    if raw_proposal_json is None:
         raise ValueError(
             "submit mode requires --proposal-json (or use --list for readback)"
         )
-    proposal = _read_json_object(args.proposal_json, "--proposal-json")
+    proposal_json_path = _require_non_blank_str(
+        raw_proposal_json,
+        flag="--proposal-json",
+    )
+    proposal = _read_json_object(proposal_json_path, "--proposal-json")
     proposal_goal_id_raw = str(proposal.get("goal_id") or "").strip()
     if not proposal_goal_id_raw:
         raise ValueError("proposal.goal_id must be a non-empty registered goal id")
     proposal_goal_id = validate_goal_id_path_segment(proposal_goal_id_raw)
 
-    if goal_id:
+    if goal_id is not None:
         safe_goal_id = validate_goal_id_path_segment(goal_id)
         if safe_goal_id != proposal_goal_id:
             raise ValueError(
@@ -486,7 +582,7 @@ def _handle_submit(
     # Submit routes through the same selector precedence as readback (see
     # _resolve_goal_routing): the explicit registry wins for both, so the
     # journal this append lands in is exactly the one --list reads back.
-    effective_registry_path, _, _ = _resolve_goal_routing(
+    effective_registry_path, _, effective_runtime_root = _resolve_goal_routing(
         goal_id=proposal_goal_id,
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -495,6 +591,6 @@ def _handle_submit(
         proposal=proposal,
         project=project,
         registry_path=effective_registry_path,
-        runtime_root=runtime_root,
+        runtime_root=effective_runtime_root,
     )
     return dict(record)
