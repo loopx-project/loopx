@@ -50,9 +50,10 @@ for (const machine of machines) {
     const job = `loopx-workbench-update-${randomUUID()}`;
     const folder = `/tmp/${job}`;
     const entry = entries.find(entry => entry.id === machine.id);
-    const params = ['loopx-workbench', '~/.local/state/loopx-workbench/daemon.sock', entry?.repo ?? '', dry ? '1' : '0', '5'].map(quote).join(' ');
-    // A separate unit survives restarting the node daemon. Tokens never enter the node's script.
-    await exec(machine.id, `umask 077; mkdir ${quote(folder)} && cat > ${quote(`${folder}/run.sh`)} && systemd-run --user --quiet --collect --unit=${quote(job)} /bin/sh -c ${quote(`/bin/sh ${quote(`${folder}/run.sh`)} ${params} > ${quote(`${folder}/log`)} 2>&1; echo $? > ${quote(`${folder}/status`)}`)}`, script);
+    const params = ['loopx-workbench', '', entry?.repo ?? '', dry ? '1' : '0', '5'].map(quote).join(' ');
+    // Expand on the node, before systemd starts the detached unit with a fresh environment.
+    const nodeSocket = '--setenv="LOOPX_WORKBENCH_SOCKET=${LOOPX_WORKBENCH_SOCKET-}"';
+    await exec(machine.id, `umask 077; mkdir ${quote(folder)} && cat > ${quote(`${folder}/run.sh`)} && systemd-run --user --quiet --collect ${nodeSocket} --unit=${quote(job)} /bin/sh -c ${quote(`/bin/sh ${quote(`${folder}/run.sh`)} ${params} > ${quote(`${folder}/log`)} 2>&1; echo $? > ${quote(`${folder}/status`)}`)}`, script);
     let done = false;
     // Builds and busy threads may take a while. A timeout leaves the job and its logs intact.
     for (const deadline = Date.now() + 30 * 60_000; Date.now() < deadline;) {

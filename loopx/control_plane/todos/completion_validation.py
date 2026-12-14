@@ -18,6 +18,7 @@ from ..agents.delivery_workspace import normalize_delivery_workspace_snapshot
 from ..agents.workspace_guard import (
     capture_delivery_workspace,
     delivery_workspace_repository,
+    linked_goal_repository,
 )
 from ..coordination.local_authority import LocalCoordinationAuthorityUnavailable
 from ..runtime.validation_command import (
@@ -26,10 +27,6 @@ from ..runtime.validation_command import (
     run_caller_validation,
 )
 from .active_state_editing import find_todo_block
-from .completion_policy import (
-    build_completion_policy_request,
-    linked_successors_from_state,
-)
 from .completion_validation_projection import (
     completion_validation_declaration,
     completion_validation_declaration_sha256,
@@ -149,7 +146,21 @@ def _resolve_completion_validation_workspace(
         )
     expected_repository = str(task_repository or "").strip()
     if not expected_repository:
-        return goal_workspace, None
+        # A Turn can isolate delivery in a linked checkout of the registered
+        # Goal even when the Todo does not repeat its repository identity.
+        # Never infer that override from the CLI cwd or a remote URL alone.
+        if (not isinstance(delivery_workspace, Mapping)
+                or delivery_workspace.get("repository_source") != "turn.delivery_workspace"
+                or delivery_workspace.get("workspace_kind") != "independent_git_worktree"):
+            return goal_workspace, None
+        implicit = (linked_goal_repository(goal_workspace, validation_workspace_path)
+                    if validation_workspace_path is not None else None)
+        if not implicit or not delivery_workspace.get("workspace_revision_digest"):
+            return None, _workspace_failure(
+                label, status="workspace_repository_mismatch",
+                summary="the Turn checkout is not a verified worktree of the registered Goal",
+            )
+        expected_repository = implicit
 
     recorded = None
     if delivery_workspace is not None:
@@ -310,31 +321,35 @@ def _run_declared_completion_validation(
         else _COMPLETION_VALIDATION_TIMEOUT_SECONDS
     )
     label = validation_label or "todo completion validation"
-    workspace, workspace_failure = _resolve_completion_validation_workspace(
-        registry_path=registry_path,
-        goal_id=goal_id,
-        task_repository=task_repository,
-        delivery_workspace=delivery_workspace,
-        validation_workspace_path=validation_workspace_path,
-        label=label,
-    )
+    def resolve_workspace():
+        return _resolve_completion_validation_workspace(
+            registry_path=registry_path,
+            goal_id=goal_id,
+            task_repository=task_repository,
+            delivery_workspace=delivery_workspace,
+            validation_workspace_path=validation_workspace_path,
+            label=label,
+        )
+
+    workspace, workspace_failure = resolve_workspace()
     if workspace_failure is not None:
         return workspace_failure
     assert workspace is not None
     try:
-        if validation_argv is not None:
-            return run_caller_validation(
-                workspace,
-                validation_argv=validation_argv,
-                validation_label=label,
-                timeout_seconds=timeout_seconds,
-            )
-        return run_caller_validation(
+        receipt = run_caller_validation(
             workspace,
-            validation_command=str(validation_command),
+            validation_argv=validation_argv,
+            validation_command=None if validation_argv is not None else str(validation_command),
             validation_label=label,
             timeout_seconds=timeout_seconds,
         )
+        # A successful command must still describe the revision that will
+        # receive credit. Never promote a changed or newly dirty checkout.
+        if receipt.get("passed") and delivery_workspace is not None:
+            _, changed = resolve_workspace()
+            if changed is not None:
+                return changed
+        return receipt
     except subprocess.TimeoutExpired:
         return {
             "schema_version": CALLER_VALIDATION_RECEIPT_SCHEMA_VERSION,
@@ -507,34 +522,6 @@ def resolve_private_completion_validation_declaration(
             declaration=declaration,
         )
     return declaration
-
-
-def completion_policy_source_from_state(
-    *,
-    registry_path: Path,
-    goal_id: str,
-    lines: list[str],
-    successor_todo_ids: list[str],
-    facts: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Project lock-comparable facts for the TS completion policy."""
-
-    return build_completion_policy_request(
-        registry_path=registry_path,
-        goal_id=goal_id,
-        claimed_by=facts.get("claimed_by"),
-        next_claimed_by=facts.get("next_claimed_by"),
-        next_agent_todo=facts.get("next_agent_todo"),
-        next_action_kind=facts.get("next_action_kind"),
-        next_continuation_policy=facts.get("next_continuation_policy"),
-        next_excluded_agents=facts.get("next_excluded_agents") or [],
-        self_merged=bool(facts.get("self_merged")),
-        evidence=facts.get("evidence"),
-        linked_successors=linked_successors_from_state(
-            lines=lines,
-            successor_todo_ids=successor_todo_ids,
-        ),
-    )
 
 
 def execute_completion_validation_effects(

@@ -564,3 +564,299 @@ def test_module_ceiling_colocation_ignores_non_python_and_deleted_files(
         )
         == []
     )
+
+
+def test_iter_import_nodes_covers_every_statement_container_and_nested_imports() -> None:
+    import ast
+    import tempfile
+    from loopx.canary.maintainability_ratchet import _iter_import_nodes, resolved_imports
+
+    suite_fields = {"body", "orelse", "finalbody", "handlers", "cases"}
+    stmt_types = {ast.stmt}
+    queue = [ast.stmt]
+    while queue:
+        cls = queue.pop()
+        for sub in cls.__subclasses__():
+            if sub not in stmt_types:
+                stmt_types.add(sub)
+                queue.append(sub)
+    expected_containers = {
+        ast.Module,
+        ast.If,
+        ast.For,
+        ast.AsyncFor,
+        ast.While,
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.ClassDef,
+        ast.With,
+        ast.AsyncWith,
+        ast.Try,
+        ast.TryStar,
+        ast.Match,
+        ast.Import,
+        ast.ImportFrom,
+    }
+    for cls in stmt_types:
+        if suite_fields & set(getattr(cls, "_fields", ())):
+            assert cls in expected_containers, f"unhandled stmt container: {cls.__name__}"
+
+    sample = """
+import mod_top
+if cond:
+    import mod_if
+else:
+    from mod_else import sub_else
+for x in items:
+    import mod_for
+else:
+    import mod_for_else
+async def f():
+    async for y in aitems:
+        import mod_afor
+    else:
+        import mod_afor_else
+    async with ctx():
+        import mod_awith
+while cond:
+    import mod_while
+else:
+    import mod_while_else
+with ctx():
+    import mod_with
+class C:
+    import mod_class
+    def m(self):
+        import mod_method
+try:
+    import mod_try
+except Exception:
+    import mod_except
+else:
+    import mod_try_else
+finally:
+    import mod_finally
+try:
+    import mod_trystar
+except* ValueError:
+    import mod_exceptstar
+match val:
+    case 1:
+        import mod_match
+"""
+    tree = ast.parse(sample)
+    expected = {id(node) for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))}
+    actual = {id(node) for node in _iter_import_nodes(tree)}
+    assert actual == expected
+    with tempfile.TemporaryDirectory() as tmp:
+        pkg = Path(tmp) / "loopx"
+        pkg.mkdir()
+        target = pkg / "sample.py"
+        target.write_text(sample, encoding="utf-8")
+        assert "mod_exceptstar" in resolved_imports(target, package_root=pkg)
+        assert "mod_match" in resolved_imports(target, package_root=pkg)
+
+
+def test_module_metrics_fast_paths_match_ast_walk_and_syntax_errors(tmp_path: Path) -> None:
+    cases = {
+        "no_any_ascii.py": "def add(x: int, y: int) -> int:\n    return x + y\n",
+        "comment_only.py": "# Any dict[str, Any]\nx = 'dict[\"str\", Any]'\n",
+        "str_any_and_quoted_key.py": (
+            "import typing\n"
+            "from typing import Any\n"
+            "a: Any = None\n"
+            "b: dict[str, Any] = {}\n"
+            "c: dict['str', Any] = {}\n"
+            "d: typing.Dict[str, typing.Any] = {}\n"
+        ),
+        "unicode_nfkc_any.py": (
+            "from typing import Any as RealAny\n"
+            "x: \U0001d400ny = 1\n"
+        ),
+        "syntax_err.py": "def broken(:\n    pass\n",
+    }
+    for name, content in cases.items():
+        path = tmp_path / name
+        path.write_text(content, encoding="utf-8")
+
+    assert module_metrics(tmp_path / "no_any_ascii.py") == {
+        "lines": 2, "any_count": 0, "dict_any_count": 0,
+    }
+    assert module_metrics(tmp_path / "comment_only.py") == {
+        "lines": 2, "any_count": 0, "dict_any_count": 0,
+    }
+    assert module_metrics(tmp_path / "str_any_and_quoted_key.py") == {
+        "lines": 6, "any_count": 4, "dict_any_count": 3,
+    }
+    assert module_metrics(tmp_path / "unicode_nfkc_any.py") == {
+        "lines": 2, "any_count": 1, "dict_any_count": 0,
+    }
+    assert module_metrics(tmp_path / "syntax_err.py") == {
+        "lines": 2, "any_count": 0, "dict_any_count": 0,
+    }
+
+
+def test_build_report_reflects_mutations_across_calls_without_stale_cache(tmp_path: Path) -> None:
+    package_root = tmp_path / "loopx"
+    control_plane = package_root / "control_plane"
+    control_plane.mkdir(parents=True)
+    (package_root / "__init__.py").write_text("", encoding="utf-8")
+    (control_plane / "__init__.py").write_text("", encoding="utf-8")
+    (package_root / "quota.py").write_text("", encoding="utf-8")
+    (package_root / "status.py").write_text("", encoding="utf-8")
+    (package_root / "presentation.py").write_text("", encoding="utf-8")
+    sample = control_plane / "sample.py"
+    sample.write_text("x = 1\n", encoding="utf-8")
+    _git(tmp_path, ["init", "-q"])
+    _git(tmp_path, ["add", "."])
+    _git(tmp_path, ["commit", "-q", "-m", "base"])
+
+    clean_report = build_control_plane_maintainability_report(tmp_path, reviewed_exceptions={})
+    assert clean_report["ok"] is True
+
+    sample.write_text("from loopx import presentation\n", encoding="utf-8")
+    dirty_report = build_control_plane_maintainability_report(tmp_path, reviewed_exceptions={})
+    assert dirty_report["ok"] is False
+    assert any(
+        f["id"] == "dependency_debt:loopx.control_plane.sample->loopx.presentation"
+        for f in dirty_report["unreviewed_findings"]
+    )
+
+
+def test_syntax_error_still_raises_in_scan_cached_debt_while_metrics_stay_tolerant(tmp_path: Path) -> None:
+    import pytest
+    from loopx.canary.maintainability_ratchet import _resolved_from_imports, resolved_imports
+
+    pkg = tmp_path / "loopx"
+    (pkg / "control_plane").mkdir(parents=True)
+    (pkg / "quota.py").write_text("", encoding="utf-8")
+    (pkg / "status.py").write_text("", encoding="utf-8")
+    bad = pkg / "control_plane" / "broken.py"
+    bad.write_text("def broken(:\n    pass\n", encoding="utf-8")
+    _git(tmp_path, ["init", "-q"])
+    _git(tmp_path, ["add", "."])
+    _git(tmp_path, ["commit", "-q", "-m", "base"])
+
+    assert module_metrics(bad) == {"lines": 2, "any_count": 0, "dict_any_count": 0}
+    with pytest.raises(SyntaxError):
+        resolved_imports(bad, package_root=pkg)
+    with pytest.raises(SyntaxError):
+        _resolved_from_imports(bad, package_root=pkg)
+    with pytest.raises(SyntaxError):
+        build_control_plane_maintainability_report(tmp_path)
+
+
+def test_symlinked_directory_does_not_admit_untracked_source_while_file_symlink_still_scans(
+    tmp_path: Path,
+) -> None:
+    import os
+    import shutil
+    import pytest
+
+    if os.name == "nt":
+        pytest.skip("POSIX symlink directory semantics")
+
+    repo = tmp_path / "repo"
+    package_root = repo / "loopx"
+    tracked_subdir = package_root / "control_plane" / "subpkg"
+    tracked_subdir.mkdir(parents=True)
+    (package_root / "__init__.py").write_text("", encoding="utf-8")
+    (package_root / "control_plane" / "__init__.py").write_text("", encoding="utf-8")
+    (tracked_subdir / "__init__.py").write_text("", encoding="utf-8")
+    (package_root / "quota.py").write_text("", encoding="utf-8")
+    (package_root / "status.py").write_text("", encoding="utf-8")
+    (package_root / "presentation.py").write_text("", encoding="utf-8")
+    (tracked_subdir / "clean_mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (package_root / "control_plane" / "nested_violation.py").write_text(
+        "VALUE = 1\n", encoding="utf-8"
+    )
+    (package_root / "control_plane" / "file_link.py").write_text(
+        "VALUE = 1\n", encoding="utf-8"
+    )
+    _git(repo, ["init", "-q"])
+    _git(repo, ["add", "."])
+    _git(repo, ["commit", "-q", "-m", "base"])
+
+    # Baseline clean check passes.
+    baseline = build_control_plane_maintainability_report(repo, reviewed_exceptions={})
+    assert baseline["ok"] is True
+
+    # Replace the tracked subdirectory with a symlink pointing to an untracked
+    # directory containing a forbidden outward dependency. Matching Path.rglob,
+    # directory symlinks must not be traversed so untracked source cannot create
+    # dependency debt under the tracked module name.
+    untracked_dir = repo / "untracked_target"
+    untracked_dir.mkdir()
+    (untracked_dir / "__init__.py").write_text("", encoding="utf-8")
+    (untracked_dir / "clean_mod.py").write_text(
+        "from loopx import presentation\n", encoding="utf-8"
+    )
+    shutil.rmtree(tracked_subdir)
+    tracked_subdir.symlink_to(untracked_dir, target_is_directory=True)
+
+    symlink_dir_report = build_control_plane_maintainability_report(
+        repo, reviewed_exceptions={}
+    )
+    assert symlink_dir_report["ok"] is True
+    assert symlink_dir_report["unreviewed_findings"] == []
+
+    # Ordinary nested imports in a real directory are still caught.
+    (package_root / "control_plane" / "nested_violation.py").write_text(
+        "def f(flag: bool) -> None:\n    if flag:\n        from loopx import presentation\n",
+        encoding="utf-8",
+    )
+    nested_report = build_control_plane_maintainability_report(
+        repo, reviewed_exceptions={}
+    )
+    assert nested_report["ok"] is False
+    assert {
+        finding["id"] for finding in nested_report["unreviewed_findings"]
+    } == {"dependency_debt:loopx.control_plane.nested_violation->loopx.presentation"}
+    (package_root / "control_plane" / "nested_violation.py").write_text(
+        "VALUE = 1\n", encoding="utf-8"
+    )
+
+    # File-level symlinks directly inside a real directory remain scanned (matching rglob).
+    untracked_file = repo / "untracked_file.py"
+    untracked_file.write_text("from loopx import presentation\n", encoding="utf-8")
+    file_link = package_root / "control_plane" / "file_link.py"
+    file_link.unlink()
+    file_link.symlink_to(untracked_file)
+    file_link_report = build_control_plane_maintainability_report(
+        repo, reviewed_exceptions={}
+    )
+    assert file_link_report["ok"] is False
+    assert {
+        finding["id"] for finding in file_link_report["unreviewed_findings"]
+    } == {"dependency_debt:loopx.control_plane.file_link->loopx.presentation"}
+
+
+def test_build_report_parses_each_module_including_status_at_most_once(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    import ast
+    from collections import Counter
+
+    pkg = tmp_path / "loopx"
+    (pkg / "control_plane").mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "control_plane" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "quota.py").write_text("from . import control_plane\n", encoding="utf-8")
+    (pkg / "status.py").write_text("from . import control_plane\n", encoding="utf-8")
+    (pkg / "control_plane" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(tmp_path, ["init", "-q"])
+    _git(tmp_path, ["add", "."])
+    _git(tmp_path, ["commit", "-q", "-m", "base"])
+
+    counts: Counter[str] = Counter()
+    real_parse = ast.parse
+
+    def counting_parse(source: str, filename: str = "<unknown>", *args: object, **kwargs: object) -> ast.Module:
+        counts[filename] += 1
+        return real_parse(source, filename=filename, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ast, "parse", counting_parse)  # type: ignore[attr-defined]
+    report = build_control_plane_maintainability_report(tmp_path, reviewed_exceptions={})
+    assert report["ok"] is True
+    assert counts[str(pkg / "status.py")] == 1
+    assert all(count <= 1 for count in counts.values())

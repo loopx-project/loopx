@@ -223,13 +223,20 @@ def _clean_domains(values: list[str] | None) -> list[str] | None:
     return domains
 
 
-def _clean_registered_agents(values: list[str] | None) -> list[str] | None:
+def _clean_registered_agents(
+    values: list[str] | None, *, clear_flag: str | None = None
+) -> list[str] | None:
     if values is None:
         return None
     agents, rejected = agent_registration_tokens(values)
     if rejected:
         raise ValueError(
             "registered agents must be public-safe tokens such as codex-main-control"
+        )
+    if clear_flag is not None and values and not agents:
+        raise ValueError(
+            f"{clear_flag} contained only empty or delimiter-only values; "
+            "pass at least one agent id to clear"
         )
     return agents
 
@@ -703,15 +710,20 @@ def configure_goal(
                 "--peer-task-coordinator must be a public-safe registered agent id"
             )
     reward_memory_agents = _clean_registered_agents(reward_memory_agents)
-    clear_agent_profiles = _clean_registered_agents(clear_agent_profiles)
-    clear_agent_work_modes = _clean_registered_agents(clear_agent_work_modes)
+    clear_agent_profiles = _clean_registered_agents(
+        clear_agent_profiles, clear_flag="--clear-agent-profile"
+    )
+    clear_agent_work_modes = _clean_registered_agents(
+        clear_agent_work_modes, clear_flag="--clear-agent-work-mode"
+    )
     clear_todo_lifecycle_authority = _clean_registered_agents(
-        clear_todo_lifecycle_authority
+        clear_todo_lifecycle_authority,
+        clear_flag="--clear-todo-lifecycle-authority",
     )
     supervised_agents = _clean_registered_agents(supervised_agents)
     requested_scope_values = write_scope
     write_scope = normalize_goal_write_scope(write_scope, fold=False)
-    if replace_write_scope and requested_scope_values and not write_scope:
+    if requested_scope_values and not write_scope:
         raise ValueError(
             "--write-scope contained only empty or delimiter-only values; pass at "
             "least one scope, or use --clear-write-scope to clear the write scope"

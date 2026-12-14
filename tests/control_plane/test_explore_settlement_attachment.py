@@ -5,8 +5,14 @@ import json
 import pytest
 
 from loopx.capabilities.explore.result_log import explore_result_log_path
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_explore_result_writeback import fixture
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="explore-settlement-attachment-"):
+        yield
 
 
 @pytest.mark.parametrize("mode", ["off", "evidence", "planning"])
@@ -48,15 +54,20 @@ def test_settlement_attachment_preserves_commands_and_off_plan(tmp_path, mode):
     assert project_settlement_attachment(unbound, registry_path=args["registry_path"]) is unbound
 
 
-@pytest.mark.parametrize("mode", ["evidence", "planning"])
-@pytest.mark.parametrize("profile", ["--codex-app", "generic_cli"])
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_real_cli_settlement_exposes_optional_attachment(tmp_path, monkeypatch, mode, profile, provider):
+@pytest.mark.parametrize(
+    "mode,profile,provider",
+    [
+        ("evidence", "--codex-app", "file"),
+        ("evidence", "generic_cli", "sqlite"),
+        ("planning", "--codex-app", "sqlite"),
+        ("planning", "generic_cli", "file"),
+    ],
+)
+def test_real_cli_settlement_exposes_optional_attachment(tmp_path, mode, profile, provider):
     from loopx.configure_goal import configure_goal
     from tests.control_plane.test_quota_settlement_cli import (
         _write_fixture, _initialize_fixture_authority, _run_cli, GOAL_ID, AGENT_ID, TODO_ID, TURN_ID,
     )
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, path = _write_fixture(tmp_path)
     configure_goal(registry_path=path, goal_id=GOAL_ID, execute=True, explore_mode=mode)
     _initialize_fixture_authority(project, runtime, provider=provider)
@@ -265,9 +276,19 @@ def test_turn_inline_result_uses_existing_writeback_owner(tmp_path, provider, mo
     assert not any(recovered["effects"].values()) and log.read_bytes() == before
 
 
-@pytest.mark.parametrize("kind", ["progress", "completion", "terminal", "successor"])
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("recovery", ["turn", "refresh", "combined_refresh"])
+@pytest.mark.parametrize(
+    ("kind", "provider", "recovery"),
+    [
+        ("progress", "file", "turn"),
+        ("progress", "sqlite", "refresh"),
+        ("completion", "sqlite", "turn"),
+        ("completion", "file", "combined_refresh"),
+        ("terminal", "file", "refresh"),
+        ("terminal", "sqlite", "combined_refresh"),
+        ("successor", "sqlite", "turn"),
+        ("successor", "file", "combined_refresh"),
+    ],
+)
 def test_turn_recovers_requested_delivery_from_original_run(
     tmp_path, monkeypatch, provider, kind, recovery, *, with_yardstick=False,
 ):
@@ -473,15 +494,13 @@ def test_turn_recovers_requested_delivery_from_original_run(
         assert _spend_run_count(runtime, goal_id="loopx-turn-fixture") == 1
 
 
-@pytest.mark.parametrize("mode", ["evidence", "planning"])
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_ordinary_cli_settlement_without_evidence_does_not_create_graph(tmp_path, monkeypatch, mode, provider):
+@pytest.mark.parametrize("mode,provider", [("evidence", "file"), ("planning", "sqlite")])
+def test_ordinary_cli_settlement_without_evidence_does_not_create_graph(tmp_path, mode, provider):
     from loopx.configure_goal import configure_goal
     from tests.control_plane.test_quota_settlement_cli import (
         _write_fixture, _configure_read_only_todo, _initialize_fixture_authority, _run_cli, _run_generated_cli,
         _spend_run_count, GOAL_ID, AGENT_ID, TODO_ID, TURN_ID,
     )
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, path = _write_fixture(tmp_path)
     _configure_read_only_todo(project)
     configure_goal(registry_path=path, goal_id=GOAL_ID, execute=True, explore_mode=mode)

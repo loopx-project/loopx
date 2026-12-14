@@ -4,7 +4,8 @@ import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { isCanonicalTodoId } from "../todos/identity.ts";
 import { blockedResumeInstant, isBlockedLifecycleWait, isCausalBlockedWait, isMonitorUnavailableWait } from "./blocked_wait.ts";
 import {isExecutionLossCloseout} from "./execution_loss_closeout_record.ts";
-import { isTurnScopedSettlementOutcome } from "../work_items/delivery_outcome.ts";
+import {isSideEffectFreeTurnArchival} from "./side_effect_free_turn_archival_record.ts";
+import { isProgressDeliveryOutcome, isTurnScopedSettlementOutcome } from "../work_items/delivery_outcome.ts";
 
 /** Shared eligibility for reading and supplementing an explicitly missing checkpoint. */
 export function needsCheckpointSupplement(value: unknown): boolean {
@@ -21,6 +22,7 @@ function retryDelayIsBounded(seconds: number): boolean {
  * A lifecycle/Monitor closeout creates no retry clock or execution grant. */
 export function isBoundedBlockedRetry(value: unknown, todoId: string | null): boolean {
   if (isExecutionLossCloseout(value, todoId)) return true;
+  if (isSideEffectFreeTurnArchival(value, "todo", todoId)) return true;
   if (isCausalBlockedWait(value, todoId)) return true;
   if (isBlockedLifecycleWait(value, todoId)) return true;
   if (isMonitorUnavailableWait(value, todoId)) return true;
@@ -191,7 +193,7 @@ export function isAcceptedProgressWriteback(
       !run || run.goal_id !== identity.goal_id ||
       run.agent_id !== identity.agent_id || run.todo_id !== identity.todo_id ||
       run.turn_instance_id !== identity.turn_instance_id ||
-      run.delivery_outcome !== "outcome_progress" ||
+      !isProgressDeliveryOutcome(run.delivery_outcome) ||
       !checkpoint || checkpoint.schema_version !== "vision_checkpoint_v0" ||
       checkpoint.agent_id !== identity.agent_id ||
       checkpoint.satisfied !== true || !Array.isArray(checkpoint.triggers)) {
@@ -200,7 +202,7 @@ export function isAcceptedProgressWriteback(
   return checkpoint.triggers.some((value) => {
     const trigger = jsonObject(value);
     if (checkpoint.delivery_boundary === "in_flight_continuation") {
-      return trigger?.kind === "in_flight_continuation" &&
+      return run.delivery_outcome === "outcome_progress" && trigger?.kind === "in_flight_continuation" &&
         trigger.todo_id === identity.todo_id;
     }
     // A semantic checkpoint can close a bounded segment while the Todo waits

@@ -4,6 +4,7 @@
  * The full dashboard projection is much larger; grow this only when a shipped page needs more.
  */
 
+import type { GoalActivity } from '../../../daemon/src/adapters/loopx/goal-progress';
 import { t } from '../i18n';
 import { parseObservation, type Observation } from './acceptance';
 import { loopxApiPath } from './host-url';
@@ -37,7 +38,7 @@ export interface MonitorQueueSummary {
 }
 
 /** One goal as the sidebar and the work page's overview show it. */
-export interface LoopxGoal {
+export interface LoopxGoal extends GoalActivity {
   goalId: string;
   parentId: string | null;
   title: string;
@@ -46,6 +47,8 @@ export interface LoopxGoal {
   activationState: string;
   lifecyclePhase: string | null;
   updatedAt: string | null;
+  latestOutcome?: string | null;
+  activeRun?: boolean;
   /** The agents the core says may work this Goal, when it says any. */
   agents: string[];
   /** Registration in Core, independent of host eligibility. */
@@ -198,7 +201,29 @@ interface RawNotification {
   last_notified_at?: string | null;
 }
 
+interface RawRun {
+  goal_id?: string;
+  generated_at?: string;
+  failure_summary?: string;
+  evidence_summary?: string;
+  progress_observation?: string;
+  merge_decision?: string;
+  pr_url?: string;
+  result_status?: string;
+}
+
+function latestOutcome(goal: RawGoal): Pick<LoopxGoal, 'updatedAt' | 'latestOutcome'> {
+  const run = goal.latest_status_run ?? (Array.isArray(goal.latest_runs) ? goal.latest_runs[0] : null);
+  if (!run || run.goal_id && run.goal_id !== goal.id) return { updatedAt: text(goal.updated_at) };
+  const outcome = text(run.failure_summary) ?? text(run.merge_decision) ?? text(run.evidence_summary)
+    ?? text(run.pr_url) ?? text(run.progress_observation) ?? (run.result_status === 'failed' ? t('turns.failed') : null);
+  return { updatedAt: text(goal.updated_at) ?? text(run.generated_at), latestOutcome: outcome };
+}
+
 interface RawGoal {
+  active_run?: RawRun;
+  latest_status_run?: RawRun;
+  latest_runs?: RawRun[];
   id?: string;
   parent_goal_id?: string | null;
   display_name?: string;
@@ -310,6 +335,16 @@ function text(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value : null;
 }
 
+function registration(coordination: RawGoal['coordination']): Pick<LoopxGoal, 'registeredAgents'> {
+  if (!coordination || typeof coordination !== 'object' || Array.isArray(coordination)) return {};
+  // Bootstrap omits the roster until the first registration. A missing
+  // coordination record or an invalid roster cannot establish that fact.
+  if (!Object.hasOwn(coordination, 'registered_agents')) return { registeredAgents: [] };
+  const roster = coordination.registered_agents;
+  return Array.isArray(roster) && roster.every((id): id is string => typeof id === 'string' && !!id.trim())
+    ? { registeredAgents: roster } : {};
+}
+
 /** Parse the narrow slice; anything unexpected says so instead of guessing. */
 export function parseLoopxStatus(payload: unknown): LoopxStatus {
   if (typeof payload !== 'object' || payload === null) throw new Error('status is not an object');
@@ -327,9 +362,10 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
     status: String(goal.status ?? goal.activation_state ?? 'unknown'),
     activationState: String(goal.activation_state ?? 'unknown'),
     lifecyclePhase: text(goal.lifecycle_phase),
-    updatedAt: text(goal.updated_at),
-    ...(Array.isArray(goal.coordination?.registered_agents) && goal.coordination.registered_agents.every((id): id is string => typeof id === 'string' && !!id)
-      ? { registeredAgents: goal.coordination.registered_agents } : {}),
+    ...latestOutcome(goal),
+    ...(goal.active_run?.result_status === 'running' && (!goal.active_run.goal_id || goal.active_run.goal_id === goal.id)
+      ? { activeRun: true } : {}),
+    ...registration(goal.coordination),
     agents: Array.isArray(goal.zcode_goal_eligible_agent_ids)
       ? goal.zcode_goal_eligible_agent_ids.filter((id): id is string => typeof id === 'string' && id.trim() !== '')
       : [],
@@ -365,11 +401,38 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
   return { goals, attention, notifications, observedAt: text(record.served_at) ?? new Date().toISOString() };
 }
 
+/** Local dispatch summaries never alter the Core proxy or the Core status contract. */
+async function addGoalActivity(goals: LoopxGoal[], host: string, headers: Record<string, string>, signal?: AbortSignal) {
+  for (let offset = 0; offset < goals.length; offset += 40) {
+    const batch = goals.slice(offset, offset + 40);
+    const query = new URLSearchParams(batch.map(goal => ['goal_id', goal.goalId]));
+    const timeout = AbortSignal.timeout(2500);
+    const response = await fetch(host + '?' + query, { headers, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    if (!response.ok) return;
+    const { goals: rows } = await response.json();
+    if (!Array.isArray(rows)) return;
+    for (const goal of batch) {
+      const row = rows.find(item => item?.goalId === goal.goalId);
+      const counts = row?.executionTasks;
+      if (counts && [counts.total, counts.running, counts.awaitingReview, counts.failed, counts.completed]
+        .every(n => Number.isSafeInteger(n) && n >= 0) && counts.total > 0 && typeof counts.updatedAt === 'string'
+        && counts.total >= counts.running + counts.awaitingReview + counts.failed + counts.completed) {
+        goal.executionTasks = counts;
+      }
+      if (typeof row?.latestProgress === 'string' && !/\/data\d+\//.test(row.latestProgress)) {
+        goal.latestProgress = row.latestProgress.slice(0, 220);
+        if (typeof row.progressAt === 'string') goal.progressAt = row.progressAt;
+      }
+    }
+  }
+}
+
 /** Fetch and classify. 404 means the proxy is not serving the core yet; that is a state, not an error. */
 export async function fetchLoopxStatus(options: { url?: string; token?: string; hostId?: string | null; signal?: AbortSignal } = {}): Promise<LoopxStatus> {
   const headers: Record<string, string> = {};
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
-  const response = await fetch(options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId), { headers, signal: options.signal });
+  const activityPath = loopxApiPath('/api/loopx/goal-surfaces', options.hostId);
+  const response = await fetch(options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId), { headers, signal: options.signal, priority: 'low' });
   if (response.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
   if (response.status === 401) throw new LoopxStatusError('unavailable', 'the LoopX core rejected the token');
   if (response.status === 502) {
@@ -378,11 +441,19 @@ export async function fetchLoopxStatus(options: { url?: string; token?: string; 
     throw new LoopxStatusError('unavailable', body && typeof body === 'object' && 'error' in body ? String((body as { error: unknown }).error) : 'the LoopX core service is down');
   }
   if (!response.ok) throw new LoopxStatusError('unavailable', `status answered ${response.status}`);
+  let status: LoopxStatus;
   try {
-    return parseLoopxStatus(await response.json());
+    status = parseLoopxStatus(await response.json());
   } catch (error) {
+    options.signal?.throwIfAborted();
     throw new LoopxStatusError('bad-data', error instanceof Error ? error.message : String(error));
   }
+  if (!options.url) {
+    // Older hubs may not serve local activity. The scoped Core rows remain usable.
+    await addGoalActivity(status.goals, activityPath, headers, options.signal).catch(() => {});
+    options.signal?.throwIfAborted();
+  }
+  return status;
 }
 
 export class LoopxStatusError extends Error {

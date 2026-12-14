@@ -10,6 +10,9 @@
       "loopx.extensions.turn_host",
       "loopx.file_lock"
     ],
+    "loopx-domain-pack-reference": [
+      "loopx.domain_packs.operator_runtime"
+    ],
     "loopx-finance-value-discovery": [
       "loopx.extensions.presentation"
     ],

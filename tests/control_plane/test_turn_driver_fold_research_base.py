@@ -14,9 +14,9 @@ from loopx.capabilities.explore.turn_research_hooks import (
     read_research_mode_state,
     research_mode_settlement_registration,
     research_mode_turn_registration,
-    resolve_turn_execution_config_for_goal,
 )
 from loopx.capabilities.turn_context import attach_turn_context, configured_post_settlement
+from loopx.capabilities.turn_execution_config import resolve_turn_execution_config_for_goal
 from loopx.cli import build_parser
 from loopx.control_plane.capability_hooks import project_turn_context
 from loopx.control_plane.quota.turn_envelope import decode_semantic_unit_fold_option

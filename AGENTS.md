@@ -114,6 +114,15 @@ Read linked owners **only when their trigger applies**:
 
 ### Author Submission And Review Entry
 
+Before switching tasks, reconcile completed changes with current `main` and open
+PRs. When authorized, submit or update the matching PR and verify its head.
+If submission is blocked, preserve the scoped diff including new files in the
+approved workspace. Use the existing private task or request to return the base
+commit, paths, patch digest, checks, blocker and next owner/action. Distinguish
+a tested candidate awaiting submission from unfinished work. The receiving
+owner checks for prior adoption, verifies the delta on current `main` and
+returns the PR or remaining gap to that same request.
+
 Open a completed, independently reviewable proposal as a normal PR. Reserve
 Draft strictly for unfinished author work with a concrete remaining step—never
 for missing review, pending/failed CI, change-quality holds, or unavailable

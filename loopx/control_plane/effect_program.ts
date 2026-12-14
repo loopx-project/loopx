@@ -1,6 +1,12 @@
 import {assertActionSelectionConsistency} from "./work_items/action_selection_admission.ts";
 import { EffectRuntimeRequestError } from "./effect_runtime_errors.ts";
-import { isStringLiteral, pythonString, type JsonObject } from "./runtime_decode.ts";
+import {
+  isStringLiteral,
+  optionalNonEmptyString,
+  pythonString,
+  requireBoolean,
+  type JsonObject,
+} from "./runtime_decode.ts";
 import { decodeInteractionContract } from "./work_items/interaction_contract.ts";
 import { EffectiveAction } from "./quota/effective_action.generated.ts";
 import {BARE_SHA256_PATTERN} from "./content_digest.ts";
@@ -30,6 +36,8 @@ export const SETTLEMENT_RECEIPT_SCHEMA_VERSION =
   "quota_settlement_receipt_v1";
 
 export type {JsonObject} from "./runtime_decode.ts";
+/** Values crossing the typed effect boundary are validated by their owning codec. */
+export type JsonValue = unknown;
 
 export interface EffectRequest<Context> {
   kind: string;
@@ -307,9 +315,17 @@ function nullableTruthyString(value: unknown): string | null {
   return rendered || null;
 }
 
+function strictOptionalBoolean(value: unknown, label: string): boolean {
+  if (value === undefined) return false;
+  return requireBoolean(value, label);
+}
+
 function stringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
-  return value.map(pythonString).filter((item) => item.trim().length > 0);
+  return value
+    .filter((item) => item !== null && item !== undefined)
+    .map(pythonString)
+    .filter((item) => item.trim().length > 0);
 }
 
 function requireStepKind(value: unknown): SettlementStepKind {
@@ -407,13 +423,15 @@ export function interpretQuotaShouldRunPacket(
       route: truthyString(lane.lane),
       obligation: truthyString(lane.obligation),
       interaction_mode: truthyString(interaction.mode),
-      capability_action:
-        Object.keys(gate).length > 0 ? pythonString(gate.action) : null,
+      capability_action: optionalNonEmptyString(
+        gate.action,
+        "capability_gate.action",
+      ),
       cadence_class: nullableTruthyString(scheduler.cadence_class),
     },
     observation: {
       decision: truthyString(packet.decision),
-      should_run: Boolean(packet.should_run),
+      should_run: strictOptionalBoolean(packet.should_run, "should_run"),
       effective_action: truthyString(packet.effective_action),
       recommended_action: truthyString(packet.recommended_action),
       action_portfolio:

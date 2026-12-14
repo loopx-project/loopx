@@ -225,7 +225,12 @@ export function evaluateTodoContractDiagnostics(value: unknown): JsonObject {
       const code = userTodoContractDiagnostic(row, agents);
       if (code) codes.push(code);
     }
-    for (const code of codes) diagnostics.push({todo_id: optionalText(row.todo_id), code, detail: TODO_CONTRACT_DIAGNOSTIC_DETAILS[code]});
+    for (const code of codes) {
+      // A stored negative constraint on a missing member grants no execution.
+      // Authoring and execution still check registration and the full exclusion list.
+      const severity = code === "todo_excludes_unregistered_agent" ? "warning" : "error";
+      diagnostics.push({todo_id: optionalText(row.todo_id), code, severity, detail: TODO_CONTRACT_DIAGNOSTIC_DETAILS[code]});
+    }
   }
   return {schema_version: TODO_CONTRACT_DIAGNOSTICS_RESULT_SCHEMA, checked, diagnostics};
 }

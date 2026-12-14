@@ -292,6 +292,7 @@ def complete_turn_host_source(
     include_model_context: bool = False,
     recorded_capability_result: bool = False,
     required_write_scope: str | None = None,
+    allow_local_capture_reader: bool = True,
 ) -> dict[str, Any] | None:
     if "schema_version" in request:
         assert_turn_host_request_version(request)
@@ -301,7 +302,7 @@ def complete_turn_host_source(
         return None
     wire = turn_host_source_check_wire(request, operation=operation)
     reader = (original_host_context_reader(request)
-              if include_model_context and "complete_host_request" in wire else None)
+              if allow_local_capture_reader and include_model_context and "complete_host_request" in wire else None)
     if reader is not None:
         from ...command_invocation import current_loopx_cli_argv
 
@@ -628,6 +629,21 @@ def prepare_context_delivery(
             # Preserve the separately owned delivery body for callers.
             delivery["context"] = deepcopy(transaction["context"])
     return transaction
+
+
+def selection_inbox(decision: Mapping[str, Any], agent_id: str) -> dict[str, Any]:
+    """Send only the Quota hook inputs needed for the private, read-only selector."""
+    channel = _wire_mapping(_wire_mapping(decision.get("interaction_contract")).get("agent_channel"))
+    sources = _wire_mapping(channel.get("work_context")).get("sources")
+    if (decision.get("ok") is not True or channel.get("must_attempt") is not True
+            or _wire_mapping(decision.get("agent_identity")).get("agent_id") != agent_id
+            or not isinstance(sources, list)):
+        return {}
+    inbox = [source for source in sources if _wire_mapping(source).get("kind") == "operator_inbox"]
+    if not inbox:
+        return {}
+    return _turn_envelope_result("selection_inbox", agent_id=agent_id, sources=inbox,
+                                 required_reads=channel.get("required_reads"))
 
 
 def prepare_progressive_context(context: Mapping[str, Any], *, source_reference: Mapping[str, Any],

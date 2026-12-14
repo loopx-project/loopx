@@ -3,12 +3,17 @@
 import json
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
+
 from ..agent_registry import registered_agent_ids_for_goal
 from ..control_plane.collaboration.inbox import acknowledge
 from ..control_plane.projects.registry_codec import load_project_registry
 from ..control_plane.collaboration.peers import InboxReadResponseAmbiguous
 from ..file_lock import lock_timeout_error_fields
 from ..presentation.answer_instruction import collaboration_answer_instruction
+
+if TYPE_CHECKING:
+    from ..control_plane.turn_driver.session_context import InboxDelivery
 
 
 class ManagerInboxCommandError(ValueError):
@@ -84,11 +89,18 @@ def _share_item_guidance(result: dict) -> dict:
             text = items[0].get(key)
             if isinstance(text, str) and text and all(item.get(key) == text for item in items[1:]):
                 shared[key] = text
-        advice = items[0].get("receiver_followthrough")
-        if isinstance(advice, dict) and advice:
-            encoded = json.dumps(advice)
-            if all(json.dumps(item.get("receiver_followthrough")) == encoded for item in items[1:]):
-                shared["receiver_followthrough"] = advice
+        # Share a parent only within its sibling page. Preserve JSON types
+        # (including true vs 1), revisions and every child-specific field.
+        parent = items[0].get("parent_request_id")
+        siblings = isinstance(parent, str) and parent and all(item.get("parent_request_id") == parent for item in items)
+        for key in ("receiver_followthrough", "inherited_context"):
+            if key == "inherited_context" and not siblings:
+                continue
+            value = items[0].get(key)
+            if isinstance(value, dict) and value:
+                encoded = json.dumps(value, ensure_ascii=False)
+                if all(json.dumps(item.get(key), ensure_ascii=False) == encoded for item in items[1:]):
+                    shared[key] = value
 
     if shared and "shared_item_guidance" not in result:
         return {
@@ -134,6 +146,8 @@ def _read_markdown(
     *,
     runtime_root: Path,
     max_inline_output_bytes: int | None = None,
+    cursors_followed: bool = False,
+    prepare_context: "InboxDelivery | None" = None,
 ) -> tuple[str, bool]:
     """Deliver the already-recorded scoped read without repeating its effects."""
     from ..control_plane.turn_driver.native_context_profile import (
@@ -147,7 +161,8 @@ def _read_markdown(
     if os.environ.get(NATIVE_CONTEXT_OUTPUT_ENV) != str(output_bytes):
         page_bytes = output_bytes = limit
 
-    view = _share_item_guidance(result)
+    view = ({"pages": [_share_item_guidance(page) for page in result["pages"]]}
+            if cursors_followed and "pages" in result else _share_item_guidance(result))
     body = _render_read_markdown(view)
     size = len((body + os.linesep).encode("utf-8"))
     inline_limit = limit if max_inline_output_bytes is None else max_inline_output_bytes
@@ -165,7 +180,26 @@ def _read_markdown(
     from .context_machine import capture_context_recovery
 
     if size <= MAX_REQUEST_BYTES:
-        reference = capture_context_recovery(view, runtime_root=runtime_root, index_and_select=False)
+        prepared = prepare_context(view, output_bytes) if prepare_context and cursors_followed else None
+        if prepared is None:
+            reference = capture_context_recovery(view, runtime_root=runtime_root, index_and_select=False)
+        else:
+            reference, delta = prepared
+            if delta is not None:
+                compact = _render_read_markdown(delta)
+                compact_bytes = len((compact + os.linesep).encode("utf-8"))
+                if compact_bytes <= min(inline_limit, output_bytes):
+                    return compact, True
+                # Keep large comparisons with their immutable source. The full
+                # Inbox remains the sole baseline even when paging the changes.
+                if compact_bytes < size:
+                    from ..control_plane.turn_driver.decision_capture import capture_context_projection
+
+                    try:
+                        reference = capture_context_projection(delta, directory=Path(reference["path"]).parent,
+                            filename="required-context.json", max_page_output_bytes=output_bytes)
+                    except (OSError, ValueError):
+                        pass  # Read the exact current snapshot instead.
         if reference.get("available") is not False:
             path = Path(reference["path"])
             digest = reference["sha256"]
@@ -180,9 +214,10 @@ def _read_markdown(
                     "If output is missing or truncated, reread that range of the same capture with smaller "
                     "--page-bytes and --max-page-output-bytes. "
                     + CONTEXT_CAPTURE_CODE_MODE_GUIDANCE
-                    + "Apply any shared_item_guidance to the items on this page. After the page is complete, "
-                      "follow its next_cursor, operation_handoff_next_cursor, peer_returns.next_cursor, or native_child_results.next_cursor with the original Inbox command. "
-                      "A captured page is not request adoption, result consumption or completion."}
+                    + "Apply any shared_item_guidance to the items on its own page. "
+                    + ("The host already followed the Inbox cursors. " if cursors_followed else
+                       "After the page is complete, follow its next_cursor, operation_handoff_next_cursor, peer_returns.next_cursor, or native_child_results.next_cursor with the original Inbox command. ")
+                    + "A captured page is not request adoption, result consumption or completion."}
             if private_capture_supported():
                 try:
                     reader = write_context_read_reference(path, digest)
@@ -538,16 +573,17 @@ def handle_manager_inbox(args, registry_path, runtime_root):
             )
         elif args.manager_inbox_action == "read":
             from ..control_plane.collaboration.peers import read_inbox
-            from ..control_plane.turn_driver.codex_context import native_inbox_read_turn
+            from ..control_plane.turn_driver.codex_context import native_inbox_read_scope
 
             request_id = getattr(args, "request_id", None)
-            turn_id = native_inbox_read_turn(
+            native_read = native_inbox_read_scope(
                 registry_path=registry_path, runtime_root=runtime_root,
                 goal_id=args.goal_id, agent_id=args.agent_id,
                 requested_turn_id=getattr(args, "turn_instance_id", None),
                 context_directory=context_directory, context_root=context_root,
             )
-            if turn_id is None and context_directory is None:
+            turn_id = native_read.turn_instance_id if native_read else None
+            if native_read is None and context_directory is None:
                 from ..hosts.agy.thread_activity import antigravity_inbox_read_turn
 
                 turn_id = antigravity_inbox_read_turn(
@@ -560,7 +596,8 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 )
             result = read_inbox(runtime_root, registry_path, args.goal_id, args.agent_id,
                                 workspace=Path.cwd(), cursor=cursor, operation_cursor=operation_cursor,
-                                request_id=request_id, attention_only=attention_only, turn_instance_id=turn_id)
+                                request_id=request_id, attention_only=attention_only, turn_instance_id=turn_id,
+                                summarize_assessed_requests=bool(native_read and native_read.summarize_assessed_requests))
             result["instruction"] += " " + collaboration_answer_instruction()
             if request_id is None:
                 result["followthrough"] += (
@@ -615,7 +652,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     "escalate_after_seconds": args.escalate_after_seconds,
                 }, scope=scope)
         elif args.manager_inbox_action == "status":
-            from ..capabilities.manager_context.tracking import query
+            from ..capabilities.manager_context.tracking import followthrough_page, query
 
             result = {
                 "ok": True,
@@ -630,6 +667,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     limit=args.limit,
                 ),
             }
+            result["rows"] = followthrough_page(runtime_root, result)
         else:
             result = acknowledge(
                 runtime_root,

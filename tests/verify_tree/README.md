@@ -8,7 +8,7 @@
    - `test_nextgen_portable_contract_tree.py` — rewrite-portable CLI black-box contracts
    - `test_nextgen_cli_entrypoint_tree.py` — CLI entrypoint, routing, and exit contracts
    - `test_nextgen_quota_settlement_tree.py` — quota reservation, spend, and idempotent settlement
-   - `test_nextgen_turn_driver_executor_tree.py` — turn driver and executor boundary invariants
+   - `test_nextgen_turn_driver_executor_tree.py` — turn admission, managed worktree scope, wait and revision handling across Quota and Turn, command validation, completion and replay via CLI and HTTP
    - `test_nextgen_context_delivery_tree.py` — context delivery and source-binding contracts
    - `test_nextgen_coordination_hooks_tree.py` — coordination hook contracts
    - `test_nextgen_projection_output_budget_tree.py` — projection output budget invariants
@@ -40,5 +40,5 @@ LOOPX_PRIVATE_VERIFY_TREES_DIR=/path/to/loopx-verify-trees pytest -q tests/verif
 When `LOOPX_PRIVATE_VERIFY_TREES_DIR` is set, the mount contract fails closed unless:
 
 1. The directory exists and is a valid Git repository checkout (reporting observed `HEAD` for provenance).
-2. `packs/loopx-core-deep/manifest.json` exists, parses as a valid JSON object matching `pack_id` and `tier`, and declares a non-empty list of existing suite files (verifying any declared per-suite SHA-256 checksums and reporting observed manifest SHA-256).
+2. `packs/loopx-core-deep/manifest.json` exists, parses as a valid JSON object matching `pack_id` and `tier`, and validates as **`domain_verify_tree_pack_manifest_v2`** (zero-conflict directory discovery): declares `suite_discovery` (`dir`, `pattern`, optional `allow_empty`) instead of a central `suites` array, discovers `*.py` suites and `_*.py` helpers strictly inside the pack boundary (failing closed on symlink escapes, unmatched `.py` files, or empty discovery unless `allow_empty: true`), and reports the canonical SHA-256 over the manifest and discovered files.
 3. If `pinned_revision` and/or `manifest_sha256` are explicitly set on the binding (e.g., in a release lockfile), `git rev-parse HEAD` and/or the manifest SHA-256 digest match those pins exactly.

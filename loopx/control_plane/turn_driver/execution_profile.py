@@ -23,6 +23,8 @@ from ...reasoning_effort import REASONING_EFFORTS
 from ..operator_credential import env_text
 
 MANAGED_EXECUTION_PROFILE_SCHEMA_VERSION = "managed_execution_profile_v0"
+CODEX_CLI_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
+DEFAULT_CODEX_TURN_SANDBOX = "workspace-write"
 
 # Lightweight runtime ID list shared by CLI registration and OAR Turn host so
 # importing ``loopx.cli_commands.turn`` never eagerly loads OAR host modules.

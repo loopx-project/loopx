@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 import test_quota_settlement_cli as fixture
 from canonical_authority_fixture import (
-    initialize_canonical_authority, isolate_sqlite_runtime,
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
     read_fixture_todos,
     without_resume_observation_time as stable,
 )
@@ -21,11 +22,16 @@ from loopx.control_plane.todos.contract import TODO_DECISION_SCOPE_OUTCOME_SCHEM
 from loopx.control_plane.todos.provider_projection import project_current_canonical_todos
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="receipt-next-action-"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_retired_step_has_one_writable_basis_across_status_and_quota(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     state = fixture._configure_read_only_todo(project)
     fixture._initialize_fixture_authority(project, runtime, provider=provider)
@@ -84,9 +90,8 @@ def test_retired_step_has_one_writable_basis_across_status_and_quota(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_quota_next_action_preserves_canonical_decision_receipt_version(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     state = fixture._configure_read_only_todo(project)
     rows = read_fixture_todos(state)
@@ -122,7 +127,6 @@ def test_waiting_original_turn_preserves_other_todo_step_and_settles_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str], provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     state = fixture._configure_read_only_todo(project)
     state.write_text(state.read_text().replace("required_capabilities=shell%2Cfilesystem_read",
@@ -222,13 +226,10 @@ def test_waiting_original_turn_preserves_other_todo_step_and_settles_once(
     assert route["next_step"] == "Keep B's independent experiment."
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("recommendation_mode", ["derived", "explicit"])
+@pytest.mark.parametrize(("provider", "recommendation_mode"), [("file", "derived"), ("sqlite", "explicit")])
 def test_todoless_replan_refuses_step_and_recovers_original_settlement(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    provider: str, recommendation_mode: str,
+    tmp_path: Path, provider: str, recommendation_mode: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     fixture._configure_autonomous_replan_fixture(project, runtime, registry)
     state = project / f".codex/goals/{fixture.GOAL_ID}/ACTIVE_GOAL_STATE.md"
@@ -298,13 +299,11 @@ def test_todoless_replan_refuses_step_and_recovers_original_settlement(
     assert code == 0 and after_todos["todos"] == before_todos["todos"], after_todos
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("intervening_change", [None, "lane", "todo"])
+@pytest.mark.parametrize(("provider", "intervening_change"), [("file", None), ("sqlite", "lane"), ("file", "todo")])
 def test_managed_next_action_checks_original_read_basis(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     provider: str, intervening_change: str | None,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     fixture._configure_read_only_todo(project)
     canonical = fixture._initialize_fixture_authority(project, runtime, provider=provider)

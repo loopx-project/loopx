@@ -3,8 +3,17 @@
  * the read-only observation (gaps, guards, next action) and the one write path (`/api/chat/goal-acceptance`).
  * Everything here is readback. The core decides what is accepted; this module never infers more than it says.
  */
+import {
+  parseAcceptanceTree, parseMountedVerifyTree, type AcceptanceTreeView, type GateNodeView, type MountedVerifyTreeView,
+} from '../../../daemon/src/adapters/loopx/acceptance-tree';
 import { ActionError } from './actions';
 import { loopxApiPath } from './host-url';
+
+export {
+  parseMountedVerifyTree, PAIRED_ABBA_VARIANCE_THRESHOLD, type AcceptanceTreeView, type GateNodeView,
+  type MetricNodeView, type MetricPointView, type MountedPackView, type MountedSuiteView,
+  type MountedVerifyTreeView, type OwnerGateView, type TurnGuidanceView,
+} from '../../../daemon/src/adapters/loopx/acceptance-tree';
 
 export type AcceptanceStatus = 'unverified' | 'stale' | 'failed' | 'partial' | 'accepted' | 'held';
 export type OracleState = 'unverified' | 'recorded' | 'current' | 'stale' | 'failed' | 'unavailable';
@@ -37,8 +46,19 @@ export interface Contract {
   lifecycleState: string | null;
   outcomes: Outcome[];
   checks: Checks | null;
+  acceptanceTree?: AcceptanceTreeView;
 }
 
+/** All Goal views count the same gate verdicts. A receipt is not a Goal completion. */
+export function gateCounts(tree: AcceptanceTreeView) {
+  let passed = 0, failed = 0;
+  for (const gate of tree.gates) {
+    if (gate.verdict === 'passed') passed++;
+    if (gate.verdict === 'failed') failed++;
+  }
+  const total = tree.gates.length;
+  return { total, passed, failed, unverified: total - passed - failed };
+}
 export interface Gap { reason: string | null; resolutionHint: string | null; evidenceRequired: string | null; owner: string | null; failedChecks: number }
 export interface Guard { reason: string | null; evidenceRequired: string | null; scope: string | null; todoId: string | null }
 export interface Observation {
@@ -53,7 +73,12 @@ export interface Observation {
   contract: Contract | null;
 }
 
-export interface Readback { goalId: string; providerRevision: string; contract: Contract | null }
+export interface Readback {
+  goalId: string;
+  providerRevision: string;
+  contract: Contract | null;
+  mountedVerifyTree?: MountedVerifyTreeView | null;
+}
 
 const record = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null && !Array.isArray(v) ? v as Record<string, unknown> : {});
 const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
@@ -81,11 +106,67 @@ function parseOutcomes(raw: unknown): Outcome[] {
   }).filter(o => o.id);
 }
 
+/** Unified AcceptanceTree read model: prefers native `acceptance_tree` and seamlessly projects legacy checks/outcomes into compact `GateNodeView`s so UI renders a single unified model. */
+export function resolveAcceptanceTreeView(contract: Contract | null | undefined): AcceptanceTreeView | null {
+  if (!contract) return null;
+  if (contract.acceptanceTree) return contract.acceptanceTree;
+  const gates: GateNodeView[] = [];
+  const seen = new Set<string>();
+  if (contract.checks) {
+    for (const c of criterionStates(contract.checks)) {
+      seen.add(c.id);
+      gates.push({
+        id: c.id,
+        title: c.description || c.id,
+        tier: 'default_on',
+        verdict: c.state === 'accepted' ? 'passed' : c.state === 'failed' ? 'failed' : 'unverified',
+        thresholdLabel: null,
+        counterexampleRef: null,
+        sealedHoldout: false,
+        externalPackId: null,
+        addedBy: 'owner',
+      });
+    }
+  }
+  for (const out of contract.outcomes) {
+    for (const req of out.requirements) {
+      if (seen.has(req.id)) continue;
+      seen.add(req.id);
+      gates.push({
+        id: req.id,
+        title: req.description || req.id,
+        tier: 'default_on',
+        verdict: req.status === 'accepted' ? 'passed' : req.status === 'failed' ? 'failed' : 'unverified',
+        thresholdLabel: null,
+        counterexampleRef: null,
+        sealedHoldout: false,
+        externalPackId: null,
+        addedBy: 'cold_start',
+      });
+    }
+  }
+  if (gates.length === 0) return null;
+  return {
+    revision: contract.checks?.revision ?? 1,
+    objective: contract.checks?.objective ?? contract.outcomes[0]?.objective ?? '',
+    firstScreenMode: 'compact_gates',
+    activeTier: 'default_on',
+    pairedAbbaActive: false,
+    outOfTreeSealActive: false,
+    l4BranchingActive: false,
+    milestoneStatus: gates.every(g => g.verdict === 'passed') ? 'gates_verified' : 'cold_start_ready',
+    gates,
+    metrics: [],
+    pendingOwnerGate: null,
+  };
+}
+
 /** The contract as the owner supplies it; `{}` (nothing declared) is a contract with nothing in it, not an error. */
 export function parseContract(raw: unknown): Contract | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
   const c = record(raw);
   const outcomes = parseOutcomes(c.outcome_requirements);
+  const acceptanceTree = parseAcceptanceTree(c.acceptance_tree);
   let checks: Checks | null = null;
   if (Array.isArray(c.criteria)) {
     const v = record(c.verification);
@@ -104,7 +185,12 @@ export function parseContract(raw: unknown): Contract | null {
       } : null,
     };
   }
-  return { lifecycleState: text(c.lifecycle_state), outcomes, checks };
+  return {
+    lifecycleState: text(c.lifecycle_state),
+    outcomes,
+    checks,
+    ...(acceptanceTree ? { acceptanceTree } : {}),
+  };
 }
 
 export function parseObservation(raw: unknown): Observation | null {
@@ -178,7 +264,13 @@ const ACCEPTANCE = '/api/loopx/api/chat/goal-acceptance';
 
 function parseReadback(goalId: string, raw: Record<string, unknown>): Readback {
   if (raw.ok !== true || typeof raw.provider_revision !== 'string' || raw.goal_id !== goalId) throw new ActionError(502, 'acceptance_source_changed', 'Acceptance answered for another Goal');
-  return { goalId, providerRevision: raw.provider_revision, contract: parseContract(raw.goal_acceptance_contract) };
+  const mountedVerifyTree = parseMountedVerifyTree(raw.mounted_verify_tree);
+  return {
+    goalId,
+    providerRevision: raw.provider_revision,
+    contract: parseContract(raw.goal_acceptance_contract),
+    ...(mountedVerifyTree ? { mountedVerifyTree } : {}),
+  };
 }
 
 export const readAcceptance = (token: string | undefined, goalId: string, signal?: AbortSignal): Promise<Readback> =>
@@ -193,6 +285,58 @@ export const operateAcceptance = (token: string | undefined, goalId: string, act
     body: JSON.stringify({
       goal_id: goalId, action, expected_provider_revision: providerRevision,
       ...(action === 'verify' ? {} : { operation_id: `acceptance-ui:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}` }),
+    }),
+  }).then(raw => parseReadback(goalId, raw));
+
+/** Owner-only adjudication of an Agent's blocked AcceptanceTree relaxation/redefinition request. */
+export const resolveTreeOwnerGate = (
+  token: string | undefined,
+  goalId: string,
+  decision: 'approve' | 'reject',
+  providerRevision: string,
+): Promise<Readback> =>
+  call<Record<string, unknown>>(token, ACCEPTANCE, {
+    method: 'POST',
+    body: JSON.stringify({
+      goal_id: goalId,
+      action: 'resolve-tree-gate',
+      expected_provider_revision: providerRevision,
+      operation_id: `acceptance-tree-gate:${decision}:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
+      document: { decision },
+    }),
+  }).then(raw => parseReadback(goalId, raw));
+
+/** Owner-only action binding all locally mounted external L2/L3 VerifyTree packs as Tier-3 GateNodes on this Goal's AcceptanceTree. */
+export const bindMountedVerifyTreePacks = (
+  token: string | undefined,
+  goalId: string,
+  providerRevision: string,
+): Promise<Readback> =>
+  call<Record<string, unknown>>(token, ACCEPTANCE, {
+    method: 'POST',
+    body: JSON.stringify({
+      goal_id: goalId,
+      action: 'bind-mounted-packs',
+      expected_provider_revision: providerRevision,
+      operation_id: `acceptance-bind-packs:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
+    }),
+  }).then(raw => parseReadback(goalId, raw));
+
+/** Execute the Goal's AcceptanceTree leaves (`check_argv`, `measure_argv` with auto-ABBA escalation, and optional mounted external packs). */
+export const runGoalAcceptanceTree = (
+  token: string | undefined,
+  goalId: string,
+  providerRevision: string,
+  options: { run_mounted_packs?: boolean; pack_ids?: string[] } = {},
+): Promise<Readback> =>
+  call<Record<string, unknown>>(token, ACCEPTANCE, {
+    method: 'POST',
+    body: JSON.stringify({
+      goal_id: goalId,
+      action: 'run-tree',
+      expected_provider_revision: providerRevision,
+      operation_id: `acceptance-run-tree:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
+      document: options,
     }),
   }).then(raw => parseReadback(goalId, raw));
 

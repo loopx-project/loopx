@@ -5,7 +5,7 @@
 - **Delivery maturity:** Partial implementation; bounded Turn settlement recovery is implemented, while full M2 cross-domain composition and Verify Tree runtime gating remain staged proposals
 - **Authors / owners:** Control-plane domain maintainers and testing maintainers
 - **Created:** 2026-10-01
-- **Last normative revision:** 2026-12-07
+- **Last normative revision:** 2026-12-10
 - **Implementation baseline:** `82edec25e82fbf50781721f9334918117e578a99`
 - **Related contracts:** [Effect Interpreter](agent-loop-effect-interpreter-v0.md), [Verifier Hook](verifier-hook-co-design-v0.md), [History Working Set](history-working-set-context-policy-v0.md), [Mechanism Convergence](mechanism-convergence-and-learning-loop-v0.md), [Target/Yardstick/Stride](target-yardstick-stride-decisions-v0.md), [Long-Horizon Benchmark Program](long-horizon-harness-benchmark-research-program-v0.md), [TS migration](typescript-control-plane-migration-v0.md), [shared authority](shared-goal-authority-state-provider-v0.md), [quality layers](../../development/testing-and-quality.md), [overall roadmap](loopx-overall-roadmap-v0.md)
 - **Language mirror:** [中文版](verify-tree-v0.zh-CN.md)
@@ -309,6 +309,57 @@ standalone `@loopx/verify-tree` workspace package as `planned_gap`):
     VerifyTree inspection without embedding vertical business rules into
     `loopx-core`.
 
+### Goal-scoped AcceptanceTree fusion, asymmetric autonomous evolution, and three-tier progressive activation
+
+To prevent Goal acceptance criteria (`GoalAcceptance`), repository-static
+verification trees (`DomainVerifyTreePack`), and metric-climbing research views
+(`GoalResearch`) from diverging into three separate silos—and to let a brand-new
+session bootstrap verification from zero without pre-authored TypeScript pack
+boilerplate—LoopX specifies a unified Goal-scoped **`AcceptanceTree`** target
+architecture (`planned_gap` until Stage-1 runtime and Workbench cutover lands):
+
+- **Single Goal-scoped object (`AcceptanceTree = GateNode + MetricNode`):**
+  Every Goal owns one live `AcceptanceTree` built from two orthogonal node
+  primitives:
+  1. **`GateNode` (boolean invariant / floor):** deterministic pass/fail checks
+     with counterexample receipts (compilation, reference-oracle equivalence
+     such as `assert_close`, crash-recovery consistency, latency/memory ceilings,
+     or diff-complexity bounds).
+  2. **`MetricNode` (quantitative scalar / Pareto ratchet):** a measured numeric
+     objective, optimization direction (`maximize` / `minimize`), measurement
+     protocol (`single_run` | `paired_abba` | `held_out_seal`), and single-way
+     best-so-far ratchet pointer. Per global meta-invariant **`M1`**, every
+     `MetricNode` declares its prerequisite `GateNode` set; if any prerequisite
+     `GateNode` fails, the turn's quantitative reading automatically degrades to
+     `diagnostic_only` and cannot advance the ratchet.
+- **Asymmetric autonomous evolution law (preventing exam self-relaxation):**
+  When an agent evolves its Goal `AcceptanceTree` autonomously from a clean
+  session:
+  - **Monotonic tightening (`Append-Only Tightening`) is autonomous by default:**
+    upon discovering a new regression, edge-case shape, or Goodhart loophole
+    during execution, the agent may directly append new counterexample
+    `GateNode`s or stricter sub-cases without pausing for human approval.
+  - **Relaxation or metric redefinition (`Tree Relaxation`) requires a mandatory
+    `Owner Gate`:** deleting an existing `GateNode`, lowering a verified floor,
+    unsealing a held-out `Tier-2` split, or changing the primary `MetricNode`
+    formula is blocked deterministically at the control-plane authority boundary
+    until approved by the human owner.
+- **Three-tier progressive capability activation (zero Day-1 ceremony with
+  automatic deep-water escalation):**
+
+| Activation tier | Included capabilities | Trigger & product surface behavior |
+| --- | --- | --- |
+| **1. `Default-On`**<br/>*(Zero-config baseline for every Goal)* | • Turn-1 extraction of lightweight `GateNode`s (`1–3`) plus an optional `MetricNode` from the natural-language goal<br/>• Single-way best-so-far ratchet (`L1`) and autonomous append-only counterexample tightening<br/>• **Adaptive first-screen Workbench surface** (retiring manual "Research Mode" toggles: Goals with a `MetricNode` automatically render the ratchet climbing curve; Goals with only `GateNode`s render a compact gate checklist)<br/>• `L2` high-watermark memory-tax-free context governance and semantic-milestone progress reports (promotion, stall, or blocker events) | Any `/loopx <goal>` starts immediately without pack files or internal lease/settlement jargon; simple bug-fix goals pay zero benchmark overhead while quantitative goals automatically surface climbing trajectories. |
+| **2. `Auto-Escalated`**<br/>*(Activated by observed objective or variance signals)* | • **Turn-0 verifier-owned `Tier-2` immutable holdout sealing (`L3 out_of_tree_seal`):** when multi-turn `MetricNode` optimization begins, materializes a verifier-owned read-only snapshot outside the solver's write scope (using an independent `0444` inode copy for solver-writable workspace files and permitting `os.link` only for inputs already independently write-protected), verifying write isolation and SHA-256 integrity before admitting held-out readings; if write isolation cannot be established or verified, the verifier fails closed (or downgrades readings to `diagnostic_only`) and must never advance the ratchet<br/>• **`ABBA` same-parent paired runner:** auto-enabled when dual baseline probes show measurement noise variance `> 1%` (e.g., wall-clock latency/throughput), while deterministic metrics keep single-run speed<br/>• **`L4` self-calibrated plateau counterfactual branching (`evaluateTrajectoryPlateau`):** silent during healthy slope (`No-Harm Gate`), guiding repeat `paired_abba` de-noising when micro-gains fall inside the empirical noise floor and activating 5-tuple quiescent branching with dead-end exclusions and remaining-budget feasibility checks only after noise-cleared self-calibrated step decay or marginal Token-ROI collapse (honoring optional `theoretical_bound` remaining-gap relief) | Avoids double-run benchmark tax and branching overhead on routine tasks while automatically arming anti-overfitting, noise cancellation, and cross-family search on hard optimization plateaus. |
+| **3. `Explicit Opt-In / Owner-Gated`**<br/>*(Human-approved or pluggable heavy capabilities)* | • Gate relaxation or primary metric redefinition (mandatory `Owner Gate`)<br/>• Heavy isolated or remote-compute `WorkspaceProvider`s (local unprivileged Git worktrees remain first-class `L0/L1` by default; Docker `--network none` zero-egress qualification, locked-clock remote GPU queues, or cluster runners are opt-in plugins)<br/>• Heavy formal-proof leaves (`Lean 4 / TLA+ / Quint`) and independent dual-session `Verifier-Critic` seats | Keeps high-authority exam changes under human control and keeps heavy IaaS/formal toolchains decoupled from core startup. |
+
+- **Temporal holdout exposure accounting (Contamination Ledger) and three-tier verification funnel (`planned_gap`, extending [PR #10775](https://github.com/loopx-project/loopx/pull/10775)):**
+  Spatial out-of-tree physical sealing (`sealed_holdout_ref` + `SHA-256` tamper-proof integrity verification in [PR #10775](https://github.com/loopx-project/loopx/pull/10775)) blocks solver writes to held-out splits, yet repeated read-only candidate filtering across concurrent branches still degrades a static holdout through multiple-hypothesis selection bias (*Winner's Curse*, where the candidate with the largest positive noise fluctuation systematically wins and inflates observed generalization). LoopX therefore complements spatial sealing with temporal and query-frequency exposure accounting (`planned_gap`):
+  1. **Monotonic `exposure_count` in `sealed_holdout_ref` metadata:** Maintain an append-only, monotonically non-decreasing `exposure_count` tracking the cumulative number of times a sealed holdout split has been queried for candidate screening or ratchet promotion decisions; `exposure_count` cannot be reset or decremented without rotating to a fresh unexposed sealed split or clearing an explicit human `Owner Gate`.
+  2. **Productized three-tier verification funnel & Workbench high-exposure warning:** Gate held-out queries behind a progressive **"second-scale zero-call controlled replay → minute-scale localized paired probe → hour-scale frozen Tier-2 holdout"** funnel—routine branch iteration executes only the first two tiers (Tier-0 deterministic replay against recorded baseline outputs/traces to isolate changed cases, followed by Tier-1 `paired_abba` probes on impacted cases and boundary counterexamples), and only candidates clearing a statistically significant uplift threshold may consume one Tier-2 frozen-holdout exposure budget. Once `exposure_count` exceeds the configured exposure ceiling, Workbench directly surfaces a **"Holdout High-Exposure Warning"** (`留出集高暴露预警`) so over-queried yardsticks never silently certify overfitted gains.
+- **Progressive Verification Ladder for semi-open general engineering and research tasks:**
+  Unlike closed finite-domain tasks whose complete state coordinates can be enumerated into an upfront ground-truth state machine, general software engineering and open-ended systems research (such as `<15ms` composable CLI retrieval over large trajectory corpora, inference kernel/scheduler tuning, or architectural refactoring) lack a closed global truth table—demanding a heavy formal specification at `Turn-0` would create a prohibitive cold-start barrier. LoopX resolves this boundary through a **Progressive Verification Ladder**: tasks start at `Turn-0` with zero-toggle lightweight executable `GateNode`s plus out-of-tree physical sealing (`out_of_tree_seal`); whenever an agent hits a concrete failure mode in flight (for example, adding a preflight input-bound guard after an oversized-input OOM, or adding a single-worker vs. multi-worker zero-differential check after reduction denominator drift) or enters an `L4` plateau, the newly discovered invariant is hardened via monotonic rightward tightening (`Append-Only Tightening`) into the Goal's `AcceptanceTree / VerifyTree`—allowing open tasks to organically grow their own compact, verifiable iron yardsticks supervising high-throughput generative exploration.
+
 ### Ownership and authority
 
 Each cooperating state machine names its state/decision owner, accepted commands
@@ -387,6 +438,8 @@ and real-host replay for consequential transitions and declared fault seams.
 Weigh acquisition, maintenance and recurring execution cost before promoting a
 new verifier. Runtime invocation continues to require existing capability and
 acceptance authority.
+
+**"Who verifies the verifier": Mutation-Score qualification across LoopX's five sovereign state machines (`planned_gap`, complementing `GateNode` non-vacuity in [PR #10865](https://github.com/loopx-project/loopx/pull/10865)).** While per-gate non-vacuity negative controls ([PR #10865](https://github.com/loopx-project/loopx/pull/10865)) stop an individual newly minted `GateNode` from vacuously exiting `0` on broken candidates, auditing the substantive rigor of a system-level `VerifyTree` requires **automated single-point semantic/logic mutation injection and Mutation Score accounting** (`planned_gap`). Across LoopX's **five sovereign control-plane state machines**—(1) **`Todo / Lease`** exclusive claiming and `lease_epoch` generation fencing, (2) **`Turn`** admission and once-only idempotent settlement/recovery, (3) **`Steward`** cross-Goal observation and scoped handoff delivery, (4) **`Context Folding`** receipt-gated `VerifiedClose` (`KeepRaw` fallback) and prefix preservation, and (5) **External Channel** idempotency and default-deny public/private boundary isolation—systematic single-point logic mutants (such as dropping an epoch comparison, admitting a stale-basis fold receipt, bypassing `CommitUnknown` authoritative readback, or relaxing audience redaction) are injected into the pure decision owners: every non-equivalent mutant must be deterministically caught by the owning `VerifyTree` leaves, and any surviving mutant must either be proven mathematically/semantically equivalent or closed as an exposed verification gap via a new counterexample `GateNode` (never equating green test counts or line coverage with verifier quality).
 
 ### Command and recovery lifecycle
 
@@ -785,6 +838,21 @@ quality and intervention retain their dedicated RFC owners.
    `DomainVerifyTreePack` loader so transitional `tests/verify_tree/*.py`
    black-box probes are absorbed cleanly via `LOOPX_VERIFY_BIN` without
    creating duplicate CI maintenance.
+5. **Two-stage `AcceptanceTree` cutover, temporal holdout exposure accounting, sovereign Mutation-Score qualification, and clean-slate zero-session qualification:**
+   Complete **Stage-1** foundational convergence first—fusing `GoalAcceptance`,
+   autonomous `AcceptanceTree` evolution (`GateNode` + `MetricNode`), adaptive
+   first-screen metric rendering, zero-ceremony turn recovery, and domain-neutral
+   `paired_abba` / `out_of_tree_seal` leaf runners ([PR #10775](https://github.com/loopx-project/loopx/pull/10775)),
+   followed by temporal holdout exposure accounting (`sealed_holdout_ref`
+   monotonic `exposure_count`, the Tier-0 controlled-replay → Tier-1 localized
+   paired-probe → Tier-2 frozen-holdout funnel, and Workbench high-exposure
+   warnings) and single-point Mutation-Score qualification across LoopX's five
+   sovereign control-plane state machines (complementing [PR #10865](https://github.com/loopx-project/loopx/pull/10865))—before
+   or alongside **Stage-2** external domain validation from brand-new zero-state
+   sessions (without pre-baking task-specific VerifyTree scripts in maintenance
+   branches), using frontier reasoning models and the **Progressive Verification
+   Ladder** on multi-hop CLI retrieval and systems/kernel workloads while feeding
+   exposed friction back into general LoopX primitives.
 
 ## Appendix A: Execution ledger
 

@@ -7,15 +7,19 @@
  */
 import { createHash } from "node:crypto";
 import {posix, win32} from "node:path";
+import {isDeepStrictEqual} from "node:util";
 import type { JsonObject } from "../runtime_decode.ts";
 import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
 import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
+import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
 import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts";
+import {recoverableProgress} from "./managed_progress.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
+import {projectGoalWriteScopes} from "../todos/work_requirements.ts";
+import {canonicalWriteScope} from "../work_items/write_scope_codec.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
 import {
   headBindingExplicitlyBindsCurrentHead,
@@ -426,9 +430,10 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
   }
 }
 
-const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli"]);
+const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli", "pi", "opencode"]);
+const OAR_MANAGED_RUNTIME_IDS = new Set(["antigravity", "pi", "opencode"]);
 
-function managedSessionHostForSession(session: JsonObject): "codex-app-server" | "oar" | null {
+function managedSessionHostForSession(session: JsonObject): "codex-app-server" | "oar" | "ark-managed-agent" | null {
   if (
     session.agent_id === "codex"
     && session.executor_endpoint_id === "codex"
@@ -443,6 +448,13 @@ function managedSessionHostForSession(session: JsonObject): "codex-app-server" |
     && session.adapter_kind === "oar_runtime"
   ) {
     return "oar";
+  }
+  if (
+    session.agent_id === "ark-managed-agent"
+    && session.executor_endpoint_id === "ark-managed-agent"
+    && session.adapter_kind === "ark_managed_agent"
+  ) {
+    return "ark-managed-agent";
   }
   return null;
 }
@@ -481,6 +493,98 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
   return {...identity, goal_instance_id: goal.goal_instance_id ?? null};
 }
 
+function hasWorktreeRegistration(session: JsonObject): boolean {
+  return typeof session.managed_worktree_registration === "string"
+    && BARE_SHA256_PATTERN.test(session.managed_worktree_registration);
+}
+
+/** A fresh automatic check can offer one bounded pre-commit retry. Only
+ * failures before a model turn started qualify. The normal worker still
+ * rechecks the complete current request, budget, lease and cadence. */
+function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonObject): boolean {
+  const prior = jsonObject(basis.prior);
+  const response = jsonObject(prior?.response);
+  const result = jsonObject(response?.native_loopx);
+  const effects = jsonObject(result?.effects);
+  const actor = requireJsonObject(request.actor, "managed actor");
+  const instance = String(request.turn_instance_id);
+  const operation = instance.slice("managed-session.".length);
+  if (session.continue_goal !== true || request.work_kind !== "native_turn" || request.host !== "codex-app-server"
+      || request.creation_request !== undefined || !instance.startsWith("managed-session.")
+      || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
+      || prior.origin !== "native_loopx" || prior.loopx_execution !== true
+      || prior.delta_count !== 0 || prior.upstream_turn_id != null
+      || basis.cooled !== true || basis.before_start !== true) return false;
+  if (!isDeepStrictEqual(prior.loopx_request, request)) {
+    // The current checkout and Goal lifetime have already been admitted.
+    // An automatic attempt that never started may predate checkout isolation.
+    // Only that one directory change is allowed, never a different revision.
+    // Before the origin flag, only the automatic path supplied a choice
+    // set, validated by requireAdvancementChoices. Explicit IDs are arbitrary.
+    const legacyChoice = prior.automatic_advancement === undefined && request.advancement_choices !== undefined;
+    if (basis.journal !== "absent" || basis.obligation != null || (!legacyChoice && prior.automatic_advancement !== true)
+        || request.registered_watch !== undefined || !operation.startsWith("advancement.")
+        || (request.advancement_choices === undefined && request.todo_id === null)
+        || typeof session.managed_worktree !== "string" || actor.workspace_path !== session.managed_worktree
+        || !hasWorktreeRegistration(session)
+        || !isDeepStrictEqual(prior.loopx_request, {
+          ...request, actor: {...actor, workspace_path: session.managed_workspace_path},
+        })) return false;
+  }
+  if (basis.obligation != null) {
+    if (typeof basis.obligation !== "string" || !basis.obligation || request.todo_id != null) return false;
+    const replan = "replan." + createHash("sha256").update(basis.obligation).digest("hex").slice(0, 40);
+    if (operation !== replan && !(prior.status === "failed" && operation === replan + ".precommit-retry")) return false;
+  }
+  if (prior.status === "failed") {
+    return prior.error_code === "model_auth_unavailable" && prior.started_at === null && prior.first_event_at === null
+      && prior.response === null && prior.upstream_turn_id === null && basis.journal === "absent"
+      && !operation.endsWith(".admission-retry");
+  }
+  if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
+      || !result || result.schema_version !== "loopx_turn_execution_v0" || result.mode !== "run_once"
+      || result.ok !== false || result.replayed === true || !effects || effects.state_written !== false
+      || effects.quota_spent !== false || effects.scheduler_acknowledged !== false) return false;
+  if (result.error_code === "lock_acquire_timeout") {
+    const selection = jsonObject(result.agent_selection);
+    return result.effects_scope === "current_invocation" && effects.host_invoked === false
+      && (result.agent_selection == null || (selection?.host_invoked === false && selection.todo_id == null))
+      && result.status == null && result.result_kind == null && result.receipt == null && basis.journal === "absent";
+  }
+  const receipt = jsonObject(result.receipt), lineage = jsonObject(receipt?.lineage);
+  const eligibility = jsonObject(receipt?.commit_eligibility);
+  const inspection = jsonObject(basis.inspection), recovery = jsonObject(inspection?.recovery_decision);
+  return basis.obligation != null && basis.journal === "zero_write"
+    && typeof basis.idle_thread === "string" && !!basis.idle_thread && session.upstream_thread_id === basis.idle_thread
+    && effects.host_invoked === true && result.status === "failed" && result.result_kind === "host_failure"
+    && result.replayed === false && result.quota_slot_spend_count === 0 && result.agent_selection == null
+    && eligibility?.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false
+    && typeof result.resume_turn_key === "string" && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key)
+    && receipt?.turn_key === result.resume_turn_key && receipt.status === "failed" && receipt.result_kind === "host_failure"
+    && receipt.failed_phase === "host_execute" && isDeepStrictEqual(receipt.completed_phases, [])
+    && lineage?.goal_id === actor.goal_id && lineage?.agent_id === actor.agent_id
+    && lineage?.replan_obligation_id === basis.obligation
+    && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
+    && inspection.journal_consistent === true && inspection.journal_status === "failed"
+    && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
+    && isDeepStrictEqual(inspection.completed_phases, []) && recovery?.action === "continue" && recovery.retry_failed === true
+    && recovery.can_continue === true && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
+}
+
+function requireAdvancementChoices(request: JsonObject, session: JsonObject, turn: JsonObject | null): void {
+  const entries = Object.entries(requireJsonObject(request.advancement_choices, "automatic advancement revisions"));
+  if (request.work_kind !== "native_turn" || (!turn && session.continue_goal !== true) || request.todo_id !== null ||
+      request.creation_request !== undefined || entries.length < 2 ||
+      entries.some(([id, rev]) => !/^todo_[A-Za-z0-9_-]{1,100}$/.test(id) || typeof rev !== "string" || !/^advancement\.[a-f0-9]{40}$/.test(rev))) {
+    throw new EffectRuntimeRequestError("automatic choice requires original Todo revisions on an opted-in conversation");
+  }
+  const digest = createHash("sha256").update(entries.map(([, value]) => value).sort().join("|")).digest("hex").slice(0, 40);
+  const base = `managed-session.advancement.choice.${digest}`;
+  if (request.turn_instance_id !== base && !String(request.turn_instance_id).startsWith(base + ".")) {
+    throw new EffectRuntimeRequestError("automatic choice belongs to a different set of Todo revisions");
+  }
+}
+
 /** Local owner Sessions reuse the same governed Turn host. Registration is a
  * selection, not a grant: the native Turn owner still admits the actual work.
  * A bound steward keeps its stricter provider/source admission below.
@@ -496,11 +600,21 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   if (expectedHost === null) {
     throw new EffectRuntimeRequestError("the original managed Agent Session identity is unavailable");
   }
+  // A linked Git checkout changes the delivery directory only. Registration,
+  // lifetime and owner scope remain tied to the original Goal above.
+  const delivery = session.managed_worktree ?? goal.workspace_path;
+  const restoring = params.missing_worktree !== undefined;
+  if ((restoring ? params.missing_worktree : params.observed_worktree) !== session.managed_worktree ||
+      (session.managed_worktree !== undefined
+      && (typeof delivery !== "string" || delivery === goal.workspace_path
+        || !(posix.isAbsolute(delivery) || win32.isAbsolute(delivery))))) {
+    throw new EffectRuntimeRequestError("the original managed worktree is unavailable");
+  }
   const fields = ["schema_version", "goal_id", "goal_instance_id", "agent_id", "session_id", "workspace_path"];
   if (Object.keys(actor).some(key => !fields.includes(key))
       || actor.schema_version !== "loopx_managed_session_actor_v0"
       || actor.goal_id !== goal.goal_id || actor.goal_instance_id !== goal.goal_instance_id
-      || actor.workspace_path !== goal.workspace_path
+      || actor.workspace_path !== delivery
       || actor.session_id !== session.session_id
       || typeof actor.agent_id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(actor.agent_id)
       || typeof actor.session_id !== "string" || !/^[a-f0-9]{32}$/.test(actor.session_id)) {
@@ -511,6 +625,8 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   const scheduledWork = request.work_kind === "scheduled_task";
   const requestFields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind",
     ...(request.creation_request === undefined ? [] : ["creation_request"]),
+    ...(request.advancement_choices === undefined ? [] : ["advancement_choices"]),
+    ...(request.registered_watch === undefined ? [] : ["registered_watch"]),
     ...(observationOnly ? ["monitor_deadline", "monitor_lease_version", "monitor_restart_recovery"] : []),
     ...(reportWork ? ["report_window_id", "report_subscription_revision", "report_quota_recovery", "report_timeout_recovery"] : []),
     ...(scheduledWork ? ["schedule_window_id", "schedule_subscription_revision"] : [])];
@@ -520,6 +636,20 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
       || typeof request.turn_instance_id !== "string" || !/^[A-Za-z0-9._:-]{1,160}$/.test(request.turn_instance_id)
       || request.todo_id !== null && (typeof request.todo_id !== "string" || !/^todo_[A-Za-z0-9_-]{1,100}$/.test(request.todo_id))) {
     throw new EffectRuntimeRequestError("managed work uses the native task's existing validation, without caller commands");
+  }
+  if (request.advancement_choices !== undefined) requireAdvancementChoices(request, session, turn);
+  if (request.registered_watch !== undefined) {
+    const source = requireJsonObject(params.registered_watch, "current watch source");
+    const watch = requireJsonObject(request.registered_watch, "original watch source");
+    if (request.work_kind !== "native_turn"
+        || (expectedHost !== "codex-app-server" && expectedHost !== "ark-managed-agent")
+        || actor.agent_id === AGENT_ID
+        || request.creation_request !== undefined || request.advancement_choices !== undefined
+        || !request.todo_id || source.todo_id !== request.todo_id || (!turn && session.continue_goal !== true)
+        || Object.keys(source).length !== Object.keys(watch).length
+        || Object.keys(source).some(key => watch[key] !== source[key])) {
+      throw new EffectRuntimeRequestError("the original managed watch or deadline changed");
+    }
   }
   if (request.creation_request !== undefined) {
     const original = projectGoalCreationExecutionRequest({proposal: params.creation_proposal,
@@ -612,10 +742,46 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     : session.active_turn_id || params.queued_turn_count !== 0) {
     throw new EffectRuntimeRequestError("the original conversation is busy or no longer owns this Turn; retain its current work");
   }
+  if (restoring) {
+    if (turn !== null || session.continue_goal !== true || params.observed_worktree !== undefined
+        || request.work_kind !== "native_turn" || request.turn_instance_id !== "managed-session.preview"
+        || request.todo_id != null || creation || params.workspace_repair !== undefined
+        || !hasWorktreeRegistration(session)) {
+      throw new EffectRuntimeRequestError("only an idle enrolled Session may restore its original worktree");
+    }
+    return {restore_worktree: true};
+  }
   admitReportSelectionRecovery(params, request, session.session_id);
   admitReportQuotaRecovery(params, request, session);
   admitReportTimeoutRecovery(params, request, session);
-  return {actor, workspace_path: goal.workspace_path, host: expectedHost, observation_only: observationOnly};
+  if (params.progress_settlement !== undefined) {
+    const resolution = !turn && params.workspace_repair === undefined && params.continuation_retry === undefined
+      ? recoverableProgress(session, request, actor, requireJsonObject(params.progress_settlement, "managed progress"))
+      : null;
+    return {resume_progress: resolution !== null, ...resolution};
+  }
+  if (params.continuation_retry !== undefined) {
+    return {retry_allowed: !turn && params.workspace_repair === undefined
+      && retryBeforeStart(session, request, requireJsonObject(params.continuation_retry, "prior attempt"))};
+  }
+  if (params.workspace_repair !== undefined) {
+    const decision = requireJsonObject(params.workspace_repair, "managed workspace admission");
+    const guard = requireJsonObject(decision.workspace_guard, "independent worktree guard");
+    if (turn !== null || observationOnly || reportWork || scheduledWork || request.todo_id != null
+        || session.managed_worktree !== undefined || session.active_turn_id != null || params.queued_turn_count !== 0
+        || decision.should_run !== true || decision.effective_action !== EffectiveAction.AGENT_WORKSPACE_REPAIR
+        || decision.workspace_repair_allowed !== true || guard.agent_id !== actor.agent_id
+        || guard.action !== "move_to_independent_worktree" || guard.required_workspace !== "independent_git_worktree"
+        || guard.blocks_delivery !== true || guard.current_workspace !== "canonical_checkout"
+        || (guard.repository_source !== "goal.repo" && !(guard.repository_source === "selected_todo.task_repository"
+          && typeof guard.task_repository === "string" && guard.task_repository === params.registered_repository))) {
+      throw new EffectRuntimeRequestError("the managed Goal cannot prepare this delivery worktree");
+    }
+    return {actor, workspace_path: delivery, prepare_worktree: true};
+  }
+  return {actor, workspace_path: delivery, goal_workspace_path: goal.workspace_path,
+    host: expectedHost, observation_only: observationOnly,
+    ...(jsonObject(request.creation_request)?.permission === "read_only" ? {creation_read_only: true} : {})};
 }
 
 /** Both original conversation hosts use the native journal's no-model recovery. */
@@ -1782,19 +1948,16 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
     ? buildApprovalSourceBuckets(scopedRepoItems, multiRepo)
     : null;
   const resultHash = "sha256:" + createHash("sha256").update(JSON.stringify(canonical(facts))).digest("hex");
-  const pureDelegationBaseline =
+  const pureDelegation =
     delegationEval !== null
-    && previousHash === null
     && !includePortfolio
     && !includeInbox
     && hashedRepoItems === null;
-  const materialChange = pureDelegationBaseline
-    ? (
-      delegationEval.buckets.newly_concluded.length
-      + delegationEval.buckets.stalled_unacknowledged.length
-      + delegationEval.buckets.stalled_in_flight.length
-    ) > 0
-    : previousHash !== resultHash;
+  // Healthy work and exhausted or owner-gated stalls update the cursor quietly.
+  const materialChange = previousHash !== resultHash && (!pureDelegation
+    || delegationEval.buckets.newly_concluded.length > 0
+    || delegationEval.buckets.stalled_unacknowledged.some(row => row.auto_nudge_eligible)
+    || delegationEval.buckets.stalled_in_flight.some(row => row.auto_nudge_eligible));
   return {
     result_hash: resultHash,
     material_change: materialChange,
@@ -1872,7 +2035,10 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   const undeclaredTask = validation.state === "unbound" && validation.reason === "no_declaration"
     && validation.source === null && validation.canonical_done === false
     && Array.isArray(validation.effects) && validation.effects.length === 0;
-  const hostSupported = params.host === "codex-app-server" || params.host === "oar";
+  const hostSupported =
+    params.host === "codex-app-server"
+    || params.host === "oar"
+    || params.host === "ark-managed-agent";
   if (!(hostSupported && actor.schema_version === "loopx_managed_session_actor_v0"
     && typeof actor.workspace_path === "string" && actor.workspace_path.length > 0
     && identity.goal_id === actor.goal_id && identity.agent_id === actor.agent_id
@@ -1882,46 +2048,41 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     && authority.normal_delivery_allowed === true && (validation.state === "ready" || undeclaredTask))) {
     throw new EffectRuntimeRequestError("native host policy requires the original admitted Task, validation and execution lease");
   }
-  const boundary = projectTurnBoundary(authority);
-  const approval = jsonObject(boundary.checkpointed_boundary_authority);
-  if (params.host === "oar") {
-    // OAR Antigravity cannot enforce Codex readOnly/workspaceWrite sandboxes;
-    // require the exact active execution lease and disclose unrestricted_explicit honestly.
-    // Because the owner already opened the OAR Antigravity session explicitly with
-    // unrestricted_explicit and authority.normal_delivery_allowed === true, grant
-    // workspace_write unless the Goal boundary explicitly sets write_scope: [] read-only
-    // or the active lease restricts write_scopes to a narrower non-wildcard scope.
-    if (params.oar_runtime_id !== "antigravity") {
-      throw new EffectRuntimeRequestError("native OAR host policy requires antigravity unrestricted_explicit runtime");
-    }
-    const lease = requireJsonObject(params.task_lease, "current original Task write lease");
-    if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
-        || lease.goal_id !== actor.goal_id || lease.todo_id !== validation.todo_id || lease.owner !== actor.agent_id
-        || !Number.isSafeInteger(lease.version) || Number(lease.version) < 1
-        || !Array.isArray(lease.write_scopes)) {
-      throw new EffectRuntimeRequestError("native Task writes require the same current execution lease");
-    }
-    const paths = actor.workspace_path.startsWith("/") ? posix : win32;
-    if (!paths.isAbsolute(actor.workspace_path)) {
-      throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
-    }
-    const workspace = paths.resolve(actor.workspace_path);
-    const explicitReadOnlyBoundary = Array.isArray(boundary.write_scope) && boundary.write_scope.length === 0;
-    const hasWorkspaceWriteGrant = !explicitReadOnlyBoundary
-      && (lease.write_scopes.length === 0 || lease.write_scopes.includes("**"));
-    return {
-      type: "unrestricted_explicit",
-      permissionMode: "unrestricted_explicit",
-      oarRuntimeId: "antigravity",
-      sandboxEnforced: false,
-      readOnlyEnforced: false,
-      workspacePath: workspace,
-      admittedWriteScope: hasWorkspaceWriteGrant ? "workspace_write" : "read_only_advisory",
-    };
-  }
   const readonly = {type: "readOnly", networkAccess: false};
-  if (!undeclaredTask && (approval?.schema_version !== "checkpointed_boundary_authority_v0"
-      || !Array.isArray(approval.active_write_scope) || approval.active_write_scope.length === 0)) return readonly;
+  const codex = params.host === "codex-app-server";
+  const arkMa = params.host === "ark-managed-agent";
+  if (params.registered_watch !== undefined) {
+    if ((!codex && !arkMa) || requireJsonObject(params.registered_watch, "original watch").todo_id !== identity.todo_id) {
+      throw new EffectRuntimeRequestError("the managed watch no longer owns this observation");
+    }
+    if (arkMa) {
+      const paths = actor.workspace_path.startsWith("/") ? posix : win32;
+      if (!paths.isAbsolute(actor.workspace_path)) {
+        throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
+      }
+      return {
+        type: "remote_managed_sandbox",
+        sandboxEnforced: true,
+        readOnlyEnforced: false,
+        workspacePath: paths.resolve(actor.workspace_path),
+        admittedWriteScope: "read_only_advisory",
+      };
+    }
+    return readonly;
+  }
+  if (params.host === "oar"
+      && (typeof params.oar_runtime_id !== "string" || !OAR_MANAGED_RUNTIME_IDS.has(params.oar_runtime_id))) {
+    throw new EffectRuntimeRequestError(
+      "native OAR host policy requires an authorized unrestricted_explicit runtime (antigravity, pi, or opencode)",
+    );
+  }
+
+  const boundary = projectTurnBoundary(authority);
+  // Quota already combines the configured Goal scope and active approvals.
+  // Historical inputs may only carry the validated approval summary.
+  const scopes = boundary.write_scope ?? jsonObject(boundary.checkpointed_boundary_authority)?.active_write_scope;
+  if (codex && (params.creation_read_only === true || !Array.isArray(scopes) || !scopes.length)) return readonly;
+
   const lease = requireJsonObject(params.task_lease, "current original Task write lease");
   if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
       || lease.goal_id !== actor.goal_id || lease.todo_id !== validation.todo_id || lease.owner !== actor.agent_id
@@ -1929,17 +2090,31 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
       || !Array.isArray(lease.write_scopes)) {
     throw new EffectRuntimeRequestError("native Task writes require the same current execution lease");
   }
-  if (approval?.schema_version !== "checkpointed_boundary_authority_v0"
-      || !Array.isArray(approval.active_write_scope) || approval.active_write_scope.length === 0) return readonly;
   const paths = actor.workspace_path.startsWith("/") ? posix : win32;
   if (!paths.isAbsolute(actor.workspace_path)) {
     throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
   }
   const workspace = paths.resolve(actor.workspace_path);
-  // Empty legacy inventories retain their already explicit Goal-wide grant.
-  // Fresh writable creations declare the reviewed scope on their original Task.
-  if (!approval.active_write_scope.includes("**")
-      || lease.write_scopes.length > 0 && !lease.write_scopes.includes("**")) return readonly;
+  // A legacy empty lease inventory never expands the Goal's authority.
+  const wholeLease = lease.write_scopes.length === 0 || lease.write_scopes.includes("**");
+  if (!codex) {
+    // These hosts already own their sandboxes. Disclose the advisory scope
+    // without claiming a locally enforced read-only boundary.
+    const writable = wholeLease && !(Array.isArray(boundary.write_scope) && boundary.write_scope.length === 0);
+    const access = {workspacePath: workspace, readOnlyEnforced: false,
+      admittedWriteScope: writable ? "workspace_write" : "read_only_advisory"};
+    return params.host === "oar"
+      ? {...access, type: "unrestricted_explicit", permissionMode: "unrestricted_explicit",
+        oarRuntimeId: params.oar_runtime_id, sandboxEnforced: false}
+      : {...access, type: "remote_managed_sandbox", sandboxEnforced: true};
+  }
+
+  // Match absolute scopes only at the registered root from admission.
+  // A linked checkout receives the grant, never the primary directory.
+  if (!wholeLease || paths.parse(workspace).root === workspace) return readonly;
+  const projected = projectGoalWriteScopes({project_root: params.goal_workspace_path ?? workspace,
+    allowed_scopes: scopes}).allowed_write_scopes;
+  if (!Array.isArray(projected) || !projected.some(scope => canonicalWriteScope(scope) === "**")) return readonly;
   return {type: "workspaceWrite", writableRoots: [workspace], networkAccess: false,
     excludeTmpdirEnvVar: true, excludeSlashTmp: true};
 }

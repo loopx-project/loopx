@@ -16,8 +16,14 @@ from loopx.heartbeat_prequota import run_heartbeat_pre_quota
 from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
 from loopx.todos import add_goal_todo, list_goal_todos
 from tests.capabilities.test_pr_wait_observation import _invoke_turn, _native_wait_turn, _observation
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.test_loopx_turn_driver import _write_live_fixture
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="pr-wait-lifecycle-"):
+        yield
 
 
 def _declare_observation(registry):
@@ -51,7 +57,7 @@ def _without_invocation_capability(argv):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_shared_cadence_across_quota_native_and_compatibility_prequota(tmp_path, monkeypatch, provider):
-    registry, runtime, project, todo_id, argv = _native_wait_turn(tmp_path, monkeypatch, provider)
+    registry, runtime, project, todo_id, argv = _native_wait_turn(tmp_path, provider)
     _declare_observation(registry)
     original = list_goal_todos(registry_path=registry, goal_id="goal-a", todo_id=todo_id)["todo"]
     clock = ["2026-10-01T01:00:00Z"]
@@ -92,7 +98,7 @@ def test_shared_cadence_across_quota_native_and_compatibility_prequota(tmp_path,
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_host_observation_inheritance_revocation_and_existing_fact_retention(tmp_path, monkeypatch, provider):
-    registry, runtime, _, todo_id, argv = _native_wait_turn(tmp_path, monkeypatch, provider)
+    registry, runtime, _, todo_id, argv = _native_wait_turn(tmp_path, provider)
     calls = []
 
     def fetch(reference, **kwargs):
@@ -120,7 +126,7 @@ def test_host_observation_inheritance_revocation_and_existing_fact_retention(tmp
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_readonly_consumers_do_not_turn_permission_into_observation(tmp_path, monkeypatch, provider):
-    registry, runtime, _, todo_id, argv = _native_wait_turn(tmp_path, monkeypatch, provider)
+    registry, runtime, _, todo_id, argv = _native_wait_turn(tmp_path, provider)
     _declare_observation(registry)
     calls = []
     monkeypatch.setattr(pr_lifecycle, "fetch_github_pr_lifecycle_payload", lambda *args, **kw: calls.append(args))
@@ -142,7 +148,7 @@ def test_readonly_consumers_do_not_turn_permission_into_observation(tmp_path, mo
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_concurrent_registered_callers_share_one_goal_observation(tmp_path, monkeypatch, provider):
-    registry, runtime, _, _, _ = _native_wait_turn(tmp_path, monkeypatch, provider)
+    registry, runtime, _, _, _ = _native_wait_turn(tmp_path, provider)
     _declare_observation(registry)
     entered, finish = threading.Event(), threading.Event()
     calls = []
@@ -174,7 +180,6 @@ def test_concurrent_registered_callers_share_one_goal_observation(tmp_path, monk
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_observer_failure_does_not_gate_independent_validated_work(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _declare_observation(registry)
     waiting = add_goal_todo(registry_path=registry, goal_id="loopx-turn-fixture", role="agent",
@@ -217,7 +222,7 @@ def test_observer_failure_does_not_gate_independent_validated_work(tmp_path, mon
 def test_app_lark_context_backend_reads_shared_facts_without_polling(tmp_path, monkeypatch, provider):
     from loopx.capabilities.manager_context.inspection import ManagerInspection
 
-    registry, runtime, _, todo_id, argv = _native_wait_turn(tmp_path, monkeypatch, provider)
+    registry, runtime, _, todo_id, argv = _native_wait_turn(tmp_path, provider)
     _declare_observation(registry)
     calls = []
 
@@ -249,7 +254,7 @@ def test_app_lark_context_backend_reads_shared_facts_without_polling(tmp_path, m
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_lost_observation_response_refreshes_cached_readiness(tmp_path, monkeypatch, provider):
-    registry, runtime, _, todo_id, argv = _native_wait_turn(tmp_path, monkeypatch, provider)
+    registry, runtime, _, todo_id, argv = _native_wait_turn(tmp_path, provider)
     # Capture the old pending projection before permission is configured.
     _invoke_guard(argv, "capture-pending", "--write-projection-cache")
     _declare_observation(registry)
@@ -274,7 +279,7 @@ def test_lost_observation_response_refreshes_cached_readiness(tmp_path, monkeypa
 def test_unavailable_permission_source_never_contacts_provider(tmp_path, monkeypatch):
     from loopx.capabilities.issue_fix import pr_wait_hook
 
-    registry, runtime, _, _, _ = _native_wait_turn(tmp_path, monkeypatch, "file")
+    registry, runtime, _, _, _ = _native_wait_turn(tmp_path, "file")
     _declare_observation(registry)
     monkeypatch.setattr(pr_wait_hook, "_availability", lambda *a: (_ for _ in ()).throw(OSError("source unavailable")))
     calls = []
@@ -289,7 +294,6 @@ def test_unavailable_permission_source_never_contacts_provider(tmp_path, monkeyp
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_full_source_selection_is_independent_of_bounded_hook_diagnostics(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     lines = tuple(line for number in range(1, 501) for line in (
         f"- [ ] [P2] Continue dependency {number}.",
         f"  <!-- loopx:todo todo_id=todo_dependency{number:04} status=open task_class=advancement_task "

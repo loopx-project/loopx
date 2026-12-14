@@ -318,7 +318,13 @@ def write_codex_context_retry_reference(directory: str, path: Path, digest: str,
         reference_file=root / f"read-{identity[:16]}.reader.json")
 
 
-def native_inbox_read_turn(
+@dataclass(frozen=True, slots=True)
+class NativeInboxReadScope:
+    turn_instance_id: str | None = None
+    summarize_assessed_requests: bool = False
+
+
+def native_inbox_read_scope(
     *,
     registry_path: Path,
     runtime_root: Path,
@@ -327,13 +333,15 @@ def native_inbox_read_turn(
     requested_turn_id: str | None,
     context_directory: str | None = None,
     context_root: str | None = None,
-) -> str | None:
-    """Resolve the live Codex App work Turn for an ordinary Inbox read."""
+) -> NativeInboxReadScope | None:
+    """Qualify the Inbox read against its current Codex App receipt."""
     session = os.environ.get("CODEX_THREAD_ID")
     if not session or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off" or not private_capture_supported():
         return None
 
     from ...thread_agent_binding import resolve_registry_thread_agent_binding
+    from ..effect_program import SettlementBindingKind, SettlementIdentity
+    from ..quota.effective_action import EffectiveAction
     from ..quota.execution_preparation import active_task_lease_matches_prepared_receipt
     from ..quota.settlement import read_heartbeat_settlement
 
@@ -354,22 +362,47 @@ def native_inbox_read_turn(
             return None
         _, _, guard = read_context_capture_file(recovery["path"], recovery["sha256"], private=True)
         receipt = guard.get("heartbeat_receipt")
-        preparation = guard.get("execution_preparation")
         if (
             guard.get("registry") != str(registry_path)
             or guard.get("runtime_root") != str(runtime_root)
             or guard.get("goal_id") != goal_id
-            or guard.get("normal_delivery_allowed") is not True
             or not isinstance(receipt, dict)
-            or not isinstance(preparation, dict)
-            or preparation.get("agent_id") != agent_id
-            or preparation.get("state") != "ready"
         ):
             return None
-        turn_id, todo_id = receipt.get("turn_instance_id"), preparation.get("todo_id")
-        if not isinstance(turn_id, str) or not turn_id or not isinstance(todo_id, str) or not todo_id:
+        turn_id = receipt.get("turn_instance_id")
+        if not isinstance(turn_id, str) or not turn_id:
             return None
         if requested_turn_id is not None and requested_turn_id != turn_id:
+            return None
+        replan_identity = None
+        todo_id = None
+        if guard.get("normal_delivery_allowed") is True:
+            preparation = guard.get("execution_preparation")
+            if (
+                not isinstance(preparation, dict)
+                or preparation.get("agent_id") != agent_id
+                or preparation.get("state") != "ready"
+            ):
+                return None
+            todo_id = preparation.get("todo_id")
+            if not isinstance(todo_id, str) or not todo_id:
+                return None
+        elif (
+            requested_turn_id == turn_id
+            and guard.get("normal_delivery_allowed") is False
+            and guard.get("should_run") is True
+            and guard.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value
+            and receipt.get("native_inbox_directory_bound") is True
+        ):
+            replan_identity = SettlementIdentity.from_runtime_payload(receipt.get("settlement_identity"))
+            if (
+                replan_identity.binding_kind is not SettlementBindingKind.AUTONOMOUS_REPLAN
+                or (replan_identity.goal_id, replan_identity.agent_id, replan_identity.turn_instance_id)
+                != (goal_id, agent_id, turn_id)
+                or replan_identity.replan_obligation_id != receipt.get("semantic_replan_obligation_id")
+            ):
+                return None
+        else:
             return None
         binding = resolve_registry_thread_agent_binding(
             registry_path=registry_path, host_surface="codex-app", thread_id=session,
@@ -383,13 +416,26 @@ def native_inbox_read_turn(
         readback = read_heartbeat_settlement(
             runtime_root, registry_path=registry_path, goal_id=goal_id, agent_id=agent_id,
             todo_id=todo_id, turn_instance_id=turn_id, include_record_bodies=False,
+            replan_obligation_id=replan_identity.replan_obligation_id if replan_identity else None,
             inbox_observed_directory_sha256=native_workspace_digest(directory_observation),
         )
         if (
             readback is None
             or (readback.progress or {}).get("state") != "writeback_required"
             or (readback.heartbeat_receipt or {}).get("event_id") != receipt.get("event_id")
-            or readback.native_inbox_directory_matches is False
+        ):
+            return None
+        if replan_identity is not None:
+            current_identity = readback.identity.value
+            if (
+                readback.native_inbox_directory_matches is not True
+                or current_identity is None
+                or current_identity.as_dict() != replan_identity.as_dict()
+            ):
+                return None
+            return NativeInboxReadScope(summarize_assessed_requests=True)
+        if (
+            readback.native_inbox_directory_matches is False
             or (readback.native_inbox_directory_matches is None and recovery.get("inbox_workspace") != directory_observation)
         ):
             return None
@@ -402,7 +448,7 @@ def native_inbox_read_turn(
             return None
     except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         return None
-    return turn_id
+    return NativeInboxReadScope(turn_instance_id=turn_id)
 
 
 def _context_continuation_instructions(command: str) -> str:
@@ -658,6 +704,14 @@ def _resolve_codex_context_hook_output(
     from .semantic_unit_hook import merge_semantic_unit_hook_output
 
     if name == "SessionStart" and recovery_needed and isinstance(recovery, dict) and recovery.get("command"):
+        continuation_text = _context_continuation_instructions(recovery["command"])
+        raw_recovery_text = (
+            "LoopX model-context baseline invalidated. Saved files remain available. "
+            + continuation_text
+            + CONTEXT_CAPTURE_SELECTION_GUIDANCE
+            + _NATIVE_CONTEXT_OUTPUT_GUIDANCE
+            + "If you choose to read an entire file: " + CONTEXT_CAPTURE_PAGE_GUIDANCE
+        )
         try:
             prefetch_hook = resolve_codex_context_epoch_prefetch_hook(
                 directory=directory,
@@ -668,25 +722,15 @@ def _resolve_codex_context_hook_output(
                 lock_ctx=_locked,
                 read_state_fn=_state,
                 save_state_fn=_save,
-                continuation_text=_context_continuation_instructions(recovery["command"]),
-                raw_guidance_text=(
-                    CONTEXT_CAPTURE_SELECTION_GUIDANCE
-                    + _NATIVE_CONTEXT_OUTPUT_GUIDANCE
-                    + "If you choose to read an entire file: "
-                    + CONTEXT_CAPTURE_PAGE_GUIDANCE
-                ),
+                continuation_text=continuation_text,
+                raw_recovery_text=raw_recovery_text,
             )
         except EffectRuntimeRejected:
             # An invalid optional prefetch must leave raw recovery reachable.
             prefetch_hook = None
         if prefetch_hook is not None:
             return merge_semantic_unit_hook_output(prefetch_hook, semantic_unit_output)
-        fallback_out: dict[str, Any] = {"hookSpecificOutput": {"hookEventName": name, "additionalContext":
-            "LoopX model-context baseline invalidated. Saved files remain available. "
-            + _context_continuation_instructions(recovery["command"])
-            + CONTEXT_CAPTURE_SELECTION_GUIDANCE
-            + _NATIVE_CONTEXT_OUTPUT_GUIDANCE
-            + "If you choose to read an entire file: " + CONTEXT_CAPTURE_PAGE_GUIDANCE}}
+        fallback_out = {"hookSpecificOutput": {"hookEventName": name, "additionalContext": raw_recovery_text}}
         return merge_semantic_unit_hook_output(fallback_out, semantic_unit_output)
     if semantic_unit_output is not None:
         return semantic_unit_output
@@ -731,7 +775,15 @@ def _restore_legacy_preparation_capabilities(
         if original and all(original.get(key) == action.get(key) for key in (
             "goal_id", "agent_id", "todo_id", "turn_instance_id", "authority_route",
         )):
-            return {**action, "runtime_available_capabilities": original["runtime_available_capabilities"]}
+            return {
+                **action,
+                "runtime_available_capabilities": original["runtime_available_capabilities"],
+                **(
+                    {"caller_guidance": original["caller_guidance"]}
+                    if "caller_guidance" not in action and "caller_guidance" in original
+                    else {}
+                ),
+            }
     return {**action, "readback_only": True, "runtime_capability_capture_unavailable": True}
 
 
@@ -984,8 +1036,12 @@ def _verified_context_pages(state: dict[str, Any], pages: list[dict[str, Any]], 
         # These observations originate only below, after byte/source checks.
         page = {key: value for key, value in page.items() if key not in ("read_sections", "source_sha256")}
         source = state.get("source_recovery")
-        if isinstance(source, dict) and source.get("selection_preview") is True and page.get("ok") is True:
-            continue  # Candidate pages do not establish observed work context.
+        preview = isinstance(source, dict) and source.get("selection_preview") is True
+        if preview and page.get("ok") is True:
+            pending = state.get("pending")
+            if not isinstance(pending, dict) or not pending.get("full_read_sections") or not (
+                    "reference_file" in page or "selection_sha256" in page):
+                continue  # No eligible pinned selection. Never observe a candidate as a full input.
         if (any(key in page for key in ("selection_sha256", "selected_pointers", "list_fields", "reference_file"))
                 or isinstance(source, dict) and page.get("sha256") == source.get("sha256")
                 and page.get("sha256") != (state.get("recovery") or {}).get("sha256")):
@@ -1030,8 +1086,8 @@ def _discard_recovery(root: Path) -> None:
 
 
 def _prepare_native_read_scope(state: dict[str, Any], scope: dict[str, Any], surface: str,
-                               payload: dict[str, Any]) -> bool:
-    """Suspend observation for candidate selection, preserving only a matching work scope."""
+                               payload: dict[str, Any], *, observe: bool) -> tuple[bool, dict[str, Any]]:
+    """Keep prior work and the current preview separate until the next scope is known."""
     selected = payload.get("selected_todo")
     read_scope = {**scope, "surface": surface,
         "todo_id": selected.get("todo_id") if isinstance(selected, dict) else None}
@@ -1046,13 +1102,19 @@ def _prepare_native_read_scope(state: dict[str, Any], scope: dict[str, Any], sur
         and isinstance(previous_scope.get("todo_id"), str)
         and {**previous_scope, "todo_id": read_scope["todo_id"]} == read_scope
     )
-    # A recommendation is not a Todo switch. Suspend observation
-    # while showing candidates, then compare the actual bound scope.
+    pending = state.get("pending")
+    # Compare the actual bound scope before offering any preview evidence.
     if not retained_scope and previous_scope != read_scope:
         for key in ("consumed_pointers", "confirmed_read_sections", "section_reads", "selected_resume"):
             state.pop(key, None)
+        if isinstance(pending, dict):
+            pending.pop("preview_sections", None)
         state["read_scope"] = read_scope
-    return selection_preview
+    elif observe and not selection_preview and isinstance(pending, dict):
+        preview = pending.get("preview_sections")
+        if isinstance(preview, dict) and preview:
+            return False, {"preview_sections": preview}
+    return selection_preview, {}
 
 
 def _native_context_request(state: dict[str, Any], scope: dict[str, Any], capture_id: str) -> dict[str, Any]:
@@ -1288,13 +1350,16 @@ def _record_native_delivery(root: Path, state: dict[str, Any], result: dict[str,
             from .native_selection_layout import native_opening_prefix_threshold
 
             context = transaction["context"]
-            prefix_threshold = (native_opening_prefix_threshold(read_plan, prefix_layout_output_bytes)
-                if prefix_layout_output_bytes is not None and context.get("normal_delivery_allowed") is True else None)
+            prefix_threshold = native_opening_prefix_threshold(read_plan, prefix_layout_output_bytes)
             pinned = observed_first_read_reference(directory, result["target"], recovery,
                 context, plan, read_plan, prefix_layout_minimum_bytes=prefix_threshold)
             if pinned is not None:
                 reference, opening = pinned
                 state["pending"]["observed_first_read"] = reference
+                # The typed owner has checked the binding and the current
+                # source. Publish only proofs actually used by the pinned read.
+                state["consumed_pointers"] = {**state.get("consumed_pointers", {}), **plan["reused"]}
+                state["confirmed_read_sections"] = list(state["consumed_pointers"])
                 if opening is not None and read_plan is not None:
                     read_plan = {**read_plan, "observed_opening": opening}
         _save(root, state)
@@ -1389,7 +1454,10 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                 scope = dict(goal_id=goal_id, agent_id=agent_id, session_id=session, context_epoch=epoch)
                 if continuity_generation is not None:
                     scope["continuity_generation"] = continuity_generation
-                selection_preview = _prepare_native_read_scope(state, scope, surface, payload)
+                # Legacy direct native callers omitted the presentation option.
+                progressive = progressive_enabled is not False
+                observe = progressive and not file_backed_only
+                selection_preview, preview = _prepare_native_read_scope(state, scope, surface, payload, observe=observe)
                 request = _native_context_request(state, scope, capture_id)
                 if check_saved_source:
                     # Snapshot a file baseline, then retire implicit recovery
@@ -1416,8 +1484,6 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                     # Live and historical callers keep their original
                     # recovery checkpoint before optional planning.
                     publish_recovery(recovery)
-                # Legacy direct native callers omitted the presentation option.
-                progressive = progressive_enabled is not False
                 presentation = progressive or selection_command_args_template is not None
                 first_read_output_bytes = (
                     output_bytes
@@ -1431,6 +1497,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                         include_initial_read_plan=include_initial_read_plan and progressive, native_projection={
                             "path": recovery["path"], "sha256": recovery["sha256"],
                             "source_path": recovery["path"],
+                            **preview,
                             **({"selection_command_args_template": selection_command_args_template}
                                 if selection_command_args_template is not None else {}),
                             **({"captured_decision": captured_decision} if captured_decision is not None else {}),
@@ -1440,7 +1507,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                             "command_template": recovery["command"] + " --select '<pointer>'",
                         } if presentation else None,
                         consumed_pointers=None if selection_preview else state.get("consumed_pointers"),
-                        observe_first_read=progressive and not file_backed_only and not selection_preview,
+                        observe_first_read=observe and not selection_preview,
                         include_vision_detail=include_vision_detail,
                         include_goal_acceptance_detail=include_goal_acceptance_detail,
                         include_agent_todos_detail=include_agent_todos_detail)

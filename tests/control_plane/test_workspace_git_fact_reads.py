@@ -143,6 +143,28 @@ def test_layout_failure_still_refuses_delivery(workspaces, monkeypatch, failed_a
     assert guard["blocks_delivery"] is True
 
 
+def test_selected_peer_admission_tracks_delivery_isolation(workspaces):
+    canonical, peer, _ = workspaces
+    agents = ["lead", "peer"]
+    goal = {"id": "project", "repo": str(canonical), "coordination": {"registered_agents": agents}}
+    identity = {"agent_id": "peer", "registered_agents": agents}
+    todo = {"task_class": "advancement_task", "todo_id": "todo_12345678", "action_kind": "validate"}
+
+    def guard(item, path=canonical):
+        return owner.build_agent_workspace_guard(goal, identity, selected_todo=item, current_path=path)
+
+    assert guard(todo)["current_workspace"] == "canonical_checkout"
+    assert guard(todo, peer) is None
+    assert guard({**todo, "continuation_policy": "same_agent_non_delivery"}) is None
+    assert guard({**todo, "action_kind": "verify", "required_capabilities": ["filesystem_read"]}) is None
+    assert guard({**todo, "task_class": "continuous_monitor"}) is None
+    assert guard({**todo, "required_capabilities": ["filesystem_write"]})["blocks_delivery"]
+    goal["workspace_guard_policy"] = {"peer_independent_worktree_required": False}
+    assert guard(todo) is None
+    goal["workspace_guard_policy"] = {"peer_independent_worktree_required": True}
+    assert guard({**todo, "action_kind": "verify", "required_capabilities": ["filesystem_read"]})["blocks_delivery"]
+
+
 def test_goal_repository_fallback_resolves_each_worktree_once(workspaces, monkeypatch):
     canonical, _, nested = workspaces
     calls = observe_reads(monkeypatch)

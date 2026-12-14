@@ -9,6 +9,18 @@ from urllib.parse import parse_qs, urlsplit
 PRIVATE_CONVERSATIONS_PATH = "/api/chat/lark/private-conversations"
 
 
+def _model_edit_target(body: Mapping[str, Any]) -> tuple[str, int] | None:
+    if "binding_id" not in body and "revision" not in body:
+        return None
+    binding_id, revision = body.get("binding_id"), body.get("revision")
+    if (not isinstance(binding_id, str) or not binding_id.strip()
+            or type(revision) is not int or revision < 0
+            or body.get("context_kind") != "project" or "audience" in body
+            or not {"executor_model", "executor_reasoning_effort", "project_grant"} <= body.keys()):
+        raise ValueError("edit the exact private project binding revision with a model and effort")
+    return binding_id, revision
+
+
 class PrivateConversationRequestMixin:
     server: Any
 
@@ -68,7 +80,11 @@ class PrivateConversationRequestMixin:
             return {"binding_id": row["binding_id"], "app_ref": row["transport_ref"],
                     "context_kind": row["context_kind"], "project_ref": row["project_ref"],
                     "context_available": row["project_ref"] in titles,
-                    "executor_endpoint_id": row["executor_endpoint_id"], "grant": row["grant"],
+                    "executor_endpoint_id": row["executor_endpoint_id"],
+                    **({"executor_model": row["executor_model"]} if "executor_model" in row else {}),
+                    **({"executor_reasoning_effort": row["executor_reasoning_effort"]}
+                       if "executor_reasoning_effort" in row else {}),
+                    "grant": row["grant"],
                     "audience": row.get("audience", "owner")}
 
         # Source adapters receive a current projection for their own checks.
@@ -155,6 +171,7 @@ class PrivateConversationRequestMixin:
         self._private_conversations()
 
     def _private_conversation_connect(self) -> None:
+        from ...control_plane.effect_runtime import EffectRuntimeConflict
         from .goal_topic_runtime import _active_profile_configs
         from ...chat.lark_api import build_lark_goal_topic_runtime_snapshot
         try:
@@ -162,8 +179,20 @@ class PrivateConversationRequestMixin:
             if response is not None and response != ["minimal"]:
                 raise ValueError("Unknown private conversation connect response")
             body = self._read_json()
-            if set(body) - {"context_kind", "project_grant", "goal_scope", "audience", "group_ids"} != {"app_ref", "project_ref", "executor_endpoint_id"}:
+            if set(body) - {
+                "context_kind", "project_grant", "goal_scope", "audience", "group_ids",
+                "executor_model", "executor_reasoning_effort", "binding_id", "revision",
+            } != {"app_ref", "project_ref", "executor_endpoint_id"}:
                 raise ValueError("select an App, authorized workspace and executor")
+            expected_binding = _model_edit_target(body)
+            executor_model = body.get("executor_model")
+            if "executor_model" in body and (not isinstance(executor_model, str) or not executor_model.strip()):
+                raise ValueError("executor_model must be a non-empty string")
+            executor_reasoning_effort = body.get("executor_reasoning_effort")
+            if "executor_reasoning_effort" in body and (
+                not isinstance(executor_reasoning_effort, str) or not executor_reasoning_effort.strip()
+            ):
+                raise ValueError("executor_reasoning_effort must be a non-empty string")
             profile = requested_profile = str(body["app_ref"])
             snapshot = build_lark_goal_topic_runtime_snapshot(
                 registry_path=self.server.registry_path, runtime_root_override=self.server.runtime_root_override)
@@ -223,8 +252,14 @@ class PrivateConversationRequestMixin:
                 goal_scope=str(body["goal_scope"]) if "goal_scope" in body else None,
                 audience=body.get("audience"), group_refs=group_refs, available_group_refs=available_group_refs,
                 expected_provider_ref=observed["provider_ref"],
-                expected_operator_ref=observed.get("operator_ref"))
+                expected_operator_ref=observed.get("operator_ref"),
+                executor_model=executor_model if "executor_model" in body else None,
+                executor_reasoning_effort=executor_reasoning_effort if "executor_reasoning_effort" in body else None,
+                **({"expected_binding": expected_binding} if expected_binding is not None else {}))
             self.server.lark_goal_topic_runtime.refresh()
+        except EffectRuntimeConflict as exc:
+            self._send_error(str(exc), status=409, error_code=exc.diagnostic_code)
+            return
         except (ValueError, OSError, KeyError) as exc:
             self._send_error(str(exc), status=400)
             return

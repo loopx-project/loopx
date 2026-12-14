@@ -4,7 +4,7 @@ Exercises external caller-visible CLI contracts ONLY via subprocess invocations 
 `LOOPX_VERIFY_BIN` (defaulting to `[sys.executable, "-m", "loopx.entrypoint"]`),
 inspecting public JSON stdout envelopes, exit codes, and durable filesystem effects.
 
-Covers the four core context-delivery invariants:
+Covers the five core context-delivery invariants:
 - VT-CTX-DELIVERY-01: `quota should-run --context-delivery auto/on` navigation
   envelope, `first_read_command`, `--initial-read`, and paged `quota context-read`
   digest verification.
@@ -15,6 +15,9 @@ Covers the four core context-delivery invariants:
   and compaction/same-turn recovery without re-running admission or repeating effects.
 - VT-CTX-DELIVERY-04: Tampered/mismatched `--capture-sha256` / `--selection-sha256`
   fail-closed rejection, path-traversal/symlink refusal, and public-safe hygiene.
+- VT-CTX-DELIVERY-05: Shared Goal alignment (`shared-goal-alignment` / `goal-alignment`
+  aliases) canonical frontier isolation across missing display / corrupt legacy lease
+  files, paired with `quota should-run --context-delivery auto` + `quota context-read --select`.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -1036,3 +1039,166 @@ def test_vt_ctx_delivery_04_tampered_digest_symlink_traversal_and_public_safe_hy
         home_dir=home_dir,
     )
     assert rc_chk == 0 and chk_out["ok"] is True, (chk_out, proc_chk.stderr)
+
+
+def test_vt_ctx_delivery_05_shared_goal_alignment_and_display_isolation(tmp_path: Path) -> None:
+    """VT-CTX-DELIVERY-05: Shared goal alignment alias parity, display/legacy-lease isolation, and auto-context select read."""
+    goal_id = "vt-align-ctx-05"
+    home_dir = tmp_path / "home"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    project_dir = tmp_path / "project"
+    project_dir.mkdir(parents=True, exist_ok=True)
+    runtime_root = home_dir / ".loopx"
+
+    rc_boot, boot, p_boot = _run_json(
+        "--runtime-root",
+        str(runtime_root),
+        "bootstrap",
+        "--project",
+        str(project_dir),
+        "--goal-id",
+        goal_id,
+        "--objective",
+        "VerifyTree shared goal alignment and context-delivery isolation",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_boot == 0 and boot["ok"] is True, (boot, p_boot.stderr)
+
+    registry_path = project_dir / ".loopx" / "registry.json"
+    base_args = ("--registry", str(registry_path), "--runtime-root", str(runtime_root))
+
+    rc_cfg, cfg, p_cfg = _run_json(
+        *base_args,
+        "configure-goal",
+        "--goal-id",
+        goal_id,
+        "--quota-compute",
+        "6",
+        "--agent-model",
+        "peer_v1",
+        "--registered-agent",
+        "agent-a",
+        "--registered-agent",
+        "agent-b",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_cfg == 0 and cfg["ok"] is True, (cfg, p_cfg.stderr)
+
+    rc_u, t_unclaimed, p_u = _run_json(
+        *base_args,
+        "todo",
+        "add",
+        "--goal-id",
+        goal_id,
+        "--role",
+        "agent",
+        "--priority",
+        "P1",
+        "--text",
+        "Unclaimed advancement work for shared goal alignment.",
+        "--operation-id",
+        "vt-align-add-unclaimed",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_u == 0 and t_unclaimed["ok"] is True, (t_unclaimed, p_u.stderr)
+
+    rc_c, t_claimed, p_c = _run_json(
+        *base_args,
+        "todo",
+        "add",
+        "--goal-id",
+        goal_id,
+        "--role",
+        "agent",
+        "--priority",
+        "P0",
+        "--text",
+        "Claimed advancement work for agent-a.",
+        "--claimed-by",
+        "agent-a",
+        "--operation-id",
+        "vt-align-add-claimed",
+        "--execute",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_c == 0 and t_claimed["ok"] is True, (t_claimed, p_c.stderr)
+    claimed_id = str(t_claimed["todo_id"])
+
+    corrupt_lease = runtime_root / "goals" / goal_id / "task-leases" / f"{claimed_id}.json"
+    corrupt_lease.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_bytes = b"{broken-legacy-lease"
+    corrupt_lease.write_bytes(corrupt_bytes)
+
+    rc_sr, nav, p_sr = _run_json(
+        *base_args,
+        "quota",
+        "should-run",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        "agent-a",
+        "--runtime-profile",
+        "antigravity_app",
+        "--turn-instance-id",
+        "vt-align-ctx-turn-1",
+        "--context-delivery",
+        "auto",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_sr == 0 and nav["ok"] is True, (nav, p_sr.stderr)
+    ref_file = str((nav.get("recovery") or {})["reference_file"])
+
+    rc_sel, sel_page, p_sel = _run_json(
+        "--format",
+        "json",
+        "quota",
+        "context-read",
+        "--reference-file",
+        ref_file,
+        "--select",
+        "/goal_id",
+        "--select",
+        "/should_run",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_sel == 0 and sel_page["ok"] is True, (sel_page, p_sel.stderr)
+    values = _decode_selected_values(sel_page["content"])
+    assert values["/goal_id"] == goal_id
+    assert values["/should_run"] is True
+
+    state_file = project_dir / json.loads(registry_path.read_text(encoding="utf-8"))["goals"][0]["state_file"]
+    state_file.unlink()
+
+    outputs: list[dict[str, Any]] = []
+    for cmd in ("shared-goal-alignment", "goal-alignment"):
+        rc_a, aligned, p_a = _run_json(
+            "--registry",
+            str(registry_path),
+            cmd,
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            "agent-a",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_a == 0 and aligned["ok"] is True, (aligned, p_a.stderr)
+        assert aligned["frontier_counts"] == {
+            "current_agent_claimed_advancement_count": 1,
+            "unclaimed_advancement_count": 1,
+            "other_agent_claimed_advancement_count": 0,
+        }
+        outputs.append(aligned)
+
+    assert outputs[0]["frontier_counts"] == outputs[1]["frontier_counts"]
+    assert outputs[0]["source_basis"] == outputs[1]["source_basis"]
+    assert not state_file.exists()
+    assert corrupt_lease.read_bytes() == corrupt_bytes

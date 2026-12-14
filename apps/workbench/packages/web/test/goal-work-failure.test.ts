@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { createElement } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { failureLabel } from '../src/loopx/status.js';
-import { useLoopxStatus } from '../src/loopx/use-status.js';
+import { useConversationOpening, useLoopxStatus } from '../src/loopx/use-status.js';
 import { t } from '../src/i18n/index.js';
 
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -41,4 +41,74 @@ test('a failed Goal list stays an error until Retry reads a successful list', as
     await act(async () => renderer?.unmount());
     globalThis.fetch = originalFetch;
   }
+});
+
+test('a mutation refresh invalidates the previous poll before a late response can replace the roster', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending: { signal: AbortSignal; reply: (members: string[]) => void }[] = [];
+  context.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
+    if (input !== '/api/loopx/status.json') return Response.json({ goals: [] });
+    return new Promise<Response>(resolve => pending.push({
+      signal: init.signal!,
+      reply: members => resolve(Response.json({ run_history: { goals: [
+        { id: 'docs', coordination: { registered_agents: members } },
+      ] } })),
+    }));
+  });
+  function Page() {
+    const read = useLoopxStatus('test-token');
+    return createElement('button', { onClick: read.reload }, read.status?.goals[0].registeredAgents?.join());
+  }
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(createElement(Page)); });
+  context.after(async () => { await act(async () => ui.unmount()); });
+  const list = () => ui.root.findByType('button');
+  await act(async () => pending[0].reply(['editor']));
+  await act(async () => context.mock.timers.tick(15000));
+  await act(async () => {
+    list().props.onClick();
+    assert.equal(pending[1].signal.aborted, true, 'cancel at request time, before the effect cleanup');
+  });
+  await act(async () => pending[2].reply(['editor', 'writer']));
+  await act(async () => pending[1].reply(['editor']));
+  assert.deepEqual(list().children, ['editor,writer']);
+  await act(async () => context.mock.timers.tick(15000));
+  assert.equal(pending.length, 4, 'only the fresh request can schedule a new poll');
+});
+
+test('initial board reads yield to the visible conversation, with a bounded fallback and abortable polls', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests: RequestInit[] = [];
+  context.mock.method(globalThis, 'fetch', async (_: string, init: RequestInit) => {
+    requests.push(init);
+    return Response.json({ run_history: { goals: [] }, attention_queue: { items: [] } });
+  });
+  function Page({ id }: { id: string }) {
+    const opening = useConversationOpening(id);
+    useLoopxStatus('test-token', 15000, null, opening.pending);
+    return createElement('button', { onClick: opening.finish, disabled: !opening.pending });
+  }
+  const page = (id: string) => createElement(Page, { id });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(page('first')); });
+  const finishFirst = ui.root.findByType('button').props.onClick;
+  await act(async () => ui.update(page('second')));
+  await act(async () => finishFirst());
+  assert.equal(requests.length, 0, 'stale completion cannot release the next reader');
+  await act(async () => ui.root.findByType('button').props.onClick());
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].priority, 'low');
+  await act(async () => ui.update(page('third')));
+  await act(async () => context.mock.timers.tick(4000));
+  assert.equal(requests.length, 1, 'switching sessions does not duplicate a shared board read');
+  await act(async () => context.mock.timers.tick(11000));
+  assert.equal(requests.length, 2);
+  await act(async () => ui.unmount());
+  assert.equal(requests[1].signal?.aborted, true);
+  await act(async () => { ui = create(page('unavailable')); });
+  await act(async () => context.mock.timers.tick(3999));
+  assert.equal(requests.length, 2);
+  await act(async () => context.mock.timers.tick(1));
+  assert.equal(requests.length, 3, 'a stalled reader cannot suppress the board indefinitely');
+  await act(async () => ui.unmount());
 });

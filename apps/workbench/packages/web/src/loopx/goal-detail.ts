@@ -3,6 +3,7 @@
  * (`/api/loopx/status.json?goal_id=...`). The scoped answer carries the todo rows themselves,
  * not only the counts the sidebar's global read has, so the work page can list them.
  */
+import { isTaskDone, parseReviewMaterials, type Task } from './tasks';
 import { LoopxStatusError, parseHostTurns, type HostTurnObservation, type LoopxTodoCounts } from './status';
 import { loopxApiPath } from './host-url';
 
@@ -11,6 +12,9 @@ export interface LoopxTodoItem {
   id: string;
   text: string;
   status: string;
+  note?: string;
+  evidence?: string;
+  reviewMaterials?: Task['reviewMaterials'];
 }
 
 export interface GoalMonitorItem {
@@ -46,6 +50,7 @@ export interface LoopxGoalDetail {
   activationState: string;
   status: string | null;
   waitingOn: string | null;
+  nextAction?: string | null;
   recommendedAction: string | null;
   userTodos: LoopxTodoGroup;
   agentTodos: LoopxTodoGroup;
@@ -56,6 +61,9 @@ interface RawItem {
   text?: string;
   title?: string;
   status?: string;
+  note?: string;
+  evidence?: string;
+  review_materials?: unknown;
   done?: boolean;
   task_class?: string;
   claimed_by?: string;
@@ -132,6 +140,7 @@ export function parseGoalDetail(payload: unknown, goalId: string): LoopxGoalDeta
     activationState: typeof row.activation_state === 'string' ? row.activation_state : 'unknown',
     status: typeof row.status === 'string' ? row.status : null,
     waitingOn: typeof row.waiting_on === 'string' ? row.waiting_on : null,
+    nextAction: typeof row.active_state_next_action === 'string' ? row.active_state_next_action : null,
     recommendedAction: typeof row.recommended_action === 'string' ? row.recommended_action : null,
     userTodos: group(row.user_todos),
     agentTodos: group(row.agent_todos),
@@ -142,12 +151,15 @@ function group(raw: unknown): LoopxTodoGroup {
   const value = (typeof raw === 'object' && raw !== null ? raw : {}) as RawGroup;
   const items = (Array.isArray(value.items) ? value.items : []).flatMap(item =>
     typeof item?.todo_id === 'string' && item.todo_id && typeof item.text === 'string'
-      ? [{ id: item.todo_id, text: item.text, status: typeof item.status === 'string' ? item.status : 'unknown' }]
+      ? [{ id: item.todo_id, text: item.text, status: item.done === true ? 'done' : typeof item.status === 'string' ? item.status : 'unknown',
+        ...(Array.isArray(item.review_materials) && { reviewMaterials: parseReviewMaterials(item.review_materials) }),
+        note: typeof item.note === 'string' ? item.note.trim() : undefined,
+        evidence: typeof item.evidence === 'string' ? item.evidence.trim() : undefined }]
       : []);
   const counted = (n: unknown, fallback: number) => (typeof n === 'number' && Number.isInteger(n) ? n : fallback);
   const total = counted(value.total_count, items.length);
   const open = counted(value.open_count, items.filter(item => item.status === 'open').length);
-  const done = counted(value.done_count, items.filter(item => item.status !== 'open').length);
+  const done = counted(value.done_count, items.filter(item => isTaskDone(item.status)).length);
   return { total, open, done, items, complete: items.length >= total };
 }
 

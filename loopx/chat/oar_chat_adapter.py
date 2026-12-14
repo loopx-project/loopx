@@ -244,7 +244,12 @@ class OarChatAdapter:
             raise ValueError(
                 "OAR native Task transport requires an explicitly authorized unrestricted_explicit session"
             )
-        if not (self.runtime_id == "antigravity" or (self.runtime_id == "scripted" and self.oar_client is not None)):
+        from .endpoint_catalog import OAR_MANAGED_UNRESTRICTED_RUNTIME_IDS
+
+        if not (
+            self.runtime_id in OAR_MANAGED_UNRESTRICTED_RUNTIME_IDS
+            or (self.runtime_id == "scripted" and self.oar_client is not None)
+        ):
             raise ValueError(
                 f"OAR runtime '{self.runtime_id}' is not authorized for managed native Task execution"
             )

@@ -1021,7 +1021,7 @@ failure/recovery, optional configuration, removal of checks, 390px and keyboard/
 
 ```sh
 uv run --extra test python scripts/chat_bundle.py build --install
-LOOPX_PERSONAL_WORKSPACE_PACKAGED=1 LOOPX_PLAYWRIGHT_PACKAGE="$PWD/apps/presentation/dashboard/node_modules/playwright" uv run --extra test node examples/personal-workspace-browser/goal-acceptance-oracle.mjs
+LOOPX_PERSONAL_WORKSPACE_PACKAGED=1 LOOPX_PLAYWRIGHT_PACKAGE="$PWD/deprecated/dashboard/node_modules/playwright" uv run --extra test node examples/personal-workspace-browser/goal-acceptance-oracle.mjs
 ```
 
 Workspace discovery in this regression is synthetic; it does not establish

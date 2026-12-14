@@ -4,7 +4,7 @@ Exercises shipped production owners without fake stores or persistence mocks:
 1. Boundary Todo text validation (`normalize_new_todo` and `update_goal_todo`) on File + SQLite.
 2. Stale `task-lease` generation isolation (`acquire` -> `renew`/`transfer` CAS) with clean historical readback.
 3. Basis-consistency context folding guard (`Stage-then-Swap` TS/Python owner + `VerifiedClose` basis digests -> `KeepRaw`).
-4. Turn settlement and `quota_spend` idempotent replay under identical effect identity on File + SQLite.
+4. Turn settlement, failed receipt repair and idempotent replay with File + SQLite Todo authority.
 5. Multi-agent deferred-resume presentation-budget independence (no peer starvation) on File + SQLite.
 6. Multi-agent peer-lane isolation against cross-peer unclaimed blocked successors on File + SQLite.
 7. Executable TypeScript VerifyTree spine and anti-drift guard.
@@ -25,6 +25,8 @@ from typing import Any
 
 import pytest
 
+from loopx.chat_action_store import ChatActionStore
+from loopx.chat_actions import ChatActionService
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityRejection,
     read_canonical_todos_if_promoted,
@@ -33,11 +35,13 @@ from loopx.control_plane.coordination.runtime_shadow import (
     build_todo_runtime_shadow_projection,
 )
 from loopx.control_plane.effect_runtime import restart_effect_runtime
+from loopx.control_plane.goals.acceptance import inspect_goal_acceptance
 from loopx.control_plane.quota.turn_envelope import (
     build_semantic_unit_fold_swap,
     plan_next_turn_semantic_unit_fold_projection,
     record_semantic_unit_anchor,
 )
+from loopx.control_plane.testing.canary_harness import run_json_cli_result
 from loopx.control_plane.todos.contract import format_todo_metadata_line
 from loopx.control_plane.todos.text import normalize_new_todo
 from loopx.control_plane.turn_driver import load_turn_journal, turn_journal_path
@@ -61,12 +65,12 @@ from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_source_fixture,
     isolate_sqlite_runtime,
     read_fixture_todos,
+    run_json_cli_inprocess,
 )
 from tests.test_loopx_turn_codex_cli import _fake_codex
 from tests.test_loopx_turn_driver import _write_live_fixture
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-VERIFIED_CLOSE_MODULE = REPO_ROOT / "tests/control_plane_ts/fixtures/verifier_hook_contract.ts"
 
 
 @pytest.fixture(autouse=True)
@@ -155,6 +159,101 @@ def _canonical_records(registry: Path) -> dict[str, dict[str, Any]]:
         item["todo_id"]: item
         for item in list_goal_todos(registry_path=registry, goal_id="goal-verify")["todos"]
     }
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verify_tree_metric_evidence_requires_the_current_owner_threshold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    registry, runtime, _ = _setup_canonical_todo_workspace(tmp_path, monkeypatch, provider=provider)
+    project = tmp_path / "project"
+    report = project / "metric.json"
+    report.write_text(json.dumps({"control_plane_tax_ratio": "0.04"}), encoding="utf-8")
+    declaration = tmp_path / "acceptance.json"
+
+    def cli(*args: str) -> tuple[int, dict[str, Any]]:
+        return run_json_cli_result(
+            "goal-acceptance", *args, "--goal-id", "goal-verify",
+            registry_path=registry, runtime_root=runtime,
+        )
+
+    def propose_limit(limit_percent: int) -> None:
+        checker = project / f"check_tax_{limit_percent}_percent.py"
+        checker.write_text(
+            "import json\n"
+            "from decimal import Decimal\n"
+            "from pathlib import Path\n"
+            "report = json.loads(Path('metric.json').read_text())\n"
+            "observed = Decimal(report['control_plane_tax_ratio'])\n"
+            f"maximum = Decimal({limit_percent}) / 100\n"
+            "raise SystemExit(0 if observed.is_finite() and 0 <= observed <= maximum else 1)\n",
+            encoding="utf-8",
+        )
+        declaration.write_text(json.dumps({
+            "scope": {"kind": "selected_work", "todo_ids": ["todo_target"]},
+            "objective": "Keep the control-plane tax within the accepted limit",
+            "non_goals": [],
+            "bindings": [{"todo_id": "todo_target", "criterion_ids": ["tax"]}],
+            "criteria": [{
+                "id": "tax", "description": "Check the measured control-plane tax",
+                "validation_argv": ["loopx:python", checker.name],
+                "validation_timeout_seconds": 5,
+                "validation_files": [{"path": checker.name, "sha256": hashlib.sha256(checker.read_bytes()).hexdigest()}],
+                "oracle": {"kind": "owner_pinned_oracle", "source_id": "verify-tree-tax",
+                           "input_refs": [], "output_refs": [report.name]},
+            }],
+        }), encoding="utf-8")
+
+    code, initial = cli("inspect")
+    assert code == 0, initial
+    propose_limit(5)
+    code, configured = cli("configure", "--document", str(declaration),
+                           "--expected-provider-revision", initial["provider_revision"], "--execute")
+    assert code == 0, configured
+    code, accepted = cli("verify", "--execute")
+    assert code == 0 and accepted["checks_passed"], accepted
+    first = accepted["goal_acceptance_contract"]
+    assert first["criteria"][0]["oracle"]["state"] == "current"
+    first_evidence = first["verification"]["results"][0]["oracle_evidence"]
+    assert first_evidence["output_versions"] == [{
+        "ref": report.name, "sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+    }]
+
+    propose_limit(3)
+    code, prepared = cli("prepare", "--document", str(declaration), "--agent-id", "agent-a",
+                         "--operation-id", "tighten-tax-limit", "--execute")
+    assert code == 0 and prepared["prepared"] and not prepared["executed"], prepared
+    assert cli("inspect")[1]["goal_acceptance_contract"] == first
+    service = ChatActionService(store=ChatActionStore(runtime / "chat" / "actions"), registry_path=registry)
+    applied = service.apply(prepared["proposal"]["proposal_id"])["proposal"]
+    assert applied["status"] == "applied" and applied["receipt"]["checks_passed"] is False
+    code, current = cli("inspect")
+    assert code == 0, current
+    contract = current["goal_acceptance_contract"]
+    assert contract["revision"] == first["revision"] + 1 and contract["digest"] != first["digest"]
+    assert contract["criteria"][0]["oracle"]["state"] == "failed"
+    assert contract["verification"]["contract_revision"] == contract["revision"]
+    assert contract["verification"]["results"][0]["passed"] is False
+
+    propose_limit(10)
+    code, denied = cli("configure", "--document", str(declaration), "--agent-id", "agent-a",
+                       "--expected-provider-revision", current["provider_revision"], "--execute")
+    assert code != 0, denied
+    assert cli("inspect")[1]["goal_acceptance_contract"] == contract
+
+    report.write_text(json.dumps({"control_plane_tax_ratio": "0.03"}), encoding="utf-8")
+    code, qualified = cli("verify", "--execute")
+    assert code == 0 and qualified["checks_passed"], qualified
+    latest = qualified["goal_acceptance_contract"]
+    evidence = latest["verification"]["results"][0]["oracle_evidence"]
+    assert latest["revision"] == latest["verification"]["contract_revision"] == contract["revision"]
+    assert latest["criteria"][0]["oracle"]["state"] == "current"
+    assert evidence["source_digest"] != first_evidence["source_digest"]
+    assert evidence["output_versions"] == [{
+        "ref": report.name, "sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+    }]
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -383,35 +482,15 @@ def test_verify_tree_stale_lease_generation_isolation(
     assert released["lease"]["status"] == "released"
 
 
-def _run_verified_close_contract(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    script = f"""
-import {{ recommendVerifiedClose }} from {json.dumps(VERIFIED_CLOSE_MODULE.as_uri())};
-import {{ readFileSync }} from "node:fs";
-const cases = JSON.parse(readFileSync(0, "utf8"));
-const results = cases.map((item) => {{
-  const receipts = new Map(Object.entries(item.receipts));
-  const evidence = new Map(Object.entries(item.evidence));
-  return recommendVerifiedClose(item.request, {{
-    readReceipt: (ref) => receipts.get(ref),
-    readEvidence: (ref) => evidence.get(ref),
-  }});
-}});
-process.stdout.write(JSON.stringify(results));
-"""
-    proc = subprocess.run(
-        ["node", "--no-warnings", "--experimental-strip-types", "--input-type=module", "-e", script],
-        input=json.dumps(cases),
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
-    )
-    return json.loads(proc.stdout)
-
-
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    todo_id = "todo_fold"
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider, todo_id=todo_id)
+    goal_id, agent_id = "loopx-turn-fixture", "codex-fixture"
     source_path = tmp_path / "unit-source.json"
     source_path.write_text('{"status":"done"}\n', encoding="utf-8")
     source_ref = {
@@ -423,21 +502,21 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
         "turn_envelope": {"schema_version": "loopx_turn_envelope_v0"},
         "parent_prefix": "Retain acceptance criteria and failure facts.",
         "exploratory_context": [
-            {"todo_id": "todo_fold", "text": "exploratory trace " * 512}
+            {"todo_id": todo_id, "text": "exploratory trace " * 512}
         ],
     }
     prefix_digest = compute_turn_parent_prefix_digest(
         host_request,
-        goal_id="goal-verify",
-        agent_id="agent-a",
+        goal_id=goal_id,
+        agent_id=agent_id,
         context_epoch="epoch-1",
-        ignore_exploratory_todo_id="todo_fold",
+        ignore_exploratory_todo_id=todo_id,
     )
     covered_digests = _covered_exploratory_digests(
-        recorded_baseline=None, request=host_request, todo_id="todo_fold"
+        recorded_baseline=None, request=host_request, todo_id=todo_id
     )
     anchor = record_semantic_unit_anchor(
-        todo_id="todo_fold",
+        todo_id=todo_id,
         turn_instance_id="turn-fold-1",
         anchor_step_index=2,
         anchor_surface_seq=4,
@@ -445,7 +524,7 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
         context_epoch="epoch-1",
     )
     completion_receipt = {
-        "todo_id": "todo_fold",
+        "todo_id": todo_id,
         "completion_receipt_id": "cqr_fold_1",
         "exit_code": 0,
         "sha256": "c" * 64,
@@ -456,7 +535,7 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
     base_swap_kwargs = dict(
         enabled=True,
         anchor=anchor,
-        todo_id="todo_fold",
+        todo_id=todo_id,
         turn_instance_id="turn-fold-1",
         context_epoch="epoch-1",
         prefix_digest=prefix_digest,
@@ -478,8 +557,8 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
         request=host_request,
         latest_fold=latest_fold,
         fold_cfg={"replace_exploratory_context": True},
-        goal_id="goal-verify",
-        agent_id="agent-a",
+        goal_id=goal_id,
+        agent_id=agent_id,
         context_epoch="epoch-1",
     )
     assert matched_projection["decision"] != "keep_raw"
@@ -502,8 +581,8 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
         request={**host_request, "parent_prefix": "Acceptance basis changed."},
         latest_fold=latest_fold,
         fold_cfg={"replace_exploratory_context": True},
-        goal_id="goal-verify",
-        agent_id="agent-a",
+        goal_id=goal_id,
+        agent_id=agent_id,
         context_epoch="epoch-1",
     )
     assert drifted_prefix_projection["decision"] == "keep_raw"
@@ -513,26 +592,56 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
     drifted_source_projection = plan_next_turn_semantic_unit_fold_projection(
         request={
             **host_request,
-            "exploratory_context": [{"todo_id": "todo_fold", "text": "tampered trace"}],
+            "exploratory_context": [{"todo_id": todo_id, "text": "tampered trace"}],
         },
         latest_fold=latest_fold,
         fold_cfg={"replace_exploratory_context": True},
-        goal_id="goal-verify",
-        agent_id="agent-a",
+        goal_id=goal_id,
+        agent_id=agent_id,
         context_epoch="epoch-1",
     )
     assert drifted_source_projection["decision"] == "keep_raw"
     assert drifted_source_projection["fold_payload"]["operator"] == "KeepRaw"
     assert drifted_source_projection["fold_payload"]["fallback_reason"] == "source_digest_mismatch"
 
-    # Also verify VerifiedClose basis-digest matching against candidate_sha and acceptance_digest.
+    def cli(*args: str) -> dict[str, Any]:
+        code, result = run_json_cli_result(
+            "goal-acceptance", *args, "--goal-id", goal_id,
+            registry_path=registry, runtime_root=runtime, cwd=project,
+        )
+        assert code == 0 and result["ok"], result
+        return result
+
+    def acceptance_basis(requirement_id: str, description: str) -> dict[str, Any]:
+        document = tmp_path / "acceptance.json"
+        document.write_text(json.dumps({
+            "outcome_id": "verified-export",
+            "owner_agent_id": agent_id,
+            "objective": "Produce a verified export",
+            "todo_ids": [todo_id],
+            "requirements": [{"id": requirement_id, "description": description}],
+            "source": {"ref": f"fixture:{requirement_id}", "summary": description},
+        }), encoding="utf-8")
+        revision = cli("inspect")["provider_revision"]
+        refined = cli(
+            "refine", "--agent-id", agent_id, "--document", str(document),
+            "--operation-id", requirement_id, "--expected-provider-revision", revision, "--execute",
+        )
+        assert refined["status"] == "applied"
+        acceptance = inspect_goal_acceptance(
+            registry_path=registry, runtime_root=str(runtime), goal_id=goal_id, todo_id=todo_id,
+            context_agent_id=agent_id, include_work_details=False,
+        )
+        return acceptance["outcome_context"]
+
+    initial_basis = acceptance_basis("content", "Verify the complete export")
     identity = {
-        "goal_id": "goal-verify",
-        "todo_id": "todo_fold",
+        "goal_id": goal_id,
+        "todo_id": todo_id,
         "parent_epoch_ref": "epoch-1",
         "child_scope_ref": "scope-1",
-        "candidate_sha": "sha256:" + ("a" * 64),
-        "acceptance_digest": "b" * 64,
+        "candidate_sha": f"sha256:{source_ref['sha256']}",
+        "acceptance_digest": initial_basis["acceptance_digest"],
         "verifier_version": "v0",
     }
     receipt = {
@@ -548,44 +657,53 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
         "source:1": {"ref": "source:1", "role": "source", "identity": identity},
         "summary:1": {"ref": "summary:1", "role": "summary", "identity": identity},
     }
-    base_req = {
+    verifier_gate = {
+        "enabled": True,
         "identity": identity,
+        "receipt": receipt,
         "receipt_ref": "receipt:1",
         "overlap": "low",
         "open_obligations": False,
+        "evidence": evidence,
     }
-    vc_results = _run_verified_close_contract(
-        [
-            {"request": base_req, "receipts": {"receipt:1": receipt}, "evidence": evidence},
-            {
-                "request": {
-                    **base_req,
-                    "identity": {**identity, "candidate_sha": "sha256:" + ("f" * 64)},
-                },
-                "receipts": {"receipt:1": receipt},
-                "evidence": evidence,
-            },
-            {
-                "request": {
-                    **base_req,
-                    "identity": {**identity, "acceptance_digest": "f" * 64},
-                },
-                "receipts": {"receipt:1": receipt},
-                "evidence": evidence,
-            },
-        ]
+    verified_fold = build_semantic_unit_fold_swap(
+        **base_swap_kwargs, goal_id=goal_id, verifier_gate=verifier_gate,
     )
-    assert vc_results[0]["action"] == "FoldToReceipt"
-    assert vc_results[1] == {"action": "KeepRaw"}
-    assert vc_results[2] == {"action": "KeepRaw"}
+    assert verified_fold["operator"] == "FoldToReceipt", verified_fold
+    assert verified_fold["verifier_gate"]["identity"] == identity
+    wrong_candidate = build_semantic_unit_fold_swap(
+        **base_swap_kwargs, goal_id=goal_id, verifier_gate={
+            **verifier_gate, "identity": {**identity, "candidate_sha": "sha256:" + "f" * 64},
+        },
+    )
+    assert wrong_candidate["operator"] == "KeepRaw"
+
+    def replay_fold(basis: dict[str, Any]) -> dict[str, Any]:
+        return plan_next_turn_semantic_unit_fold_projection(
+            request=host_request,
+            latest_fold={**verified_fold, "covered_exploratory_digests": covered_digests},
+            fold_cfg={
+                "replace_exploratory_context": True,
+                "verifier_gate": {"enabled": True, "acceptance_digest": basis["acceptance_digest"]},
+            },
+            goal_id=goal_id, agent_id=agent_id, context_epoch="epoch-1",
+        )
+
+    current_replay = replay_fold(initial_basis)
+    assert current_replay["projected_fold"]["operator"] == "FoldToReceipt", current_replay
+    revised_basis = acceptance_basis("ordering", "Verify that the export preserves ordering")
+    assert revised_basis["outcome_revision"] > initial_basis["outcome_revision"]
+    assert revised_basis["acceptance_digest"] != initial_basis["acceptance_digest"]
+    stale_replay = replay_fold(revised_basis)
+    assert stale_replay["decision"] == "keep_raw"
+    assert stale_replay["fold_payload"]["fallback_reason"] == "verifier_scope_mismatch"
+    assert stale_replay["fold_payload"]["preserves_raw_state"] is True
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    provider: str,
-) -> None:
+def _settlement_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> tuple[list[str], Path, Path, Path]:
+    """Use the same Codex adapter and independent artifact check for normal and interrupted settlement."""
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable, invocations = _fake_codex(tmp_path)
@@ -642,6 +760,16 @@ def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
         "--no-global-sync",
         "--execute",
     ]
+    return run_base, runtime, registry, invocations
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    run_base, runtime, registry, invocations = _settlement_turn(tmp_path, monkeypatch, provider)
     code, committed = _invoke_turn(
         [*run_base, "--todo-id", "todo_fixture0001", "--turn-instance-id", "verifytree-settlement-replay"]
     )
@@ -701,6 +829,98 @@ def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
     assert sum(e["event_kind"] == "quota_spend" for e in load_rollout_events(events_path)) == 1
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verify_tree_spend_commit_survives_failed_receipt_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """A failed read or receipt write after a debit must never run the host or spend again."""
+    from unittest.mock import Mock
+
+    from loopx.cli_commands import turn_run_once, turn_settlement_probes
+    from tests.control_plane.turn_interruption_oracle import assert_run_rows, jsonl_rows
+
+    args, runtime, _, invocations = _settlement_turn(tmp_path, monkeypatch, provider)
+    goal = "loopx-turn-fixture"
+    instance = "verifytree-receipt-repair"
+    index = runtime / "goals" / goal / "runs" / "index.jsonl"
+    events = rollout_event_log_path(runtime, goal)
+    append = turn_run_once.append_cli_rollout_event
+    attempts: list[str] = []
+    spend = Mock(wraps=turn_run_once.spend_quota_slot)
+    monkeypatch.setattr(turn_run_once, "spend_quota_slot", spend)
+
+    def unavailable(payload, **kwargs):
+        if kwargs["event_kind"] == "quota_spend":
+            attempts.append(kwargs["details"]["settlement_effect_id"])
+            raise OSError("fixture receipt store unavailable")
+        return append(payload, **kwargs)
+
+    def receipts() -> list[dict]:
+        return [r for r in load_rollout_events(events) if r["event_kind"] == "quota_spend"]
+
+    with monkeypatch.context() as fault:
+        fault.setattr(turn_run_once, "append_cli_rollout_event", unavailable)
+        code, lost = _invoke_turn([*args, "--todo-id", "todo_fixture0001", "--turn-instance-id", instance])
+        assert code == 1, lost
+        key = lost.get("turn_key") or lost["resume_turn_key"]
+        (first_launch,) = jsonl_rows(invocations)
+        journal = turn_journal_path(runtime, goal_id=goal, turn_key=key)
+        rows = jsonl_rows(index)
+        interrupted = load_turn_journal(journal)
+        plan = interrupted["plan"]
+        identity = plan["transaction"]["settlement_plan"]["identity"]
+        assert identity["turn_instance_id"] == instance and identity["todo_id"] == "todo_fixture0001"
+        effect = identity["effect_id"]
+        assert_run_rows(rows, identity, plan.get("goal_ref"), writebacks=1, debits=1)
+        prepared = {"status": "prepared", "effect_ref": effect + "#quota_spend"}
+        assert interrupted["effect_attempts"]["quota_spend"] == prepared
+        assert attempts == [effect] and not receipts()
+
+        resume = [*args, "--resume-turn-key", key, "--retry-failed-turn"]
+
+        def assert_once() -> None:
+            assert spend.call_count == 1
+            assert jsonl_rows(index) == rows
+            assert jsonl_rows(invocations) == [first_launch]
+
+        def assert_held() -> None:
+            code, held = _invoke_turn(resume)
+            assert_once()
+            assert code == 1 and held.get("settlement_result"), held
+            assert held["settlement_result"]["failure"]["kind"] == "effect_outcome_unknown"
+            assert load_turn_journal(journal)["effect_attempts"]["quota_spend"] == prepared
+            assert not receipts()
+
+        # Restoring read access alone still leaves publication blocked.
+        with monkeypatch.context() as outage:
+            read = Mock(side_effect=OSError("fixture read unavailable"))
+            outage.setattr(turn_settlement_probes, "read_original_settlement", read)
+            assert_held()
+            assert read.called and attempts == [effect]
+        assert_held()
+        assert attempts == [effect, effect]
+
+    # Only the missing receipt can be repaired. Replaying it must be read-only.
+    code, recovered = _invoke_turn(resume)
+    assert code == 0 and recovered["status"] == "committed", recovered
+    assert_once()
+    (receipt,) = receipts()
+    assert receipt["status"] == "receipt_repaired"
+    assert receipt["run_id"] == instance
+    assert all(receipt[k] == identity[k] for k in ("agent_id", "goal_id", "todo_id"))
+    assert receipt["details"]["settlement_effect_id"] == effect
+    saved = load_turn_journal(journal)
+    assert "effect_attempts" not in saved
+    final = saved["settlement_result"]["receipts"][-1]
+    assert final["step_kind"] == "quota_spend" and final["status"] == "committed"
+    assert final["effect_id"] == effect and final["source_ref"] == "turn_journal:" + prepared["effect_ref"]
+    code, replay = _invoke_turn([*args, "--resume-turn-key", key])
+    assert code == 0 and replay["replayed"] is True, replay
+    assert_once()
+    assert receipts() == [receipt]
+    assert load_turn_journal(journal)["settlement_result"] == saved["settlement_result"]
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
 def test_verify_tree_multi_agent_deferred_resume_not_starved_by_display_limit(
     tmp_path: Path,
@@ -715,46 +935,22 @@ def test_verify_tree_multi_agent_deferred_resume_not_starved_by_display_limit(
     registry, runtime, state = fixture(tmp_path)
     prefix = state.read_text(encoding="utf-8").split("## Agent Todo")[0]
 
-    deferred_rows: list[str] = []
-    # Other peers occupy the first 10 overdue ready deferred slots (exceeding limit=8).
-    for idx in range(5):
-        deferred_rows.append(
-            f"- [ ] [P1] Operations deferred task {idx}.\n"
-            + format_todo_metadata_line(
-                todo_id=f"todo_ops_ready_{idx}",
-                status="deferred",
-                task_class="advancement_task",
-                claimed_by="operations",
-                resume_when="resume_at:2026-01-01T00:00:00Z",
-            )
+    # Ten overdue peer tasks fill the display budget before the target at slot 11.
+    tasks = [
+        (f"todo_ops_ready_{idx}", "operations", f"Operations deferred task {idx}") for idx in range(5)
+    ] + [
+        (f"todo_scout_ready_{idx}", "value-scout", f"Value-scout deferred task {idx}") for idx in range(5)
+    ]
+    tasks.append(("todo_target_peer_ready", AGENT, "Target peer overdue deferred task"))
+    deferred_rows = [
+        f"- [ ] [P1] {title}.\n" + format_todo_metadata_line(
+            todo_id=todo_id, status="deferred", task_class="advancement_task",
+            claimed_by=claimant, resume_when="resume_at:2026-01-01T00:00:00Z",
         )
-    for idx in range(5):
-        deferred_rows.append(
-            f"- [ ] [P1] Value-scout deferred task {idx}.\n"
-            + format_todo_metadata_line(
-                todo_id=f"todo_scout_ready_{idx}",
-                status="deferred",
-                task_class="advancement_task",
-                claimed_by="value-scout",
-                resume_when="resume_at:2026-01-01T00:00:00Z",
-            )
-        )
-    # Target peer sits at slot #11 (past the global display cap of 8).
-    deferred_rows.append(
-        "- [ ] [P1] Target peer overdue deferred task.\n"
-        + format_todo_metadata_line(
-            todo_id="todo_target_peer_ready",
-            status="deferred",
-            task_class="advancement_task",
-            claimed_by=AGENT,
-            resume_when="resume_at:2026-01-01T00:00:00Z",
-        )
-    )
+        for todo_id, claimant, title in tasks
+    ]
     state.write_text(
-        prefix
-        + "## Agent Todo\n\n"
-        + "\n".join(deferred_rows)
-        + "\n\n## Completed Work Archive\n",
+        prefix + "## Agent Todo\n\n" + "\n".join(deferred_rows) + "\n\n## Completed Work Archive\n",
         encoding="utf-8",
     )
     initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
@@ -855,7 +1051,7 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
         "text": "Validate the evidence when it becomes available.",
         "resume_when": "resume_at:2099-01-01T00:00:00Z",
     }
-    call, runtime, index = _fixture(
+    fresh_cli, runtime, index = _fixture(
         tmp_path, monkeypatch, provider, later_vision=True,
         future_monitor=scenario in {"independent_monitor", "newer_evidence"},
         initial_todos=[waiting] if scenario == "typed_wait" else None,
@@ -863,6 +1059,8 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
     age = timedelta(minutes=5) if scenario in {"cooldown", "newer_evidence"} else timedelta(hours=2)
     acknowledgement_at = datetime.now(timezone.utc).replace(microsecond=0) - age
     rows = [json.loads(line) for line in index.read_text().splitlines()]
+    ack, = (row["autonomous_replan_ack"] for row in rows if "autonomous_replan_ack" in row)
+    acknowledged_id = ack["semantic_delta"]["obligation_id"]
     for row in rows:
         row["generated_at"] = acknowledgement_at.isoformat()
         if vision := row.get("agent_vision"):
@@ -876,18 +1074,29 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
     index.write_text("".join(json.dumps(row) + "\n" for row in rows))
     turn = f"verifytree-unbound-vision-{provider}-{scenario}-{policy or 'omitted'}"
 
-    first = call(
+    # Keep replay in a fresh interpreter. The original CLI must see state
+    # written by another process, including settlement of its own Turn.
+    def local_cli(*args: str, expected_code: int = 0) -> dict[str, Any]:
+        code, payload = run_json_cli_inprocess(
+            *args, registry_path=tmp_path / "registry.json", runtime_root=runtime,
+            env_overrides={"LOOPX_CONTEXT_DELIVERY": "off"},
+        )
+        assert code == expected_code, payload.get("error")
+        return payload
+
+    first = local_cli(
         "quota", "should-run", "--codex-app", "--goal-id", GOAL,
         "--agent-id", AGENT, "--turn-instance-id", turn, "--include-detail", "scheduler",
     )
-    replay = _guard(call, turn)
-    frontier = first["goal_frontier_projection"]
+    replay = _guard(fresh_cli, turn)
     if scenario == "cooldown":
-        assert first["should_run"] is False and replay["should_run"] is False
-        assert first["interaction_contract"]["agent_channel"]["must_attempt"] is False
-        assert "settlement_identity" not in first["heartbeat_receipt"]
-        due = datetime.fromisoformat(frontier["vision_recheck_deadline"]["next_due_at"])
-        assert due == acknowledgement_at + timedelta(hours=1)
+        for decision in (first, replay):
+            assert decision["should_run"] is False
+            assert decision["interaction_contract"]["agent_channel"]["must_attempt"] is False
+            assert "settlement_identity" not in decision["heartbeat_receipt"]
+            deadline = decision["goal_frontier_projection"]["vision_recheck_deadline"]
+            assert deadline["identity"] == acknowledged_id
+            assert datetime.fromisoformat(deadline["next_due_at"]) == acknowledgement_at + timedelta(hours=1)
         hint = first["scheduler_hint"]
         recheck = hint["cold_path_detail"]["frontier_recheck"]
         assert recheck["frontier_recheck_source"] == "vision_acceptance_gap"
@@ -896,7 +1105,7 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
 
         for directory in ("native", "captures"):
             (tmp_path / directory).mkdir(mode=0o700)
-        presented = call(
+        presented = fresh_cli(
             "quota", "should-run", "--codex-app", "--goal-id", GOAL, "--agent-id", AGENT,
             "--turn-instance-id", turn + "-next", "--context-delivery", "on",
             "--codex-context-dir", str(tmp_path / "native"),
@@ -907,15 +1116,20 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
         assert next_policy["should_run"] is False
         assert next_policy["scheduler_hint"]["app_automation"]["recommended_interval_minutes"] == hint["app_automation"]["recommended_interval_minutes"]
     elif scenario == "typed_wait":
-        assert first["should_run"] is False and replay["should_run"] is False
-        assert first["vision_wait_state"]["resume_when"] == waiting["resume_when"]
-        assert "vision_recheck_deadline" not in frontier
+        for decision in (first, replay):
+            assert decision["should_run"] is False
+            assert decision["vision_wait_state"]["resume_when"] == waiting["resume_when"]
+            assert "vision_recheck_deadline" not in decision["goal_frontier_projection"]
     else:
-        assert first["effective_action"] == "autonomous_replan_required"
-        assert first["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
-        assert first["autonomous_replan_obligation"]["obligation_id"] != "replan-1111111111111111"
         assert first["heartbeat_receipt"]["settlement_identity"] == replay["heartbeat_receipt"]["settlement_identity"]
-        assert "vision_recheck_deadline" not in frontier
+        for decision in (first, replay):
+            assert decision["should_run"] is True
+            assert decision["effective_action"] == "autonomous_replan_required"
+            obligation = decision["autonomous_replan_obligation"]
+            assert obligation["triggers"][0]["kind"] == "vision_acceptance_gap"
+            assert obligation["obligation_id"] != acknowledged_id
+            assert obligation["obligation_id"] == decision["heartbeat_receipt"]["settlement_identity"]["replan_obligation_id"]
+            assert "vision_recheck_deadline" not in decision["goal_frontier_projection"]
     assert not any(
         event["event_kind"] == "quota_spend"
         for event in load_rollout_events(rollout_event_log_path(runtime, GOAL))
@@ -924,7 +1138,7 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
         return
 
     identity = first["heartbeat_receipt"]["settlement_identity"]
-    added = call(
+    added = local_cli(
         "todo", "add", "--goal-id", GOAL, "--claimed-by", AGENT, "--role", "agent",
         "--task-class", "advancement_task", "--action-kind", "validate",
         "--target-key", "verify-unresolved-evidence", "--text", "Verify the uncovered evidence.",
@@ -942,7 +1156,7 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
     packet["stride_decision"] = first["replan_action_packet"]["stride_control"]["minimal_example"]
     vision_path = tmp_path / "accepted-recheck-vision.json"
     vision_path.write_text(json.dumps(packet), encoding="utf-8")
-    settled = call(
+    settled = fresh_cli(
         "refresh-state", "--goal-id", GOAL, "--agent-id", AGENT,
         "--turn-instance-id", turn, "--replan-obligation-id", identity["replan_obligation_id"],
         "--classification", "Read the outstanding acceptance evidence",
@@ -954,12 +1168,12 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
     )
     assert settled["settlement_identity"] == identity
     assert settled["settlement_progress"]["state"] == "settled"
-    assert _guard(call, turn)["should_run"] is False
+    assert _guard(local_cli, turn)["should_run"] is False
     assert sum(
         event["event_kind"] == "quota_spend"
         for event in load_rollout_events(rollout_event_log_path(runtime, GOAL))
     ) == 1
-    assert _guard(call, turn + "-next")["selected_todo"]["todo_id"] == added["todo_id"]
+    assert _guard(local_cli, turn + "-next")["selected_todo"]["todo_id"] == added["todo_id"]
 
 
 def test_invariant_7_verify_tree_typescript_spine_and_anti_drift_guard() -> None:
@@ -983,6 +1197,37 @@ def test_invariant_7_verify_tree_typescript_spine_and_anti_drift_guard() -> None
     assert report["findings"] == []
     bindings = {b["pack_id"]: b for b in report["externalPackBindings"]}
     assert bindings["loopx-core-deep"]["status"] == "skipped_unmounted_public_contributor"
+
+
+def test_verify_tree_frontier_blocks_metrics_when_a_transitive_behavior_gate_regresses() -> None:
+    script = """
+import assert from "node:assert/strict";
+import { LOOPX_VERIFY_TREE_PACK, projectVerifyTreeFrontier } from "./loopx/control_plane/verify_tree/index.ts";
+
+const pack = LOOPX_VERIFY_TREE_PACK;
+const projectBenchmark = (candidate) => projectVerifyTreeFrontier({ pack: candidate, maxItems: 32 })
+  .gap_frontier.find((item) => item.node_id === "B02");
+assert.equal(pack.benchmarks.find((node) => node.id === "B01").maturity, "qualified_on_main");
+assert.equal(projectBenchmark(pack).m1_unblocked, true);
+
+// B02 reaches SYS-2 only through B01 and reaches SYS-4 through both paths.
+for (const prerequisite of ["SYS-2", "SYS-4"]) {
+  const regressed = {
+    ...pack,
+    systemInvariants: pack.systemInvariants.map((node) =>
+      node.id === prerequisite ? { ...node, maturity: "candidate_in_review" } : node),
+  };
+  const metric = projectBenchmark(regressed);
+  assert.equal(metric.m1_unblocked, false);
+  assert.equal(metric.m1_priority_rank, 5);
+  assert.deepEqual(metric.blocking_prerequisite_ids, [prerequisite]);
+}
+"""
+    completed = subprocess.run(
+        ["node", "--no-warnings", "--input-type=module", "-e", script],
+        cwd=REPO_ROOT, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
 @pytest.mark.parametrize("failure", [None, "execution", "checkout"])
@@ -1215,6 +1460,60 @@ def test_verify_tree_workspace_guard_replan_precedence_and_bounce_escalation(
     assert wake3["autonomous_replan_obligation"]["triggers"][0]["kind"] == "workspace_guard_stall"
 
 
+def test_verify_tree_rejects_one_sided_subsystem_links() -> None:
+    script = """
+      import assert from "node:assert/strict";
+      import { evaluateVerifyTreeDrift } from "./loopx/control_plane/verify_tree/drift_guard.ts";
+      import { LOOPX_VERIFY_TREE_PACK } from "./loopx/control_plane/verify_tree/pack_loopx.ts";
+
+      const validate = (pack) => evaluateVerifyTreeDrift({ pack, checkRepoFilesystem: false });
+      assert.ok(validate(LOOPX_VERIFY_TREE_PACK).ok);
+
+      for (const [collection, parentId, parentField] of [
+        ["journeys", "J08", "parentJourneyIds"],
+        ["benchmarks", "B01", "parentBenchmarkIds"],
+      ]) {
+        for (const missingParentDeclaration of [false, true]) {
+          const pack = structuredClone(LOOPX_VERIFY_TREE_PACK);
+          const branch = pack.subsystemBranches.find(({ id }) => id === "S3");
+          const parent = pack[collection].find(({ id }) => id === parentId);
+          assert.ok(branch[parentField].includes(parentId));
+          assert.ok(parent.subsystemBranchIds.includes(branch.id));
+
+          if (missingParentDeclaration) {
+            parent.subsystemBranchIds = parent.subsystemBranchIds.filter((id) => id !== branch.id);
+          } else {
+            branch[parentField] = branch[parentField].filter((id) => id !== parentId);
+          }
+
+          const report = validate(pack);
+          const subject = missingParentDeclaration ? branch.id : parentId;
+          assert.equal(report.ok, false);
+          assert.ok(report.findings.some((finding) =>
+            finding.code === "BROKEN_NODE_REF" && finding.subject === subject));
+        }
+      }
+
+      const cyclic = structuredClone(LOOPX_VERIFY_TREE_PACK);
+      const branch = cyclic.subsystemBranches.find(({ id }) => id === "S3");
+      branch.efficiencyGate = {
+        metricSummary: "Branch impact",
+        hardPrerequisiteIds: ["J08"],
+        onPrerequisiteFailure: "diagnostic_only",
+      };
+      assert.ok(validate(cyclic).findings.some((finding) => finding.code === "DAG_CYCLE"));
+    """
+    result = subprocess.run(
+        ["node", "--no-warnings", "--experimental-strip-types", "--input-type=module", "-e", script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(
     ("pack_id", "invariant"),
     [
@@ -1239,10 +1538,20 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
         packId: id, packVersion: "1.0.0", zeroEgressRequired: true,
         rfcPair: ["example.en.md", "example.zh.md"],
         rootOutcome: {{ kind: "root_outcome", id: "root", statement: invariant,
-          metaInvariants: [], domainIds: ["domain"] }},
+          metaInvariants: [], domainIds: ["domain", "other"] }},
         domains: [{{ kind: "domain", id: "domain", title: invariant,
-          journeyIds: ["journey"], benchmarkIds: [] }}],
-        systemInvariants: [], subsystemBranches: [], benchmarks: [],
+          journeyIds: ["journey"], benchmarkIds: ["bench"] }},
+          {{ kind: "domain", id: "other", title: "Other domain", journeyIds: [], benchmarkIds: [] }}],
+        systemInvariants: [], subsystemBranches: [],
+        benchmarks: [{{ kind: "benchmark", id: "bench", domainId: "domain",
+          title: "Sample throughput", tier: "tier0_tier1_microbench", maturity: "planned_gap",
+          failureModesCovered: ["Throughput falls"], requiresSystemInvariants: [],
+          counterexample: "The throughput falls while behavior holds",
+          leafBindings: [{{ id: "benchmark-oracle", runner: "out_of_tree_oracle",
+            lifecycle: "active", path: "intentionally-absent/bench.json",
+            writeBoundaryIsolated: true, summary: "Out-of-tree benchmark oracle" }}],
+          efficiencyGate: {{ metricSummary: "Sample throughput", hardPrerequisiteIds: ["journey"],
+            onPrerequisiteFailure: "diagnostic_only" }} }}],
         journeys: [{{ kind: "journey", id: "journey", domainId: "domain",
           title: invariant, maturity: "planned_gap", productInvariants: [invariant],
           requiresSystemInvariants: [], counterexample: "The invariant fails",
@@ -1314,6 +1623,19 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       }};
       const badManifest = await runDomainPackOperator({{ ...input, manifest: null }}, host);
       assert.equal(badManifest.ok, false);
+      const group = {{ kind: "domain", id: "other-domain", title: "Other domain",
+                      journeyIds: [], benchmarkIds: [] }};
+      const structuralGate = {{
+        ...tree,
+        rootOutcome: {{ ...tree.rootOutcome, domainIds: [...tree.rootOutcome.domainIds, group.id] }},
+        domains: [...tree.domains, group],
+        journeys: [{{ ...tree.journeys[0], efficiencyGate: {{ metricSummary: "Cost",
+          hardPrerequisiteIds: [group.id], onPrerequisiteFailure: "diagnostic_only" }} }}],
+      }};
+      const invalidGate = validateDomainPackTree(manifest, structuralGate);
+      assert.equal(invalidGate.ok, false, "A structural Domain cannot qualify an efficiency gate");
+      assert.deepEqual(invalidGate.findings.map((finding) => [finding.code, finding.subject]),
+        [["BROKEN_NODE_REF", "journey"]]);
       const wrongBinding = await runDomainPackOperator({{
         ...input, tree: {{ ...tree, packId: "other.tree" }},
       }}, host);
@@ -1338,18 +1660,26 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       }}
       const tier = "L2_private_deep";
       const sha = (value) => createHash("sha256").update(value).digest("hex");
+      mkdirSync(join(verifier, "suites"));
+      writeFileSync(join(verifier, "suites/test_oracle.py"), "def test_ok(): pass\\n");
       const externalBytes = JSON.stringify({{
-        pack_id: id, tier, suites: [{{ path: "oracle.txt", sha256: sha("fixture") }}],
+        schema_version: "domain_verify_tree_pack_manifest_v2",
+        pack_id: id, tier,
+        suite_discovery: {{ dir: "suites", pattern: "test_*.py" }},
       }});
-      writeFileSync(join(verifier, "oracle.txt"), "fixture");
       writeFileSync(join(verifier, "manifest.json"), externalBytes);
+      const v2CanonicalSha = sha([
+        "domain_verify_tree_pack_manifest_v2",
+        `manifest\\t${{sha(externalBytes)}}`,
+        `suite\\tsuites/test_oracle.py\\t${{sha("def test_ok(): pass\\n")}}`,
+      ].join("\\n") + "\\n");
       const externalHead = commit(verifier);
       writeFileSync(join(repository, "operator.ts"), "fixture");
       const candidate = commit(repository);
       const pin = {{
         pack_id: id, repository: "public/reference", tier, manifest_path: "manifest.json",
         mount_env_var: "REFERENCE_VERIFY_TREE_MOUNT",
-        pinned_revision: externalHead, manifest_sha256: sha(externalBytes),
+        pinned_revision: externalHead, manifest_sha256: v2CanonicalSha,
       }};
       const privateManifest = {{
         ...manifest, verify_tree_pack: {{
@@ -1359,6 +1689,20 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       }};
       const privateInput = {{ ...input, manifest: privateManifest }};
       assert.ok(validateDomainPackTree(privateManifest, {{ ...tree, externalPackBindings: [pin] }}).ok);
+
+      const behaviorGate = {{
+        kind: "system_invariant", id: "behavior", title: invariant,
+        ownerContract: "sample contract", maturity: "qualified_on_main",
+        predicateSummary: invariant, counterexample: "The invariant fails",
+        leafBindings: tree.journeys[0].leafBindings,
+      }};
+      const withTaxLimit = (maxControlPlaneTaxRatio) => ({{
+        ...tree, systemInvariants: [behaviorGate],
+        journeys: [{{ ...tree.journeys[0], efficiencyGate: {{
+          metricSummary: "Control-plane tax", hardPrerequisiteIds: [behaviorGate.id],
+          maxControlPlaneTaxRatio, onPrerequisiteFailure: "diagnostic_only",
+        }} }}],
+      }});
 
       let calls = 0;
       let workspacePath;
@@ -1379,7 +1723,16 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
           }},
         }},
       }};
-      const verified = await runDomainPackOperator(privateInput, externalHost);
+      for (const invalidLimit of [NaN, Infinity, -Infinity, -0.01, 0, 0.2501]) {{
+        const thresholdInput = {{ ...privateInput, tree: withTaxLimit(invalidLimit) }};
+        const invalid = await runDomainPackOperator(thresholdInput, externalHost);
+        assert.equal(invalid.ok, false, `Accepted tax limit ${{invalidLimit}}`);
+        assert.deepEqual(invalid.findings.map((item) => [item.code, item.subject]),
+          [["INVALID_EFFICIENCY_GATE", "journey"]]);
+        assert.equal(calls, 0);
+      }}
+      assert.ok(validateDomainPackTree(manifest, withTaxLimit(0.25)).ok);
+      const verified = await runDomainPackOperator({{ ...privateInput, tree: withTaxLimit(0.05) }}, externalHost);
       assert.ok(verified.ok, JSON.stringify(verified));
       assert.equal(verified.output, candidate);
       assert.deepEqual(verified.observedExternalVerifyTree, {{
@@ -1388,6 +1741,13 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       }});
       assert.equal(calls, 1);
       assert.ok(!existsSync(workspacePath));
+      const detachedDomain = await runDomainPackOperator({{
+        ...privateInput, tree: {{ ...tree, rootOutcome: {{ ...tree.rootOutcome, domainIds: ["other"] }} }},
+      }}, externalHost);
+      assert.equal(detachedDomain.ok, false);
+      assert.ok(detachedDomain.findings.some((finding) =>
+        finding.code === "BROKEN_NODE_REF" && finding.subject === "domain"));
+      assert.equal(calls, 1);
       const unavailable = await runDomainPackOperator(privateInput, {{
         ...externalHost,
         qualification: {{
@@ -1435,12 +1795,8 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
         },
         "tree": {**request["tree"], "zeroEgressRequired": False},
     }
-    for value, exit_code, error_code in (
-        (request, 0, None),
-        (ledger_only, 1, "domain_verify_tree_zero_egress_required"),
-        (wrong_binding, 1, "domain_verify_tree_pack_id_mismatch"),
-        (bad_tree, 2, "invalid_domain_pack_validation_input"),
-    ):
+
+    def validate(value: dict[str, Any], exit_code: int) -> dict[str, Any]:
         result = subprocess.run(
             ["node", "--no-warnings", "--experimental-strip-types", str(cli)],
             input=json.dumps(value),
@@ -1452,5 +1808,43 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
         assert result.returncode == exit_code, result.stderr
         response = json.loads(result.stdout)
         assert response["ok"] is (exit_code == 0)
+        return response
+
+    for value, exit_code, error_code in (
+        (request, 0, None),
+        (ledger_only, 1, "domain_verify_tree_zero_egress_required"),
+        (wrong_binding, 1, "domain_verify_tree_pack_id_mismatch"),
+        (bad_tree, 2, "invalid_domain_pack_validation_input"),
+    ):
+        response = validate(value, exit_code)
         if error_code is not None:
             assert response["violations"][0]["code"] == error_code
+
+    for new_runner in ("paired_abba", "out_of_tree_seal"):
+        swapped_benchmarks = [
+            {
+                **bench,
+                "leafBindings": [
+                    {**leaf, "runner": new_runner} for leaf in bench["leafBindings"]
+                ],
+            }
+            for bench in request["tree"]["benchmarks"]
+        ]
+        validate({**request, "tree": {**request["tree"], "benchmarks": swapped_benchmarks}}, 0)
+
+    tree = request["tree"]
+    primary, other = tree["domains"]
+    broken_membership = [
+        ("domain", tree | {"rootOutcome": tree["rootOutcome"] | {"domainIds": ["other"]}}),
+    ]
+    for field, node_id in (("journeyIds", "journey"), ("benchmarkIds", "bench")):
+        broken_membership.extend([
+            (node_id, tree | {"domains": [primary | {field: []}, other]}),
+            ("other", tree | {"domains": [primary, other | {field: [node_id]}]}),
+        ])
+    for subject, invalid_tree in broken_membership:
+        response = validate(request | {"tree": invalid_tree}, 1)
+        assert any(
+            item["code"] == "BROKEN_NODE_REF" and item["subject"] == subject
+            for item in response["findings"]
+        )

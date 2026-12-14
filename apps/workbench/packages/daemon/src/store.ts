@@ -773,6 +773,7 @@ export class Store {
     `);
     if (!indexed) this.indexText();
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_turn_text_ts ON turn_text(ts)');
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_turn_text_assistant ON turn_text(thread_id, ts) WHERE role = 'assistant'");
     this.telemetry = new Telemetry(this.db);
     this.activity = new Activity(this.db);
     this.mcpEntries = new McpRegistry(this.db);
@@ -1025,14 +1026,19 @@ export class Store {
   }
   deleteTeam(id: string): void { this.db.prepare('DELETE FROM teams WHERE id = ?').run(id); }
 
+  private feishuTablesReady = false;
   /**
    * Feishu message -> thread. Both the owner's messages and the bot's replies are kept, so replying
    * to either one carries on the same thread. The table is created on first use.
    */
   private feishuTables(): void {
-    this.db.exec('CREATE TABLE IF NOT EXISTS feishu_links (message_id TEXT PRIMARY KEY, chat_id TEXT, thread_id TEXT NOT NULL, at INTEGER NOT NULL)');
+    if (this.feishuTablesReady) return;
+    this.db.exec('CREATE TABLE IF NOT EXISTS feishu_links (message_id TEXT PRIMARY KEY, chat_id TEXT, thread_id TEXT NOT NULL, at INTEGER NOT NULL, recipient TEXT)');
+    const columns = this.db.prepare('PRAGMA table_info(feishu_links)').all();
+    if (!columns.some(column => column.name === 'recipient')) this.db.exec('ALTER TABLE feishu_links ADD COLUMN recipient TEXT');
     this.db.exec('CREATE INDEX IF NOT EXISTS feishu_links_thread ON feishu_links (thread_id, at)');
     this.db.exec('CREATE TABLE IF NOT EXISTS feishu_seen (message_id TEXT PRIMARY KEY, at INTEGER NOT NULL)');
+    this.feishuTablesReady = true;
   }
   /** True the first time a message id is seen; Feishu redelivers events, and each message is handled once. */
   feishuSeen(messageId: string): boolean {
@@ -1041,9 +1047,14 @@ export class Store {
     this.db.prepare('DELETE FROM feishu_seen WHERE at < ?').run(now - 7 * 86_400_000);
     return this.db.prepare('INSERT OR IGNORE INTO feishu_seen (message_id, at) VALUES (?, ?)').run(messageId, now).changes > 0;
   }
-  feishuLink(messageId: string, chatId: string | null, threadId: string): void {
+  feishuLink(messageId: string, chatId: string | null, threadId: string, recipient: string | null = null): void {
     this.feishuTables();
-    this.db.prepare('INSERT OR REPLACE INTO feishu_links (message_id, chat_id, thread_id, at) VALUES (?, ?, ?, ?)').run(messageId, chatId, threadId, Date.now());
+    this.db.prepare('INSERT OR REPLACE INTO feishu_links (message_id, chat_id, thread_id, at, recipient) VALUES (?, ?, ?, ?, ?)').run(messageId, chatId, threadId, Date.now(), recipient);
+  }
+  feishuRecipientOf(messageId: string): string | null {
+    this.feishuTables();
+    const row = this.db.prepare('SELECT recipient FROM feishu_links WHERE message_id = ?').get(messageId);
+    return typeof row?.recipient === 'string' ? row.recipient : null;
   }
   feishuThreadOf(messageId: string): string | null {
     this.feishuTables();
@@ -1061,6 +1072,10 @@ export class Store {
   }
   saveHubSetting(key: string, value: unknown): void {
     this.db.prepare('INSERT INTO hub_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, JSON.stringify(value));
+  }
+
+  deleteHubSetting(key: string): void {
+    this.db.prepare('DELETE FROM hub_settings WHERE key = ?').run(key);
   }
 
   coordinationRecords(): Array<{ id: string; data: string }> {
@@ -1268,11 +1283,13 @@ export class Store {
      * `touch` moves the thread to the top of "recent". Only conversation activity should do that;
      * renaming, pinning, filing or changing a setting must not reorder the list.
      */
-    opts: { touch?: boolean } = {},
+    opts: { touch?: boolean; activityAt?: string | null } = {},
   ): void {
     const current = this.getThread(id);
     if (!current) return;
-    const next = { ...current, ...patch, updatedAt: opts.touch ? new Date().toISOString() : current.updatedAt };
+    const at = Date.parse(opts.activityAt ?? '');
+    const updatedAt = opts.touch ? new Date().toISOString() : Number.isFinite(at) ? new Date(at).toISOString() : current.updatedAt;
+    const next = { ...current, ...patch, updatedAt };
     // Promoting a migrated legacy handoff out of its topic drawer durably detaches the legacy link so
     // future migration versions can never re-nest it, while forked_from preserves ancestor lineage.
     const nextHandover = 'forkGroup' in patch && patch.forkGroup === null && current.handover && !current.handover.detached
@@ -1369,6 +1386,12 @@ export class Store {
       '\n\n<loopx-context kind="personal-router">\n',
       '\n\n<loochat-personal-router>\n',
     );
+  }
+
+  /** A legacy import can have thousands of turns, all attributable to its host. */
+  hasLocalTurn(threadId: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM events WHERE thread_id = ? AND type = 'turn.started'
+      AND coalesce(json_extract(data, '$.imported'), 0) <> 1 LIMIT 1`).get(threadId);
   }
 
   isReviewThread(threadId: string): boolean {

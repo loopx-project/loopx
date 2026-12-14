@@ -30,10 +30,9 @@ SCOPE_BOUNDED_WORK_RULE = (
 )
 
 HEARTBEAT_QUIET_COMPLETION_RULE = (
-    "DONT_NOTIFY: no chat text when silent completion exists; return any "
-    "required host quiet result in full, never bare DONT_NOTIFY as chat. "
-    "In visible chat requiring a reply, post 1-3 concise progress lines "
-    "(or 1 idle line), no user ask."
+    "DONT_NOTIFY: no chat text with silent completion. Return required "
+    "host quiet result in full; never bare DONT_NOTIFY as chat. "
+    "Required chat reply: 1-3 concise progress lines or 1 idle line. Ask nothing."
 )
 USER_TODO_FINAL_MESSAGE_RULE = (
     f"{OPERATOR_LANGUAGE_RULE} "
@@ -137,8 +136,8 @@ HOST_LOOP_SAFETY_RULE = (
     f"{SHARED_GATE_INDEPENDENT_WORK_RULE} " + DEFAULT_PERMISSION_RULE
 )
 HEARTBEAT_TURN_BOOTSTRAP_RULE = (
-    "Per wake, replace `<current_time_iso>` once. Run assignment and guard as separate "
-    "statements in one shell, not a command-prefix assignment; reuse the value on retries."
+    "Per wake, replace `<current_time_iso>` once. Separate assignment and guard "
+    "in one shell; reuse the value on retries."
 )
 HEARTBEAT_KNOWN_CHOICE_RULE = (
     "Known new-Turn choice: add `--todo-id <id>` to first guard; otherwise "

@@ -296,6 +296,8 @@ def validate_project_native_executor(agent_id: str, project_context: Mapping[str
     if project_context.get("filesystem_scope") == "workspace_only":
         raise ValueError("the selected executor cannot enforce workspace-only filesystem access")
     if project_context.get("grant") == "workspace_write":
+        if agent_id == "antigravity" and project_context.get("audience") == "bound_owner":
+            return
         raise ValueError("the selected executor cannot enforce workspace write authorization")
 
 

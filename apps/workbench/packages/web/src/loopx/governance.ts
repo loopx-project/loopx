@@ -136,21 +136,30 @@ export function pickObjectiveProposals(proposals: unknown[], goalId: string): Ob
     .sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')));
 }
 
+export async function readObjectiveRevision(
+  token: string | undefined,
+  goalId: string,
+  signal?: AbortSignal,
+): Promise<GoalObjectiveRevision | null> {
+  const raw = await callCore<Record<string, unknown>>(token, `${ACCEPTANCE_PATH}?goal_id=${encodeURIComponent(goalId)}`, { signal });
+  if (raw.ok !== true || raw.goal_id !== goalId) {
+    throw new ActionError(502, 'objective_source_changed', 'Goal objective readback answered for another Goal');
+  }
+  return parseGoalObjectiveRevision(raw);
+}
+
 export async function readObjectiveGovernance(
   token: string | undefined,
   goalId: string,
   signal?: AbortSignal,
 ): Promise<ObjectiveGovernanceReadback> {
-  const [acceptanceRaw, actionsRaw] = await Promise.all([
-    callCore<Record<string, unknown>>(token, `${ACCEPTANCE_PATH}?goal_id=${encodeURIComponent(goalId)}`, { signal }),
+  const [current, actionsRaw] = await Promise.all([
+    readObjectiveRevision(token, goalId, signal),
     callCore<{ proposals?: unknown[] }>(token, `${ACTIONS_PATH}?goal_id=${encodeURIComponent(goalId)}`, { signal }),
   ]);
-  if (acceptanceRaw.ok !== true || acceptanceRaw.goal_id !== goalId) {
-    throw new ActionError(502, 'objective_source_changed', 'Goal objective readback answered for another Goal');
-  }
   return {
     goalId,
-    current: parseGoalObjectiveRevision(acceptanceRaw),
+    current,
     proposals: pickObjectiveProposals(actionsRaw.proposals ?? [], goalId),
   };
 }

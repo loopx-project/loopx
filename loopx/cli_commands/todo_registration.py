@@ -330,6 +330,10 @@ def register_todo_command(
     # use claim_operation_id; do not advertise the host transport as task work.
     todo_parser.add_argument("--task-lease-idempotency-key", help=argparse.SUPPRESS)
     todo_parser.add_argument("--task-lease-expected-version", type=int, help=argparse.SUPPRESS)
+    # Recovery transport: bind one claim to the exact active lease generation a
+    # recovery packet observed. A changed or expired lease fails closed.
+    todo_parser.add_argument("--require-lease-idempotency-key", help=argparse.SUPPRESS)
+    todo_parser.add_argument("--require-lease-expected-version", type=int, help=argparse.SUPPRESS)
     todo_parser.add_argument(
         "--ttl-seconds",
         type=int,

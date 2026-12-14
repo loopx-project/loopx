@@ -906,4 +906,15 @@ test("replan_context runs todo_backlog_hygiene_v0 in-process with done anchors a
     ...flagged,
     todo_backlog_hygiene: {...flaggedHygiene, summary_digest: "not-a-sha256"},
   }), /summary_digest/);
+
+  // Clean open-only scans omit dead todo_backlog_hygiene diagnostics, matching quota_selection and turn_envelope.
+  const cleanOpenOnly = projectReplanContext({
+    ...request,
+    observed_at: "2026-12-07T10:00:00Z",
+    todo_items: [
+      {todo_id: "todo_open_only_01", role: "agent", status: "open", claimed_by: "agent-a"},
+    ],
+  });
+  assert.equal("todo_backlog_hygiene" in cleanOpenOnly, false);
+  assert.equal(validateReplanContext(cleanOpenOnly), cleanOpenOnly);
 });

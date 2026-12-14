@@ -10,9 +10,10 @@ from .control_plane.runtime.promotion_readiness import (
     PROMOTION_READINESS_RECOMMENDED_ACTION,
     PROMOTION_READINESS_RECOMMENDED_ACTION_DASHBOARD_SKIPPED,
     PROMOTION_READINESS_RUNTIME_DIR,
+    add_promotion_readiness_freshness,
+    latest_promotion_readiness_event,
 )
 from .control_plane.runtime.time import now_local_iso
-from .doctor import add_promotion_readiness_freshness, latest_promotion_readiness_event
 from .history import load_registry, write_reserved_run_artifacts
 from .paths import resolve_runtime_root
 

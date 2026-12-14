@@ -4,6 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
+from ..goals.contract_health import (
+    CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION,
+    contract_error_views,
+)
+
+SYNTHETIC_CONTRACT_GOAL_ID = "loopx-contract"
+
 
 def _as_mapping(value: object) -> Mapping[str, object]:
     return value if isinstance(value, Mapping) else {}
@@ -68,6 +75,14 @@ def _select_attention_item(
 ) -> Mapping[str, object] | None:
     items = _attention_items(status_payload)
     if goal_id:
+        non_synthetic = [
+            item
+            for item in items
+            if str(item.get("goal_id") or "") == goal_id
+            and not _is_synthetic_contract_item(item)
+        ]
+        if non_synthetic:
+            return non_synthetic[-1]
         return next((item for item in items if str(item.get("goal_id") or "") == goal_id), None)
     return items[0] if items else None
 
@@ -93,6 +108,78 @@ def _goal_ids_for_packet(
     if goal_id:
         return [goal_id]
     return _goal_ids_from_items(_attention_items(status_payload), limit=limit)
+
+
+def _registered_goal_ids(status_payload: Mapping[str, object]) -> set[str]:
+    history = _as_mapping(status_payload.get("run_history"))
+    return {
+        gid
+        for goal in _as_items(history.get("goals"))
+        if isinstance(goal, Mapping)
+        and goal.get("registry_member") is True
+        and isinstance(goal.get("id"), str)
+        and (gid := goal["id"].strip())
+    }
+
+
+def _is_synthetic_contract_item(
+    item: Mapping[str, object] | None,
+) -> bool:
+    item_map = _as_mapping(item)
+    goal_id = str(item_map.get("goal_id") or "").strip()
+    return item_map.get("source") == "contract" and goal_id == SYNTHETIC_CONTRACT_GOAL_ID
+
+
+def _attention_packet_key(
+    item: Mapping[str, object] | None,
+) -> tuple[bool, str] | None:
+    item_map = _as_mapping(item)
+    goal_id = str(item_map.get("goal_id") or "").strip()
+    if not goal_id:
+        return None
+    return (_is_synthetic_contract_item(item_map), goal_id)
+
+
+def _scoped_contract_failed_goal_ids(
+    status_payload: Mapping[str, object],
+) -> set[str] | None:
+    """Return failing registered goal IDs when status failure is strictly per-goal."""
+    global_registry = _as_mapping(status_payload.get("global_registry"))
+    if global_registry.get("ok") is False or (
+        global_registry.get("available") is True
+        and global_registry.get("ok") is not True
+    ):
+        return None
+    contract = _as_mapping(status_payload.get("contract"))
+    if contract.get("ok") is not False or contract.get("global_errors"):
+        return None
+    raw_diagnostics = _as_items(contract.get("error_diagnostics"))
+    if not raw_diagnostics or not all(
+        isinstance(row, Mapping)
+        and row.get("schema_version") == CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION
+        for row in raw_diagnostics
+    ):
+        return None
+    diagnostics = [dict(row) for row in raw_diagnostics if isinstance(row, Mapping)]
+    views = contract_error_views(diagnostics)
+    raw_errors = contract.get("errors")
+    if (
+        views["global_errors"]
+        or len(views["error_diagnostics"]) != len(diagnostics)
+        or not isinstance(raw_errors, Sequence)
+        or isinstance(raw_errors, (str, bytes, bytearray))
+        or list(raw_errors) != views["errors"]
+    ):
+        return None
+    failed_goals = {
+        gid
+        for gid in _as_mapping(views.get("goal_errors"))
+        if isinstance(gid, str) and gid
+    }
+    registered_goals = _registered_goal_ids(status_payload)
+    if not failed_goals or not failed_goals <= registered_goals:
+        return None
+    return failed_goals
 
 
 def _unregistered_goal_ids(status_payload: Mapping[str, object]) -> set[str]:
@@ -143,7 +230,15 @@ def _machine_signal(
     quota: Mapping[str, object],
 ) -> str:
     if not status_payload.get("ok"):
-        return "status_health_attention"
+        goal_id = str((item or {}).get("goal_id") or quota.get("goal_id") or "").strip()
+        failed_goals = _scoped_contract_failed_goal_ids(status_payload)
+        if (
+            failed_goals is None
+            or not goal_id
+            or _is_synthetic_contract_item(item)
+            or goal_id in failed_goals
+        ):
+            return "status_health_attention"
     if item is None:
         return "not_connected_or_not_projected"
     if not quota.get("ok", True):

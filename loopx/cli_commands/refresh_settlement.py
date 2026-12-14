@@ -41,6 +41,28 @@ def settle_requested_refresh(payload, args, registry_path, goal_ref):
             Path(args.delivery_workspace_path)
             if args.delivery_workspace_path else None
         ))
+    progress = payload.get("settlement_progress")
+    wait = payload.get("blocked_retry")
+    if (payload.get("ok") is True and not payload.get("dry_run") and args.todo_id and goal_ref is None
+            and isinstance(progress, Mapping)
+            and progress.get("state") == "settled"
+            and progress.get("closeout_kind") == "typed_blocked_writeback_no_spend"
+            and (wait is None or isinstance(wait, Mapping) and wait.get("schema_version") == "quota_blocked_causal_wait_v0")):
+        from ..control_plane.effect_runtime import CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS, effect_runtime_result
+
+        try:
+            payload["causal_wait_lease_retirement"] = effect_runtime_result(
+                "quota.causal_wait_lease.retire",
+                {"runtime_root": str(runtime_root.resolve()), "goal_id": args.goal_id, "agent_id": args.agent_id,
+                 "todo_id": args.todo_id, "turn_instance_id": args.turn_instance_id},
+                timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+            )
+        except (OSError, RuntimeError, ValueError):
+            # The Turn is already settled. Retry the same refresh identity to
+            # recover a lost retirement result; never repeat admission or spend.
+            payload["causal_wait_lease_retirement"] = {
+                "released": None, "reason_code": "lease_retirement_readback_required",
+            }
     if getattr(args, "settlement_receipt", False):
         from ..control_plane.quota.error_codes import QuotaDecisionTransportError
         try:

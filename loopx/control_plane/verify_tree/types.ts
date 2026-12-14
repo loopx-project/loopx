@@ -14,15 +14,20 @@ export type VerifyVerdict =
   | "evidence_unavailable"
   | "not_applicable";
 
-export type LeafRunnerKind =
-  | "tsc"
-  | "lean4"
-  | "tla"
-  | "cli_blackbox"
-  | "pytest_release_invariant"
-  | "workbench_e2e"
-  | "paired_microbench"
-  | "out_of_tree_oracle";
+export const LEAF_RUNNER_KINDS = [
+  "tsc",
+  "lean4",
+  "tla",
+  "cli_blackbox",
+  "pytest_release_invariant",
+  "workbench_e2e",
+  "paired_microbench",
+  "paired_abba",
+  "out_of_tree_oracle",
+  "out_of_tree_seal",
+] as const;
+
+export type LeafRunnerKind = (typeof LEAF_RUNNER_KINDS)[number];
 
 export type LeafBindingLifecycle = "active" | "pending_pr_reservation";
 
@@ -53,6 +58,7 @@ export interface EfficiencyGateSpec {
   readonly metricSummary: string;
   readonly maxControlPlaneTaxRatio?: number;
   readonly requirePairedCausalUplift?: boolean;
+  /** IDs of nodes whose checks can reach qualified_on_main. */
   readonly hardPrerequisiteIds: readonly string[];
   readonly onPrerequisiteFailure: "diagnostic_only";
 }
@@ -187,6 +193,12 @@ export interface DomainVerifyTreePack {
   readonly benchmarks: readonly BenchmarkNode[];
   readonly externalPackBindings?: readonly ExternalPackBinding[];
   readonly relatedOpenPrWatches?: readonly RelatedOpenPrWatch[];
+}
+
+export type VerifyTreeCheckNode = SystemInvariantNode | SubsystemBranchNode | JourneyNode | BenchmarkNode;
+
+export function verifyTreeCheckNodes(pack: DomainVerifyTreePack): readonly VerifyTreeCheckNode[] {
+  return [...pack.systemInvariants, ...pack.subsystemBranches, ...pack.journeys, ...pack.benchmarks];
 }
 
 export type DriftFindingCode =

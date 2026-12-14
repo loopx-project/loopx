@@ -471,7 +471,7 @@ QUALITY_SURFACE_CATALOG: tuple[dict[str, Any], ...] = (
         "owner_paths": [
             "loopx/control_plane/agents",
             "loopx/control_plane/quota/task_orchestration.py",
-            "loopx/control_plane/todos/completion_policy.py",
+            "loopx/control_plane/todos/completion_policy.ts",
         ],
         "semantic_oracle": {
             "source_kind": "specification",

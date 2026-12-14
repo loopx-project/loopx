@@ -51,6 +51,8 @@ class BindingRowDict(dict[str, object]):
             "context_kind",
             "project_ref",
             "executor_endpoint_id",
+            "executor_model",
+            "executor_reasoning_effort",
             "grant",
             "goal_scope",
             "audience",

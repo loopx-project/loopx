@@ -369,9 +369,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON result")
     args = parser.parse_args(argv)
 
+    app_dir = resolve_app_dir(args.app_dir)
+    if os.environ.get("LOOPX_INSTALL_DESKTOP_APP") == "auto":
+        # A thin build cannot carry the bundled runtime required by the native
+        # updater. Check both default locations to avoid a second installation.
+        roots = [app_dir] if args.app_dir else [Path("/Applications"), Path.home() / "Applications"]
+        for root in roots:
+            app = root / BUNDLE_NAME
+            if (app / "Contents/Resources/runtime/identity.json").is_file():
+                if args.json:
+                    print(json.dumps({"ok": True, "preserved": True, "app_path": str(app)}))
+                else:
+                    print(f"Preserved bundled LoopX.app at {app}")
+                return 0
+
     result = install_desktop_app(
         args.desktop_dir,
-        app_dir=resolve_app_dir(args.app_dir),
+        app_dir=app_dir,
         target_dir=args.cargo_target_dir.expanduser().resolve(),
         release_id=args.release_id,
         prebuilt_binary=args.prebuilt_binary,
