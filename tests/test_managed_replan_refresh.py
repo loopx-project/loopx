@@ -161,9 +161,43 @@ def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, mon
     now_ms += 1
     retry = continuation.advance_idle_session(service, actor)
     assert retry and retry["client_turn_id"] == pending["client_turn_id"] + ".review.1"
-    result = finish(runtime, retry)["response"]["native_loopx"]
+    reviewed = finish(runtime, retry)
+    result = reviewed["response"]["native_loopx"]
     assert result["result_kind"] == "replan_required" and result["status"] == "committed"
     assert result["quota_slot_spend_count"] == 1
+    # A quiet wait, failed review or unlinked description must never become
+    # a new budget. Exercise the real journal, original writeback and spend.
+    from loopx.capabilities.native_chat import managed_route
+
+    captured = {}
+    qualify = managed_route.reviewed_work
+
+    def inspect(execution, writeback, **binding):
+        captured.update(execution=execution, writeback=writeback, **binding)
+        return qualify(**captured)
+
+    monkeypatch.setattr(managed_route, "reviewed_work", inspect)
+    expected = set(calls[1]["review"]["current_agent_overdue_ready_deferred_todo_ids"])
+    assert managed_route._reviewed_work(runtime, actor, reviewed) == expected
+    assert not managed_route._reviewed_work(runtime, actor, done)
+    assert not managed_route._reviewed_work(runtime, actor, {**reviewed, "_automatic_continuation": False})
+    assert not managed_route._reviewed_work(runtime, {**actor, "agent_id": "other"}, reviewed)
+    assert not managed_route._reviewed_work(runtime, actor, reviewed, target="todo_other")
+    assert not qualify(**{**captured, "context": "another"})
+    assert not qualify(**{**captured, "turn_instance_id": "another"})
+    for facts in ({"replayed": True}, {"quota_slot_spend_count": 0}, {"quota_slot_spend_count": True}):
+        assert not qualify(**{**captured, "execution": {**result, **facts}})
+    row = captured["writeback"]
+    vision, ack = row["agent_vision"], row["autonomous_replan_ack"]
+    for change in (
+        {"agent_vision": {**vision, "todo_delta": ["Retain the previous work."]}},
+        {"agent_vision": {**vision, "path_delta": {**vision["path_delta"], "outcome": "no_change"}}},
+        {"agent_vision": {**vision, "path_delta": {**vision["path_delta"], "evidence_refs": []}}},
+        {"autonomous_replan_ack": {**ack, "recorded": False}},
+        {"autonomous_replan_ack": {**ack, "delta_contract": {"accepted_without_delta": True}}},
+        {"replan_obligation_id": "another"},
+    ):
+        assert not qualify(**{**captured, "writeback": {**row, **change}})
     assert len(calls) == 2
     assert calls[0]["review"]["context_id"] == previous["stride_control"]["reference_context_id"]
     assert calls[1]["review"]["context_id"] == fresh["stride_control"]["reference_context_id"]

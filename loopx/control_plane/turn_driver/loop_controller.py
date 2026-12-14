@@ -230,6 +230,24 @@ def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     return facts
 
 
+def reviewed_work(
+    execution: Mapping[str, Any], writeback: Mapping[str, Any], *,
+    actor: Mapping[str, Any], turn_instance_id: str, context: str,
+) -> set[str]:
+    """Qualify one original review receipt and its settled decision with the shared owners."""
+    from ..work_items.replan_context_codec import replan_evidence_rows
+
+    lane = {key: actor[key] for key in ("goal_id", "agent_id")}
+    rows = replan_evidence_rows([writeback], **lane, include_decisions=True)
+    if len(rows) != 1:
+        return set()
+    result = _controller_result(
+        "reviewed_work", execution=_execution_facts(execution), actor=lane, row=rows[0],
+        turn_instance_id=turn_instance_id, context=context,
+    )
+    return set(result["todo_ids"])
+
+
 class ScheduledTurnCheck(NamedTuple):
     """Keep a later settlement distinct from the invocation that selected the work."""
 

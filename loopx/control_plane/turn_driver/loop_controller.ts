@@ -10,6 +10,7 @@ import { requireAgentCadenceReadback } from "../quota/automation_cadence.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { stripPythonWhitespace } from "../coordination/todo_agents.ts";
 import { pythonFieldText } from "../todos/read_codec.ts";
+import { reviewedPathTodos } from "../work_items/replan_context.ts";
 import { interpretTurnJournal } from "./turn_journal.ts";
 import { normalizeHostFailure } from "./host_failure.ts";
 import { taskValidationFailure } from "./task_validation_failure.ts";
@@ -436,6 +437,21 @@ function scheduledFollowup(params: JsonObject): JsonObject {
       typeof params.wait_count === "number" ? params.wait_count + index : null))};
 }
 
+function reviewedWork(params: JsonObject): JsonObject {
+  const run = object(params.execution), actor = object(params.actor), row = object(params.row);
+  const receipt = object(run.receipt), origin = object(receipt.lineage);
+  const source = object(row._source_facts), binding = object(source.settlement_identity);
+  if (!originalScheduledExecution(run, actor) || run.status !== "committed" ||
+      run.result_kind !== "replan_required" || run.quota_slot_spend_count !== 1 ||
+      origin.todo_id !== "" || !origin.replan_obligation_id ||
+      origin.replan_obligation_id !== binding.replan_obligation_id ||
+      binding.binding_kind !== "autonomous_replan" || binding.turn_instance_id !== params.turn_instance_id ||
+      row.goal_id !== origin.goal_id || row.agent_id !== origin.agent_id ||
+      binding.effect_id !== receipt.settlement_effect_id) return {todo_ids: []};
+  materialEffect(run, text(binding.effect_id));
+  return {todo_ids: reviewedPathTodos(row, text(params.context))};
+}
+
 function originalScheduledExecution(result: JsonObject, actor: JsonObject, expectedOk = true): boolean {
   const receipt = object(result.receipt), origin = object(receipt.lineage);
   const effects = object(result.effects);
@@ -639,6 +655,7 @@ export function controllerRequest(params: JsonObject): JsonObject {
         jsonObject(params.historical_route_text) ?? undefined)}};
       case "disposition": return {ok: true, value: decideLoopDisposition(params)};
       case "progress_history": return {ok: true, value: progressHistory(params)};
+      case "reviewed_work": return {ok: true, value: reviewedWork(params)};
       case "scheduled_followup": return {ok: true, value: scheduledFollowup(params)};
       case "managed": return {ok: true, value: decideManagedStep(params)};
       default: throw new EffectRuntimeRequestError("unsupported Turn controller operation");

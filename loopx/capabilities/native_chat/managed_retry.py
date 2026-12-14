@@ -5,7 +5,7 @@ import hashlib
 from collections.abc import Callable, Mapping
 from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
 from ...control_plane.turn_driver.loop_controller import (
@@ -17,6 +17,7 @@ from ...hosts.codex_rollout_file import codex_thread_idle_during
 from .steward_commands import native_goal_source
 from .steward_followup_reconcile import (
     _inspect_turn_native_journals,
+    has_no_turn_delivery_effects,
     has_steward_delivery_output,
 )
 from .steward_monitor_turns import (
@@ -26,6 +27,9 @@ from .steward_monitor_turns import (
     ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
     _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES, _is_zero_effect_pre_dispatch_failed_turn,
 )
+
+if TYPE_CHECKING:
+    from .managed_history import ManagedHistory
 
 ADVANCEMENT_PROGRESS_STEP_PREFIX = ".progress."
 Recover = Callable[[str, Mapping[str, Any]], bool]
@@ -265,9 +269,18 @@ def direct_progress_in_gap(
         direct = next(adjacent, None)
         if next(adjacent, None) != prior:
             return None
+    return _qualify_direct_progress(store, row, actor, todo_id, prior, direct, following, runtime_root=runtime_root)
+
+
+def _qualify_direct_progress(
+    store: Any, row: Mapping[str, Any], actor: Mapping[str, Any], todo_id: str, prior: Mapping[str, Any],
+    direct: Mapping[str, Any] | None, following: Mapping[str, Any] | None, *,
+    runtime_root: Path | None = None, retained_stop: bool = False,
+) -> Mapping[str, Any] | None:
+    sid = actor["session_id"]
     original = completed_native_execution(direct)
     progress = original
-    if runtime_root is not None and direct and original and original.get("ok") is False:
+    if not retained_stop and runtime_root is not None and direct and original and original.get("ok") is False:
         from .managed_progress import recovered_progress
         progress = recovered_progress(store, direct)
     if (not direct or not progress or progress.get("status") != "committed"
@@ -299,13 +312,16 @@ def direct_progress_in_gap(
     start, end = parse_timestamp(direct.get("created_at")), parse_timestamp(direct.get("completed_at"))
     if not stop or not start or not end or not stop < start <= end:
         return None
-    if following is None:
-        if row.get("last_activity_at") != direct.get("completed_at"):
-            return None
-    else:
+    if following is not None:
         next_start = parse_timestamp(following.get("created_at"))
         if not next_start or next_start <= end:
             return None
+    elif retained_stop:
+        latest = parse_timestamp(row.get("last_activity_at"))
+        if not latest or end > latest:
+            return None
+    elif row.get("last_activity_at") != direct.get("completed_at"):
+        return None
     if prior["loopx_request"].get("actor") != retained_choice_owner(store, row, actor, prior):
         return None
     return progress
@@ -313,6 +329,7 @@ def direct_progress_in_gap(
 
 def _owned_execution(
     actor: Mapping[str, Any], turn: Mapping[str, Any], operation: str, choices: Mapping[str, str] | None,
+    *, todo_id: str | None = None,
 ) -> Mapping[str, Any]:
     """Check original Chat ownership before asking the Turn controller about a fresh wake."""
     result = completed_native_execution(turn)
@@ -320,7 +337,7 @@ def _owned_execution(
     client = turn.get("client_turn_id")
     if (not result or turn.get("session_id") != actor.get("session_id") or turn.get("origin") != "native_loopx"
             or turn.get("loopx_execution") is not True or turn.get("_automatic_continuation", True) is not True
-            or not isinstance(request, Mapping) or request.get("actor") != actor or request.get("todo_id") is not None
+            or not isinstance(request, Mapping) or request.get("actor") != actor or request.get("todo_id") != todo_id
             or request.get("operation") != "native_turn" or request.get("work_kind") != "native_turn"
             or request.get("advancement_choices") != choices or "registered_watch" in request or "creation_request" in request
             or not isinstance(client, str) or client not in {"managed." + operation + s for s in ADVANCEMENT_ATTEMPT_SUFFIXES}
@@ -465,11 +482,15 @@ def scheduled_followup(
     return checks[0] if checks else {}
 
 
+def replan_operation(obligation: str) -> str:
+    return "replan." + hashlib.sha256(obligation.encode()).hexdigest()[:40]
+
+
 def next_replan_attempt(
     service: Any, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str, *, now_ms: int,
 ) -> tuple[str | None, int | None]:
     """Recheck each stop or failed review under one current Quota snapshot."""
-    base = "replan." + hashlib.sha256(obligation.encode()).hexdigest()[:40]
+    base = replan_operation(obligation)
     recover = recovery_probe(service, actor, obligation=obligation)
     attempt = 0
     while True:
@@ -518,12 +539,14 @@ def choice_operation(revisions: Mapping[str, str]) -> str:
 
 def recent_automatic_turns(
     store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], revisions: Mapping[str, str],
+    *, before_turn_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Observe one bounded reply window for both retained choices and interrupted direct work."""
     if not revisions or not session.get("last_activity_at") or not session.get("continue_goal"):
         return []
     history = []
-    for turn in islice(store.previous_reply_turns(actor["session_id"]), 64):
+    before = {"before_turn_id": before_turn_id} if before_turn_id else {}
+    for turn in islice(store.previous_reply_turns(actor["session_id"], **before), 64):
         if (not automatic_advancement(turn) or not isinstance(turn.get("loopx_request"), Mapping)
                 or not completed_native_execution(turn)):
             break
@@ -531,16 +554,62 @@ def recent_automatic_turns(
     return history
 
 
+def _progress_after_wait(
+    store: Any, actor: Mapping[str, Any], todo_id: str, waited: Mapping[str, Any],
+    following: Mapping[str, Any] | None, *, controller: Any = None, index: ManagedHistory | None = None,
+) -> Mapping[str, Any] | None:
+    """Qualify the same release for a retained wait and a consumed budget slot."""
+    if not _resumable_wait(actor, todo_id, waited):
+        return None
+    if index is None or controller is None:
+        return direct_progress_in_gap(store, actor, todo_id, waited, following)
+    key = index.explicit_before(todo_id, following)
+    if not key:
+        return None
+    sid = actor["session_id"]
+    direct = store.load_turn(sid, key)
+    session = store.load_session(sid)
+    if (not direct or direct.get("turn_id") != key or direct.get("_automatic_continuation") is not False
+            or not session or session.get("continue_goal") is not True
+            or not isinstance(direct.get("loopx_request"), Mapping)
+            or direct["loopx_request"].get("todo_id") != todo_id):
+        return None
+    _, root = native_goal_source(controller, actor["goal_id"])
+    return _qualify_direct_progress(
+        store, session, actor, todo_id, waited, direct, following, runtime_root=root, retained_stop=True,
+    )
+
+
+def _resumable_wait(actor: Mapping[str, Any], todo_id: str, waited: Mapping[str, Any]) -> bool:
+    prior = completed_native_execution(waited)
+    if (not prior or prior.get("ok") is not True or prior.get("replayed") is not False
+            or prior.get("status") != "stopped" or prior.get("result_kind") != "wait"
+            or has_steward_delivery_output(waited)):
+        return False
+    request, effects = waited.get("loopx_request"), prior.get("effects")
+    sid = actor.get("session_id")
+    if (not sid or actor.get("schema_version") != "loopx_managed_session_actor_v0"
+            or waited.get("session_id") != sid or waited.get("origin") != "native_loopx"
+            or waited.get("loopx_execution") is not True or not isinstance(request, Mapping)
+            or request.get("actor") != actor or request.get("work_kind") != "native_turn"
+            or request.get("operation") != "native_turn" or not request.get("host")
+            or request.get("todo_id") not in (None, todo_id)
+            or not isinstance(effects, Mapping) or not has_no_turn_delivery_effects(effects)):
+        return False
+    return True
+
+
 def held_choice_ids(
     store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], guard: Mapping[str, Any],
     revisions: Mapping[str, str], *, controller: Any = None, history: list[dict[str, Any]] | None = None,
+    earlier: list[dict[str, Any]] | None = None, index: ManagedHistory | None = None,
 ) -> set[str]:
     """A different sibling set must not reopen the same stopped Todo revision."""
     if history is None:
         history = recent_automatic_turns(store, session, actor, revisions)
     pending = dict(revisions)
     stopped: list[ScheduledTurnCheck] = []
-    for turn in history:
+    for position, turn in enumerate([*history, *(earlier or [])]):
         if not pending:
             break
         request, execution = turn.get("loopx_request"), completed_native_execution(turn)
@@ -559,6 +628,10 @@ def held_choice_ids(
             operation = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}" if step else base
             if _owned_execution(owner, turn, operation, choices):
                 pending.pop(tid)
+                if (position >= len(history) and execution.get("result_kind") == "wait"
+                        and index is not None and controller is not None
+                        and _progress_after_wait(store, actor, tid, turn, None, controller=controller, index=index)):
+                    break
                 exhausted = step + 1 == DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
                 if execution.get("status") == "stopped" or exhausted:
                     proof = stopped_turn_observation(controller, owner, turn, execution)
