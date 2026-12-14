@@ -345,3 +345,16 @@ test("an unchanged lease proof cannot extend a running Host after wall clock rol
     outcome: "cancelled", leaseFailure: {reason: "proved_deadline_elapsed", boundary: "deadline"}, lateMarker: false,
   });
 });
+
+test("a delegated Host already past the lease midpoint observes renewal refusal before returning", async () => {
+  const lease = {schema_version: "task_lease_v0", goal_id: "goal-aged", todo_id: "todo_aged",
+    owner: "agent-a", status: "active", version: 1, lease_epoch: 1, idempotency_key: "original",
+    expires_at: new Date(Date.now() + 10_000).toISOString()};
+  const context = decodeDelegatedHostLease({lease, ttl_seconds: 30,
+    read_argv: request(`console.log(${JSON.stringify(JSON.stringify({ok: true, lease}))})`).argv,
+    renew_argv: [...request("console.log(JSON.stringify({ok: false}))").argv, "--"]});
+  const result = await runLeasedHostProcess(request("setTimeout(() => console.log('finished'), 1500)"),
+    context, async () => {}, new AbortController().signal);
+  assert.equal(result.outcome, "cancelled");
+  assert.deepEqual(result.lease_failure, {reason: "renewal_rejected", boundary: "renewal"});
+});
