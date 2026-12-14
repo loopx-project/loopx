@@ -326,3 +326,39 @@ def test_cli_handles_unknown_tilde_user_without_traceback(
     assert payload["ok"] is False
     assert expected_flag in payload["error"]
 
+
+def test_package_rejects_nested_dangling_symlink_ancestor_and_preserves_trailing_space_paths(
+    tmp_path: Path,
+) -> None:
+    site = _make_site(tmp_path)
+    dangling_parent = tmp_path / "dangling-parent"
+    dangling_parent.symlink_to(tmp_path / "missing-parent")
+    file_parent = tmp_path / "file-parent"
+    file_parent.write_text("file", encoding="utf-8")
+
+    for bad_out in (
+        dangling_parent / "nested" / "out",
+        file_parent / "nested" / "out",
+    ):
+        proc = _run_presentation_cli(*_package_args(site, str(bad_out)), cwd=tmp_path)
+        assert proc.returncode == 2
+        assert proc.stderr == ""
+        payload = json.loads(proc.stdout)
+        assert payload["ok"] is False
+        assert "must be a directory" in payload["error"]
+    assert not (tmp_path / "missing-parent").exists()
+
+    # Valid symlink parent directory and non-empty path with trailing space succeed.
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    symlink_parent = tmp_path / "symlink-parent"
+    symlink_parent.symlink_to(real_parent)
+    spaced_out = symlink_parent / "site-out "
+    ok_proc = _run_presentation_cli(
+        *_package_args(site, str(spaced_out)), cwd=tmp_path
+    )
+    assert ok_proc.returncode == 0, (ok_proc.stdout, ok_proc.stderr)
+    ok_payload = json.loads(ok_proc.stdout)
+    assert ok_payload["ok"] is True
+    assert Path(ok_payload["output_dir"]).name == "site-out "
+

@@ -420,10 +420,15 @@ def _expand_path(path: Path, *, label: str) -> Path:
 
 def _validate_directory_target(path: Path, *, label: str) -> Path:
     expanded = _expand_path(path, label=label)
-    if expanded.is_symlink() and not expanded.is_dir():
-        raise StaticSiteContractError(
-            f"{label} must be a directory, not a non-directory or broken symlink: {expanded}"
-        )
+    for candidate in (expanded, *expanded.parents):
+        if candidate.is_symlink() and not candidate.is_dir():
+            raise StaticSiteContractError(
+                f"{label} must be a directory, not a non-directory or broken symlink: {candidate}"
+            )
+        if candidate.exists() and not candidate.is_dir():
+            raise StaticSiteContractError(
+                f"{label} must be a directory, not a file: {candidate}"
+            )
     resolved = expanded.resolve()
     if resolved.exists() and not resolved.is_dir():
         raise StaticSiteContractError(

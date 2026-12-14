@@ -60,7 +60,7 @@ def _render_markdown(payload: dict[str, object]) -> str:
 
 
 def register_presentation_commands(
-    subparsers: argparse._SubParsersAction,
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: AddFormat,
 ) -> None:
     parser = subparsers.add_parser(
@@ -170,11 +170,10 @@ def register_presentation_commands(
 
 
 def _require_non_empty_path(raw: str, *, flag: str) -> Path:
-    stripped = raw.strip()
-    if not stripped:
+    if not raw.strip():
         raise StaticSiteContractError(f"{flag} must not be blank")
     try:
-        return Path(stripped).expanduser()
+        return Path(raw).expanduser()
     except RuntimeError as exc:
         raise StaticSiteContractError(f"invalid {flag}: {exc}") from exc
 
