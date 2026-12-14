@@ -23,7 +23,7 @@ def watch_source(row: dict[str, Any], agent: str) -> dict[str, Any] | None:
     key = row.get("target_key")
     if (agent == "steward" or not isinstance(key, str) or not key or key == TARGET
             or key.startswith(("managed-session-watch.", FOLLOWUP_TARGET_PREFIX, "cadence_"))
-            or row.get("action_kind") not in (None, "", "external_evidence_poll")
+            or row.get("action_kind") not in (None, "", "external_evidence_poll", "monitor")
             or row.get("task_class") != "continuous_monitor" or row.get("claimed_by") != agent
             or row.get("status") != "open" or row.get("resume_ready") is False
             or normalize_todo_watch_only(row.get("watch_only")) is not True or not monitor_todo_is_due(row)):

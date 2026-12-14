@@ -237,3 +237,186 @@ def test_private_steward_owns_even_a_custom_watch_without_a_reserved_target():
         "status": "open", "task_class": "continuous_monitor", "claimed_by": "steward", "watch_only": True,
         "target_key": "custom-signal", "next_due_at": "2024-01-01T00:00:00Z",
     }, "steward") is None
+
+
+def test_watch_source_accepts_standard_monitor_action_kind_and_rejects_write_kinds():
+    base = {
+        "todo_id": "todo_monitor_std",
+        "status": "open",
+        "task_class": "continuous_monitor",
+        "claimed_by": "worker-monitor",
+        "watch_only": True,
+        "target_key": "periodic-alert-watch",
+        "cadence": "30m",
+        "next_due_at": "2024-01-01T00:00:00Z",
+    }
+    accepted = managed_watch.watch_source({**base, "action_kind": "monitor"}, "worker-monitor")
+    assert accepted == {
+        "todo_id": "todo_monitor_std",
+        "target_key": "periodic-alert-watch",
+        "next_due_at": "2024-01-01T00:00:00Z",
+        "cadence": "30m",
+        "action_kind": "monitor",
+    }
+    assert managed_watch.watch_source({**base, "action_kind": "implement"}, "worker-monitor") is None
+
+
+def test_ark_managed_agent_registered_watch_admits_readonly_sandbox_and_next_window(
+    steward, tmp_path, monkeypatch,  # noqa: F811
+):
+    """An Ark Managed Agent session with a due monitor Todo gets remote_managed_sandbox read_only_advisory policy."""
+    from loopx.control_plane.effect_runtime import effect_runtime_result
+    from loopx.control_plane.turn_driver.loop_controller import ScheduledTurnCheck, scheduled_turn_followups
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    _, runtime, _, _, binding, _, _ = steward
+    initial, managed = original(steward)
+    storage(runtime, "sqlite")
+    plan = managed.prepare(binding["binding_id"], session_id=initial)["plan"]
+    employee = managed.prepare(
+        binding["binding_id"], session_id=initial, expected_plan_id=plan["plan_id"], execute=True
+    )["actor"]
+    goal, agent = employee["goal_id"], "ark-monitor-agent"
+    registry = json.loads(runtime.registry_path.read_text())
+    current = next(g for g in registry["goals"] if g["id"] == goal)
+    current["coordination"]["registered_agents"].append(agent)
+    runtime.registry_path.write_text(json.dumps(registry))
+    workspace = Path(load_goal_from_registry(runtime.registry_path, goal)["repo"]).resolve()
+    watch_due = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
+    item = cli(
+        runtime, "todo", "add", "--goal-id", goal, "--role", "agent",
+        "--text", "Run periodic read-only alert watch.", "--claimed-by", agent,
+        "--task-class", "continuous_monitor", "--action-kind", "monitor",
+        "--target-key", "ark-ma-periodic-watch", "--watch-only", "--cadence", "30m",
+        "--next-due-at", watch_due, "--execute",
+    )
+    sid = "a" * 32
+    session_state = {
+        "session_id": sid,
+        "goal_id": goal,
+        "goal_instance_id": None,
+        "managed_agent_id": agent,
+        "managed_workspace_path": str(workspace),
+        "agent_id": "ark-managed-agent",
+        "executor_endpoint_id": "ark-managed-agent",
+        "adapter_kind": "ark_managed_agent",
+        "session_mode": "managed_runtime",
+        "channel_id": f"agent.{agent}",
+        "status": "ready",
+        "active_turn_id": None,
+        "continue_goal": True,
+    }
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "session_id": sid,
+        "goal_id": goal,
+        "goal_instance_id": None,
+        "agent_id": agent,
+        "workspace_path": str(workspace),
+    }
+    source = {
+        "todo_id": item["todo_id"],
+        "target_key": "ark-ma-periodic-watch",
+        "next_due_at": watch_due,
+        "cadence": "30m",
+        "action_kind": "monitor",
+    }
+    req = {
+        "operation": "native_turn",
+        "host": "ark-managed-agent",
+        "actor": actor,
+        "turn_instance_id": "monitor.watch-ark-1",
+        "todo_id": item["todo_id"],
+        "validation_command": None,
+        "work_kind": "native_turn",
+        "registered_watch": source,
+    }
+    admitted = effect_runtime_result(
+        "collaboration.session.managed_turn.admit",
+        {
+            "session": session_state,
+            "queued_turn_count": 0,
+            "goal_active": True,
+            "goal": {
+                "goal_id": goal,
+                "goal_instance_id": None,
+                "status": "active",
+                "workspace_path": str(workspace),
+                "registered_agents": [agent],
+            },
+            "request": req,
+            "registered_watch": source,
+        },
+    )
+    assert admitted["goal_workspace_path"] == str(workspace)
+    policy = effect_runtime_result(
+        "collaboration.session.managed_turn.sandbox_policy",
+        {
+            "host": "ark-managed-agent",
+            "actor": actor,
+            "authority": {
+                "should_run": True,
+                "normal_delivery_allowed": True,
+                "_work_identity": {"goal_id": goal, "agent_id": agent, "todo_id": item["todo_id"]},
+                "execution_preparation": {
+                    "todo_id": item["todo_id"],
+                    "agent_id": agent,
+                    "state": "ready",
+                    "delivery_allowed": True,
+                },
+                "heartbeat_receipt": {"settlement_identity": {"todo_id": item["todo_id"]}},
+                "selected_todo": {"todo_id": item["todo_id"]},
+                "work_boundary": {"write_scope": ["**"]},
+            },
+            "validation": {
+                "todo_id": item["todo_id"],
+                "state": "ready",
+            },
+            "registered_watch": source,
+        },
+    )
+    assert policy == {
+        "type": "remote_managed_sandbox",
+        "sandboxEnforced": True,
+        "readOnlyEnforced": False,
+        "workspacePath": str(workspace),
+        "admittedWriteScope": "read_only_advisory",
+    }
+    guard = continuation.check_continuation(ManagedSessionTurn(runtime), actor, (), session=session_state)[1]
+    assert guard["effective_action"] == "normal_run"
+    assert guard["selected_todo"]["todo_id"] == item["todo_id"]
+    turn_key = "sha256:" + ("1" * 64)
+    execution = {
+        "schema_version": "loopx_turn_execution_v0",
+        "ok": True,
+        "dry_run": False,
+        "replayed": False,
+        "execution_mode": "isolated-headless",
+        "mode": "run_once",
+        "result_kind": "wait",
+        "status": "stopped",
+        "host": {"kind": "ark-managed-agent"},
+        "scheduler": {"completed": False},
+        "quota_slot_spend_count": 0,
+        "effects": {
+            "host_invoked": True,
+            "state_written": False,
+            "quota_spent": False,
+            "scheduler_acknowledged": False,
+        },
+        "receipt": {
+            "schema_version": "loopx_turn_receipt_validation_v0",
+            "ok": True,
+            "result_kind": "wait",
+            "status": "stopped",
+            "turn_key": turn_key,
+            "lineage": {"goal_id": goal, "agent_id": agent, "todo_id": item["todo_id"]},
+            "commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False},
+        },
+    }
+    decisions = scheduled_turn_followups(
+        guard,
+        [ScheduledTurnCheck(execution, watch_observation={"source": source, "host": "ark-managed-agent"})],
+        actor=actor,
+    )
+    assert decisions == [{"next_window": True}]
