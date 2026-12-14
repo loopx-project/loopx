@@ -5,6 +5,7 @@ import hashlib
 import json
 import shlex
 from collections.abc import Iterable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -34,33 +35,61 @@ def _blocked_review_ack_rows(
             yield {key: run[key] for key in _BLOCKED_REVIEW_ACK_FIELDS if key in run}
 
 
+# Inputs to replan_evidence_rows only. Never retain whole runs or other lanes.
+_REPLAN_RUN_FIELDS = (
+    *_BLOCKED_REVIEW_ACK_FIELDS, "progress_observation", "classification", "delivery_outcome",
+    "health_check", "recommended_action", "quota_spend_commit", "agent_vision", "json_path",
+)
+
+
 @dataclass(frozen=True, slots=True)
-class BlockedReviewHistory:
-    """Compact transport of the current status read's complete scoped ACKs."""
+class ScopedReplanIndex:
+    """Keep append positions from the full index, independently of the display limit."""
 
     goal_id: str
     agent_id: str
     index_path: Path
     revision: RunIndexSourceRevision
-    rows: tuple[dict[str, Any], ...]
+    entries: tuple[tuple[int, dict[str, Any]], ...]
 
     @classmethod
     def from_index(
         cls, goal_id: str, agent_id: str, path: Path,
         revision: RunIndexSourceRevision, snapshot: RunIndexSnapshot,
-    ) -> BlockedReviewHistory:
-        rows = tuple(_blocked_review_ack_rows(snapshot.records, goal_id=goal_id, agent_id=agent_id))
-        return cls(goal_id, agent_id, path, revision, rows)
+    ) -> ScopedReplanIndex | None:
+        if snapshot.undecodable_count:
+            return None  # A tolerant status cannot supply a strict evidence read.
+        entries = tuple(
+            (pos, deepcopy({key: run[key] for key in _REPLAN_RUN_FIELDS if key in run}))
+            for pos, run in enumerate(snapshot.records)
+            if run.get("agent_id") == agent_id and run.get("goal_id", goal_id) == goal_id
+        )
+        return cls(goal_id, agent_id, path, revision, entries)
 
 
 class ReplanRunHistory(dict[str, Any]):
-    """Carry local ACK evidence alongside the JSON-serializable status view."""
+    """Carry local index observations alongside the JSON-serializable status view."""
 
-    __slots__ = ("blocked_review",)
+    __slots__ = ("scoped_index",)
 
-    def __init__(self, payload: Mapping[str, Any], blocked_review: BlockedReviewHistory) -> None:
+    def __init__(self, payload: Mapping[str, Any], scoped_index: ScopedReplanIndex) -> None:
         super().__init__(payload)
-        self.blocked_review = blocked_review
+        self.scoped_index = scoped_index
+
+
+def _current_index(status: Mapping[str, Any], goal_id: str, agent_id: str | None) -> ScopedReplanIndex | None:
+    from ..runtime.run_index_source import run_index_source_revision
+
+    history = status.get("run_history")
+    if not isinstance(history, ReplanRunHistory) or not status.get("registry") or not status.get("runtime_root"):
+        return None
+    snapshot = history.scoped_index
+    path = _goal_index_path(status, goal_id)
+    if (snapshot.goal_id, snapshot.agent_id, snapshot.index_path) != (goal_id, agent_id, path):
+        return None
+    # A local observation cannot override an invalid caller history.
+    goal_history_runs(history, goal_id)
+    return snapshot if snapshot.revision == run_index_source_revision(path) else None
 
 
 def _goal_index_path(status: Mapping[str, Any], goal_id: str) -> Path:
@@ -88,7 +117,7 @@ def replan_history_from_status(status: Mapping[str, Any], goal_id: str) -> list[
     return snapshot
 
 
-def replan_evidence_rows(runs: Iterable[Mapping[str, Any]], *, goal_id: str, agent_id: str | None,
+def replan_evidence_rows(runs: Iterable[Mapping[str, Any]] | ScopedReplanIndex, *, goal_id: str, agent_id: str | None,
     include_decisions: bool = False, history_newest_first: bool | None = None,
 ) -> list[dict[str, Any]]:
     from .progress_observation import normalize_progress_observation
@@ -99,14 +128,18 @@ def replan_evidence_rows(runs: Iterable[Mapping[str, Any]], *, goal_id: str, age
     # rows in their original order so ordinary evidence/reference parity holds.
     # Arbitrary iterables supply no causal positions unless the caller knows
     # their order; real indexes are append ordered, compact history is newest first.
-    if include_decisions and history_newest_first is True:
-        runs = list(runs)
-        newest_position = len(runs) - 1
+    indexed: Iterable[tuple[int, Mapping[str, Any]]]
+    newest_position = None
+    if isinstance(runs, ScopedReplanIndex):
+        indexed = runs.entries
     else:
-        newest_position = None
+        if include_decisions and history_newest_first is True:
+            runs = list(runs)
+            newest_position = len(runs) - 1
+        indexed = enumerate(runs)
     ordered_history = include_decisions and history_newest_first is not None
     rows = []
-    for position, run in enumerate(runs):
+    for position, run in indexed:
         if not isinstance(run, Mapping):
             raise ValueError("replan history row must be an object")
         # Legacy compact records may omit the enclosing Goal id. Agent attribution
@@ -256,20 +289,10 @@ def project_blocked_backlog_trigger(
         goal = load_goal_from_registry(Path(str(source_status["registry"])), goal_id)
         if goal and goal.get("goal_instance_id"):
             goal_ref = {"goal_id": goal_id, "goal_instance_id": goal["goal_instance_id"]}
-    history = source_status["run_history"]
-    receipts: Iterable[Mapping[str, Any]] | None = None
-    if isinstance(history, ReplanRunHistory) and source_status.get("registry") and source_status.get("runtime_root"):
-        from ..runtime.run_index_source import run_index_source_revision
-
-        snapshot = history.blocked_review
-        path = _goal_index_path(source_status, goal_id)
-        if ((snapshot.goal_id, snapshot.agent_id, snapshot.index_path) == (goal_id, agent_id, path)
-                and snapshot.revision == run_index_source_revision(path)):
-            receipts = snapshot.rows
-    if receipts is None:
-        receipts = _blocked_review_ack_rows(
-            replan_history_from_status(source_status, goal_id), goal_id=goal_id, agent_id=agent_id,
-        )
+    snapshot = _current_index(source_status, goal_id, agent_id)
+    runs = ((row for _, row in snapshot.entries) if snapshot is not None
+            else replan_history_from_status(source_status, goal_id))
+    receipts = _blocked_review_ack_rows(runs, goal_id=goal_id, agent_id=agent_id)
     rows = replan_evidence_rows(receipts, goal_id=goal_id, agent_id=agent_id, include_decisions=True)
     try:
         return cast(dict[str, Any] | None, project_replan_request({
@@ -297,8 +320,11 @@ def project_replan_context(
     from .replan_history_codec import project_replan_request
 
     prefix = ["loopx"]
+    snapshot = None
     if source_status is not None:
-        runs = replan_history_from_status(source_status, goal_id)
+        snapshot = _current_index(source_status, goal_id, agent_id)
+        if snapshot is None:
+            runs = replan_history_from_status(source_status, goal_id)
         history_newest_first = not bool(source_status.get("registry") and source_status.get("runtime_root"))
         for field, option in (("registry", "--registry"), ("runtime_root", "--runtime-root")):
             if source_status.get(field):
@@ -319,7 +345,7 @@ def project_replan_context(
             "operation": "resolve" if evidence_ref is not None else "project",
             "goal_id": goal_id, "agent_id": agent_id,
             "obligation": dict(obligation) if obligation is not None else None,
-            "rows": replan_evidence_rows(runs, goal_id=goal_id, agent_id=agent_id,
+            "rows": replan_evidence_rows(snapshot or runs, goal_id=goal_id, agent_id=agent_id,
                 include_decisions=bool(agent_id),
                 history_newest_first=history_newest_first),
             **({"settlement_runtime_root": str(Path(str(source_status["runtime_root"])).resolve())}
