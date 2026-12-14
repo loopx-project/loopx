@@ -398,10 +398,6 @@ def _handle_turn_command_scoped(
                 runtime_root, goal_id=args.goal_id, turn_key=args.resume_turn_key,
                 agent_id=args.agent_id, prepare_execution=bool(args.execute),
             )
-            if args.retry_failed_turn and "oar_runtime" in payload and (
-                cli_oar_runtime is None or payload["oar_runtime"] != cli_oar_runtime
-            ):
-                raise ValueError("Retry requires the original OAR runtime")
             if cli_start_replay is not None:
                 cli_start_replay.require_plan(payload)
             if getattr(args, "validation_from_task", False):

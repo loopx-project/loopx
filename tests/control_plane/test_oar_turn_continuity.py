@@ -139,15 +139,13 @@ def test_fractional_deadline_interrupts_native_turn_and_pins_the_recovery(tmp_pa
         client.close_transport()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("failure_kind", ["executor_timeout", "transport_lost"])
-def test_journal_retry_uses_original_oar_runtime(tmp_path, monkeypatch, capsys, provider, failure_kind):
+@pytest.fixture(params=["file", "sqlite"])
+def oar_cli(tmp_path, monkeypatch, capsys, request):
     from loopx.cli import main as cli_main
-    from loopx.control_plane.runtime.document_io import atomic_write_private_json
     from loopx.control_plane.turn_driver import oar_turn_host
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=request.param)
     monkeypatch.chdir(project)
     client = NativeClient()
     monkeypatch.setattr(oar_turn_host, "default_oar_client", lambda: client)
@@ -163,6 +161,46 @@ def test_journal_retry_uses_original_oar_runtime(tmp_path, monkeypatch, capsys, 
         return cli("run-once", "--host", "oar", "--oar-runtime", runtime_id,
                    "--project", str(project), "--no-global-sync", "--execute", *flags)
 
+    return runtime, client, cli, run
+
+
+def test_reserved_turn_requires_original_runtime_only_for_dispatch(oar_cli, monkeypatch):
+    from loopx.control_plane.turn_driver import executor
+
+    runtime, client, _, run = oar_cli
+
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt(*args, **kwargs):
+        raise Interrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(executor, "_host_result_stage", interrupt)
+        with pytest.raises(Interrupted):
+            run("pi", "--turn-instance-id", "before-dispatch")
+
+    journal, = (runtime / "goals/loopx-turn-fixture/turns").glob("*.json")
+    before = journal.read_bytes()
+    saved = json.loads(before)
+    assert saved["host_attempt_count"] == 0 and saved["plan"]["oar_runtime"] == "pi"
+    resume = ("--resume-turn-key", saved["turn_key"])
+    assert run("opencode", *resume)[0] != 0
+    assert not client.sessions and journal.read_bytes() == before
+    code, result = run("pi", *resume)
+    assert code == 0 and result["status"] == "stopped"
+    terminal = journal.read_bytes()
+    code, replay = run("opencode", *resume)
+    assert code == 0 and replay["status"] == "stopped"
+    assert len(client.sessions) == len(client.prompts) == 1
+    assert journal.read_bytes() == terminal
+
+
+@pytest.mark.parametrize("failure_kind", ["executor_timeout", "transport_lost"])
+def test_journal_retry_uses_original_oar_runtime(oar_cli, failure_kind):
+    from loopx.control_plane.runtime.document_io import atomic_write_private_json
+
+    runtime, client, cli, run = oar_cli
     # Two distinct runtime namespaces can issue the same native id.
     for name in ("opencode", "pi"):
         assert run(name, "--turn-instance-id", name)[0] == 0
