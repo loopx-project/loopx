@@ -426,6 +426,8 @@ def _run_workbench_installer(
     progress: Callable[[str], None],
 ) -> int:
     """Run apps/workbench/install.sh while forwarding sanitized milestone stages."""
+    import codecs
+
     popen_kwargs: dict[str, Any] = {"start_new_session": True} if os.name != "nt" else {}
     proc = subprocess.Popen(
         cmd,
@@ -433,13 +435,16 @@ def _run_workbench_installer(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
         **popen_kwargs,
     )
-    timed_out = threading.Event()
+    last_stage: str | None = None
+
+    def _emit_line(line: str) -> None:
+        nonlocal last_stage
+        stage = _workbench_installer_progress_stage(line)
+        if stage and stage != last_stage:
+            last_stage = stage
+            progress(stage)
 
     def _terminate_child() -> None:
         try:
@@ -450,33 +455,92 @@ def _run_workbench_installer(
         except OSError:
             pass
 
-    def _kill_on_timeout() -> None:
-        timed_out.set()
-        _terminate_child()
-
-    timer = threading.Timer(timeout_seconds, _kill_on_timeout)
-    timer.daemon = True
-    timer.start()
-    last_stage: str | None = None
+    deadline = time.monotonic() + timeout_seconds
+    timed_out = False
+    returncode: int | None = None
+    timer: threading.Timer | None = None
+    win_timed_out = threading.Event()
+    selector = None
     try:
-        if proc.stdout is not None:
-            for line in proc.stdout:
-                stage = _workbench_installer_progress_stage(line)
-                if stage and stage != last_stage:
-                    last_stage = stage
-                    progress(stage)
-        returncode = proc.wait()
+        if os.name != "nt" and proc.stdout is not None:
+            import selectors
+
+            fd = proc.stdout.fileno()
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            pending = ""
+            selector = selectors.DefaultSelector()
+            selector.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                if not selector.select(timeout=remaining):
+                    timed_out = True
+                    break
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    pending += decoder.decode(b"", final=True)
+                    if pending:
+                        _emit_line(pending)
+                    break
+                pending += decoder.decode(chunk, final=False)
+                while "\n" in pending:
+                    line, pending = pending.split("\n", 1)
+                    _emit_line(line)
+        else:
+            def _kill_on_timeout() -> None:
+                win_timed_out.set()
+                _terminate_child()
+
+            timer = threading.Timer(timeout_seconds, _kill_on_timeout)
+            timer.daemon = True
+            timer.start()
+            if proc.stdout is not None:
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                pending = ""
+                while True:
+                    chunk = proc.stdout.read(4096)
+                    if not chunk:
+                        pending += decoder.decode(b"", final=True)
+                        if pending:
+                            _emit_line(pending)
+                        break
+                    pending += decoder.decode(chunk, final=False)
+                    while "\n" in pending:
+                        line, pending = pending.split("\n", 1)
+                        _emit_line(line)
+            if win_timed_out.is_set():
+                timed_out = True
+        if not timed_out:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+            else:
+                try:
+                    returncode = proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
     finally:
-        timer.cancel()
-        if proc.poll() is None:
+        if timer is not None:
+            timer.cancel()
+        if selector is not None:
+            try:
+                selector.close()
+            except OSError:
+                pass
+        if timed_out or proc.poll() is None:
             _terminate_child()
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
         if proc.stdout is not None:
-            proc.stdout.close()
-    if timed_out.is_set():
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+    if timed_out or returncode is None:
         raise subprocess.TimeoutExpired(cmd, timeout_seconds)
     return returncode
 

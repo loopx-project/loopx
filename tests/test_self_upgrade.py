@@ -915,6 +915,69 @@ def test_workbench_installer_streams_sanitized_stages_and_enforces_timeout(tmp_p
     assert not marker.exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX separate-session stdout writer test")
+@pytest.mark.parametrize("separate_session", [False, True])
+def test_workbench_installer_timeout_bounds_read_with_same_group_and_detached_stdout_writer(
+    tmp_path: Path, separate_session: bool
+):
+    import signal
+    import sys
+    import time
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    child_pid_file = tmp_path / f"child-{separate_session}.pid"
+    launcher = tmp_path / f"launcher-{separate_session}.py"
+    launcher.write_text(
+        "\n".join([
+            "import pathlib, subprocess, sys",
+            "print('==> Installing dependencies and building', flush=True)",
+            "child = subprocess.Popen(",
+            "    [sys.executable, '-c', 'import time; time.sleep(6)'],",
+            "    stdin=subprocess.DEVNULL,",
+            f"    start_new_session={separate_session!r},",
+            ")",
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')",
+            "raise SystemExit(child.wait())",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    stages: list[str] = []
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        upgrade_mod._run_workbench_installer(
+            [sys.executable, str(launcher)],
+            env=dict(os.environ),
+            timeout_seconds=1,
+            progress=stages.append,
+        )
+    elapsed = time.monotonic() - started
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        assert stages == ["Installing LoopX Workbench dependencies"]
+        assert elapsed < 3.0, (
+            f"installer timeout waited on inherited stdout writer "
+            f"(separate_session={separate_session}, elapsed={elapsed:.2f}s)"
+        )
+        if not separate_session:
+            # Same-process-group child must be terminated when the installer times out.
+            deadline = time.monotonic() + 2.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            assert alive is False, f"same-group child pid {child_pid} still alive after timeout"
+    finally:
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 def test_desktop_upgrade_reports_sanitized_phase_transitions(tmp_path: Path, monkeypatch):
     from loopx.cli_commands import support_control_upgrade as upgrade_mod
 
