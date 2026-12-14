@@ -415,7 +415,7 @@ def execute_steward_turn(
     from .managed_inbox_read import ManagedInbox, managed_inbox_read
     from ...control_plane.turn_driver.host_candidate import build_result, extract_turn_authority
     from .antigravity_adapter import ANTIGRAVITY_IDLE_TIMEOUT_SEC, AntigravityAdapter
-    from .codex_adapter import CodexAppServerAdapter
+    from .codex_adapter import CodexAppServerAdapter, CodexNetworkTaskGuard
     from .steward_managed_mode import ManagedSessionTurn, ManagedTaskValidationUnavailable
     from .steward_commands import native_goal_source
     from .steward_reports import report_service
@@ -740,6 +740,9 @@ def execute_steward_turn(
                 **({"creation_read_only": True} if admitted.get("creation_read_only") is True else {}),
                 **({"registered_watch": request["registered_watch"]} if "registered_watch" in request else {}),
             }
+            if (managed_native and isinstance(adapter, CodexAppServerAdapter)
+                    and "registered_watch" not in request and not admitted.get("creation_read_only")):
+                policy_params["host_network_disabled"] = adapter.native_task_network_disabled()
             if request["host"] == "oar":
                 policy_params["oar_runtime_id"] = (
                     adapter.runtime_id if isinstance(adapter, OarChatAdapter) else ""
@@ -877,6 +880,7 @@ def execute_steward_turn(
                        "approved workspace scope and return result_kind=validated_progress, replan_required, "
                        "repair_required, user_action_required, or wait (do not return validated_completion "
                        "without a declared completion validator).")
+        network_task = False
         if (managed_policy and managed_policy.get("type") == "workspaceWrite"
                 and managed_policy.get("writableRoots") == [str(admitted["workspace_path"])]):
             # Project the admitted policy, never infer write access from paths in the prompt.
@@ -886,6 +890,10 @@ def execute_steward_turn(
                        "Checkpointed paths supplement the configured scope. For tests that need TMPDIR, "
                        "use a private temporary directory here and clean it up. Other approval, publication, "
                        "production and stop conditions remain in force.")
+            network_task = managed_policy.get("networkAccess") is True
+            prompt += ("\nThis Turn's Codex workspace policy requests networkAccess=true. Check actual "
+                       "connectivity and credentials separately. Publication still requires authorization."
+                       if network_task else "\nThis Turn's Codex workspace policy sets networkAccess=false.")
         if steward_advancement and not dispatch_governance:
             selected_todo_id = as_mapping(authority.get("_work_identity")).get("todo_id") or request.get("todo_id")
             if selected_todo_id and managed_lease is None:
@@ -923,7 +931,10 @@ def execute_steward_turn(
                     raise BuiltInHostError(str(exc), failure_kind="contract_rejected") from exc
                 yield
 
-        guard_owner._launch_guard = launch
+        guard_owner._launch_guard = (
+            CodexNetworkTaskGuard(launch, adapter.session)
+            if network_task and isinstance(adapter, CodexAppServerAdapter) else launch
+        )
         try:
             typed_adapter = cast(_TurnAdapterProtocol, adapter)
             sink_fn = cast(Callable[[str, dict[str, object]], None] | None, event_sink)

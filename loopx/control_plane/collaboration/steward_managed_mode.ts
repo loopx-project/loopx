@@ -2123,6 +2123,13 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   const projected = projectGoalWriteScopes({project_root: params.goal_workspace_path ?? workspace,
     allowed_scopes: scopes}).allowed_write_scopes;
   if (!Array.isArray(projected) || !projected.some(scope => canonicalWriteScope(scope) === "**")) return readonly;
-  return {type: "workspaceWrite", writableRoots: [workspace], networkAccess: false,
+  // Only a current host observation can lift the offline default of older
+  // transports. Never derive permissions from the prompt or remembered capabilities.
+  const selected = jsonObject(authority.selected_todo);
+  const networkAccess = params.host_network_disabled === false
+    && [actor.goal_id, actor.agent_id, identity.todo_id].every(id => typeof id === "string" && id.trim().length > 0)
+    && selected?.task_class === "advancement_task" && selected.todo_id === identity.todo_id
+    && selected.agent_id === actor.agent_id && selected.claimed_by === actor.agent_id;
+  return {type: "workspaceWrite", writableRoots: [workspace], networkAccess,
     excludeTmpdirEnvVar: true, excludeSlashTmp: true};
 }
