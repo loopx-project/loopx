@@ -1060,6 +1060,7 @@ def test_heartbeat_chain_routes_leave_unselected_capabilities_unloaded(
             "2026-10-31T00:00:00Z",
         ],
         [*base, "status", "--goal-id", "perf-goal"],
+        [*base, "agent-context", "--goal-id", "perf-goal", "--agent-id", "perf-agent", "--phase", "before_plan"],
         [
             *base,
             "refresh-state",
@@ -1084,6 +1085,8 @@ def test_heartbeat_chain_routes_leave_unselected_capabilities_unloaded(
             "loopx.capabilities.issue_fix.pr_wait_reconcile",
             "loopx.capabilities.explore.result_log",
             "loopx.capabilities.progress_review.receipt",
+            "loopx.capabilities.multi_subagent.native_child_receipts",
+            "loopx.doctor",
         ),
         environment={"LOOPX_USAGE_PING": "0"},
     )

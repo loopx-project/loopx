@@ -66,10 +66,6 @@ from .history import STATUS_NEUTRAL_CLASSIFICATIONS as HISTORY_STATUS_NEUTRAL_CL
 from .interface_budget import interface_budget_cadence_for_runs
 from .long_task_cadence import build_long_task_cadence_hint
 from .orchestration import compact_orchestration_policy
-from .capabilities.multi_subagent.native_child_receipts import (
-    latest_native_child_activity,
-    load_native_child_activity,
-)
 from .paths import resolve_runtime_root
 from .control_plane.work_items.task_graph import (
     build_task_graph_projection as _build_task_graph_projection_read_model,
@@ -1113,6 +1109,11 @@ def build_attention_queue(
                 and int(orchestration.get("max_children") or 0) > 0
             ):
                 continue
+            from .capabilities.multi_subagent.native_child_receipts import (
+                latest_native_child_activity,
+                load_native_child_activity,
+            )
+
             goal_ref = None
             if (current_registry or {}).get("profile_id") == "source_session_v1":
                 raw_goals = (current_registry or {}).get("goals")

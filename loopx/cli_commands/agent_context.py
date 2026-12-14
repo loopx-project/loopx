@@ -4,7 +4,6 @@ import argparse
 import json
 
 from ..agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from ..capabilities.multi_subagent.native_child_receipts import load_native_child_activity
 from ..control_plane.agent_context import project_goal_agent_context
 from ..control_plane.goals.first_party_host_admission import (
     capture_first_party_host_goal_ref,
@@ -157,6 +156,8 @@ def handle_agent_context(args, registry_path, runtime_root, print_payload, outpu
                 output_format(args), render_agent_context,
             )
             return 1
+        from ..capabilities.multi_subagent.native_child_receipts import load_native_child_activity
+
         native_activity = load_native_child_activity(
             runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
             turn_instance_id=args.turn_instance_id,

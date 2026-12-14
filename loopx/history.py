@@ -35,6 +35,7 @@ from .control_plane.projects.registry_codec import (
     decode_registry_snapshot as decode_registry_snapshot,
     load_registry as load_registry,
 )
+from .control_plane.runtime.promotion_readiness import PROMOTION_READINESS_CLASSIFICATIONS
 from .control_plane.runtime.run_artifacts import (
     create_exclusive_markdown,
     next_run_artifact_paths,
@@ -60,7 +61,6 @@ from .control_plane.runtime.run_index_rebuild import (
     validate_reviewed_collision_plan,
 )
 from .control_plane.runtime.time import chronology_key, now_local_iso, parse_timestamp
-from .doctor import PROMOTION_READINESS_CLASSIFICATIONS
 from .execution_profile import compact_execution_profile
 from .explore_graph import compact_explore_graph_policy
 from .paths import (
