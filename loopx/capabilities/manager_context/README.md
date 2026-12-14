@@ -434,8 +434,14 @@ Inbox read before work. A private Task answer can propose up to four
 `inbox_actions` for those briefs. Each names a `request_id`. Pending requests
 need a `decision` and `reason`. A receiver can link its current Todo to an
 adopted, unversioned request with `link_current_todo`, or propose a return
-with `phase` and `reply_text`. The host checks the session and request again
-after the matching Turn settles. An intentional wait can record an assessment
+with `phase` and `reply_text`. Use `phase=decision` once for a private
+acknowledgement. For verified progress on adopted work use `phase=conclusion`
+with `remaining_work` containing `summary` and `resume_when` (1–600 characters
+each). The managed reader supplies the full brief again for that outstanding
+work. The host appends a changed result only to the latest partial receipt
+the worker read. Omit `remaining_work` on the final conclusion. Peers receive
+conclusions only. The host checks the session and request again after the
+matching Turn settles. An intentional wait can record an assessment
 without spending a slot or linking work. Replies use the existing peer or
 private owner route. Check the delivery receipt separately. On interruption
 or an uncertain write, reconcile the original receipts at the next full read.
@@ -443,7 +449,11 @@ or an uncertain write, reconcile the original receipts at the next full read.
 托管 Codex 轮次选题时复用 Quota 的委派摘要，最多显示四条。选题不算已读或采纳。
 执行前读取完整委派，接收方可随本轮结果提出评估、关联当前任务和回报。宿主核对本轮
 结果、会话授权及委派版本后才写入。主动等待时可评估，不消耗额度或关联任务。
-回报限原私聊或同伴路径。排队和送达分别核验，中断或写入不确定时按原记录恢复。
+私聊用 `phase=decision` 确认一次接单。同伴只收 `phase=conclusion`。已采纳的工作有
+阶段成果时，用 `phase=conclusion` 回报，并在 `remaining_work` 里写明剩余工作
+`summary` 和继续条件 `resume_when`，每项 1–600 字符。下轮仍可读完整委派。宿主核对
+原回执仍为最新才追加更新，最终结论省略 `remaining_work`。排队和送达分别核验，
+中断或写入不确定时按原记录恢复。
 
 The progressive quota hook's required command requests the Inbox Markdown view.
 When every item on a page has the same `instruction`, `next_action` or
