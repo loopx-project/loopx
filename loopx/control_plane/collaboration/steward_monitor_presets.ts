@@ -450,11 +450,16 @@ export function evaluateDelegationObservation(
     };
     const isAdopted = decisionStatus === "adopt" || decisionStatus === "adopted" || inboxState === "adopted";
     if (!isAdopted) {
-      if (deliveredMicros === null) {
+      // A correction reopens assessment. Time spent waiting on the previous
+      // brief cannot establish a stall on the current revision.
+      const revised = requestRevision !== null && requestRevision > 1;
+      const ackStart = revised ? parseTimestampMicros(requestControl?.revision_created_at) : deliveredMicros;
+      if (deliveredMicros === null || ackStart === null ||
+          (revised && (ackStart < deliveredMicros || ackStart > observedAtMicros))) {
         unknown++;
         continue;
       }
-      const ackAgeMicros = observedAtMicros - deliveredMicros;
+      const ackAgeMicros = observedAtMicros - ackStart;
       const isAckStalled = ackAgeMicros >= ackStallMicros;
       if (isAckStalled) {
         const priorNudges = extractPriorNudgesForPhase(item, "unacknowledged");

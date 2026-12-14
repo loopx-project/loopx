@@ -323,7 +323,7 @@ def query(
                     else:
                         item["decision"].pop("reason", None)
                         item["decision"]["reason_visibility"] = "owner_only"
-                        item["request_control"] = {"control_state": controlled["request_control_view"]["control_state"]}
+                        item["request_control"] = _observation_control(controlled["request_control_view"])
                 else:
                     item["request_control"] = None
                     item["read"] = {"status": "unavailable", "at": None}
@@ -399,6 +399,11 @@ def followthrough_page(root, source, *, goals=(), session_id=None, channel_id=No
     return page
 
 
+def _observation_control(view):
+    # Keep the current revision clock without exposing the brief or correction reason.
+    return {k: view[k] for k in ("control_state", "revision_created_at") if k in view} if isinstance(view, dict) else {}
+
+
 def delegation_snapshot(page, coverage, goals):
     """Send only decision inputs across the bridge, excluding briefs, messages and Todo text."""
     def select(row, fields):
@@ -424,7 +429,7 @@ def delegation_snapshot(page, coverage, goals):
         ))
         for key in ("delivery", "read", "decision"):
             facts[key] = select(row.get(key), ("at", "status"))
-        facts["request_control"] = select(row.get("request_control"), ("control_state",))
+        facts["request_control"] = _observation_control(row.get("request_control"))
         facts["agenda"] = select(row.get("agenda"), ("step",))
         facts["linked_todos"] = gate_fields(row.get("linked_todos"))
         facts["return_replies"] = [
