@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import base64
+from collections.abc import Iterable
 from contextlib import ExitStack, contextmanager
 import importlib
 import json
@@ -31,6 +32,7 @@ from ..release_manifest import RUNTIME_IDENTITY_SCHEMA_VERSION
 from .. import runtime_activation as activation
 from .native_provider_distribution import provider_pinned as _provider_pinned
 from . import chat_rollout
+from .chat_generation import Message
 
 
 _OBSERVER_LABEL = "com.loopx.codex-native-accounts"
@@ -354,7 +356,7 @@ def _verify_observer(path: Path, owner, after: float, expected: dict[str, str] |
     raise RuntimeError("native_observer_readiness_unverified")
 
 
-def _start_order(paths):
+def _start_order(paths: Iterable[Path]) -> list[Path]:
     # Start the registered lock owner before the hosted Chat contender.
     return sorted(paths, key=lambda path: path.stem != _OBSERVER_LABEL)
 
@@ -501,7 +503,9 @@ def _recover_alignment(journal: Path) -> None:
         core = Path(_launcher(plistlib.loads(candidates[chat]))[0][0])
         if _retarget_observer(plistlib.loads(originals[observer]), candidate["ProgramArguments"][0], core) != candidate:
             raise ValueError("native_observer_route_unverified")
-    with _alignment_guard([chat] if chat.exists() else [], observer_root) as owner:
+    # A compatible roll may leave a Status-only journal. Restoring that
+    # launcher does not replace Chat or require its work to be idle.
+    with _alignment_guard([chat] if chat in originals else [], observer_root) as owner:
         domain = f"gui/{os.getuid()}"
         loaded = []
         chat_pid: int | None = None
@@ -584,20 +588,34 @@ def qualify_expected_python_runtime(
     return qualified
 
 
-def _chat_binding(payload: chat_rollout.Message, updated: chat_rollout.Message, target: Path,
-                  python: str, identity: chat_rollout.Message,
-                  service: str) -> str | None:
+def has_chat_listener(plists: list[Path]) -> bool:
+    """Skip only the speculative idle check. Alignment qualifies the loaded route."""
+    for path in plists:
+        if path.stem == "com.loopx.chat" and not path.is_symlink():
+            payload = plistlib.loads(path.read_bytes())
+            if not isinstance(payload, dict) or payload.get("LoopXRuntimeBinding") != _RUNTIME_BINDING:
+                return False
+            environment = payload.get("EnvironmentVariables")
+            return isinstance(environment, dict) and bool(environment.get(chat_rollout.BINDING))
+    return False
+
+
+def _chat_binding(payload: Message, updated: Message, target: Path,
+                  python: str, identity: Message) -> str | None:
     """Only roll a sibling snapshot under the same interpreter and manager route."""
     key = chat_rollout.BINDING
-    binding = payload.get("EnvironmentVariables", {}).get(key)
+    environment = payload.get("EnvironmentVariables", {})
+    if not isinstance(environment, dict):
+        raise ValueError("service_runtime_route_unverified")
+    binding = environment.get(key)
     requested = os.environ.get("LOOPX_CHAT_ROLLING")
     if not binding and requested != "1":
         return None
     launcher = _launcher(payload)[0]
     previous = Path(launcher[0])
-    if binding:
+    if key in environment:
         updated["EnvironmentVariables"].pop(key)
-    if service != "chat" or requested == "0" or "--no-open" not in launcher:
+    if requested == "0" or "--no-open" not in launcher:
         return None
     releases = target.parent.parent.parent
     if target.parent.name != "scripts" or releases.name != "releases":
@@ -606,10 +624,12 @@ def _chat_binding(payload: chat_rollout.Message, updated: chat_rollout.Message, 
         return None
     if chat_rollout._launcher(releases, identity) != target:
         raise ValueError("service_runtime_route_unverified")
+    # A restart (including an observer change discovered later) needs a
+    # new pin so a previous selection cannot override the installed target.
+    updated.setdefault("EnvironmentVariables", {})[key] = uuid.uuid4().hex
     if (isinstance(binding, str) and binding and previous.parent.parent.parent == releases
             and _retarget(payload, str(previous), python) == payload):
         return binding
-    updated.setdefault("EnvironmentVariables", {})[key] = uuid.uuid4().hex
     return None
 
 
@@ -647,7 +667,7 @@ def _align_managed_runtime(
         endpoints[plist] = _endpoint(payload)
         updated = _retarget(payload, str(target), python)
         if plist.stem == "com.loopx.chat":
-            binding = _chat_binding(payload, updated, target, python, identity, service)
+            binding = _chat_binding(payload, updated, target, python, identity)
             if binding and pid:
                 rolling = binding, pid, original, Path(_launcher(payload)[0][0])
         if updated != payload:
@@ -694,36 +714,61 @@ def _align_managed_runtime(
                     originals[chat[0]] = updates[chat[0]] = chat[0].read_bytes()
                     pids[chat[0]] = activation._managed_service_pid(chat[0])
     if rolling:
-        binding, pid, original, _ = rolling
-        if (chat[0].read_bytes() != original
+        # The supervisor keeps its bootstrap and observer. Only the Status
+        # service, if changed, participates in the launchd transaction.
+        updates.pop(chat[0])
+        originals.pop(chat[0])
+        pids.pop(chat[0])
+
+    def verify_retained_observer() -> None:
+        if observer_root is not None:
+            if native is None:
+                raise ValueError("native_observer_owner_unverified")
+            _verify_observer(observer, native.NativeAccounts(observer_root), time.time() - 480, expected_observer)
+
+    def check_listener() -> None:
+        if not rolling:
+            return
+        _, pid, original, _ = rolling
+        if (chat[0].is_symlink() or chat[0].read_bytes() != original
                 or activation._managed_service_state(chat[0]) != (True, pid)):
             raise ValueError("service_runtime_route_unverified")
-        if observer_root is not None:
-            _verify_observer(observer, native.NativeAccounts(observer_root), time.time() - 480, expected_observer)
+        verify_retained_observer()
         if expected_python_identity is not None and qualify_expected_python_runtime(
                 executable, expected_python_identity) != (target, identity, python):
             raise activation.RuntimeActivationIdentityUnverified()
-        chat_rollout.request_roll(binding, pid, identity)
-        _verify_services(endpoints, identity)
-        return {"status": "aligned", "runtime_identity": identity, "restarted_services": [],
-                "readiness_verified": True}
+
+    def finish_alignment() -> None:
+        if rolling:
+            # Verify the other service before committing new Chat work. A
+            # refused roll restores only the launchers changed in this handoff.
+            others = {path: port for path, port in endpoints.items() if path not in chat}
+            if others:
+                _verify_services(others, identity)
+            check_listener()
+            chat_rollout.request_roll(rolling[0], rolling[1], identity)
+            _verify_services({chat[0]: endpoints[chat[0]]}, identity)
+        else:
+            _verify_services(endpoints, identity)
+
     if not updates:
-        _verify_services(endpoints, identity)
-        if observer_root is not None:
-            _verify_observer(observer, native.NativeAccounts(observer_root), time.time() - 480, expected_observer)
+        finish_alignment()
+        if not rolling:
+            verify_retained_observer()
         return {"status": "aligned", "runtime_identity": identity, "restarted_services": [],
             "readiness_verified": bool(endpoints)}
 
     stopped, written, restarted = [], [], []
     domain = f"gui/{os.getuid()}"
-    with _alignment_guard(chat, observer_root) as owner:
+    check_listener()
+    with _alignment_guard([] if rolling else chat, None if rolling else observer_root) as owner:
         # Fence all participating services before the first signal or write.
         for plist in updates:
             if (plist.read_bytes() != originals[plist]
                     or activation._managed_service_state(plist) != (True, pids[plist])):
                 raise ValueError("service_runtime_route_unverified")
         observer_handed_off_from_chat = False
-        if observer_root is not None:
+        if observer_root is not None and not rolling:
             loaded, pid = activation._managed_service_state(observer)
             chat_pid = pids.get(chat[0]) if chat[0] in updates else None
             allowed_lock_pids = {pid} | ({chat_pid} if chat_pid else set())
@@ -764,10 +809,11 @@ def _align_managed_runtime(
                 restarted.append(plist)
                 if plist == observer:
                     _verify_observer(plist, owner, observer_after, expected_observer)
-            _verify_services(endpoints, identity)
-            if observer_root is not None:
+            finish_alignment()
+            if observer_root is not None and not rolling:
                 _verify_observer(observer, owner, observer_after, expected_observer)
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError,
+                activation.RuntimeActivationDeferred, activation.RuntimeActivationIdentityUnverified) as failure:
             # Restore the manager's original source as well as its file. Keep
             # rollback failure explicit; never declare HTTP readiness here.
             try:
@@ -789,6 +835,8 @@ def _align_managed_runtime(
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 raise RuntimeError("service_runtime_rollback_failed") from exc
             journal.unlink()
+            if isinstance(failure, (activation.RuntimeActivationDeferred, activation.RuntimeActivationIdentityUnverified)):
+                raise
             raise RuntimeError("service_runtime_alignment_failed")
         journal.unlink()
     return {"status": "aligned", "runtime_identity": identity, "readiness_verified": True,
