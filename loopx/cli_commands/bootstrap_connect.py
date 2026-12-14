@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+import json
 from pathlib import Path
 
 from ..bootstrap import (
@@ -12,13 +13,16 @@ from ..bootstrap import (
     render_bootstrap_markdown,
 )
 from ..control_plane.runtime.effect_client_errors import node_probe_diagnostic_fields
+from ..paths import registry_project_root, validate_goal_id_path_segment
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
     None,
 ]
 
 
-def register_bootstrap_connect_command(subparsers: argparse._SubParsersAction) -> None:
+def register_bootstrap_connect_command(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
     bootstrap_parser = subparsers.add_parser(
         "bootstrap",
         aliases=["connect"],
@@ -141,6 +145,49 @@ def register_bootstrap_connect_command(subparsers: argparse._SubParsersAction) -
     )
 
 
+def _expand_non_blank_path(raw_value: object, *, option_name: str) -> Path:
+    text = str(raw_value)
+    if not text.strip():
+        raise ValueError(f"{option_name} must be a non-empty path")
+    try:
+        return Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"invalid {option_name} path: {exc}") from exc
+
+
+def _require_non_blank_text(raw_value: object, *, option_name: str) -> str:
+    text = str(raw_value)
+    if not text.strip():
+        raise ValueError(f"{option_name} must be non-empty")
+    return text
+
+
+def _require_directory_candidate(path: Path, *, label: str) -> Path:
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"{label} is a broken symlink: {path}")
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"{label} must be a directory path, not a file: {path}")
+    for ancestor in path.parents:
+        if ancestor.is_symlink() and not ancestor.is_dir():
+            raise ValueError(f"{label} has an invalid symlink ancestor: {ancestor}")
+        if ancestor.exists() and not ancestor.is_dir():
+            raise ValueError(f"{label} has a non-directory ancestor: {ancestor}")
+    return path
+
+
+def _require_file_candidate(path: Path, *, label: str) -> Path:
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"{label} is a broken symlink: {path}")
+    if path.is_dir():
+        raise ValueError(f"{label} must be a file path, not a directory: {path}")
+    for ancestor in path.parents:
+        if ancestor.is_symlink() and not ancestor.is_dir():
+            raise ValueError(f"{label} has an invalid symlink ancestor: {ancestor}")
+        if ancestor.exists() and not ancestor.is_dir():
+            raise ValueError(f"{label} has a non-directory ancestor: {ancestor}")
+    return path
+
+
 def handle_bootstrap_connect_command(
     args: argparse.Namespace,
     *,
@@ -150,27 +197,144 @@ def handle_bootstrap_connect_command(
     if args.command not in {"bootstrap", "connect"}:
         return None
     try:
-        runtime_root = Path(args.runtime_root).expanduser() if args.runtime_root else None
-        state_file = Path(args.state_file).expanduser() if args.state_file else None
-        goal_doc = Path(args.goal_doc).expanduser() if args.goal_doc else None
-        if args.fork_goal and args.goal_id and args.fork_goal != args.goal_id:
+        project_path = _expand_non_blank_path(args.project, option_name="--project")
+        _require_directory_candidate(project_path, label="--project")
+        resolved_project = project_path.resolve()
+
+        raw_registry = getattr(args, "registry", None)
+        if raw_registry is not None:
+            effective_registry = _expand_non_blank_path(
+                raw_registry, option_name="--registry"
+            )
+        else:
+            effective_registry = registry_path
+        resolved_registry = (
+            effective_registry
+            if effective_registry.is_absolute()
+            else resolved_project / effective_registry
+        )
+        _require_file_candidate(
+            resolved_registry,
+            label="--registry" if raw_registry is not None else "registry path",
+        )
+
+        runtime_root: Path | None = None
+        if args.runtime_root is not None:
+            runtime_root = _expand_non_blank_path(
+                args.runtime_root, option_name="--runtime-root"
+            )
+            anchored_runtime = (
+                runtime_root
+                if runtime_root.is_absolute()
+                else registry_project_root(resolved_registry) / runtime_root
+            )
+            _require_directory_candidate(anchored_runtime, label="--runtime-root")
+        elif resolved_registry.is_file():
+            registry_data = json.loads(resolved_registry.read_text(encoding="utf-8"))
+            if not isinstance(registry_data, dict):
+                raise ValueError(
+                    f"registry must contain a JSON object: {resolved_registry}"
+                )
+            if (
+                "common_runtime_root" in registry_data
+                and registry_data["common_runtime_root"] is not None
+            ):
+                raw_common = registry_data["common_runtime_root"]
+                if not isinstance(raw_common, str) or not raw_common.strip():
+                    raise ValueError(
+                        "registry common_runtime_root must be a non-empty string path"
+                    )
+                expanded_common = _expand_non_blank_path(
+                    raw_common, option_name="common_runtime_root"
+                )
+                anchored_common = (
+                    expanded_common
+                    if expanded_common.is_absolute()
+                    else registry_project_root(resolved_registry) / expanded_common
+                )
+                _require_directory_candidate(
+                    anchored_common, label="common_runtime_root"
+                )
+
+        state_file: Path | None = None
+        if args.state_file is not None:
+            state_file = _expand_non_blank_path(
+                args.state_file, option_name="--state-file"
+            )
+            resolved_state = (
+                state_file if state_file.is_absolute() else resolved_project / state_file
+            )
+            _require_file_candidate(resolved_state, label="--state-file")
+
+        goal_doc: Path | None = None
+        if args.goal_doc is not None:
+            goal_doc = _expand_non_blank_path(
+                args.goal_doc, option_name="--goal-doc"
+            )
+            resolved_goal_doc = (
+                goal_doc if goal_doc.is_absolute() else resolved_project / goal_doc
+            )
+            _require_file_candidate(resolved_goal_doc, label="--goal-doc")
+
+        validated_goal_id = (
+            validate_goal_id_path_segment(str(args.goal_id))
+            if args.goal_id is not None
+            else None
+        )
+        validated_fork_goal = (
+            validate_goal_id_path_segment(str(args.fork_goal))
+            if args.fork_goal is not None
+            else None
+        )
+        if (
+            validated_fork_goal is not None
+            and validated_goal_id is not None
+            and validated_fork_goal != validated_goal_id
+        ):
             raise ValueError("--fork-goal cannot be combined with a different --goal-id")
-        goal_id = args.fork_goal or args.goal_id
+        goal_id = validated_fork_goal or validated_goal_id
+
+        parent_goal_id = (
+            validate_goal_id_path_segment(str(args.parent_goal_id))
+            if args.parent_goal_id is not None
+            else None
+        )
+        objective = _require_non_blank_text(args.objective, option_name="--objective")
+        display_name = (
+            _require_non_blank_text(args.display_name, option_name="--display-name")
+            if args.display_name is not None
+            else derive_goal_display_name(objective)
+        )
+        domain = _require_non_blank_text(args.domain, option_name="--domain")
+        adapter_kind = _require_non_blank_text(
+            args.adapter_kind, option_name="--adapter-kind"
+        )
+        adapter_status = _require_non_blank_text(
+            args.adapter_status, option_name="--adapter-status"
+        )
+        next_probe = (
+            _require_non_blank_text(args.next_probe, option_name="--next-probe")
+            if args.next_probe is not None
+            else None
+        )
+        if args.max_children < 0:
+            raise ValueError("--max-children must be non-negative")
+
         payload = bootstrap_project(
-            project=Path(args.project),
-            registry_path=registry_path,
+            project=project_path,
+            registry_path=effective_registry,
             runtime_root=runtime_root,
             goal_id=goal_id,
-            objective=args.objective,
-            display_name=args.display_name or derive_goal_display_name(args.objective),
-            domain=args.domain,
+            objective=objective,
+            display_name=display_name,
+            domain=domain,
             role=args.role,
-            parent_goal_id=args.parent_goal_id,
+            parent_goal_id=parent_goal_id,
             state_file=state_file,
             goal_doc=goal_doc,
-            adapter_kind=args.adapter_kind,
-            adapter_status=args.adapter_status,
-            next_probe=args.next_probe,
+            adapter_kind=adapter_kind,
+            adapter_status=adapter_status,
+            next_probe=next_probe,
             spawn_allowed=args.spawn_allowed,
             max_children=args.max_children,
             allowed_domains=args.allowed_domain,
@@ -190,11 +354,17 @@ def handle_bootstrap_connect_command(
             allow_global_route_replacement=bool(args.replace_state),
         )
     except Exception as exc:
+        error_code = getattr(exc, "code", None)
+        extra_payload = getattr(exc, "payload", {})
         payload = {
             "ok": False,
             "registry": str(registry_path),
             "error": str(exc),
-            **({"error_code": exc.code, **getattr(exc, "payload", {})} if isinstance(getattr(exc, "code", None), str) else {}),
+            **(
+                {"error_code": error_code, **(extra_payload if isinstance(extra_payload, dict) else {})}
+                if isinstance(error_code, str)
+                else {}
+            ),
             **node_probe_diagnostic_fields(exc),
         }
     print_payload(payload, args.format, render_bootstrap_markdown)
