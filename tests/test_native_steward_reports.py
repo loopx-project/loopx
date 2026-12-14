@@ -1745,7 +1745,7 @@ def test_periodic_report_uses_shipped_reporting_templates_and_respects_workspace
     from datetime import timezone
     from loopx.capabilities.periodic_report import cadence_runtime
     import loopx.capabilities.native_chat.steward_reports as report_host
-    from loopx.chat_manager import manager_reporting_text, session_reporting_text
+    from loopx.chat.manager import manager_reporting_text, session_reporting_text
 
     point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=2)
 

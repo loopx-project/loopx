@@ -741,7 +741,7 @@ class StewardReports(_StewardReportsBase):
             ) != authorization_scope_id
         ):
             raise ValueError("the original report authorization changed before collection")
-        from ...chat_manager import manager_reporting_text
+        from ...chat.manager import manager_reporting_text
 
         reporting = self._read_reporting_rules(Path(self.managed._workspace(session)) / "REPORTING.md", manager_reporting_text)
         frozen = prepare_private_report(
@@ -970,7 +970,7 @@ class ManagedSessionReports(_StewardReportsBase):
             }
             return {**source, "source_revision": _canonical_digest(source)}
 
-        from ...chat_manager import session_reporting_text
+        from ...chat.manager import session_reporting_text
 
         reporting = self._read_reporting_rules(Path(str(actor["workspace_path"])) / "REPORTING.md", session_reporting_text)
         with exclusive_file_lock(cadence_journal_path(root, actor_goal_id), operation="freeze_session_report_source"):

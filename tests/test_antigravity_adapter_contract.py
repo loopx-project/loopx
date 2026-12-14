@@ -61,7 +61,7 @@ _CALLER_ERROR_CAPS: dict[str, int] = {
     "loopx/chat/coordination.py": 1,
     "loopx/chat/endpoint_catalog.py": 0,
     "loopx/chat/session_open.py": 27,
-    "loopx/chat_manager.py": 4,
+    "loopx/chat/manager.py": 4,
     "loopx/chat_runtime.py": 27,
 }
 

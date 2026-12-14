@@ -222,7 +222,7 @@ def main() -> None:
         ChatRequestHandler,
     )
     from loopx.chat.endpoints import AgentEndpointRegistry
-    from loopx.chat_manager import manager_executor_endpoint_default
+    from loopx.chat.manager import manager_executor_endpoint_default
 
     try:
         ChatHTTPServer(("127.0.0.1", 70_000), ChatRequestHandler)

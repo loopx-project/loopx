@@ -297,7 +297,7 @@ def test_steward_local_session_tools_and_instructions_follow_core_session_scope(
         start_runtime_adapter,
     )
     from loopx.capabilities.native_chat.model_settings import native_adapter_configuration
-    from loopx.chat_manager import (
+    from loopx.chat.manager import (
         MANAGER_AGENT_GOAL_ID,
         MANAGER_CHANNEL_ID,
         is_private_global_manager_scope,

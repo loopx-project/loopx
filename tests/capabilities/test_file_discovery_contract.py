@@ -466,7 +466,7 @@ def test_paired_origin_main_behavioral_parity(tmp_path: Path) -> None:
 def test_real_discovery_preserves_malformed_start_ambiguity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import threading
     from loopx.capabilities.native_chat import external_conversations as ext_mod
-    from loopx.chat_manager import MANAGER_CONTEXT_VERSION
+    from loopx.chat.manager import MANAGER_CONTEXT_VERSION
     from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION
     from loopx.extensions.lark.private_conversations import LarkPrivateConversations
 

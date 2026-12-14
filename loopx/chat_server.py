@@ -54,7 +54,7 @@ from .chat_runtime import (
     ChatTurnAcceptanceUnavailableError,
     ChatSessionConfigurationRejectedError,
 )
-from .chat_manager import (
+from .chat.manager import (
     MANAGER_AGENT_GOAL_ID, is_manager_channel,
     is_private_global_manager_scope, manager_agent_objective,
     manager_capabilities_projection, manager_workspace,

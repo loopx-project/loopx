@@ -23,7 +23,7 @@
 
 ## 1. 决策摘要
 
-1. **在既有管家之上扩边界，不另起炉灶。** 完整保留并复用主干已交付的 App/Workbench 与飞书管家（`chat_manager.py`、`conversation_binding.ts`、`StewardPage.tsx`）、Core 上下文热缓存（`turn_context_cache.py`）、独立后台监控会话（`steward.background.<binding_id>`）、`context_handoff`、`completion_validation` 与 `return_delivery`；补齐面向非 Goal 本机会话的统一桥接。
+1. **在既有管家之上扩边界，不另起炉灶。** 完整保留并复用主干已交付的 App/Workbench 与飞书管家（`chat/manager.py`、`conversation_binding.ts`、`StewardPage.tsx`）、Core 上下文热缓存（`turn_context_cache.py`）、独立后台监控会话（`steward.background.<binding_id>`）、`context_handoff`、`completion_validation` 与 `return_delivery`；补齐面向非 Goal 本机会话的统一桥接。
 2. **一份只读“在办账本”与中英文子串快速找会话。** 管家每轮可读一份统一投影：合成 Core Goal/Todo（直接复用 `turn_context_cache.py`）、Workbench 会话线程（`threads.ts`）以及本机扫描到的自开 CLI/IDE/App 会话（`local-sessions.ts`），并用 SQLite FTS 配合可随时删掉重建的中英文 2/3-gram 文件排除索引（`.search/`）实现毫秒级找会话。
 3. **统一委派（`context_handoff` + `session_handoff`）、多层静音汇报纪律与不阻塞管家车道。** Goal 工作继续走 `context_handoff`（L2 Goal 协调者仅在 `Reached`、`Needs decision` 或 `Stuck > 24h` 时上浮汇报；已获授权仓库内的 L3 编码 `Task Leader` 可在本任务授权内派生并验收 `≤ 8` 个有界子 worker）。非 Goal 工作通过 `session_handoff` 委派（复用 `threads.ts` + `coordination.ts` 信箱、非 worktree 同目录 FIFO 写互斥锁、调用方凭证 socket 鉴权，以及督办提示词动态注入）。前台接待通过飞书显式话题子车道（`lane_key = root_id`）、效果入口封锁式软抢占，以及带首轮锚点重置和裁剪工具集的 `steward.background.<binding_id>` 保持快速响应（目标 `≤ 30 秒`）。
 4. **确定性会话巡检、仅答普通问题的硬红线、原文子串校验分拣与 `concern` 闭环。** Workbench 的零模型 30 秒 + 事件驱动循环优先用确定性规则处理断连、切号与结构化结项；仅对停在自由文本末尾提问的会话运行一次轻量分拣并**代码级强制校验提取出的问题为 Agent 原文精确子串**（失败则 fail-open 附原文末尾片段）；代码级硬禁止 `steward.background` 自动批准任何 `permission`、`plan`、`screen`、`secret_run` 或外发确认框（自动放行率 `0/N`）；对话式叮嘱通过持久化 `concern -> concern_report` 回执闭环；声称完成前逐项核验完成证据，并将人工拍板在固定 15 秒窗口内合并推送。
@@ -89,7 +89,7 @@ LoopX 在主干 `49881d5a3` 上已经支持飞书与 App/Workbench 双入口管�
 
 | 已有能力 | 权威 owner / 代码位置 | `49881d5a3` 主干已交付行为 |
 | --- | --- | --- |
-| App 与飞书双入口管家对话 | `loopx/chat_manager.py`、`native_chat/external_conversations.py`、`collaboration/conversation_binding.ts`、Workbench `StewardPage.tsx` + `StewardOverview.tsx` | 已验证 owner 私聊管家同时支持 App/Workbench 与飞书；支持 `trusted_owner` / `restricted` profile（`manager-runtime-profile-v0.zh-CN.md`）及 Codex/Antigravity 弹性故障切换 |
+| App 与飞书双入口管家对话 | `loopx/chat/manager.py`、`native_chat/external_conversations.py`、`collaboration/conversation_binding.ts`、Workbench `StewardPage.tsx` + `StewardOverview.tsx` | 已验证 owner 私聊管家同时支持 App/Workbench 与飞书；支持 `trusted_owner` / `restricted` profile（`manager-runtime-profile-v0.zh-CN.md`）及 Codex/Antigravity 弹性故障切换 |
 | 全局读取、快车道分拣与修订号校验热缓存 | `manager_context/inspection.py`、`manager_context/turn_context_cache.py`（`LOOPX_MANAGER_CONTEXT_CACHE`、`is_manager_turn_context_cache_enabled`）、`native_chat/steward_triage.py` | `loopx_manager_read`、零模型 `/triage`、`/inbox`、`/gates`、`/todos`，以及 `#9320` 已交付的 30 秒上限、按底层权威存储/Goal 投影/状态摘要/SSH 证据守卫严格校验的 `manager_turn_context` 热快照缓存 |
 | 跨 Goal 委派与原路回传 | `manager_context/execution.py`、`roundtrip.py`、`tracking.py`、`templates/FOLLOWTHROUGH.md` | `context_handoff`（单轮最多 32 个 `goal_id/agent_id/brief` 目标，携带 `collaboration_brief_v0`）、团队计划预览确认卡与 `original_conversation` 自动回传 |
 | 独立后台 Goal 定时巡检与周期汇报 | `native_chat/steward_monitor.py`（`STEWARD_BACKGROUND_SESSION_PREFIX = "steward.background."`、`ensure_steward_background_session`、`pump_steward_monitors`）、`steward_turn.py`、`steward_reports.py` | `continuous_monitor` Todo 由宿主廉价唤醒泵检查（空闲轮询零模型调用），并经 `#9320` 路由到独立的 `steward.background.<binding_id>` 后台会话执行，Goal 监控轮不再与前台交互轮争抢同一会话锁 |
@@ -389,7 +389,7 @@ LoopX Goal 外部巡检继续由 Core `continuous_monitor` 负责。对 `supervi
 
 | 证据编号 | 主张 | 基线 / 环境 | 产物或命令 | 结果 | 隐私 / 有效性边界 |
 | --- | --- | --- | --- | --- | --- |
-| E1 | 主干管家、`#9320` `steward.background` 与 `turn_context_cache.py`、快车道分拣、Workbench 本机会话扫描与统一看板归属核对 | `49881d5a3` 源码审计 | `loopx/chat_manager.py`、`loopx/capabilities/native_chat/steward_monitor.py`、`loopx/capabilities/manager_context/turn_context_cache.py`、`apps/workbench/packages/daemon/src/local-sessions.ts` | pass | 仅限源码事实核对，不证明新运行时行为 |
+| E1 | 主干管家、`#9320` `steward.background` 与 `turn_context_cache.py`、快车道分拣、Workbench 本机会话扫描与统一看板归属核对 | `49881d5a3` 源码审计 | `loopx/chat/manager.py`、`loopx/capabilities/native_chat/steward_monitor.py`、`loopx/capabilities/manager_context/turn_context_cache.py`、`apps/workbench/packages/daemon/src/local-sessions.ts` | pass | 仅限源码事实核对，不证明新运行时行为 |
 | E2 | RFC 头部、状态索引、中英文成对镜像与公开边界合入前门禁检查 | 基于 `49881d5a3` 变基后的 `codex/steward-unified-entry-rfc` | `uv run --extra test python scripts/generate_rfc_status_index.py --check` 与 `uv run --extra test loopx canary premerge --from-git-diff --git-diff-base origin/main` | pass | 仅限文档与静态治理门禁验证 |
 
 ## 附录 D：被拒或已替代方案

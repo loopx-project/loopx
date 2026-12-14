@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from loopx.chat_manager import manager_skill_text
+from loopx.chat.manager import manager_skill_text
 
 
 def test_manager_guidance_orders_one_team_preview_before_any_effect() -> None:

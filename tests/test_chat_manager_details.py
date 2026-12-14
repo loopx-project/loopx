@@ -1,7 +1,7 @@
 import pytest
 
 import loopx.chat.manager_details as details
-from loopx.chat_manager import manager_workspace
+from loopx.chat.manager import manager_workspace
 
 
 def test_current_owner_decision_keeps_task_meaning_and_relation(monkeypatch, tmp_path):

@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from ...chat_manager import is_manager_channel
+from ...chat.manager import is_manager_channel
 from ...control_plane.todos.contract import TODO_ACTION_KIND_ADVANCEMENT_VALUES
 from ...control_plane.work_items.governed_transition_proposal import (
     STEWARD_TEAM_PLAN_PREVIEW_KIND,

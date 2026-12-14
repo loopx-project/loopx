@@ -22,7 +22,7 @@ from loopx.capabilities.machine_configuration.builtins import (  # noqa: E402
 from loopx.capabilities.machine_configuration.store import (  # noqa: E402
     configure_machine_configuration,
 )
-from loopx.chat_manager import (  # noqa: E402
+from loopx.chat.manager import (  # noqa: E402
     MANAGER_ENDPOINT_MANAGED,
     MANAGER_ENDPOINT_DEFAULT_REASON_STEWARD_CHANNEL_DEFAULT,
     MANAGER_ENDPOINT_ENV_VAR,

@@ -465,7 +465,7 @@ journal 与配额语义；B 作为上游接口出现时的低成本替代；只�
 行为。需要命名空间未列出适配器的运维方
 仍然可以使用 `LOOPX_MANAGER_ENDPOINT`。
 
-优先级只在通道所有者（`loopx/chat_manager.py`）声明一次：machine configuration、
+优先级只在通道所有者（`loopx/chat/manager.py`）声明一次：machine configuration、
 服务环境变量、出货默认值。机器层才是产品界面拥有的那一层，因此
 `loopx machine-config describe` 发布模板，前端通过既有的 revision 锁定事务编辑同一份
 文档；通道回读新增 `executor_endpoint_source: machine_configuration` 以及该文档的

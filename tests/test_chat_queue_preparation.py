@@ -691,10 +691,10 @@ def test_http_stop_retains_fence_until_late_worker_acknowledges(tmp_path, monkey
 
 
 def test_removed_manager_release_fails_before_starting_provider(tmp_path, monkeypatch):
-    import loopx.chat_manager as manager
+    import loopx.chat.manager as manager
 
     store, sid, runtime = session_runtime(tmp_path, channel="manager")
-    monkeypatch.setattr(manager, "__file__", str(tmp_path / "removed-release" / "chat_manager.py"))
+    monkeypatch.setattr(manager, "__file__", str(tmp_path / "removed-release" / "chat" / "manager.py"))
     starts = []
     monkeypatch.setattr(runtime, "_start_adapter", lambda **kw: starts.append(kw))
     turn, _ = runtime.enqueue_turn(

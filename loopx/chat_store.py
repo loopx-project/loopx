@@ -626,7 +626,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 if type(version) is not int or version < 1:
                     raise ValueError("coordination context version must be a positive integer")
             if "goal_id" in changes:
-                from .chat_manager import MANAGER_AGENT_GOAL_ID
+                from .chat.manager import MANAGER_AGENT_GOAL_ID
                 if _session_channel(payload) != "manager" or changes["goal_id"] != MANAGER_AGENT_GOAL_ID:
                     raise ValueError("only the owner manager may migrate to global identity")
             if "upstream_thread_id" in changes:

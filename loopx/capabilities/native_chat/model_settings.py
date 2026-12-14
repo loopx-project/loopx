@@ -20,7 +20,7 @@ def native_adapter_configuration(controller: ChatRuntimeController, *, agent_id:
         executor_model: Mapping[str, Any] | None, agent_config: Mapping[str, str] | None,
         execution_mode: bool) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
     """Share native-provider selection; the existing manager owner decides policy."""
-    from ...chat_manager import (
+    from ...chat.manager import (
         MANAGER_AGENT_GOAL_ID,
         is_private_global_manager_scope,
         manager_agent_objective,
@@ -52,7 +52,7 @@ def session_model_settings_supported(session: dict[str, Any]) -> bool:
     Imports are local because the Session store also uses these normalizers.
     """
     from ...chat.coordination import PROJECT_CONTEXT_VERSION
-    from ...chat_manager import is_manager_channel
+    from ...chat.manager import is_manager_channel
     from ...chat_store import CHAT_SESSION_MODE_MANAGED
 
     return bool(

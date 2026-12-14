@@ -123,7 +123,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                                metadata_capacity: dict[str, Any] | None = None,
                                failure_notice_receipt_unknown: bool = False,
                                discovery_reads: _RecoveryDiscoveryReads | None = None) -> dict[str, Any]:
-        from ...chat_manager import MANAGER_CONTEXT_VERSION
+        from ...chat.manager import MANAGER_CONTEXT_VERSION
 
         if discovery_reads is not None and not discovery_only:
             raise ValueError("discovery observations cannot authorize recovery")
@@ -212,7 +212,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             # Native history cannot see a newer request that is still in the FIFO.
             # Read the Core receipt when the source journal has not settled yet.
             later_equivalent = later_equivalent_source_input(row, read_source_controls, store.turn_for_client)
-        from ...chat_manager import steward_machine_defaults
+        from ...chat.manager import steward_machine_defaults
         recovery_row = {key: value for key, value in row.items() if key != "attachments"}
         review_preparation = None
         if reservation.get("legacy_result_review"):
@@ -342,7 +342,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         return rows
 
     def _codex_quota_route_capacity(self, session: dict[str, Any]) -> dict[str, Any] | None:
-        from ...chat_manager import manager_session_quota_route
+        from ...chat.manager import manager_session_quota_route
         route = manager_session_quota_route(self.controller, session)
         return route if route and route["allocation"]["executor_endpoint"] == "codex" else None
 
@@ -508,7 +508,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         failed Turn or fabricates successful execution.
         """
         from .codex_adapter import CodexAppServerAdapter, completed_result_review_readback
-        from ...chat_manager import MANAGER_CONTEXT_VERSION
+        from ...chat.manager import MANAGER_CONTEXT_VERSION
 
         path = self.root / f"{request_ref}.json"
         with exclusive_file_lock(path, operation="admit_external_chat_request"):
@@ -739,13 +739,13 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 model = session.get("requested_agent_model_id") or session.get("agent_model_id")
                 route = None
                 if session.get("steward_context") is not None:
-                    from ...chat_manager import manager_session_quota_route
+                    from ...chat.manager import manager_session_quota_route
                     route = manager_session_quota_route(self.controller, session)
                     if route:
                         endpoint = route["allocation"]["executor_endpoint"]
                         model = route["allocation"]["model"]
                 if endpoint == "antigravity":
-                    from ...chat_manager import MANAGER_AGENT_GOAL_ID, manager_session_model_allocation
+                    from ...chat.manager import MANAGER_AGENT_GOAL_ID, manager_session_model_allocation
                     from ..steward_executor import allocation as alloc
                     from .antigravity_adapter import (
                         discover_antigravity_language_server,
@@ -942,7 +942,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         The provider retains history provenance; Core retains the answer-only
         reservation before the same canonical queue can dispatch it.
         """
-        from ...chat_manager import MANAGER_CONTEXT_VERSION
+        from ...chat.manager import MANAGER_CONTEXT_VERSION
 
         if (not all(_REQUEST_JOURNAL_STEM.fullmatch(v) for v in (request_ref, binding_id, str(source.get("source_ref"))))
                 or not callable(source_preflight)):

@@ -503,7 +503,7 @@ def test_native_context_route_survives_startup_failure_and_store_reopen(
 ):  # noqa: F811
     import json
     from loopx.chat_store import ChatSessionStore
-    from loopx.chat_manager import MANAGER_CONTEXT_VERSION
+    from loopx.chat.manager import MANAGER_CONTEXT_VERSION
     from test_chat_manager_model_adoption import Adapter
 
     root, store, runtime, session, starts = conversation

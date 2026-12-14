@@ -990,7 +990,7 @@ def test_listener_snapshot_coalesces_concurrent_watchers_and_invalidates_on_refr
 
 
 def test_context_recovery_discovery_caches_turn_event_summary_without_event_lock_churn(tmp_path, monkeypatch):
-    from loopx.chat_manager import MANAGER_CONTEXT_VERSION
+    from loopx.chat.manager import MANAGER_CONTEXT_VERSION
     from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
 
     store = ChatSessionStore(tmp_path)

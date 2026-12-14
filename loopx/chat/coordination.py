@@ -393,7 +393,7 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
                          ) -> tuple[ChatRuntimeAdapter, dict[str, Any]]:
     """Prepare the same evidence/handoff path for each supported conversation."""
     from ..chat_runtime import CodexAppServerAdapter, CodexChatAgentError
-    from ..chat_manager import (MANAGER_AGENT_GOAL_ID, MANAGER_AGENT_OBJECTIVE,
+    from .manager import (MANAGER_AGENT_GOAL_ID, MANAGER_AGENT_OBJECTIVE,
                                manager_workspace)
     from ..capabilities.manager_runtime import manager_runtime_session_fields
 

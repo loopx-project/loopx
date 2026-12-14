@@ -1059,7 +1059,7 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
 ) -> None:
     import contextlib
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_manager import steward_machine_defaults
+    from loopx.chat.manager import steward_machine_defaults
     from loopx.configure_goal import configure_goal
     from test_chat_manager_model_adoption import configure
     import loopx.capabilities.native_chat.steward_monitor as monitor_mod

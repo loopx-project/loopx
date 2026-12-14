@@ -116,7 +116,7 @@ def synthesize_goal_notice(
     *, registry_path: Path, runtime_root: Path, goal_id: str,
     audience: str, facts: dict[str, Any], scope_valid: Callable[[], bool],
 ) -> str:
-    from ...chat_manager import MANAGER_AGENT_OBJECTIVE, open_manager_session
+    from ...chat.manager import MANAGER_AGENT_OBJECTIVE, open_manager_session
     from ...chat_runtime import ChatRuntimeController
     from ...chat_store import ChatSessionStore
 

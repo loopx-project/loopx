@@ -18,6 +18,7 @@ from loopx.chat.goal_configuration_api import GoalConfigurationRequestMixin
 from loopx.chat.ingress import ChatIngressStore
 from loopx.chat.lark_api import LarkChatRequestMixin
 from loopx.chat.machine_configuration_api import MachineConfigurationRequestMixin
+from loopx.chat.manager import open_manager_session
 from loopx.chat.monitor_actions import ChatMonitorActionMixin
 from loopx.chat.operator_provider_api import OperatorProviderRequestMixin
 from loopx.chat.providers import ClaudeCodeAdapter
@@ -51,6 +52,7 @@ def test_chat_internal_helpers_load_below_the_public_chat_namespace() -> None:
         MachineConfigurationRequestMixin.__module__
         == "loopx.chat.machine_configuration_api"
     )
+    assert open_manager_session.__module__ == "loopx.chat.manager"
     assert ChatMonitorActionMixin.__module__ == "loopx.chat.monitor_actions"
     assert OperatorProviderRequestMixin.__module__ == "loopx.chat.operator_provider_api"
     assert ClaudeCodeAdapter.__module__ == "loopx.chat.providers"
@@ -79,6 +81,7 @@ def test_chat_internal_helpers_have_no_top_level_compatibility_shims() -> None:
         "loopx.chat_automation_cadence_api",
         "loopx.chat_goal_configuration_api",
         "loopx.chat_machine_configuration_api",
+        "loopx.chat_manager",
         "loopx.chat_monitor_actions",
         "loopx.chat_session_open",
         "loopx.chat_ssh_source_api",

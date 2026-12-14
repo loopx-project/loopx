@@ -30,7 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from loopx.chat import CHAT_REVIEW_CLOSE_TAG, CHAT_REVIEW_OPEN_TAG  # noqa: E402
-from loopx.chat_manager import (  # noqa: E402
+from loopx.chat.manager import (  # noqa: E402
     MANAGER_AGENT_GOAL_ID,
     MANAGER_AGENT_OBJECTIVE,
     MANAGER_ENDPOINT_ENV_VAR,

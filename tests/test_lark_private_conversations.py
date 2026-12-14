@@ -223,8 +223,8 @@ def test_original_worker_continues_proven_unstarted_argon_quota_on_codex(tmp_pat
     from pathlib import Path
     from test_native_steward_private import steward
     from test_chat_manager_model_adoption import configure
-    from loopx.chat_manager import manager_executor_allocation
-    import loopx.chat_manager as manager_module
+    from loopx.chat.manager import manager_executor_allocation
+    import loopx.chat.manager as manager_module
     import loopx.chat_runtime as runtime_module
     from loopx.capabilities.native_chat import external_conversations, antigravity_adapter
 
@@ -1190,7 +1190,7 @@ def test_original_steward_quota_recovery_uses_its_api_pool_not_subscription(tmp_
     from test_chat_manager_model_adoption import configure
     from loopx.capabilities.native_chat import codex_auth, external_conversations
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
-    from loopx import chat_manager
+    from loopx.chat import manager as chat_manager
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packages/loopx-codex-provider-routing/src"))
     from loopx_codex_provider_routing.native import NativeAccounts

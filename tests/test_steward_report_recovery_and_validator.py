@@ -414,7 +414,7 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, pump_steward_monitors
     from loopx.chat_agent import CodexChatAgentError
-    from loopx.chat_manager import steward_machine_defaults
+    from loopx.chat.manager import steward_machine_defaults
 
     sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch, "sqlite")
     store, runtime, _, transport, binding, capture, _ = steward
@@ -627,7 +627,7 @@ def _antigravity_steward_harness(steward, tmp_path, monkeypatch, *, provider="sq
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.steward_monitor import pump_steward_monitors
-    from loopx.chat_manager import steward_machine_defaults
+    from loopx.chat.manager import steward_machine_defaults
 
     point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=3)
     clock = {"now": point}

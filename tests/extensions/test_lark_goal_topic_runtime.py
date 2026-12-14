@@ -3516,7 +3516,7 @@ def test_native_mention_reaches_the_running_topic_before_its_ordinary_reply(
     import stat
     import time
 
-    from loopx.chat_manager import manager_channel
+    from loopx.chat.manager import manager_channel
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
     from loopx.extensions.lark.event_inbox import ingest_lark_event_inbox

@@ -226,7 +226,7 @@ def test_existing_scanner_automatically_continues_legacy_failure_and_returns_ori
     steward, monkeypatch, fault, message_type,
 ):
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
-    from loopx.chat_manager import MANAGER_CONTEXT_VERSION
+    from loopx.chat.manager import MANAGER_CONTEXT_VERSION
 
     store, runtime, provider, transport, binding, capture, _ = steward
     fake = Path(runtime.codex_bin)
@@ -361,7 +361,7 @@ def test_existing_scanner_automatically_continues_legacy_failure_and_returns_ori
 @pytest.mark.parametrize("fault", [None, "native-effect", "policy", "failure-again"])
 def test_current_context_host_failure_gets_one_proven_continuation(steward, monkeypatch, fault):
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
-    from loopx.chat_manager import MANAGER_CONTEXT_VERSION
+    from loopx.chat.manager import MANAGER_CONTEXT_VERSION
 
     store, runtime, provider, transport, binding, capture, _ = steward
     fake = Path(runtime.codex_bin)

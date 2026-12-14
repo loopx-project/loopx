@@ -307,7 +307,7 @@ def test_managed_manager_workspace_deduplicates_instructions_and_primes_subseque
         TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION,
         _turn_prompt,
     )
-    from loopx.chat_manager import (
+    from loopx.chat.manager import (
         MANAGER_AGENT_GOAL_ID,
         has_managed_manager_workspace,
         manager_agent_objective,

@@ -1458,7 +1458,7 @@ def test_manager_connection_opens_audience_session_only_on_execute(
 ) -> None:
     import loopx.chat.lark_api as api
     import loopx.capabilities.manager_context as manager_context
-    from loopx.chat_manager import manager_channel
+    from loopx.chat.manager import manager_channel
 
     registry_path = tmp_path / "registry.json"
     registry_path.write_text(json.dumps({"goals": [{"id": "goal-alpha", "repo": str(tmp_path)}]}))
@@ -1561,7 +1561,7 @@ def test_manager_scope_reads_policy_from_coordination_root_when_chat_root_overri
         configure_machine_configuration,
     )
     from loopx.capabilities.manager_context import configure_evidence_scope
-    from loopx.chat_manager import (
+    from loopx.chat.manager import (
         manager_channel,
         manager_connection_executor_endpoint,
     )

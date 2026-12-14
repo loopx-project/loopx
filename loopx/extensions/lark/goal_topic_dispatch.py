@@ -11,7 +11,7 @@ from pathlib import Path
 import threading
 from typing import NamedTuple
 
-from ...chat_manager import manager_channel
+from ...chat.manager import manager_channel
 from .event_inbox import LarkTopicInboxIntake, LarkTopicInput
 from .goal_channel_contracts import bindings_for_goal
 from .goal_channel_targets import goal_channel_target_for_name

@@ -17,7 +17,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from ...chat_manager import MANAGER_AGENT_OBJECTIVE
+from ...chat.manager import MANAGER_AGENT_OBJECTIVE
 from ...file_lock import try_exclusive_file_lock
 from ..background_runtime import HostedWorker
 from .cli_resolution import LarkCliUnavailableError

@@ -814,7 +814,7 @@ def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, mon
         def now(cls, tz=None):
             return super().now(tz) + timedelta(seconds=600)
     monkeypatch.setattr(external_conversations, "datetime", Ahead)
-    import loopx.chat_manager as manager_module
+    import loopx.chat.manager as manager_module
     import loopx.chat_runtime as runtime_module
     if not cold_before_review:
         configure(runtime.coordination_runtime_root, model=None, effort=None, endpoint="antigravity", policy="flexible")
@@ -1020,7 +1020,7 @@ def test_exhausted_quota_gets_one_restricted_original_answer(steward, monkeypatc
             transport.reconcile_request(path)
     exhausted = transport.core.read_request(ref)
     notice = deepcopy(json.loads(path.read_text())["deliveries"])
-    import loopx.chat_manager as manager_module
+    import loopx.chat.manager as manager_module
     import loopx.chat_runtime as runtime_module
     from test_chat_manager_model_adoption import configure
     configure(runtime.coordination_runtime_root, model=None, effort=None, endpoint="antigravity", policy="flexible")
@@ -1277,10 +1277,10 @@ def test_interrupted_native_inventory_tolerates_modern_metadata_keys_without_wea
     "lost-ack", "new-question-during-answer", "restricted-review", "primary-quota-unreadable", "native-tail",
     "authenticated-host", "file-read", "file-running", "cleared-answer"])
 def test_original_worker_answers_interrupted_steward_question_once(tmp_path, language_server, monkeypatch, fault):  # noqa: F811
-    import loopx.chat_manager as manager_module
+    import loopx.chat.manager as manager_module
     import loopx.chat_runtime as runtime_module
     from test_chat_manager_model_adoption import configure
-    from loopx.chat_manager import manager_executor_allocation
+    from loopx.chat.manager import manager_executor_allocation
 
     monkeypatch.setenv("LOOPX_MANAGER_MODEL", "gemini-4-argon-high")
     monkeypatch.setenv("LOOPX_MANAGER_REASONING_EFFORT", "high")

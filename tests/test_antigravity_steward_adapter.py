@@ -26,7 +26,7 @@ from loopx.capabilities.steward_executor import (
     steward_executor_endpoints,
 )
 from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX
-from loopx.chat_manager import (
+from loopx.chat.manager import (
     MANAGER_MODEL_SOURCE_MACHINE_CONFIGURATION,
     MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
     manager_channel_binding,
@@ -329,7 +329,7 @@ def test_manager_context_migration_keeps_all_stored_visible_history(
 ):
     profile = "trusted_owner"
     from loopx.chat import manager_context as chat_manager_context
-    from loopx.chat_manager import MANAGER_AGENT_GOAL_ID, MANAGER_CONTEXT_VERSION
+    from loopx.chat.manager import MANAGER_AGENT_GOAL_ID, MANAGER_CONTEXT_VERSION
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
     from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry

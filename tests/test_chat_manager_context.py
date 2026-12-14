@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import loopx.chat.manager_context as context
-from loopx.chat_manager import (
+from loopx.chat.manager import (
     MANAGER_AGENT_GOAL_ID,
     MANAGER_AGENT_OBJECTIVE,
     MANAGER_CONTEXT_VERSION,
@@ -459,7 +459,7 @@ def test_manager_prompt_uses_the_window_source_health_rows_as_guidance():
 
 
 def test_manager_reporting_guidance_scopes_diagnostics_to_the_requested_answer():
-    from loopx.chat_manager import manager_agent_objective
+    from loopx.chat.manager import manager_agent_objective
 
     for profile in ("restricted", "trusted_owner"):
         objective = manager_agent_objective(profile)

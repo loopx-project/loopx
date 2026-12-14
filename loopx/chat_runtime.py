@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping, NoReturn, Protocol
 
-from .chat_manager import (
+from .chat.manager import (
     MANAGER_AGENT_GOAL_ID,
     is_manager_channel, manager_model_config, manager_skill_text,
     operator_credential_pair as operator_credential_pair,

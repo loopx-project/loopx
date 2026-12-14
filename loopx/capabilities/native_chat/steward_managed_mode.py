@@ -492,7 +492,7 @@ def prepare_managed_session_route(controller: Any, *, goal_id: str | None, execu
         channel_id: str, goal_instance_id: str | None, managed_agent_id: str | None,
         project_context: Any, steward_context: Any) -> dict[str, Any]:
     """Compose the existing Core route; unbound channels retain their old path."""
-    from ...chat_manager import is_manager_channel
+    from ...chat.manager import is_manager_channel
     route = {"goal_id": goal_id, "goal_instance_id": goal_instance_id, "channel_id": channel_id}
     if managed_agent_id is None:
         return route

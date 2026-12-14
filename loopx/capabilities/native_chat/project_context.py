@@ -203,7 +203,7 @@ class ChatProjectContexts:
         if session.get("steward_context") is not None:
             if session.get("goal_id") != "loopx-manager" or session.get("channel_id") != selected["channel_id"]:
                 raise ValueError("steward audience mismatch")
-            from ...chat_manager import MANAGER_AGENT_OBJECTIVE
+            from ...chat.manager import MANAGER_AGENT_OBJECTIVE
             return {"project": Path(selected["context"]["workspace_path"]), "objective": MANAGER_AGENT_OBJECTIVE,
                     "title": "Steward"}
         if session.get("goal_id") is not None or session.get("channel_id") != selected["channel_id"]:

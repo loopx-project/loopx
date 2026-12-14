@@ -18,7 +18,7 @@ from loopx.capabilities.machine_configuration.builtins import (
 )
 from loopx.capabilities.machine_configuration.store import configure_machine_configuration
 from loopx.chat_agent import CodexChatAgentError
-from loopx.chat_manager import (
+from loopx.chat.manager import (
     MANAGER_CONTEXT_VERSION,
     manager_channel_binding,
     manager_executor_allocation,
@@ -95,7 +95,7 @@ def test_api_primary_route_has_fresh_observation_without_reading_argon_quota(con
     import sys
     import time
     from types import ModuleType, SimpleNamespace
-    import loopx.chat_manager as manager
+    import loopx.chat.manager as manager
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
 
     root, _, runtime, _, _ = conversation
@@ -760,7 +760,7 @@ def test_codex_primary_flexible_quota_route_selects_carbon_and_restores_codex(co
     from datetime import datetime, timedelta, timezone
     from types import ModuleType
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_manager import manager_session_quota_route
+    from loopx.chat.manager import manager_session_quota_route
 
     root, store, runtime, session, _starts = conversation
     configure(root, model="gpt-6.2-sol", effort="xhigh", endpoint="codex", policy="flexible")
@@ -902,7 +902,7 @@ def test_codex_to_antigravity_failover_resolves_short_alias_endpoint_model(conve
     from datetime import datetime, timedelta, timezone
     from types import ModuleType
     from loopx.capabilities.native_chat import antigravity_adapter
-    from loopx.chat_manager import manager_session_quota_route
+    from loopx.chat.manager import manager_session_quota_route
 
     root, store, runtime, session, _starts = conversation
     store.update_session(
@@ -1008,7 +1008,7 @@ def test_antigravity_primary_switch_probes_configured_model_and_clears_stale_arg
     from datetime import datetime, timedelta, timezone
     from types import ModuleType
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_manager import manager_session_quota_route
+    from loopx.chat.manager import manager_session_quota_route
 
     root, store, runtime, session, _starts = conversation
     configure(
@@ -1162,7 +1162,7 @@ def test_live_carbon_alias_session_reads_configured_effort_quota(conversation, m
     from loopx.capabilities.native_chat.antigravity_discovery import (
         resolve_antigravity_model_placeholder,
     )
-    from loopx.chat_manager import manager_session_quota_route
+    from loopx.chat.manager import manager_session_quota_route
 
     root, store, runtime, session, _starts = conversation
     configure(

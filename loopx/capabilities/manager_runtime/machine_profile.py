@@ -153,7 +153,7 @@ def load_effective_manager_runtime_profile(
     Other external audiences always remain restricted.
     """
 
-    from ...chat_manager import manager_conversation_scope
+    from ...chat.manager import manager_conversation_scope
     from ..machine_configuration.store import read_stored_machine_configuration
 
     scope = manager_conversation_scope(channel_id=channel_id)
@@ -205,7 +205,7 @@ def load_bound_manager_runtime_profile(
 ) -> dict[str, Any]:
     """Compose fresh Core audience authority with the machine-owned host grant."""
 
-    from ...chat_manager import manager_conversation_scope
+    from ...chat.manager import manager_conversation_scope
 
     owner_manager_audience = False
     if steward_context is not None:

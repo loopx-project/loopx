@@ -6,7 +6,7 @@ executor runs the conversation. Each channel resolves that itself through its
 own owner, so an entry point can never disagree with the readback the same
 channel publishes:
 
-* the steward channel resolves through :func:`chat_manager.open_manager_session`
+* the steward channel resolves through :func:`loopx.chat.manager.open_manager_session`
   -- its explicit configuration, else its shipped default -- and its transcript
   is one conversation across whatever executor it currently resolves;
 * a Goal-scoped channel runs on ``DEFAULT_GOAL_AGENT_ID`` when the caller makes
@@ -53,7 +53,7 @@ from .acp import ACPStdioAdapter
 from ..chat_agent import CodexChatAgentError, agent_endpoint_error
 from .codex_goal import UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE
 from .endpoint_catalog import managed_host_capability
-from ..chat_manager import (
+from .manager import (
     MANAGER_AGENT_GOAL_ID,
     MANAGER_CONTEXT_VERSION,
     is_manager_channel,

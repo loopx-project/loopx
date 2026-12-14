@@ -628,7 +628,7 @@ their former `preferred` behavior. An operator who needs an adapter the
 namespace does not list still has `LOOPX_MANAGER_ENDPOINT`.
 
 Precedence is stated once, in the channel owner
-(`loopx/chat_manager.py`): machine configuration, then the service environment,
+(`loopx/chat/manager.py`): machine configuration, then the service environment,
 then the shipped default. The machine layer is the one a product surface owns,
 so `loopx machine-config describe` publishes the template and the Dashboard
 edits the same document through the existing revision-locked transaction; the

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from loopx import chat_runtime
-from loopx.chat_manager import MANAGER_AGENT_GOAL_ID, manager_model_config
+from loopx.chat.manager import MANAGER_AGENT_GOAL_ID, manager_model_config
 
 
 @pytest.mark.parametrize("endpoint", ["codex", "dsh"])

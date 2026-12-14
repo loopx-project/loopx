@@ -20,7 +20,7 @@ from loopx.capabilities.machine_configuration.store import (
 )
 from loopx.chat_agent import CodexChatAgentError
 from loopx.capabilities.manager_runtime import manager_runtime_capability_projection
-from loopx.chat_manager import (
+from loopx.chat.manager import (
     MANAGER_ENDPOINT_MANAGED,
     MANAGER_ENDPOINT_DEFAULT_REASON_STEWARD_CHANNEL_DEFAULT,
     MANAGER_ENDPOINT_SOURCE_EXPLICIT_CONFIG,
@@ -1102,7 +1102,7 @@ def test_every_production_steward_caller_passes_the_machine_defaults() -> None:
     # module and its callers are the call sites this invariant is about.
     assert len(call_sites) >= 14, call_sites
     assert {path for path, _line, _name, _ok in call_sites} >= {
-        "loopx/chat_manager.py",
+        "loopx/chat/manager.py",
         "loopx/chat/manager_context.py",
         "loopx/chat_runtime.py",
         "loopx/extensions/lark/manager_routing.py",

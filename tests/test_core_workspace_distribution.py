@@ -63,6 +63,10 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert "loopx/chat/loopx_mode.py" in workspace_zip.namelist()
         assert "loopx/chat_loopx_mode.py" not in workspace_zip.namelist()
         assert "loopx/chat_loopx_mode.py" not in core_zip.namelist()
+        assert "loopx/chat/manager.py" in workspace_zip.namelist()
+        assert "loopx/chat/manager.py" not in core_zip.namelist()
+        assert "loopx/chat_manager.py" not in workspace_zip.namelist()
+        assert "loopx/chat_manager.py" not in core_zip.namelist()
         assert "loopx/chat_manager_context.py" not in workspace_zip.namelist()
         assert "loopx/chat_manager_context.py" not in core_zip.namelist()
         assert "loopx/chat_store.py" not in core_zip.namelist()
@@ -383,10 +387,12 @@ print(json.dumps({
     record = Path(installed["record"])
     original_record = record.read_bytes()
     try:
-        record.write_bytes(b"".join(
-            row for row in original_record.splitlines(keepends=True) if not row.startswith(b"loopx/chat/actions.py,")
-        ))
-        assert "loopx dashboard" not in _run(core_python, ["--help"], workspace).stdout
+        for resource in (b"loopx/chat/actions.py,", b"loopx/chat/manager.py,"):
+            reduced = b"".join(row for row in original_record.splitlines(keepends=True)
+                               if not row.startswith(resource))
+            assert reduced != original_record
+            record.write_bytes(reduced)
+            assert "loopx dashboard" not in _run(core_python, ["--help"], workspace).stdout
     finally:
         record.write_bytes(original_record)
     combined = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
