@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
-import { planCollaborationResult, collaborationResultDeliveryReady, collaborationResultText, resultAttachmentRefs, returnMessageId } from "../../loopx/control_plane/collaboration/result_publication.ts";
+import { planReceiverActions, planCollaborationResult, collaborationResultDeliveryReady, collaborationResultText, resultAttachmentRefs, returnMessageId } from "../../loopx/control_plane/collaboration/result_publication.ts";
 
 const request = { request_id: "a".repeat(64), goal_id: "delivery", agent_id: "worker", source_id: "chat:original" };
 const initial = { ...request, phase: "conclusion", text: "Waiting for review.", decision: "adopt" };
@@ -11,6 +11,37 @@ function observation(key: string, receipt: JsonObject): JsonObject {
   return { key, value, text_chars: Array.from(String(text)).length, text_sha256: createHash("sha256").update(String(text)).digest("hex") };
 }
 const input = { request, phase: "conclusion", text: "Review finished.", decision: "adopt", update_id: "review-finished", results: [observation("conclusion", initial)] };
+
+test("a managed task can append only to the partial result it actually read", () => {
+  const remaining_work = {summary: "Compare the other input.", resume_when: "The second file is ready."};
+  const scope = {request_id: request.request_id, inbox_state: "awaiting_conclusion", recorded_decision: "adopt"};
+  const proposal = {request_id: request.request_id, phase: "conclusion", reply_text: input.text};
+  const actions = (row: JsonObject, overrides: JsonObject) => (planReceiverActions({
+    delivered: [row], actions: [{...proposal, ...overrides}],
+  }).actions as JsonObject[])[0];
+  assert.deepEqual(actions(scope, {remaining_work}), {...proposal, remaining_work});
+  const partial = {...scope, latest_result_key: "conclusion", remaining_work};
+  const action = actions(partial, {});
+  assert.equal(action.expected_previous_result_key, "conclusion");
+  for (const change of [
+    {update_id: "forged"}, {expected_previous_result_key: "conclusion"}, {remaining_work: {}},
+    {remaining_work: {...remaining_work, resume_when: "x".repeat(601)}}, {remaining_work, phase: "decision"},
+  ]) assert.throws(() => actions(partial, change));
+  assert.throws(() => actions({...scope, recorded_decision: "defer"}, {remaining_work}));
+  const first = {...initial, remaining_work};
+  const supplied = {...input, results: [observation("conclusion", first)], update_id: null,
+    expected_previous_result_key: action.expected_previous_result_key};
+  const subsequent = planCollaborationResult(supplied);
+  assert.equal(subsequent.result_key, "conclusion-00000001");
+  const second = subsequent.value as JsonObject;
+  assert.equal(second.previous_result_key, "conclusion");
+  assert.equal(planCollaborationResult({...supplied, text: first.text, remaining_work}).replay, true);
+  assert.throws(() => planCollaborationResult({...supplied, update_id: "forged"}));
+  assert.throws(() => planCollaborationResult({...supplied, results: input.results}));
+  assert.throws(() => planCollaborationResult({...supplied, results: [
+    ...supplied.results, observation(String(subsequent.result_key), second),
+  ]}));
+});
 
 test("new results use reader paragraphs while immutable legacy returns keep their original format", () => {
   const text = "本地测试更快，正式结果却更差。费用未知，不能据此宣称改进。\n\n" + "完整证据与反例。\n".repeat(700);

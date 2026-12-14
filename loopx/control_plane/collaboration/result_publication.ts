@@ -171,6 +171,78 @@ export function collaborationResultObservations(request: JsonObject, observation
   return results;
 }
 
+/** A decision may be followed by any number of immutable conclusions on this revision. */
+export function latestReceiverResult(results: ReturnType<typeof collaborationResultObservations>, revision: unknown) {
+  const current = results.filter(r => (r.value.request_revision ?? 1) === revision);
+  return current.filter(r => r.value.phase === "conclusion").sort((a, b) => a.key.localeCompare(b.key)).at(-1)
+    ?? current.find(r => r.value.phase === "decision");
+}
+
+/**
+ * Bind receiver choices to the complete items handed to this invocation. No
+ * model field can supply the recipient, destination, Todo ID or revision.
+ * The existing writers still check the live request and Goal lifetime.
+ */
+export function planReceiverActions(params: JsonObject): JsonObject {
+  const invalid = (): never => { throw new EffectRuntimeRequestError("invalid receiver action"); };
+  if (!Array.isArray(params.delivered) || !Array.isArray(params.actions) || params.actions.length > 4) {
+    return invalid();
+  }
+  const items = new Map<string, JsonObject>();
+  for (const value of params.delivered) {
+    const row = requireJsonObject(value, "delivered request");
+    const id = row.request_id;
+    if (typeof id !== "string" || !BARE_SHA256_PATTERN.test(id) || items.has(id)) return invalid();
+    items.set(id, row);
+  }
+  const keys = ["request_id", "decision", "reason", "link_current_todo", "phase", "reply_text", "remaining_work"];
+  function bounded(value: unknown, max: number) {
+    if (typeof value !== "string" || !value.trim() || [...value].length > max || /[\uD800-\uDFFF]/u.test(value)) return invalid();
+    return value.trim();
+  }
+  const actions = params.actions.map(value => {
+    const input = requireJsonObject(value, "receiver action");
+    if (Object.keys(input).some(key => !keys.includes(key))) return invalid();
+    const id = input.request_id;
+    if (typeof id !== "string") return invalid();
+    const row = items.get(id);
+    if (!row) return invalid();
+    items.delete(id);
+    const action: JsonObject = {request_id: id};
+    let decision = receiverDecision(row.recorded_decision);
+    if (row.inbox_state === "pending" && row.recorded_decision === null) {
+      decision = receiverDecision(input.decision);
+      if (!decision) return invalid();
+      action.decision = decision;
+      action.reason = bounded(input.reason, 2000);
+    } else if (row.inbox_state !== "awaiting_conclusion" || !decision || input.decision !== undefined
+        || input.reason !== undefined) return invalid();
+    if (input.link_current_todo !== undefined && typeof input.link_current_todo !== "boolean") return invalid();
+    if (input.link_current_todo) {
+      if (decision !== "adopt" || !params.todo_id || row.request_revision != null) return invalid();
+      action.todo_id = params.todo_id;
+    }
+    if (input.phase !== undefined || input.reply_text !== undefined) {
+      if (input.phase !== "conclusion" && (input.phase !== "decision" || row.source_kind === "peer")) return invalid();
+      action.phase = input.phase;
+      action.reply_text = bounded(input.reply_text, 2000);
+    }
+    if (input.remaining_work !== undefined) {
+      const work = resultRemainingWork(input.remaining_work);
+      if (!work || action.phase !== "conclusion" || decision !== "adopt") return invalid();
+      action.remaining_work = work;
+    }
+    if (row.remaining_work && action.phase === "conclusion") {
+      const key = row.latest_result_key;
+      if (typeof key !== "string" || !(key === "conclusion" || UPDATE_KEY.test(key))) return invalid();
+      action.expected_previous_result_key = key;
+    }
+    if (!action.phase && !action.decision && !action.todo_id) return invalid();
+    return action;
+  });
+  return {actions};
+}
+
 export function planCollaborationResult(params: JsonObject): JsonObject {
   const request = requireJsonObject(params.request, "result request");
   const phase = requireStringLiteral(params.phase, ["decision", "conclusion"], "result phase");
@@ -200,7 +272,24 @@ export function planCollaborationResult(params: JsonObject): JsonObject {
   const revision = context?.revision ?? 1;
   const primaryUpdate = `request-revision-${revision}`;
   const initialForRevision = conclusion && (conclusion.value.request_revision ?? 1) === revision;
-  const updateId = params.update_id ?? (controlled && phase === "conclusion" && conclusion && !initialForRevision ? primaryUpdate : null);
+  let updateId = params.update_id ?? (controlled && phase === "conclusion" && conclusion && !initialForRevision ? primaryUpdate : null);
+  if (params.expected_previous_result_key != null) {
+    // A late reply to an older revision advances the delivery chain (previous),
+    // but only a competing result on this revision invalidates the observed partial.
+    const last = latestReceiverResult(results, revision);
+    if (params.update_id != null || phase !== "conclusion" || !last?.remainingWork
+        || (context !== null && revision !== context.current_revision)
+        || last.key !== params.expected_previous_result_key) {
+      throw new EffectRuntimeRequestError("the original partial result changed before return");
+    }
+    const unchanged = last.textSha256 === createHash("sha256").update(params.text.trim()).digest("hex")
+      && JSON.stringify(last.remainingWork) === JSON.stringify(remainingWork)
+      && JSON.stringify(last.attachments) === JSON.stringify(attachments);
+    updateId = unchanged ? last.value.update_id ?? null : "managed-after-" + last.key;
+    if (!unchanged && updates.some(r => r.value.update_id === updateId)) {
+      throw new EffectRuntimeRequestError("result update identity conflict");
+    }
+  }
   const isUpdate = updateId !== undefined && updateId !== null;
   if (isUpdate && (typeof updateId !== "string" || !UPDATE_ID.test(updateId))) {
     throw new EffectRuntimeRequestError("a bounded update id is required");

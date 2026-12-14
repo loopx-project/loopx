@@ -68,7 +68,6 @@ def _result(state, receipt, verified=False, blocker=None):
 
 def deliver_post_parts(*, receipt, intent_digest, template, reply_text, arguments):
     from .manager_reply_parts import deliver_manager_reply_parts, deliver_stall_notice
-    from .inbox_reply import _verified_reply_result
 
     arguments = {**arguments, "text": reply_text or arguments.get("text", "")}
     path = _path(arguments["project"], arguments["config_path"], intent_digest)
@@ -193,7 +192,7 @@ def deliver_post_parts(*, receipt, intent_digest, template, reply_text, argument
 
 
 def verify_post_parts(*, receipt, intent_digest, attempt, arguments, resume=False):
-    from .inbox_reply import verify_lark_inbox_reply, _verified_reply_result
+    from .inbox_reply import verify_lark_inbox_reply
 
     if dict(attempt) != _batch_attempt(receipt, intent_digest):
         return {

@@ -196,6 +196,23 @@ def _route(root, row, *, scope=None):
     return value
 
 
+def _check_private_return(root, route, row):
+    """Scope a host-mediated reply to the original owner or the registered peer."""
+    if route.get("kind") == "peer":
+        return
+    from ...control_plane.collaboration.source_chat_observation import observe_source_chat
+    from ...control_plane.collaboration.source_grant_observation import source_context_target_authority
+
+    session, turn = observe_source_chat(root, route)
+    scope = conversation_scope(session, origin=turn.get("origin", "unknown"))
+    if not (scope.get("private_conversation") or scope.get("bound_steward")):
+        raise ValueError("managed return requires a private requester")
+    target = {key: row[key] for key in ("goal_id", "agent_id")}
+    grant = source_context_target_authority(root, session, turn, target)
+    if grant.get("source_id") != row["source_id"] or target not in grant.get("targets", []):
+        raise ValueError("original requester no longer authorizes this recipient")
+
+
 def report(
     root,
     goal_id,
@@ -212,6 +229,8 @@ def report(
     workspace=None,
     request_revision=None,
     remaining_work=None,
+    private_return_only=False,
+    expected_previous_result_key=None,
 ):
     """Chat audience adapter; the shared Inbox owns result validation/persistence."""
     if scope is None and registry is not None:
@@ -238,12 +257,16 @@ def report(
                 workspace=workspace,
                 request_revision=request_revision,
                 remaining_work=remaining_work,
+                private_return_only=private_return_only,
+                expected_previous_result_key=expected_previous_result_key,
             )
     original_route = _registered_chat_route(root, request_id)
     row = _entry(root, goal_id, agent_id, request_id, scope=scope, include_peer=original_route is None)
     route = _route(root, row, scope=scope)
     if original_route is not None and route != original_route:
         raise ValueError("context return route changed during publication")
+    if private_return_only:
+        _check_private_return(root, route, row)
     if route.get("kind") == "peer" and phase != "conclusion":
         raise ValueError("peer replies require a conclusion; report a concrete result or blocker")
     audience_text = text + ("\n" + json.dumps(remaining_work, ensure_ascii=False) if remaining_work is not None else "")
@@ -273,6 +296,8 @@ def report(
             attachments=attachments,
             request_revision=request_revision,
             remaining_work=remaining_work,
+            expected_previous_result_key=expected_previous_result_key,
+            include_replay=private_return_only,
         ),
         "status": (
             "queued_for_requester"

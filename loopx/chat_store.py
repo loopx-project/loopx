@@ -519,6 +519,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
 
     def update_session(self, session_id: str, *, expected_statuses: set[str] | None = None,
                        expected_upstream_thread_id: str | None = None, metadata_review: bool = False,
+                       expected_updated_at: str | None = None,
                        quota_recovery: bool = False, preparation_recovery_attempt: int | None = None,
                        answer_review_admission: bool = False,
                        **changes: Any) -> dict[str, Any]:
@@ -526,6 +527,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             payload = self.load_session(session_id)
             if payload is None:
                 raise KeyError("chat session was not found")
+            if expected_updated_at is not None and payload.get("updated_at") != expected_updated_at:
+                raise ValueError("chat session changed before update")
             if expected_statuses is not None and payload.get("status") not in expected_statuses:
                 raise KeyError("chat session is no longer open")
             if expected_upstream_thread_id is not None and payload.get("upstream_thread_id") != expected_upstream_thread_id:

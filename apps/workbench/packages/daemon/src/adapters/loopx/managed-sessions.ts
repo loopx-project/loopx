@@ -15,6 +15,9 @@ interface ManagedSession {
   executor_endpoint_id: string;
   agent_model_id: string;
   agent_reasoning_effort: string;
+  requested_agent_model_id?: string | null;
+  requested_agent_reasoning_effort?: string | null;
+  agent_service_tier?: string | null;
   subscription_slot?: string;
   status: string;
   active_turn_id: string | null;
@@ -80,13 +83,17 @@ export class ManagedSessions {
     return session?.last_activity_at ?? session?.updated_at;
   }
 
-  async create({ source, model, effort, subscriptionSlot }: Target) {
+  async create(target: Target) {
+    return (await this.openReceiver(target)).session_id;
+  }
+
+  private async openReceiver({ source, model, effort, subscriptionSlot }: Target) {
     const result = await this.request<{ session_id: string; resumed: boolean; session: ManagedSession }>('/api/chat/sessions',
       { mode: 'new', goal_id: source.goalId, managed_agent_id: source.agentId, agent_id: 'codex',
         agent_model_id: model, agent_reasoning_effort: effort, ...(subscriptionSlot ? { subscription_slot: subscriptionSlot } : {}) });
     this.require(result.session?.subscription_slot === subscriptionSlot, 'subscription');
     this.require(result.resumed === false && result.session_id === result.session?.session_id && /^[a-f0-9]{32}$/.test(result.session_id), 'receiver');
-    return result.session_id;
+    return result.session;
   }
 
   async receiver(checkpoint: Target & Pointer, activating = false, clientTurnId?: string) {
@@ -121,19 +128,35 @@ export class ManagedSessions {
     if (native.can_prepare_continuation === undefined) return; // Earlier Core only supports checking on the next wake.
     this.require(native.can_prepare_continuation === true, 'prepare');
     try {
-      const result = await this.request<{ session_id: string; managed_agent_id: string; continuation?: { state?: string } }>(
+      const result = await this.request<{ session_id: string; managed_agent_id: string; continuation?: { state?: string }; can_guard_launch?: boolean }>(
         `/api/chat/sessions/${sessionId}/native-turn`, { agent_id: source.agentId, prepare_continuation: true }, 120_000);
       this.require(result.session_id === sessionId && result.managed_agent_id === source.agentId
         && ['eligible', 'waiting', 'scheduled'].includes(result.continuation?.state ?? ''), 'prepare');
+      this.require(result.can_guard_launch === undefined || result.can_guard_launch === true, 'prepare');
+      return result.can_guard_launch;
     } catch {
       this.require(false, 'prepare');
     }
   }
 
-  protected async enable(checkpoint: Pointer) {
+  protected async enable(checkpoint: Pointer, updatedAt?: string) {
     const { sessionId, source } = checkpoint;
-    await this.request(`/api/chat/sessions/${sessionId}/native-turn`, { agent_id: source.agentId, continue_goal: true });
+    await this.request(`/api/chat/sessions/${sessionId}/native-turn`, { agent_id: source.agentId, continue_goal: true,
+      ...(updatedAt !== undefined && { if_session_updated_at: updatedAt }) });
     this.require((await this.continuation(checkpoint)).continue_goal, 'activation');
+  }
+
+  private async launchReceiver(receiver: Target & Pointer, original?: ManagedSession, activated = false) {
+    const { session, active_turn } = await this.receiver(receiver, activated);
+    this.require(activated ? ['ready', 'busy'].includes(session.status)
+      : session.status === 'ready' && !session.active_turn_id && !active_turn, 'receiver');
+    this.require((session.requested_agent_model_id == null || session.requested_agent_model_id === session.agent_model_id)
+      && (session.requested_agent_reasoning_effort == null || session.requested_agent_reasoning_effort === session.agent_reasoning_effort), 'receiver');
+    if (original) {
+      this.require(session.agent_model_id === original.agent_model_id && session.agent_reasoning_effort === original.agent_reasoning_effort
+        && session.agent_service_tier === original.agent_service_tier && (activated || session.updated_at === original.updated_at), 'receiver');
+    }
+    return session;
   }
 
   /** Opening this session admits no work. Save its identity before attempting a wake.
@@ -142,17 +165,26 @@ export class ManagedSessions {
     const { source } = target;
     const list = await this.sessions(source.goalId, source.agentId);
     this.require(list.goal_instance_id === source.goalInstanceId && !list.sessions.length, 'receiver');
-    const sessionId = await this.create(target);
+    const created = await this.openReceiver(target);
+    const sessionId = created.session_id;
     const receiver = { ...target, sessionId };
-    const { session, active_turn } = await this.receiver(receiver);
-    this.require(session.status === 'ready' && !session.active_turn_id && !active_turn, 'receiver');
+    const session = await this.launchReceiver(receiver);
     opened(sessionId);
-    await this.prepare(receiver);
-    try { await this.enable(receiver); }
+    // A pause can land after creation but before the first GET. Keep the verified
+    // pointer for recovery, but never use the newer read as permission to wake.
+    this.require(created.updated_at === session.updated_at, 'receiver');
+    const guarded = await this.prepare(receiver);
+    if (guarded) this.require(typeof created.updated_at === 'string' && created.updated_at.trim(), 'receiver');
+    // Older Core versions have only readback. Never retry a guarded write without its condition.
+    await this.launchReceiver(receiver, session);
+    try { await this.enable(receiver, guarded ? created.updated_at : undefined); }
     catch (error) {
+      if (!(error instanceof CoreError) || error.status < 500) throw error;
       // A successful write with a lost acknowledgment must never cause a second wake.
       if (!(await this.continuation(receiver)).continue_goal) throw error;
     }
+    const current = await this.launchReceiver(receiver, session, true);
+    this.require(guarded ? current.continue_goal === true : current.continue_goal !== false, 'activation');
     return sessionId;
   }
 }

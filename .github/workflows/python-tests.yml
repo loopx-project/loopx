@@ -320,11 +320,9 @@ jobs:
       - name: Lint test suite
         run: >-
           python -m ruff check
+          --extend-select W191
           tests
-          loopx/canary
-          loopx/control_plane
-          loopx/domain_packs
-          loopx/presentation
+          loopx
 
   kernel-contracts:
     needs: [changes, chat-bundle]
@@ -1216,6 +1214,116 @@ jobs:
         run: >-
           python -m pytest -q tests/presentation/test_research_analysis_api.py
           -k "not source_goal and not source_analysis and not source_execution"
+
+      - name: Qualify source-scoped research long paths on native Windows
+        # Default Windows (LongPathsEnabled=0) fails above MAX_PATH without \\?\
+        # and rejects extended/over-limit cwd in CreateProcessW (#7363).
+        # Probe LongPathsEnabled and plain >260-char write/cwd under the same
+        # basetemp root without modifying OS settings so CI proves whether this
+        # host discriminates default Windows MAX_PATH restrictions.
+        run: |
+          $baseTemp = "${{ runner.temp }}\lx7363-${{ github.run_id }}-${{ github.run_attempt }}"
+          New-Item -ItemType Directory -Force -Path $baseTemp | Out-Null
+          $policy = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -ErrorAction SilentlyContinue).LongPathsEnabled
+          if ($null -eq $policy) { $policy = "unset (default 0)" }
+          Write-Host "NATIVE_WINDOWS_LONG_PATH_CONTROL registry LongPathsEnabled=$policy basetemp=$baseTemp"
+          $probe = '
+          import shutil, subprocess, sys
+          from pathlib import Path
+          from loopx.control_plane.runtime.file_paths import windows_extended_path
+
+          FILE_PATH_LIMIT_WINERRORS = {2, 3, 123, 206}
+          CWD_PATH_LIMIT_WINERRORS = {3, 206, 267}
+
+          root = Path(sys.argv[1]) / "plain-control"
+          short_dir = root / "short"
+          short_file = short_dir / "probe.txt"
+          deep = root / ("p" * 64) / ("q" * 64) / ("r" * 64) / ("s" * 64) / "probe.txt"
+          plain_len = len(str(deep))
+          assert plain_len > 260, f"probe path too short: {plain_len}"
+          try:
+              # Same-root short-path positive control proves permissions and python launch work.
+              short_dir.mkdir(parents=True, exist_ok=True)
+              short_file.write_bytes(b"short-probe")
+              assert short_file.read_bytes() == b"short-probe"
+              subprocess.run(
+                  [sys.executable, "-c", "pass"],
+                  cwd=str(short_dir),
+                  check=True,
+                  capture_output=True,
+              )
+              print("NATIVE_WINDOWS_LONG_PATH_CONTROL: short_baseline=OK")
+
+              try:
+                  deep.parent.mkdir(parents=True, exist_ok=True)
+                  deep.write_bytes(b"plain-probe")
+                  print(
+                      f"NATIVE_WINDOWS_LONG_PATH_CONTROL: plain_long_path_write=PERMITTED "
+                      f"path_len={plain_len} -> UNCOVERED: host does not enforce default "
+                      f"LongPathsEnabled=0 MAX_PATH file limit (OS policy left unchanged)."
+                  )
+              except OSError as exc:
+                  winerr = getattr(exc, "winerror", None)
+                  if not isinstance(exc, PermissionError) and winerr in FILE_PATH_LIMIT_WINERRORS:
+                      print(
+                          f"NATIVE_WINDOWS_LONG_PATH_CONTROL: plain_long_path_write=RESTRICTED "
+                          f"path_len={plain_len} winerror={winerr} "
+                          f"error={type(exc).__name__} -> DISCRIMINATING: default MAX_PATH file limit enforced."
+                      )
+                  else:
+                      print(
+                          f"NATIVE_WINDOWS_LONG_PATH_CONTROL: plain_long_path_write=INDETERMINATE "
+                          f"path_len={plain_len} winerror={winerr} error={type(exc).__name__}"
+                      )
+                      raise
+
+              ext = windows_extended_path(deep)
+              ext.parent.mkdir(parents=True, exist_ok=True)
+              ext.write_bytes(b"extended-probe")
+              assert ext.read_bytes() == b"extended-probe"
+              print("NATIVE_WINDOWS_LONG_PATH_CONTROL: extended_path_write=OK")
+
+              try:
+                  proc = subprocess.run(
+                      [sys.executable, "-c", "pass"],
+                      cwd=str(deep.parent),
+                      check=True,
+                      capture_output=True,
+                  )
+                  print(
+                      f"NATIVE_WINDOWS_LONG_PATH_CONTROL: plain_long_cwd=PERMITTED "
+                      f"cwd_len={len(str(deep.parent))} rc={proc.returncode} -> UNCOVERED for CreateProcessW cwd limit."
+                  )
+              except OSError as exc:
+                  winerr = getattr(exc, "winerror", None)
+                  if not isinstance(exc, PermissionError) and winerr in CWD_PATH_LIMIT_WINERRORS:
+                      print(
+                          f"NATIVE_WINDOWS_LONG_PATH_CONTROL: plain_long_cwd=RESTRICTED "
+                          f"cwd_len={len(str(deep.parent))} winerror={winerr} "
+                          f"error={type(exc).__name__} -> DISCRIMINATING: CreateProcessW cwd limit enforced."
+                      )
+                  else:
+                      print(
+                          f"NATIVE_WINDOWS_LONG_PATH_CONTROL: plain_long_cwd=INDETERMINATE "
+                          f"cwd_len={len(str(deep.parent))} winerror={winerr} error={type(exc).__name__}"
+                      )
+                      raise
+          finally:
+              shutil.rmtree(windows_extended_path(root), ignore_errors=True)
+          '
+          python -c $probe "$baseTemp"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tests = @(
+            "tests/capabilities/test_trajectory_assessment.py::test_windows_plain_path_unwraps_drive_and_unc_extended_prefixes",
+            "tests/capabilities/test_trajectory_assessment.py::test_windows_provider_process_paths_strips_extended_prefix_when_short",
+            "tests/capabilities/test_trajectory_assessment.py::test_windows_provider_process_paths_stages_long_directory_and_syncs_raw_bytes",
+            "tests/capabilities/test_trajectory_assessment.py::test_windows_provider_process_paths_rejects_overlong_temp_root",
+            "tests/capabilities/test_trajectory_assessment.py::test_windows_provider_process_paths_counts_utf16_code_units_for_supplementary_chars",
+            "tests/capabilities/test_trajectory_assessment.py::test_execute_with_staged_provider_process_paths_runs_real_child_and_cleans_up",
+            "tests/capabilities/test_trajectory_assessment_store.py::test_source_scoped_deep_namespace_uses_windows_extended_path_without_shortening_hashes",
+            "tests/capabilities/test_trajectory_assessment_store.py::test_source_scoped_deep_namespace_register_execute_and_readback_end_to_end"
+          )
+          python -m pytest -q --basetemp "$baseTemp" @tests
 
       - name: Qualify live pytest worker diagnostics on Windows
         run: >-

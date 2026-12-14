@@ -313,6 +313,7 @@ function inboxItem(row: JsonObject, state: JsonObject): JsonObject {
     source_request: {request_id: row.request_id, request_revision: view.revision, request_digest: view.revision_digest}});
   item.recorded_decision = state.recorded_decision;
   if (state.remaining_work) item.remaining_work = state.remaining_work;
+  if (state.latest_result_key) item.latest_result_key = state.latest_result_key;
   if (state.recorded_decision !== null) Object.assign(item, {receiver_decision_recorded: true,
     next_action: "Review this request's recorded decision and linked work before returning its actual result. A recorded adoption is not a completed task; preserve the current owner and do not reprioritize unrelated work."});
   if ((state.warnings as unknown[]).length) Object.assign(item, {warnings: state.warnings,
@@ -459,7 +460,11 @@ async function pendingPage(source: InboxSource, params: JsonObject, boundReader:
     const state = receiptState(source.root, row, reads);
     if (state.kind === "settled" && !includeSettled) continue;
     if (!lifecycle(source, "inbox_observe", row)) continue;
-    const projected = attentionOnly ? incomingAttentionEntry(source, row, state, summarizeAssessed, reads)
+    // The managed return path can act only on a complete, invocation-bound
+    // brief. Keep ordinary attention reads and the selector's summaries small.
+    const needsBrief = params.operation === "receiver_read" && !summarizeAssessed
+      && params.include_remaining_briefs === true && state.kind === "awaiting_conclusion" && state.remaining_work;
+    const projected = attentionOnly && !needsBrief ? incomingAttentionEntry(source, row, state, summarizeAssessed, reads)
       : {item: inboxItem(row, state), summary: false};
     if (!projected) continue;
     entries.push(projected);
