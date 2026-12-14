@@ -45,6 +45,8 @@ def _add_extension_manifest_argument(parser: argparse.ArgumentParser) -> None:
 
 
 def _load_json_object(path_text: str, *, label: str) -> dict[str, object]:
+    if not str(path_text).strip():
+        raise ValueError(f"{label} path must be non-empty")
     try:
         if path_text == "-":
             binary_stdin = getattr(sys.stdin, "buffer", None)
@@ -200,6 +202,37 @@ def register_capability_commands(
     invoke_parser.set_defaults(capability_operation_parser=invoke_parser)
 
 
+def _resolve_capability_runtime_root(
+    registry_path: Path,
+    runtime_root_arg: str | None,
+) -> Path:
+    if runtime_root_arg is not None:
+        if not str(runtime_root_arg).strip():
+            raise ValueError("--runtime-root must be a non-empty path")
+        return resolve_runtime_root({}, runtime_root_arg, registry_path=registry_path)
+    return resolve_runtime_root(
+        load_registry(registry_path),
+        None,
+        registry_path=registry_path,
+    )
+
+
+def _resolve_capability_state_file(
+    args: argparse.Namespace,
+    *,
+    registry_path: Path,
+    runtime_root_arg: str | None,
+) -> Path:
+    explicit_state_file = getattr(args, "capability_state_file", None)
+    if explicit_state_file is not None:
+        if not str(explicit_state_file).strip():
+            raise ValueError("--state-file must be a non-empty path")
+        return Path(str(explicit_state_file)).expanduser()
+    return default_extension_state_file(
+        _resolve_capability_runtime_root(registry_path, runtime_root_arg)
+    )
+
+
 def handle_capability_command(
     args: argparse.Namespace,
     *,
@@ -218,33 +251,11 @@ def handle_capability_command(
         )
     manifest_paths = tuple(getattr(args, "extension_manifest", ()))
     try:
-        explicit_state_file = getattr(args, "capability_state_file", None)
-        capability_runtime_root = runtime_root_arg
-        uses_durable_goal = args.capability_command == "bind" or bool(
-            getattr(args, "goal_id", None)
-        )
-        if (
-            explicit_state_file is None
-            and uses_durable_goal
-            and registry_path.is_file()
-        ):
-            capability_runtime_root = str(
-                resolve_runtime_root(
-                    load_registry(registry_path),
-                    runtime_root_arg,
-                    registry_path=registry_path,
-                )
-            )
-        state_file = Path(
-            explicit_state_file or default_extension_state_file(capability_runtime_root)
-        ).expanduser()
         if args.capability_command == "inspect":
             payload = inspect_goal_capabilities(
                 registry_path=registry_path,
-                runtime_root=resolve_runtime_root(
-                    load_registry(registry_path),
-                    runtime_root_arg,
-                    registry_path=registry_path,
+                runtime_root=_resolve_capability_runtime_root(
+                    registry_path, runtime_root_arg
                 ),
                 goal_id=args.goal_id,
                 agent_id=args.agent_id,
@@ -252,55 +263,61 @@ def handle_capability_command(
                 runtime_root_override=runtime_root_arg,
             )
             renderer = render_goal_capabilities
-        elif args.capability_command == "list":
-            payload = build_capability_catalog_packet(
-                manifest_paths,
-                extension_state_file=state_file,
-            )
-            renderer = render_capability_catalog_markdown
-        elif args.capability_command == "show":
-            payload = build_capability_detail_packet(
-                args.capability_id,
-                manifest_paths,
-                extension_state_file=state_file,
-            )
-            renderer = render_capability_detail_markdown
-        elif args.capability_command == "bind":
-            payload = bind_external_capability_to_goal(
+        elif args.capability_command in {"list", "show", "bind", "invoke"}:
+            state_file = _resolve_capability_state_file(
+                args,
                 registry_path=registry_path,
-                state_file=state_file,
-                goal_id=args.goal_id,
-                capability_id=args.capability_id,
-                operations=args.operation,
-                execute=args.execute,
+                runtime_root_arg=runtime_root_arg,
             )
-            renderer = _render_external_binding
-        elif args.capability_command == "invoke":
-            if args.goal_binding_json == "-" and args.input_json == "-":
-                raise ValueError(
-                    "Goal binding and provider input cannot both read from stdin"
+            if args.capability_command == "list":
+                payload = build_capability_catalog_packet(
+                    manifest_paths,
+                    extension_state_file=state_file,
                 )
-            invocation_arguments: dict[str, object] = {}
-            if args.goal_binding_json:
-                invocation_arguments["goal_binding"] = _load_json_object(
-                    args.goal_binding_json,
-                    label="external capability Goal binding",
+                renderer = render_capability_catalog_markdown
+            elif args.capability_command == "show":
+                payload = build_capability_detail_packet(
+                    args.capability_id,
+                    manifest_paths,
+                    extension_state_file=state_file,
                 )
+                renderer = render_capability_detail_markdown
+            elif args.capability_command == "bind":
+                payload = bind_external_capability_to_goal(
+                    registry_path=registry_path,
+                    state_file=state_file,
+                    goal_id=args.goal_id,
+                    capability_id=args.capability_id,
+                    operations=args.operation,
+                    execute=args.execute,
+                )
+                renderer = _render_external_binding
             else:
-                invocation_arguments["registry_path"] = registry_path
-                invocation_arguments["goal_id"] = args.goal_id
-            payload = invoke_external_capability(
-                state_file=state_file,
-                capability_id=args.capability_id,
-                operation=args.operation,
-                provider_input=_load_json_object(
-                    args.input_json,
-                    label="external capability provider input",
-                ),
-                execute=args.execute,
-                **invocation_arguments,
-            )
-            renderer = _render_external_invocation
+                if args.goal_binding_json == "-" and args.input_json == "-":
+                    raise ValueError(
+                        "Goal binding and provider input cannot both read from stdin"
+                    )
+                invocation_arguments: dict[str, object] = {}
+                if args.goal_binding_json is not None:
+                    invocation_arguments["goal_binding"] = _load_json_object(
+                        args.goal_binding_json,
+                        label="external capability Goal binding",
+                    )
+                else:
+                    invocation_arguments["registry_path"] = registry_path
+                    invocation_arguments["goal_id"] = args.goal_id
+                payload = invoke_external_capability(
+                    state_file=state_file,
+                    capability_id=args.capability_id,
+                    operation=args.operation,
+                    provider_input=_load_json_object(
+                        args.input_json,
+                        label="external capability provider input",
+                    ),
+                    execute=args.execute,
+                    **invocation_arguments,
+                )
+                renderer = _render_external_invocation
         else:
             raise ValueError(
                 "capability requires `list`, `show`, `inspect`, `bind`, or `invoke`"
