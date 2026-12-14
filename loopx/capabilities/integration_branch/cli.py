@@ -26,6 +26,8 @@ def _render(payload: dict[str, object]) -> str:
     if isinstance(remote_refresh, dict) and remote_refresh.get("requested"):
         remotes = remote_refresh.get("remotes")
         lines.append(f"- refreshed_remotes: `{remotes}`")
+    if payload.get("error"):
+        lines.append(f"- error: `{payload.get('error')}`")
     return "\n".join(lines) + "\n"
 
 
@@ -35,7 +37,7 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def register_integration_branch_commands(
-    subparsers: argparse._SubParsersAction,
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: Callable[[argparse.ArgumentParser], None],
 ) -> None:
     parser = subparsers.add_parser(
@@ -106,7 +108,10 @@ def handle_integration_branch_command(
     args: argparse.Namespace,
     *,
     output_format: Callable[..., str],
-    print_payload: Callable[[dict[str, object], str, Callable], None],
+    print_payload: Callable[
+        [dict[str, object], str, Callable[[dict[str, object]], str]],
+        None,
+    ],
 ) -> int | None:
     if args.command != "integration-branch":
         return None

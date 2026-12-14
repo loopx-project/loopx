@@ -127,30 +127,106 @@ def _git_command(
     return result
 
 
+def _expand_non_blank_path(raw_path: str | Path, *, flag: str) -> Path:
+    raw = os.fspath(raw_path)
+    if not isinstance(raw, str) or not raw.strip():
+        raise IntegrationBranchError(f"{flag} must be a non-empty path")
+    if "\x00" in raw:
+        raise IntegrationBranchError(f"{flag} cannot contain NUL bytes")
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise IntegrationBranchError(
+            f"{flag} home directory could not be expanded: {raw}"
+        ) from exc
+
+
 def _repository_root(repo_path: str | Path) -> Path:
-    requested = Path(repo_path).expanduser().resolve()
+    expanded = _expand_non_blank_path(repo_path, flag="--repo-path")
+    if expanded.is_symlink() and not expanded.exists():
+        raise IntegrationBranchError(
+            f"--repo-path target is a dangling symlink: {expanded}"
+        )
+    if expanded.exists() and not expanded.is_dir():
+        raise IntegrationBranchError(
+            f"--repo-path target must be a directory: {expanded}"
+        )
+    for parent in expanded.parents:
+        if parent.is_symlink() and not parent.exists():
+            raise IntegrationBranchError(
+                f"--repo-path parent is a dangling symlink: {parent}"
+            )
+        if parent.exists() and not parent.is_dir():
+            raise IntegrationBranchError(
+                f"--repo-path parent must be a directory: {parent}"
+            )
+    if not expanded.is_dir():
+        raise IntegrationBranchError(
+            f"--repo-path directory does not exist: {expanded}"
+        )
+    try:
+        requested = expanded.resolve()
+    except OSError as exc:
+        raise IntegrationBranchError(
+            f"--repo-path could not be resolved: {exc}"
+        ) from exc
     return Path(
         _git_path_output(requested, "rev-parse", "--show-toplevel")
     ).resolve()
 
 
 def _plan_path(repo: Path, plan_file: str | Path | None) -> Path:
-    state_root = (repo / ".loopx").resolve()
+    state_root_candidate = repo / ".loopx"
+    if state_root_candidate.is_symlink() and not state_root_candidate.exists():
+        raise IntegrationBranchError(
+            "repository `.loopx` state root is a dangling symlink"
+        )
+    if state_root_candidate.exists() and not state_root_candidate.is_dir():
+        raise IntegrationBranchError(
+            "repository `.loopx` state root must be a directory"
+        )
+    state_root = state_root_candidate.resolve()
     if not state_root.is_relative_to(repo):
         raise IntegrationBranchError(
             "repository `.loopx` state root must not resolve outside the repository"
         )
     if plan_file is None:
-        return state_root / DEFAULT_PLAN_PATH.name
-    candidate = Path(plan_file).expanduser()
-    resolved = (
-        candidate.resolve() if candidate.is_absolute() else (repo / candidate).resolve()
-    )
+        candidate = state_root / DEFAULT_PLAN_PATH.name
+    else:
+        raw_candidate = _expand_non_blank_path(plan_file, flag="--plan-file")
+        candidate = (
+            raw_candidate if raw_candidate.is_absolute() else (repo / raw_candidate)
+        )
+    try:
+        resolved = candidate.resolve()
+    except OSError as exc:
+        raise IntegrationBranchError(
+            f"--plan-file path could not be resolved: {exc}"
+        ) from exc
     if resolved == state_root or not resolved.is_relative_to(state_root):
         raise IntegrationBranchError(
             "integration branch plan must remain under the repository `.loopx` "
             "state root"
         )
+    if candidate.is_symlink() and not candidate.exists():
+        raise IntegrationBranchError(
+            f"integration branch plan is a dangling symlink: {candidate}"
+        )
+    if resolved.is_dir():
+        raise IntegrationBranchError(
+            f"integration branch plan must be a file, not a directory: {resolved}"
+        )
+    for parent in candidate.parents:
+        if parent == repo:
+            break
+        if parent.is_symlink() and not parent.exists():
+            raise IntegrationBranchError(
+                f"integration branch plan parent is a dangling symlink: {parent}"
+            )
+        if parent.exists() and not parent.is_dir():
+            raise IntegrationBranchError(
+                f"integration branch plan parent must be a directory: {parent}"
+            )
     return resolved
 
 
@@ -205,7 +281,12 @@ def _validate_branch_name(repo: Path, branch: str) -> str:
 
 
 def _normalize_source_refs(source_refs: Sequence[str]) -> list[str]:
-    normalized = [ref.strip() for ref in source_refs if ref.strip()]
+    normalized: list[str] = []
+    for ref in source_refs:
+        cleaned = ref.strip()
+        if not cleaned:
+            raise IntegrationBranchError("source branch must not be empty")
+        normalized.append(cleaned)
     if not normalized:
         raise IntegrationBranchError("at least one source branch is required")
     if len(set(normalized)) != len(normalized):
@@ -259,6 +340,14 @@ def _read_plan(repo: Path, path: Path) -> dict[str, Any]:
     except FileNotFoundError as exc:
         raise IntegrationBranchError(
             f"integration branch plan not found: {path}"
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise IntegrationBranchError(
+            f"integration branch plan is not valid UTF-8: {exc}"
+        ) from exc
+    except OSError as exc:
+        raise IntegrationBranchError(
+            f"integration branch plan could not be read: {exc}"
         ) from exc
     except json.JSONDecodeError as exc:
         raise IntegrationBranchError(
@@ -1095,6 +1184,11 @@ def sync_integration_branch(
     refresh_remotes: bool = False,
     execute: bool = False,
 ) -> dict[str, Any]:
+    if candidate_ref is not None:
+        normalized_candidate = candidate_ref.strip()
+        if not normalized_candidate:
+            raise IntegrationBranchError("--candidate-ref must not be empty")
+        candidate_ref = normalized_candidate
     repo = _repository_root(repo_path)
     status = integration_branch_status(
         repo_path=repo,
@@ -1122,6 +1216,7 @@ def sync_integration_branch(
     branch = str(status["plan"]["integration_branch"])
 
     candidate_source = "supplied" if candidate_ref is not None else "built"
+    candidate_sha: str | None
     if candidate_ref is not None:
         candidate_sha = _resolve_supplied_candidate(
             repo,
