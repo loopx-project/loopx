@@ -362,7 +362,19 @@ def inspect_registry_boundary(path: Path) -> dict[str, Any]:
             exists=False,
             error="registry path must not be blank",
         )
-    expanded = path.expanduser()
+    try:
+        expanded = path.expanduser()
+    except RuntimeError as exc:
+        return _registry_boundary_error(
+            path.name,
+            exists=False,
+            error=_sanitize_boundary_error(
+                str(exc),
+                path=path,
+                expanded=path,
+                path_label=path.name,
+            ),
+        )
     path_label = expanded.name
     try:
         stat_result = expanded.stat()

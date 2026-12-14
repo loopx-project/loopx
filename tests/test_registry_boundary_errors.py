@@ -274,3 +274,19 @@ def test_inspect_registry_boundary_sanitizes_value_error_paths(
         forbidden_substrings=(str(tmp_path), str(tmp_path.resolve())),
     )
     assert "registry.json" in payload["error"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ~user home expansion behavior")
+def test_inspect_registry_boundary_handles_unknown_tilde_user_without_traceback() -> None:
+    bad_tilde = Path("~loopx-missing-account/registry.json")
+    payload = inspect_registry_boundary(bad_tilde)
+    _assert_public_safe_boundary_error(
+        payload,
+        expected_path_label="registry.json",
+        expected_exists=False,
+        forbidden_substrings=("~loopx-missing-account",),
+    )
+    rendered_md = render_registry_boundary_markdown(payload)
+    assert "- ok: `False`" in rendered_md
+    assert "- error:" in rendered_md
+
