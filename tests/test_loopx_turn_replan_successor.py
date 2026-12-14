@@ -129,6 +129,49 @@ def _base_material_result(plan: Mapping[str, Any], *, kind: str = "replan_requir
     }
 
 
+@pytest.mark.parametrize("required_by", ["lifecycle", "obligation", "frontier", None])
+def test_retry_guidance_tracks_admitted_successor_requirement(required_by: str | None) -> None:
+    from loopx.control_plane.turn_driver.recovery import host_result_contract_retry_remediation
+
+    alternatives = ["fresh_vision_path_outcome", "new_runnable_successor"]
+    plan = _replan_plan(required_any_of=["new_runnable_successor"] if required_by == "frontier" else alternatives)
+    if required_by != "frontier":  # Historical envelopes carry only the packet.
+        plan["work_contract"] = {
+            "replan_action_packet": plan["turn_envelope"]["replan_action_packet"],
+            "autonomous_replan_obligation": {
+                "resolution_mode": (
+                    "todo_lifecycle_settlement" if required_by == "lifecycle" else "receipt_bound_replan_settlement"
+                ),
+                "satisfying_semantic_outcomes": ["new_runnable_successor"] if required_by == "obligation" else alternatives,
+            },
+        }
+    check = validate_loopx_turn_host_result(plan, _base_material_result(plan))
+    assert check["ok"] is (required_by is None), check["errors"]
+    guidance = host_result_contract_retry_remediation({
+        "plan": plan,
+        "validation_stage": "host_result_contract",
+        "reason": "Check new_runnable_successor",
+    })
+    assert guidance is not None
+    assert ("create_successor" in guidance) is (required_by is not None)
+    assert ("settle_no_followup" in guidance) is (required_by is not None)
+    if required_by is None:
+        assert 'replan_successor_json=""' in guidance
+    assert guidance in _render_prompt({
+        "schema_version": "loopx_turn_host_request_v0",
+        "turn_key": plan["transaction"]["turn_key"],
+        "turn_envelope": plan["turn_envelope"],
+        "retry_remediation": guidance,
+    }, checked=None)
+    assert guidance in render_prompt({
+        "primary_action": "Replan",
+        "write_scope": ["docs/**"],
+        "workspace_guard": {"allowed": True},
+        "replan_action_packet": plan["turn_envelope"]["replan_action_packet"],
+        "retry_remediation": guidance,
+    })
+
+
 def test_replan_successor_schema_prompts_and_host_result_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

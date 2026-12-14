@@ -272,6 +272,47 @@ def _build_pre_consolidation_stub_wheel(out_dir: Path) -> Path:
     return wheel_path
 
 
+def test_legacy_agy_exports_ignore_children_loaded_by_business_imports() -> None:
+    probe = """
+import importlib
+import json
+import sys
+
+if sys.argv[1] == "legacy-first":
+    import loopx.agy_goal_mode as legacy
+    before = set(legacy.__all__)
+
+import loopx.slash_command_install
+import loopx.chat.status_api
+import loopx.agy_goal_mode as legacy
+from loopx.hosts import agy
+
+if sys.argv[1] == "legacy-first":
+    importlib.reload(legacy)
+    assert set(legacy.__all__) == before
+
+hooks_sync = thread_activity = sentinel = object()
+from loopx.agy_goal_mode import *
+assert hooks_sync is thread_activity is sentinel
+from loopx.agy_goal_mode import hooks_sync, thread_activity
+assert hooks_sync is agy.hooks_sync and thread_activity is agy.thread_activity
+print(json.dumps(sorted(legacy.__all__)))
+"""
+    results = []
+    for order in ("business-first", "legacy-first"):
+        result = subprocess.run(
+            [sys.executable, "-Walways::DeprecationWarning", "-c", probe, order],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stderr.count("loopx.agy_goal_mode is deprecated") == 1
+        results.append(json.loads(result.stdout))
+    assert results[0] == results[1]
+
+
 def test_isolated_wheel_preserves_legacy_hooks_and_dsh_entrypoints(
     tmp_path: Path,
 ) -> None:
@@ -329,6 +370,22 @@ def test_isolated_wheel_preserves_legacy_hooks_and_dsh_entrypoints(
                 "import importlib.resources as r\n"
                 "import warnings\n"
                 "warnings.simplefilter('always', DeprecationWarning)\n"
+                "def exports(module):\n"
+                "    namespace = {}\n"
+                "    exec(f'from {module} import *', {}, namespace)\n"
+                "    return namespace\n"
+                "\n"
+                "for host, modules in [('agy', ('', '.host_runtime', '.launchd_watchdog')),\n"
+                "                      ('dsh', ('', '.host_failure_map', '.turn_host_adapter'))]:\n"
+                "    for suffix in modules:\n"
+                "        old = exports(f'loopx.{host}_goal_mode{suffix}')\n"
+                "        new = exports(f'loopx.hosts.{host}{suffix}')\n"
+                "        if host == 'agy' and not suffix:\n"
+                "            agy_names = old.keys()\n"
+                "        assert old.keys() == new.keys(), (host, suffix, old.keys() ^ new.keys())\n"
+                "        assert all(old[key] is value for key, value in new.items()), (host, suffix)\n"
+                "importlib.reload(importlib.import_module('loopx.agy_goal_mode'))\n"
+                "assert exports('loopx.agy_goal_mode').keys() == agy_names\n"
                 "from loopx.agy_goal_mode import AGY_HOST_CAPABILITIES as LEGACY_AGY\n"
                 "from loopx.dsh_goal_mode import DSH_HOST_CAPABILITIES as LEGACY_DSH\n"
                 "from loopx.dsh_goal_mode.host_failure_map import classify_dsh_failure as LEGACY_CLASSIFY\n"

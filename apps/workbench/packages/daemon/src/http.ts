@@ -744,7 +744,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, status, { ok: false, code, error: err instanceof HttpError ? err.message : code });
       }
     }
-    if (path.startsWith('/api/loopx/') && deps.loopx && await deps.loopx.handle(req, res, path, url)) return;
+    if (path.startsWith('/api/loopx/') && deps.loopx && await deps.loopx.handle(req, res, path, url, authCtx.isPermanentToken)) return;
 
     const parts = path.split('/').filter(Boolean); // ['api', ...]
     /** Everything that would break if this instance disappeared from the registry. */

@@ -68,7 +68,7 @@ from loopx.capabilities.native_chat.steward_monitor_turns import (
     StewardTodoRecord,
 )
 from loopx.capabilities.native_chat.steward_turn import native_steward_client_id
-from loopx.chat_store import ChatSessionStore
+from loopx.chat_store import ChatSessionStore, _atomic_write_json
 from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRejected
 from loopx.control_plane.todos import provider_create
 from loopx.control_plane.todos.list_readback import list_goal_todos
@@ -462,6 +462,44 @@ def test_steward_retry_requires_a_known_result_format_and_complete_current_effec
         assert decision({**legacy_failure, "schema_version": version}, legacy_effects) is None, version
         assert decision({**deferred, "schema_version": version}, pre_host) is None, version
         assert decision({**deferred, "schema_version": version}, complete) is None, version
+
+
+@pytest.mark.parametrize("evidence", ["receipt", "settlement_result", "scheduler", "native_loopx.result", "native_loopx.replan_result"])
+@pytest.mark.parametrize("admission", [False, True])
+def test_advancement_retry_reconciles_delivery_after_restart(tmp_path: Path, evidence: str, admission: bool) -> None:
+    root = tmp_path / "chat"
+    store = ChatSessionStore(root)
+    session = store.create_session(goal_id="loopx-manager", agent_id="steward", adapter_kind="codex",
+                                   upstream_thread_id="fixture")
+    sid = str(session["session_id"])
+    actor = {"goal_id": "loopx-manager", "agent_id": "steward", "session_id": sid}
+    todo = {"todo_id": "adv-1", "updated_at": "2000-01-01T00:01:00Z"}
+    token = advancement_turn_id(todo)
+    turn, _ = store.create_turn(sid, client_turn_id=native_steward_client_id(actor, token), message="follow up")
+    tid = str(turn["turn_id"])
+    native = {
+        "schema_version": "loopx_turn_execution_v0", "ok": False, "status": "failed",
+        "effects": {"host_invoked": not admission, "state_written": False,
+                    "quota_spent": False, "scheduler_acknowledged": False},
+        **({"error_code": "turn_todo_selection_deferred", "selection_rejection": {"state": "deferred"}}
+           if admission else {"result_kind": "host_failure"}),
+    }
+    store.update_turn(sid, tid, status="completed", completed_at="2000-01-01T00:00:00Z",
+                      response={"native_loopx": native})
+
+    def readback() -> str | None:
+        restarted = cast(StewardSessionStoreProtocol, ChatSessionStore(root))
+        return resolve_advancement_turn_id(restarted, actor, todo)
+
+    suffix = ADVANCEMENT_ADMISSION_RETRY_SUFFIX if admission else ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+    assert readback() == token + suffix
+    committed = {"receipt": {"status": "committed"}, "settlement_result": {"ok": True},
+                 "scheduler": {"completed": True}}
+    if evidence in committed:
+        store.update_turn(sid, tid, response={"native_loopx": {**native, evidence: committed[evidence]}})
+    else:
+        store.append_event(sid, tid, kind=evidence, payload={"status": "committed"})
+    assert readback() is None
 
 
 def test_both_retry_cooldowns_preserve_far_future_microseconds(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1722,7 +1760,11 @@ def _write_test_registry_envelope(path: Path, goals: list[dict[str, object]]) ->
         },
         payload,
     ]
-    path.write_text(json.dumps(envelope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # Match the registry writer. Equal-size in-place edits can share the
+    # same inode and timestamp on Linux and hide the target Goal update.
+    from loopx.control_plane.projects.registry_codec import _atomic_write_bytes
+
+    _atomic_write_bytes(path, (json.dumps(envelope, ensure_ascii=False, indent=2) + "\n").encode(), mode=None)
 
 
 def test_witness_backoff_ignores_unrelated_goal_and_binding_edits(
@@ -1988,14 +2030,14 @@ def test_per_task_witness_backoff_invalidated_by_sqlite_cadence_and_snapshot_cha
     assert submitted == ["todo-a", "todo-b", "todo-a", "todo-b", "todo-a", "todo-b"]
 
     # t=1243 (inside 240s task backoff, past 60s outer binding throttle): mutating todo-b wakes neither report nor todo-a.
-    snap_b.write_text('{"v":2}', encoding="utf-8")
+    _atomic_write_json(snap_b, {"v": 2})
     clock["now"] = 1243.0
     steward_monitor_pump.pump_steward_monitors(_as_controller(ctrl))
     assert report_calls == [1000.0, 1061.0, 1182.0]
     assert submitted == ["todo-a", "todo-b", "todo-a", "todo-b", "todo-a", "todo-b", "todo-b"]
 
     # t=1304 (still inside report's 1422 backoff): mutating snap_a wakes ONLY todo-a, leaving report backed off.
-    snap_a.write_text('{"v":2}', encoding="utf-8")
+    _atomic_write_json(snap_a, {"v": 2})
     clock["now"] = 1304.0
     steward_monitor_pump.pump_steward_monitors(_as_controller(ctrl))
     assert report_calls == [1000.0, 1061.0, 1182.0]

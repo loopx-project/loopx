@@ -98,6 +98,47 @@ async function shot(page, name) {
 }
 const noOverflow = async page => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
 
+test('an unmatched host turn stays inline and a replaced Goal module cannot blank the workspace', async t => {
+  const now = new Date().toISOString();
+  goals[0].host_thread_activity = {
+    schema_version: 'loopx_host_thread_activity_v0', observed_at: now, completeness: 'complete',
+    threads: [{ agent_id: 'reviewer', host_surface: 'remote', state: 'turn_open', last_event_at: now }],
+  };
+  t.after(() => { delete goals[0].host_thread_activity; });
+  for (const mobile of [false, true]) for (const theme of ['light', 'dark']) {
+    const page = await pageFor(t, mobile, theme);
+    page.setDefaultTimeout(6000);
+    let requests = 0;
+    await page.route('**/assets/GoalSurfaceRenderer-*.js', route => {
+      requests++;
+      return route.fulfill({ contentType: 'text/html', body: '<!doctype html>' });
+    });
+    if (mobile) await page.locator('.menu-btn[aria-expanded="false"]').tap();
+    await page.getByTestId('sidebar-seg-loop').click();
+    const group = page.locator('[data-loop-goal="proposal"]');
+    const row = group.getByTestId('sidebar-dispatched-row');
+    await row.waitFor();
+    assert.equal(await row.locator('.wb-dispatch-source').innerText(), '外部活动');
+    await shot(page, `activity-${mobile ? 'phone' : 'desktop'}-${theme}`);
+    const start = page.url();
+    if (mobile) await row.tap();
+    else await row.press('Enter');
+    await group.locator('details[open] small').filter({ hasText: 'remote' }).waitFor();
+    assert.equal(page.url(), start);
+    assert.equal(requests, 0);
+    await noOverflow(page);
+    await shot(page, `turn-${mobile ? 'phone' : 'desktop'}-${theme}`);
+    await group.locator('.loop-goal-title').click();
+    const failure = page.locator('.goal-details [role="alert"]').filter({ hasText: '工作面' });
+    await failure.waitFor();
+    assert.equal(requests, 1);
+    await shot(page, `surface-recovery-${mobile ? 'phone' : 'desktop'}-${theme}`);
+    await failure.getByRole('button', { name: '详情' }).click();
+    await page.getByTestId('managed-goal-tab-tasks').waitFor();
+    await page.close();
+  }
+});
+
 test('packaged board shows Goal tags and persists the goal-only filter in desktop and mobile themes', async t => {
   for (const mobile of [false, true]) for (const theme of ['light', 'dark']) {
     const page = await pageFor(t, mobile, theme);

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import json
 import math
 from pathlib import Path
 import time
+from typing import Any
 
 from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 from ..control_plane.runtime.status_projection_cache import (
@@ -85,6 +86,7 @@ def handle_turn_journal_inspection(
         contract_fields = {}
         scope = "todo"
         session_host = "codex-cli"
+        session_file = None
         if args.retry_failed_turn:
             plan = load_loopx_turn_plan_from_journal(
                 runtime_root, goal_id=args.goal_id, turn_key=args.turn_key,
@@ -94,6 +96,21 @@ def handle_turn_journal_inspection(
             # The retained plan, not the operator's current default host, owns
             # the failed Turn's session namespace. Legacy plans remain Codex.
             session_host = str((plan.get("host") or {}).get("kind", "codex-cli"))
+            executor = plan.get("managed_executor")
+            if session_host == "dsh" and isinstance(executor, Mapping):
+                from ..hosts.capabilities import builtin_native_session_file
+
+                session_file = builtin_native_session_file(
+                    session_host, managed_operation="operation_transport" in executor,
+                )
+
+        def resolve_session(turn_envelope: Mapping[str, Any]) -> dict[str, Any] | None:
+            return codex_cli_session_binding(
+                runtime_root, session_scope=scope, host=session_host,
+                session_file=session_file, include_native_session_digest=True, read_only=True,
+                **(contract_fields or {"turn_envelope": turn_envelope}),
+            )
+
         fmt = output_format(args)
         if args.watch:
             interval = args.watch_interval
@@ -122,15 +139,7 @@ def handle_turn_journal_inspection(
                         **attachment,
                         retry_failed=bool(args.retry_failed_turn),
                         require_decision_capture=True,
-                        session_binding_resolver=(
-                            lambda turn_envelope: codex_cli_session_binding(
-                                runtime_root,
-                                session_scope=scope,
-                                host=session_host,
-                                include_native_session_digest=True,
-                                **(contract_fields or {"turn_envelope": turn_envelope}),
-                            )
-                        ),
+                        session_binding_resolver=resolve_session,
                     )
                     if payload.get("ok") is not True:
                         print_payload(
@@ -201,15 +210,7 @@ def handle_turn_journal_inspection(
             **attachment,
             retry_failed=bool(args.retry_failed_turn),
             require_decision_capture=True,
-            session_binding_resolver=(
-                lambda turn_envelope: codex_cli_session_binding(
-                    runtime_root,
-                    session_scope=scope,
-                    host=session_host,
-                    include_native_session_digest=True,
-                    **(contract_fields or {"turn_envelope": turn_envelope}),
-                )
-            ),
+            session_binding_resolver=resolve_session,
         )
         if discover:
             payload["controller_turn"] = original

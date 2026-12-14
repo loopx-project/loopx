@@ -1807,6 +1807,29 @@ for line in sys.stdin:
             import hashlib
             import shlex
 
+            def selected(template, pointer, sha):
+                args = shlex.split(template.replace("<pointer>", pointer))
+                cli = json.loads(expected.with_suffix(".cli").read_text())
+                body = ""
+                for _ in range(16):
+                    part = json.loads(subprocess.check_output(
+                        [*cli, "--format", "json", *args[args.index("quota"):]], timeout=15))
+                    assert part["sha256"] == sha and part["offset"] == len(body.encode())
+                    body += part["content"]
+                    if part["eof"]:
+                        break
+                    args = shlex.split(part["next_command"])
+                assert part["eof"]
+                selection = json.loads(body)
+                entry, = selection["selections"]
+                if selection["schema_version"] == "context_capture_selection_v2":
+                    prefix, suffix, received, *_ = entry
+                    assert selection["pointer_prefixes"][prefix] + suffix == pointer
+                else:
+                    assert entry["pointer"] == pointer
+                    received = entry["value"]
+                return received
+
             message, = [x["text"] for x in params["input"] if "# Manager Inbox" in x.get("text", "")]
             packet = json.loads(message.split("# Manager Inbox", 1)[1].split("\n```json\n")[1].split("\n```")[0])
             if packet.get("read_complete") is False:
@@ -1826,16 +1849,43 @@ for line in sys.stdin:
                     source = Path(command[command.index("--capture-file") + 1]).read_bytes()
                     assert hashlib.sha256(source).hexdigest() == packet["recovery"]["sha256"]
                     packet = json.loads(source)
-                item, = packet["items"]
+                log = segment.with_suffix(".continuity")
+                turn_number = 1 + (len(log.read_text().splitlines()) if log.exists() else 0)
+                if turn_number == 10:
+                    # A confirmed message stays optional across compaction,
+                    # but the pending request and its original must survive.
+                    assert not packet["items"] and packet["unfinished_delegations"]["incoming_count"] == 1
+                    history = packet["previously_read"]
+                    assert history["pending"] == 1 and "read_confirmation" not in packet
+                    entry, = selected(history["select_command"], history["index_pointer"], history["sha256"])
+                    item = selected(history["select_command"], entry["pointer"], history["sha256"])
+                    assert item["request_id"] == entry["request_id"]
+                else:
+                    item, = packet["items"]
+                    if turn_number == 9:
+                        outcome["inbox_read"] = packet["read_confirmation"]
                 assert item["brief"]["context"].endswith("Check the final appendix.")
                 assert item["recorded_decision"] is None
-                with segment.with_suffix(".continuity").open("a") as reads:
+                with log.open("a") as reads:
                     print("warm" if warm else "full", file=reads)
+                if turn_number in (2, 9):
+                    for change in ("item/started", "item/completed"):
+                        send(method=change, params={"threadId": thread, "turnId": key,
+                            "item": {"type": "contextCompaction", "id": "compact"}})
         if expected.exists():
             pages = packet.get("pages", [packet])
             received, = [r for page in pages for r in page.get("peer_returns", {}).get("items", [])]
             assert received["request_id"] == expected.read_text()
             assert received["text"] == "The original introduction needs the checked line."
+            if not incoming.with_suffix(".dirty").exists():
+                # The large peer brief and current authorization must come
+                # from the same immutable row, through the public reader.
+                pointer = received["supporting_material_pointer"]
+                assert "read_token" not in received and "brief" not in received
+                details = packet["context_details"]
+                received = selected(details["command_template"], pointer, details["sha256"])
+                assert received["request_id"] == expected.read_text()
+                assert received["brief"]["context"].endswith("Check the closing line.")
         if incoming.exists():
             rid = incoming.read_text()
             prompt = json.dumps(packet if expected.exists() else params["input"])
@@ -1966,6 +2016,10 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             assert code == 0 and receipt["ok"], receipt
             trace.with_suffix(".request").write_text(receipt["request_id"])
         if scope in ("repository", "dirty"):
+            if scope == "repository":
+                trace.with_suffix(".cli").write_text(json.dumps(_cli_executable()))
+                brief.write_text(json.dumps({**json.loads(brief.read_text()),
+                    "context": "Read the introduction and review the evidence. " * 114 + "Check the closing line."}))
             code, asked, _ = _run_json(
                 *base, "manager-inbox", "request", "--goal-id", goal_id, "--agent-id", owner,
                 "--peer-agent-id", "peer", "--operation-id", "independent", "--brief-file", str(brief),
@@ -2251,6 +2305,7 @@ def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, p
     todo = result["todo_id"]
     with _managed_chat(root, home, base) as (request, trace):
         trace.with_suffix(".progress").write_text(todo)
+        trace.with_suffix(".cli").write_text(json.dumps(_cli_executable()))
         opened = request("", {"goal_id": goal, "managed_agent_id": worker, "agent_id": "codex", "mode": "new"})
         route = "/" + opened["session"]["session_id"] + "/native-turn"
         settings = {"agent_id": worker, "continue_goal": True}
@@ -2277,7 +2332,8 @@ def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, p
         # Reuse within a work segment. Each policy transition starts cold,
         # even on the same thread. Every supplied snapshot retained the request.
         reads = trace.with_suffix(".continuity").read_text().splitlines()
-        assert len(reads) == len(calls) and reads[0] == "full" and "warm" in reads[1:6]
+        # Native compaction after request two retires the old baseline once.
+        assert len(reads) == len(calls) and reads[:4] == ["full", "warm", "full", "warm"], reads
         assert reads[6:] == ["full", "full", "warm", "full"], reads
         charges = _spend_run_rows(runtime, goal)
         assert len(charges) == len({row["turn_instance_id"] for row in charges}) == 9

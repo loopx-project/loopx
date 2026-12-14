@@ -1,0 +1,251 @@
+import { conversationIdOf, projectSubagentTool, type ProjectedSubagentTool } from '../../../daemon/src/subagent-tool';
+import type { StewardTaskRecord, Thread } from '../api';
+import type { AgentMarkInfo } from '../thread-cache';
+import type { StoredEvent } from '../timeline';
+import type { LoopxGoalDetail } from './goal-detail';
+import type { ManagerDelegation } from './manager';
+import { redactRawPathsInText } from './scope-paths';
+import type { LoopxGoal } from './status';
+
+export type DispatchedAgentSource = 'core_turn' | 'core_delegation' | 'core_subagent' | 'core_worker_observation' | 'host_subagent';
+export type DispatchedAgentState = 'running' | 'dispatched' | 'delivered' | 'read' | 'adopted' | 'returning' | 'returned'
+  | 'deferred' | 'rejected' | 'paused' | 'completed' | 'failed' | 'cancelled' | 'unknown';
+export type DispatchedAgentTarget = { kind: 'thread'; threadId: string } | { kind: 'steward'; goalId: string }
+  | { kind: 'overview'; goalId: string } | { kind: 'none' };
+
+export interface DispatchedAgentEntry {
+  id: string;
+  goalId: string;
+  agentId: string;
+  displayName: string;
+  role: string | null;
+  hostSurface: string | null;
+  source: DispatchedAgentSource;
+  state: DispatchedAgentState;
+  active: boolean;
+  live: boolean;
+  summary: string | null;
+  updatedAt: string | null;
+  conversationId: string | null;
+  requestId: string | null;
+  target: DispatchedAgentTarget;
+}
+
+export interface GoalDispatchedActivitySummary {
+  entries: DispatchedAgentEntry[];
+  activeEntries: DispatchedAgentEntry[];
+  activeCount: number;
+  liveCount: number;
+  corePartial: boolean;
+  workerObservationIssue: 'stale' | 'unreadable' | null;
+}
+
+function safe(value: unknown, limit = 160) {
+  if (typeof value !== 'string') return null;
+  const text = redactRawPathsInText(value).replace(/\s+/g, ' ').trim();
+  return /\/(?:data\d*|home|users|var|tmp|root|opt|mnt)\/|[a-z]:\\/i.test(text) ? null : text.slice(0, limit) || null;
+}
+
+export function delegationState(row: ManagerDelegation) {
+  if (row.returnStatus === 'delivered') return 'returned';
+  if (row.returnStatus === 'queued') return 'returning';
+  if (row.returnStatus != null || row.decision === 'unavailable') return 'unknown';
+  if (row.decision === 'adopt') return 'adopted';
+  if (row.decision === 'defer') return 'deferred';
+  if (row.decision === 'reject') return 'rejected';
+  if (row.decision !== 'pending' && row.decision !== 'not_recorded') return 'unknown';
+  if (row.readStatus === 'supplied') return 'read';
+  return row.readStatus === 'pending' ? 'delivered' : 'unknown';
+}
+
+function runState(value: string | null): DispatchedAgentState {
+  switch (value?.toLowerCase()) {
+    case 'running': case 'active': case 'in_progress': case 'queued': case 'started': return 'running';
+    case 'completed': case 'done': case 'success': case 'passed': return 'completed';
+    case 'failed': case 'error': return 'failed';
+    case 'cancelled': case 'canceled': return 'cancelled';
+    default: return 'unknown';
+  }
+}
+
+function activity(state: DispatchedAgentState) {
+  const live = state === 'running' || state === 'dispatched' || state === 'adopted' || state === 'returning';
+  return { state, live, active: live || state === 'read' || state === 'delivered' };
+}
+
+function threadMatches(thread: Thread, goalId: string) {
+  const bound = thread.loopx?.goalId ?? thread.loopxInfo?.goalId;
+  return !thread.external && !thread.archivedAt && !thread.loopxInfo?.missing && (!bound || bound === goalId);
+}
+
+export function isDispatchEvent(ev: StoredEvent) {
+  switch (ev.type) {
+    case 'turn.done': case 'turn.error':
+    case 'tool.start': case 'tool.update': case 'tool.end':
+    case 'history.tool.start': case 'history.tool.update': case 'history.tool.end':
+    case 'history.work': return true;
+    default: return false;
+  }
+}
+
+export function extractHostSubagentsFromEvents(events: readonly StoredEvent[], goalId: string, localThreads: readonly Thread[] = []): DispatchedAgentEntry[] {
+  const ended = new Set<string>();
+  const calls = new Map<string, { turn: string; call: ProjectedSubagentTool }>();
+  // Reconnect snapshots may retain earlier raw events inside a compacted block.
+  const relevant: StoredEvent[] = [];
+  for (const event of events) {
+    if (event.type === 'history.work' && Array.isArray(event.data.liveEvents)) {
+      for (const item of event.data.liveEvents) {
+        if (item?.data && isDispatchEvent(item) && item.threadId === event.threadId && item.turnId === event.turnId) relevant.push(item);
+      }
+    }
+    if (isDispatchEvent(event)) relevant.push(event);
+  }
+  for (const ev of relevant.sort((a, b) => a.seq - b.seq)) {
+    if (!ev.turnId) continue;
+    const turn = JSON.stringify([ev.threadId, ev.turnId]);
+    if (ev.type === 'turn.done' || ev.type === 'turn.error') {
+      ended.add(turn);
+      continue;
+    }
+    const { data, type } = ev;
+    if (type === 'tool.start' || type === 'tool.update' || type === 'tool.end') {
+      const key = turn + ':' + data.id;
+      const previous = calls.get(key)?.call;
+      const call = projectSubagentTool(type, data, ev.ts, previous);
+      if (call && (!previous || previous.status === 'in_progress')) calls.set(key, { turn, call });
+      continue;
+    }
+    const projected = type === 'history.work' ? data.subagents : [data.subagent];
+    if (!Array.isArray(projected)) continue;
+    for (const call of projected) {
+      if (typeof call?.callId !== 'string' || !call.callId ||
+          !['in_progress', 'completed', 'failed', 'cancelled'].includes(call.status)) continue;
+      const key = turn + ':' + call.callId;
+      const previous = calls.get(key)?.call;
+      calls.set(key, { turn, call: { ...previous, ...call, updatedAt: call.updatedAt ?? ev.ts } });
+    }
+  }
+  return Array.from(calls, ([id, { turn, call }]) => {
+    const state = call.status === 'failed' || call.status === 'cancelled' ? call.status
+      : ended.has(turn) ? 'completed' : call.status === 'completed' ? 'dispatched' : 'running';
+    const role = safe(call.role, 80);
+    const conversationId = conversationIdOf(call) ?? null;
+    const thread = conversationId && localThreads.find(th => threadMatches(th, goalId) && th.agentSessionId === conversationId);
+    return {
+      id: 'host:' + id, goalId, agentId: call.callId, displayName: role || safe(call.typeName, 40) || 'Subagent',
+      role, conversationId, hostSurface: null, source: 'host_subagent', ...activity(state),
+      summary: null, updatedAt: call.updatedAt ?? call.startedAt ?? null, requestId: null,
+      target: thread ? { kind: 'thread', threadId: thread.id } : { kind: 'none' },
+    };
+  });
+}
+
+type GoalFields = 'goalId' | 'hostTurns' | 'subagentActivity' | 'hostWorkerObservations';
+interface DispatchInputs {
+  goalId: string;
+  goal?: Pick<LoopxGoal, GoalFields> | null;
+  detail?: Pick<LoopxGoalDetail, GoalFields> | null;
+  delegations?: readonly ManagerDelegation[];
+  threadEvents?: readonly StoredEvent[];
+  hostSubagents?: readonly DispatchedAgentEntry[];
+  localThreads?: readonly Thread[];
+  workbenchTasks?: readonly StewardTaskRecord[];
+  agents?: readonly AgentMarkInfo[] | null;
+}
+
+function summarize(entries: DispatchedAgentEntry[], corePartial: boolean,
+  workerObservationIssue: GoalDispatchedActivitySummary['workerObservationIssue']): GoalDispatchedActivitySummary {
+  const activeEntries = entries.filter(row => row.active);
+  return { entries, activeEntries, activeCount: activeEntries.length, liveCount: activeEntries.filter(row => row.live).length,
+    corePartial, workerObservationIssue };
+}
+
+export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, delegations = [], threadEvents = [],
+  hostSubagents, localThreads = [], workbenchTasks = [] }: DispatchInputs): GoalDispatchedActivitySummary {
+  const core = detail?.goalId === goalId ? detail : goal?.goalId === goalId ? goal : null;
+  const turns = core?.hostTurns;
+  const workers = core?.hostWorkerObservations;
+  const children = core?.subagentActivity;
+  const entries: DispatchedAgentEntry[] = [];
+  const overview: DispatchedAgentTarget = { kind: 'overview', goalId };
+  function entry(source: DispatchedAgentSource, id: string, agentId: string, state: DispatchedAgentState): DispatchedAgentEntry {
+    const displayName = safe(agents?.find(a => a.id === agentId)?.label, 80) || safe(agentId, 80) || 'Subagent';
+    return { id: source + ':' + id, goalId, agentId, displayName, source, ...activity(state),
+      role: null, hostSurface: null, summary: null, updatedAt: null, conversationId: null, requestId: null, target: overview };
+  }
+  const requests = new Map(delegations.filter(row => row.goalId === goalId).map(row => [row.requestId, row]));
+  for (const row of requests.values()) {
+    entries.push({ ...entry('core_delegation', row.requestId, row.agentId, delegationState(row)),
+      requestId: row.requestId, summary: safe(row.purpose), target: { kind: 'steward', goalId } });
+  }
+  for (const [index, row] of (turns?.threads ?? []).entries()) {
+    if (row.state !== 'turn_open') continue;
+    const hostSurface = safe(row.host, 60);
+    const updatedAt = row.lastEventAt ?? row.turnStartedAt ?? turns?.observedAt ?? null;
+    // Host activity has no request identity. Only the original receipt can
+    // advance a delegation, even if the recipient has just one open Turn.
+    const unique = turns?.threads.filter(th => th.agent === row.agent && th.state === 'turn_open').length === 1;
+    const matches = localThreads.filter(th => {
+      if (!threadMatches(th, goalId)) return false;
+      const binding = th.loopx;
+      if (binding?.nativeHistory) {
+        return !binding.handoff && binding.attachedAgentId === row.agent && binding.source === row.host;
+      }
+      return (binding?.managedAgentId ?? binding?.goalAgentId ?? th.agent) === row.agent;
+    });
+    const activeTasks = workbenchTasks.filter(t => t.status === 'running' && t.threadId && t.agent === row.agent);
+    const threadId = unique && (matches.length === 1 ? matches[0].id
+      : !matches.length && activeTasks.length === 1 ? activeTasks[0].threadId : null);
+    entries.push({ ...entry('core_turn', [row.agent, row.host, index].join(':'), row.agent, 'running'), hostSurface, updatedAt,
+      target: threadId ? { kind: 'thread', threadId } : overview });
+  }
+  if (children?.parentGoalId === goalId) {
+    for (const [i, row] of children.items.entries()) {
+      const role = safe(row.agentRole, 80);
+      entries.push({ ...entry('core_subagent', [row.runId, row.goalId, i].join(':'), role ?? '', runState(row.state)),
+        role, summary: safe(row.handoffSummary) });
+    }
+  }
+  const workerObservationIssue = workers?.goalId === goalId && workers.readStatus !== 'read' ? workers.readStatus : null;
+  if (workers?.goalId === goalId && workers.readStatus === 'read') {
+    for (const row of workers.rows) {
+      entries.push({ ...entry('core_worker_observation', row.obligationId + ':' + row.agentId, row.agentId,
+        row.status === 'replan_paused' ? 'paused' : 'unknown'), updatedAt: row.observedAt });
+    }
+  }
+  entries.push(...(hostSubagents?.filter(e => e.goalId === goalId && e.source === 'host_subagent')
+    ?? extractHostSubagentsFromEvents(threadEvents, goalId, localThreads)));
+  entries.sort((a, b) => Number(b.active) - Number(a.active) || Number(b.live) - Number(a.live) ||
+    (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0) || a.id.localeCompare(b.id));
+  const partial = (!core && entries.length > 0) ||
+    (!!turns && (!turns.complete || turns.threads.some(row => row.state === 'unknown'))) ||
+    (children?.parentGoalId === goalId && children.childCount > children.visibleChildCount);
+  return summarize(entries, partial, workerObservationIssue);
+}
+
+export function filterSidebarDispatchedEntries(summary: GoalDispatchedActivitySummary, localThreads: readonly Thread[]) {
+  return summary.activeEntries.filter(entry => {
+    if (entry.source === 'core_delegation' || entry.source === 'host_subagent') return true;
+    return !representedHostTurn(entry, localThreads) && !localThreads.some(th =>
+      threadMatches(th, entry.goalId) && (th.status === 'running' || th.waiting)
+      && (th.agent === entry.agentId || th.loopx?.goalAgentId === entry.agentId));
+  });
+}
+
+/** Never merge parallel lanes or use an executor name to claim a native source. */
+export function representedHostTurn(entry: DispatchedAgentEntry, threads: readonly Thread[]) {
+  const target = entry.target;
+  return entry.source === 'core_turn' && target.kind === 'thread' && threads.some(thread =>
+    thread.id === target.threadId && threadMatches(thread, entry.goalId) && !thread.loopx?.handoff
+    && thread.loopx?.attachedAgentId === entry.agentId && thread.loopx.source === entry.hostSurface);
+}
+
+export function filterDockDispatchedEntries(summary: GoalDispatchedActivitySummary, workbenchTasks: readonly StewardTaskRecord[]) {
+  const entries = summary.entries.filter(entry => {
+    const target = entry.target;
+    return entry.source !== 'core_turn' || target.kind !== 'thread' ||
+      !workbenchTasks.some(task => task.status === 'running' && task.agent === entry.agentId && task.threadId === target.threadId);
+  });
+  return summarize(entries, summary.corePartial, summary.workerObservationIssue);
+}

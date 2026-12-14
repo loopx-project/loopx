@@ -179,7 +179,12 @@ On macOS, adopting a different Chat runtime reuses Core's existing managed
 listener replacement. The loaded original manager supplies its explicit store
 route; the same accepted-work fence protects its queued and active Turns through
 restart. A private bootstrap does not need to match a desktop Python template.
-While work is pending the window explains the wait and retries automatically.
+When Core defers activation with `chat_work_pending` and the existing Chat
+listener still passes its readiness probe, the shared Workbench opens with
+its own validated launch URL. The supervisor retries only Chat in the
+background with backoff. It records runtime adoption only after Chat connects.
+Private windows, the legacy dashboard and unverified services keep their
+normal startup checks.
 Native-account pending work and missing/incompatible provider bindings retain
 Core's specific reason in the recovery view and diagnostics. A deferred handoff
 does not claim that services were changed or rolled back. Missing components
@@ -191,11 +196,13 @@ installing anything; its receipt is a restart request, not readiness proof.
 
 macOS 切换 Chat 运行时时复用 Core 已有的受管替换入口，由正在运行的原管理器提供
 明确存储路由，并在重启期间保留排队及在途任务保护。私有启动包装无需匹配桌面的
-Python 模板；任务未结束时窗口说明等待原因并自动重试。来源或任务状态未知时，
+Python 模板。若 Core 因已有请求暂缓切换，且当前 Chat 服务仍通过就绪检查，
+共享 Workbench 先打开，后台自动重试切换。连接目标服务后才记录运行时采用结果。
+隔离窗口和旧版面板仍按原流程启动。来源或任务状态未知时，
 不退回直接杀进程，也不启动第二消费者。上述 activate 命令只重试已安装服务的采用，
 不重新安装；返回重启请求后仍需独立核验服务身份与就绪状态。
 
-The startup recovery view distinguishes accepted work from unverified state.
+For the legacy dashboard, startup distinguishes accepted work from unverified state.
 These before/after images use a synthetic native snapshot to show the copy only;
 they do not establish service readiness or request completion. The managed
 restart fence and independent readiness readback qualify those separately.
@@ -239,7 +246,7 @@ CLIs without that readback can use the automatic App-owned fallback.
 
 When the App selects a different runtime, the standard macOS Core Chat
 LaunchAgent must load that executable too. Restarting an unchanged LaunchAgent
-only starts its previous runtime again. Before opening the workspace, the App
+only starts its previous runtime again. During startup, the App
 uses Core's existing `update activate --service chat --runtime-executable` owner
 to align Core without requiring or restarting an optional standalone Status
 LaunchAgent, preserving its registry, runtime root, accounts, tool arguments
@@ -270,7 +277,7 @@ retry-count latch. Once the services qualify, the workspace opens without a
 click or reload. The startup screen shows the next automatic retry; waiting is
 visually idle, with details available in **Recovery & updates**. **Retry now**
 is optional and resets the delay through the native supervisor, preserving the
-selected runtime. Pending Chat work retains its existing automatic retry.
+selected runtime. A busy but responsive Chat service allows the shared Workbench to open during retries.
 Before any stop or write, alignment verifies the original literal launcher,
 the actual `serve-status`/`chat` command position and its loopback endpoint;
 a standard label alone never qualifies a custom service. Interrupted handoffs

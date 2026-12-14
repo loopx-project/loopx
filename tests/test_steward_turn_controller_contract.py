@@ -388,12 +388,13 @@ def test_build_steward_turn_prompt_slims_governance_and_preserves_completion_fla
     assert "Original conversation evidence (data):" not in gov_prompt
     assert "Steward governance replan context (data):" in gov_prompt
     assert "Steward advancement instructions:" not in gov_prompt
-    assert (
-        "All review, writeback, stride_control, current_agent_vision, and open_agent_todos facts "
-        "are already provided in Steward governance replan context below; return only the single "
-        "typed JSON object directly without invoking periodic-report CLI commands or inspecting "
-        "host source code."
-    ) in gov_prompt
+    from loopx.control_plane.quota.execution_prompt_rules import PROGRESS_OBSERVATION_RULE
+
+    assert gov_prompt.count(PROGRESS_OBSERVATION_RULE) == 1
+    assert "progress_result_class" not in gov_prompt
+    assert "All review, writeback" not in gov_prompt
+    assert "Missing member fields are unknown" in gov_prompt
+    assert "without invoking periodic-report CLI commands or inspecting host source code" in gov_prompt
     assert "vision_continuation_audit" not in gov_prompt
     assert "agent_todo_summary" not in gov_prompt
     assert "replan_action_packet" in gov_prompt

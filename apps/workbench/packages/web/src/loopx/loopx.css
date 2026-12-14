@@ -1190,6 +1190,12 @@
   color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums;
 }
 .original-selection summary { cursor: pointer; }
+.original-selection details { min-width: 0; overflow-wrap: anywhere; }
+.original-register-fields .pop, .original-launch-bar .pop { min-width: 0; max-width: 100%; }
+.original-register-fields small, .original-launch-bar small { overflow-wrap: anywhere; }
+.original-register-fields .managed-model, .original-launch-bar .managed-model {
+  max-width: 100%; white-space: normal; overflow-wrap: anywhere;
+}
 .original-selection small { overflow-wrap: anywhere; }
 .original-messages { list-style: none; padding: 0; margin: 16px 0; display: grid; gap: 16px; }
 .original-messages .message-time { margin: 4px 0 0; }

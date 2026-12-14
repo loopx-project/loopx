@@ -102,17 +102,9 @@ def apply_context_machine_options(
     using_default = False
     value: dict[str, Any] = {}
     if explicit is None:
-        from ..capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
-        from ..capabilities.machine_configuration.store import read_machine_configuration
+        from ..capabilities.machine_configuration.context_delivery import read_context_delivery_defaults
 
-        machine_registry = build_builtin_machine_configuration_registry()
-        configuration = read_machine_configuration(
-            runtime_root, registry=machine_registry, namespace_ids=("context_delivery",),
-        )
-        value = (configuration or {}).get("namespaces", {}).get("context_delivery")
-        using_default = value is None
-        if using_default:
-            value = machine_registry.resolve("context_delivery").public_descriptor()["configuration_template"]
+        value, using_default = read_context_delivery_defaults(runtime_root)
         if value["mode"] == "off":
             from ..capabilities.machine_configuration.context_delivery import INDEPENDENT_CONTEXT_SCHEMA
 

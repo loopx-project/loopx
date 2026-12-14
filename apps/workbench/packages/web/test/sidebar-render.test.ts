@@ -422,13 +422,41 @@ test('three-tab segment (Chat / loop / Steward) stays mutually exclusive, scopes
     assert.deepEqual(visibleIds().sort(), ['alpha-loop', 'beta-loop']);
     assert.equal(stewardLeaves, 0);
 
+    // The Goal header stays a single line, even when its live member rows are collapsed.
+    const selected: string[] = [];
+    const coreDirectory = { pending: false, failure: null, retry() {}, open(id: string) { selected.push(id); },
+      goals: [{ goalId: 'g-beta-loop', title: 'Beta', activationState: 'active', hostTurns: {
+        observedAt: '2026-05-01T10:00:00Z', complete: true, threads: [
+          { agent: 'reviewer', host: 'acp', state: 'turn_open' as const, lastEventAt: null },
+        ],
+      } }],
+    };
+    await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, coreDirectory })));
+    const dispatchRow = renderer.root.findByProps({ 'data-testid': 'sidebar-dispatched-row' });
+    assert.equal(dispatchRow.props['data-dispatch-source'], 'core_turn');
+    assert.equal(dispatchRow.type, 'summary');
+    assert.equal(dispatchRow.props.onClick, undefined, 'an observed turn has no conversation to select');
+    assert.equal(dispatchRow.parent?.type, 'details');
+    assert.equal(dispatchRow.parent!.findByType('strong').children.join(''), 'acp');
+    assert.deepEqual(selected, []);
     // Collapse one Goal without hiding other Goals.
     const beta = renderer.root.findByProps({ 'data-loop-goal': 'g-beta-loop' });
     const toggle = beta.findByProps({ className: 'loop-goal-toggle' });
     await act(async () => { toggle.props.onClick(); });
     assert.deepEqual(visibleIds(), ['alpha-loop']);
     assert.equal(toggle.props['aria-expanded'], false);
+    assert.equal(beta.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
+    const heading = beta.findByProps({ className: 'loop-goal-title' });
+    heading.props.onClick();
+    assert.deepEqual(selected, ['g-beta-loop'], 'the Goal title still opens its reader');
+    assert.equal(heading.findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 1);
+    assert.equal(heading.findAllByType('br').length, 0);
     await act(async () => { toggle.props.onClick(); });
+    await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, coreDirectory: {
+      ...coreDirectory, goals: [{ ...coreDirectory.goals[0], hostTurns: null }],
+    } })));
+    assert.equal(beta.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
+    assert.equal(heading.findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 0);
     assert.deepEqual(visibleIds().sort(), ['alpha-loop', 'beta-loop']);
 
     // Enter Steward tab: only Steward is active, waiting dot visible.
@@ -785,6 +813,28 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     assert.equal(renderer.root.findAllByProps({ className: 'goal-files-row sidebar-core-goal' }).length, 0);
     assert.equal(renderer.root.findAllByProps({ className: 'group-empty top' }).length, 0);
     assert.equal(renderer.root.findByProps({ className: 'loop-goals-nav-count' }).children.join(''), '2');
+    const original = { goalId: 'g-managed', agentId: 'release-reviewer', sessionId: 'receiver',
+      executorId: 'local-adapter', instance: 'current', updatedAt: null };
+    await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [],
+      coreDirectory: { ...coreDirectory, goals: [], pending: true, originals: new Map([['g-managed', [
+        { ...original, goalTitle: 'Release checks' },
+      ]]]) },
+    })));
+    assert.equal(renderer.root.findAllByProps({ title: 'release-reviewer · local-adapter' }).length, 1);
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'loop-goal-new-chat-g-managed' }).length, 0);
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'loop-goal-rename-g-managed' }).length, 0);
+    let selectedReceiver;
+    await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [],
+      coreDirectory: { ...coreDirectory, originals: new Map([['g-managed', [original]]]),
+        openOriginal: row => { selectedReceiver = row; } },
+    })));
+    const receiver = renderer.root.findByProps({ title: 'release-reviewer · local-adapter' });
+    await act(async () => receiver.props.onClick());
+    assert.equal(selectedReceiver, original);
+    assert.equal(opened.length, 0);
+    await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [],
+      needsYouGoals: new Set(['g-managed']), coreDirectory })));
+
     assert.match(JSON.stringify(renderer.toJSON()), /loop-goals-nav-needs/);
     await act(async () => { goalsEntry.props.onClick(); });
     assert.equal(pageOpens, 1);
@@ -814,6 +864,22 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [bound], external, coreDirectory })); });
     assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-goals-entry' }).length, 1);
     assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 0);
+    const add = { 'data-testid': 'loop-goal-new-chat-g-managed' };
+    assert.equal(renderer.root.findAllByProps(add).length, 0, 'read-only directory');
+    const created: string[] = [];
+    const writable = { ...coreDirectory, newChat: (id: string) => created.push(id) };
+    const stopped = { ...bound, id: 'paused-thread', loopxInfo: { ...bound.loopxInfo, goalId: 'g-paused' } };
+    const groups = { ...baseProps, selectedId: null, threads: [bound, stopped], coreDirectory: writable };
+    await act(async () => renderer.update(createElement(Sidebar, groups)));
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'loop-goal-new-chat-g-paused' }).length, 0);
+    const button = renderer.root.findByProps(add);
+    assert.equal(button.props['aria-label'], t('sidebar.newInGoal', 'Release checks'));
+    let prevented = false;
+    await act(async () => button.props.onClick({ stopPropagation() { prevented = true; } }));
+    assert.equal(prevented, true);
+    assert.deepEqual(created, ['g-managed']);
+    await act(async () => renderer.update(createElement(Sidebar, { ...groups, hostDown: true })));
+    assert.equal(renderer.root.findAllByProps(add).length, 0);
 
     const renameId = { 'data-testid': 'loop-goal-rename-g-managed' };
     assert.equal(renderer.root.findAllByProps(renameId).length, 0);

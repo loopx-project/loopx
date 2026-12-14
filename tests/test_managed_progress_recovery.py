@@ -733,3 +733,30 @@ def test_managed_spend_preserves_refusals_on_fresh_admission(steward, tmp_path, 
     assert not progress.recovered_progress(store, turn)
     path = progress.turn_journal_path(root, goal_id=actor["goal_id"], turn_key=result["resume_turn_key"])
     assert progress.load_turn_journal(path)["host_attempt_count"] == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_automatic_wake_keeps_attempt_until_prior_execution_lease_ends(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from test_native_steward_private import finish
+
+    service, session, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    sid, agent = session["session_id"], owner["agent_id"]
+    target = ["--goal-id", owner["goal_id"], "--todo-id", task]
+    cli(runtime, "handoff-mode", "set", "--goal-id", owner["goal_id"], "--mode", "hard_lease")
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+    original = cli(runtime, "task-lease", "acquire", *target, "--owner", agent,
+                   "--idempotency-key", "managed-session.earlier")["lease"]
+    before = capture.read_bytes()
+    for _ in range(2):
+        assert continuation.advance_idle_session(service, actor) is None
+    assert capture.read_bytes() == before
+    assert cli(runtime, "task-lease", "inspect", *target)["lease"] == original
+    cli(runtime, "task-lease", "release", *target, "--owner", agent, "--expected-version", str(original["version"]),
+        "--idempotency-key", original["idempotency_key"])
+    task_turn = continuation.advance_idle_session(service, actor)
+    assert task_turn and not task_turn["client_turn_id"].endswith(".precommit-retry")
+    result = finish(runtime, task_turn)["response"]["native_loopx"]
+    assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1

@@ -24,15 +24,16 @@ from .steward_turn_common import (
 
 _GOVERNANCE_CONTRACT_REMINDER = (
     "\nGovernance contract reminder: Settle the pending autonomous replan by returning `result_kind='replan_required'` (or `'wait'` only if required evidence is genuinely unavailable). "
-    "If you emit `delivery_outcome='outcome_gap'`, you MUST also supply `progress_result_class='blocked'`, `progress_blocker_id`, and `progress_evidence_id`; "
-    "otherwise use `'outcome_progress'` or omit `delivery_outcome`. "
     "Keep each `work_evidence` and `validation_evidence` item <=200 chars (1-8 public-safe items, <=1200 chars total per field) with zero local file paths. "
     "When `Steward governance replan context` supplies `writeback`: set `agent_vision_json` (JSON string of `goal_vision_replan_contract_v0`) keeping total counted text <=1400 chars (hard cap 1800; keep each `stride_decision` plan/reason/probe field <=60 chars), and omit `vision_unchanged_reason`. "
     "If keeping `current_agent_vision.vision_patch` identical, set `path_delta_mode='unchanged'` and `path_delta.outcome='continue'` (or `'no_change'`); if updating any `vision_patch` field or creating an initial baseline, set `path_delta_mode='material_replan'` and `path_delta.outcome='replan'`. "
     "Populate `path_delta.evidence_refs` from `review.recent_evidence` (1-3 IDs), `todo_delta` (<=8) using `retain:<todo_id>` for every ID in `review.current_agent_overdue_ready_deferred_todo_ids` first, then verified `open_agent_todos`. If the overdue count exceeds the supplied IDs, return `wait`. When `writeback.stride_control.required_on_periodic_review` is true include `agent_vision.stride_decision` using `stride_control.compact_authoring` (`stride_decision_v3`: string axes + 2-field `next_probe`) or full `stride_control` (`stride_decision_v2`), with exact `reference_context_id` and `reference_obligation_id` from `stride_control` (plus `previous_review` when `previous_decision_ref` is non-null). "
     "For `previous_review`, set `reference_decision_ref` to `review.decision_followthrough.previous_decision.evidence_ref` and populate `evidence_refs` ONLY with delivered `evidence_ref` IDs from `review.recent_evidence`, `review.decision_followthrough.observations`, or `review.decision_followthrough.ordinary_work.evidence` (never cite `previous_decision.evidence_ref`, `history_evidence_ref`, or undelivered IDs). "
     "If `review.decision_followthrough.observations` and `ordinary_work.evidence` are empty, set `adoption='unknown'`, `information_gain='unknown'`, and `goal_gain='unknown'`; if `planned_work` is non-empty and none of your cited `evidence_refs` appear in `planned_work[*].observation_refs` or `ordinary_evidence_refs` (or `execution_and_goal_gain=='unknown'`), set `adoption='unknown'` and `goal_gain='unknown'`. "
-    "All review, writeback, stride_control, current_agent_vision, and open_agent_todos facts are already provided in Steward governance replan context below; return only the single typed JSON object directly without invoking periodic-report CLI commands or inspecting host source code."
+    "The review and writeback excerpts below are bounded. Use the supplied Quota readers for missing details. "
+    "A null current_agent_vision means no active plan. Missing member fields are unknown. "
+    "Open Todos may include unclaimed work. Check ownership before retaining a task. "
+    "Return only the single typed JSON object without invoking periodic-report CLI commands or inspecting host source code."
 )
 
 _STEWARD_ADVANCEMENT_INSTRUCTIONS = (
@@ -167,8 +168,13 @@ def governance_replan_context(
     from ...cli_commands.quota_native_context import read_replan_view
     from ...control_plane.goals.goal_frontier.semantic_history import latest_agent_vision_from_status_payload
     from ...control_plane.todos.list_readback import list_goal_todos
-    from .steward_commands import NativeStewardCommandError, native_command, native_goal_source
+    from ...history import collect_history
+    from .steward_commands import NativeStewardCommandError, native_goal_source
 
+    goal_id = as_str(actor.get("goal_id")).strip()
+    agent_id = as_str(actor.get("agent_id")).strip()
+    if not goal_id or not agent_id:
+        return {}
     model_input = as_optional_dict(authority.get("_model_input"))
     detail_ref = as_optional_dict(model_input.get("detail_ref")) if model_input is not None else None
     detail_packet = as_optional_dict(detail_ref.get("replan_action_packet")) if detail_ref is not None else None
@@ -179,15 +185,26 @@ def governance_replan_context(
         else auth_packet
     )
 
-    def _read_stage(cmd_str: object) -> dict[str, object] | None:
+    obligation = as_mapping(authority.get("autonomous_replan_obligation"))
+    context = as_mapping(obligation.get("replan_context"))
+    expected = {
+        "goal_id": goal_id, "agent_id": agent_id,
+        "obligation_id": obligation.get("obligation_id") or as_mapping(auth_packet).get("obligation_id"),
+        "context_id": context.get("context_id"),
+    }
+
+    def _read_stage(stage: str, cmd_str: object) -> dict[str, object] | None:
         if not isinstance(cmd_str, str) or not cmd_str.strip():
             return None
         try:
             tokens = shlex.split(cmd_str)
             q_idx = tokens.index("quota")
             parsed = _build_selected_parser("quota").parse_args(tokens[q_idx:])
+            if parsed.quota_command != "replan-view" or parsed.replan_stage != stage:
+                return None
             view = read_replan_view(parsed)
-            if isinstance(view, Mapping) and view.get("ok") is True:
+            if (isinstance(view, Mapping) and view.get("ok") is True
+                    and all(value is None or view.get(key) == value for key, value in expected.items())):
                 return as_dict(view)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, EffectRuntimeRejected, SystemExit):
             return None
@@ -195,7 +212,7 @@ def governance_replan_context(
 
     payload: dict[str, object] = {}
     if packet is not None:
-        review_view = _read_stage(packet.get("review"))
+        review_view = _read_stage("review", packet.get("review"))
         if review_view is not None:
             core_goal = as_optional_dict(review_view.get("core_goal"))
             evidence_raw = review_view.get("evidence")
@@ -214,7 +231,7 @@ def governance_replan_context(
                 **_review_deferred(review_view, actor.get("agent_id")),
                 **({"todo_meta_goals": review_view["todo_meta_goals"]} if "todo_meta_goals" in review_view else {}),
             }
-        writeback_view = _read_stage(packet.get("writeback"))
+        writeback_view = _read_stage("writeback", packet.get("writeback"))
         if writeback_view is not None:
             payload["writeback"] = {
                 "obligation_id": writeback_view.get("obligation_id"),
@@ -223,38 +240,37 @@ def governance_replan_context(
                 "writeback_contract": writeback_view.get("writeback_contract"),
                 "stride_control": writeback_view.get("stride_control"),
             }
-    goal_id = str(actor["goal_id"])
-    agent_id = str(actor["agent_id"])
-    try:
-        status_payload = native_command(host.controller, ["status", "--goal-id", goal_id])
-        latest_vision = latest_agent_vision_from_status_payload(status_payload, goal_id=goal_id, agent_id=agent_id)
-        if isinstance(latest_vision, Mapping):
-            typed_vision = as_dict(latest_vision)
-            payload["current_agent_vision"] = {
-                k: typed_vision.get(k)
-                for k in ("schema_version", "state", "vision_patch", "todo_delta")
-                if typed_vision.get(k) is not None
-            }
-    except (NativeStewardCommandError, OSError, ValueError, KeyError, TypeError, RuntimeError):
-        pass
     try:
         registry_path, runtime_root = native_goal_source(host.controller, goal_id)
-        agent_todos = as_dict_list(
-            as_mapping(
-                list_goal_todos(
-                    registry_path=registry_path,
-                    runtime_root_arg=str(runtime_root),
-                    goal_id=goal_id,
-                    role="agent",
-                )
-            ).get("todos")
+    except (NativeStewardCommandError, OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return payload
+    try:
+        # Use the same semantic lane as Quota. The display limit does not
+        # truncate its active vision or revive a retired one.
+        history = collect_history(
+            registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id,
+            agent_lane_id=agent_id, limit=1,
+        )
+        vision = latest_agent_vision_from_status_payload(
+            {"run_history": history}, goal_id=goal_id, agent_id=agent_id,
+        )
+        payload["current_agent_vision"] = None if vision is None else {
+            k: vision[k] for k in ("schema_version", "state", "vision_patch", "todo_delta")
+            if vision.get(k) is not None
+        }
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        pass
+    try:
+        member = list_goal_todos(
+            registry_path=registry_path, runtime_root_arg=str(runtime_root),
+            goal_id=goal_id, role="agent", agent_id=agent_id, status="open",
+            limit=16, include_acceptance=False,
         )
         payload["open_agent_todos"] = [
-            {k: row.get(k) for k in ("todo_id", "task_class", "priority", "target_key", "title")}
-            for row in agent_todos
-            if row.get("status") == "open"
-        ][:16]
-    except (NativeStewardCommandError, OSError, ValueError, KeyError, TypeError, RuntimeError):
+            {k: row.get(k) for k in ("todo_id", "task_class", "priority", "target_key", "title", "claimed_by")}
+            for row in as_dict_list(member["todos"])
+        ]
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         pass
     return payload
 

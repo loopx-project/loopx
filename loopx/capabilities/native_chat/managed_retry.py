@@ -464,13 +464,13 @@ def _journal_observation(
     from ...paths import validate_goal_id_path_segment
 
     key = execution.get("resume_turn_key")
-    if not isinstance(key, str) or execution.get("settlement_result") is not None:
+    if not isinstance(key, str) or (not review and execution.get("settlement_result") is not None):
         return None
     try:
         goal = validate_goal_id_path_segment(actor["goal_id"])
         _, root = native_goal_source(controller, goal)
         journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
-        if not journal or journal.get("settlement_result") is not None:
+        if not journal or journal.get("settlement_result") != execution.get("settlement_result"):
             return None
         proof = interpret_turn_journal_projection(
             journal, goal_id=goal, agent_id=actor["agent_id"], turn_key=key, retry_failed=review,
@@ -509,6 +509,7 @@ def _journal_observation(
             facts.update(
                 automatic=turn.get("_automatic_continuation"), route=plan["route"],
                 recovery=proof["recovery_decision"], validation_stage=journal["validation_stage"],
+                settlement_matches=journal.get("settlement_result") is not None,
                 validation=journal["task_validation"], host_kind=journal["host_result"]["result_kind"],
                 obligation=obligation["obligation_id"], context=obligation["replan_context"]["context_id"],
                 delivered=packet["stride_control"]["reference_context_id"],
@@ -567,7 +568,7 @@ def next_replan_attempt(
             if not completed or not execution:
                 return None, None
             evidence = None
-            if execution.get("result_kind") == "validation_failed":
+            if execution.get("result_kind") in ("validation_failed", "writeback_failed"):
                 evidence = _journal_observation(service.controller, actor, previous, execution, review=True)
             waits.append(ScheduledTurnCheck(execution, review_observation=evidence))
             ends.append(completed.timestamp())

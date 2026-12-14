@@ -1,0 +1,182 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { StewardTaskRecord, Thread } from '../src/api';
+import type { ManagerDelegation } from '../src/loopx/manager';
+import { deriveGoalDispatchedAgents as derive, extractHostSubagentsFromEvents as extract,
+  filterDockDispatchedEntries, filterSidebarDispatchedEntries } from '../src/loopx/goal-dispatch-activity';
+import { parseLoopxStatus, type HostTurnThread } from '../src/loopx/status';
+import type { StoredEvent } from '../src/timeline';
+
+const goalId = 'g';
+const at = '2026-05-01T10:00:00Z';
+const turn = (state: HostTurnThread['state'], agent = 'worker'): HostTurnThread =>
+  ({ state, agent, host: 'acp', lastEventAt: at });
+const goal = (...threads: HostTurnThread[]) => ({ goalId, hostTurns: { threads, observedAt: at, complete: true } });
+const delegation = (patch: Partial<ManagerDelegation> = {}): ManagerDelegation => ({
+  goalId, requestId: 'r', agentId: 'worker', purpose: 'Audit /data00/home/example/project', decision: 'pending',
+  readStatus: 'pending', returnStatus: null, ...patch,
+});
+const ev = (seq: number, type: string, data: StoredEvent['data'] = {}, turnId = 't'): StoredEvent =>
+  ({ threadId: 'parent', type, seq, data, turnId, ts: at });
+const start = ev(1, 'tool.start', { id: 'worker', tool: 'invoke_subagent', status: 'in_progress',
+  input: { Role: '  audit ', TypeName: 'reviewer', Prompt: 'private' } });
+
+test('only observed open turns count, with partial coverage separate from activity and scoped detail preferred', () => {
+  assert.deepEqual(derive({ goalId }), { entries: [], activeEntries: [], activeCount: 0, liveCount: 0,
+    corePartial: false, workerObservationIssue: null });
+  const active = goal(turn('turn_open'), turn('unknown'), turn('archived'), turn('idle'));
+  const result = derive({ goalId, goal: active, detail: { ...goal(), goalId: 'foreign' } });
+  assert.equal(result.corePartial, true);
+  assert.deepEqual(result.entries.map(e => [e.source, e.state, e.active, e.live]), [['core_turn', 'running', true, true]]);
+  const idle = goal(turn('idle'));
+  idle.hostTurns.complete = false;
+  const scoped = derive({ goalId, goal: active, detail: idle });
+  assert.equal(scoped.corePartial, true);
+  assert.equal(scoped.entries.length, 0);
+});
+
+test('delegation state comes exclusively from decision, receipt, and return status', () => {
+  const cases: [Partial<ManagerDelegation>, string, boolean, boolean][] = [
+    [{}, 'delivered', true, false], [{ decision: 'not_recorded', readStatus: 'supplied' }, 'read', true, false],
+    [{ decision: 'adopt' }, 'adopted', true, true], [{ decision: 'defer' }, 'deferred', false, false],
+    [{ decision: 'reject' }, 'rejected', false, false], [{ returnStatus: 'queued' }, 'returning', true, true],
+    [{ returnStatus: 'delivered', decision: 'adopt' }, 'returned', false, false],
+    [{ returnStatus: 'unavailable', decision: 'adopt' }, 'unknown', false, false],
+    [{ decision: 'unavailable' }, 'unknown', false, false], [{ decision: 'adopt later' }, 'unknown', false, false],
+  ];
+  for (const [patch, state, active, live] of cases) {
+    const result = derive({ goalId, delegations: [delegation(), delegation(patch), delegation({ goalId: 'other' })] });
+    assert.deepEqual(result.entries.map(e => [e.state, e.active, e.live, e.requestId, e.target]),
+      [[state, active, live, 'r', { kind: 'steward', goalId }]]);
+    assert.doesNotMatch(result.entries[0].summary!, /\/data00|\/home/);
+  }
+});
+
+test('child run state is explicit, stale and unreadable worker receipts never imply liveness', () => {
+  const states = ['running', 'active', 'in_progress', 'queued', 'started', 'completed', 'done', 'success', 'passed',
+    'failed', 'error', 'cancelled', 'canceled', 'not running'];
+  const parsed = parseLoopxStatus({ run_history: { goals: [{ id: goalId, subagent_activity: {
+    source: 'run_history', parent_goal_id: goalId, child_count: states.length, visible_child_count: states.length,
+    completed_count: 4, active_count: 5, quota_spend_slots: 0, items: states.map(state => ({ state, agent_role: 'audit' })),
+  }, host_worker_observations: { goal_id: goalId, read_status: 'read',
+    rows: ['replan_paused', 'replan_outcome_unknown'].map(status => ({
+      agent_id: 'worker', status, obligation_id: status, observed_at: at,
+    })) } }] } }).goals[0];
+  const result = derive({ goalId, goal: parsed });
+  assert.equal(result.liveCount, 5);
+  assert.ok(result.activeEntries.every(e => e.source === 'core_subagent' && e.target.kind === 'overview'));
+  const count = (state: string) => result.entries.filter(e => e.state === state).length;
+  assert.deepEqual(['running', 'completed', 'failed', 'cancelled', 'paused', 'unknown'].map(count), [5, 4, 2, 2, 1, 2]);
+  assert.ok(result.entries.filter(e => e.source === 'core_worker_observation').every(e => !e.live && !e.active));
+  for (const readStatus of ['stale', 'unreadable'] as const) {
+    const issue = derive({ goalId, goal: { goalId, hostWorkerObservations: { ...parsed.hostWorkerObservations!, readStatus } } });
+    assert.equal(issue.workerObservationIssue, readStatus);
+    assert.deepEqual(issue.entries, []);
+  }
+});
+
+test('native calls survive compaction and close with their own turn, never with a sibling turn', () => {
+  const update = ev(2, 'tool.update', { id: 'worker', output: { conversation_id: 'child-01' } });
+  const finish = ev(3, 'tool.end', { id: 'worker', status: 'completed' });
+  const child = { id: 'thread', agentSessionId: 'child-01' } as Thread;
+  const call = { callId: 'worker', role: 'audit', conversationId: 'child-01', status: 'completed' };
+  assert.equal(extract([start], goalId)[0].state, 'running');
+  for (const events of [[finish, start, update], [ev(1, 'history.work', { subagents: [call], liveEvents: [start] })],
+    [ev(1, 'history.work', { subagents: null, liveEvents: [start, update, finish] })],
+    [ev(1, 'history.tool.start', { subagent: { ...call, status: 'in_progress' } }), ev(3, 'history.tool.end', { subagent: call })]]) {
+    const entries = extract([...events, ev(4, 'turn.done', {}, 'another')], goalId);
+    assert.equal(entries.length, 1);
+    const row = entries[0];
+    assert.deepEqual([row.source, row.displayName, row.conversationId, row.state, row.live, row.active, row.target.kind],
+      ['host_subagent', 'audit', 'child-01', 'dispatched', true, true, 'none']);
+    assert.deepEqual(extract(events, goalId, [child])[0].target, { kind: 'thread', threadId: 'thread' });
+    assert.doesNotMatch(JSON.stringify(row), /private/);
+    for (const type of ['turn.done', 'turn.error']) {
+      const closed = extract([...events, ev(5, type)], goalId)[0];
+      assert.deepEqual([closed.state, closed.live, closed.active], ['completed', false, false]);
+    }
+  }
+  for (const status of ['failed', 'cancelled']) {
+    const row = extract([start, ev(2, 'tool.end', { id: 'worker', status }), ev(3, 'turn.error')], goalId)[0];
+    assert.deepEqual([row.state, row.live, row.active], [status, false, false]);
+  }
+  assert.equal(extract([start, ev(2, 'turn.done')], goalId)[0].live, false);
+});
+
+test('ignore prose, lookalike tools, unpaired results, and invalid destinations', () => {
+  assert.deepEqual(extract([ev(1, 'message.delta', { text: 'invoke_subagent' }),
+    ev(2, 'tool.start', { id: 'x', tool: 'invoke_subagent_extra', title: 'invoke_subagent', input: { Role: 'audit' } }),
+    ev(3, 'tool.end', { id: 'x', tool: 'invoke_subagent', status: 'completed' }),
+    ev(4, 'history.work', { subagents: null })], goalId), []);
+  for (const [output, expected] of [['conversationId: valid-01', 'valid-01'], ['{"conversationId":"valid-02"}', 'valid-02'],
+    ['I saw conversationId: bad-01', null], [{ conversationId: '/Users/example' }, null], [{ conversation_id: 'tiny' }, null]]) {
+    const row = extract([start, ev(2, 'tool.end', { id: 'worker', output, status: 'completed' })], goalId)[0];
+    assert.equal(row.conversationId, expected);
+  }
+});
+
+test('an open host Turn does not establish which request an agent is working on', () => {
+  const a = delegation({ requestId: 'a' });
+  const b = delegation({ requestId: 'b', readStatus: 'supplied' });
+  for (const delegations of [[a], [a, b], [b, a]]) {
+    const result = derive({ goalId, delegations, goal: goal(turn('turn_open')) });
+    const requests = result.entries.filter(e => e.source === 'core_delegation');
+    assert.equal(requests.length, delegations.length);
+    for (const row of requests) {
+      assert.equal(row.state, row.requestId === 'a' ? 'delivered' : 'read');
+      assert.equal(row.hostSurface, null);
+      assert.equal(row.updatedAt, null);
+      assert.equal(row.live, false);
+      assert.equal(row.target.kind, 'steward');
+    }
+    const running = result.entries.filter(e => e.live);
+    assert.deepEqual(running.map(e => [e.source, e.hostSurface, e.requestId]), [['core_turn', 'acp', null]]);
+  }
+});
+
+test('deduplicate only represented work, keeping the native call distinct and using exact thread targets', () => {
+  const local = { id: 'local', agent: 'worker', status: 'running' } as Thread;
+  const task = { agent: 'worker', threadId: 'local', status: 'running' } as StewardTaskRecord;
+  const params = { goalId, goal: goal(turn('turn_open')), threadEvents: [start], localThreads: [local] };
+  const result = derive({ ...params, delegations: [delegation({ decision: 'adopt' })] });
+  assert.equal(result.entries.length, 3);
+  assert.equal(result.entries.find(e => e.source === 'core_delegation')?.hostSurface, null);
+  assert.equal(filterDockDispatchedEntries(result, [task]).entries.length, 2);
+  for (const th of [local, { ...local, status: 'idle' as const, waiting: true }]) {
+    assert.deepEqual(filterSidebarDispatchedEntries(result, [th]).map(e => e.source).sort(), ['core_delegation', 'host_subagent']);
+  }
+  const plain = derive(params);
+  assert.equal(filterDockDispatchedEntries(plain, [{ ...task, threadId: 'other' }]).activeCount, 2);
+  const filtered = filterDockDispatchedEntries(plain, [task]);
+  assert.deepEqual(filtered.entries.map(e => e.source), ['host_subagent']);
+  assert.equal(filtered.liveCount, 1);
+});
+
+test('the same agent on distinct Core hosts is never collapsed onto one local task', () => {
+  const task = { status: 'running', agent: 'worker', threadId: 'work' } as StewardTaskRecord;
+  const local = { id: 'work', agent: 'worker', status: 'running' } as Thread;
+  const result = derive({ goalId, localThreads: [local], workbenchTasks: [task],
+    goal: goal(turn('turn_open'), { ...turn('turn_open'), host: 'desktop', lastEventAt: '2026-06-01T00:00:00Z' }) });
+  assert.deepEqual(filterDockDispatchedEntries(result, [task]).entries.map(row => row.hostSurface), ['desktop', 'acp']);
+  const collision = { ...local, agentSessionId: 'session-1', loopxInfo: { goalId: 'elsewhere' } } as Thread;
+  const end = ev(2, 'tool.end', { id: 'worker', status: 'completed', output: { conversationId: 'session-1' } });
+  assert.equal(extract([start, end], goalId, [collision])[0].target.kind, 'none');
+  assert.equal(extract([start, { ...end, threadId: 'other' }], goalId)[0].state, 'running');
+});
+
+test('one attached native role can be live while its local shell is idle; preserve distinct hosts and handoffs', () => {
+  const source = { id: 'review', status: 'idle', agent: 'adapter',
+    loopx: { goalId, nativeHistory: true, source: 'acp', attachedAgentId: 'reviewer' } } as Thread;
+  const live = turn('turn_open', 'reviewer');
+  const project = (threads: Thread[], ...turns: HostTurnThread[]) => {
+    const summary = derive({ goalId, localThreads: threads, goal: goal(...turns) });
+    return filterSidebarDispatchedEntries(summary, threads);
+  };
+  assert.deepEqual(project([source], live), []);
+  assert.equal(project([source], { ...live, host: 'other' }).length, 1);
+  assert.equal(project([source], live, { ...live, host: 'other' }).length, 2);
+  assert.equal(project([source, { ...source, id: 'other' }], live).length, 1);
+  assert.equal(project([{ ...source, loopx: { ...source.loopx!, attachedAgentId: null } }], live).length, 1);
+  const transferred = { ...source, loopx: { ...source.loopx, handoff: { phase: 'completed' } } } as Thread;
+  assert.equal(project([transferred], live).length, 1);
+});

@@ -37,3 +37,16 @@ for (const changed of [{permission: "write"}, {permission: ""}, {permission: nul
     assert.throws(() => normalizeGoalCreationExecution({...original(), ...changed}));
   });
 }
+
+test("a named member is confined to host-owned creation with no competing execution", () => {
+  const host = {agent_id: "agy-cli", managed_agent_id: "cart-reviewer", open_session: false,
+    permission: "workspace_write_on_confirmation", heartbeat: {enabled: false}};
+  assert.deepEqual(normalizeGoalCreationExecution(host),
+    {managed_agent_id: "cart-reviewer", permission: host.permission});
+  assert.equal(goalCreationExecutionReview(host)?.requested, false);
+  for (const changed of [{agent_id: ""}, {open_session: true}, {permission: "read_only"}, {native_token_budget: 1},
+    {heartbeat: {enabled: true}}, {start_execution: true}, {managed_agent_id: null}, {managed_agent_id: "Bad Member"},
+    {managed_agent_id: "a".repeat(81)}, {managed_agent_id: "../writer"}]) {
+    assert.throws(() => normalizeGoalCreationExecution({...host, ...changed}));
+  }
+});

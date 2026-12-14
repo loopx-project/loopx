@@ -1311,3 +1311,45 @@ def test_chat_alignment_does_not_restart_loaded_status_and_preserves_route_guard
     assert rejected["ok"] is False
     assert rejected["reason"] == "service_runtime_route_unverified"
     assert not calls
+
+
+def test_compatible_chat_roll_keeps_the_bootstrap_but_changed_python_needs_idle(managed, monkeypatch):
+    from loopx.hosts import chat_rollout
+    from loopx.release_manifest import release_runtime_identity
+    _, agents, _, loaded, calls, _ = managed
+    label = "com.loopx.chat"
+    plist = agents / f"{label}.plist"
+    targets = {}
+    for name in ("first", "second"):
+        root = agents.parent / "releases" / name
+        (root / "scripts").mkdir(parents=True)
+        (root / "loopx/hosts").mkdir(parents=True)
+        (root / "loopx/hosts/chat_rollout.py").touch()
+        (root / "release.json").write_text(json.dumps({"release_id": name, "source": {"git_commit": name}}))
+        target = root / "scripts/loopx"
+        target.touch()
+        targets[name] = target, release_runtime_identity(root)
+    payload = loaded[label]
+    payload["ProgramArguments"][2] += " --no-open"
+    plist.write_bytes(plistlib.dumps(payload))
+    interpreter = [sys.executable]
+    monkeypatch.setattr(managed_runtime, "_qualified_runtime",
+                        lambda name: (*targets[name], interpreter[0]))
+    rolls = []
+    monkeypatch.setattr(chat_rollout, "request_roll", lambda *args: rolls.append(args))
+    monkeypatch.setenv("LOOPX_CHAT_ROLLING", "1")
+    assert align_managed_runtime("first", service="chat")["restarted_services"] == [label]
+    bootstrap = plist.read_bytes()
+    binding = loaded[label]["EnvironmentVariables"][chat_rollout.BINDING]
+    calls.clear()
+    monkeypatch.delenv("LOOPX_CHAT_ROLLING")
+    for name in ("second", "first"):
+        assert align_managed_runtime(name, service="chat")["restarted_services"] == []
+        assert not calls and plist.read_bytes() == bootstrap
+        assert rolls[-1] == (binding, 900, targets[name][1])
+    interpreter[0] += "-alternate"
+    assert align_managed_runtime("second", service="chat")["restarted_services"] == [label]
+    assert loaded[label]["EnvironmentVariables"][chat_rollout.BINDING] != binding
+    monkeypatch.setenv("LOOPX_CHAT_ROLLING", "0")
+    assert align_managed_runtime("second", service="chat")["restarted_services"] == [label]
+    assert chat_rollout.BINDING not in loaded[label]["EnvironmentVariables"]

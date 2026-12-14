@@ -1,3 +1,4 @@
+import type { GoalDispatchProps } from './GoalDispatchedAgentsStrip';
 import type { GoalTurns } from './GoalInlineTurns';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -8,6 +9,7 @@ import type { GoalSection } from '../loopx/goal-navigation';
 import { goalDisplayTitle, goalStatusInfo, goalTodoProgress, hasMeaningfulGoalProgress, isPlaceholderGoalText } from '../loopx/goal-summary';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import { DockPanel } from './DockPanel';
+import type { GoalConversationActions } from './GoalConversationsList';
 import { GoalDetails } from './GoalDetails';
 import { GoalLifecycle } from './GoalLifecycle';
 import { IconBack, IconClose, IconCrab } from './icons';
@@ -15,7 +17,7 @@ import { IconBack, IconClose, IconCrab } from './icons';
 export const GOAL_PANEL_WIDTH_KEY = 'calli.goalPanel.width';
 export const GOAL_PANEL_DEFAULT_WIDTH = 448;
 
-export interface GoalDetailPanelProps {
+export interface GoalDetailPanelProps extends GoalConversationActions, GoalDispatchProps {
   token: string | undefined;
   cadenceThreadId?: string | null;
   onRenameGoal?: (goalId: string, title: string) => void;
@@ -40,7 +42,6 @@ export interface GoalDetailPanelProps {
   onClose: () => void;
   onBack?: () => void;
   onBrowseFiles: (threadId: string) => void;
-  onOpenConversation?: () => void;
   onOpenManagedSession?: () => void;
   onChanged: () => void;
 }
@@ -51,6 +52,7 @@ export interface GoalDetailPanelProps {
  * acceptance checks, and reports remain comfortable to read without crowding or overlap.
  */
 export function GoalDetailPanel({
+  delegations, threadEvents, onOpenThread, onOpenSteward,
   token,
   cadenceThreadId,
   onOpenCadenceThread,
@@ -66,6 +68,9 @@ export function GoalDetailPanel({
   attention,
   missing = false,
   threads,
+  agents,
+  onNewConversation,
+  onSelectConversation,
   refreshKey = 0,
   section = null,
   reportId = null,
@@ -221,6 +226,8 @@ export function GoalDetailPanel({
                 </div>
               )}
               <GoalDetails
+                delegations={delegations} threadEvents={threadEvents}
+                onOpenThread={onOpenThread} onOpenSteward={onOpenSteward}
                 key={goalId}
                 token={token}
                 cadenceThreadId={cadenceThreadId}
@@ -235,6 +242,9 @@ export function GoalDetailPanel({
                 goal={goal}
                 attention={attention}
                 threads={threads}
+                agents={agents}
+                onNewConversation={onNewConversation}
+                onSelectConversation={onSelectConversation}
                 refreshKey={refreshKey + localRevision}
                 onBrowseFiles={onBrowseFiles}
                 onOpenConversation={onOpenConversation}
