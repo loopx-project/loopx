@@ -762,6 +762,7 @@ def build_goal_frontier_projection_context_from_status(
     agent_profile: PayloadView | None = None,
     receipt_bound_replan_obligation_id: str | None = None,
     receipt_bound_guard_recorded_at: str | None = None,
+    staged_successor_id: str | None = None,
     receipt_bound_replan_review: PayloadView | None = None,
     replan_explore_reader: Callable[[str, str | None], PayloadView | None] | None = None,
     preferred_todo_id: str | None = None,
@@ -955,7 +956,7 @@ def build_goal_frontier_projection_context_from_status(
     replan_obligation = attach_receipt_replan_context(
         replan_obligation, lifecycle_candidate, goal_id=goal_id, agent_id=agent_id,
         source_status=status_payload, explore_reader=replan_explore_reader,
-        todo_items=agent_todo_source_items,
+        todo_items=agent_todo_source_items, staged_successor_id=staged_successor_id,
         goal_acceptance_contract=_opt_dict(_as_dict(agent_todo_summary).get("goal_acceptance_contract")),
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
         preferred_todo_id=preferred_todo_id,
