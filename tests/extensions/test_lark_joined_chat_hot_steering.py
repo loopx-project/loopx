@@ -701,3 +701,166 @@ def test_idle_dispatch_approve_once_selects_only_explicitly_approved_ambient_mes
     assert delivered is not None and len(submitted) == 1
     assert "om_once_keep0001" in submitted[0]["prompt"]
     assert "om_once_skip0001" not in submitted[0]["prompt"]
+
+
+@pytest.mark.parametrize("context_flag", ["historical_context_only", "worker_co_addressed"])
+def test_approved_context_only_joined_message_never_wakes_or_enqueues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, context_flag: str
+) -> None:
+    """Provenance guards must block historical_context_only and worker_co_addressed even if approved."""
+    from loopx.extensions.lark import managed_inbox_steering as steering
+    from loopx.extensions.lark.event_inbox import load_lark_event_inbox_config
+    from loopx.extensions.lark.joined_chat_speak_policy import (
+        has_authorized_pending_joined_message,
+        is_joined_inbox_message_idle_eligible,
+        joined_chat_route_key,
+    )
+
+    project = _init_project(tmp_path)
+    cfg = _write_collector(project)
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(json.dumps({"goals": []}), encoding="utf-8")
+    chat_id = "oc_histctx0001"
+    events = [
+        {
+            "chat_id": chat_id,
+            "message_id": "om_ctxonly_0001",
+            "sender_id": "ou_member_ctx1",
+            "sender_type": "user",
+            "content": "Backfilled context message",
+            "mentions": [],
+            "create_time": "1734000000000",
+        },
+    ]
+    _run_collector_events(tmp_path, project, cfg, events)
+    store_path = joined_chat_policy_store_path(project, ".loopx/inbox/joined-chats")
+    req = request_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id="om_ctxonly_0001",
+        proposed_intent="Would reply if live",
+        execute=True,
+    )
+    decide_speak_grant(
+        store_path,
+        request_id=req["request"]["request_id"],
+        decision=DECISION_APPROVE_ONCE,
+        actor_id="ou_owner_hot0001",
+        execute=True,
+    )
+
+    # Mark the persisted inbox event with the context-only provenance flag.
+    route_key = joined_chat_route_key(chat_id)
+    inbox_dir = project / ".loopx" / "inbox" / "joined-chats" / route_key
+    inbox_cfg_path = inbox_dir / "inbox-config.json"
+    if not inbox_cfg_path.is_file():
+        inbox_cfg_path = next(inbox_dir.glob("*config*.json"), inbox_dir / "inbox.json")
+    patched_row: dict[str, Any] | None = None
+    for candidate in sorted(inbox_dir.rglob("*.json*")):
+        if candidate == inbox_cfg_path:
+            continue
+        raw_text = candidate.read_text(encoding="utf-8")
+        if "om_ctxonly_0001" not in raw_text:
+            continue
+        if candidate.suffix == ".jsonl":
+            updated_lines = []
+            for line in raw_text.splitlines():
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                if obj.get("message_id") == "om_ctxonly_0001":
+                    obj[context_flag] = True
+                    patched_row = obj
+                updated_lines.append(json.dumps(obj))
+            candidate.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+        else:
+            obj = json.loads(raw_text)
+            if isinstance(obj, dict) and obj.get("message_id") == "om_ctxonly_0001":
+                obj[context_flag] = True
+                patched_row = obj
+                candidate.write_text(json.dumps(obj), encoding="utf-8")
+    assert patched_row is not None
+    row = patched_row
+
+    inbox_cfg = load_lark_event_inbox_config(project=project, config_path=inbox_cfg_path)
+    assert is_joined_inbox_message_idle_eligible(inbox_cfg, row) is False
+    assert has_authorized_pending_joined_message(project=project, inbox_config_path=inbox_cfg_path) is False
+
+    sid = "b" * 32
+    actor = {"session_id": sid, "goal_id": "g-ctx", "agent_id": "worker-ctx", "workspace_path": str(project)}
+    session_row = {
+        "session_id": sid,
+        "goal_id": "g-ctx",
+        "managed_agent_id": "worker-ctx",
+        "continue_goal": True,
+        "continuation_reply_routes": [JOINED_CHAT_WILDCARD_ROUTE],
+        "active_turn_id": None,
+    }
+    submitted: list[dict[str, Any]] = []
+
+    class _StubStore:
+        root = runtime_root / "chat"
+        def load_session(self, session_id: str) -> dict[str, Any]: return dict(session_row)
+        def queued_turns(self, session_id: str) -> list[Any]: return []
+        def turn_for_client(self, session_id: str, client_turn_id: str) -> Any: return None
+        def steering_receipt(self, session_id: str, ingress_id: str) -> Any: return None
+
+    class _StubController:
+        def __init__(self) -> None:
+            self.store = _StubStore()
+            self.coordination_runtime_root = runtime_root
+        def enqueue_turn(self, *, session_id: str, message: str, **kwargs: Any) -> tuple[dict[str, Any], bool]:
+            submitted.append({"session_id": session_id, "prompt": message, **kwargs})
+            return {"turn_id": "turn-ctx-1"}, True
+
+    class _StubService:
+        def __init__(self) -> None:
+            self.controller = _StubController()
+            self.store = self.controller.store
+        def _request(self, session_id: str, agent_id: str, op: str) -> dict[str, Any]:
+            return {"session_id": session_id, "agent_id": agent_id, "op": op}
+        def admit(self, req: Any, **kwargs: Any) -> None: return None
+
+    monkeypatch.setattr(steering, "native_goal_source", lambda _c, _g: (registry_path, runtime_root))
+    monkeypatch.setattr(steering, "resolve_goal_project_route", lambda **_kw: ({"id": "g-ctx", "lark_inbox_config": str(cfg)}, project, str(cfg)))
+    monkeypatch.setattr(steering, "goal_inbox_config", lambda _g, agent_id=None: str(cfg))
+    monkeypatch.setattr(steering, "_resolve_lark_activation", lambda *_a, **_kw: {"enabled": True})
+    monkeypatch.setattr(steering, "emit_received_feedback", lambda **_kw: {"ok": True})
+    monkeypatch.setattr(steering, "emit_processing_feedback", lambda **_kw: {"ok": True})
+
+    delivered = steering.deliver_idle_mention(_StubService(), actor, JOINED_CHAT_WILDCARD_ROUTE)
+    assert delivered is None
+    assert submitted == []
+
+
+def test_speak_grant_card_omits_approve_once_when_message_id_absent(tmp_path: Path) -> None:
+    """Approval cards for proactive requests without a message_id must not offer approve_once."""
+    from loopx.extensions.lark.joined_chat_speak_policy import build_speak_grant_approval_card
+
+    store_path = tmp_path / "joined-chat-speak-policy.json"
+    no_msg = request_speak_grant(
+        store_path,
+        chat_id="oc_cardnomsg01",
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        proposed_intent="Share incident summary",
+        execute=True,
+    )
+    card_no_msg = build_speak_grant_approval_card(no_msg["request"])
+    md_no_msg = card_no_msg["card"]["body"]["elements"][0]["content"]
+    assert "approve_once" not in md_no_msg
+    assert "grant_reply_on_mention" in md_no_msg
+
+    with_msg = request_speak_grant(
+        store_path,
+        chat_id="oc_cardwmsg002",
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id="om_card_msg0001",
+        proposed_intent="Reply to thread question",
+        execute=True,
+    )
+    card_with_msg = build_speak_grant_approval_card(with_msg["request"])
+    md_with_msg = card_with_msg["card"]["body"]["elements"][0]["content"]
+    assert "approve_once" in md_with_msg

@@ -901,7 +901,13 @@ def is_joined_inbox_message_idle_eligible(
     route: str | None = None,
 ) -> bool:
     """Single per-message eligibility rule shared by routed urgency and idle dispatch."""
-    if not isinstance(item, Mapping) or item.get("sender_type") == "app":
+    if (
+        not isinstance(item, Mapping)
+        or item.get("historical_context_only")
+        or item.get("worker_co_addressed")
+        or item.get("bot_loop_guarded")
+        or item.get("sender_type", "user") != "user"
+    ):
         return False
     mid = str(item.get("message_id") or "").strip()
     if not mid:
@@ -927,7 +933,10 @@ def is_joined_inbox_message_idle_eligible(
     approved_ids = {
         str(m) for m in (row.get("approved_message_ids") or []) if isinstance(m, str) and m
     }
-    is_addressed = bool(item.get("addressed_to_bot") is True or item.get("reply_to_bot") is True)
+    is_addressed = bool(
+        item.get("addressed_to_bot") is True
+        or (item.get("reply_context_verified") is True and item.get("reply_to_bot") is True)
+    )
     if not is_addressed and mid not in approved_ids:
         return False
     return is_dynamic_joined_inbox_outbound_allowed(
@@ -971,17 +980,21 @@ def build_speak_grant_approval_card(
         lines.append(f"**关联消息**：`{msg_id}`")
     if intent:
         lines.append(f"**拟发言意图**：{intent}")
-    lines.extend(
+    decision_lines = [
+        "",
+        "**可选审批决策**：",
+    ]
+    if msg_id:
+        decision_lines.append(f"- 仅批这一次：`{cmd_prefix} approve_once --execute`")
+    decision_lines.extend(
         [
-            "",
-            "**可选审批决策**：",
-            f"- 仅批这一次：`{cmd_prefix} approve_once --execute`",
             f"- 授权 @Bot 回复：`{cmd_prefix} grant_reply_on_mention --execute`",
             f"- 授权深度参与：`{cmd_prefix} grant_full_participant --execute`",
             f"- 永久静音告警群：`{cmd_prefix} set_read_only_alert --execute`",
             f"- 拒绝：`{cmd_prefix} deny --execute`",
         ]
     )
+    lines.extend(decision_lines)
     return {
         "schema_version": "lark_speak_grant_approval_card_v0",
         "request_id": req_id,
