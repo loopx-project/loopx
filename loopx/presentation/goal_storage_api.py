@@ -61,10 +61,18 @@ class GoalStorageRequestMixin:
             return False, None  # Pre-upgrade browser-only previews remain recoverable.
         if not stat.S_ISREG(observed.st_mode) or observed.st_size > 4096:
             raise OSError("invalid saved storage preview")
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        descriptor = os.open(
+            path,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+        )
         with os.fdopen(descriptor, encoding="utf-8") as source:
             opened = os.fstat(source.fileno())
-            if (opened.st_dev, opened.st_ino) != (observed.st_dev, observed.st_ino):
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or (opened.st_dev, opened.st_ino) != (observed.st_dev, observed.st_ino)
+            ):
                 raise OSError("storage preview changed during read")
             try:
                 payload = json.loads(source.read(4097))

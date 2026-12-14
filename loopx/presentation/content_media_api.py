@@ -7,6 +7,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import stat
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -117,15 +118,27 @@ class ContentMediaRequestMixin:
             else:
                 owner, ident = workspace, query["composition_id"][0]
             path = owner.file(ident, name, expected_revision=int(query["revision"][0]) if pinned else None)
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            fd = os.open(
+                path,
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_BINARY", 0),
+            )
             with os.fdopen(fd, "rb") as source:
+                info = os.fstat(source.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("Artifact must be a regular file")
                 if pinned:
                     if hashlib.file_digest(source, "sha256").hexdigest() != query["sha256"][0]:
                         raise ValueError("Artifact bytes changed")
                     source.seek(0)
-                size = os.fstat(source.fileno()).st_size
+                size = info.st_size
                 start, end, status = 0, size - 1, 200
-                header = self.headers.get("Range")
+                range_headers = self.headers.get_all("Range") or []
+                if len(range_headers) > 1:
+                    raise ValueError("Unsupported byte range")
+                header = range_headers[0] if range_headers else None
                 if header:
                     match = re.fullmatch(r"bytes=(\d+)-(\d*)", header)
                     if not match:

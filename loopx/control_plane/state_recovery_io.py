@@ -121,7 +121,13 @@ def _regular_input(path: Path, limit: int) -> Iterator[BinaryIO]:
     if getuid is None:
         raise StateRecoveryError("recovery_input_unavailable")
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(
+            path,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0),
+        )
     except OSError as exc:
         raise StateRecoveryError("recovery_input_unavailable") from exc
     try:
