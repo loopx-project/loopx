@@ -812,6 +812,19 @@ retrospective allocations leave 224.35 s of first-round time unassigned.
 The aborted request tail, service CPU, repair effort, labor and billing
 remain unknown. Neither comparison establishes a full-cost advantage.
 
+**Opening cache hits changed the comparison.** We matched 89 recorded
+requests to native token checkpoints. In round one, Recall sent 5,068
+more input tokens on opening requests and had 25,856 fewer cached
+input tokens. Across all requests in that round it used 10,726 more uncached
+input tokens. In round two the opening cache difference reversed to
+12,928 more cached tokens and Recall used 34,276 fewer uncached tokens.
+
+Holding later requests fixed and assigning equal opening cache hits to
+both arms would give Recall 15,130 fewer uncached input tokens in round
+one and 21,348 fewer in round two. This sensitivity check changes the
+sign in round one. It cannot recover the aborted tail or price a new run.
+Record opening cache hits separately in future matched trials.
+
 **A missing lease exposes a transfer limit.** We replayed the four saved
 second-round readers on all 48 frozen checks, then removed both lease
 fields from an otherwise eligible record. The current-schema Recall reader
