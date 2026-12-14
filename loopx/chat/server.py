@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlparse
 from ..presentation import configuration_api as config_api
 from ..presentation.codex_accounts_api import CodexAccountService
 if TYPE_CHECKING:
+    from .goal_agent_api import ManagedSessionDirectory
     from ..capabilities.native_chat.transports import ChatConversationTransports
 from ..attached_session_api import AttachedSessionRequestMixin
 from ..hosts.zcode_goal_mode.api import ZCodeGoalRequestMixin
@@ -355,7 +356,7 @@ class ChatRequestHandler(
         self._cors_origin = origins[0] if origins else None
         return True
 
-    def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
+    def _send_json(self, payload: Mapping[str, object], *, status: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -759,7 +760,7 @@ class ChatRequestHandler(
         return project_private_reply_history(store, session, rows)
 
     @effect_runtime_request_scope()
-    def _session_snapshot(self, session_id: str, *, directory: dict[str, Any] | None = None) -> None:
+    def _session_snapshot(self, session_id: str, *, directory: ManagedSessionDirectory | None = None) -> None:
         try:
             store = self.server.chat_store
             query = {} if directory is not None else parse_qs(urlparse(self.path).query, keep_blank_values=True)
