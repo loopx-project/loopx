@@ -29,9 +29,60 @@ def register_lark_bridge_command(subparsers, add_format) -> None:
     parser.add_argument("--execute", action="store_true", help="Apply connect/disconnect; otherwise preview only.")
 
 
+def _require_non_blank(value: object, flag: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{flag} must not be empty")
+    return value
+
+
+def _validate_args(args: argparse.Namespace) -> None:
+    action = args.action
+    connect_only_supplied = any(
+        getattr(args, field, None) is not None
+        for field in ("app_ref", "project_ref", "executor_model", "executor_reasoning_effort")
+    )
+    disconnect_only_supplied = any(
+        getattr(args, field, None) is not None
+        for field in ("binding_id", "revision")
+    )
+    if action in {"list", "status"}:
+        if args.execute:
+            raise ValueError("--execute is only valid for connect and disconnect")
+        if connect_only_supplied or disconnect_only_supplied:
+            raise ValueError(f"{action} does not accept connect or disconnect flags")
+        return
+    if action == "connect":
+        if disconnect_only_supplied:
+            raise ValueError("connect does not accept --binding-id or --revision")
+        if (
+            not isinstance(args.app_ref, str)
+            or not args.app_ref.strip()
+            or not isinstance(args.project_ref, str)
+            or not args.project_ref.strip()
+        ):
+            raise ValueError("connect requires --app-ref and --project-ref from lark-bridge list")
+        _require_non_blank(args.executor, "--executor")
+        if args.executor_model is not None:
+            _require_non_blank(args.executor_model, "--executor-model")
+        if args.executor_reasoning_effort is not None:
+            _require_non_blank(args.executor_reasoning_effort, "--executor-reasoning-effort")
+        return
+    if connect_only_supplied:
+        raise ValueError("disconnect does not accept connect flags")
+    if (
+        not isinstance(args.binding_id, str)
+        or not args.binding_id.strip()
+        or args.revision is None
+    ):
+        raise ValueError("disconnect requires --binding-id and --revision from status")
+    if args.revision < 0:
+        raise ValueError("--revision must be a non-negative integer")
+
+
 def run(args: argparse.Namespace) -> dict:
     """Read back the same native owner as Settings; never retry a mutation."""
     try:
+        _validate_args(args)
         client = NativeChatClient(args.endpoint)
         if args.action == "list":
             from ..chat_server import CHAT_CAPABILITIES_PATH
@@ -51,18 +102,14 @@ def run(args: argparse.Namespace) -> dict:
                         "next_action": "Run status again for a coherent settings/diagnostics revision."}
             return {"ok": True, "settings": settings, "diagnostics": diagnostics}
         if args.action == "connect":
-            if not args.app_ref or not args.project_ref:
-                raise ValueError("connect requires --app-ref and --project-ref from lark-bridge list")
             body = {"app_ref": args.app_ref, "project_ref": args.project_ref,
                     "executor_endpoint_id": args.executor, "context_kind": "project",
                     "project_grant": args.project_grant,
-                    **({"executor_model": args.executor_model} if args.executor_model else {}),
+                    **({"executor_model": args.executor_model} if args.executor_model is not None else {}),
                     **({"executor_reasoning_effort": args.executor_reasoning_effort}
-                       if args.executor_reasoning_effort else {})}
+                       if args.executor_reasoning_effort is not None else {})}
             method = "POST"
         else:
-            if not args.binding_id or args.revision is None:
-                raise ValueError("disconnect requires --binding-id and --revision from status")
             if settings["revision"] != args.revision or not any(
                 row.get("binding_id") == args.binding_id for row in settings["connections"]
             ):
