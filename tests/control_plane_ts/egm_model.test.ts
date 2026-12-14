@@ -11,8 +11,10 @@ import {
   createReservation,
   receiptEligibility,
   retireCheckoutIndexEntries,
+  toEgmPackageIdentity,
   transitionReservation,
   writerRole,
+  type EgmApprovalHandoffIdentity,
   type EgmCheckoutIndexEntry,
   type EgmLeaseReadFact,
   type EgmReservation,
@@ -391,4 +393,65 @@ test("future-dated lease observation is rejected", () => {
     () => assertCurrentLease(reservation, {...leaseFact(reservation), observed_at: "2026-12-13T10:00:00.000Z"}, LATER),
     (error) => error instanceof EgmModelError && error.code === "invalid_identity",
   );
+});
+
+function handoffIdentity(): EgmApprovalHandoffIdentity {
+  return {
+    approvedVersion: "skeleton-version-approved-a",
+    approvedManifestSha256: DIGEST,
+    snapshotSha256sums: OTHER_DIGEST,
+  };
+}
+
+test("approval handoff projects onto the three package identity fields only", () => {
+  const handoff = handoffIdentity();
+  const identity = toEgmPackageIdentity(handoff);
+  assert.deepEqual(Object.keys(identity).sort(), ["manifest_sha256", "skeleton_version", "snapshot_digest"]);
+  assert.deepEqual(identity, {
+    skeleton_version: handoff.approvedVersion,
+    manifest_sha256: handoff.approvedManifestSha256,
+    snapshot_digest: handoff.snapshotSha256sums,
+  });
+  assert.notStrictEqual(identity, handoff);
+  assert.equal(Object.isFrozen(identity), true);
+});
+
+test("snapshot digest is propagated verbatim instead of re-derived from the checksum file", () => {
+  const values = ["d".repeat(64), "d".repeat(64) + "\n", "e".repeat(64)];
+  for (const value of values) {
+    assert.equal(toEgmPackageIdentity({...handoffIdentity(), snapshotSha256sums: value}).snapshot_digest, value);
+  }
+  assert.notStrictEqual(values[0], values[1]);
+});
+
+test("the mapper validates nothing and createReservation remains sole identity validator", () => {
+  const unvalidated = toEgmPackageIdentity({
+    approvedVersion: "",
+    approvedManifestSha256: "not-a-digest",
+    snapshotSha256sums: "",
+  });
+  assert.deepEqual(unvalidated, {skeleton_version: "", manifest_sha256: "not-a-digest", snapshot_digest: ""});
+  assert.throws(
+    () => createReservation({...reserveInput(), package: unvalidated}, new Map()),
+    (error) => error instanceof EgmModelError && error.code === "invalid_identity",
+  );
+});
+
+test("mapped approval identity is carried into the controller verification binding", () => {
+  const handoff = handoffIdentity();
+  const reservation = createReservation({...reserveInput(), package: toEgmPackageIdentity(handoff)}, new Map());
+  assert.deepEqual(reservation.package, toEgmPackageIdentity(handoff));
+  const bound = controllerVerificationBindingSha256(
+    {...reservation, grant_id: "grant-a", submission_id: "submission-a"},
+    DIGEST,
+  );
+  const otherManifest = createReservation({
+    ...reserveInput(),
+    package: toEgmPackageIdentity({...handoff, approvedManifestSha256: OTHER_DIGEST}),
+  }, new Map());
+  const rebound = controllerVerificationBindingSha256(
+    {...otherManifest, grant_id: "grant-a", submission_id: "submission-a"},
+    DIGEST,
+  );
+  assert.notStrictEqual(bound, rebound);
 });

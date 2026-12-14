@@ -49,6 +49,36 @@ export interface EgmPackageIdentity {
   readonly snapshot_digest: string;
 }
 
+/** Already loaded EGM approval handoff consumed by the thin LoopX adapter.
+ *
+ * `approvedVersion` is `finalizeApproval(...).version`, `approvedManifestSha256`
+ * is the raw digest of the approved manifest, and `snapshotSha256sums` is
+ * `finalizeApproval(...).snapshot.sha256sums` (not the digest of the written
+ * checksum file, whose trailing newline is excluded from the snapshot digest).
+ */
+export interface EgmApprovalHandoffIdentity {
+  readonly approvedVersion: string;
+  readonly approvedManifestSha256: string;
+  readonly snapshotSha256sums: string;
+}
+
+/** Pure EGM approval handoff → LoopX package identity projection.
+ *
+ * The mapper trusts an approval handoff that the established loader and
+ * trusted readback already validated. It performs no filesystem, network,
+ * process, or reviewer calls, no approval verification, member enumeration, or
+ * body parsing, and it never re-derives the snapshot digest. Missing approvals
+ * and digest mismatches remain loader/readback failures, and `createReservation`
+ * remains the sole validator of the resulting identity fields.
+ */
+export function toEgmPackageIdentity(handoff: EgmApprovalHandoffIdentity): EgmPackageIdentity {
+  return Object.freeze({
+    skeleton_version: handoff.approvedVersion,
+    manifest_sha256: handoff.approvedManifestSha256,
+    snapshot_digest: handoff.snapshotSha256sums,
+  });
+}
+
 export interface EgmReadinessSelection {
   readonly host_build_id: string;
   readonly bridge_build_id: string;
