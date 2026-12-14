@@ -220,3 +220,35 @@ def test_markdown_error_and_valid_install_round_trip(tmp_path: Path) -> None:
     assert payload["operation"] == "install"
     assert (skills_dir / "loopx" / "SKILL.md").is_file()
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="POSIX ~user home lookup raises RuntimeError"
+)
+@pytest.mark.parametrize("flag", ["--skills-dir", "--agy-home"])
+def test_missing_home_user_target_fails_closed_without_traceback(
+    tmp_path: Path,
+    flag: str,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+
+    result = _run_cli(
+        "--format",
+        "json",
+        "workflow-skills",
+        "--install",
+        flag,
+        "~loopx-missing-account/skills",
+        cwd=outside,
+        home=home,
+    )
+    _assert_workflow_skills_error(
+        result,
+        operation="install",
+        reason_substring=f"{flag} could not expand home directory",
+    )
+    assert list(outside.iterdir()) == []
+    assert list(home.iterdir()) == []

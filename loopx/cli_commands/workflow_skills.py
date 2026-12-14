@@ -75,7 +75,10 @@ def _require_non_empty_path(value: object, flag: str) -> Path:
     text = str(value)
     if not text.strip():
         raise ValueError(f"{flag} must be a non-empty path")
-    return Path(text).expanduser()
+    try:
+        return Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
 
 
 def _require_directory_candidate(path: Path, flag: str) -> Path:
