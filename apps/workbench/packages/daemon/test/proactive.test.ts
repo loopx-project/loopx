@@ -562,6 +562,8 @@ test('advance rules distinguish transient service errors and validate model evid
   for (const error of ['408', '429', '500', '503', '599', 'overloaded', 'rate limit', 'Connection error', 'timed out', 'ECONNRESET', 'fetch failed', 'socket hang up']) assert.equal(transientError(null, error), true, error);
   for (const error of ['401 unauthorized', '429 quota exhausted', '500 context too long', '额度耗尽 429', 'insufficient credits', 'permission denied']) assert.equal(transientError(null, error), false, error);
   assert.equal(transientError('plan_exhausted', '429'), false);
+  for (const message of ['503 timed out (author lookup)', '503 context deadline exceeded', '503 timed out (id 14012)']) assert.equal(transientError(null, message), true, message);
+  for (const code of ['401', '403', 'agent_login_required', 'insufficient_quota', 'context_window_exceeded']) assert.equal(transientError(code, '503 timed out'), false, code);
   assert.equal(parseAdvance('bad JSON', '').phase, 'unsure');
   assert.equal(parseAdvance('null', '').phase, 'unsure');
   assert.equal(parseAdvance('{"phase":"blocked","on":"user","line":"等你","question":{"text":"invented"}}', 'real').phase, 'unsure');
@@ -646,7 +648,7 @@ test('observe keeps user and done cards actionable, only observes automatic send
 
 test('transient advances wait, retry without scheduled, respect two-minute spacing and stop after three attempts', async () => {
   const h = await setup(); try {
-    const { todo, thread } = await workTurn(h, 'transient', '503 overloaded');
+    const { todo, thread } = await workTurn(h, 'transient', '503 context deadline exceeded (request id 14012)');
     h.manager.askOnce = async () => { throw new Error('transient should not call the model'); };
     await h.service.save({ mode: 'auto' }); await h.service.tick(now);
     let run = h.service.runs()[0]; assert.equal(run.status, 'waiting'); assert.equal(run.wakeAt, new Date(now.getTime() + 60_000).toISOString());

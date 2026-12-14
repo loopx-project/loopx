@@ -240,6 +240,20 @@ verified: pytest tests/test_csv.py (12/12 passed)
   assert.equal(closeoutWaitsOnNobody(mdCloseout), false);
 
   // 2. Error classification & backoff (permanent wins over transient; 429 starts at 60s)
+  for (const ms of [400, 401, 403, 413, 429]) {
+    const reason = `HTTP 503 timeout after ${ms} ms`;
+    assert.deepEqual(classifyTurnError(reason), { kind: 'transient', throttled: false, reason });
+  }
+  assert.equal(classifyTurnError('upstream returned 401.5 ms (HTTP 503)').kind, 'transient');
+  assert.equal(classifyTurnError('upstream failed: 413 ms (request id: abc)').kind, 'transient');
+  assert.equal(classifyTurnError('upstream failed: 413 Payload Too Larger').kind, 'transient');
+  assert.equal(classifyTurnError('upstream failed: 413 request ID').kind, 'transient');
+  assert.equal(classifyTurnError('upstream failed (413 request ID)').kind, 'transient');
+  assert.equal(classifyTurnError('upstream returned 403').kind, 'permanent');
+  assert.equal(classifyTurnError('upstream Forbidden').kind, 'permanent');
+  assert.equal(classifyTurnError('upstream returned 403 ms, request ID 401').kind, 'transient');
+  assert.equal(classifyTurnError('timeout after 401 ms').kind, 'transient');
+  assert.equal(classifyTurnError('upstream response status=403: timeout').kind, 'permanent');
   assert.equal(classifyTurnError('API Error: 429 rate_limit_exceeded').kind, 'transient');
   assert.equal(classifyTurnError('API Error: 429 rate_limit_exceeded').throttled, true);
   assert.equal(computeTransientRetryDelayMs(0, true), 60_000);
@@ -519,22 +533,55 @@ test('30s rule-first tick: 429 exponential auto-retry applies only to Steward ta
       false,
     );
 
-    // Case C: Steward task hitting permanent auth error never schedules automatic retry; surfaces permanent_error alert card immediately.
-    h.adapter.enqueue(async () => { throw new Error('401 Unauthorized: Invalid API key'); });
-    const planAuth = await h.ledger.dispatch.taskPlan({
-      tasks: [{ title: 'Auth Error', objective: 'run auth task', cwd: h.workdir, readonly: true }],
-    });
-    const thAuthId = planAuth.tasks[0]!.threadId!;
-    h.ledger.supervision.grantTaskSupervision(planAuth.tasks[0]!.id);
-    await waitFor(() => h.store.getThread(thAuthId)?.status === 'error');
+    for (const message of [
+      'Error code: 503 - {"error":{"message":"Service Unavailable"}}',
+      'Error code: 500 - {"error":{"message":"Internal Server Error"}}',
+    ]) {
+      const before = h.adapter.prompts.length;
+      h.adapter.enqueue(async () => { throw new Error(message); });
+      const [task] = (await h.ledger.dispatch.taskPlan({
+        tasks: [{ title: message, objective: 'retry service', cwd: h.workdir, readonly: true }],
+      })).tasks;
+      h.ledger.supervision.grantTaskSupervision(task!.id);
+      await waitFor(() => h.store.getThread(task!.threadId!)?.status === 'error');
+      assert.equal((await h.ledger.supervision.tick(h.now())).retriesScheduled, 1);
+      h.advanceMs(61_000);
+      assert.equal((await h.ledger.supervision.tick(h.now())).retriesTriggered, 1);
+      await waitFor(() => h.store.getThread(task!.threadId!)?.status === 'idle');
+      assert.equal(h.adapter.prompts.length, before + 2);
+    }
 
-    const t3 = await h.ledger.supervision.tick(h.now());
-    assert.equal(t3.retriesScheduled, 0);
-    const surfAuth = await h.ledger.inbox.surface(h.now());
-    assert.equal(
-      surfAuth.inlineCards.some((c) => c.kind === 'supervision_alert' && c.alertKind === 'permanent_error' && c.threadId === thAuthId),
-      true,
-    );
+    // Case C: Steward task hitting permanent error never schedules automatic retry; surfaces permanent_error alert card immediately.
+    for (const message of [
+      '401 Unauthorized: Invalid API key',
+      'upstream returned 403 Forbidden',
+      'upstream request failed (413 Payload Too Large)',
+      'upstream request failed: 413 Payload Too Large',
+      'upstream request failed: 413 Payload Too Large: request body exceeds limit',
+      'upstream request failed: 413 Payload Too Large (request id: abc)',
+      'upstream request failed: 413 Request Entity Too Large (request id: abc)',
+      'upstream request failed: 413 Content Too Large (request id: abc)',
+    ]) {
+      const before = h.adapter.prompts.length;
+      h.adapter.enqueue(async () => { throw new Error(message); });
+      const planAuth = await h.ledger.dispatch.taskPlan({
+        tasks: [{ title: message, objective: 'run auth task', cwd: h.workdir, readonly: true }],
+      });
+      const thAuthId = planAuth.tasks[0]!.threadId!;
+      h.ledger.supervision.grantTaskSupervision(planAuth.tasks[0]!.id);
+      await waitFor(() => h.store.getThread(thAuthId)?.status === 'error');
+
+      const t3 = await h.ledger.supervision.tick(h.now());
+      assert.equal(t3.retriesScheduled, 0);
+      const surfAuth = await h.ledger.inbox.surface(h.now());
+      assert.equal(
+        surfAuth.inlineCards.some((c) => c.kind === 'supervision_alert' && c.alertKind === 'permanent_error' && c.threadId === thAuthId),
+        true,
+      );
+      h.advanceMs(61_000);
+      await h.ledger.supervision.tick(h.now());
+      assert.equal(h.adapter.prompts.length, before + 1);
+    }
   } finally {
     await h.cleanup();
   }
