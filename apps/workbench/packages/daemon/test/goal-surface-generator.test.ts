@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { A2UI_COMPONENT_TYPES, ALLOWED_SURFACE_ACTION_IDS, GoalSurfaceStore, validateA2UISurface, type SurfaceChange } from '../src/a2ui-goal-surface.js';
 import { AgyAdapter } from '../src/adapters/agy.js';
@@ -395,17 +396,19 @@ test('reset or a newer write during generation wins over the late answer', async
   }
 });
 
-test('default discovery reserves the first flight and normalizes whitespace, omitted model and opt-in', async () => {
+test('default discovery reserves the first flight and normalizes whitespace, omitted model and explicit opt-in', async () => {
   const { generator, manager, store, env, calls } = harness();
   const discovery = Promise.withResolvers<Awaited<ReturnType<ThreadManager['listModels']>>>();
   manager.listModels = () => discovery.promise;
   store.setReactiveEnabled('g', true);
   const reply = Promise.withResolvers<string>();
   env.reply = () => reply.promise;
-  const first = generator.generate('g', { agent: ' personal ', model: null, instruction: ' wide ' });
+  const first = generator.generate('g', { agent: ' personal ', model: null, instruction: ' wide ', reactive: true });
   const same = generator.generate('g', { agent: 'personal', model: ' personal-model ', instruction: 'wide', reactive: true });
+  const omittedConflict = generator.generate('g', { agent: 'personal', model: 'personal-model', instruction: 'wide' });
   const conflict = generator.generate('g', { instruction: 'wide', reactive: false });
   discovery.resolve([{ id: 'personal-model', label: 'Personal', isDefault: true }]);
+  await assert.rejects(omittedConflict, { status: 409, message: 'generation_conflict' });
   await assert.rejects(conflict, { status: 409, message: 'generation_conflict' });
   reply.resolve(valid);
   assert.deepEqual((await Promise.all([first, same])).map(r => r.deduped), [false, true]);
@@ -653,4 +656,142 @@ test('a generated briefing retains reachable native checks even when the model o
   env.reply = async () => JSON.stringify({ rootId: stack.id, components: [stack, deck, section, { ...verify, mounted: [] }] });
   await assert.rejects(generator.generate('g', { stage: 'review' }, detail), { status: 422 });
   assert.equal(store.readOverride('g', 'review').revision, 2);
+});
+
+test('concurrent generation distinguishes explicit reactive authorization intent across single, both conflict orders and same-intent dedupe', async () => {
+  const readGrant = (dataDir: string, goalId: string) => {
+    const db = new DatabaseSync(join(dataDir, 'goal-surfaces', 'reactive.db'), { readOnly: true });
+    try {
+      const row = db.prepare('SELECT agent, model FROM grants WHERE goal = ?').get(goalId) as
+        | { agent: string; model: string }
+        | undefined;
+      return row ? { agent: row.agent, model: row.model } : null;
+    } finally {
+      db.close();
+    }
+  };
+
+  async function seedAlpha() {
+    const h = harness();
+    h.agents.push({ id: 'alpha', available: true }, { id: 'beta', available: true });
+    h.manager.listModels = async (agent: string) => (agent === 'alpha'
+      ? [{ id: 'a', label: 'A', isDefault: true }]
+      : agent === 'beta'
+        ? [{ id: 'b', label: 'B', isDefault: true }]
+        : []);
+    const loop = await h.loops.create({ goalId: 'demo', template: 'custom', runInitialProbe: false });
+    await h.generator.generate('demo', { agent: 'alpha', model: 'a', instruction: 'wide', reactive: true });
+    assert.deepEqual(readGrant(h.dataDir, 'demo'), { agent: 'alpha', model: 'a' });
+    assert.equal(h.calls.length, 1);
+    return { ...h, loop };
+  }
+
+  // 1. Single beta/b with explicit reactive: true updates persisted grant to beta/b and viewer refresh succeeds.
+  {
+    const h = await seedAlpha();
+    await h.generator.generate('demo', { agent: 'beta', model: 'b', instruction: 'wide', reactive: true });
+    assert.deepEqual(readGrant(h.dataDir, 'demo'), { agent: 'beta', model: 'b' });
+    await h.loops.ingestSignal(h.loop.id, { title: 'signal-1' });
+    await h.generator.maybeGenerateReactive('demo');
+    assert.equal(h.calls.length, 3);
+    assert.equal(h.generator.statusOf('demo', 'explore').status, 'ready');
+    assert.deepEqual(h.calls.map(([a, , o]) => [a, o?.model]), [['alpha', 'a'], ['beta', 'b'], ['beta', 'b']]);
+  }
+
+  // 2. Single beta/b omitting reactive preserves persisted grant alpha/a and viewer refresh rejects mismatch.
+  {
+    const h = await seedAlpha();
+    await h.generator.generate('demo', { agent: 'beta', model: 'b', instruction: 'wide' });
+    assert.deepEqual(readGrant(h.dataDir, 'demo'), { agent: 'alpha', model: 'a' });
+    await h.loops.ingestSignal(h.loop.id, { title: 'signal-2' });
+    await h.generator.maybeGenerateReactive('demo');
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.generator.statusOf('demo', 'explore').error, 'reactive_authorization_changed');
+  }
+
+  // 3. Concurrent order 1: beta/b omitting reactive held in flight, then beta/b with reactive: true & wait: false -> 409.
+  {
+    const h = await seedAlpha();
+    const started = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<string>();
+    h.env.reply = () => { started.resolve(); return pending.promise; };
+    const first = h.generator.generate('demo', { agent: 'beta', model: 'b', instruction: 'wide' });
+    await started.promise;
+    await assert.rejects(
+      h.generator.generate('demo', { agent: 'beta', model: 'b', instruction: 'wide', reactive: true, wait: false }),
+      { status: 409, message: 'generation_conflict' },
+    );
+    pending.resolve(valid);
+    assert.equal((await first).deduped, false);
+    assert.deepEqual(readGrant(h.dataDir, 'demo'), { agent: 'alpha', model: 'a' });
+    h.env.reply = async () => valid;
+    await h.loops.ingestSignal(h.loop.id, { title: 'signal-3' });
+    await h.generator.maybeGenerateReactive('demo');
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.generator.statusOf('demo', 'explore').error, 'reactive_authorization_changed');
+  }
+
+  // 4. Concurrent order 2: beta/b with reactive: true held in flight, then beta/b omitting reactive -> 409.
+  {
+    const h = await seedAlpha();
+    const started = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<string>();
+    h.env.reply = () => { started.resolve(); return pending.promise; };
+    const first = h.generator.generate('demo', { agent: 'beta', model: 'b', instruction: 'wide', reactive: true });
+    await started.promise;
+    await assert.rejects(
+      h.generator.generate('demo', { agent: 'beta', model: 'b', instruction: 'wide', wait: false }),
+      { status: 409, message: 'generation_conflict' },
+    );
+    pending.resolve(valid);
+    assert.equal((await first).deduped, false);
+    assert.deepEqual(readGrant(h.dataDir, 'demo'), { agent: 'beta', model: 'b' });
+    h.env.reply = async () => valid;
+    await h.loops.ingestSignal(h.loop.id, { title: 'signal-4' });
+    await h.generator.maybeGenerateReactive('demo');
+    assert.equal(h.calls.length, 3);
+    assert.equal(h.generator.statusOf('demo', 'explore').status, 'ready');
+  }
+
+  // 5a. Concurrent same-intent control: two beta/b omitting reactive join (deduped) and keep grant alpha/a.
+  {
+    const h = await seedAlpha();
+    const started = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<string>();
+    h.env.reply = () => { started.resolve(); return pending.promise; };
+    const first = h.generator.generate('demo', { agent: 'beta', model: 'b', instruction: 'wide' });
+    await started.promise;
+    const second = await h.generator.generate('demo', { agent: 'beta', model: 'b', instruction: 'wide', wait: false });
+    assert.deepEqual(second, { stage: 'explore', deduped: true, accepted: true });
+    pending.resolve(valid);
+    assert.equal((await first).deduped, false);
+    assert.equal(h.calls.length, 2);
+    assert.deepEqual(readGrant(h.dataDir, 'demo'), { agent: 'alpha', model: 'a' });
+    h.env.reply = async () => valid;
+    await h.loops.ingestSignal(h.loop.id, { title: 'signal-5a' });
+    await h.generator.maybeGenerateReactive('demo');
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.generator.statusOf('demo', 'explore').error, 'reactive_authorization_changed');
+  }
+
+  // 5b. Concurrent same-intent control: two beta/b with explicit reactive: true join (deduped), persist beta/b, and viewer refresh succeeds.
+  {
+    const h = await seedAlpha();
+    const started = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<string>();
+    h.env.reply = () => { started.resolve(); return pending.promise; };
+    const first = h.generator.generate('demo', { agent: 'beta', model: 'b', instruction: 'wide', reactive: true });
+    await started.promise;
+    const second = await h.generator.generate('demo', { agent: 'beta', model: 'b', instruction: 'wide', reactive: true, wait: false });
+    assert.deepEqual(second, { stage: 'explore', deduped: true, accepted: true });
+    pending.resolve(valid);
+    assert.equal((await first).deduped, false);
+    assert.equal(h.calls.length, 2);
+    assert.deepEqual(readGrant(h.dataDir, 'demo'), { agent: 'beta', model: 'b' });
+    h.env.reply = async () => valid;
+    await h.loops.ingestSignal(h.loop.id, { title: 'signal-5b' });
+    await h.generator.maybeGenerateReactive('demo');
+    assert.equal(h.calls.length, 3);
+    assert.equal(h.generator.statusOf('demo', 'explore').status, 'ready');
+  }
 });

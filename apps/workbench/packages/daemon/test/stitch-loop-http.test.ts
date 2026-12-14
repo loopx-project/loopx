@@ -6,6 +6,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { createServer, type Server } from 'node:http';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import { LoopxBindings } from '../src/adapters/loopx/binding.js';
@@ -1306,4 +1307,87 @@ test('Goal surfaces read scoped Core trees independently of status and never for
   assert.notEqual(updated.stateHash, ready.stateHash);
   assert.equal(updated.dataModel.acceptanceTree.revision, revision);
   assert.ok(reads.every(request => request.startsWith('GET ')));
+});
+
+test('HTTP POST /generate rejects conflicting reactive write-intent with 409 instead of 202 deduped and verifies SQLite grants + SSE refresh', async t => {
+  const readGrant = (dataDir: string, goalId: string) => {
+    const db = new DatabaseSync(join(dataDir, 'goal-surfaces', 'reactive.db'), { readOnly: true });
+    try {
+      const row = db.prepare('SELECT agent, model FROM grants WHERE goal = ?').get(goalId) as
+        | { agent: string; model: string }
+        | undefined;
+      return row ? { agent: row.agent, model: row.model } : null;
+    } finally {
+      db.close();
+    }
+  };
+
+  let gate: PromiseWithResolvers<string> | null = null;
+  let started: PromiseWithResolvers<void> | null = null;
+  const calls: Array<[string, string | null | undefined]> = [];
+  const { api, base, service, dataDir, clock } = await startApi(undefined, async (agent, _, opts) => {
+    calls.push([agent, opts?.model]);
+    if (gate) {
+      started?.resolve();
+      const answer = await gate.promise;
+      gate = null;
+      return answer;
+    }
+    return JSON.stringify(surface);
+  });
+  const loop = await service.create({ goalId: 'demo', template: 'custom', runInitialProbe: false });
+  const path = '/api/loopx/goal-surfaces/demo';
+  const ingest = `/api/loopx/stitch-loops/${loop.id}/ingest`;
+
+  // Seed persisted reactive grant alpha/a.
+  await api(path + '/generate', { body: { agent: 'alpha', model: 'a', instruction: 'wide', reactive: true } });
+  assert.deepEqual(readGrant(dataDir, 'demo'), { agent: 'alpha', model: 'a' });
+  const stream = await readSurfaces(base, 'demo');
+  t.after(() => stream.close());
+
+  // Order 1: omitted-reactive held in flight, concurrent explicit reactive:true + async:true gets 409 (not 202 deduped).
+  started = Promise.withResolvers<void>();
+  gate = Promise.withResolvers<string>();
+  const omittedFlight = api(path + '/generate', { body: { agent: 'beta', model: 'b', instruction: 'wide' } });
+  await started.promise;
+  const conflict1 = await api(path + '/generate', {
+    status: 409,
+    body: { agent: 'beta', model: 'b', instruction: 'wide', reactive: true, async: true },
+  });
+  assert.equal(conflict1.code, 'generation_conflict');
+  gate.resolve(JSON.stringify(surface));
+  await omittedFlight;
+  assert.deepEqual(readGrant(dataDir, 'demo'), { agent: 'alpha', model: 'a' });
+  clock.now += 60_000;
+  await api(ingest, { body: { title: 'after-omitted' } });
+  const afterOmitted = await api(path);
+  assert.equal(afterOmitted.generation.error, 'reactive_authorization_changed');
+  assert.equal(calls.length, 2);
+
+  // Order 2 + same-intent control: explicit reactive:true held in flight rejects omitted with 409, joins explicit async with 202 deduped,
+  // persists beta/b, and next viewer refresh succeeds (ready, call count increments).
+  started = Promise.withResolvers<void>();
+  gate = Promise.withResolvers<string>();
+  const explicitFlight = api(path + '/generate', { body: { agent: 'beta', model: 'b', instruction: 'wide', reactive: true } });
+  await started.promise;
+  const conflict2 = await api(path + '/generate', {
+    status: 409,
+    body: { agent: 'beta', model: 'b', instruction: 'wide', async: true },
+  });
+  assert.equal(conflict2.code, 'generation_conflict');
+  const joined = await api(path + '/generate', {
+    status: 202,
+    body: { agent: 'beta', model: 'b', instruction: 'wide', reactive: true, async: true },
+  });
+  assert.equal(joined.accepted, true);
+  assert.equal(joined.deduped, true);
+  gate.resolve(JSON.stringify(surface));
+  await explicitFlight;
+  assert.deepEqual(readGrant(dataDir, 'demo'), { agent: 'beta', model: 'b' });
+  clock.now += 60_000;
+  await api(ingest, { body: { title: 'after-explicit' } });
+  const afterExplicit = await api(path);
+  assert.equal(afterExplicit.generation.status, 'ready');
+  assert.equal(calls.length, 4);
+  assert.deepEqual(calls.at(-1), ['beta', 'b']);
 });
