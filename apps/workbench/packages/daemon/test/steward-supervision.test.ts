@@ -245,6 +245,7 @@ verified: pytest tests/test_csv.py (12/12 passed)
     assert.deepEqual(classifyTurnError(reason), { kind: 'transient', throttled: false, reason });
   }
   assert.equal(classifyTurnError('upstream returned 401.5 ms (HTTP 503)').kind, 'transient');
+  assert.equal(classifyTurnError('upstream failed: 413 request ID').kind, 'transient');
   assert.equal(classifyTurnError('upstream failed (413 request ID)').kind, 'transient');
   assert.equal(classifyTurnError('upstream returned 403').kind, 'permanent');
   assert.equal(classifyTurnError('upstream Forbidden').kind, 'permanent');
@@ -535,6 +536,7 @@ test('30s rule-first tick: 429 exponential auto-retry applies only to Steward ta
       '401 Unauthorized: Invalid API key',
       'upstream returned 403 Forbidden',
       'upstream request failed (413 Payload Too Large)',
+      'upstream request failed: 413 Payload Too Large',
     ]) {
       const before = h.adapter.prompts.length;
       h.adapter.enqueue(async () => { throw new Error(message); });

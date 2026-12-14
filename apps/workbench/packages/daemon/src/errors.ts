@@ -18,8 +18,8 @@ export function errorHttpStatus(message: string, status?: unknown): number | und
   if (/^[45]\d{2}$/.test(explicit)) return Number(explicit);
   const match = /(?:^\s*|\b(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|error|response|returned)(?:\s*[:=]\s*|\s+))([45]\d{2})\b(?!\.\d|\s*(?:ms|milliseconds?|seconds?|s|bytes?)\b)/i.exec(message);
   if (match) return Number(match[1]);
-  // A parenthesized number alone may be an ID. Require the HTTP reason phrase.
-  for (const [, code, reason] of message.matchAll(/\(\s*([45]\d{2})\s+([^()]+)\)/g)) {
+  // Outside a status position, require the complete HTTP reason phrase.
+  for (const [, code, reason] of message.matchAll(/[:(]\s*([45]\d{2})\s+([^()\r\n:]+)(?=\)|$)/gm)) {
     if (STATUS_CODES[code!]?.toLowerCase() === reason!.trim().toLowerCase()) return Number(code);
   }
   return undefined;
