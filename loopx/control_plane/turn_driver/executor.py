@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 from contextlib import AbstractContextManager, nullcontext
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -63,7 +64,10 @@ from .host_process_transport import (
     run_generic_cli_host as _run_host,
     serialize_generic_cli_host_input as serialize_generic_cli_host_input,
 )
-from .host_recovery import GenericHostRecoveryDescriptor, prepare_host_invocation, record_host_dispatch, recover_host_candidate
+from .host_recovery import (
+    GenericHostRecoveryDescriptor, check_pending_codex_dispatch, prepare_host_invocation,
+    assess_host_recovery, record_host_dispatch,
+)
 from .host_candidate import (
     HOST_RESULT_EVIDENCE_LIMITS as HOST_RESULT_EVIDENCE_LIMITS,
     LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION as LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
@@ -98,7 +102,6 @@ from .recovery import (
     CLI_START_REPLAY_GUIDANCE,
     CliStartReplay,
     accept_recovered_host_result,
-    assess_locked_turn_recovery,
     build_turn_recovery_audit,
     host_attempt_requirements,
     host_result_contract_retry_remediation,
@@ -201,10 +204,10 @@ JournalPersist = Callable[[Mapping[str, Any]], None]
 class LaunchFinalizingHostRunner:
     """A built-in Host that can finalize its request inside its launch guard."""
 
-    run: Callable[[Mapping[str, Any], HostRequestFinalizer | None], dict[str, Any]]
+    run: Callable[[Mapping[str, Any], HostRequestFinalizer | None, Callable[[str], None] | None], dict[str, Any]]
 
     def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        return self.run(request, None)
+        return self.run(request, None, None)
 
 
 @dataclass(frozen=True)
@@ -790,7 +793,7 @@ def _receipt(
 def _host_failure(
     plan: Mapping[str, Any],
     *,
-    kind: LoopXTurnResultKind,
+    kind: LoopXTurnResultKind = LoopXTurnResultKind.HOST_FAILURE,
     completed_phases: Sequence[str],
     failed_phase: str,
     reason: str,
@@ -819,6 +822,7 @@ def _run_host_runner(
     finalize_request: HostRequestFinalizer | None = None,
     record_role_observation: Callable[[Mapping[str, Any]], None] | None = None,
     role_receipt_remediation: RoleReceiptRemediation | None = None,
+    checkpoint: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     if isinstance(runner, JournaledRoleHostRunner):
         if (finalize_request is not None or record_role_observation is None
@@ -826,7 +830,7 @@ def _run_host_runner(
             raise ValueError("native role preview requires the original captured Turn and journal")
         invoke = partial(runner.run, request, record_role_observation, role_receipt_remediation)
     elif isinstance(runner, LaunchFinalizingHostRunner):
-        invoke = partial(runner.run, request, finalize_request)
+        invoke = partial(runner.run, request, finalize_request, checkpoint)
     else:
         if finalize_request is not None:
             request = finalize_request(request)
@@ -1001,6 +1005,7 @@ def _host_result_stage(
                         request,
                         runner=host_runner,
                         finalize_request=finalize_request,
+                        checkpoint=capture_stdin if capture_dispatch is not None else None,
                         **({
                             "record_role_observation": record_role_observation,
                             "role_receipt_remediation": role_receipt_remediation,
@@ -1028,7 +1033,7 @@ def _host_result_stage(
                     )
                     record_predispatch_launch_rejection(
                         exc, journal, reason=failure["reason"], receipt=failure["receipt"],
-                        result_kind=LoopXTurnResultKind.HOST_FAILURE.value,
+                        result_kind=failure["receipt"]["result_kind"],
                         native_session_sha256=pinned_session, persist_journal=persist_journal,
                     )
                 raise
@@ -1054,7 +1059,7 @@ def _host_result_stage(
             )
             record_failed_host_stage_journal(
                 journal, reason=failure["reason"], receipt=failure["receipt"],
-                result_kind=LoopXTurnResultKind.HOST_FAILURE.value,
+                result_kind=failure["receipt"]["result_kind"],
                 failure_kind=str(host_observation.get("failure_kind") or "unknown"),
                 recovery_kind="resume_session" if pinned_session is not None else host_observation.get("recovery_kind"),
                 native_session_sha256=pinned_session or host_observation.get("native_session_sha256"),
@@ -1756,39 +1761,16 @@ def run_loopx_turn_once(
                 journal_path=journal_path, goal_id=goal_id, agent_id=agent_id, turn_key=turn_key,
             )
 
-            def recover_original_result() -> bool:
-                if host_recovery is None:
-                    return _recover_original_role_result(
-                        journal, plan, request, runner=host_runner,
-                        resume_existing_turn=resume_existing_turn, task_validator=task_validator,
-                        completion_lifecycle_configured=completion_lifecycle_configured,
-                        persist_journal=persist_journal,
-                    )
-                if not explicit_replay or not resume_existing_turn or recorded_plan is None:
-                    return False
-                candidate = recover_host_candidate(
-                    journal_path, turn_key=turn_key, attempt=journal.get("host_attempt_count"),
-                    binding=journal.get("host_dispatch_capture"), argv=argv, descriptor=host_recovery, project=project, timeout_seconds=timeout_seconds,
-                )
-                if candidate is not None and goal_admission is not None:
-                    with goal_admission.launch_lifetime(operation="turn_receipt_recovery_lifetime"):
-                        pass
-                return accept_recovered_host_result(
-                    journal, plan, candidate, validator=validate_loopx_turn_host_result,
-                    completion_lifecycle_configured=completion_lifecycle_configured,
-                    persist_journal=persist_journal,
-                )
-
-            assessment, original_result_recovered = assess_locked_turn_recovery(
-                journal,
-                request,
-                goal_id=goal_id,
-                agent_id=agent_id,
-                turn_key=turn_key,
-                retry_failed=retry_failed,
-                terminal_role_replay=terminal_role_replay,
-                session_binding_resolver=session_binding_resolver,
-                recover_original_result=(lambda: False) if cli_start_replay is not None else recover_original_result,
+            assessment, original_result_recovered = assess_host_recovery(
+                journal, plan, request, journal_path=journal_path, project=project,
+                goal_id=goal_id, agent_id=agent_id, turn_key=turn_key, retry_failed=retry_failed,
+                host_recovery=host_recovery, host_runner=host_runner, argv=argv,
+                timeout_seconds=timeout_seconds, session_binding_resolver=session_binding_resolver,
+                explicit_replay=explicit_replay and recorded_plan is not None,
+                resume_existing_turn=resume_existing_turn, terminal_role_replay=terminal_role_replay,
+                cli_start_replay=cli_start_replay, goal_admission=goal_admission,
+                task_validator=task_validator, completion_lifecycle_configured=completion_lifecycle_configured,
+                persist_journal=persist_journal,
             )
             needs_host = needs_host and not original_result_recovered
             recovery_decision = assessment.decision
@@ -1847,6 +1829,8 @@ def run_loopx_turn_once(
                 plan, {"status": "unavailable", "host": host_projection, "reason": reason},
                 execute=True, replayed=False, effects=empty_effects,
             )
+        if needs_host:
+            check_pending_codex_dispatch(journal_path, plan)
         admission, admission_payload = _admit_host_start(
             admit_start, needs_host=needs_host, journal=journal, turn_key=turn_key,
             plan=plan, host_projection=host_projection, effects=empty_effects,
@@ -1907,6 +1891,16 @@ def run_loopx_turn_once(
             payload["recovery"] = dict(journal["recovery_audit"])
             return payload
 
+        def checkpoint_dispatch(value: str) -> None:
+            assert host_recovery is not None
+            if isinstance(host_runner, LaunchFinalizingHostRunner):
+                check_pending_codex_dispatch(journal_path, plan, publish=True)
+                value = json.dumps({"turn_key": turn_key, "attempt": journal["host_attempt_count"],
+                                    "nonce": secrets.token_hex(16),
+                                    "native_session_sha256": value}, sort_keys=True)
+            record_host_dispatch(value, journal=journal, persist_journal=persist_journal, path=journal_path,
+                                 turn_key=turn_key, argv=argv or ["codex-cli"], descriptor=host_recovery, project=project)
+
         result, completed_phases, terminal = _host_result_stage(
             plan,
             request,
@@ -1923,10 +1917,7 @@ def run_loopx_turn_once(
             effects=effects,
             confirm_start=confirm_start if reserved_start else None,
             host_launch_guard=host_launch_guard,
-            capture_dispatch=partial(
-                record_host_dispatch, journal=journal, persist_journal=persist_journal,
-                path=journal_path, turn_key=turn_key, argv=argv, descriptor=host_recovery, project=project,
-            ) if host_recovery is not None and argv is not None else None,
+            capture_dispatch=checkpoint_dispatch if host_recovery is not None and (argv is not None or host_runner is not None) else None,
             finalize_request=_host_request_finalizer(
                 host_runner, plan, request, original_request, metadata=epoch_metadata, options=quiet_options,
                 journal=journal, persist=persist_journal, journal_path=journal_path, goal_id=goal_id,
