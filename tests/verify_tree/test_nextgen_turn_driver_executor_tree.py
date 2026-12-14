@@ -1804,12 +1804,12 @@ for line in sys.stdin:
         incoming = Path(__file__).with_suffix(".request")
         expected = incoming.with_suffix(".return")
         segment = Path(__file__).with_suffix(".progress")
-        if expected.exists() or segment.exists():
+        if incoming.exists() or expected.exists() or segment.exists():
             import hashlib
             import shlex
 
-            def selected(template, pointer, sha):
-                args = shlex.split(template.replace("<pointer>", pointer))
+            def read(command, sha, *, complete=True):
+                args = shlex.split(command)
                 cli = json.loads(expected.with_suffix(".cli").read_text())
                 body = ""
                 for _ in range(16):
@@ -1817,11 +1817,19 @@ for line in sys.stdin:
                         [*cli, "--format", "json", *args[args.index("quota"):]], timeout=15))
                     assert part["sha256"] == sha and part["offset"] == len(body.encode())
                     body += part["content"]
+                    end = len(body.encode())
                     if part["eof"]:
+                        assert end == part["total_bytes"]
                         break
+                    assert end == part["next_offset"] > part["offset"]
                     args = shlex.split(part["next_command"])
                 assert part["eof"]
-                selection = json.loads(body)
+                if complete:
+                    assert hashlib.sha256(body.encode()).hexdigest() == sha
+                return json.loads(body)
+
+            def selected(template, pointer, sha):
+                selection = read(template.replace("<pointer>", pointer), sha, complete=False)
                 entry, = selection["selections"]
                 if selection["schema_version"] == "context_capture_selection_v2":
                     prefix, suffix, received, *_ = entry
@@ -1834,22 +1842,12 @@ for line in sys.stdin:
             message, = [x["text"] for x in params["input"] if "# Manager Inbox" in x.get("text", "")]
             packet = json.loads(message.split("# Manager Inbox", 1)[1].split("\n```json\n")[1].split("\n```")[0])
             if packet.get("read_complete") is False:
-                command = shlex.split(packet["command"])
-                if "--reference-file" in command:
-                    reference = Path(command[command.index("--reference-file") + 1])
-                    path = Path(json.loads(reference.read_text())["path"])
-                else:
-                    path = Path(command[command.index("--capture-file") + 1])
-                source = path.read_bytes()
-                assert hashlib.sha256(source).hexdigest() == packet["sha256"]
-                packet = json.loads(source)
+                packet = read(packet["command"], packet["sha256"])
+            warm = packet.get("continuity_basis") == "captured_file"
+            if warm:
+                recovery = packet["recovery"]
+                packet = read(recovery["command"], recovery["sha256"])
             if segment.exists():
-                warm = packet.get("continuity_basis") == "captured_file"
-                if warm:
-                    command = shlex.split(packet["recovery"]["command"])
-                    source = Path(command[command.index("--capture-file") + 1]).read_bytes()
-                    assert hashlib.sha256(source).hexdigest() == packet["recovery"]["sha256"]
-                    packet = json.loads(source)
                 log = segment.with_suffix(".continuity")
                 turn_number = 1 + (len(log.read_text().splitlines()) if log.exists() else 0)
                 if turn_number == 10:
@@ -1889,7 +1887,7 @@ for line in sys.stdin:
                 assert received["brief"]["context"].endswith("Check the closing line.")
         if incoming.exists():
             rid = incoming.read_text()
-            prompt = json.dumps(packet if expected.exists() else params["input"])
+            prompt = json.dumps(packet)
             assert rid in prompt and "Return the introduction check" in prompt
             if policy.get("type") == "readOnly":
                 assert "Check the follow-up." in prompt and "latest_result_key" in prompt
@@ -2016,9 +2014,9 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             )
             assert code == 0 and receipt["ok"], receipt
             trace.with_suffix(".request").write_text(receipt["request_id"])
+            trace.with_suffix(".cli").write_text(json.dumps(_cli_executable()))
         if scope in ("repository", "dirty"):
             if scope == "repository":
-                trace.with_suffix(".cli").write_text(json.dumps(_cli_executable()))
                 brief.write_text(json.dumps({**json.loads(brief.read_text()),
                     "context": "Read the introduction and review the evidence. " * 114 + "Check the closing line."}))
             code, asked, _ = _run_json(
