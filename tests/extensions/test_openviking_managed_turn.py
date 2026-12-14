@@ -2026,3 +2026,272 @@ def test_extract_turn_query_fallback_without_selected_todo() -> None:
         )
         == "verify_readiness"
     )
+
+
+def test_recursive_preference_recall_honors_single_deadline_across_depths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recursive directory listing must recompute remaining deadline before every request."""
+    ls_requests: list[tuple[str, float]] = []
+    health_timestamps: list[float] = []
+    delay_seconds = {"value": 0.55}
+
+    class _SlowPrefHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path == "/health":
+                health_timestamps.append(time.monotonic())
+                payload = {"status": "ok", "version": "0.5.8"}
+            elif parsed.path == "/api/v1/fs/ls":
+                qs = parse_qs(parsed.query)
+                uri = (qs.get("uri") or [""])[0]
+                ls_requests.append((uri, time.monotonic()))
+                time.sleep(delay_seconds["value"])
+                if uri.endswith("/preferences/owner"):
+                    payload = {
+                        "status": "ok",
+                        "result": [{"uri": f"{uri}/level1", "isDir": True}],
+                    }
+                elif uri.endswith("/level1"):
+                    payload = {
+                        "status": "ok",
+                        "result": [{"uri": f"{uri}/level2", "isDir": True}],
+                    }
+                else:
+                    payload = {
+                        "status": "ok",
+                        "result": [{"uri": f"{uri}/style.md", "isDir": False}],
+                    }
+            elif parsed.path == "/api/v1/content/read":
+                payload = {"status": "ok", "result": "Prefer concise, verified answers."}
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length:
+                self.rfile.read(length)
+            body = json.dumps({"status": "ok", "result": {"memories": []}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowPrefHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        clear_managed_turn_memory_cache()
+        _write_machine_config(
+            tmp_path,
+            enabled=True,
+            auto_recall=True,
+            auto_sync=False,
+            recall_timeout_seconds=1,
+        )
+        _write_credentials(tmp_path, service_url=f"http://127.0.0.1:{port}")
+        registry_path = tmp_path / "registry.json"
+        registry_path.write_text(
+            json.dumps({"goals": {}}),
+            encoding="utf-8",
+        )
+        # 1. Positive short-directory control: fast response succeeds and returns preferences cleanly.
+        delay_seconds["value"] = 0.01
+        fast_payload: dict[str, Any] = {
+            "selected_todo": {"todo_id": "todo_fast", "title": "Check fast preference recall"},
+        }
+        attach_turn_context(
+            fast_payload,
+            registry_path=registry_path,
+            goal_id="g-deadline",
+            agent_id="a-deadline",
+            decision=fast_payload,
+            turn_instance_id="turn_fast_1",
+            runtime_root=tmp_path,
+            context_strategy_config={"mode": "off"},
+            research_mode_config={"enabled": False},
+        )
+        recalled = fast_payload.get("openviking_memory") or {}
+        assert recalled.get("status") == "recalled", fast_payload
+        assert "Prefer concise, verified answers." in str(recalled.get("advisory_recall") or ""), fast_payload
+        assert any(uri.endswith("/level2") for uri, _ in ls_requests)
+
+        # 2. Slow recursive directory control: root (0.55s) + level1 (0.55s) exhausts the 1.0s budget;
+        # level2 must never be requested and all fs/ls requests stay within the single shared deadline.
+        clear_managed_turn_memory_cache()
+        ls_requests.clear()
+        health_timestamps.clear()
+        delay_seconds["value"] = 0.55
+        slow_payload: dict[str, Any] = {
+            "selected_todo": {"todo_id": "todo_slow", "title": "Check slow preference deadline"},
+        }
+        attach_turn_context(
+            slow_payload,
+            registry_path=registry_path,
+            goal_id="g-deadline",
+            agent_id="a-deadline",
+            decision=slow_payload,
+            turn_instance_id="turn_slow_1",
+            runtime_root=tmp_path,
+            context_strategy_config={"mode": "off"},
+            research_mode_config={"enabled": False},
+        )
+        finished = time.monotonic()
+        assert (slow_payload.get("openviking_memory") or {}).get("status") != "recalled", slow_payload
+        assert health_timestamps, "expected OpenViking /health probe"
+        health_at = health_timestamps[0]
+        ov_elapsed = finished - health_at
+        requested_uris = [uri for uri, _ in ls_requests]
+        assert len(requested_uris) >= 1, requested_uris
+        assert not any(uri.endswith("/level2") for uri in requested_uris), requested_uris
+        assert len(requested_uris) <= 2, requested_uris
+        assert all((ts - health_at) < 1.0 for _, ts in ls_requests), ls_requests
+        assert ov_elapsed < 1.25, f"OpenViking recall exceeded 1.0s deadline: {ov_elapsed:.3f}s"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_uncertain_write_survives_200_subsequent_turns_without_reposting(
+    tmp_path: Path,
+) -> None:
+    """Ledger pruning must evict only confirmed entries so uncertain writes never re-POST after 200 turns."""
+    posted_keys: list[str] = []
+    drop_once = {"key": "tk-uncertain-0"}
+
+    class _LedgerHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            body = json.dumps({"status": "ok", "version": "0.5.8"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length else b"{}"
+            if "/messages" in self.path:
+                idem = str(self.headers.get("Idempotency-Key") or "")
+                posted_keys.append(idem)
+                if drop_once["key"] and drop_once["key"] in raw.decode("utf-8", errors="ignore"):
+                    drop_once["key"] = ""
+                    # Simulate server-side disconnect right after reading body -> uncertain outcome.
+                    self.close_connection = True
+                    return
+            body = json.dumps({"status": "ok", "result": {"ok": True}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LedgerHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        clear_managed_turn_memory_cache()
+        _write_machine_config(
+            tmp_path,
+            enabled=True,
+            auto_recall=False,
+            auto_sync=True,
+            sync_timeout_seconds=3,
+        )
+        _write_credentials(tmp_path, service_url=f"http://127.0.0.1:{port}")
+        first = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-prune",
+            agent_id="a-prune",
+            epoch="ep-prune",
+            turn_key="tk-uncertain-0",
+            inbound_summary="Marker tk-uncertain-0 initial request",
+            outbound_summary="Marker tk-uncertain-0 reply",
+        )
+        assert first["status"] == "uncertain_pending"
+        uncertain_posts_after_first = len(posted_keys)
+        assert uncertain_posts_after_first == 1
+
+        # Immediate replay -> still uncertain_pending, no duplicate POST.
+        replay0 = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-prune",
+            agent_id="a-prune",
+            epoch="ep-prune",
+            turn_key="tk-uncertain-0",
+            inbound_summary="Marker tk-uncertain-0 initial request",
+            outbound_summary="Marker tk-uncertain-0 reply",
+        )
+        assert replay0["status"] == "uncertain_pending"
+        assert len(posted_keys) == uncertain_posts_after_first
+
+        # Run 199 subsequent successful turns, verify replay still uncertain_pending.
+        for idx in range(1, 200):
+            ok_res = sync_managed_turn_memory(
+                runtime_root=tmp_path,
+                goal_id="g-prune",
+                agent_id="a-prune",
+                epoch="ep-prune",
+                turn_key=f"tk-ok-{idx}",
+                inbound_summary=f"Turn {idx} prompt",
+                outbound_summary="",
+            )
+            assert ok_res["status"] == "synced"
+        posts_at_199 = len(posted_keys)
+        replay199 = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-prune",
+            agent_id="a-prune",
+            epoch="ep-prune",
+            turn_key="tk-uncertain-0",
+            inbound_summary="Marker tk-uncertain-0 initial request",
+            outbound_summary="Marker tk-uncertain-0 reply",
+        )
+        assert replay199["status"] == "uncertain_pending"
+        assert len(posted_keys) == posts_at_199
+
+        # 200th (and 201st) subsequent successful turn triggers ledger pruning -> uncertain must survive!
+        for idx in (200, 201):
+            ok_res = sync_managed_turn_memory(
+                runtime_root=tmp_path,
+                goal_id="g-prune",
+                agent_id="a-prune",
+                epoch="ep-prune",
+                turn_key=f"tk-ok-{idx}",
+                inbound_summary=f"Turn {idx} prompt",
+                outbound_summary="",
+            )
+            assert ok_res["status"] == "synced"
+        posts_at_201 = len(posted_keys)
+        replay201 = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-prune",
+            agent_id="a-prune",
+            epoch="ep-prune",
+            turn_key="tk-uncertain-0",
+            inbound_summary="Marker tk-uncertain-0 initial request",
+            outbound_summary="Marker tk-uncertain-0 reply",
+        )
+        assert replay201["status"] == "uncertain_pending"
+        assert replay201["appended"] == 0
+        assert len(posted_keys) == posts_at_201
+    finally:
+        server.shutdown()
+        server.server_close()

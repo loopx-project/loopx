@@ -363,6 +363,7 @@ class OpenVikingManagedTurnClient:
         uri: str,
         *,
         timeout_seconds: float = 3.0,
+        deadline: float | None = None,
         recursive: bool = False,
         max_depth: int = 3,
     ) -> list[str]:
@@ -370,15 +371,23 @@ class OpenVikingManagedTurnClient:
         out: list[str] = []
         seen_dirs: set[str] = set()
         depth_limit = max(0, int(max_depth))
+        effective_deadline = (
+            deadline
+            if deadline is not None
+            else time.monotonic() + max(0.0, float(timeout_seconds))
+        )
 
         def _walk(target_uri: str, depth: int) -> None:
             if target_uri in seen_dirs:
+                return
+            remaining = effective_deadline - time.monotonic()
+            if remaining <= 0.0:
                 return
             seen_dirs.add(target_uri)
             quoted = urllib.parse.quote(target_uri, safe="")
             try:
                 res = self._request_json(
-                    "GET", f"/api/v1/fs/ls?uri={quoted}", timeout_seconds=timeout_seconds
+                    "GET", f"/api/v1/fs/ls?uri={quoted}", timeout_seconds=remaining
                 )
             except OpenVikingTransportError as exc:
                 if exc.status_code == 404:
@@ -397,7 +406,7 @@ class OpenVikingManagedTurnClient:
                 if basename.startswith("."):
                     continue
                 if entry.get("isDir"):
-                    if recursive and depth < depth_limit:
+                    if recursive and depth < depth_limit and (effective_deadline - time.monotonic()) > 0.0:
                         _walk(item_uri, depth + 1)
                 else:
                     out.append(item_uri)

@@ -126,6 +126,12 @@ def _remaining_budget(deadline: float) -> float:
     return deadline - time.monotonic()
 
 
+def _entry_has_uncertain_state(entry: object) -> bool:
+    if not isinstance(entry, Mapping):
+        return False
+    return any(str(value) == "uncertain" for value in entry.values())
+
+
 def _sync_single_message_step(
     *,
     ov_client: OpenVikingManagedTurnClient,
@@ -212,14 +218,22 @@ def _load_owner_preferences(
         return []
     pref_uri = _TURN_MEMORY_OWNER_PREF_URI_TEMPLATE.format(user_id=raw_user)
     if isinstance(client, OpenVikingManagedTurnClient):
-        uris = client.list_uris(pref_uri, timeout_seconds=rem, recursive=True, max_depth=2)
+        uris = client.list_uris(
+            pref_uri,
+            timeout_seconds=rem,
+            deadline=deadline,
+            recursive=True,
+            max_depth=2,
+        )
     else:
         uris = client.list_uris(pref_uri, timeout_seconds=rem)
     snippets: list[str] = []
     used_chars = 0
+    budget_exhausted = (deadline - time.monotonic()) <= 0.15
     for uri in uris[:8]:
         rem = deadline - time.monotonic()
         if rem <= 0.15:
+            budget_exhausted = True
             break
         body = client.read_content(uri, timeout_seconds=rem)
         if not body:
@@ -233,11 +247,12 @@ def _load_owner_preferences(
             break
         snippets.append(line)
         used_chars += len(line)
-    with _PREF_CACHE_LOCK:
-        _PREF_CACHE[cache_key] = (
-            time.monotonic() + _TURN_MEMORY_PREF_CACHE_TTL_SECONDS,
-            list(snippets),
-        )
+    if snippets or not budget_exhausted:
+        with _PREF_CACHE_LOCK:
+            _PREF_CACHE[cache_key] = (
+                time.monotonic() + _TURN_MEMORY_PREF_CACHE_TTL_SECONDS,
+                list(snippets),
+            )
     return snippets
 
 
@@ -560,8 +575,11 @@ def sync_managed_turn_memory(
                     if len(synced_keys) > _TURN_MEMORY_HISTORY_LIMIT:
                         synced_keys = synced_keys[-_TURN_MEMORY_HISTORY_LIMIT:]
                     state["synced_turn_keys"] = synced_keys
-                if len(turn_ledger) > _TURN_MEMORY_HISTORY_LIMIT:
-                    for old_key in list(turn_ledger)[:-_TURN_MEMORY_HISTORY_LIMIT]:
+                confirmed_keys = [
+                    key for key, item in turn_ledger.items() if not _entry_has_uncertain_state(item)
+                ]
+                if len(confirmed_keys) > _TURN_MEMORY_HISTORY_LIMIT:
+                    for old_key in confirmed_keys[:-_TURN_MEMORY_HISTORY_LIMIT]:
                         turn_ledger.pop(old_key, None)
                 if confirmed.appended > 0:
                     state["turns_since_commit"] = int(state.get("turns_since_commit") or 0) + 1
