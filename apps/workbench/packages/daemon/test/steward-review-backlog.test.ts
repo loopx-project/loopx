@@ -678,3 +678,42 @@ test('a separate user Turn retires an escalation without assuming ownership of t
     }
   } finally { await h.cleanup(); }
 });
+
+for (const stale of [true, false]) test(`capped owner rework with ${stale ? 'intervening' : 'unchanged'} Turn`, async () => {
+  const h = await harness();
+  try {
+    const task = await h.task();
+    const service = h.ledger.supervision;
+    const thread = task.threadId!;
+    const rework = () => h.post({ action: 'rework', expectedLastTurnId: h.store.latestStartedTurn(thread)!.turnId },
+      `/api/steward/tasks/${task.id}/review`);
+    for (const turns of [2, 3]) {
+      assert.equal((await rework()).status, 200);
+      await waitFor(() => h.store.listTurns(thread).length === turns && h.store.getThread(thread)?.status === 'idle');
+    }
+    assert.equal((await service.reviewTask(task.id, { verdict: 'rework' })).verdict, 'escalated');
+    const before = h.row(task.id);
+    assert.equal(before?.rework_count, 2);
+    assert.ok(before?.escalated_at);
+    const reviews = service.listTaskReviews(task.id);
+    if (stale) {
+      service['collectReadonlyGitEvidence'] = async () => {
+        await h.manager.startTurn(thread, { text: 'Separate user request' });
+        await waitFor(() => h.store.getThread(thread)?.status === 'idle');
+        return null;
+      };
+      assert.equal((await rework()).status, 409);
+      assert.deepEqual(h.row(task.id), before);
+      assert.deepEqual(service.listTaskReviews(task.id), reviews);
+    } else {
+      assert.equal((await rework()).status, 200);
+      await waitFor(() => h.store.getThread(thread)?.status === 'idle');
+      assert.equal(h.row(task.id)?.rework_count, 2);
+      assert.equal(h.row(task.id)?.review_status, 'rework_requested');
+      assert.equal(h.row(task.id)?.escalated_at, null);
+      assert.equal(service.listTaskReviews(task.id).length, reviews.length + 1);
+      assert.equal((await service.reviewTask(task.id, { verdict: 'rework' })).verdict, 'escalated');
+    }
+    assert.equal(h.store.listTurns(thread).length, 4);
+  } finally { await h.cleanup(); }
+});

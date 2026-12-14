@@ -102,6 +102,7 @@ interface TaskReviewOptions {
   recordMemory?: boolean;
   automatic?: boolean;
   ownerBatch?: boolean;
+  ownerRework?: boolean;
 }
 
 export interface StewardTaskReviewRecord {
@@ -2402,7 +2403,9 @@ export class StewardSupervisionService {
     const threadId = task.threadId;
     const latestTurnId = threadId ? (this.opts.store.latestStartedTurn(threadId)?.turnId ?? task.lastTurnId) : task.lastTurnId;
     const existingSup = this.getTaskSup(taskId);
-    const round = (existingSup?.rework_count ?? 0) + 1;
+    // The owner may repeat the final round. Keep the original count for concurrency checks.
+    const next = (existingSup?.rework_count ?? 0) + 1;
+    const round = opts.ownerRework && !opts.automatic ? Math.min(next, MAX_REVIEW_REWORK_ROUNDS) : next;
     const run = () => this.runTaskReview(task, latestTurnId, round, existingSup, initialGrantFingerprint, opts);
     if (opts.verdict || opts.ownerBatch) return run();
 
@@ -2582,7 +2585,7 @@ export class StewardSupervisionService {
       const live = this.opts.dispatch.getTask(taskId);
       const currentTurn = this.opts.store.latestStartedTurn(threadId)?.turnId ?? live?.lastTurnId;
       if (live?.threadId !== threadId || currentTurn !== latestTurnId ||
-          (this.getTaskSup(taskId)?.rework_count ?? 0) + 1 !== round) {
+          (this.getTaskSup(taskId)?.rework_count ?? 0) !== sup.rework_count) {
         throw new HttpError(409, 'task_review_inactive');
       }
     }
@@ -2590,7 +2593,7 @@ export class StewardSupervisionService {
     let commitOwnerAcceptance: (() => void) | null = null;
     if (verdict === 'rework') {
       if (task.readonly) throw new HttpError(409, 'readonly_task');
-      if (opts.forceEscalate || sup.rework_count >= MAX_REVIEW_REWORK_ROUNDS || !threadId) {
+      if (opts.forceEscalate || round > MAX_REVIEW_REWORK_ROUNDS || !threadId) {
         verdict = 'escalated';
         sup.review_status = 'escalated';
         sup.escalated_at = nowIso;
@@ -2611,8 +2614,7 @@ export class StewardSupervisionService {
           findings,
         });
       } else {
-        const nextRound = sup.rework_count + 1;
-        const reworkPrompt = this.buildReworkMessage(task, nextRound, findings, summary);
+        const reworkPrompt = this.buildReworkMessage(task, round, findings, summary);
         const reworkThread = this.opts.manager.threadView(threadId);
         if (this.isGoalManagedThread(reworkThread)) throw new HttpError(409, 'task_supervision_fenced');
         const reworkAdmitted = this.checkAutomaticEffectAdmission(reworkThread, 'rework');
@@ -2665,10 +2667,11 @@ export class StewardSupervisionService {
             }, assertReworkActive);
             assertReworkActive();
             this.opts.dispatch.markTaskReworkRunning(task.id, sent.turnId ?? latestTurnId);
-            sup.rework_count = nextRound;
+            sup.rework_count = round;
+            sup.escalated_at = null;
             sup.review_status = 'rework_requested';
             sup.last_reviewed_turn_id = latestTurnId;
-            sup.last_summary = `第 ${nextRound}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
+            sup.last_summary = `第 ${round}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
             sup.last_findings_json = JSON.stringify(findings);
             sup.updated_at = nowIso;
             this.upsertTaskSup(sup);
@@ -3111,17 +3114,9 @@ export class StewardSupervisionService {
       });
     }
 
-    // Owner explicitly requests one additional rework round past the automatic cap.
-    const sup = this.getTaskSup(taskId);
-    if (sup && sup.rework_count >= MAX_REVIEW_REWORK_ROUNDS) {
-      sup.rework_count = MAX_REVIEW_REWORK_ROUNDS - 1;
-      sup.review_status = 'pending';
-      sup.escalated_at = null;
-      sup.updated_at = new Date(this.now()).toISOString();
-      this.upsertTaskSup(sup);
-    }
     return this.reviewTask(taskId, {
       verdict: 'rework',
+      ownerRework: true,
       summary: feedback?.trim() || '老板要求继续返工修正',
       findings: [
         {
