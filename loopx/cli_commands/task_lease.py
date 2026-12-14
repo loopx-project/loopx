@@ -21,7 +21,13 @@ from ..control_plane.work_items.task_lease_acquire_adapter import (
 from ..file_lock import LockAcquireTimeoutError
 from ..presentation.markdown import append_operator_action_markdown
 from .action_help import install_action_help
-from .task_lease_arguments import LEASE_ACTION_FIELDS, TaskLeaseArgumentError, validate_task_lease_arguments
+from .task_lease_arguments import (
+    LEASE_ACTION_FIELDS,
+    TaskLeaseArgumentError,
+    validate_registry_common_runtime_root,
+    validate_task_lease_arguments,
+    validate_task_lease_cli_inputs,
+)
 
 
 PrintPayload = Callable[
@@ -180,11 +186,23 @@ def handle_task_lease_command(
 ) -> int | None:
     if args.command != "task-lease":
         return None
+    effective_registry: Path | None = None
     try:
         validate_task_lease_arguments(args)
-        source_registry, source_runtime_arg = resolve_goal_command_source(
-            registry_path, runtime_root_arg, args.goal_id,
+        effective_registry, validated_runtime_root_arg, validated_write_worktree = (
+            validate_task_lease_cli_inputs(
+                args,
+                registry_path=registry_path,
+                runtime_root_arg=runtime_root_arg,
+            )
         )
+        if validated_runtime_root_arg is None:
+            validate_registry_common_runtime_root(effective_registry)
+        source_registry, source_runtime_arg = resolve_goal_command_source(
+            effective_registry, validated_runtime_root_arg, args.goal_id,
+        )
+        if source_registry != effective_registry and validated_runtime_root_arg is None:
+            validate_registry_common_runtime_root(source_registry)
         runtime_root = runtime_root_from_registry(source_registry, source_runtime_arg)
         if args.task_lease_command == "acquire":
             payload = execute_native_task_lease_acquire(
@@ -195,7 +213,7 @@ def handle_task_lease_command(
                 todo_id=args.todo_id,
                 idempotency_key=args.idempotency_key,
                 write_scopes=args.write_scopes,
-                **({"write_worktree": args.write_worktree} if args.write_worktree is not None else {}),
+                **({"write_worktree": validated_write_worktree} if validated_write_worktree is not None else {}),
                 ttl_seconds=args.ttl_seconds,
                 expected_version=args.expected_version,
             )
@@ -285,7 +303,13 @@ def handle_task_lease_command(
         # Presentation only: retain every native refusal and explicit proof.
         # An exact read is useful for both grammar and semantic failures.
 
-        route_args = [*loopx_cli_argv()[1:], f"--registry={registry_path}", "--format", "json"]
+        raw_registry = getattr(args, "registry", None)
+        display_registry = (
+            str(raw_registry)
+            if raw_registry is not None and not str(raw_registry).strip()
+            else str(effective_registry or registry_path)
+        )
+        route_args = [*loopx_cli_argv()[1:], f"--registry={display_registry}", "--format", "json"]
         if runtime_root_arg is not None:
             route_args.append(f"--runtime-root={runtime_root_arg}")
         if payload.get("next_action_command"):
