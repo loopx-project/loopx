@@ -293,3 +293,35 @@ def test_extension_cli_handles_home_expansion_and_missing_user_fail_closed(
         env=env,
     )
     _assert_extension_error(bad_common, expected_substring="common_runtime_root")
+
+    # Dangling parent symlink and regular-file parent ancestor fail closed, while valid symlink parent works.
+    broken_link = tmp_path / "broken-parent"
+    broken_link.symlink_to(tmp_path / "missing-target")
+    regular_file = tmp_path / "not-a-dir.txt"
+    regular_file.write_text("x", encoding="utf-8")
+
+    for cli_args, expected in (
+        (["--registry", str(registry), "--runtime-root", str(broken_link / "rt"), "extension", "list"], "--runtime-root"),
+        (["--registry", str(registry), "--runtime-root", str(regular_file / "rt"), "extension", "list"], "--runtime-root"),
+        (["--registry", str(registry), "extension", "list", "--state-file", str(broken_link / "state.json")], "--state-file"),
+        (["--registry", str(registry), "extension", "init", "demo-ext", "--destination", str(broken_link / "ext")], "--destination"),
+    ):
+        completed = _run_cli(cli_args, cwd=tmp_path, env=env)
+        _assert_extension_error(completed, expected_substring=expected)
+
+    valid_parent = tmp_path / "valid-parent"
+    valid_parent.symlink_to(fake_home)
+    via_link = _run_cli(
+        [
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(valid_parent / "runtime"),
+            "extension",
+            "list",
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert via_link.returncode == 0, via_link.stderr
+    assert json.loads(via_link.stdout)["ok"] is True

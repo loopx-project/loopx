@@ -62,13 +62,33 @@ def _render(payload: dict[str, object]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _validate_path_ancestors(path: Path, flag: str) -> Path:
+    for parent in path.parents:
+        if parent.is_symlink() and not parent.is_dir():
+            raise ValueError(f"{flag} parent symlink target is not an existing directory")
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"{flag} parent path must be a directory")
+    return path
+
+
+def _validate_directory_target(path: Path, flag: str) -> Path:
+    if path.is_symlink() and not path.is_dir():
+        raise ValueError(f"{flag} symlink target is not an existing directory")
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"{flag} must be a directory, not a file")
+    return _validate_path_ancestors(path, flag)
+
+
 def _require_non_empty_path(value: str, flag: str) -> Path:
     if not str(value).strip():
         raise ValueError(f"{flag} must be a non-empty path")
     try:
-        return Path(str(value)).expanduser()
+        expanded = Path(str(value)).expanduser()
     except RuntimeError as exc:
         raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
+    if expanded.is_symlink() and not expanded.exists():
+        raise ValueError(f"{flag} symlink target does not exist")
+    return _validate_path_ancestors(expanded, flag)
 
 
 def _state_file(
@@ -88,6 +108,7 @@ def _state_file(
             raise ValueError(
                 f"--runtime-root could not expand home directory: {exc}"
             ) from exc
+        _validate_directory_target(resolved_root, "--runtime-root")
         return default_extension_state_file(resolved_root)
     try:
         resolved_root = effective_runtime_root(registry_path, None)
@@ -95,6 +116,7 @@ def _state_file(
         raise ValueError(
             f"common_runtime_root could not expand home directory: {exc}"
         ) from exc
+    _validate_directory_target(resolved_root, "common_runtime_root")
     return default_extension_state_file(resolved_root)
 
 
@@ -241,7 +263,12 @@ def handle_extension_command(
     try:
         if args.extension_command == "init":
             destination = (
-                str(_require_non_empty_path(args.destination, "--destination"))
+                str(
+                    _validate_directory_target(
+                        _require_non_empty_path(args.destination, "--destination"),
+                        "--destination",
+                    )
+                )
                 if args.destination is not None
                 else None
             )
