@@ -82,6 +82,11 @@ def _require_non_empty_path(value: object, flag: str) -> Path:
 
 
 def _require_directory_candidate(path: Path, flag: str) -> Path:
+    for ancestor in path.parents:
+        if ancestor.is_symlink() and not ancestor.exists():
+            raise ValueError(f"{flag} parent must not be a broken symbolic link")
+        if ancestor.exists() and not ancestor.is_dir():
+            raise ValueError(f"{flag} parent must be a directory, not a regular file")
     if path.is_symlink() and not path.exists():
         raise ValueError(f"{flag} must not be a broken symbolic link")
     if path.exists() and not path.is_dir():

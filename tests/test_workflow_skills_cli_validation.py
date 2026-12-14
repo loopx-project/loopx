@@ -252,3 +252,49 @@ def test_missing_home_user_target_fails_closed_without_traceback(
     )
     assert list(outside.iterdir()) == []
     assert list(home.iterdir()) == []
+
+
+def test_workflow_skills_rejects_broken_and_file_parent_ancestors_allows_valid_symlink_parent(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    broken_link = tmp_path / "broken-parent"
+    broken_link.symlink_to(tmp_path / "missing-target")
+    regular_file = tmp_path / "regular-parent"
+    regular_file.write_text("file\n", encoding="utf-8")
+    valid_target = tmp_path / "valid-target"
+    valid_target.mkdir()
+    valid_link = tmp_path / "valid-parent"
+    valid_link.symlink_to(valid_target)
+
+    for parent, fragment in ((broken_link, "broken symbolic link"), (regular_file, "regular file")):
+        proc = _run_cli(
+            "--format",
+            "json",
+            "workflow-skills",
+            "--skills-dir",
+            str(parent / "new-skills"),
+            cwd=outside,
+            home=fake_home,
+        )
+        assert proc.returncode == 1
+        payload = json.loads(proc.stdout)
+        assert payload["ok"] is False
+        assert "--skills-dir" in str(payload.get("reason") or "")
+        assert fragment in str(payload.get("reason") or "")
+
+    proc_ok = _run_cli(
+        "--format",
+        "json",
+        "workflow-skills",
+        "--skills-dir",
+        str(valid_link / "new-skills"),
+        cwd=outside,
+        home=fake_home,
+    )
+    assert proc_ok.returncode == 0
+    assert json.loads(proc_ok.stdout)["ok"] is True
+    assert list(outside.iterdir()) == []
