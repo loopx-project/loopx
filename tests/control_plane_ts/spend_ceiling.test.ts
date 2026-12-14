@@ -451,6 +451,54 @@ test("one reservation hands out one launch permit", () => withRoot(async root =>
   assert.equal(terminal.reason_code, "spend_reservation_terminal");
 }));
 
+test("concurrent begin_launch hands each hold at most one permit", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const boundFor = (id: string) => ({
+    unit: "tokens" as const, amount: 50, source: "host",
+    readback_id: `host-spend-bound:${id}`, advisory: false,
+  });
+  const admit = (id: string) => manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: id,
+    observations: {"": { unit: "tokens", observed: 0, coverage: "complete" }},
+    launch_bound: boundFor(id),
+  });
+  for (const id of ["req-a", "req-b"]) {
+    const admitted = await admit(id);
+    assert.equal((admitted.decision as Record<string, unknown>).decision, "admit");
+  }
+  const permit = (id: string) => manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: id,
+  });
+  const dispatchOf = async () => {
+    const read = await manageSpendCeiling({ runtime_root: root, goal_id: goal, operation: "read" });
+    return Object.fromEntries((read.outstanding_reserved as Record<string, unknown>[])
+      .map(r => [String(r.request_id), String(r.launch_dispatch)]));
+  };
+  // A/A: racing duplicates on one hold yield exactly one permit. The store
+  // lock serializes the pending -> issued transition, so the loser reads the
+  // committed `issued` record instead of granting the same hold again.
+  const sameHold = await Promise.all([permit("req-a"), permit("req-a")]);
+  assert.equal(sameHold.filter(r => r.launch_allowed === true).length, 1);
+  for (const denied of sameHold.filter(r => r.launch_allowed !== true)) {
+    assert.equal(denied.reason_code, "spend_launch_already_issued");
+  }
+  assert.deepEqual(await dispatchOf(), { "req-a": "issued", "req-b": "pending" });
+  // A/B: racing claims on different holds each keep their own permit instead
+  // of one writer overwriting the other's record.
+  const distinct = await Promise.all([permit("req-b"), permit("req-b")]);
+  assert.equal(distinct.filter(r => r.launch_allowed === true).length, 1);
+  assert.deepEqual(await dispatchOf(), { "req-a": "issued", "req-b": "issued" });
+  // Both holds remain reserved and neither permit was revoked by a racer.
+  const read = await manageSpendCeiling({ runtime_root: root, goal_id: goal, operation: "read" });
+  const holds = read.outstanding_reserved as Record<string, unknown>[];
+  assert.equal(holds.length, 2);
+  assert.equal(holds.every(h => h.state === "reserved"), true);
+}));
+
 test("a released hold cannot authorize a second launch at zero headroom", () => withRoot(async root => {
   await manageSpendCeiling({
     runtime_root: root, goal_id: goal, operation: "configure", execute: true,
