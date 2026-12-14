@@ -104,13 +104,22 @@ class ManagedInbox:
         todo = identity.get("todo_id")
         self.todo = todo if isinstance(todo, str) and todo else None
         if self.work_turn_key and self.todo:
+            # Operation pages may repeat peer offers. A conflicting read
+            # disqualifies only that version, even if a later page repeats it.
+            offers: dict[tuple[str, str], str | None] = {}
             for page in pages:
                 for result in as_mapping(page.get("peer_returns")).get("items", []):
-                    if isinstance(result, dict) and result.get("read_token") and result.get("text"):
-                        self.peer_returns.append({
-                            "request_id": result["request_id"], "result_key": result.get("result_key", "conclusion"),
-                            "read_token": result["read_token"],
-                        })
+                    if not isinstance(result, dict) or not result.get("text"):
+                        continue
+                    key = result.get("request_id"), result.get("result_key", "conclusion")
+                    token = result.get("read_token")
+                    if all(isinstance(part, str) and part for part in (*key, token)):
+                        if offers.setdefault(key, token) != token:
+                            offers[key] = None
+            self.peer_returns = [
+                {"request_id": request, "result_key": version, "read_token": token}
+                for (request, version), token in offers.items() if token
+            ]
         if not self.items and not self.peer_returns:
             return ""
         guidance = (

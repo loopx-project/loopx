@@ -13,6 +13,31 @@ from test_native_steward_turn_host import managed_fixture
 steward = steward_fixture
 
 
+@pytest.mark.parametrize("conflict", [False, True])
+def test_operation_continuation_can_repeat_offers_without_masking_other_results(conflict):
+    # An operation cursor follows a different stream and may include the first
+    # peer page again. Ambiguous tokens never authorize either version.
+    first = {"request_id": "a" * 64, "read_token": "1" * 64, "text": "Checked the source."}
+    other = {**first, "request_id": "b" * 64}
+    repeated = {**first, "result_key": "conclusion"}
+    if conflict:
+        repeated["read_token"] = "2" * 64
+
+    def read(*, operation_cursor=None):
+        if operation_cursor is None:
+            return {"ok": True, "peer_returns": {"items": [first, other]}, "operation_handoff_next_cursor": "more"}
+        assert operation_cursor == "more"
+        return {"ok": True, "peer_returns": {"items": [repeated, other, first]}}
+
+    receiver = inbox.ManagedInbox()
+    receiver.work_turn_key = "sha256:" + "4" * 64
+    receiver.capture(inbox._read_pages(read), {"todo_id": "task"})
+    assert receiver.peer_returns == [
+        {"request_id": row["request_id"], "result_key": "conclusion", "read_token": row["read_token"]}
+        for row in ([other] if conflict else [first, other])
+    ]
+
+
 def _peer(steward, tmp_path, monkeypatch, provider):
     service, session, actor, todo, workspace, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     runtime = steward[1]
