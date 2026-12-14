@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -29,12 +31,47 @@ BENCHMARK_GOLDEN_CASES_COMMANDS = {
 }
 
 
-def _read_json(path_text: str, label: str) -> Any:
-    raw = (
-        sys.stdin.read()
-        if path_text == "-"
-        else Path(path_text).expanduser().read_text(encoding="utf-8")
-    )
+_MAX_GOLDEN_CASES_JSON_BYTES = 16 * 1024 * 1024
+
+
+def _read_json(
+    path_text: str,
+    label: str,
+    *,
+    max_bytes: int = _MAX_GOLDEN_CASES_JSON_BYTES,
+) -> Any:
+    if not isinstance(path_text, str) or not path_text.strip():
+        raise ValueError(f"{label} must not be empty")
+    if path_text == "-":
+        raw = sys.stdin.read(max_bytes + 1)
+        if len(raw.encode("utf-8")) > max_bytes:
+            raise ValueError(f"{label} exceeds maximum size")
+    else:
+        try:
+            path = Path(path_text).expanduser()
+        except RuntimeError as exc:
+            raise ValueError(f"{label} refers to an unknown user home directory") from exc
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(path, flags)
+        try:
+            st = os.fstat(descriptor)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{label} must be a regular file")
+            if st.st_size > max_bytes:
+                raise ValueError(f"{label} exceeds maximum size")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(descriptor, min(65536, max_bytes - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"{label} exceeds maximum size")
+                chunks.append(chunk)
+        finally:
+            os.close(descriptor)
+        raw = b"".join(chunks).decode("utf-8-sig")
     return json.loads(raw)
 
 
@@ -45,6 +82,17 @@ def _read_object(path_text: str, label: str) -> dict[str, Any]:
     return payload
 
 
+def _validate_filter_values(values: list[str] | None, *, label: str) -> list[str] | None:
+    if values is None:
+        return None
+    cleaned: list[str] = []
+    for item in values:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{label} values must not be empty")
+        cleaned.append(item.strip())
+    return cleaned
+
+
 def _read_rows_input(
     args: argparse.Namespace,
     *,
@@ -53,9 +101,9 @@ def _read_rows_input(
 ) -> list[dict[str, Any]] | None:
     rows_json = getattr(args, "board_rows_json", None)
     goal_id = getattr(args, "goal_id", None)
-    if rows_json and goal_id:
+    if rows_json is not None and goal_id is not None:
         raise ValueError("pass either --goal-id or --board-rows-json, not both")
-    if rows_json:
+    if rows_json is not None:
         raw = _read_json(rows_json, "--board-rows-json")
         if isinstance(raw, dict) and isinstance(raw.get("runs"), list):
             items = raw["runs"]
@@ -66,11 +114,14 @@ def _read_rows_input(
         if not all(isinstance(item, dict) for item in items):
             raise TypeError("--board-rows-json items must be JSON objects")
         return list(items)
-    if goal_id:
+    if goal_id is not None:
+        normalized_goal_id = str(goal_id).strip()
+        if not normalized_goal_id:
+            raise ValueError("--goal-id must not be empty")
         if project is None:
             raise ValueError("--goal-id requires a resolvable project route")
         ledger_path = default_benchmark_experiment_board_path(
-            project=project, goal_id=str(goal_id)
+            project=project, goal_id=normalized_goal_id
         )
         return read_benchmark_experiment_board_rows(ledger_path)
     if require_source:
@@ -207,11 +258,15 @@ def handle_benchmark_golden_cases_command(
                 require_balanced=bool(args.require_balanced),
             )
         elif args.benchmark_command == "golden-cases-curate":
+            if args.min_runs < 1:
+                raise ValueError("--min-runs must be an integer >= 1")
+            if args.board_rows_json == "-" and args.catalog_json == "-":
+                raise ValueError("multiple stdin streams are not allowed")
             rows = _read_rows_input(args, project=project, require_source=True)
             assert rows is not None
             catalog = (
                 _read_object(args.catalog_json, "--catalog-json")
-                if args.catalog_json
+                if args.catalog_json is not None
                 else None
             )
             payload = build_benchmark_golden_cases_curation(
@@ -220,6 +275,14 @@ def handle_benchmark_golden_cases_command(
                 min_runs=args.min_runs,
             )
         else:
+            if args.max_cases < 1:
+                raise ValueError("--max-cases must be an integer >= 1")
+            if args.catalog_json == "-" and args.board_rows_json == "-":
+                raise ValueError("multiple stdin streams are not allowed")
+            benchmark_ids = _validate_filter_values(args.benchmark_ids, label="--benchmark-id")
+            domain_axes = _validate_filter_values(args.domain_axes, label="--domain-axis")
+            signal_axes = _validate_filter_values(args.signal_axes, label="--signal-axis")
+            exclude_cases = _validate_filter_values(args.exclude_cases, label="--exclude-case")
             catalog = _read_object(args.catalog_json, "--catalog-json")
             rows = _read_rows_input(args, project=project, require_source=False)
             payload = select_benchmark_golden_cases(
@@ -227,11 +290,11 @@ def handle_benchmark_golden_cases_command(
                 rows=rows,
                 budget_tier=args.budget_tier,
                 max_cases=args.max_cases,
-                benchmark_ids=args.benchmark_ids,
-                domain_axes=args.domain_axes,
-                signal_axes=args.signal_axes,
+                benchmark_ids=benchmark_ids,
+                domain_axes=domain_axes,
+                signal_axes=signal_axes,
                 include_roles=args.include_roles,
-                exclude_cases=args.exclude_cases,
+                exclude_cases=exclude_cases,
                 prefer_underexplored=bool(args.prefer_underexplored),
                 allow_unbalanced_diagnostic=bool(args.allow_unbalanced_diagnostic),
             )

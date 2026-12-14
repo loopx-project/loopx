@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -486,11 +487,50 @@ def normalize_benchmark_upload_envelope(
     return rebuilt
 
 
+MAX_LOCAL_UPLOAD_STORE_BYTES = 16 * 1024 * 1024
+
+
+def _resolve_store_path(store_path: str | Path) -> Path:
+    raw = os.fspath(store_path)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("local upload store path must not be empty")
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ValueError("local upload store path refers to an unknown user home directory") from exc
+
+
 def _read_jsonl_objects(path: Path) -> list[Payload]:
-    if not path.exists():
-        return []
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return []
+        raise ValueError("local upload store is a dangling symlink") from None
+    try:
+        st = os.fstat(descriptor)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("local upload store must be a regular file")
+        if st.st_size > MAX_LOCAL_UPLOAD_STORE_BYTES:
+            raise ValueError("local upload store exceeds maximum size")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, min(65536, MAX_LOCAL_UPLOAD_STORE_BYTES - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_LOCAL_UPLOAD_STORE_BYTES:
+                raise ValueError("local upload store exceeds maximum size")
+            chunks.append(chunk)
+    finally:
+        os.close(descriptor)
+    decoded = b"".join(chunks).decode("utf-8-sig")
     rows: list[Payload] = []
-    for index, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+    for index, line in enumerate(decoded.split("\n"), 1):
         if not line.strip():
             continue
         try:
@@ -507,7 +547,7 @@ def read_benchmark_local_upload_records(
     store_path: str | Path,
 ) -> list[Payload]:
     records: list[Payload] = []
-    for row in _read_jsonl_objects(Path(store_path).expanduser()):
+    for row in _read_jsonl_objects(_resolve_store_path(store_path)):
         _reject_unknown_fields(
             row,
             allowed={"schema_version", "provider_revision", "envelope"},
@@ -598,7 +638,7 @@ def simulate_benchmark_upload(
     """Preview or append to an explicit local JSONL provider simulation."""
 
     normalized = normalize_benchmark_upload_envelope(envelope)
-    path = Path(store_path).expanduser()
+    path = _resolve_store_path(store_path)
     if not execute:
         records, replay = _resolve_upload_candidate(path, normalized)
         return replay or _receipt(
@@ -620,22 +660,29 @@ def simulate_benchmark_upload(
             "envelope": normalized,
         }
         rows = [*records, record]
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f"{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as temporary:
-            temporary_name = temporary.name
-            for row in rows:
-                temporary.write(
-                    json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
-                )
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        os.replace(temporary_name, path)
+        serialized = "".join(
+            json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows
+        ).encode("utf-8")
+        if len(serialized) > MAX_LOCAL_UPLOAD_STORE_BYTES:
+            raise ValueError("local upload store would exceed maximum size")
+        temporary_name: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "wb",
+                dir=path.parent,
+                prefix=f"{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary:
+                temporary_name = temporary.name
+                temporary.write(serialized)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary_name, path)
+            temporary_name = None
+        finally:
+            if temporary_name is not None:
+                Path(temporary_name).unlink(missing_ok=True)
     return _receipt(
         normalized,
         revision=revision,

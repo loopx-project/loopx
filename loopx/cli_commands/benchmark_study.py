@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -36,12 +38,47 @@ BENCHMARK_STUDY_COMMANDS = {
 }
 
 
-def _read_object(path_text: str, label: str) -> dict[str, Any]:
-    raw = (
-        sys.stdin.read()
-        if path_text == "-"
-        else Path(path_text).expanduser().read_text(encoding="utf-8")
-    )
+_MAX_STUDY_JSON_BYTES = 16 * 1024 * 1024
+
+
+def _read_object(
+    path_text: str,
+    label: str,
+    *,
+    max_bytes: int = _MAX_STUDY_JSON_BYTES,
+) -> dict[str, Any]:
+    if not isinstance(path_text, str) or not path_text.strip():
+        raise ValueError(f"{label} must not be empty")
+    if path_text == "-":
+        raw = sys.stdin.read(max_bytes + 1)
+        if len(raw.encode("utf-8")) > max_bytes:
+            raise ValueError(f"{label} exceeds maximum size")
+    else:
+        try:
+            path = Path(path_text).expanduser()
+        except RuntimeError as exc:
+            raise ValueError(f"{label} refers to an unknown user home directory") from exc
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(path, flags)
+        try:
+            st = os.fstat(descriptor)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{label} must be a regular file")
+            if st.st_size > max_bytes:
+                raise ValueError(f"{label} exceeds maximum size")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(descriptor, min(65536, max_bytes - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"{label} exceeds maximum size")
+                chunks.append(chunk)
+        finally:
+            os.close(descriptor)
+        raw = b"".join(chunks).decode("utf-8-sig")
     payload = json.loads(raw)
     if not isinstance(payload, dict):
         raise TypeError(f"{label} must contain a JSON object")
@@ -67,7 +104,7 @@ def _render(payload: dict[str, object]) -> str:
 
 
 def register_benchmark_study_commands(
-    subparsers: argparse._SubParsersAction,
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_format: Callable[[argparse.ArgumentParser], None],
 ) -> None:
     validate = subparsers.add_parser(
@@ -194,6 +231,8 @@ def handle_benchmark_study_command(
                 study_id=args.study_id,
             )
         else:
+            if args.manifest_json == "-" and args.four_arm_contract_json == "-":
+                raise ValueError("multiple stdin streams are not allowed")
             manifest = normalize_benchmark_study_manifest(
                 _read_object(args.manifest_json, "--manifest-json")
             )
@@ -203,7 +242,7 @@ def handle_benchmark_study_command(
                     args.four_arm_contract_json,
                     "--four-arm-contract-json",
                 )
-                if args.four_arm_contract_json
+                if args.four_arm_contract_json is not None
                 else None
             )
             payload = build_benchmark_study_dashboard(
