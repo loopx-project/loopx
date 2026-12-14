@@ -1003,7 +1003,14 @@ def execute_steward_turn(
         kind = built.get("result_kind")
         if managed_native and not dispatch_governance and kind in ("user_action_required", "wait"):
             # An observation in the original Chat result, never a grant for a later task.
-            read_only = managed_policy is not None and managed_policy.get("type") == "readOnly"
+            read_only = managed_policy is not None and (
+                managed_policy.get("type") == "readOnly"
+                or (
+                    request.get("registered_watch") is not None
+                    and request.get("host") == "ark-managed-agent"
+                    and managed_policy.get("admittedWriteScope") == "read_only_advisory"
+                )
+            )
             stopped_answer = managed_answer if kind == "user_action_required" or observation_only else ""
             next_action = built.get("next_action")
             if kind == "user_action_required" and isinstance(next_action, str) and next_action != managed_answer:
