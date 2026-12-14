@@ -66,7 +66,7 @@ from .host_process_transport import (
 )
 from .host_recovery import (
     GenericHostRecoveryDescriptor, check_pending_codex_dispatch, prepare_host_invocation,
-    record_host_dispatch, recover_host_candidate,
+    assess_host_recovery, record_host_dispatch,
 )
 from .host_candidate import (
     HOST_RESULT_EVIDENCE_LIMITS as HOST_RESULT_EVIDENCE_LIMITS,
@@ -102,8 +102,6 @@ from .recovery import (
     CLI_START_REPLAY_GUIDANCE,
     CliStartReplay,
     accept_recovered_host_result,
-    assess_existing_turn_recovery,
-    assess_locked_turn_recovery,
     build_turn_recovery_audit,
     host_attempt_requirements,
     host_result_contract_retry_remediation,
@@ -792,7 +790,7 @@ def _receipt(
 def _host_failure(
     plan: Mapping[str, Any],
     *,
-    kind: LoopXTurnResultKind,
+    kind: LoopXTurnResultKind = LoopXTurnResultKind.HOST_FAILURE,
     completed_phases: Sequence[str],
     failed_phase: str,
     reason: str,
@@ -1031,7 +1029,7 @@ def _host_result_stage(
                     )
                     record_predispatch_launch_rejection(
                         exc, journal, reason=failure["reason"], receipt=failure["receipt"],
-                        result_kind=LoopXTurnResultKind.HOST_FAILURE.value,
+                        result_kind=failure["receipt"]["result_kind"],
                         native_session_sha256=pinned_session, persist_journal=persist_journal,
                     )
                 raise
@@ -1057,7 +1055,7 @@ def _host_result_stage(
             )
             record_failed_host_stage_journal(
                 journal, reason=failure["reason"], receipt=failure["receipt"],
-                result_kind=LoopXTurnResultKind.HOST_FAILURE.value,
+                result_kind=failure["receipt"]["result_kind"],
                 failure_kind=str(host_observation.get("failure_kind") or "unknown"),
                 recovery_kind="resume_session" if pinned_session is not None else host_observation.get("recovery_kind"),
                 native_session_sha256=pinned_session or host_observation.get("native_session_sha256"),
@@ -1216,38 +1214,6 @@ def _task_validation_stage(
     )
     persist_journal(journal)
     return completed_phases, deferred_progress_payload(plan, journal, effects, defer_progress_settlement)
-
-
-def _accept_codex_completion(
-    journal: dict[str, Any], plan: Mapping[str, Any], witness: Mapping[str, Any], *,
-    session_binding_resolver: SessionBindingResolver | None, task_validator: TaskValidator | None,
-    completion_lifecycle_configured: bool, persist_journal: JournalPersist,
-) -> bool:
-    """Require independent validation before publishing either ordered checkpoint."""
-    candidate = witness["candidate"]
-    if (session_binding_resolver is None or task_validator is None
-            or candidate.get("result_kind") != LoopXTurnResultKind.VALIDATED_COMPLETION.value
-            or candidate.get("turn_key") != journal["turn_key"]
-            or not candidate.get("work_evidence") or not candidate.get("validation_evidence")):
-        return False
-    binding = session_binding_resolver(plan["work_contract"])
-    if not binding or binding.get("native_session_sha256") != witness["native_session_sha256"]:
-        return False
-    staged = dict(journal)
-    if not accept_recovered_host_result(
-        staged, plan, candidate, validator=validate_loopx_turn_host_result,
-        completion_lifecycle_configured=completion_lifecycle_configured, persist_journal=lambda _: None,
-    ):
-        return False
-    validation = _run_task_validator(plan, staged["host_result"], validator=task_validator)
-    if not validation.get("ok"):
-        return False
-    persist_journal(dict(staged))
-    staged.update(task_validation=validation, validation_stage="task_postcondition",
-                  completed_phases=list(TRANSACTION_PHASES[:3]))
-    persist_journal(staged)
-    journal.update(staged)
-    return True
 
 
 def _ensure_turn_settlement_plan(
@@ -1785,82 +1751,17 @@ def run_loopx_turn_once(
                 journal_path=journal_path, goal_id=goal_id, agent_id=agent_id, turn_key=turn_key,
             )
 
-            witness = None
-
-            def recover_original_result() -> bool:
-                nonlocal witness
-                if host_recovery is not None and isinstance(host_runner, LaunchFinalizingHostRunner):
-                    if (not explicit_replay or recorded_plan is None or journal.get("completed_phases")
-                            or "host_result" in journal
-                            or journal.get("host") != {"executable": "built-in", "kind": "codex-cli"}):
-                        return False
-                    witness = recover_host_candidate(
-                        journal_path, turn_key=turn_key, attempt=journal.get("host_attempt_count"),
-                        binding=journal.get("host_dispatch_capture"), argv=["codex-cli"], descriptor=host_recovery,
-                        project=project, timeout_seconds=timeout_seconds, codex=True,
-                    )
-                    if witness is None or "candidate" not in witness:
-                        return False
-                    if goal_admission is not None:
-                        with goal_admission.launch_lifetime(operation="turn_receipt_recovery_lifetime"):
-                            pass
-                    return _accept_codex_completion(
-                        journal, plan, witness, session_binding_resolver=session_binding_resolver,
-                        task_validator=task_validator, completion_lifecycle_configured=completion_lifecycle_configured,
-                        persist_journal=persist_journal,
-                    )
-                if host_recovery is None:
-                    return _recover_original_role_result(
-                        journal, plan, request, runner=host_runner,
-                        resume_existing_turn=resume_existing_turn, task_validator=task_validator,
-                        completion_lifecycle_configured=completion_lifecycle_configured,
-                        persist_journal=persist_journal,
-                    )
-                if not explicit_replay or not resume_existing_turn or recorded_plan is None:
-                    return False
-                candidate = recover_host_candidate(
-                    journal_path, turn_key=turn_key, attempt=journal.get("host_attempt_count"),
-                    binding=journal.get("host_dispatch_capture"), argv=argv, descriptor=host_recovery, project=project, timeout_seconds=timeout_seconds,
-                )
-                if candidate is not None and goal_admission is not None:
-                    with goal_admission.launch_lifetime(operation="turn_receipt_recovery_lifetime"):
-                        pass
-                return accept_recovered_host_result(
-                    journal, plan, candidate, validator=validate_loopx_turn_host_result,
-                    completion_lifecycle_configured=completion_lifecycle_configured,
-                    persist_journal=persist_journal,
-                )
-
-            assessment, original_result_recovered = assess_locked_turn_recovery(
-                journal,
-                request,
-                goal_id=goal_id,
-                agent_id=agent_id,
-                turn_key=turn_key,
-                retry_failed=retry_failed,
-                terminal_role_replay=terminal_role_replay,
-                session_binding_resolver=session_binding_resolver,
-                recover_original_result=(lambda: False) if cli_start_replay is not None else recover_original_result,
+            assessment, original_result_recovered = assess_host_recovery(
+                journal, plan, request, journal_path=journal_path, project=project,
+                goal_id=goal_id, agent_id=agent_id, turn_key=turn_key, retry_failed=retry_failed,
+                host_recovery=host_recovery, host_runner=host_runner, argv=argv,
+                timeout_seconds=timeout_seconds, session_binding_resolver=session_binding_resolver,
+                explicit_replay=explicit_replay and recorded_plan is not None,
+                resume_existing_turn=resume_existing_turn, terminal_role_replay=terminal_role_replay,
+                cli_start_replay=cli_start_replay, goal_admission=goal_admission,
+                task_validator=task_validator, completion_lifecycle_configured=completion_lifecycle_configured,
+                persist_journal=persist_journal,
             )
-            if (assessment.decision.get("reason") == "host_outcome_unknown" and retry_failed
-                    and witness is not None and "candidate" not in witness):
-                # Reuse failed-attempt policy, identity and retry limits. Do
-                # not change the original journal on any failed check.
-                reconciled = dict(journal)
-                failure = _host_failure(plan, kind=LoopXTurnResultKind.HOST_FAILURE, completed_phases=[],
-                                        failed_phase="host_execute", reason="codex_cli_transport_lost")
-                record_failed_host_stage_journal(
-                    reconciled, reason=failure["reason"], receipt=failure["receipt"],
-                    result_kind=LoopXTurnResultKind.HOST_FAILURE.value, failure_kind="transport_lost",
-                    recovery_kind="resume_session", native_session_sha256=witness["native_session_sha256"],
-                    persist_journal=lambda _: None,
-                )
-                assessment = assess_existing_turn_recovery(
-                    reconciled, request, goal_id=goal_id, agent_id=agent_id, turn_key=turn_key,
-                    retry_failed=True, session_binding_resolver=session_binding_resolver,
-                )
-                if assessment.decision.get("action") == "continue":
-                    journal.update(reconciled)
             needs_host = needs_host and not original_result_recovered
             recovery_decision = assessment.decision
             action = recovery_decision.get("action")

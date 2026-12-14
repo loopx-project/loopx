@@ -2539,7 +2539,8 @@ def test_codex_runtime_exit_pins_retry_to_opened_session(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="private dispatch requires POSIX ownership")
-def test_direct_timeout_with_observed_effect_cannot_redispatch(tmp_path, monkeypatch):
+@pytest.mark.parametrize("effects_absent", [False, True])
+def test_direct_timeout_retries_only_after_effect_free_probe(tmp_path, monkeypatch, effects_absent):
     import io
     from contextlib import redirect_stdout
 
@@ -2560,7 +2561,7 @@ data = sys.stdin.buffer.read()
 assert json.loads(data)['turn_key'] == sys.argv[-1]
 Path({str(checked)!r}).touch()
 print(json.dumps(dict(dispatch_sha256=hashlib.sha256(data).hexdigest(),
-                      host_stopped=True, effects_absent=False)))
+                      host_stopped=True, effects_absent={effects_absent!r})))
 """
     args = [
         "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
@@ -2585,6 +2586,14 @@ print(json.dumps(dict(dispatch_sha256=hashlib.sha256(data).hexdigest(),
     monkeypatch.delenv("FAKE_CODEX_SLEEP")
     code, retry = invoke("--resume-turn-key", original["turn_key"], "--retry-failed-turn")
     assert checked.exists(), retry
+    if effects_absent:
+        assert code == 0 and retry["status"] == "committed", retry.get("reason")
+        prompts = log.read_text().splitlines()
+        assert len(prompts) == 2
+        resumed = json.loads(prompts[-1])
+        assert "resume" in resumed and "session-fixture-0001" in resumed
+        assert retry["quota_slot_spend_count"] == 1
+        return
     assert code != 0 and not retry["effects"]["quota_spent"] and not retry["effects"]["state_written"]
     assert original["status"] == "in_progress" and _turn_journal(runtime) == original
     assert len(log.read_text().splitlines()) == 1

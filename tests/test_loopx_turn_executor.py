@@ -3973,7 +3973,7 @@ def test_post_dispatch_runtime_rejection_leaves_journal_unsettled(
 
 
 def test_codex_observed_completion_requires_independent_acceptance_before_checkpoint():
-    from loopx.control_plane.turn_driver.executor import _accept_codex_completion
+    from loopx.control_plane.turn_driver.host_recovery import _accept_codex_completion
 
     plan = _codex_plan()
     plan["work_contract"] = plan["turn_envelope"]

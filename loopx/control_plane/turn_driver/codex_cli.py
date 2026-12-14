@@ -775,6 +775,18 @@ def _prepare_local_codex_launch(
         prepare_codex_workflow_skills(Path(os.environ.get("CODEX_HOME") or "~/.codex"))
 
 
+def _checkpoint_codex_dispatch(
+    native_id: str, store_session: Callable[[str], str | None],
+    verify_opened_profile: Callable[[], None] | None, checkpoint: Callable[[str], None],
+) -> None:
+    # Publish under result admission before the non-reentrant launch guard.
+    if verify_opened_profile is not None:
+        verify_opened_profile()
+    if not store_session(native_id):
+        raise ValueError("Codex dispatch requires a durable session")
+    checkpoint(hashlib.sha256(native_id.encode()).hexdigest())
+
+
 def _run_codex_via_oar(
     request: Mapping[str, Any],
     *,
@@ -923,14 +935,8 @@ def _run_codex_via_oar(
                 _record_native_child(event["item"])
 
         try:
-            # The launch guard takes a non-reentrant registry lock. Publish the
-            # binding under its own result admission before entering that guard.
             if checkpoint is not None:
-                if verify_opened_profile is not None:
-                    verify_opened_profile()
-                if not store_session(native_id):
-                    raise ValueError("Codex dispatch requires a durable session")
-                checkpoint(hashlib.sha256(native_id.encode()).hexdigest())
+                _checkpoint_codex_dispatch(native_id, store_session, verify_opened_profile, checkpoint)
             prompt_result = run_guarded_oar_turn(
                 oar_client,
                 session_key,

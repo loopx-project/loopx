@@ -14,6 +14,15 @@ from typing import Any
 from ...file_lock import write_bytes_atomic
 from ..content_digest import BARE_SHA256_PATTERN
 from ..quota.turn_envelope import COMPLETE_TURN_PLAN_SCHEMA_VERSION
+from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
+from .host_failure import record_failed_host_stage_journal
+from .recovery import (
+    CliStartReplay, TurnRecoveryAssessment, accept_recovered_host_result,
+    assess_existing_turn_recovery, assess_locked_turn_recovery,
+)
+from .session_recovery import SessionBindingResolver
+from .transaction import TRANSACTION_PHASES
+from .turn_contract_generated import LoopXTurnResultKind
 from .command_validation import TaskValidator, normalize_host_argv
 from .decision_capture import open_regular_capture, private_capture_uid
 from .host_process_transport import (
@@ -271,3 +280,132 @@ def recover_host_candidate(
     except (OSError, RuntimeError, ValueError, RecursionError):
         pass
     return None
+
+
+def _accept_codex_completion(
+    journal: dict[str, Any], plan: Mapping[str, Any], witness: Mapping[str, Any], *,
+    session_binding_resolver: SessionBindingResolver | None, task_validator: TaskValidator | None,
+    completion_lifecycle_configured: bool, persist_journal: Callable[[Mapping[str, Any]], None],
+) -> bool:
+    """Require independent validation before publishing either ordered checkpoint."""
+    from .executor import _run_task_validator, validate_loopx_turn_host_result
+
+    candidate = witness["candidate"]
+    if (session_binding_resolver is None or task_validator is None
+            or candidate.get("result_kind") != LoopXTurnResultKind.VALIDATED_COMPLETION.value
+            or candidate.get("turn_key") != journal["turn_key"]
+            or not candidate.get("work_evidence") or not candidate.get("validation_evidence")):
+        return False
+    binding = session_binding_resolver(plan["work_contract"])
+    if not binding or binding.get("native_session_sha256") != witness["native_session_sha256"]:
+        return False
+    staged = dict(journal)
+    if not accept_recovered_host_result(
+        staged, plan, candidate, validator=validate_loopx_turn_host_result,
+        completion_lifecycle_configured=completion_lifecycle_configured, persist_journal=lambda _: None,
+    ):
+        return False
+    validation = _run_task_validator(plan, staged["host_result"], validator=task_validator)
+    if not validation.get("ok"):
+        return False
+    persist_journal(dict(staged))
+    staged.update(task_validation=validation, validation_stage="task_postcondition",
+                  completed_phases=list(TRANSACTION_PHASES[:3]))
+    persist_journal(staged)
+    journal.update(staged)
+    return True
+
+
+def assess_host_recovery(
+    journal: dict[str, Any], plan: Mapping[str, Any], request: Mapping[str, Any], *,
+    journal_path: Path, project: Path, goal_id: str, agent_id: str, turn_key: str,
+    retry_failed: bool, host_recovery: GenericHostRecoveryDescriptor | None,
+    host_runner: Callable[..., Any] | None, argv: Sequence[str] | None, timeout_seconds: float | None,
+    session_binding_resolver: SessionBindingResolver | None, explicit_replay: bool,
+    resume_existing_turn: bool, terminal_role_replay: bool, cli_start_replay: CliStartReplay | None,
+    goal_admission: FirstPartyHostGoalAdmission | None, task_validator: TaskValidator | None,
+    completion_lifecycle_configured: bool, persist_journal: Callable[[Mapping[str, Any]], None],
+) -> tuple[TurnRecoveryAssessment, bool]:
+    """Probe under the journal lock and publish only validated recovery decisions."""
+    from .executor import (
+        LaunchFinalizingHostRunner, _host_failure, _recover_original_role_result,
+        validate_loopx_turn_host_result,
+    )
+
+    witness = None
+
+    def recover_original_result() -> bool:
+        nonlocal witness
+        if host_recovery is not None and isinstance(host_runner, LaunchFinalizingHostRunner):
+            if (not explicit_replay or journal.get("completed_phases")
+                    or "host_result" in journal
+                    or journal.get("host") != {"executable": "built-in", "kind": "codex-cli"}):
+                return False
+            witness = recover_host_candidate(
+                journal_path, turn_key=turn_key, attempt=journal.get("host_attempt_count"),
+                binding=journal.get("host_dispatch_capture"), argv=["codex-cli"], descriptor=host_recovery,
+                project=project, timeout_seconds=timeout_seconds, codex=True,
+            )
+            if witness is None or "candidate" not in witness:
+                return False
+            if goal_admission is not None:
+                with goal_admission.launch_lifetime(operation="turn_receipt_recovery_lifetime"):
+                    pass
+            return _accept_codex_completion(
+                journal, plan, witness, session_binding_resolver=session_binding_resolver,
+                task_validator=task_validator, completion_lifecycle_configured=completion_lifecycle_configured,
+                persist_journal=persist_journal,
+            )
+        if host_recovery is None:
+            return _recover_original_role_result(
+                journal, plan, request, runner=host_runner,
+                resume_existing_turn=resume_existing_turn, task_validator=task_validator,
+                completion_lifecycle_configured=completion_lifecycle_configured,
+                persist_journal=persist_journal,
+            )
+        if not explicit_replay or not resume_existing_turn:
+            return False
+        candidate = recover_host_candidate(
+            journal_path, turn_key=turn_key, attempt=journal.get("host_attempt_count"),
+            binding=journal.get("host_dispatch_capture"), argv=argv, descriptor=host_recovery, project=project, timeout_seconds=timeout_seconds,
+        )
+        if candidate is not None and goal_admission is not None:
+            with goal_admission.launch_lifetime(operation="turn_receipt_recovery_lifetime"):
+                pass
+        return accept_recovered_host_result(
+            journal, plan, candidate, validator=validate_loopx_turn_host_result,
+            completion_lifecycle_configured=completion_lifecycle_configured,
+            persist_journal=persist_journal,
+        )
+
+    assessment, original_result_recovered = assess_locked_turn_recovery(
+        journal,
+        request,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key=turn_key,
+        retry_failed=retry_failed,
+        terminal_role_replay=terminal_role_replay,
+        session_binding_resolver=session_binding_resolver,
+        recover_original_result=(lambda: False) if cli_start_replay is not None else recover_original_result,
+    )
+    if (assessment.decision.get("reason") == "host_outcome_unknown" and retry_failed
+            and witness is not None and "candidate" not in witness):
+        # Reuse failed-attempt policy, identity and retry limits. Do
+        # not change the original journal on any failed check.
+        reconciled = dict(journal)
+        failure = _host_failure(plan, completed_phases=[],
+                                failed_phase="host_execute", reason="codex_cli_transport_lost")
+        record_failed_host_stage_journal(
+            reconciled, reason=failure["reason"], receipt=failure["receipt"],
+            result_kind=failure["receipt"]["result_kind"], failure_kind="transport_lost",
+            recovery_kind="resume_session", native_session_sha256=witness["native_session_sha256"],
+            persist_journal=lambda _: None,
+        )
+        assessment = assess_existing_turn_recovery(
+            reconciled, request, goal_id=goal_id, agent_id=agent_id, turn_key=turn_key,
+            retry_failed=True, session_binding_resolver=session_binding_resolver,
+        )
+        if assessment.decision.get("action") == "continue":
+            journal.update(reconciled)
+    return assessment, original_result_recovered
