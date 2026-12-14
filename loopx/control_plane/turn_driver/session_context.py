@@ -69,6 +69,7 @@ def managed_session_inbox_delivery(
     progressive_enabled: bool = True, delta_enabled: bool = True,
 ) -> tuple[dict, dict | None] | None:
     """Offer an exact Inbox comparison and its current recovery from a single host read."""
+    from ..effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
     from ..quota.error_codes import QuotaDecisionTransportError
     from .native_context_profile import private_capture_supported
 
@@ -82,9 +83,11 @@ def managed_session_inbox_delivery(
         if not delta_enabled:
             if not progressive_enabled:
                 return None
+            from ..runtime.private_permissions import require_private_path
             from .decision_capture import capture_progressive_context
 
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            require_private_path(root, directory=True)
             if prune_root is not None:
                 prune_root(root)
             _, reference, _ = capture_progressive_context(
@@ -116,7 +119,8 @@ def managed_session_inbox_delivery(
             "fields, changed/items recurse, removed deletes keys and length sets array length."
         )
         return recovery, wire
-    except (OSError, ValueError, KeyError, QuotaDecisionTransportError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, QuotaDecisionTransportError,
+            EffectRuntimeRemoteError, EffectRuntimeStartupError):
         # The scoped Inbox read already occurred. Only its presentation can fall back.
         return None
 

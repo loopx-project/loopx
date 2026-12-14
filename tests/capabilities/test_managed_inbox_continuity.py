@@ -231,6 +231,35 @@ def _large_inbox(note="Original source", generation=1):
     ]}
 
 
+def test_stateless_inbox_uses_full_current_capture_on_presentation_failure(tmp_path, monkeypatch):
+    from loopx.control_plane.effect_runtime import EffectRuntimeStartupError
+    from loopx.control_plane.quota import turn_envelope
+
+    attempted = []
+
+    def unavailable(payload, *, surface, **kwargs):
+        attempted.append(surface)
+        raise EffectRuntimeStartupError("Worker unavailable", diagnostic_code="startup_failed")
+
+    monkeypatch.setattr(turn_envelope, "prepare_progressive_context", unavailable)
+    snapshot = _large_inbox()
+    assert _render(tmp_path, "new", snapshot, delta_enabled=False)[0] == snapshot
+    assert attempted == ["managed_inbox"]
+
+
+def test_stateless_inbox_checks_storage_before_pruning_or_writing(tmp_path):
+    root = tmp_path / "context-delivery"
+    root.mkdir()
+    root.chmod(0o755)
+    pruned = []
+    assert managed_session_inbox_delivery(
+        _large_inbox(), 5000, root=root, host="codex", native_session="thread", session_id="session",
+        identity={"agent_id": "member", "goal_id": "goal"}, policy={}, capture_id="opening", epoch="v1",
+        goal_instance_id="original", delta_enabled=False, prune_root=pruned.append,
+    ) is None
+    assert not pruned and not list(root.iterdir())
+
+
 def _check_opening(view, source):
     first, last = view["pages"]
     assessed, = first["items"]
