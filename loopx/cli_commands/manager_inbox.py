@@ -367,7 +367,7 @@ def _read_guidance(result: dict, *, exact: bool) -> None:
 def _native_opening(args, registry_path, runtime_root, *, session, turn_id, confirmation):
     """Read a verified native Turn through the same complete Inbox view as managed work."""
     from ..control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
-    from ..control_plane.collaboration.inbox_attention import InboxOpening, confirm_read, read_pages
+    from ..capabilities.manager_context.inbox_delivery import InboxOpening, confirm_read, read_pages
     from ..control_plane.collaboration.peers import read_inbox
     from .context_machine import capture_context_recovery
 

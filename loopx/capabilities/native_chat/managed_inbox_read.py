@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from ...control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
 from ...control_plane.collaboration.peers import read_inbox
-from ...control_plane.collaboration.inbox_attention import InboxOpening, read_pages as _read_pages
+from ..manager_context.inbox_delivery import InboxOpening, read_pages as _read_pages
 from .steward_turn_common import as_mapping
 
 if TYPE_CHECKING:

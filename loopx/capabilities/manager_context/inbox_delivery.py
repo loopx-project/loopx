@@ -10,7 +10,7 @@ from pathlib import Path
 from secrets import token_hex
 from typing import Any
 
-from ..turn_driver.codex_context import _locked, _save, _state, captured_file_context_directory
+from ...control_plane.turn_driver.codex_context import _locked, _save, _state, captured_file_context_directory
 
 _MAX_INBOX_PAGES = 32
 
@@ -98,8 +98,8 @@ class InboxOpening:
         capture: Callable[..., dict[str, Any]], turn: str | None = None,
     ) -> list[dict[str, Any]]:
         """Offer optional old rows only when a current, private source can be selected."""
-        from ..effect_runtime import effect_runtime_result
-        from ..turn_driver.native_context_profile import private_capture_supported
+        from ...control_plane.effect_runtime import effect_runtime_result
+        from ...control_plane.turn_driver.native_context_profile import private_capture_supported
 
         self.confirm_read = self.read_confirmation = None
         instance = actor.get("goal_instance_id")

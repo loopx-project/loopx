@@ -25,7 +25,7 @@ def _original(view):
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_only_new_requests_need_reading_after_confirmed_observation(steward, tmp_path, monkeypatch, provider):
     confirmation = "f" * 16
-    monkeypatch.setattr("loopx.control_plane.collaboration.inbox_attention.token_hex", lambda _: confirmation)
+    monkeypatch.setattr("loopx.capabilities.manager_context.inbox_delivery.token_hex", lambda _: confirmation)
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
     service, session, actor, todo, _, capture = managed_fixture(
         steward, tmp_path, monkeypatch, provider=provider, validator=False,
@@ -146,7 +146,7 @@ def test_missing_or_invalid_checkpoint_defaults_to_full_and_cannot_affect_receip
 
 def test_quota_and_managed_turn_use_same_message_versions(tmp_path, monkeypatch):
     from loopx.cli_commands.context_machine import capture_context_recovery
-    from loopx.control_plane.collaboration.inbox_attention import InboxOpening, confirm_read
+    from loopx.capabilities.manager_context.inbox_delivery import InboxOpening, confirm_read
 
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
     actor = _actor(session_id="codex-app:thread")
