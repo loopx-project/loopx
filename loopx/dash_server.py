@@ -191,7 +191,9 @@ def serve_dash(
     server = DashHTTPServer((host, port), DashRequestHandler)
     server.registry_path = registry_path
     server.runtime_root_override = runtime_root_override
-    server.goal_id = goal_id
+    server.goal_id = (
+        str(goal_id).strip() or None if goal_id is not None else None
+    )
     server.refresh_seconds = max(1, int(refresh_seconds))
     server.verbose = verbose
     print(f"LoopX session dash: http://{host}:{port}/", flush=True)
