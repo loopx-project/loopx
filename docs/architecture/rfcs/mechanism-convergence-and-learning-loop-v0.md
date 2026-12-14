@@ -333,6 +333,15 @@ Turn and review round, admit it once. Resolve unknown outcomes from the original
 receipt. Preserve Workbench retry pauses for expired authentication and exhausted
 quota.
 
+**Candidate results before cutover.** These checks exercise separate paths.
+They do not yet trace a Workbench dispatch to the original Core delegation.
+
+| Question | Observation | Limit |
+| --- | --- | --- |
+| Can two triggers review the same report twice? | In [#11175](https://github.com/loopx-project/loopx/pull/11175) at `703547e451`, two concurrent HTTP reviews of one report returned one pending verdict and stored one record. The baseline stored two. | The daemon shares an in-flight assessment within one process. A restart loses it. |
+| Does the original conversation receive a deferred notice after restart? | In [#11177](https://github.com/loopx-project/loopx/pull/11177) at `a30dced58f`, the compiled macOS daemon with SQLite and synthetic adapters delivered once on the unchanged route. Removing the binding, changing the Goal, replacing its instance or adding an instance to a legacy binding kept the notice pending without delivery. | Two unversioned bindings cannot distinguish a recreated Goal with the same name. The earlier Linux run covered `a4d34eacc3`. |
+| When is a corrected request overdue? | In [#11200](https://github.com/loopx-project/loopx/pull/11200) at `de8b40c939`, a request delivered at 00:00 was revised at 09:00. Both Core readers stayed quiet through 12:59:59. At 13:00 the receiver inbox showed one reminder for revision two. Replay and both readers suppressed duplicates. | Debian ARM64, File and SQLite, controlled clock and local inbox. Missing, retiring or conflicting Goal bindings prevented a new receipt. No external delivery was tested. |
+
 **Acceptance examples.** Enable supervision with no child tasks, explicitly
 authorize future tasks, close the page, dispatch a task, restart the daemon
 and reopen the page.
@@ -712,6 +721,26 @@ notification mean for each arm scored 2.48 / 1.59 s. The recorder contracts
 differed. Artifact Brier scores tied and settlement Brier was worse with
 Recall (0.00820 / 0.00745). These observations leave calibration and stable
 transfer open. Billing, human effort and operating costs remain incomplete.
+
+**What changes when both original Turns must settle?** Keep the failed
+control in the registered results above. In the three pairs where both Turns
+settled, Recall used 8 fewer requests, 4,559 fewer uncached input tokens,
+371,328 fewer cached input tokens and 1,322 fewer output tokens. Child CPU
+rose by 1.86 s. Allocating startup and seeding evenly across registered pairs
+makes this subset 9.70 s faster. Charging it both cohorts’ full startup and
+seeding makes it 3.03 s slower. Excluding the sealed-release pair also
+reverses the uncached input difference to 2,211 extra tokens. This subset
+was selected after observing outcomes.
+
+In a separate transfer check at
+[`5635f4e66f`](https://github.com/loopx-project/loopx/tree/5635f4e66f87c80b5df2c7ae4f993e66df1fcbbb),
+each arm passed 24 independent checks and settled one of two tasks. Recall
+settled the current receipt task. The control settled the legacy omission
+task. Recall used 10,726 more uncached input tokens, 592,256 fewer cached
+input tokens and 1,624 fewer output tokens in the observed records. One
+aborted control attempt lacked complete usage. Equal counts conceal
+different outcomes, so these runs do not establish lower total cost for
+equivalent work.
 
 ### C1 cold full-context comparison on the native Host
 
