@@ -58,6 +58,14 @@ def bind_recovery_native_session(request: Mapping[str, Any], session_id: str | N
         return request
     if session_id is None or native_session_digest(session_id) != session["native_session_sha256"]:
         raise BuiltInHostError("failed_turn_native_session_binding_changed", failure_kind="contract_rejected")
+    return without_recovery_native_session(request)
+
+
+def without_recovery_native_session(request: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Project prompt input for adapters that select the session after rendering."""
+    session = request.get("session")
+    if not isinstance(session, Mapping) or "native_session_sha256" not in session:
+        return request
     return {**request, "session": {field: value for field, value in session.items() if field != "native_session_sha256"}}
 
 
