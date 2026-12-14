@@ -80,6 +80,7 @@ def _latest_state_ref(
     registry_path: Path,
     runtime_root: Path,
     goal_id: str,
+    registry: dict[str, Any] | None = None,
 ) -> str:
     history = collect_history(
         registry_path=registry_path,
@@ -87,6 +88,7 @@ def _latest_state_ref(
         goal_id=goal_id,
         limit=1,
         include_runtime_goals=True,
+        registry=registry,
     )
     goals = [goal for goal in history.get("goals") or [] if isinstance(goal, dict)]
     if not goals:
@@ -118,6 +120,7 @@ def build_operator_gate_resume_contract(
     agent_command: str | None,
     registry_path: Path,
     runtime_root: Path,
+    registry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Describe how an operator decision may resume work without replaying stale state."""
     if decision not in OPERATOR_GATE_DECISIONS:
@@ -126,6 +129,7 @@ def build_operator_gate_resume_contract(
         registry_path=registry_path,
         runtime_root=runtime_root,
         goal_id=goal_id,
+        registry=registry,
     )
     resulting_action = recommended_action
     validation = (
@@ -311,27 +315,39 @@ def record_operator_gate(
     sync_global: bool = True,
 ) -> dict[str, Any]:
     safe_goal_id = validate_goal_id_path_segment(goal_id)
-    validate_public_safe_text("gate", gate)
-    validate_public_safe_text("reason_summary", reason_summary)
+    safe_gate = str(gate or "").strip()
+    if not safe_gate:
+        raise ValueError("gate is required")
+    safe_reason_summary = str(reason_summary or "").strip()
+    if not safe_reason_summary:
+        raise ValueError("reason_summary is required")
+    validate_public_safe_text("gate", safe_gate)
+    validate_public_safe_text("reason_summary", safe_reason_summary)
     registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(registry, runtime_root_override)
+    registry_goal = find_registry_goal(registry, safe_goal_id)
+    if registry_goal is None:
+        raise ValueError(f"goal_id not found in registry: {safe_goal_id}")
+    runtime_root = resolve_runtime_root(
+        registry,
+        runtime_root_override,
+        registry_path=registry_path,
+    )
     projection_route, compact_projection_route = prepare_material_projection_route(
         registry_path=registry_path,
         goal_id=safe_goal_id,
         source_runtime_root=runtime_root,
         sync_global=sync_global,
     )
-    registry_goal = find_registry_goal(registry, safe_goal_id)
-    question = operator_question or default_operator_question(safe_goal_id, gate)
+    question = operator_question or default_operator_question(safe_goal_id, safe_gate)
     command = agent_command
     if command is None and decision == "approve":
-        command = default_agent_command(safe_goal_id, gate)
+        command = default_agent_command(safe_goal_id, safe_gate)
     operator_gate = compact_operator_gate(
         recorded_at=recorded_at,
-        gate=gate,
+        gate=safe_gate,
         decision=decision,
         operator_question=question,
-        reason_summary=reason_summary,
+        reason_summary=safe_reason_summary,
         follow_up=follow_up,
         agent_command=command,
     )
@@ -343,13 +359,14 @@ def record_operator_gate(
     resume_contract = build_operator_gate_resume_contract(
         goal_id=safe_goal_id,
         run_id=stem,
-        gate=gate,
+        gate=safe_gate,
         decision=decision,
         operator_question=question,
         recommended_action=action,
         agent_command=command,
         registry_path=registry_path,
         runtime_root=runtime_root,
+        registry=registry,
     )
     record = build_operator_gate_record(
         goal_id=safe_goal_id,
