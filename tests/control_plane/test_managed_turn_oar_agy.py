@@ -1,7 +1,8 @@
 """Tests for Slice 2a + 2b: Core managed turns and steering on OAR Antigravity (agy-cli)."""
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -82,12 +83,13 @@ class _FakeOarClient:
         else:
             resolved = params() if callable(params) else dict(params)
         self.prompts.append(dict(resolved))
+        session_key = str(resolved.get("sessionKey") or resolved.get("session_key") or "")
+        native_id = self._native_ids.get(session_key, "native-agy-1")
+        on_event({"kind": "turn_started", "sessionId": native_id, "agentPath": []})
         if self.prompt_started is not None:
             self.prompt_started.set()
         if self.block_prompt_until is not None:
             assert self.block_prompt_until.wait(timeout=10.0)
-        session_key = str(resolved.get("sessionKey") or resolved.get("session_key") or "")
-        native_id = self._native_ids.get(session_key, "native-agy-1")
         text = self.responses.pop(0) if self.responses else "Done."
         on_event({"kind": "text_delta", "sessionId": native_id, "agentPath": [], "text": text})
         return {
@@ -810,6 +812,62 @@ def test_oar_chat_adapter_and_runtime_steer_active_turn_surfaces_steered_vs_queu
         release_prompt.set()
         completed = controller.wait_for_turn(session_id=session["session_id"], turn_id=turn["turn_id"])
         assert completed["status"] == "completed"
+
+
+@pytest.mark.parametrize("accept", [True, False])
+def test_early_steering_waits_for_the_same_root_prompt(tmp_path: Path, accept: bool) -> None:
+    """A local turn ID is interruptible before the daemon has a prompt to steer."""
+    waiting, proceed, finish_prompt = threading.Event(), threading.Event(), threading.Event()
+
+    class ConnectingClient(_FakeOarClient):
+        def prompt_stream(self, params: Any, *, on_event: Any, timeout: float | None = None) -> dict[str, object]:
+            resolved = params()
+            root = self._native_ids[resolved["sessionKey"]]
+            on_event({"kind": "turn_started", "sessionId": root, "agentPath": ["child"]})
+            on_event({"kind": "turn_started", "sessionId": "other", "agentPath": []})
+            waiting.set()
+            assert proceed.wait(5)
+            if not accept:
+                raise FirstPartyHostRuntimeRejected("stale_goal_authority")
+            return super().prompt_stream(resolved, on_event=on_event, timeout=timeout)
+
+    client = ConnectingClient(responses=["Original finished."], block_prompt_until=finish_prompt)
+    adapter = OarChatAdapter.start(
+        runtime_id="antigravity", display_name="Antigravity CLI", work_dir=tmp_path,
+        permission_mode="unrestricted_explicit", oar_client=client,
+    )
+    started: list[str] = []
+
+    def observe(kind: str, payload: dict[str, Any]) -> None:
+        if kind == "turn.started":
+            started.append(payload["upstream_turn_id"])
+
+    with ExitStack() as scope, ThreadPoolExecutor(max_workers=2) as workers:
+        scope.callback(adapter.close_session)
+        task = workers.submit(adapter.start_turn, "Start.", observe)
+        try:
+            assert waiting.wait(5)
+            target, = started
+            steering = workers.submit(adapter.steer_turn, "Adjust.", target, "early")
+            with pytest.raises(TimeoutError):
+                steering.result(timeout=0.1)
+            assert not client.steers
+            proceed.set()
+            if accept:
+                assert steering.result(timeout=5)["landed"] == "steered"
+                assert [call["expected_turn_id"] for call in client.steers] == [target]
+            else:
+                with pytest.raises(CodexChatAgentError):
+                    steering.result(timeout=5)
+                assert not client.steers
+        finally:
+            proceed.set()
+            finish_prompt.set()
+        if accept:
+            assert task.result(timeout=5)["message"] == "Original finished."
+        else:
+            with pytest.raises(FirstPartyHostRuntimeRejected):
+                task.result(timeout=5)
 
 
 def test_oar_chat_adapter_steer_turn_surfaces_rejection_fail_closed(tmp_path: Path) -> None:
