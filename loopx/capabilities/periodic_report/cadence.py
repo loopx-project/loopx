@@ -10,12 +10,14 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .profile import _normalize_schedule
-
 _DAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 
 
 def normalize_report_cadence(raw: object) -> dict[str, str] | None:
+    if raw is None:
+        return None
+    from .profile import _normalize_schedule
+
     schedule = _normalize_schedule(raw)
     if schedule is None:
         return None

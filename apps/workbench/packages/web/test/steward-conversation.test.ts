@@ -914,6 +914,22 @@ test('live steward turn merges 16 noisy status events and work steps into one co
     });
     assert.equal(renderer!.root.findAllByProps({ 'data-steward-progress-bar': 'steps' }).length, 0);
     assert.match(JSON.stringify(renderer!.toJSON()), /Final stored reply/);
+    const history = renderer!.root.findByProps({ 'data-stored-turn-work': 't-s5' });
+    assert.equal(history.props['aria-expanded'], false);
+    await act(async () => { history.props.onClick(); await tick(); });
+    await act(async () => {
+      emit('answer.delta', { text: 'Read the plan' });
+      emit('agent.phase', { step: { id: 's1', kind: 'command', state: 'completed', title: 'npm test' } });
+      emit('turn.completed', { response: { message: 'Other reply' } });
+      streamController.close();
+      await tick();
+    });
+    const replay = JSON.stringify(renderer!.toJSON());
+    assert.match(replay, /Read the plan.*运行测试.*Final stored reply/);
+    const command = renderer!.root.findByProps({ 'data-work-step': 's1' });
+    await act(async () => command.findByType('button').props.onClick());
+    assert.match(JSON.stringify(renderer!.toJSON()), /npm test/);
+    assert.doesNotMatch(replay, /Other reply/);
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;
@@ -1871,4 +1887,84 @@ test('StewardConversation deferred open preserves prompt in draft when auto-reco
     if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
     if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow); else Reflect.deleteProperty(globalThis, 'window');
   }
+});
+
+test('a live steward answer follows the tail without pulling a reader out of an older replay', async t => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  t.after(() => {
+    if (prior) Object.defineProperty(globalThis, 'location', prior);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+  const scroller = { scrollTop: 0, scrollHeight: 3200, clientHeight: 500 };
+  const anchor = { scrollIntoView() { scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight; } };
+  const replay = {};
+  const observer = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
+  let resize: (() => void) | undefined;
+  Object.assign(globalThis, { ResizeObserver: class {
+    constructor(private notify: () => void) {}
+    observe(node: unknown) { if (node === replay) resize = this.notify; }
+    disconnect() { if (resize === this.notify) resize = undefined; }
+  } });
+  t.after(() => {
+    if (observer) Object.defineProperty(globalThis, 'ResizeObserver', observer);
+    else Reflect.deleteProperty(globalThis, 'ResizeObserver');
+  });
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const frame = (kind: string, payload = {}) => `event: ${kind}\ndata: ${JSON.stringify({ payload })}\n\n`;
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), location.origin).pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 'reader' });
+    if (path.endsWith('/sessions/reader')) return json({
+      session: { session_id: 'reader' }, active_turn: { turn_id: 'live', status: 'running' },
+      messages: [{ role: 'agent', turn_id: 'past', message_id: 'past-answer', text: 'Previous answer' }],
+    });
+    if (path.endsWith('/live/events')) return new Response(new ReadableStream({ start(c) { stream = c; } }));
+    if (path.endsWith('/past/events')) {
+      await tick();
+      scroller.scrollHeight += 1200; // The loaded disclosure grows without a scroll event.
+      return new Response(frame('agent.phase', {
+        step: { id: 'earlier', kind: 'command', state: 'completed', title: 'Earlier work' },
+      }) + frame('turn.completed'));
+    }
+    throw new Error('Unexpected request');
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(createElement(StewardPage, { token: 'fixture', failure: null }), {
+      createNodeMock: element => element.props.className === 'steward-messages' ? scroller
+        : element.props.className === 'work-body core-work-timeline' ? replay : anchor,
+    });
+    await tick();
+  });
+  t.after(async () => { await act(async () => ui.unmount()); stream?.close(); });
+  const add = (text: string) => act(async () => {
+    scroller.scrollHeight += 100;
+    stream.enqueue(new TextEncoder().encode(frame('answer.delta', { text })));
+    await tick();
+  });
+  assert.equal(scroller.scrollTop, 2700);
+  const toggle = () => ui.root.findByProps({ 'data-stored-turn-work': 'past' });
+  await act(async () => { toggle().props.onClick(); await tick(); await tick(); });
+  assert.equal(toggle().props['aria-expanded'], true);
+  assert.equal(scroller.scrollHeight, 4400);
+  await add('Fresh activity');
+  assert.equal(scroller.scrollTop, 2700, 'async history growth detached the reader from the old bottom');
+  scroller.scrollTop = 2860;
+  await add(' while reading');
+  assert.equal(scroller.scrollTop, 2860);
+  scroller.scrollTop = 200;
+  await add(' above the last turn');
+  assert.equal(scroller.scrollTop, 200);
+  scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
+  await add(' still following');
+  assert.equal(scroller.scrollTop, 4300);
+  scroller.scrollHeight += 500;
+  assert.ok(resize);
+  resize(); // An inner action group expands independently of the response.
+  await add(' after expansion');
+  assert.equal(scroller.scrollTop, 4300);
+  await act(async () => { toggle().props.onClick(); });
+  assert.equal(resize, undefined);
 });

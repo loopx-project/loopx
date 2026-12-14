@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { HTML_FILE, PREVIEWABLE_FILE } from '../src/paths.js';
+import { t } from '../src/i18n/index.js';
+import { isReadOnlySession } from '../src/link-auth.js';
 import { PreviewPanel } from '../src/components/PreviewPanel.js';
 import {
   answerGridLayout,
@@ -219,6 +221,363 @@ test('PreviewPanel docked renders Preview | Source toggle for HTML and switches 
     else Reflect.deleteProperty(globalThis, 'window');
     if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc);
     else Reflect.deleteProperty(globalThis, 'document');
+  }
+});
+
+test('PreviewPanel distinguishes final refusal from pending load, exits loading after 3s without bridge, and recovers on refresh', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevComputed = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle');
+
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  let nextTimerId = 1;
+  const messageListeners = new Set<(event: MessageEvent) => void>();
+  const openedTabs: Array<[string, string, string]> = [];
+  const fakeFrameWindow = { postMessage() {} };
+
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: makeMemoryStorage() });
+  Object.defineProperty(globalThis, 'getComputedStyle', {
+    configurable: true,
+    value: () => ({ getPropertyValue: () => '#111' }),
+  });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      innerWidth: 1320,
+      location: { origin: 'http://127.0.0.1:4100' },
+      open(url: string, target: string, features: string) { openedTabs.push([url, target, features]); },
+      setTimeout(fn: () => void, ms: number) {
+        const id = nextTimerId++;
+        timers.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout(id: number) { timers.delete(id); },
+      addEventListener(type: string, cb: (event: MessageEvent) => void) {
+        if (type === 'message') messageListeners.add(cb);
+      },
+      removeEventListener(type: string, cb: (event: MessageEvent) => void) {
+        if (type === 'message') messageListeners.delete(cb);
+      },
+    },
+  });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      documentElement: { clientWidth: 1320 },
+      querySelector() { return null; },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+
+  const savedNote = {
+    id: 'n1',
+    page: 'http://[::1]:5173/app',
+    at: '2026-12-13T00:00:00Z',
+    comment: 'Existing saved note stays readable',
+    receipt: null,
+    target: { selector: 'h1', text: 'Title', html: '<h1>Title</h1>', rect: { x: 0, y: 0, width: 100, height: 24 } },
+    context: { title: 'App', url: 'http://[::1]:5173/app', theme: 'light', variant: 'default', revision: 'r1', viewport: { width: 1320, height: 888 } },
+  };
+  let previewLinkAttempts = 0;
+  const fakeApi = {
+    previewPolicy: async () => ({ loopback: true, previewPort: 49999, allowedOrigins: [] }),
+    previewNotes: async (_tid: string, p: string) => (p === savedNote.page ? [savedNote] : []),
+    previewLink: async (_tid: string, p: string) => {
+      previewLinkAttempts += 1;
+      if (previewLinkAttempts === 1) throw new Error('preview port unavailable');
+      return { url: `http://127.0.0.1:49999/api/threads/t1/files/${p}` };
+    },
+  } as unknown as Api;
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  };
+
+  try {
+    let renderer!: ReactTestRenderer;
+    const createNodeMock = (element: { type: unknown }) => (
+      element.type === 'iframe'
+        ? { contentWindow: fakeFrameWindow, addEventListener() {}, removeEventListener() {} }
+        : null
+    );
+
+    // 1. Refused configured IPv6 origin -> unavailable immediately (never stuck Loading), New Tab & notes intact.
+    await act(async () => {
+      renderer = create(
+        createElement(PreviewPanel, {
+          api: fakeApi,
+          threadId: 't1',
+          path: 'http://[::1]:5173/app',
+          docked: true,
+          onClose: () => undefined,
+        }),
+        { createNodeMock },
+      );
+      await flushMicrotasks();
+    });
+    assert.equal(renderer.root.findAllByType('iframe').length, 0);
+    const alert = renderer.root.findByProps({ role: 'alert' });
+    assert.ok(textOf(alert).includes('http://[::1]:5173'));
+    const refusedStatus = renderer.root.findByProps({ className: 'preview-annotation-status' });
+    assert.equal(textOf(refusedStatus), t('preview.notes.unavailable'));
+    assert.notEqual(textOf(refusedStatus), t('common.loading'));
+    // Existing saved note button remains enabled and shows count 1.
+    const notesBtn = renderer.root.findAllByType('button').find(b => textOf(b) === t('preview.notes.count', 1));
+    assert.ok(notesBtn && !notesBtn.props.disabled);
+    // New tab action opens the refused URL cleanly.
+    const newTabBtn = alert.findByType('button');
+    newTabBtn.props.onClick();
+    assert.deepEqual(openedTabs, [['http://[::1]:5173/app', '_blank', 'noopener,noreferrer']]);
+    await act(async () => { renderer.unmount(); });
+
+    // 2. Loadable IPv4 origin without annotation bridge -> Loading transitions to unavailable at 3s timeout.
+    timers.clear();
+    await act(async () => {
+      renderer = create(
+        createElement(PreviewPanel, {
+          api: fakeApi,
+          threadId: 't1',
+          path: 'http://127.0.0.1:5173/plain',
+          docked: true,
+          onClose: () => undefined,
+        }),
+        { createNodeMock },
+      );
+      await flushMicrotasks();
+    });
+    assert.equal(renderer.root.findAllByType('iframe').length, 1);
+    const bridgePendingStatus = renderer.root.findByProps({ className: 'preview-annotation-status' });
+    assert.equal(textOf(bridgePendingStatus), t('common.loading'));
+    const threeSecTimers = [...timers.values()].filter(entry => entry.ms === 3000);
+    assert.equal(threeSecTimers.length, 1);
+    await act(async () => {
+      for (const entry of threeSecTimers) entry.fn();
+    });
+    assert.equal(textOf(renderer.root.findByProps({ className: 'preview-annotation-status' })), t('preview.notes.unavailable'));
+    await act(async () => { renderer.unmount(); });
+
+    // 3. Annotatable file -> initial error exits loading cleanly, then Refresh + bridge handshake recovers to ready.
+    timers.clear();
+    await act(async () => {
+      renderer = create(
+        createElement(PreviewPanel, {
+          api: fakeApi,
+          threadId: 't1',
+          path: 'design.html',
+          docked: true,
+          onClose: () => undefined,
+        }),
+        { createNodeMock },
+      );
+      await flushMicrotasks();
+    });
+    assert.equal(renderer.root.findAllByType('iframe').length, 0);
+    assert.equal(textOf(renderer.root.findByProps({ className: 'preview-annotation-status' })), t('preview.notes.unavailable'));
+    const refreshBtn = renderer.root.findAllByType('button').find(b => textOf(b).includes(t('preview.refresh')));
+    assert.ok(refreshBtn);
+    await act(async () => {
+      refreshBtn.props.onClick();
+      await flushMicrotasks();
+    });
+    assert.equal(renderer.root.findAllByType('iframe').length, 1);
+    await act(async () => {
+      for (const cb of messageListeners) {
+        cb({
+          source: fakeFrameWindow,
+          origin: 'http://127.0.0.1:49999',
+          data: { type: 'loopx-preview:connected' },
+        } as unknown as MessageEvent);
+      }
+    });
+    const addNoteBtn = renderer.root.findAllByType('button').find(b => textOf(b).includes(t('preview.notes.add')));
+    assert.ok(addNoteBtn && !addNoteBtn.props.disabled);
+    assert.equal(textOf(renderer.root.findByProps({ className: 'preview-annotation-status' })), '');
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    if (prevStorage) Object.defineProperty(globalThis, 'localStorage', prevStorage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+    if (prevWin) Object.defineProperty(globalThis, 'window', prevWin);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc);
+    else Reflect.deleteProperty(globalThis, 'document');
+    if (prevComputed) Object.defineProperty(globalThis, 'getComputedStyle', prevComputed);
+    else Reflect.deleteProperty(globalThis, 'getComputedStyle');
+  }
+});
+
+test('PreviewPanel gates annotation mutations on read-only link scope while keeping notes readable and operator writes working', async () => {
+  assert.equal(isReadOnlySession({ kind: 'link', linkId: 'l1', expiresAt: '2026-12-30T00:00:00Z', scope: 'read' }, 'wl_abc'), true);
+  assert.equal(isReadOnlySession({ kind: 'link', linkId: 'l1', expiresAt: '2026-12-30T00:00:00Z' }, 'wl_abc'), true);
+  assert.equal(isReadOnlySession(null, 'wl_abc'), true);
+  assert.equal(isReadOnlySession({ kind: 'link', linkId: 'l1', expiresAt: '2026-12-30T00:00:00Z', scope: 'operator' }, 'wl_abc'), false);
+  assert.equal(isReadOnlySession({ kind: 'permanent' }, 'perm-token'), false);
+  assert.equal(isReadOnlySession(null, 'perm-token'), false);
+
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevComputed = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle');
+
+  const messageListeners = new Set<(event: MessageEvent) => void>();
+  const postedMessages: unknown[] = [];
+  const fakeFrameWindow = { postMessage(msg: unknown) { postedMessages.push(msg); } };
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: makeMemoryStorage() });
+  Object.defineProperty(globalThis, 'getComputedStyle', {
+    configurable: true,
+    value: () => ({ getPropertyValue: () => '#111' }),
+  });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      innerWidth: 1320,
+      location: { origin: 'http://127.0.0.1:4100' },
+      open() {},
+      setTimeout: () => 1,
+      clearTimeout() {},
+      addEventListener(type: string, cb: (event: MessageEvent) => void) {
+        if (type === 'message') messageListeners.add(cb);
+      },
+      removeEventListener(type: string, cb: (event: MessageEvent) => void) {
+        if (type === 'message') messageListeners.delete(cb);
+      },
+    },
+  });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      documentElement: { clientWidth: 1320 },
+      querySelector() { return null; },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+
+  const pendingNote = {
+    id: 'n-pending-1',
+    page: 'design.html',
+    at: '2026-12-14T00:00:00Z',
+    comment: 'Pending note awaiting send',
+    receipt: null,
+    target: { selector: '#cta', text: 'Continue', html: '<button id="cta">Continue</button>', rect: { x: 0, y: 0, width: 80, height: 32 } },
+    context: { title: 'Design', url: 'http://127.0.0.1:49999/api/threads/t1/files/design.html', theme: 'light', variant: 'default', revision: 'r1', viewport: { width: 1320, height: 888 } },
+  };
+  let sendCalls = 0;
+  let deleteCalls = 0;
+  let addCalls = 0;
+  const fakeApi = {
+    previewPolicy: async () => ({ loopback: true, previewPort: 49999, allowedOrigins: [] }),
+    previewNotes: async () => [pendingNote],
+    previewLink: async (_tid: string, p: string) => ({ url: `http://127.0.0.1:49999/api/threads/t1/files/${p}` }),
+    addPreviewNote: async () => { addCalls += 1; return pendingNote; },
+    removePreviewNote: async () => { deleteCalls += 1; },
+    sendPreviewNotes: async () => { sendCalls += 1; return { turnId: 'turn-sent-1' }; },
+  } as unknown as Api;
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  };
+  const createNodeMock = (element: { type: unknown }) => (
+    element.type === 'iframe'
+      ? { contentWindow: fakeFrameWindow, addEventListener() {}, removeEventListener() {} }
+      : null
+  );
+
+  try {
+    let renderer!: ReactTestRenderer;
+
+    // 1. Read-only link on a REFUSED preview: existing pending note readable, Send disabled (0 writes), clear read-only status.
+    await act(async () => {
+      renderer = create(
+        createElement(PreviewPanel, {
+          api: fakeApi,
+          threadId: 't1',
+          path: 'http://[::1]:5173/app',
+          docked: true,
+          readOnly: true,
+          onClose: () => undefined,
+        }),
+        { createNodeMock },
+      );
+      await flushMicrotasks();
+    });
+    assert.equal(renderer.root.findAllByType('iframe').length, 0);
+    assert.equal(textOf(renderer.root.findByProps({ className: 'preview-annotation-status' })), t('preview.notes.readOnly'));
+    const readRefusedSend = renderer.root.findByProps({ className: 'primary preview-send-notes' });
+    assert.equal(readRefusedSend.props.disabled, true);
+    await act(async () => { readRefusedSend.props.onClick(); await flushMicrotasks(); });
+    assert.equal(sendCalls, 0);
+    await act(async () => { renderer.unmount(); });
+
+    // 2. Read-only link on an EMBEDDABLE page with live bridge: bridge connects (Locate works), yet Add/Send disabled & 0 writes.
+    await act(async () => {
+      renderer = create(
+        createElement(PreviewPanel, {
+          api: fakeApi,
+          threadId: 't1',
+          path: 'design.html',
+          docked: true,
+          readOnly: true,
+          onClose: () => undefined,
+        }),
+        { createNodeMock },
+      );
+      await flushMicrotasks();
+    });
+    assert.equal(renderer.root.findAllByType('iframe').length, 1);
+    await act(async () => {
+      for (const cb of messageListeners) {
+        cb({
+          source: fakeFrameWindow,
+          origin: 'http://127.0.0.1:49999',
+          data: { type: 'loopx-preview:connected' },
+        } as unknown as MessageEvent);
+      }
+    });
+    assert.equal(textOf(renderer.root.findByProps({ className: 'preview-annotation-status' })), t('preview.notes.readOnly'));
+    const readAddBtn = renderer.root.findAllByType('button').find(b => textOf(b).includes(t('preview.notes.add')));
+    assert.ok(readAddBtn && readAddBtn.props.disabled === true);
+    const readSendBtn = renderer.root.findByProps({ className: 'primary preview-send-notes' });
+    assert.equal(readSendBtn.props.disabled, true);
+    await act(async () => { readSendBtn.props.onClick(); await flushMicrotasks(); });
+    assert.equal(sendCalls, 0);
+    assert.equal(deleteCalls, 0);
+    assert.equal(addCalls, 0);
+
+    // 3. Switching the same embeddable preview to operator scope (readOnly=false): Add & Send enable and Send succeeds.
+    await act(async () => {
+      renderer.update(
+        createElement(PreviewPanel, {
+          api: fakeApi,
+          threadId: 't1',
+          path: 'design.html',
+          docked: true,
+          readOnly: false,
+          onClose: () => undefined,
+        }),
+      );
+      await flushMicrotasks();
+    });
+    const opAddBtn = renderer.root.findAllByType('button').find(b => textOf(b).includes(t('preview.notes.add')));
+    assert.ok(opAddBtn && opAddBtn.props.disabled === false);
+    const opSendBtn = renderer.root.findByProps({ className: 'primary preview-send-notes' });
+    assert.equal(opSendBtn.props.disabled, false);
+    await act(async () => { opSendBtn.props.onClick(); await flushMicrotasks(); });
+    assert.equal(sendCalls, 1);
+    assert.equal(textOf(renderer.root.findByProps({ className: 'preview-annotation-status' })), t('preview.notes.sent'));
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    if (prevStorage) Object.defineProperty(globalThis, 'localStorage', prevStorage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+    if (prevWin) Object.defineProperty(globalThis, 'window', prevWin);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc);
+    else Reflect.deleteProperty(globalThis, 'document');
+    if (prevComputed) Object.defineProperty(globalThis, 'getComputedStyle', prevComputed);
+    else Reflect.deleteProperty(globalThis, 'getComputedStyle');
   }
 });
 
