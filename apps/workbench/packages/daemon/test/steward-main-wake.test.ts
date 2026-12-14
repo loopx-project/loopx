@@ -2886,3 +2886,37 @@ test('main handoff replay key stays unused if the Goal changes during agent sele
     await h.close();
   }
 });
+
+test('automatic supervision requires the original parent instance for grants and reviews', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: true });
+  try {
+    const main = await h.bindMainThread('goal_original');
+    const original = { ...h.loopx.bindings.get(main.id)!, goalInstanceId: 'ginst_' + 'a'.repeat(32) };
+    h.loopx.bindings.set(main.id, original);
+    const route = { channel: 'main_conversation', goalId: original.goalId, parentThreadId: main.id, originId: main.id };
+    const supervision = h.ledger.supervision;
+    supervision.setLoopAutoSupervision({ ...route, enabled: true });
+    h.workerAdapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'Updated parser. Tests pass.' } });
+      return { stopReason: 'end_turn' };
+    });
+    const { task } = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn', agent: 'codex', cwd: h.ws, title: 'Parser', objective: 'Update parser',
+      doneWhen: ['tests pass'], returnRoute: route,
+    });
+    await waitFor(() => supervision.hasPendingRecovery(h.ledger.dispatch.getTask(task.id)!));
+    h.loopx.bindings.set(main.id, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
+    assert.equal((await supervision.tick(h.now())).reviewsRun, 0);
+    assert.equal(supervision.listTaskReviews(task.id).length, 0);
+    supervision.setLoopAutoSupervision({ ...route, enabled: false });
+    assert.deepEqual(supervision.setLoopAutoSupervision({ ...route, enabled: true }).grantedTaskIds, []);
+    assert.throws(() => supervision.grantTaskSupervision(task.id), /parent_goal_mismatch/);
+    assert.ok(supervision.getTaskGrant(task.id)?.revokedAt);
+    h.loopx.bindings.set(main.id, original);
+    assert.deepEqual(supervision.setLoopAutoSupervision({ ...route, enabled: true }).grantedTaskIds, [task.id]);
+    assert.equal((await supervision.tick(h.now())).reviewsRun, 1);
+    assert.equal(supervision.listTaskReviews(task.id).length, 1);
+  } finally {
+    await h.close();
+  }
+});

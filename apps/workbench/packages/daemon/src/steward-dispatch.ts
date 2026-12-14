@@ -1670,7 +1670,7 @@ export class StewardDispatchService {
       : null;
   }
 
-  private checkMainRequestBinding(route: StewardReturnRoute | null): void {
+  assertMainRouteBinding(route: StewardReturnRoute | null): void {
     if (route?.channel !== 'main_conversation' || !route.parentThreadId || !this.deps.loopx) return;
     const live = this.deps.loopx.binding(route.parentThreadId);
     if (!live || live.goalMissing || live.goalId !== route.goalId ||
@@ -2388,7 +2388,7 @@ export class StewardDispatchService {
       });
     }
 
-    this.checkMainRequestBinding(returnRoute);
+    this.assertMainRouteBinding(returnRoute);
     const requiresApproval = input.requireApproval === true || ownerSteps.size > 0;
     if (permissionCeiling) {
       // Agent selection awaits I/O. Validate the binding last.
@@ -2632,7 +2632,7 @@ export class StewardDispatchService {
           readonly,
           parentThreadId,
         });
-        this.checkMainRequestBinding(returnRoute);
+        this.assertMainRouteBinding(returnRoute);
         const resolvedAgent = resolved.agent;
         const resolvedPermissionMode = resolved.permissionMode;
         // Validate adapter permission compatibility up front before creating any row or checking retries.
@@ -2770,7 +2770,7 @@ export class StewardDispatchService {
       if (!isWithinWorkdirs(thread.cwd, this.deps.manager.allowedWorkdirs)) {
         throw new HttpError(400, `cwd_outside_workdirs:${thread.cwd}`);
       }
-      this.checkMainRequestBinding(returnRoute);
+      this.assertMainRouteBinding(returnRoute);
       const prior = this.latestTaskForThread(thread.id);
       const targetGoal = prior?.returnRoute?.goalId ?? this.deps.loopx?.binding(thread.id)?.goalId;
       if (targetGoal && returnRoute?.goalId && targetGoal !== returnRoute.goalId) throw new HttpError(409, 'parent_goal_mismatch');

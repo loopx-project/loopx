@@ -1404,6 +1404,7 @@ export class StewardSupervisionService {
     ) {
       throw new HttpError(409, `task_not_supervisable:${task.status}`);
     }
+    this.opts.dispatch.assertMainRouteBinding(task.returnRoute);
     const actions = normalizeSupervisionActions(opts.actions ?? (task.readonly ? ['retry', 'continue'] : undefined));
     if (task.readonly && actions.some(action => action !== 'retry' && action !== 'continue')) {
       throw new HttpError(409, 'readonly_task');
@@ -1765,6 +1766,7 @@ export class StewardSupervisionService {
     const route = task.returnRoute;
     if (route?.channel === 'main_conversation') {
       try {
+        this.opts.dispatch.assertMainRouteBinding(route);
         const scope = this.opts.dispatch.resolveMainScope({
           goalId: route.goalId, parentThreadId: route.parentThreadId ?? route.originId,
         });
