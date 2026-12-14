@@ -57,7 +57,12 @@ def _resolve_project_dir(raw_project: object) -> Path:
     text = str(raw_project)
     if not text.strip():
         raise ValueError("--project must be a non-empty directory path")
-    candidate = Path(text).expanduser()
+    try:
+        candidate = Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(
+            f"--project could not expand home directory: {exc}"
+        ) from exc
     if candidate.is_symlink() and not candidate.exists():
         raise ValueError("--project must not be a broken symbolic link")
     if candidate.exists() and not candidate.is_dir():

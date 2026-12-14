@@ -259,3 +259,39 @@ def test_markdown_error_output_for_invalid_project(tmp_path: Path) -> None:
     assert "# LoopX Deepresearch" in result.stdout
     assert "--project must be a non-empty directory path" in result.stdout
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="POSIX ~user home lookup raises RuntimeError"
+)
+@pytest.mark.parametrize(
+    ("action", "extra_args"),
+    [
+        ("start", ["--question", "test question"]),
+        ("status", []),
+    ],
+)
+def test_missing_home_user_project_fails_closed_without_traceback(
+    tmp_path: Path,
+    action: str,
+    extra_args: list[str],
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    result = _run_cli(
+        "--format",
+        "json",
+        "deepresearch",
+        action,
+        "--project",
+        "~loopx-missing-account/project",
+        *extra_args,
+        cwd=outside,
+    )
+    _assert_cli_error(
+        result,
+        action=action,
+        error_substring="--project could not expand home directory",
+    )
+    assert list(outside.iterdir()) == []
