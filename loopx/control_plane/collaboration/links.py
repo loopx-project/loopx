@@ -21,7 +21,7 @@ def followup_todos(scope, root, original, todo_ids):
     if not scope.exact:
         return _core_todos(scope.registry_path, root, scope.goal_id, todo_ids=todo_ids)
 
-    from ..coordination.local_authority import read_canonical_todos_if_promoted
+    from ..coordination.local_authority import LocalCoordinationAuthorityUnavailable, read_canonical_todos_if_promoted
     from ..projects.registry_codec import load_project_registry
 
     ref = original.get("goal_ref")
@@ -29,7 +29,11 @@ def followup_todos(scope, root, original, todo_ids):
     if (not ref or ref != scope.current_goal_ref or not isinstance(configured, str)
             or not configured or Path(configured).expanduser().resolve() != root.resolve()):
         raise ValueError("original follow-up Goal authority is unavailable")
-    snapshot = read_canonical_todos_if_promoted(runtime_root=root, goal_id=scope.goal_id, goal_ref=ref)
+    try:
+        snapshot = read_canonical_todos_if_promoted(runtime_root=root, goal_id=scope.goal_id, goal_ref=ref)
+    except LocalCoordinationAuthorityUnavailable as exc:
+        # Match ordinary handoff admission before any reminder is recorded.
+        raise ValueError("Core Todo authority unavailable") from exc
     core = {todo["todo_id"]: todo for todo in snapshot["todos"]}
     if any(tid not in core for tid in todo_ids):
         raise ValueError("linked follow-up Todo is unavailable")

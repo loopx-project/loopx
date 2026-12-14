@@ -1198,7 +1198,10 @@ def _revise_handoff(root, registry):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_followup_waits_for_current_revision(tmp_path, monkeypatch, provider):
+    from types import SimpleNamespace
+    from loopx.chat.coordination import apply_context_handoff
     from loopx.capabilities.manager_context import tracking
+    from loopx.capabilities.manager_context.execution import _NOT_DELIVERED
     from loopx.control_plane.collaboration import request_control_source
     from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
     from loopx.control_plane.goals.acceptance import transition_goal_acceptance_lifecycle
@@ -1231,9 +1234,22 @@ def test_followup_waits_for_current_revision(tmp_path, monkeypatch, provider):
     def remind():
         return deliver(root, registry, session=session, turn=turn, request=request, source_store=store)
 
+    def send_from_chat():
+        return apply_context_handoff(
+            SimpleNamespace(coordination_runtime_root=root, registry_path=registry, store=store),
+            {"kind": "owner_portfolio"}, session, turn,
+            {"message": "Observed progress.", "context_handoff": request}, {}, execution_allowed=lambda: True,
+        )
+
     # A matching alias alone cannot authorize a reminder.
-    with pytest.raises(LocalCoordinationAuthorityUnavailable, match="lifetime"):
+    assert inspect("2026-01-01T13:00:00Z")["followup_key"] == key
+    with pytest.raises(ValueError, match="Core Todo authority unavailable") as refusal_error:
         remind()
+    assert isinstance(refusal_error.value.__cause__, LocalCoordinationAuthorityUnavailable)
+    refusal = send_from_chat()
+    assert refusal["message"] == "Observed progress.\n\n" + _NOT_DELIVERED
+    assert "context_handoff_receipt" not in refusal and "context_execution" not in refusal
+    assert "canonical" not in refusal["message"] and "ginst_" not in refusal["message"]
     assert not list((_root(root) / "followups").glob("*.json"))
     transition_goal_acceptance_lifecycle(
         runtime_root=root, goal_id="goal-a", operation_id="bind-followup",
@@ -1244,7 +1260,10 @@ def test_followup_waits_for_current_revision(tmp_path, monkeypatch, provider):
         remind()
     assert not list((_root(root) / "followups").glob("*.json"))
     assert inspect("2026-01-01T13:00:00Z")["followup_key"] == key
-    assert not remind()["replayed"]
+    delivered = send_from_chat()
+    assert delivered["context_execution"] == {"submitted": False}
+    assert delivered["context_handoff_receipt"]["followup_key"] == key
+    assert not delivered["context_handoff_receipt"]["replayed"]
     assert remind()["replayed"]
     assert len(list((_root(root) / "followups").glob("*.json"))) == 1
 
