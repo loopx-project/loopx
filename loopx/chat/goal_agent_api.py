@@ -114,8 +114,10 @@ def handle_list_goal_agent_sessions(handler: ChatRequestHandler, query: dict[str
         store = handler.server.chat_store
         # A bound sidebar already knows the receiver. Never enumerate siblings to refresh one row.
         selected = query.get("session_id")
-        rows = ([{"session_id": selected[0]}] if selected else
-                store.list_sessions(goal_id=goal_id, channel_id=identity["channel_id"]))
+        rows: list[dict[str, Any]] = (
+            [{"session_id": selected[0]}] if selected else
+            store.list_sessions(goal_id=goal_id, channel_id=identity["channel_id"])
+        )
         sessions = []
         for row in rows:
             session = store.load_session(row["session_id"])

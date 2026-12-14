@@ -876,7 +876,7 @@ class ChatSessionLifecycleMixin:
                     managed_subscription=({"slot": subscription.slot, "account_ref": subscription.account_ref}
                                           if subscription is not None else None),
                     session_id=session_id,
-                    **({"initial_worktree": initial_worktree} if initial_worktree else {}),
+                    initial_worktree=initial_worktree,
                     goal_id=goal_id,
                     goal_instance_id=goal_instance_id,
                     managed_agent_id=managed_agent_id,
