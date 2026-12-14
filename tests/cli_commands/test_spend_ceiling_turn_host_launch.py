@@ -150,6 +150,7 @@ def _run_once(
     wrong_readback: bool = False,
     host_argv: list[str] | None = None,
     turn_id: str = TURN_ID,
+    guard: bool = True,
 ) -> tuple[int, dict]:
     if host_argv is None:
         host_argv = _install_launcher(
@@ -170,7 +171,7 @@ def _run_once(
         "--host-command-json",
         json.dumps(host_argv),
         "--validation-command-json", json.dumps([sys.executable, "-c", VALIDATION_SCRIPT]),
-        "--spend-ceiling-guard",
+        *(["--spend-ceiling-guard"] if guard else []),
         "--no-global-sync",
         "--execute",
         *extra,
@@ -230,6 +231,36 @@ def test_hard_ceiling_refuses_an_operator_estimate_before_launch(
         "quota_spent": False,
         "scheduler_acknowledged": False,
     }
+    assert not capture.exists()
+    assert _reservations(runtime) == []
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_standalone_host_budget_requires_the_spend_guard_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard")
+    capture = project / "host-request.json"
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, guard=False,
+        extra=["--host-hard-token-budget", "100"],
+    )
+
+    assert code == 1, payload
+    assert payload["status"] == "spend_ceiling_unavailable"
+    assert payload["spend_ceiling"]["reason_code"] == "spend_ceiling_guard_required"
+    assert payload["effects"] == {
+        "host_invoked": False,
+        "state_written": False,
+        "quota_spent": False,
+        "scheduler_acknowledged": False,
+    }
+    assert _host_invocations(capture) == 0
     assert not capture.exists()
     assert _reservations(runtime) == []
 
