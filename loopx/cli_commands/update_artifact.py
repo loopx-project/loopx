@@ -257,6 +257,43 @@ def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
             pass
 
 
+def _read_pipe_bounded_posix(
+    stream: Any,
+    *,
+    max_bytes: int,
+    deadline: float,
+) -> tuple[bytes | None, bool]:
+    """Read up to max_bytes + 1 raw bytes without holding BufferedReader locks."""
+    import selectors
+    import time
+
+    fd = stream.fileno()
+    chunks: list[bytes] = []
+    total = 0
+    selector = selectors.DefaultSelector()
+    try:
+        selector.register(fd, selectors.EVENT_READ)
+        while total <= max_bytes:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, True
+            if not selector.select(timeout=remaining):
+                return None, True
+            chunk = os.read(fd, min(16_384, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError:
+        return None, False
+    finally:
+        try:
+            selector.close()
+        except OSError:
+            pass
+    return b"".join(chunks), False
+
+
 def _read_github_compare_via_gh(repo: str, current: str, target: str) -> dict[str, Any] | None:
     """Recover rate-limited public ancestry reads through an existing GitHub CLI session."""
     if not (
@@ -297,40 +334,60 @@ def _read_github_compare_via_gh(repo: str, current: str, target: str) -> dict[st
         return None
 
     deadline = time.monotonic() + _GH_COMPARE_TIMEOUT_SECONDS
-    read_result: dict[str, Any] = {"raw": b"", "error": None}
-
-    def _read_stdout() -> None:
-        assert proc.stdout is not None
-        chunks: list[bytes] = []
-        total = 0
-        try:
-            while total <= MAX_MANIFEST:
-                chunk = proc.stdout.read(min(16_384, MAX_MANIFEST + 1 - total))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-            read_result["raw"] = b"".join(chunks)
-        except OSError as exc:
-            read_result["error"] = exc
-
-    reader = threading.Thread(target=_read_stdout, daemon=True)
-    reader.start()
-    raw = b""
+    raw: bytes | None = b""
     returncode: int | None = None
+    reader: threading.Thread | None = None
     try:
-        reader.join(timeout=max(0.0, deadline - time.monotonic()))
-        if reader.is_alive():
-            _terminate_process_tree(proc)
-            try:
-                proc.wait(timeout=2)
-            except (OSError, subprocess.SubprocessError):
-                pass
-            reader.join(timeout=1.0)
-            return None
-        if read_result["error"] is not None:
-            return None
-        raw = read_result["raw"]
+        if os.name != "nt":
+            raw, timed_out = _read_pipe_bounded_posix(
+                proc.stdout,
+                max_bytes=MAX_MANIFEST,
+                deadline=deadline,
+            )
+            if timed_out or raw is None:
+                _terminate_process_tree(proc)
+                try:
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                return None
+        else:
+            read_result: dict[str, Any] = {"raw": b"", "error": None}
+
+            def _read_stdout() -> None:
+                assert proc.stdout is not None
+                chunks: list[bytes] = []
+                total = 0
+                try:
+                    while total <= MAX_MANIFEST:
+                        chunk = proc.stdout.read(min(16_384, MAX_MANIFEST + 1 - total))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                    read_result["raw"] = b"".join(chunks)
+                except OSError as exc:
+                    read_result["error"] = exc
+                finally:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+
+            reader = threading.Thread(target=_read_stdout, daemon=True)
+            reader.start()
+            reader.join(timeout=max(0.0, deadline - time.monotonic()))
+            if reader.is_alive():
+                _terminate_process_tree(proc)
+                try:
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                reader.join(timeout=0.5)
+                return None
+            if read_result["error"] is not None:
+                return None
+            raw = read_result["raw"]
         if len(raw) > MAX_MANIFEST:
             _terminate_process_tree(proc)
             try:
@@ -361,12 +418,12 @@ def _read_github_compare_via_gh(repo: str, current: str, target: str) -> dict[st
                 proc.wait(timeout=2)
             except (OSError, subprocess.SubprocessError):
                 pass
-        try:
-            proc.stdout.close()
-        except OSError:
-            pass
-        reader.join(timeout=0.5)
-    if returncode != 0 or len(raw) > MAX_MANIFEST:
+        if reader is None or not reader.is_alive():
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+    if returncode != 0 or raw is None or len(raw) > MAX_MANIFEST:
         return None
     try:
         value = json.loads(raw.decode("utf-8"))

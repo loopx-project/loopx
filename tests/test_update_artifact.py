@@ -504,6 +504,65 @@ def test_direction_gh_fallback_timeout_bounds_read_and_terminates_inherited_stdo
             pass
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX detached-session stdout retention test")
+def test_direction_gh_fallback_timeout_does_not_block_on_detached_session_stdout(tmp_path, monkeypatch):
+    import signal
+    import time
+    from urllib.error import HTTPError
+    from loopx.cli_commands import update_source
+    from loopx.self_update import build_update_plan
+    from test_self_update_runtime_activation import doctor_payload
+
+    def rate_limited(url):
+        raise ValueError("Update metadata unavailable") from HTTPError(url, 403, "rate limited", None, None)
+
+    monkeypatch.setattr(update, "read_json", rate_limited)
+    monkeypatch.setattr(update_source, "resolve_artifact", lambda *_: {"source_revision": "2" * 40, "package_version": "2.4.3"})
+    monkeypatch.setattr(update, "_GH_COMPARE_TIMEOUT_SECONDS", 1.0)
+
+    child_pid_file = tmp_path / "detached-child.pid"
+    bin_dir = tmp_path / "stub-detached-launcher"
+    bin_dir.mkdir()
+    launcher = bin_dir / "gh"
+    # Spawn a grandchild in its own session (start_new_session=True) that inherits
+    # stdout and stays alive well past the timeout, verifying cleanup does not block
+    # in BufferedReader.close() while the detached writer still holds the pipe.
+    launcher.write_text(
+        "\n".join([
+            f"#!{sys.executable}",
+            "import pathlib, subprocess, sys",
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], start_new_session=True)",
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')",
+            "child.wait()",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+
+    started = time.monotonic()
+    plan = build_update_plan(
+        action="apply",
+        doctor_payload=doctor_payload(installed_commit="1" * 40),
+        resolve_remote=True,
+    )
+    elapsed = time.monotonic() - started
+
+    assert child_pid_file.is_file(), f"detached launcher was not invoked; plan={plan}"
+    detached_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        # Confirm the detached child is STILL holding stdout when build_update_plan returned.
+        os.kill(detached_pid, 0)
+        assert elapsed < 3.5, f"expected bounded timeout near 1.0s even with detached child, took {elapsed:.2f}s"
+        assert plan["source"]["direction"] == "unknown"
+        assert plan["plan"]["apply_supported"] is False
+    finally:
+        try:
+            os.kill(detached_pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 def test_read_json_uses_github_vendor_accept_header_for_api_github(monkeypatch):
     seen = []
 
