@@ -2920,3 +2920,46 @@ test('automatic supervision requires the original parent instance for grants and
     await h.close();
   }
 });
+
+test('standing supervision stays with the instance that authorized future children', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: true });
+  try {
+    const main = await h.bindMainThread('goal_original');
+    const original = { ...h.loopx.bindings.get(main.id)!, goalInstanceId: 'ginst_' + 'a'.repeat(32) };
+    h.loopx.bindings.set(main.id, original);
+    const scope = { goalId: original.goalId, parentThreadId: main.id };
+    const supervision = h.ledger.supervision;
+    // Name-only standing policies do not prove authorization for a versioned parent.
+    supervision.setLoopAutoSupervision({ goalId: original.goalId, enabled: true });
+    assert.equal(supervision.getLoopSupervisionPolicy(scope)?.enabled, false);
+    h.loopx.bindings.set(main.id, { ...original, goalInstanceId: null });
+    assert.equal(supervision.getLoopSupervisionPolicy(scope)?.enabled, true);
+    supervision.setLoopAutoSupervision({ ...scope, enabled: true });
+    h.loopx.bindings.set(main.id, original);
+    assert.equal(supervision.getLoopSupervisionPolicy(scope)?.standingIntent, null);
+    h.loopx.bindings.set(main.id, { ...original, goalInstanceId: null });
+    supervision.setLoopAutoSupervision({ ...scope, enabled: false, reason: 'usage_limit', preserveStandingIntent: true });
+    h.loopx.bindings.set(main.id, original);
+    const paused = supervision.getLoopSupervisionPolicy(scope);
+    assert.equal(paused?.pausedReason, 'usage_limit');
+    assert.equal(paused?.standingIntent, null);
+    const armed = supervision.setLoopAutoSupervision({ ...scope, enabled: true });
+    assert.deepEqual(armed.grantedTaskIds, []);
+    h.loopx.bindings.set(main.id, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
+    const { task } = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn', agent: 'codex', cwd: h.ws, title: 'Check parser', objective: 'Inspect parser',
+      readonly: true, returnRoute: { channel: 'main_conversation', ...scope },
+    });
+    assert.equal(supervision.getTaskGrant(task.id), null);
+    await supervision.tick(h.now());
+    assert.equal(supervision.getTaskGrant(task.id), null);
+    assert.equal(supervision.getLoopSupervisionPolicy(scope)?.standingIntent, null);
+    const replacement = supervision.setLoopAutoSupervision({ ...scope, enabled: true });
+    assert.deepEqual(replacement.grantedTaskIds, [task.id]);
+    supervision.setLoopAutoSupervision({ ...scope, enabled: false });
+    h.loopx.bindings.set(main.id, original);
+    assert.equal(supervision.getLoopSupervisionPolicy(scope)?.enabled, true);
+  } finally {
+    await h.close();
+  }
+});

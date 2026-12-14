@@ -1026,7 +1026,9 @@ export class StewardDispatchService {
     goalId: string | null;
     parentThreadId: string | null;
     scoped: boolean;
+    goalInstanceId: string | null;
   } {
+    let goalInstanceId: string | null = null;
     let goalId = scope.goalId?.trim() || null;
     const parentThreadId = scope.parentThreadId?.trim() || null;
     if (parentThreadId) {
@@ -1041,9 +1043,10 @@ export class StewardDispatchService {
           throw new HttpError(409, 'parent_goal_mismatch');
         }
         goalId = binding.goalId;
+        goalInstanceId = binding.goalInstanceId ?? null;
       }
     }
-    return { goalId, parentThreadId, scoped: Boolean(goalId || parentThreadId) };
+    return { goalId, parentThreadId, goalInstanceId, scoped: Boolean(goalId || parentThreadId) };
   }
 
   private insertTask(task: StewardTaskRecord): void {
