@@ -576,12 +576,29 @@ function changedReviewBasis(observed: JsonObject, decision: JsonObject, obligati
     && observed.context === observed.delivered && observed.context === observed.cited;
 }
 
+// A stale review can be rejected between validation and writeback. Only a
+// definitive rejection permits a fresh review. Never replay the stale payload.
+function rejectedReviewWriteback(result: JsonObject, observed: JsonObject, recovery: JsonObject): boolean {
+  const settlement = object(result.settlement_result), failure = object(settlement.failure);
+  const receipt = object(result.receipt), validation = object(result.validation);
+  const steps = settlement.receipts;
+  return result.error_code === "stride_review_basis_mismatch"
+    && recovery.reinvoke_host === false && recovery.resume_from === "durable_writeback"
+    && recovery.reason === "retry_failed_phase" && receipt.failed_phase === "durable_writeback"
+    && isDeepStrictEqual(receipt.completed_phases, ["host_execute", "typed_result", "validation"])
+    && validation.ok === true && validation.status === "passed" && validation.validator_kind === "callback"
+    && observed.settlement_matches === true && settlement.ok === false
+    && failure.kind === "writeback_rejected" && failure.step_kind === "durable_writeback"
+    && Array.isArray(steps) && steps.length === 1 && object(steps[0]).step_kind === "validation"
+    && object(steps[0]).status === "committed" && object(steps[0]).effect_id === receipt.settlement_effect_id;
+}
+
 function changedReview(result: JsonObject, evidence: unknown, decision: JsonObject, obligation: unknown): boolean {
   const observed = object(evidence), recovery = object(observed.recovery);
   if (!changedReviewBasis(observed, decision, obligation)) return false;
   const receipt = object(result.receipt), eligibility = object(receipt.commit_eligibility);
   const effects = object(result.effects), binding = unspentBinding(result, observed);
-  if (result.result_kind !== "validation_failed" || result.status !== "failed" || result.mode !== "run_once"
+  if (result.status !== "failed" || result.mode !== "run_once"
       || result.resume_turn_key !== receipt.turn_key || result.agent_selection != null || result.quota_slot_spend_count !== 0
       || effects.state_written !== false || effects.quota_spent !== false || effects.scheduler_acknowledged !== false
       || eligibility.writeback !== false || eligibility.quota_spend !== false || eligibility.scheduler_ack !== false
@@ -590,9 +607,12 @@ function changedReview(result: JsonObject, evidence: unknown, decision: JsonObje
       || binding?.binding_kind !== "autonomous_replan" || binding.replan_obligation_id !== obligation
       || recovery.schema_version !== "loopx_turn_recovery_decision_v0"
       || recovery.retry_failed !== true || recovery.can_continue !== true
-      || recovery.action !== "continue" || recovery.reinvoke_host !== true || recovery.resume_from !== "host_execute"
+      || recovery.action !== "continue"
       || observed.validation_stage !== "task_postcondition" || observed.validation_stage !== result.validation_stage
       || !isDeepStrictEqual(observed.validation, result.validation)) return false;
+  if (result.result_kind === "writeback_failed") return rejectedReviewWriteback(result, observed, recovery);
+  if (result.result_kind !== "validation_failed" || result.settlement_result != null || observed.settlement_matches === true
+      || recovery.reinvoke_host !== true || recovery.resume_from !== "host_execute") return false;
   try {
     const failure = object(taskValidationFailure(result).failure);
     return failure.validator_kind === "callback" && failure.status === "failed" && failure.recovery_kind === "replan_required";
@@ -676,7 +696,8 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
         || decision.effective_action !== EffectiveAction.NORMAL_RUN) return {};
     return exhaustedRecovery(result, params.recovered_progress, actor);
   }
-  const rejected = fresh.route === "replan_required" && result.result_kind === "validation_failed";
+  const rejected = fresh.route === "replan_required"
+    && (result.result_kind === "validation_failed" || result.result_kind === "writeback_failed");
   if (!originalScheduledExecution(result, actor, !rejected)) return {};
   const stopped = unspentStop(result, params.stop_observation);
   if (fresh.route === "replan_required") {
