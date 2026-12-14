@@ -299,3 +299,32 @@ def test_workflow_skills_rejects_broken_and_file_parent_ancestors_allows_valid_s
     assert proc_ok.returncode == 0
     assert json.loads(proc_ok.stdout)["ok"] is True
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("rel_path", ["missing/../broken", "missing/../broken/child"])
+def test_workflow_skills_rejects_broken_link_via_missing_dotdot(
+    tmp_path: Path,
+    rel_path: str,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    absent = outside / "absent"
+    (outside / "broken").symlink_to(absent)
+
+    proc = _run_cli(
+        "--format",
+        "json",
+        "workflow-skills",
+        "--skills-dir",
+        rel_path,
+        cwd=outside,
+        home=fake_home,
+    )
+    assert proc.returncode == 1
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False
+    assert "--skills-dir" in str(payload.get("reason") or "")
+    assert "broken symbolic link" in str(payload.get("reason") or "")
+    assert not absent.exists()

@@ -82,16 +82,55 @@ def _require_non_empty_path(value: object, flag: str) -> Path:
 
 
 def _require_directory_candidate(path: Path, flag: str) -> Path:
-    for ancestor in path.parents:
-        if ancestor.is_symlink() and not ancestor.exists():
-            raise ValueError(f"{flag} parent must not be a broken symbolic link")
-        if ancestor.exists() and not ancestor.is_dir():
-            raise ValueError(f"{flag} parent must be a directory, not a regular file")
-    if path.is_symlink() and not path.exists():
-        raise ValueError(f"{flag} must not be a broken symbolic link")
-    if path.exists() and not path.is_dir():
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    current = Path(absolute.anchor)
+    missing_stack: list[str] = []
+    parts = [part for part in absolute.parts[1:] if part not in ("", ".")]
+    for index, part in enumerate(parts):
+        if part == "..":
+            if missing_stack:
+                missing_stack.pop()
+            else:
+                current = current.parent
+            continue
+        if missing_stack:
+            missing_stack.append(part)
+            continue
+        is_final = index == len(parts) - 1
+        next_path = current / part
+        if next_path.is_symlink():
+            if not next_path.exists():
+                msg = (
+                    f"{flag} must not be a broken symbolic link"
+                    if is_final
+                    else f"{flag} parent must not be a broken symbolic link"
+                )
+                raise ValueError(msg)
+            target = next_path.resolve()
+            if not target.is_dir():
+                msg = (
+                    f"{flag} must be a directory path, not a regular file"
+                    if is_final
+                    else f"{flag} parent must be a directory, not a regular file"
+                )
+                raise ValueError(msg)
+            current = target
+        elif next_path.exists():
+            if not next_path.is_dir():
+                msg = (
+                    f"{flag} must be a directory path, not a regular file"
+                    if is_final
+                    else f"{flag} parent must be a directory, not a regular file"
+                )
+                raise ValueError(msg)
+            current = next_path
+        else:
+            missing_stack.append(part)
+    if not missing_stack and current.exists() and not current.is_dir():
         raise ValueError(f"{flag} must be a directory path, not a regular file")
-    return path
+    for part in missing_stack:
+        current = current / part
+    return current
 
 
 def handle_workflow_skills_command(
