@@ -125,13 +125,28 @@ def _with_actions(runtime, actions, *, kind="validated_completion"):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("env_offline, host_config, expected_network", [
+    (False, {}, True),
+    (True, {}, False),
+    (False, {"default_permissions": "isolated", "permissions": {"isolated": {"network": {"enabled": False}}}}, False),
+])
 def test_managed_receiver_can_act_on_the_request_delivered_to_this_turn(
-    steward, tmp_path, monkeypatch, provider,
+    steward, tmp_path, monkeypatch, provider, env_offline, host_config, expected_network,
 ):
     from loopx.capabilities.manager_context.tracking import query
 
     service, session, actor, todo, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     _, runtime, *_ = steward
+    fake = Path(runtime.codex_bin)
+    fake.write_text(fake.read_text().replace('    elif method == "turn/start":',
+        f'    elif method == "config/read":\n        result = {{"config": {host_config!r}}}\n    elif method == "turn/start":'))
+    # Only the scripted transport observes this simulated host capability.
+    from loopx.capabilities.native_chat import codex_adapter
+
+    if env_offline:
+        monkeypatch.setenv("LOOPX_OFFLINE", "1")
+    else:
+        monkeypatch.setattr(codex_adapter, "host_network_sandbox_disabled", lambda: False)
     incoming = _deliver(runtime, actor, allow_workspace=True)
     rid = incoming["request_id"]
     private_reason = "The current check also verifies the retained source."
@@ -147,7 +162,9 @@ def test_managed_receiver_can_act_on_the_request_delivered_to_this_turn(
     assert result["response"]["native_loopx"]["status"] == "committed"
     call, = [call["params"] for line in capture.read_bytes()[before:].splitlines()
              if (call := json.loads(line))["method"] == "turn/start"]
-    assert call["sandboxPolicy"]["networkAccess"] is False
+    assert call["sandboxPolicy"]["networkAccess"] is expected_network
+    assert f"networkAccess={json.dumps(expected_network)}" in call["input"][0]["text"]
+    assert "default_permissions" not in call["sandboxPolicy"]
     assert str(runtime.coordination_runtime_root) not in call["sandboxPolicy"]["writableRoots"]
     assert "inbox_actions" in call["input"][0]["text"]
     assert result["response"]["native_loopx"]["receiver_followthrough"] == {
