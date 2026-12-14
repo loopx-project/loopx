@@ -170,6 +170,9 @@ def distribution_recorded_files(installed: Distribution) -> list[tuple[str, Path
             )
             for item in installed.files
         ]
+    # csv accepts NULs, but a recorded path containing one cannot be resolved.
+    if "\x00" in record_text:
+        return None
     try:
         rows = list(csv.reader(record_text.splitlines()))
     except csv.Error:
