@@ -90,14 +90,14 @@ def _hydrate_supervised_agent_projection(
     }
     if target_ids.issubset(seen_ids):
         return status_payload
-    cursor = max(seen_ids) if seen_ids else ""
-    if not cursor:
-        return status_payload
     execution_facts = collect_agent_execution_facts(
         runtime_root=runtime_root,
         status_payload=status_payload,
     )
-    for _ in range(MAX_SUPERVISOR_PROJECTION_PAGES):
+    merged_agents = []
+    seen_ids = set()
+    cursor: str | None = None
+    for _ in range(MAX_SUPERVISOR_PROJECTION_PAGES + 1):
         page = build_agent_management_projection(
             status_payload,
             execution_facts=execution_facts,
@@ -106,7 +106,7 @@ def _hydrate_supervised_agent_projection(
         page_agents = page.get("agents") if isinstance(page, dict) else None
         if not isinstance(page_agents, list) or not page_agents:
             break
-        next_cursor = cursor
+        next_cursor = cursor or ""
         added = 0
         for row in page_agents:
             if not isinstance(row, dict):
@@ -120,7 +120,7 @@ def _hydrate_supervised_agent_projection(
                 seen_ids.add(agent_id)
                 merged_agents.append(dict(row))
                 added += 1
-        if target_ids.issubset(seen_ids) or added == 0 or next_cursor == cursor:
+        if target_ids.issubset(seen_ids) or added == 0 or next_cursor == (cursor or ""):
             break
         cursor = next_cursor
     updated_summary = dict(source_summary) if isinstance(source_summary, dict) else {}
