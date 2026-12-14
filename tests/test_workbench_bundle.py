@@ -68,6 +68,40 @@ def test_parallel_module_copy_completes_or_removes_partial_staging(tmp_path, mon
     assert (src / "package-0/index.js").read_text() == "package 0\n"
 
 
+def test_release_omits_only_unused_oar_optional_edges_and_cleans_up_on_failure(tmp_path):
+    lock = tmp_path / "package-lock.json"
+    shrinkwrap = tmp_path / "npm-shrinkwrap.json"
+    packages = {
+        "node_modules/@botiverse/oar": {
+            "integrity": "sha512-locked",
+            "dependencies": {"required": "1"},
+            "optionalDependencies": {
+                "@botiverse/bottega": "1",
+                "@earendil-works/pi-ai": "1",
+                "@earendil-works/pi-coding-agent": "1",
+                "future-runtime": "1",
+            },
+        },
+        "node_modules/@cursor/sdk": {"optionalDependencies": {"platform-sdk": "1"}},
+        "packages/other": {"dependencies": {"@earendil-works/pi-ai": "1"}},
+    }
+    original = json.dumps({"packages": packages}, indent=2)
+    lock.write_text(original)
+    with pytest.raises(RuntimeError, match="build failed"):
+        with workbench_bundle.release_dependencies(tmp_path):
+            packages["node_modules/@botiverse/oar"]["optionalDependencies"] = {"future-runtime": "1"}
+            assert json.loads(shrinkwrap.read_text()) == {"packages": packages}
+            assert lock.read_text() == original
+            raise RuntimeError("build failed")
+    assert not shrinkwrap.exists()
+    assert lock.read_text() == original
+
+    shrinkwrap.write_text("existing")
+    with pytest.raises(FileExistsError), workbench_bundle.release_dependencies(tmp_path):
+        pytest.fail("must not replace an existing shrinkwrap")
+    assert shrinkwrap.read_text() == "existing"
+
+
 @pytest.mark.skipif(not shutil.which("npm"), reason="requires npm workspaces")
 def test_upgrade_reuses_verified_workspaces_and_rebuilds_changed_input_or_output(tmp_path):
     source = tmp_path / "source"
