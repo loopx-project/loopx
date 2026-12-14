@@ -407,6 +407,16 @@ function parseKeyValues(stdout: string): Record<string, string> {
   return out;
 }
 
+function classifyWorkbenchErrorCode(code: string): 'workbench_missing' | 'node_too_old' | null {
+  if (code === 'workbench_not_installed' || code === 'workbench_build_required') {
+    return 'workbench_missing';
+  }
+  if (code === 'node_unsupported' || code === 'node_too_old' || code === 'unsupported_node') {
+    return 'node_too_old';
+  }
+  return null;
+}
+
 export async function probeRemoteSshHost(
   alias: string,
   deps: SshBridgeDeps = {},
@@ -493,6 +503,27 @@ export async function probeRemoteSshHost(
   if (wbStatus && wbStatus.ok === false) {
     const wbError = typeof wbStatus.error === 'string' ? wbStatus.error : '';
     const wbCode = typeof wbStatus.error_code === 'string' ? wbStatus.error_code : '';
+    const structuredFailure = classifyWorkbenchErrorCode(wbCode);
+    if (structuredFailure === 'node_too_old') {
+      return {
+        alias,
+        ok: false,
+        code: 'node_too_old',
+        error: wbError || `Node.js 24.21.0 or newer is required on ${alias}.`,
+        remediationCommand: NODE_UPGRADE_COMMAND,
+        details,
+      };
+    }
+    if (structuredFailure === 'workbench_missing') {
+      return {
+        alias,
+        ok: false,
+        code: 'workbench_missing',
+        error: wbError || `LoopX Workbench bundle is not installed on ${alias}.`,
+        remediationCommand: LOOPX_INSTALL_COMMAND,
+        details,
+      };
+    }
     if (wbError.toLowerCase().includes('node.js 24.21.0')) {
       return {
         alias,
@@ -503,11 +534,7 @@ export async function probeRemoteSshHost(
         details,
       };
     }
-    if (
-      wbCode === 'workbench_not_installed'
-      || wbCode === 'workbench_build_required'
-      || wbError.toLowerCase().includes('workbench')
-    ) {
+    if (wbError.toLowerCase().includes('workbench')) {
       return {
         alias,
         ok: false,
@@ -569,12 +596,20 @@ export async function bootstrapRemoteWorkbenchOverSsh(
 
   if (result.code !== 0 || (parsed && parsed.ok === false)) {
     const parsedMsg = typeof parsed?.error === 'string' ? parsed.error : '';
+    const parsedCode = typeof parsed?.error_code === 'string' ? parsed.error_code : '';
     const detail = parsedMsg || summarizeSshStderr(result.stderr) || summarizeSshStderr(result.stdout);
     const err = new Error(
       detail || `Failed to start LoopX Workbench on ${opts.alias} (exit ${result.code}).`,
     ) as Error & { sshCode?: SshProbeFailure; remediationCommand?: string };
+    const structuredFailure = classifyWorkbenchErrorCode(parsedCode);
     const lower = detail.toLowerCase();
-    if (result.code === 127 || lower.includes('loopx not found')) {
+    if (structuredFailure === 'workbench_missing') {
+      err.sshCode = 'workbench_missing';
+      err.remediationCommand = LOOPX_INSTALL_COMMAND;
+    } else if (structuredFailure === 'node_too_old') {
+      err.sshCode = 'node_too_old';
+      err.remediationCommand = NODE_UPGRADE_COMMAND;
+    } else if (result.code === 127 || lower.includes('loopx not found')) {
       err.sshCode = 'loopx_missing';
       err.remediationCommand = LOOPX_INSTALL_COMMAND;
     } else if (lower.includes('node.js 24.21.0')) {

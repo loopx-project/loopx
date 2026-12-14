@@ -106,10 +106,14 @@ test('probeRemoteSshHost returns actionable diagnostics for missing loopx, old n
       stdout:
         'LOOPX_BIN=/home/user/.local/bin/loopx\n' +
         'NODE_VERSION=v24.23.0\n' +
-        'WORKBENCH_STATUS={"ok":false,"error_code":"workbench_not_installed","error":"Workbench bundle missing"}\n',
+        'WORKBENCH_STATUS={"ok":false,"error_code":"workbench_not_installed","error":"组件未安装"}\n',
       stderr: '',
     }),
   });
+  assert.equal(missingWorkbench.ok, false);
+  assert.equal(missingWorkbench.code, 'workbench_missing');
+  assert.equal(missingWorkbench.remediationCommand, LOOPX_INSTALL_COMMAND);
+
   const missingWorkbenchDir = await probeRemoteSshHost('devbox', {
     runCommand: async (): Promise<SshCommandResult> => ({
       code: 0,
@@ -498,6 +502,137 @@ test('concurrent SSH joins with identical labels allocate distinct IDs/ports, pe
     assert.equal(children.length, 2);
     assert.deepEqual(children.map((c) => c.killed), [true, true]);
   } finally {
+    server.close();
+    hosts.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('concurrent save during failing addSsh never persists provisional host or restarts its tunnel on reload', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'loopx-ssh-provisional-save-'));
+  const config = makeSshConfig(root);
+  const hostsFile = join(root, 'hosts.json');
+  const children: FakeSshChild[] = [];
+  let hosts!: HostRegistry;
+
+  const sshDeps = {
+    sshConfigPath: config,
+    tunnelReadyGraceMs: 15,
+    spawn: (() => {
+      const child = new FakeSshChild();
+      children.push(child);
+      return child as unknown as ChildProcess;
+    }) as typeof import('node:child_process').spawn,
+    runCommand: async (_cmd: string, _args: string[], opts?: { input?: string }): Promise<SshCommandResult> => {
+      if (opts?.input !== undefined) {
+        // Interleave a durable manual join (triggering save()) while devbox is still bootstrapping.
+        hosts.add({ label: 'manual' });
+        return {
+          code: 1,
+          stdout: '{"ok":false,"error_code":"workbench_build_required","error":"构建产物缺失"}\n',
+          stderr: '',
+        };
+      }
+      return {
+        code: 0,
+        stdout: 'LOOPX_BIN=/home/user/.local/bin/loopx\nNODE_VERSION=v24.23.0\nWORKBENCH_DIR=/opt/workbench\n',
+        stderr: '',
+      };
+    },
+  };
+
+  hosts = new HostRegistry({ file: hostsFile, hubPort: 8796, ssh: sshDeps });
+  let reloaded: HostRegistry | null = null;
+  try {
+    await assert.rejects(
+      hosts.addSsh({ alias: 'devbox' }),
+      (err: unknown) =>
+        err instanceof HttpError
+        && err.status === 422
+        && err.details?.code === 'workbench_missing',
+    );
+    assert.deepEqual(hosts.list().map((h) => h.id), ['manual']);
+    assert.equal(children.length, 1);
+    assert.equal(children[0].killed, true);
+
+    const saved = JSON.parse(readFileSync(hostsFile, 'utf8')) as { hosts: Array<{ id: string }> };
+    assert.deepEqual(saved.hosts.map((h) => h.id), ['manual']);
+
+    hosts.dispose();
+    reloaded = new HostRegistry({ file: hostsFile, hubPort: 8796, ssh: sshDeps });
+    assert.deepEqual(reloaded.list().map((h) => h.id), ['manual']);
+    assert.equal(children.length, 1);
+  } finally {
+    hosts.dispose();
+    reloaded?.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('provisional RelayLink accepts initial node WebSocket during bootstrap before committing to entries', async () => {
+  const { createServer } = await import('node:http');
+  const { WebSocket } = await import('ws');
+  const root = mkdtempSync(join(tmpdir(), 'loopx-ssh-early-ws-'));
+  const config = makeSshConfig(root);
+  const hostsFile = join(root, 'hosts.json');
+  const children: FakeSshChild[] = [];
+  let ws: InstanceType<typeof WebSocket> | null = null;
+  let hosts!: HostRegistry;
+
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+
+  hosts = new HostRegistry({
+    file: hostsFile,
+    hubPort: addr.port,
+    ssh: {
+      sshConfigPath: config,
+      tunnelReadyGraceMs: 15,
+      spawn: (() => {
+        const child = new FakeSshChild();
+        children.push(child);
+        return child as unknown as ChildProcess;
+      }) as typeof import('node:child_process').spawn,
+      runCommand: async (_cmd: string, _args: string[], opts?: { input?: string }): Promise<SshCommandResult> => {
+        if (opts?.input !== undefined) {
+          const [, joinToken] = opts.input.trim().split('\n');
+          // Entry must not be exposed in list() while bootstrap is still running.
+          assert.deepEqual(hosts.list(), []);
+          // Remote node opens its first relay WebSocket before bootstrap returns.
+          await new Promise<void>((resolve, reject) => {
+            ws = new WebSocket(`ws://127.0.0.1:${addr.port}/api/relay/connect`, {
+              headers: { Authorization: `Bearer ${joinToken}` },
+            });
+            ws.once('open', () => {
+              ws?.send(JSON.stringify({ type: 'hello', hostname: 'devbox.internal', version: '0.1.0' }));
+              setTimeout(resolve, 25);
+            });
+            ws.once('error', reject);
+          });
+          return { code: 0, stdout: '{"ok":true,"state":"running"}\n', stderr: '' };
+        }
+        return {
+          code: 0,
+          stdout: 'LOOPX_BIN=/home/user/.local/bin/loopx\nNODE_VERSION=v24.23.0\nWORKBENCH_DIR=/opt/workbench\n',
+          stderr: '',
+        };
+      },
+    },
+  });
+  server.on('upgrade', (req, socket, head) => {
+    if (!hosts.relay.upgrade(req, socket, head)) socket.destroy();
+  });
+
+  try {
+    const added = await hosts.addSsh({ alias: 'devbox', label: 'Dev Box' });
+    assert.equal(added.id, 'dev-box');
+    assert.equal(added.status, 'online');
+    assert.equal(added.target, 'devbox.internal');
+    assert.equal(added.version, '0.1.0');
+    assert.equal(hosts.list().length, 1);
+  } finally {
+    ws?.close();
     server.close();
     hosts.dispose();
     rmSync(root, { recursive: true, force: true });

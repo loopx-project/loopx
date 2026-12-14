@@ -80,9 +80,10 @@ export class HostRegistry {
   private readonly pendingAliases = new Set<string>();
   private readonly pendingIds = new Set<string>();
   private readonly pendingPorts = new Set<number>();
+  private readonly pendingRelays = new Set<RelayLink>();
   private readonly pendingTunnels = new Set<SshReverseTunnelSupervisor>();
   private disposed = false;
-  readonly relay = new RelayServer(() => this.relays.values());
+  readonly relay = new RelayServer(() => [...this.relays.values(), ...this.pendingRelays]);
   private readonly file: string | null;
   private readonly hubPort: number | null;
   private readonly sshDeps: SshBridgeDeps;
@@ -189,6 +190,7 @@ export class HostRegistry {
     const id = this.freeId(label);
     this.pendingIds.add(id);
     let remotePort: number | null = null;
+    let relay: RelayLink | null = null;
     let tunnel: SshReverseTunnelSupervisor | null = null;
 
     try {
@@ -209,7 +211,7 @@ export class HostRegistry {
       this.pendingPorts.add(remotePort);
       const { token, hash } = newJoinToken(id);
       const entry: HostEntry = { id, label, tokenHash: hash, ssh: { alias, remotePort } };
-      const relay = new RelayLink(id, hash);
+      relay = new RelayLink(id, hash);
       tunnel = new SshReverseTunnelSupervisor(alias, remotePort, this.hubPort, this.sshDeps);
       this.pendingTunnels.add(tunnel);
 
@@ -230,17 +232,14 @@ export class HostRegistry {
         throw new HttpError(503, 'host registry is shutting down');
       }
 
-      // Register before starting the remote Workbench so its first relay connect is accepted immediately.
-      this.entries.set(id, entry);
-      this.relays.set(id, relay);
-      this.tunnels.set(id, tunnel);
-      this.pendingTunnels.delete(tunnel);
+      // Expose only a provisional RelayLink during remote bootstrap so the node's initial
+      // handshake is accepted immediately without leaking an uncommitted host into entries/save().
+      this.pendingRelays.add(relay);
       try {
         await bootstrapRemoteWorkbenchOverSsh({ alias, remotePort, joinToken: token }, this.sshDeps);
       } catch (err) {
-        if (this.entries.get(id) === entry) this.entries.delete(id);
-        if (this.relays.get(id) === relay) this.relays.delete(id);
-        if (this.tunnels.get(id) === tunnel) this.tunnels.delete(id);
+        this.pendingRelays.delete(relay);
+        this.pendingTunnels.delete(tunnel);
         relay.stop();
         tunnel.stop();
         const bootErr = err as Error & { sshCode?: SshProbeFailure; remediationCommand?: string };
@@ -251,20 +250,27 @@ export class HostRegistry {
         });
       }
 
-      if (this.disposed || this.entries.get(id) !== entry) {
-        if (this.relays.get(id) === relay) this.relays.delete(id);
-        if (this.tunnels.get(id) === tunnel) this.tunnels.delete(id);
+      if (this.disposed) {
+        this.pendingRelays.delete(relay);
+        this.pendingTunnels.delete(tunnel);
         relay.stop();
         tunnel.stop();
         throw new HttpError(503, 'host registration was cancelled before completion');
       }
 
+      // Commit atomically only after bootstrap succeeds and the registry is still active.
+      this.pendingRelays.delete(relay);
+      this.pendingTunnels.delete(tunnel);
+      this.entries.set(id, entry);
+      this.relays.set(id, relay);
+      this.tunnels.set(id, tunnel);
       this.save();
       return this.info(entry);
     } finally {
       this.pendingAliases.delete(alias);
       this.pendingIds.delete(id);
       if (remotePort !== null) this.pendingPorts.delete(remotePort);
+      if (relay !== null) this.pendingRelays.delete(relay);
       if (tunnel !== null) this.pendingTunnels.delete(tunnel);
     }
   }
@@ -356,6 +362,8 @@ export class HostRegistry {
   dispose(): void {
     this.disposed = true;
     for (const relay of this.relays.values()) relay.stop();
+    for (const relay of this.pendingRelays) relay.stop();
+    this.pendingRelays.clear();
     for (const tunnel of this.tunnels.values()) tunnel.stop();
     for (const tunnel of this.pendingTunnels) tunnel.stop();
     this.pendingTunnels.clear();
