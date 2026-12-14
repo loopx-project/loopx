@@ -1228,29 +1228,41 @@ def test_renderers_require_only_public_presentation_api(
     (core_package / "presentation.py").write_text(
         "def load_presentation_view_validator(_surface):\n    return lambda value: value\n"
         "def find_public_safe_local_path(_text):\n    return None\n"
+        "def read_extension_projection(*, state_file, extension_id, surface_id, extension_revision, payload_sha256):\n"
+        "    import json, pathlib\n"
+        "    assert extension_id == 'loopx-finance-value-discovery' and surface_id == 'investment-research'\n"
+        "    assert extension_revision == 'rev-1' and payload_sha256 == 'a' * 64\n"
+        "    return json.loads(pathlib.Path(state_file).read_text(encoding='utf-8'))\n"
     )
     environment = dict(os.environ)
     environment["PYTHONPATH"] = os.pathsep.join(
         (str(EXTENSION_SRC), str(core_package.parents[1]))
     )
 
-    presentation_import = subprocess.run(
-        [
-            sys.executable,
-            "-S",
-            "-c",
-            "from loopx_finance_value_discovery.dashboard import "
-            "build_finance_research_dashboard_packet\n"
-            "from loopx_finance_value_discovery.lark_projection import "
-            "build_decision_research_lark_card",
-        ],
-        cwd=tmp_path,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert presentation_import.returncode == 0, presentation_import.stderr
+    published = tmp_path / "published.json"
+    projection = build_finance_research_dashboard_packet(_research_dashboard_input())["presentation_projection"]
+    published.write_text(json.dumps({**projection, "extension_revision": "rev-1", "payload_sha256": "a" * 64}), encoding="utf-8")
+    for goal, expected_code in (("synthetic-research-goal", 0), ("another-goal", 1)):
+        result = subprocess.run(
+            [
+                sys.executable, "-S", "-c",
+                "from loopx_finance_value_discovery.dashboard import build_finance_research_dashboard_packet\n"
+                "from loopx_finance_value_discovery.lark_projection import build_decision_research_lark_card\n"
+                "from loopx_finance_value_discovery.cli import main; raise SystemExit(main())",
+                "render-lark-card",
+                "--published-state-file", str(published), "--goal-id", goal,
+                "--extension-revision", "rev-1", "--payload-sha256", "a" * 64,
+            ],
+            cwd=tmp_path, env=environment, capture_output=True, text=True, check=False,
+        )
+        assert result.returncode == expected_code, (result.stdout, result.stderr)
+        payload = json.loads(result.stdout)
+        if expected_code == 0:
+            content = payload["elements"][0]["text"]["content"]
+            assert "synthetic-research-2026-01-15" in content and "rev-1" in content
+        else:
+            assert "does not belong" in payload["error"]
+            assert payload["external_writes_performed"] is False
 
 
 def test_provider_doctor_is_side_effect_free() -> None:
