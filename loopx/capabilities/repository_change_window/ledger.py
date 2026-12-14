@@ -15,7 +15,9 @@ from ...feedback import validate_local_control_text
 from ...registry import atomic_write_json
 from .repository import (
     RepositoryChangeWindowError,
+    expand_user_path,
     git_text,
+    read_bounded_regular_file_bytes,
     repository_changed_paths,
     repository_change_fingerprint,
     repository_has_changes,
@@ -29,6 +31,8 @@ LIST_SCHEMA_VERSION = "repository_pending_change_list_v0"
 VERIFY_SCHEMA_VERSION = "repository_pending_change_verify_v0"
 RECONCILE_SCHEMA_VERSION = "repository_pending_change_reconcile_v0"
 RECONCILE_DETAIL_LIMIT = 20
+MAX_LEDGER_FILE_BYTES = 16 * 1024 * 1024
+MAX_LOCATOR_FILE_BYTES = 16 * 1024 * 1024
 LEDGER_RELATIVE_PATH = Path("repository-change-window") / "pending-change-events.jsonl"
 LOCATOR_RELATIVE_PATH = (
     Path("repository-change-window") / "pending-change-locators.json"
@@ -49,11 +53,11 @@ def _now_iso(now: datetime | None = None) -> str:
 
 
 def _event_path(runtime_root: Path) -> Path:
-    return runtime_root.expanduser() / LEDGER_RELATIVE_PATH
+    return expand_user_path(runtime_root, field="runtime_root") / LEDGER_RELATIVE_PATH
 
 
 def _locator_path(runtime_root: Path) -> Path:
-    return runtime_root.expanduser() / LOCATOR_RELATIVE_PATH
+    return expand_user_path(runtime_root, field="runtime_root") / LOCATOR_RELATIVE_PATH
 
 
 def _public_value(
@@ -131,12 +135,21 @@ def _validation_refs(values: Sequence[str]) -> list[str]:
 
 
 def _read_events(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
+    raw_bytes = read_bounded_regular_file_bytes(
+        path,
+        field="pending-change ledger",
+        max_bytes=MAX_LEDGER_FILE_BYTES,
+    )
+    if raw_bytes is None:
         return []
+    try:
+        decoded = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise RepositoryChangeWindowError(
+            "pending-change ledger is not valid UTF-8"
+        ) from exc
     result: list[dict[str, Any]] = []
-    for line_number, line in enumerate(
-        path.read_text(encoding="utf-8").split("\n"), 1
-    ):
+    for line_number, line in enumerate(decoded.split("\n"), 1):
         if not line.strip():
             continue
         try:
@@ -210,13 +223,24 @@ def _append_event(path: Path, event: Mapping[str, Any]) -> None:
 
 
 def _read_locators(path: Path) -> dict[str, Any]:
-    if not path.exists():
+    raw_bytes = read_bounded_regular_file_bytes(
+        path,
+        field="pending-change locator state",
+        max_bytes=MAX_LOCATOR_FILE_BYTES,
+    )
+    if raw_bytes is None:
         return {
             "schema_version": "repository_pending_change_locators_v0",
             "changes": {},
         }
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        decoded = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise RepositoryChangeWindowError(
+            "pending-change locator state is not valid UTF-8"
+        ) from exc
+    try:
+        raw = json.loads(decoded)
     except json.JSONDecodeError as exc:
         raise RepositoryChangeWindowError(
             "pending-change locator state is invalid JSON"
@@ -264,7 +288,9 @@ def _write_locator(
 
 def _remove_locator(runtime_root: Path, *, change_id: str) -> None:
     path = _locator_path(runtime_root)
-    if not path.exists():
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
         return
     payload = _read_locators(path)
     changes = dict(payload["changes"])
