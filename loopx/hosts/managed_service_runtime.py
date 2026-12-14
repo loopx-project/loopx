@@ -242,7 +242,7 @@ def _observer_source(path: Path, pinned: bool, chat: Path) -> tuple[bytes, dict[
         payload = plistlib.loads(original)
         if not isinstance(payload, dict):
             raise ValueError("native_observer_route_unverified")
-    except (OSError, ValueError, plistlib.InvalidFileException) as exc:
+    except (OSError, ValueError, plistlib.InvalidFileException, ExpatError) as exc:
         if pinned:
             raise ValueError("native_observer_route_unverified") from exc
         return None
@@ -823,8 +823,9 @@ def _align_managed_runtime(
             finish_alignment()
             if observer_root is not None and not rolling:
                 _verify_observer(observer, owner, observer_after, expected_observer)
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError,
-                activation.RuntimeActivationDeferred, activation.RuntimeActivationIdentityUnverified) as failure:
+        except (OSError, RuntimeError, ValueError, plistlib.InvalidFileException, ExpatError,
+                subprocess.SubprocessError, activation.RuntimeActivationDeferred,
+                activation.RuntimeActivationIdentityUnverified) as failure:
             # Restore the manager's original source as well as its file. Keep
             # rollback failure explicit; never declare HTTP readiness here.
             try:
