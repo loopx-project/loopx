@@ -304,3 +304,150 @@ test("readSharedGoalWorkSourceRuntime projects agent work items identically when
     rmSync(withUser.dir, { recursive: true, force: true });
   }
 });
+
+test("readSharedGoalAlignmentRuntime anchors relative common_runtime_root and runtime_root to registry project root", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "shared-goal-gov-rel-"));
+  const project = join(dir, "project");
+  const runtimeRel = ".loopx-runtime";
+  const runtime = join(project, runtimeRel);
+  const loopxDir = join(project, ".loopx");
+  const registryPath = join(loopxDir, "registry.json");
+  const statePath = join(loopxDir, "goals", "goal-rel", "ACTIVE_GOAL_STATE.md");
+  mkdirSync(join(loopxDir, "goals", "goal-rel"), { recursive: true });
+  mkdirSync(runtime, { recursive: true });
+  writeFileSync(statePath, "---\nstatus: active\nupdated_at: 2026-09-01T00:00:00Z\n---\n", "utf8");
+  writeFileSync(
+    registryPath,
+    JSON.stringify({
+      schema_version: "loopx_registry_v0",
+      common_runtime_root: runtimeRel,
+      goals: [
+        {
+          id: "goal-rel",
+          status: "active",
+          state_file: ".loopx/goals/goal-rel/ACTIVE_GOAL_STATE.md",
+          coordination: { registered_agents: ["agent-a"] },
+        },
+      ],
+    }),
+    "utf8",
+  );
+  try {
+    const store = new FileAuthorityStore(join(runtime, "authority", "file-v0"), "goal-rel");
+    const todos = [
+      {
+        schema_version: "todo_domain_record_v0",
+        todo_id: "todo_rel_a",
+        role: "agent",
+        status: "open",
+        done: false,
+        text: "Relative root task",
+        task_class: "advancement_task",
+        archive_state: "active",
+        claimed_by: "agent-a",
+      },
+    ];
+    const committed = await store.commitAuthority({
+      operation_id: "init-rel",
+      expected_provider_revision: null,
+      events: [],
+      receipts: [],
+      next_projection: {
+        goal_id: "goal-rel",
+        handoff_mode: "soft_claim",
+        todos,
+        leases: [],
+        todo_read_model: coordinationTodoReadModel(
+          todos as never,
+          "loopx_todo_domain_read_record_v0",
+        ),
+      } as never,
+    });
+    assert.equal(committed.status, "applied", JSON.stringify(committed));
+    await engageCanonicalRoute(runtime, "goal-rel");
+
+    // 1) Relative common_runtime_root from registry resolves against project root.
+    const fromRegistry = await readSharedGoalAlignmentRuntime({
+      goal_id: "goal-rel",
+      agent_id: "agent-a",
+      project,
+      registry_path: registryPath,
+    });
+    assert.equal(fromRegistry.ok, true);
+
+    // 2) Explicit relative runtime_root override also resolves against registry project root.
+    const fromOverride = await readSharedGoalAlignmentRuntime({
+      goal_id: "goal-rel",
+      agent_id: "agent-a",
+      project,
+      registry_path: registryPath,
+      runtime_root: runtimeRel,
+    });
+    assert.equal(fromOverride.ok, true);
+
+    // 3) Blank explicit runtime_root, blank registry_path, and traversal goal_id fail closed.
+    await assert.rejects(
+      () =>
+        readSharedGoalAlignmentRuntime({
+          goal_id: "goal-rel",
+          agent_id: "agent-a",
+          project,
+          registry_path: registryPath,
+          runtime_root: "   ",
+        }),
+      /runtime_root must be a non-empty path/u,
+    );
+    await assert.rejects(
+      () =>
+        readSharedGoalAlignmentRuntime({
+          goal_id: "goal-rel",
+          agent_id: "agent-a",
+          project,
+          registry_path: "   ",
+        }),
+      /registry_path must be a non-empty path/u,
+    );
+    await assert.rejects(
+      () =>
+        readSharedGoalAlignmentRuntime({
+          goal_id: "../escape",
+          agent_id: "agent-a",
+          project,
+          registry_path: registryPath,
+        }),
+      /single path segment/u,
+    );
+
+    // 4) Non-string or blank common_runtime_root fails closed instead of returning missing-root.
+    for (const badRoot of ["", "   ", 12345, ["bad"]]) {
+      writeFileSync(
+        registryPath,
+        JSON.stringify({
+          schema_version: "loopx_registry_v0",
+          common_runtime_root: badRoot,
+          goals: [
+            {
+              id: "goal-rel",
+              status: "active",
+              state_file: ".loopx/goals/goal-rel/ACTIVE_GOAL_STATE.md",
+              coordination: { registered_agents: ["agent-a"] },
+            },
+          ],
+        }),
+        "utf8",
+      );
+      await assert.rejects(
+        () =>
+          readSharedGoalAlignmentRuntime({
+            goal_id: "goal-rel",
+            agent_id: "agent-a",
+            project,
+            registry_path: registryPath,
+          }),
+        /common_runtime_root must be a non-empty string/u,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

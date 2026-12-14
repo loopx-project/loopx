@@ -24,6 +24,7 @@ from ..control_plane.goals.goal_frontier import (
 )
 from ..control_plane.todos.contract import normalize_todo_claimed_by
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
+from ..paths import registry_project_root, validate_goal_id_path_segment
 
 
 def call_shared_goal_governance(
@@ -59,6 +60,32 @@ def call_shared_goal_governance(
     return result[result_key]
 
 
+def _require_non_blank(
+    value: str | None, flag: str, *, strip_result: bool = True
+) -> str | None:
+    if value is None:
+        return None
+    stripped = str(value).strip()
+    if not stripped:
+        raise ValueError(f"{flag} must not be empty or whitespace-only")
+    return stripped if strip_result else str(value)
+
+
+def _anchor_runtime_root(
+    runtime_root: Path, *, registry_path: Path | None, project: Path | None = None
+) -> Path:
+    if not str(runtime_root).strip():
+        raise ValueError("runtime_root must not be empty or whitespace-only")
+    expanded = runtime_root.expanduser()
+    if expanded.is_absolute():
+        return expanded
+    if registry_path is not None:
+        return registry_project_root(registry_path) / expanded
+    if project is not None:
+        return project.expanduser().resolve() / expanded
+    return expanded
+
+
 def project_shared_goal_alignment(
     *,
     goal_id: str,
@@ -73,6 +100,7 @@ def project_shared_goal_alignment(
     normalized_goal_id = str(goal_id or "").strip()
     if not normalized_goal_id:
         raise ValueError("goal_id must be a non-empty registered goal id")
+    normalized_goal_id = validate_goal_id_path_segment(normalized_goal_id)
     normalized_agent_id = normalize_todo_claimed_by(agent_id)
     if not normalized_agent_id:
         raise ValueError("agent_id must be a public-safe agent id")
@@ -92,7 +120,11 @@ def project_shared_goal_alignment(
     if registry_path is not None:
         payload["registry_path"] = str(registry_path)
     if runtime_root is not None:
-        payload["runtime_root"] = str(runtime_root)
+        payload["runtime_root"] = str(
+            _anchor_runtime_root(
+                runtime_root, registry_path=registry_path, project=project
+            )
+        )
     return dict(
         call_shared_goal_governance(
             "goal.shared_goal_alignment.read",
@@ -242,13 +274,26 @@ def handle_shared_goal_alignment_command(
     if args.command not in {"shared-goal-alignment", "goal-alignment"}:
         return None
     try:
+        goal_id = _require_non_blank(getattr(args, "goal_id", None), "--goal-id")
+        if goal_id is None:
+            raise ValueError("--goal-id is required")
+        goal_id = validate_goal_id_path_segment(goal_id)
+        agent_id = _require_non_blank(getattr(args, "agent_id", None), "--agent-id")
+        if agent_id is None:
+            raise ValueError("--agent-id is required")
+        project_arg = _require_non_blank(
+            getattr(args, "project", None), "--project", strip_result=False
+        )
+        validated_runtime_root = _require_non_blank(
+            runtime_root_arg, "--runtime-root", strip_result=False
+        )
         project_path: Path | None = None
-        if getattr(args, "project", None):
-            project_path = Path(args.project).expanduser()
+        if project_arg is not None:
+            project_path = Path(project_arg).expanduser()
         else:
             resolved_project, _ = resolve_todo_state_path(
                 registry_path=registry_path,
-                goal_id=args.goal_id,
+                goal_id=goal_id,
                 require_existing=False,
             )
             if resolved_project is None:
@@ -258,11 +303,15 @@ def handle_shared_goal_alignment_command(
             project_path = resolved_project
 
         runtime_root = (
-            Path(runtime_root_arg).expanduser() if runtime_root_arg else None
+            _anchor_runtime_root(
+                Path(validated_runtime_root), registry_path=registry_path
+            )
+            if validated_runtime_root is not None
+            else None
         )
         projection = project_shared_goal_alignment(
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
+            goal_id=goal_id,
+            agent_id=agent_id,
             project=project_path,
             registry_path=registry_path,
             runtime_root=runtime_root,

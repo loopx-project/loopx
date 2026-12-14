@@ -6,7 +6,7 @@
  */
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
@@ -173,14 +173,59 @@ function findRegisteredGoal(registryPayload: JsonObject, goalId: string): JsonOb
   throw new EffectRuntimeRequestError(`goal is not registered: ${goalId}`);
 }
 
-function resolveRuntimeRoot(explicitRoot: unknown, registryPayload: JsonObject): string | null {
-  if (typeof explicitRoot === "string" && explicitRoot.trim()) {
-    return expandHome(explicitRoot.trim());
+function registryProjectRoot(registryPath: string): string {
+  const parent = dirname(resolve(expandHome(registryPath)));
+  return basename(parent) === ".loopx" ? dirname(parent) : parent;
+}
+
+function anchorRuntimeRoot(rawPath: string, registryPath: string): string {
+  const expanded = expandHome(rawPath);
+  return isAbsolute(expanded)
+    ? expanded
+    : resolve(registryProjectRoot(registryPath), expanded);
+}
+
+function resolveOptionalRegistryPath(raw: unknown, projectPath: string): string {
+  if (raw === undefined || raw === null) {
+    return join(projectPath, DEFAULT_REGISTRY_RELATIVE_PATH);
   }
-  const configured = typeof registryPayload.common_runtime_root === "string"
-    ? registryPayload.common_runtime_root.trim()
-    : "";
-  return configured ? expandHome(configured) : null;
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new EffectRuntimeRequestError("registry_path must be a non-empty path");
+  }
+  return expandHome(raw.trim());
+}
+
+function resolveOptionalRuntimeRoot(raw: unknown): string | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new EffectRuntimeRequestError("runtime_root must be a non-empty path");
+  }
+  return raw.trim();
+}
+
+function resolveRuntimeRoot(
+  explicitRoot: unknown,
+  registryPayload: JsonObject,
+  registryPath: string,
+): string | null {
+  if (explicitRoot !== undefined && explicitRoot !== null) {
+    if (typeof explicitRoot !== "string" || !explicitRoot.trim()) {
+      throw new EffectRuntimeRequestError("runtime_root must be a non-empty path");
+    }
+    return anchorRuntimeRoot(explicitRoot.trim(), registryPath);
+  }
+  const configuredRaw = registryPayload.common_runtime_root;
+  if (configuredRaw === undefined || configuredRaw === null) {
+    return null;
+  }
+  if (typeof configuredRaw !== "string" || !configuredRaw.trim()) {
+    throw new EffectRuntimeRequestError(
+      "registry common_runtime_root must be a non-empty string",
+    );
+  }
+  return anchorRuntimeRoot(configuredRaw.trim(), registryPath);
 }
 
 function resolveStateFilePath(projectPath: string, goal: JsonObject): string | null {
@@ -286,7 +331,11 @@ async function loadSharedGoalSnapshot(params: {
   if (resolveStateFilePath(params.projectPath, goal) === null) {
     throw new EffectRuntimeRequestError(`goal state file is missing for ${params.goalId}`);
   }
-  const effectiveRuntimeRoot = resolveRuntimeRoot(params.runtimeRootOverride, registryPayload);
+  const effectiveRuntimeRoot = resolveRuntimeRoot(
+    params.runtimeRootOverride,
+    registryPayload,
+    params.registryPath,
+  );
   if (!effectiveRuntimeRoot) {
     throw new EffectRuntimeRequestError(params.missingRuntimeRootMessage);
   }
@@ -382,10 +431,11 @@ async function readProposalJournalRows(journalPath: string): Promise<JsonObject[
  */
 export async function readSharedGoalAlignmentRuntime(value: unknown): Promise<JsonObject> {
   const input = requireJsonObject(value, "shared goal alignment read request");
-  const goalId = String(input.goal_id ?? "").trim();
-  if (!goalId) {
+  const goalIdRaw = String(input.goal_id ?? "").trim();
+  if (!goalIdRaw) {
     throw new EffectRuntimeRequestError("goal_id must be a non-empty registered goal id");
   }
+  const goalId = validateGoalIdPathSegment(goalIdRaw);
   let agentId: string;
   try {
     agentId = normalizeTodoAgent(input.agent_id, "agent_id");
@@ -397,12 +447,8 @@ export async function readSharedGoalAlignmentRuntime(value: unknown): Promise<Js
     throw new EffectRuntimeRequestError("project must be a non-empty path");
   }
   const projectPath = expandHome(projectRaw);
-  const explicitRegistry = typeof input.registry_path === "string" && input.registry_path.trim()
-    ? expandHome(input.registry_path.trim())
-    : join(projectPath, DEFAULT_REGISTRY_RELATIVE_PATH);
-  const runtimeRootOverride = typeof input.runtime_root === "string" && input.runtime_root.trim()
-    ? input.runtime_root.trim()
-    : null;
+  const explicitRegistry = resolveOptionalRegistryPath(input.registry_path, projectPath);
+  const runtimeRootOverride = resolveOptionalRuntimeRoot(input.runtime_root);
 
   const snapshot = await loadSharedGoalSnapshot({
     goalId,
@@ -454,12 +500,8 @@ export async function submitGoalAmendmentProposalRuntime(value: unknown): Promis
     throw new EffectRuntimeRequestError("project must be a non-empty path");
   }
   const projectPath = expandHome(projectRaw);
-  const explicitRegistry = typeof input.registry_path === "string" && input.registry_path.trim()
-    ? expandHome(input.registry_path.trim())
-    : join(projectPath, DEFAULT_REGISTRY_RELATIVE_PATH);
-  const runtimeRootOverride = typeof input.runtime_root === "string" && input.runtime_root.trim()
-    ? input.runtime_root.trim()
-    : null;
+  const explicitRegistry = resolveOptionalRegistryPath(input.registry_path, projectPath);
+  const runtimeRootOverride = resolveOptionalRuntimeRoot(input.runtime_root);
 
   const snapshot = await loadSharedGoalSnapshot({
     goalId: safeGoalId,
