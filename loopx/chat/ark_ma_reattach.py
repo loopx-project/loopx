@@ -122,6 +122,19 @@ def ark_ma_reattach_target(
         return None
     raw_workspace = str(session.get("managed_workspace_path") or "").strip()
     work_dir = Path(raw_workspace) if raw_workspace else None
+    if managed_agent_id is not None:
+        if work_dir is None or not work_dir.exists():
+            return None
+        if controller.registry_path is not None:
+            from ..capabilities.native_chat.steward_managed_mode import (
+                require_managed_agent_session,
+            )
+
+            try:
+                require_managed_agent_session(controller, session, work_dir)
+            except (KeyError, OSError, ValueError):
+                return None
+        return anchor_event_id, work_dir
     if work_dir is None or not work_dir.exists():
         if controller.registry_path is not None and session.get("goal_id"):
             try:
@@ -229,6 +242,28 @@ def run_ark_ma_reattach(
             session = controller.store.load_session(session_id)
             if session is None:
                 return
+            if session.get("managed_agent_id") is not None:
+                if not work_dir.exists():
+                    raise ValueError("the original managed Agent workspace changed")
+                registered = str(session.get("managed_workspace_path") or "").strip()
+                if not registered or registered != str(work_dir.resolve()):
+                    from ..capabilities.native_chat.steward_managed_mode import (
+                        observed_worktree,
+                    )
+
+                    checkout = (
+                        observed_worktree(controller.store, session)
+                        if "managed_worktree" in session
+                        else None
+                    )
+                    if not registered or work_dir.resolve() != checkout:
+                        raise ValueError("the original managed Agent workspace changed")
+                if controller.registry_path is not None:
+                    from ..capabilities.native_chat.steward_managed_mode import (
+                        require_managed_agent_session,
+                    )
+
+                    require_managed_agent_session(controller, session, work_dir)
             from .ark_ma_chat_adapter import ArkMaChatAdapter
 
             with controller._session_adapter_lock(session_id):

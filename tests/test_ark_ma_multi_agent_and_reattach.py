@@ -1173,3 +1173,195 @@ def test_reattach_and_onboarding_readiness_honor_per_agent_use_model_auth_when_g
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["intact", "workspace_relocated", "goal_instance_replaced", "toctou_under_lock"],
+)
+def test_ark_ma_reattach_revalidates_registered_session_before_resuming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """Startup / exited-turn reattach must fail obsolete turns when workspace or Goal instance changed."""
+    import shutil
+    from loopx.capabilities.native_chat.steward_managed_mode import (
+        registered_managed_session_identity,
+    )
+    from loopx.chat.ark_ma_reattach import run_ark_ma_reattach
+    from loopx.chat_runtime import _TurnEventBuffer
+    from loopx.file_lock import (
+        _lock_id,
+        lock_holder_host_label,
+        lock_holder_machine_id,
+        lock_holder_path,
+    )
+
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    work_dir = tmp_path / "workspace-orig"
+    work_dir.mkdir()
+    registry_path = tmp_path / "registry.json"
+    goal_id = f"goal-reattach-{scenario}"
+    agent_id = "worker-reg"
+
+    def _write_reg(repo_path: Path, instance_id: str) -> None:
+        registry_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "runtime_root": str(runtime_root),
+                    "goals": [
+                        {
+                            "id": goal_id,
+                            "goal_instance_id": instance_id,
+                            "name": "Reattach Reg Test",
+                            "repo": str(repo_path.resolve()),
+                            "status": "active",
+                            "registered_agents": [agent_id],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    _write_reg(work_dir, "ginst-orig-0001")
+    identity = registered_managed_session_identity(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        workspace=work_dir,
+    )
+
+    state = _FakeMultiAgentMaState()
+    upstream_sid = "sid-reattach-reg-1"
+    with state.lock:
+        state.session_status[upstream_sid] = "idle"
+        state.events_by_session[upstream_sid] = [
+            {"id": "evt-user-1", "type": "user.message"},
+            {
+                "id": "evt-done-2",
+                "type": "agent.message",
+                "content": [{"type": "text", "text": "adopted intact registration answer"}],
+            },
+            {"id": "evt-idle-3", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+        ]
+    server, base_url = _start_fake_server(state)
+    try:
+        cfg_path = machine_configuration_store_path(runtime_root)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": "loopx_machine_configuration_v0",
+                    "namespaces": {
+                        ARK_MANAGED_AGENT_NAMESPACE: {
+                            "schema_version": ARK_MANAGED_AGENT_SCHEMA,
+                            "agent_bindings": {
+                                agent_id: {
+                                    "ark_agent_id": "ark-agent-reg",
+                                    "use_model_auth": False,
+                                }
+                            },
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("LOOPX_ARK_MA_BASE_URL", base_url)
+        monkeypatch.setenv("ARK_API_KEY", "platform-base-key")
+        monkeypatch.delenv("LOOPX_ARK_MA_AGENT_ID", raising=False)
+        monkeypatch.delenv("LOOPX_ARK_MA_CLI", raising=False)
+        store = ChatSessionStore(runtime_root)
+        session = store.create_session(
+            goal_id=goal_id,
+            goal_instance_id=identity["goal_instance_id"],
+            managed_agent_id=agent_id,
+            managed_workspace_path=str(work_dir.resolve()),
+            agent_id=ARK_MA_CHAT_AGENT_ID,
+            executor_endpoint_id=ARK_MA_CHAT_AGENT_ID,
+            adapter_kind=ARK_MA_CHAT_ADAPTER_KIND,
+            upstream_thread_id=upstream_sid,
+            upstream_mode="default",
+            channel_id=identity["channel_id"],
+        )
+        turn, _ = store.create_turn(
+            session["session_id"],
+            client_turn_id=f"client-{scenario}",
+            message="original work",
+            origin="web",
+        )
+        store.update_turn(
+            session["session_id"],
+            turn["turn_id"],
+            expected_statuses={"queued", "starting", "running"},
+            status="running",
+            upstream_turn_id=format_ark_ma_upstream_turn_id(upstream_sid, "evt-user-1"),
+        )
+        lock_path = store.turn_execution_lock_path(session["session_id"], turn["turn_id"])
+        holder_path = lock_holder_path(lock_path)
+        holder_path.parent.mkdir(parents=True, exist_ok=True)
+        holder_record: dict[str, Any] = {
+            "schema_version": "loopx_file_lock_holder_v1",
+            "pid": 99999999,
+            "host": lock_holder_host_label(),
+            "lock_id": _lock_id(lock_path),
+            "agent_id": "loopx-chat",
+            "operation": "execute_chat_turn",
+            "policy": "single_flight",
+            "acquired_at": "2026-12-13T00:00:00Z",
+        }
+        mid = lock_holder_machine_id()
+        if mid is not None:
+            holder_record["machine_id"] = mid
+        holder_path.write_text(json.dumps(holder_record), encoding="utf-8")
+
+        if scenario == "workspace_relocated":
+            moved_dir = tmp_path / "workspace-moved"
+            shutil.move(str(work_dir), str(moved_dir))
+            _write_reg(moved_dir, "ginst-orig-0001")
+        elif scenario in {"goal_instance_replaced", "toctou_under_lock"}:
+            _write_reg(work_dir, "ginst-replaced-9999")
+
+        controller = ChatRuntimeController(
+            store=store,
+            registry_path=registry_path,
+            codex_bin="codex",
+        )
+        try:
+            if scenario == "toctou_under_lock":
+                done = threading.Event()
+                run_ark_ma_reattach(
+                    controller=controller,
+                    session_id=session["session_id"],
+                    turn_id=turn["turn_id"],
+                    anchor_event_id="evt-user-1",
+                    work_dir=work_dir,
+                    done_event=done,
+                    event_buffer_cls=_TurnEventBuffer,
+                )
+            else:
+                controller.recover_exited_turn(session["session_id"], turn["turn_id"])
+            deadline = time.monotonic() + 10.0
+            final_turn = store.load_turn(session["session_id"], turn["turn_id"])
+            while (
+                time.monotonic() < deadline
+                and final_turn
+                and final_turn.get("status") in {"starting", "running", "completing"}
+            ):
+                time.sleep(0.05)
+                final_turn = store.load_turn(session["session_id"], turn["turn_id"])
+            assert final_turn is not None
+            if scenario == "intact":
+                assert final_turn["status"] == "completed", final_turn
+                assert final_turn["response"]["message"] == "adopted intact registration answer"
+            else:
+                assert final_turn["status"] == "failed", final_turn
+                assert state.tool_results_received == []
+                assert state.user_message_posts == 0
+        finally:
+            controller.close()
+    finally:
+        server.shutdown()
+        server.server_close()
