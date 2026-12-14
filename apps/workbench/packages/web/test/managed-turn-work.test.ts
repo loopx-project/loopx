@@ -3,10 +3,10 @@ import { test, type TestContext } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { setLocale } from '../src/i18n/index.js';
-import { applyManagerEvent, parseSseFrame, type ManagerEvent, type ManagerTurn } from '../src/loopx/manager.js';
+import { applyManagerEvent, parseSseFrame, readManagerWork, streamManagerEvents, type ManagerEvent, type ManagerTurn } from '../src/loopx/manager.js';
 import { storedTurnWork } from '../src/components/StoredTurnWork.js';
 import { setLoopxHostId } from '../src/loopx/host-url.js';
-import { StewardWorkSteps } from '../src/components/StewardWorkSteps.js';
+import { CoreWorkTimeline, StewardWorkSteps } from '../src/components/StewardWorkSteps.js';
 
 Object.assign(globalThis, { React, IS_REACT_ACT_ENVIRONMENT: true });
 const idle: ManagerTurn = { turnId: 't1', state: 'streaming', eventsPath: '', steps: [], answer: '', error: null };
@@ -116,6 +116,9 @@ test('managed link keeps active work visible and loads only the chosen reply, ex
   const text = () => JSON.stringify(ui.toJSON());
   const control = () => ui.root.findByProps({ 'data-stored-turn-work': 'checked' });
   assert.match(text(), /2 分.*Comparing draft.*Check probe/);
+  const liveBubble = ui.root.findByProps({ 'data-live-turn': 'working' });
+  assert.equal(liveBubble.props.role, undefined, 'the whole conversation is not an announcement');
+  assert.equal(liveBubble.findAllByProps({ role: 'status' }).some(node => node.findAllByType('button').length), false);
   assert.equal(ui.root.findAllByType('textarea').length, 0);
   assert.equal(ui.root.findAllByType('button').filter(row => row.props['data-stored-turn-work']).length, 1);
   assert.equal(control().props['aria-expanded'], false);
@@ -173,7 +176,6 @@ test('a torn response offers retry, valid empty is distinct, and a changed crede
   assert.doesNotMatch(JSON.stringify(ui.toJSON()), /没有可查看的步骤/);
   assert.equal(reads, 2);
 });
-
 
 test('collapsing or changing host and session aborts the read and late responses never appear', async t => {
   localSession(t);
@@ -234,7 +236,6 @@ test('a long replay keeps a bounded live preview separate from progressively ren
   assert.equal(reads, 1);
 });
 
-
 test('failure and active rows stay visible in order between adjacent command summaries', async t => {
   setLocale('zh');
   const turn = [work('one'), work('two'), work('broken', 'failed'), work('three'), work('four'),
@@ -255,4 +256,123 @@ test('bounded replay labels omitted work and never exposes unconfirmed steps as 
   await press(ui.root.findByType('button'));
   assert.match(JSON.stringify(ui.toJSON()), /最近 2048 步.*部分步骤或进度说明未完整保留.*Check 1.*结果未确认/);
   assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Check 0/);
+});
+
+function delayedUpdate(shortCount: number) {
+  const events = [delta('Build the project'), work('build', 'running')];
+  for (let i = 0; i < shortCount; i++) events.push(work(String(i), 'running'), work(String(i)));
+  events.push(delta('The answer '), work('build', 'running'), delta('is intact.'), work('build'));
+  return events;
+}
+
+test('a live command can outlast 80 successors without cutting the answer at an activity update', () => {
+  const events = delayedUpdate(80);
+  const preceding = events.slice(0, -4).reduce(applyManagerEvent, idle);
+  assert.equal(preceding.workSteps?.length, 80);
+  assert.equal(preceding.workSteps?.[0]?.id, 'build');
+  assert.equal(preceding.workSteps?.[0]?.state, 'running');
+  const resumed = events.slice(-4).reduce(applyManagerEvent, preceding);
+  assert.equal(resumed.answer, 'The answer is intact.');
+  assert.equal(resumed.workSteps?.[0]?.note, 'Build the project');
+  assert.equal(resumed.workSteps?.[0]?.state, 'completed');
+  assert.equal(resumed.workSteps?.filter(step => step.id === 'build').length, 1);
+  assert.equal(preceding.workSteps?.[0]?.state, 'running');
+});
+
+test('a command spanning the 2048-row replay limit never repeats part of the final response', async t => {
+  localSession(t);
+  const body = delayedUpdate(2048).map(event => frame(event)).join('') + terminal();
+  t.mock.method(globalThis, 'fetch', async () => new Response(body));
+  const stored = await readManagerWork(undefined, 'review', 'build', new AbortController().signal);
+  assert.equal(stored.partial, true);
+  assert.equal(stored.steps.length, 2048);
+  assert.equal(stored.steps[0].id, 'build');
+  assert.equal(stored.steps[0].state, 'completed');
+  assert.equal(stored.steps[0].note, 'Build the project');
+  assert.doesNotMatch(JSON.stringify(stored.steps), /The answer|is intact/);
+});
+
+test('a burst of concurrent commands keeps omitted identities apart from recently finished ones', () => {
+  const parallel = Array.from({ length: 82 }, (_, i) => work(String(i), 'running')).reduce(applyManagerEvent, idle);
+  const resumed = [delta('Kept '), work('0', 'running'), work('0'), work('0'), delta('together')].reduce(applyManagerEvent, parallel);
+  assert.equal(resumed.workSteps?.length, 80);
+  assert.equal(resumed.answer, 'Kept together');
+  const saturated = Array.from({ length: 240 }, (_, i) => work(String(i), 'running')).reduce(applyManagerEvent, idle);
+  const late = [delta('No split'), work('0', 'running'), work('0')].reduce(applyManagerEvent, saturated);
+  assert.equal(late.workSteps?.length, 80);
+  assert.equal(late.answer, 'No split');
+});
+
+test('Core folds file operations without inferring unique paths from titles or redacted details', async t => {
+  setLocale('zh');
+  const change = { id: 'a', kind: 'file_change' as const, title: 'one.md', state: 'completed' as const, count: 3 };
+  const check = { id: 'b', kind: 'command' as const, title: 'Check', state: 'completed' as const };
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(React.createElement(CoreWorkTimeline, { live: false, steps: [change, check] }));
+  });
+  t.after(() => act(async () => ui.unmount()));
+  const text = () => JSON.stringify(ui.toJSON());
+  assert.match(text(), /已修改文件 1 次，运行 1 条命令/);
+  await press(ui.root.findByProps({ className: 'step-head run-head' }));
+  assert.match(text(), /修改 one.md 等 3 个文件/);
+  await act(async () => ui.update(React.createElement(CoreWorkTimeline, {
+    live: false, steps: [{ ...change, count: 1 }, { ...change, id: 'c', count: 1 }],
+  })));
+  assert.match(text(), /已修改文件 2 次/);
+  assert.doesNotMatch(text(), /已编辑 2 个文件/);
+});
+
+test('only the discrete phase label is announced while elapsed time changes', async t => {
+  setLocale('zh');
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(React.createElement(StewardWorkSteps, {
+      live: true, turnState: 'streaming', steps: [], startedAt: new Date(Date.now() - 15_000).toISOString(),
+    }));
+  });
+  t.after(() => act(async () => ui.unmount()));
+  assert.equal(ui.root.findByProps({ role: 'status' }).children.join(''), '正在思考…');
+  assert.match(JSON.stringify(ui.toJSON()), /秒/);
+});
+
+test('an oversized note stays bounded, unlike the final stored text', async t => {
+  localSession(t);
+  const big = 'a'.repeat(40_000);
+  const events = [delta(big), ...Array.from({ length: 64 }, () => delta('discarded suffix')), work('one'), delta(big)];
+  const live = events.reduce(applyManagerEvent, idle);
+  assert.equal(live.answer, big);
+  const body = events.map(event => frame(event)).join('') + terminal();
+  t.mock.method(globalThis, 'fetch', async () => new Response(body));
+  const stored = await readManagerWork(undefined, 's', 't', new AbortController().signal);
+  assert.equal(stored.partial, true);
+  assert.equal(stored.steps[0].note, 'a'.repeat(16_384) + '…');
+  assert.equal(live.workSteps?.[0].note, stored.steps[0].note);
+});
+
+test('Core cursor reconnects keep the live action window across output and completion', async t => {
+  localSession(t);
+  const events = delayedUpdate(80);
+  const boundaries = [0, events.length - 3, events.length - 1, events.length];
+  let cursor = '';
+  let turn = idle;
+  const requested: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), location.origin);
+    requested.push(url.search);
+    const start = Number(url.searchParams.get('after') ?? 0);
+    return new Response(events.slice(start, boundaries[requested.length]).map((event, i) =>
+      `id: ${start + i + 1}\n` + frame(event)).join(''));
+  });
+  for (let i = 1; i < boundaries.length; i++) {
+    await streamManagerEvents(undefined, '/events', {
+      after: cursor, signal: new AbortController().signal,
+      onEvent(event) { cursor = event.id; turn = applyManagerEvent(turn, event); },
+    });
+    assert.equal(cursor, String(boundaries[i]));
+  }
+  assert.deepEqual(requested, ['', ...boundaries.slice(1, -1).map(id => `?after=${id}&recover=terminal`)]);
+  assert.equal(turn.answer, 'The answer is intact.');
+  assert.equal(turn.workSteps?.[0].note, 'Build the project');
+  assert.equal(turn.workSteps?.[0].state, 'completed');
 });

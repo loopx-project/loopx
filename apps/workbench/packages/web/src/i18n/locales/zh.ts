@@ -1125,6 +1125,7 @@ export const zh = {
   'run.search': (n: number) => `搜索 ${n} 次`,
   'run.fetch': (n: number) => `抓取 ${n} 个网页`,
   'run.edit': (n: number) => `编辑 ${n} 个文件`,
+  'run.fileChanges': (n: number) => `修改文件 ${n} 次`,
   'run.create': (n: number) => `创建 ${n} 个文件`,
   'run.delete': (n: number) => `删除 ${n} 个文件`,
   'run.move': (n: number) => `移动 ${n} 个文件`,

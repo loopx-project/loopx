@@ -1,4 +1,4 @@
-import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, compactWorkSummary, recordManagerWorkStep, type ManagerWorkStep } from './manager-steps';
+import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, type ManagerWorkStep } from './manager-steps';
 import { loopxApiPath } from './host-url';
 
 /**
@@ -130,6 +130,7 @@ export interface ManagerTurn {
   /** Bounded live-only Core step details; stored history remains authoritative. */
   workSteps?: ManagerWorkStep[];
   earlierSteps?: boolean;
+  workWindow?: WorkStepWindow;
   /** The answer text accumulated from answer.delta events. */
   answer: string;
   error: string | null;
@@ -867,11 +868,12 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
       // answer. A status update or a chunk of tool output does not.
       if (!payload.step) return { ...turn, steps };
       const actions = new Map(turn.workSteps?.map(step => [step.id, step]));
-      const inserted = recordManagerWorkStep(actions, payload.step, turn.answer);
+      const workWindow = new WorkStepWindow(LIVE_WORK_LIMIT, turn.workWindow);
+      const inserted = recordManagerWorkStep(actions, payload.step, turn.answer, workWindow);
       return {
-        ...turn, steps, workSteps: [...actions.values()].slice(-LIVE_WORK_LIMIT),
+        ...turn, steps, workSteps: [...actions.values()], workWindow,
         answer: inserted ? '' : turn.answer,
-        ...(actions.size > LIVE_WORK_LIMIT ? { earlierSteps: true } : {}),
+        ...(workWindow.partial ? { earlierSteps: true } : {}),
       };
     }
     case 'answer.delta': {
@@ -883,13 +885,13 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
       const response = payload.response as { message?: unknown } | undefined;
       const answer = typeof response?.message === 'string' && response.message ? response.message : turn.answer;
       return event.kind === 'turn.completed'
-        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], answer }
+        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, answer }
         : { ...turn, answer };
     }
     case 'turn.interrupted':
-      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [] };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined };
     case 'turn.failed':
-      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], error: errorMessage(payload) ?? 'turn failed' };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, error: errorMessage(payload) ?? 'turn failed' };
     default:
       return turn;
   }
@@ -915,23 +917,20 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
   let partial = false;
   let summary: ManagerEvent['stepOutcomes'];
   let pending = '';
-  const stepLimit = 2048;
+  const workWindow = new WorkStepWindow(2048);
   await streamManagerEvents(token, path, {
     signal,
     onEvent(event) {
       if (signal.aborted) return;
       if (event.kind === 'turn.started') startedAt ??= event.createdAt;
       if (event.kind === 'answer.delta' && typeof event.payload.text === 'string') {
-        pending = (pending + event.payload.text).slice(0, WORK_NOTE_LIMIT + 1);
+        const remaining = WORK_NOTE_LIMIT + 1 - pending.length;
+        if (remaining > 0) pending += event.payload.text.slice(0, remaining);
       }
       if (event.kind === 'answer.final') pending = '';
-      if (event.kind === 'agent.phase' && recordManagerWorkStep(actions, event.payload.step, pending)) {
+      if (event.kind === 'agent.phase' && recordManagerWorkStep(actions, event.payload.step, pending, workWindow)) {
         if (pending.length > WORK_NOTE_LIMIT) partial = true;
         pending = '';
-        if (actions.size > stepLimit) {
-          actions.delete(actions.keys().next().value!);
-          partial = true;
-        }
       }
       if (TERMINAL_KINDS.has(event.kind)) {
         completed = true;
@@ -944,7 +943,7 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
   const steps = [...actions.values()];
   if (steps.length || !summary?.count) summary = undefined;
   return {
-    steps, partial, startedAt, endedAt, outcomes: Boolean(summary),
+    steps, partial: partial || workWindow.partial, startedAt, endedAt, outcomes: Boolean(summary),
     count: summary?.count ?? steps.length,
     failed: summary?.failed ?? steps.filter(step => step.state === 'failed').length,
   };

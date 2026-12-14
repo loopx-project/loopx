@@ -1125,6 +1125,7 @@ export const en: Messages = {
   'run.search': (n: number) => `searched ${n} ${n === 1 ? 'time' : 'times'}`,
   'run.fetch': (n: number) => `fetched ${n} ${n === 1 ? 'page' : 'pages'}`,
   'run.edit': (n: number) => `edited ${n} ${n === 1 ? 'file' : 'files'}`,
+  'run.fileChanges': (n: number) => `made ${n} file ${n === 1 ? 'change' : 'changes'}`,
   'run.create': (n: number) => `created ${n} ${n === 1 ? 'file' : 'files'}`,
   'run.delete': (n: number) => `deleted ${n} ${n === 1 ? 'file' : 'files'}`,
   'run.move': (n: number) => `moved ${n} ${n === 1 ? 'file' : 'files'}`,

@@ -29,11 +29,12 @@ function StewardWorkLabel({
   phaseLabel?: string;
 }) {
   const time = useWorkDuration(live, startedAt, endedAt);
+  if (phaseLabel) {
+    return <span className="work-label"><span role="status">{phaseLabel}</span>{time && ` · ${time}`}</span>;
+  }
   let label: string;
   if (stopping) {
     label = time ? `${t('loopx.stopping')} · ${time}` : t('loopx.stopping');
-  } else if (phaseLabel) {
-    label = time ? `${phaseLabel} · ${time}` : phaseLabel;
   } else if (live) {
     label = time ? `${t('loopx.workSteps.working')} · ${time}` : t('loopx.workSteps.working');
   } else if (hasUnconfirmed) {
@@ -98,7 +99,6 @@ export function StewardWorkSteps({
       <section className="row work steward-work-steps is-status-only" aria-label={t('loopx.workSteps.inspect')}>
         <div
           className="work-toggle steward-work-steps-bar"
-          role="status"
           data-steward-progress-bar="status-only"
           {...(turnState ? { 'data-turn-state': turnState } : {})}
         >
@@ -114,7 +114,7 @@ export function StewardWorkSteps({
             />
           ) : null}
           {!isDirectPhase ? (
-            <span className="work-active" title={headline}>
+            <span className="work-active" role="status" title={headline}>
               {startedAt ? `· ${headline}` : headline}
             </span>
           ) : null}
@@ -186,7 +186,7 @@ export const CoreWorkTimeline = memo(function CoreWorkTimeline({ steps, live }: 
     if (note) entries.push({ kind: 'note', key: 'note-' + id, text: note });
     const kind = step.kind === 'command'
       ? step.verb === 'read' || step.verb === 'search' ? step.verb : 'execute'
-      : step.kind === 'file_change' ? 'edit' : step.kind;
+      : step.kind;
     entries.push({ kind: 'step', step: { id, title, kind, status, diffs: [] } });
   }
   const rows = (items: typeof steps) => <StepList groups={groupStewardWorkSteps(items, live)} live={live} />;

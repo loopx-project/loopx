@@ -3122,8 +3122,7 @@ button.goal-distance-chip:hover {
 }
 
 @media (max-width: 640px) {
-  .steward-work-steps-bar,
-  .steward-work-steps-trigger {
+  .steward-work-steps .work-toggle {
     min-height: 34px;
   }
   .steward-work-steps .steward-work-step-row {

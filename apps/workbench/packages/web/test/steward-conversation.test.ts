@@ -1888,3 +1888,53 @@ test('StewardConversation deferred open preserves prompt in draft when auto-reco
     if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow); else Reflect.deleteProperty(globalThis, 'window');
   }
 });
+
+test('a live steward answer follows the tail without pulling a reader out of an older replay', async t => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  t.after(() => {
+    if (prior) Object.defineProperty(globalThis, 'location', prior);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+  const scroller = { scrollTop: 0, scrollHeight: 3200, clientHeight: 500 };
+  const anchor = { scrollIntoView() { scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight; } };
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const frame = (kind: string, payload = {}) => `event: ${kind}\ndata: ${JSON.stringify({ payload })}\n\n`;
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), location.origin).pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 'reader' });
+    if (path.endsWith('/sessions/reader')) return json({
+      session: { session_id: 'reader' }, active_turn: { turn_id: 'live', status: 'running' },
+      messages: [{ role: 'agent', turn_id: 'past', message_id: 'past-answer', text: 'Previous answer' }],
+    });
+    if (path.endsWith('/live/events')) return new Response(new ReadableStream({ start(c) { stream = c; } }));
+    if (path.endsWith('/past/events')) return new Response(frame('agent.phase', {
+      step: { id: 'earlier', kind: 'command', state: 'completed', title: 'Earlier work' },
+    }) + frame('turn.completed'));
+    throw new Error('Unexpected request');
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(createElement(StewardPage, { token: 'fixture', failure: null }), {
+      createNodeMock: element => element.props.className === 'steward-messages' ? scroller : anchor,
+    });
+    await tick();
+  });
+  t.after(async () => { await act(async () => ui.unmount()); stream?.close(); });
+  const add = (text: string) => act(async () => {
+    scroller.scrollHeight += 100;
+    stream.enqueue(new TextEncoder().encode(frame('answer.delta', { text })));
+    await tick();
+  });
+  assert.equal(scroller.scrollTop, 2700);
+  const toggle = () => ui.root.findByProps({ 'data-stored-turn-work': 'past' });
+  await act(async () => { toggle().props.onClick(); await tick(); });
+  scroller.scrollTop = 200;
+  await add('Fresh activity');
+  assert.equal(toggle().props['aria-expanded'], true);
+  assert.equal(scroller.scrollTop, 200);
+  scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
+  await add(' still following');
+  assert.equal(scroller.scrollTop, 2900);
+});

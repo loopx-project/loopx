@@ -346,6 +346,7 @@ export function StewardConversation({
   const olderAbortRef = useRef<AbortController | null>(null);
   const expandedOlderRef = useRef(false);
   const suppressNextBottomScrollRef = useRef(false);
+  const previousEnd = useRef<{ sessionId: string | null; top: number } | null>(null);
   const pendingScrollRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const [sessionOpening, setSessionOpening] = useState(false);
   const openingSession = useRef<AbortController | null>(null);
@@ -595,12 +596,20 @@ export function StewardConversation({
   }, [messages?.length]);
   useEffect(() => {
     measureComposerClearance();
+    const container = messagesRef.current;
+    if (!container) return;
+    // Compare with the end *before* this delta grew the answer. A reader of an
+    // older turn resumes following by scrolling back to the bottom.
+    const prior = previousEnd.current;
+    const top = Math.max(0, container.scrollHeight - container.clientHeight);
+    previousEnd.current = { sessionId, top };
     if (suppressNextBottomScrollRef.current) {
       suppressNextBottomScrollRef.current = false;
       return;
     }
+    if (prior?.sessionId === sessionId && container.scrollTop < Math.min(prior.top, top) - 4) return;
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
-  }, [messages?.length, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount]);
+  }, [sessionId, messages?.length, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount]);
   useEffect(() => {
     measureComposerClearance();
   }, [collapsed, notes.length, draft]);
@@ -944,6 +953,7 @@ export function StewardConversation({
     // Only a turn still sending or streaming holds the conversation. One that ended without its history
     // coming back (a dropped stream, a failed read) stays on screen but does not block the next message.
     if (!body || activeBusy || !id || failure) return;
+    previousEnd.current = null;
     const attempt = ++attemptRef.current;
     sendAbort.current?.abort();
     streamAbort.current?.abort();

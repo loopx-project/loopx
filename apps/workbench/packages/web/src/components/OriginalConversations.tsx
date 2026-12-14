@@ -719,7 +719,7 @@ function AgentConversations({
   }
 
   const liveBubble = view.kind === 'history' && liveTurn && !preparationIds.has(liveTurn.turnId) ? (
-    <div className="row assistant streaming original-live-turn" data-live-turn={liveTurn.turnId} role="status">
+    <div className="row assistant streaming original-live-turn" data-live-turn={liveTurn.turnId}>
       <StewardWorkSteps
         key={liveTurn.turnId}
         initiallyOpen

@@ -1123,6 +1123,7 @@ export const ja: Messages = {
   'run.search': (n: number) => `${n} 回検索`,
   'run.fetch': (n: number) => `${n} 件のページを取得`,
   'run.edit': (n: number) => `${n} 個のファイルを編集`,
+  'run.fileChanges': (n: number) => `ファイルを ${n} 回変更`,
   'run.create': (n: number) => `${n} 個のファイルを作成`,
   'run.delete': (n: number) => `${n} 個のファイルを削除`,
   'run.move': (n: number) => `${n} 個のファイルを移動`,
