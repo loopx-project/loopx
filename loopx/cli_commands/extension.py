@@ -21,7 +21,7 @@ from ..extensions.runtime import (
     run_standalone_extension,
 )
 from ..extensions.scaffold import scaffold_extension
-from ..paths import effective_runtime_root
+from ..paths import effective_runtime_root, resolve_runtime_root
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -62,15 +62,26 @@ def _render(payload: dict[str, object]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _require_non_empty_path(value: str, flag: str) -> Path:
+    if not str(value).strip():
+        raise ValueError(f"{flag} must be a non-empty path")
+    return Path(str(value)).expanduser()
+
+
 def _state_file(
     args: argparse.Namespace, runtime_root_arg: str | None, *, registry_path: Path,
 ) -> Path:
     override = getattr(args, "extension_state_file", None)
-    if override:
-        return Path(override).expanduser()
-    if runtime_root_arg is None:
-        runtime_root_arg = str(effective_runtime_root(registry_path, None))
-    return default_extension_state_file(runtime_root_arg)
+    if override is not None:
+        return _require_non_empty_path(override, "--state-file")
+    if runtime_root_arg is not None:
+        if not str(runtime_root_arg).strip():
+            raise ValueError("--runtime-root must be a non-empty path")
+        resolved_root = resolve_runtime_root(
+            {}, runtime_root_arg, registry_path=registry_path
+        )
+        return default_extension_state_file(resolved_root)
+    return default_extension_state_file(effective_runtime_root(registry_path, None))
 
 
 def _add_common(
@@ -213,80 +224,86 @@ def handle_extension_command(
 ) -> int | None:
     if args.command != "extension":
         return None
-    state_file = _state_file(args, runtime_root_arg, registry_path=registry_path)
     try:
         if args.extension_command == "init":
+            if args.destination is not None and not str(args.destination).strip():
+                raise ValueError("--destination must be a non-empty path")
             payload = scaffold_extension(
                 args.extension_id,
                 destination=args.destination,
                 version=args.version,
                 execute=args.execute,
             )
-        elif args.extension_command == "list":
-            payload = extension_status(state_file=state_file)
-        elif args.extension_command in {"install", "upgrade"}:
-            manifest_path = (
-                bundled_extension_manifest(args.bundled)
-                if args.bundled
-                else Path(args.manifest).expanduser()
-            )
-            payload = install_extension(
-                manifest_path,
-                state_file=state_file,
-                operation=args.extension_command,
-                execute=args.execute,
-            )
-        elif args.extension_command == "enable":
-            payload = enable_extension(
-                args.extension_id,
-                state_file=state_file,
-                execute=args.execute,
-            )
-        elif args.extension_command == "disable":
-            payload = disable_extension(
-                args.extension_id,
-                state_file=state_file,
-                execute=args.execute,
-            )
-        elif args.extension_command == "rollback":
-            payload = rollback_extension(
-                args.extension_id,
-                state_file=state_file,
-                execute=args.execute,
-            )
-        elif args.extension_command == "run":
-            payload = run_standalone_extension(
-                args.extension_id,
-                state_file=state_file,
-                request=_load_json_object(args.input_json),
-                execute=args.execute,
-            )
-        elif args.extension_command == "publish-projection":
-            payload = publish_extension_projection(
-                args.extension_id,
-                args.surface_id,
-                state_file=state_file,
-                request=_load_json_object(args.input_json),
-                execute=args.execute,
-            )
         else:
-            if bool(args.extension_id) == bool(args.all_enabled):
-                raise ValueError(
-                    "extension doctor requires exactly one extension_id or "
-                    "--all-enabled"
+            state_file = _state_file(args, runtime_root_arg, registry_path=registry_path)
+            if args.extension_command == "list":
+                payload = extension_status(state_file=state_file)
+            elif args.extension_command in {"install", "upgrade"}:
+                manifest_path = (
+                    bundled_extension_manifest(args.bundled)
+                    if args.bundled
+                    else _require_non_empty_path(args.manifest, "--manifest")
                 )
-            if args.all_enabled:
-                payload = doctor_enabled_extensions(
+                payload = install_extension(
+                    manifest_path,
                     state_file=state_file,
+                    operation=args.extension_command,
                     execute=args.execute,
                 )
-            else:
-                payload = doctor_installed_extension(
+            elif args.extension_command == "enable":
+                payload = enable_extension(
                     args.extension_id,
                     state_file=state_file,
                     execute=args.execute,
                 )
-    except ValueError as exc:
+            elif args.extension_command == "disable":
+                payload = disable_extension(
+                    args.extension_id,
+                    state_file=state_file,
+                    execute=args.execute,
+                )
+            elif args.extension_command == "rollback":
+                payload = rollback_extension(
+                    args.extension_id,
+                    state_file=state_file,
+                    execute=args.execute,
+                )
+            elif args.extension_command == "run":
+                payload = run_standalone_extension(
+                    args.extension_id,
+                    state_file=state_file,
+                    request=_load_json_object(args.input_json),
+                    execute=args.execute,
+                )
+            elif args.extension_command == "publish-projection":
+                payload = publish_extension_projection(
+                    args.extension_id,
+                    args.surface_id,
+                    state_file=state_file,
+                    request=_load_json_object(args.input_json),
+                    execute=args.execute,
+                )
+            else:
+                has_extension_id = args.extension_id is not None
+                if has_extension_id == bool(args.all_enabled):
+                    raise ValueError(
+                        "extension doctor requires exactly one extension_id or "
+                        "--all-enabled"
+                    )
+                if args.all_enabled:
+                    payload = doctor_enabled_extensions(
+                        state_file=state_file,
+                        execute=args.execute,
+                    )
+                else:
+                    if not str(args.extension_id).strip():
+                        raise ValueError("extension_id must be non-empty")
+                    payload = doctor_installed_extension(
+                        args.extension_id,
+                        state_file=state_file,
+                        execute=args.execute,
+                    )
+    except (ValueError, OSError) as exc:
         payload = {
             "ok": False,
             "schema_version": "loopx_extension_error_v0",
