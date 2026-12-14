@@ -411,6 +411,68 @@ fn stop_isolated_workbench(runtime: &SelectedRuntime, state_dir: &Path) {
     let _ = timed_output_with_timeout(command, Duration::from_secs(10));
 }
 
+fn generate_isolated_workbench_token() -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 32];
+        if let Ok(mut urandom) = fs::File::open("/dev/urandom") {
+            if std::io::Read::read_exact(&mut urandom, &mut buf).is_ok() {
+                hasher.update(buf);
+            }
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(48);
+    for byte in &digest[..24] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn ensure_isolated_workbench_env(state_dir: &Path, chat_port: u16) -> Result<(), ServiceError> {
+    let env_path = state_dir.join(".env");
+    if env_path.exists() {
+        return Ok(());
+    }
+    let token = generate_isolated_workbench_token();
+    let content = format!(
+        "LOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_LOOPX_CORE_URL=http://127.0.0.1:{chat_port}\n"
+    );
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&env_path) {
+        Ok(mut file) => {
+            use std::io::Write;
+            file.write_all(content.as_bytes()).map_err(|error| {
+                ServiceError(format!(
+                    "could not write isolated Workbench env file {}: {error}",
+                    env_path.display()
+                ))
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(ServiceError(format!(
+            "could not create isolated Workbench env file {}: {error}",
+            env_path.display()
+        ))),
+    }
+}
+
 fn start_workbench(
     runtime: &SelectedRuntime,
     endpoints: &ServiceEndpoints,
@@ -441,13 +503,12 @@ fn start_workbench(
                 ))
             })?,
         };
+        ensure_isolated_workbench_env(state_dir.path(), endpoints.port(ServiceKind::Chat))?;
         command
             .arg("--state-dir")
             .arg(state_dir.path())
             .arg("--port")
-            .arg(endpoints.workbench_port().to_string())
-            .arg("--core-port")
-            .arg(endpoints.port(ServiceKind::Chat).to_string());
+            .arg(endpoints.workbench_port().to_string());
         Some(state_dir)
     } else {
         None
@@ -2551,10 +2612,34 @@ import http.server, json, os, pathlib, sys
 
 args = sys.argv[1:]
 if "workbench" in args and "start" in args:
+    if "--core-port" in args and "--with-core" not in args:
+        print(json.dumps({{"ok": False, "error": "--core-port requires --with-core."}}))
+        raise SystemExit(1)
+    if "--with-core" in args:
+        print(json.dumps({{"ok": False, "error": "Desktop must remain the single Chat/Core owner"}}))
+        raise SystemExit(1)
+    state_dir = pathlib.Path(args[args.index("--state-dir") + 1])
+    env_file = state_dir / ".env"
+    if not env_file.is_file():
+        print(json.dumps({{"ok": False, "error": "missing isolated .env"}}))
+        raise SystemExit(1)
+    env_values = {{}}
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        if "=" in line and not line.strip().startswith(chr(35)):
+            k, v = line.split("=", 1)
+            env_values[k.strip()] = v.strip()
+    expected_core_url = f"http://127.0.0.1:{chat_port}"
+    if env_values.get("LOOPX_WORKBENCH_LOOPX_CORE_URL") != expected_core_url:
+        print(json.dumps({{"ok": False, "error": f"unexpected core url: {{env_values}}"}}))
+        raise SystemExit(1)
+    if len(env_values.get("LOOPX_WORKBENCH_TOKEN", "")) < 16:
+        print(json.dumps({{"ok": False, "error": "missing or short LOOPX_WORKBENCH_TOKEN"}}))
+        raise SystemExit(1)
     print(json.dumps({{
         "ok": True,
-        "access_url": "http://127.0.0.1:{workbench_port}/#token=test",
+        "access_url": "http://127.0.0.1:{workbench_port}/#token=" + env_values["LOOPX_WORKBENCH_TOKEN"],
         "data_dir": {effective_data:?},
+        "core": {{"url": expected_core_url, "reachable": False, "managed": False}},
     }}))
     raise SystemExit(0)
 if "workbench" in args and "stop" in args:

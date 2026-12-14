@@ -1056,3 +1056,121 @@ def test_workbench_prepare_launch_data_dir_matches_core_project_discovery(
         for item in ChatProjectContexts([fixed_project], scan_roots_file=state / "data/workdirs.json").available()
     }
     assert str(added_project.resolve()) not in wrong_default
+
+
+def test_isolated_desktop_workbench_env_uses_external_core_without_core_port_flag(workbench_tmp_path: Path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from loopx.capabilities.native_chat.project_context import ChatProjectContexts
+    from loopx.control_plane.runtime.node_probe import node_typescript_flags, probe_node
+
+    probe = probe_node()
+    if not probe.ready or not probe.executable:
+        pytest.skip("Node.js runtime unavailable for workbench CLI test")
+
+    # 1. Real CLI rejects --core-port without --with-core (the broken Desktop isolated invocation).
+    rejected_state = workbench_tmp_path / "rejected-state"
+    rejected_state.mkdir()
+    code, rejected = cli(
+        rejected_state,
+        "start",
+        "--port",
+        str(free_port()),
+        "--core-port",
+        str(free_port()),
+    )
+    assert code == 1
+    assert "--core-port requires --with-core" in rejected.get("error", "")
+
+    # 2. Isolated .env (LOOPX_WORKBENCH_TOKEN + LOOPX_WORKBENCH_LOOPX_CORE_URL) passes Desktop's
+    #    external Core URL without --with-core or --core-port, keeping a single Chat/Core owner.
+    class FakeDesktopCore(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeDesktopCore)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    chat_port = server.server_port
+    expected_core_url = f"http://127.0.0.1:{chat_port}"
+
+    try:
+        state = workbench_tmp_path / "iso-state"
+        state.mkdir()
+        (state / ".env").write_text(
+            f"LOOPX_WORKBENCH_TOKEN={'a' * 48}\nLOOPX_WORKBENCH_LOOPX_CORE_URL={expected_core_url}\n",
+            encoding="utf-8",
+        )
+        # If the real Workbench build is present, exercise the real `loopx workbench start` CLI end-to-end;
+        # otherwise exercise prepareLaunch directly against a minimal fixture app.
+        if (APP / "packages/daemon/dist/index.js").is_file():
+            wb_port = free_port()
+            code, started = cli(state, "start", "--port", str(wb_port))
+            try:
+                assert code == 0, started
+                assert started["core"] == {"url": expected_core_url, "reachable": True, "managed": False}
+                assert not (state / "core.json").exists()
+                effective_data_dir = Path(started["data_dir"]).resolve()
+            finally:
+                cli(state, "stop", "--force")
+        else:
+            app = workbench_tmp_path / "iso-app"
+            daemon_dist = app / "packages/daemon/dist"
+            daemon_dist.mkdir(parents=True)
+            (app / "packages/web/dist").mkdir(parents=True)
+            (app / "packages/web/dist/index.html").write_text("<html></html>", encoding="utf-8")
+            (app / "node_modules").mkdir()
+            (app / "packages/daemon/package.json").write_text('{"type":"module"}', encoding="utf-8")
+            (daemon_dist / "index.js").write_text("export {};\n", encoding="utf-8")
+            (daemon_dist / "workbench-lifecycle.js").write_text(
+                "export function configuredOarSessionOwner() { return 'core'; }\n", encoding="utf-8"
+            )
+            (daemon_dist / "config.js").write_text("export function adoptLegacyEnv() {}\n", encoding="utf-8")
+            runner = (
+                f"import {{ prepareLaunch }} from {json.dumps((ROOT / 'loopx/control_plane/runtime/workbench.ts').as_uri())};"
+                f"const launch = await prepareLaunch({json.dumps(str(state))}, {{"
+                f"  action: 'start', stateDir: {json.dumps(str(state))}, appDir: {json.dumps(str(app))},"
+                f"  port: {free_port()}, sourceRoot: {json.dumps(str(ROOT))}"
+                "}, true);"
+                "console.log(JSON.stringify({ data_dir: launch.env.LOOPX_WORKBENCH_DATA_DIR, core_url: launch.env.LOOPX_WORKBENCH_LOOPX_CORE_URL }));"
+            )
+            completed = subprocess.run(
+                [
+                    probe.executable,
+                    "--no-warnings",
+                    "--experimental-strip-types",
+                    *node_typescript_flags(),
+                    "--input-type=module",
+                    "-e",
+                    runner,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=20,
+                check=False,
+            )
+            assert completed.returncode == 0, completed.stderr
+            parsed = json.loads(completed.stdout)
+            assert parsed["core_url"] == expected_core_url
+            effective_data_dir = Path(parsed["data_dir"]).resolve()
+
+        fixed_project = workbench_tmp_path / "iso-fixed"
+        fixed_project.mkdir()
+        added_project = workbench_tmp_path / "iso-added"
+        added_project.mkdir()
+        effective_data_dir.mkdir(parents=True, exist_ok=True)
+        workdirs_file = effective_data_dir / "workdirs.json"
+        workdirs_file.write_text(json.dumps([str(added_project)]), encoding="utf-8")
+        discovered = {
+            item["workspace_path"]
+            for item in ChatProjectContexts([fixed_project], scan_roots_file=workdirs_file).available()
+        }
+        assert str(added_project.resolve()) in discovered
+    finally:
+        server.shutdown()
+        server.server_close()
