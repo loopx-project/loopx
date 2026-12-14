@@ -158,13 +158,20 @@ def _normalize_ingest_record(record: Any, goal_id: str) -> _AcceptedIngestRecord
     raise _IngestRecordRejected(EnvelopeRejection.SCHEMA_MISMATCH)
 
 
+def _expand_path(value: str | Path, flag: str) -> Path:
+    try:
+        return Path(value).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
+
+
 def _ingest(path: Path, goal_id: str, source: str) -> dict[str, Any]:
     if not source.strip():
         raise ValueError("--input must be a non-empty path or '-'")
     if source == "-":
         lines = sys.stdin.read().splitlines()
     else:
-        lines = Path(source).expanduser().read_text(encoding="utf-8").splitlines()
+        lines = _expand_path(source, "--input").read_text(encoding="utf-8").splitlines()
     parsed, malformed = parse_ndjson_lines(lines)
     accepted_records: list[dict[str, Any]] = []
     accepted_by_kind = {"envelope": 0, "stats": 0}
@@ -235,12 +242,24 @@ def _resolve_diagnostics_runtime_root(
     if runtime_root_arg is not None:
         if not str(runtime_root_arg).strip():
             raise ValueError("--runtime-root must be a non-empty path")
-        return resolve_runtime_root({}, runtime_root_arg, registry_path=registry_path)
-    return resolve_runtime_root(
-        load_registry(registry_path),
-        None,
-        registry_path=registry_path,
-    )
+        try:
+            return resolve_runtime_root(
+                {}, runtime_root_arg, registry_path=registry_path
+            )
+        except RuntimeError as exc:
+            raise ValueError(
+                f"--runtime-root could not expand home directory: {exc}"
+            ) from exc
+    try:
+        return resolve_runtime_root(
+            load_registry(registry_path),
+            None,
+            registry_path=registry_path,
+        )
+    except RuntimeError as exc:
+        raise ValueError(
+            f"common_runtime_root could not expand home directory: {exc}"
+        ) from exc
 
 
 def handle_reliability_diagnostics_command(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -15,10 +16,16 @@ from loopx.capabilities.reliability_diagnostics import (
 )
 
 
-def _run_cli(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+def _run_cli(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-m", "loopx.cli", "--format", "json", *args],
         cwd=str(cwd),
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -183,3 +190,60 @@ def test_reliability_diagnostics_rejects_blank_runtime_root_and_input_fail_close
     prefix = [] if "--runtime-root" in cli_args else ["--runtime-root", str(runtime_root)]
     completed = _run_cli([*prefix, *cli_args], cwd=tmp_path)
     _assert_cli_error(completed, expected_substring=expected_substring)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ~user home lookup raises RuntimeError")
+def test_reliability_diagnostics_handles_home_expansion_and_missing_user_fail_closed(
+    tmp_path: Path,
+) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"goals": []}), encoding="utf-8")
+    registry_bytes_before = registry.read_bytes()
+    env = {**os.environ, "HOME": str(fake_home)}
+
+    status_ok = _run_cli(
+        [
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            "~/runtime",
+            "reliability-diagnostics",
+            "status",
+            "--goal-id",
+            FIXTURE_GOAL_ID,
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert status_ok.returncode == 0, status_ok.stderr
+    assert json.loads(status_ok.stdout)["ok"] is True
+
+    bad_cases = [
+        (["--registry", str(registry), "--runtime-root", "~loopx-missing-account/rt", "reliability-diagnostics", "status", "--goal-id", FIXTURE_GOAL_ID], "--runtime-root"),
+        (["--registry", str(registry), "--runtime-root", "~/runtime", "reliability-diagnostics", "ingest", "--goal-id", FIXTURE_GOAL_ID, "--input", "~loopx-missing-account/in.ndjson"], "--input"),
+    ]
+    for cli_args, expected in bad_cases:
+        completed = _run_cli(cli_args, cwd=tmp_path, env=env)
+        _assert_cli_error(completed, expected_substring=expected)
+    assert registry.read_bytes() == registry_bytes_before
+
+    bad_registry = tmp_path / "bad_common_root_registry.json"
+    bad_registry.write_text(
+        json.dumps({"common_runtime_root": "~loopx-missing-account/rt", "goals": []}),
+        encoding="utf-8",
+    )
+    bad_common = _run_cli(
+        [
+            "--registry",
+            str(bad_registry),
+            "reliability-diagnostics",
+            "receipt",
+            "--goal-id",
+            FIXTURE_GOAL_ID,
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    _assert_cli_error(bad_common, expected_substring="common_runtime_root")
