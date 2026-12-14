@@ -3062,12 +3062,16 @@ def test_run_once_recovers_saved_host_result_from_validation_without_host_retry(
     }
 
 
+@pytest.mark.parametrize("overflow", [False, True])
 def test_run_once_resumes_after_writeback_without_duplicate_effects(
-    tmp_path: Path,
+    tmp_path: Path, overflow: bool,
 ) -> None:
     plan = _plan()
     result_path = tmp_path / "result.json"
-    result_path.write_text(json.dumps(_host_result(plan)), encoding="utf-8")
+    result = _host_result(plan)
+    if overflow:
+        result["summary"] = "文" * 444
+    result_path.write_text(json.dumps(result), encoding="utf-8")
     count_path = tmp_path / "host-count"
     calls = {"writeback": 0, "spend": 0, "scheduler": 0}
     writeback, healthy_spend, scheduler = _callbacks(calls)
@@ -3970,3 +3974,33 @@ def test_post_dispatch_runtime_rejection_leaves_journal_unsettled(
     journal = _journal(runtime_root)
     assert journal["status"] == "in_progress"
     assert "host_failure" not in journal
+
+
+def test_optional_summary_overflow_preserves_validated_fields_and_checks_the_tail() -> None:
+    plan = _plan()
+    candidate = _host_result(plan)
+    original = validate_loopx_turn_host_result(plan, candidate)
+    assert original["ok"]
+    boundary = "文" * 400
+    for text in (boundary, boundary + "文", "文" * 444):
+        supplied = {**candidate, "summary": text}
+        checked = validate_loopx_turn_host_result(plan, supplied)
+        assert checked["ok"], checked["errors"]
+        expected = dict(original["result"])
+        if text == boundary:
+            expected["summary"] = text
+        else:
+            expected.pop("summary", None)
+        assert checked["result"] == expected
+        assert supplied["summary"] == text
+
+    over = boundary + "!"
+    for change in (
+        {"summary": over + " token=" + "x" * 24},
+        {"summary": 444},
+        {"classification": "x" * 121},
+        {"delivery_outcome": "outcome_gap"},
+    ):
+        checked = validate_loopx_turn_host_result(plan, {**candidate, "summary": over, **change})
+        assert not checked["ok"], change
+    assert not validate_loopx_turn_host_result(plan, {**candidate, "summary": over}, from_journal=True)["ok"]

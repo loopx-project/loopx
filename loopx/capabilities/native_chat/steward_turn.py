@@ -8,7 +8,7 @@ read-only native control client. Chat retains its own execution fence.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 from ...control_plane.goals.activation import goal_is_stopped
 from ...file_lock import exclusive_file_lock
+from .turn_release import guard_submission, session_owner
 from .report_failure_proof import (
     build_report_quota_request,
     build_report_timeout_request,
@@ -804,6 +805,7 @@ class StewardTurnHost:
             "selection_recovery": selection_recovery,
         }
 
+    @guard_submission
     def submit(
         self,
         binding_id: str,
@@ -861,7 +863,8 @@ class StewardTurnHost:
             )
         if self.bindings is None:
             raise ValueError("the original steward binding is unavailable")
-        with controller.lock, exclusive_file_lock(self.bindings.path, operation="admit_native_steward_turn"):
+        with ExitStack() as admission, controller.lock, exclusive_file_lock(
+                self.bindings.path, operation="admit_native_steward_turn"):
             current = self._prepare_submission(
                 self._submission_binding(binding_id),
                 turn_instance_id=turn_instance_id,
@@ -889,6 +892,7 @@ class StewardTurnHost:
                     monitor_deadline=monitor_deadline,
                     monitor_lease_version=retained["version"] if retained else 0,
                 )
+            admission.enter_context(session_owner(controller, str((carrier or session)["session_id"])))
             admitted = self._admit(
                 request,
                 observed=observed,

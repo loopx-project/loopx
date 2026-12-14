@@ -261,6 +261,13 @@ pub fn run() {
                                 // Drop only processes owned by this App.
                                 *current = None;
                                 handoff.lock().expect("workspace handoff lock").reconnect();
+                            } else if let Some(pending) = current.as_ref().filter(|s| s.chat_deferred()) {
+                                let runtime = pending.runtime().clone();
+                                drop(current);
+                                WorkspaceHandoff::reconcile(&handoff, &handle);
+                                maintenance::retry_deferred_chat(&handle, &endpoints, &runtime, &lifecycle);
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                                continue;
                             } else {
                                 maintenance::recover_services(
                                     &handle,
