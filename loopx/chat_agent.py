@@ -519,6 +519,7 @@ class CodexChatAgentSession:
     )
     _native_task_policy_used: bool = field(default=False, repr=False)
     _managed_goal_read_default: bool = field(default=False, repr=False)
+    bulk_context_reader: bool = field(default=False, repr=False)
     _oar_client: Any = field(default=None, repr=False)
     _oar_session_key: str | None = field(default=None, repr=False)
     _oar_runtime_id: str | None = field(default=None, repr=False)
@@ -637,9 +638,8 @@ class CodexChatAgentSession:
             # under the user's home must not require opening that directory.
             resolved = str(Path(resolved).resolve())
         if managed_context_reader:
-            from .control_plane.turn_driver.native_context_profile import native_context_stdio_config
-
-            host_config = native_context_stdio_config(host_config)
+            from .control_plane.turn_driver import native_context_profile
+            host_config = native_context_profile.native_context_stdio_config(host_config)
         owner_git_write = (project_context is not None and not permissions_profile
             and selected_sandbox == "workspace-write"
             and (root / ".git").is_dir() and not (root / ".git").is_symlink())
@@ -837,18 +837,12 @@ class CodexChatAgentSession:
             inherit_model = subscription is not None or (
                 project_context is not None and bool(resume_thread_id) and (model is None or reasoning_effort is None)
             )
-            # A resumed native thread can retain yesterday's API provider after
-            # the account owner has switched back to a subscription (or vice
-            # versa). Follow Codex's effective route without selecting accounts,
-            # copying auth, restarting clients or replacing the original thread.
+            # Resume on the current provider without copying auth or replacing the thread.
             follow_native_provider = bool(existing_thread_id and not execution_mode
                 and (not permissions_profile or metadata_review_context is not None) and not provider_override)
             read_native_config = inherit_model or bool(permissions_profile) or owner_git_write or follow_native_provider or api_transport is not None or retain_transport
             if read_native_config:
-                # Resume otherwise inherits the old thread's model/effort, even
-                # when the owner's effective workspace configuration has changed.
-                # Let Codex resolve trusted layers; never copy sandbox or approval
-                # settings from project files over the existing Core grant.
+                # Inherit current model and reader limits. Preserve Core sandbox and approval policy.
                 config_result = session._request(
                     "config/read", {"cwd": str(root), "includeLayers": bool(api_transport or retain_transport)},
                     request_id=3,
@@ -895,6 +889,8 @@ class CodexChatAgentSession:
                                 "Native host ChatGPT transport conflicts with project configuration."
                             ) from None
                         provider_override = host_config["model_provider"]
+                if managed_context_reader and host_config is not None:
+                    session.bulk_context_reader = native_context_profile.managed_reader_profile(effective, host_config)
                 selected = {**effective, **(host_config or {})}
                 if follow_native_provider:
                     provider = selected.get("model_provider")
