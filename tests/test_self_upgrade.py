@@ -1719,12 +1719,30 @@ def _start_unix_workbench_listener(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix domain sockets test")
-def test_finish_upgrade_does_not_stop_replacement_pinned_instance_on_rebind(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize(
+    "scenario,expected_ok,expected_restart,expected_status",
+    [
+        ("pinned_independent", True, "skipped_different_app_dir", "updated"),
+        ("current_upgraded_release", True, "not_needed", "bundled"),
+        ("unpinned_old_bundled_release", False, "instance_changed", "refresh_required"),
+    ],
+)
+def test_finish_upgrade_does_not_stop_replacement_pinned_instance_on_rebind(
+    tmp_path: Path,
+    monkeypatch,
+    scenario: str,
+    expected_ok: bool,
+    expected_restart: str,
+    expected_status: str,
+):
     import tempfile
     from loopx.cli_commands import support_control_upgrade as upgrade_mod
+    from loopx.cli_commands.support_control_upgrade import render_upgrade_markdown
 
     repo_root = Path(__file__).resolve().parents[1]
     releases_dir = tmp_path / "releases"
+    old_release_a = releases_dir / "20261213T171903Z"
+    old_release_b = releases_dir / "20261213T180000Z"
     new_release = releases_dir / "20261214T042211Z"
     (new_release / "scripts").mkdir(parents=True)
     wrapper = new_release / "scripts/loopx"
@@ -1733,16 +1751,43 @@ def test_finish_upgrade_does_not_stop_replacement_pinned_instance_on_rebind(tmp_
         encoding="utf-8",
     )
     wrapper.chmod(0o755)
-    wb_dir = tmp_path / "wb-home/apps/workbench"
-    dev_b_dir = tmp_path / "dev-b/apps/workbench"
-    _make_built_workbench(wb_dir)
-    _make_built_workbench(dev_b_dir)
+    bundled_scenario = scenario in {"current_upgraded_release", "unpinned_old_bundled_release"}
+    if bundled_scenario:
+        initial_dir = old_release_a / "apps/workbench"
+        upgraded_dir = new_release / "apps/workbench"
+        replacement_dir = (
+            upgraded_dir if scenario == "current_upgraded_release" else old_release_b / "apps/workbench"
+        )
+        replacement_source_root = new_release if scenario == "current_upgraded_release" else old_release_b
+        replacement_pinned = False
+        sync_result = {
+            "ok": True,
+            "status": "bundled",
+            "revision": "a" * 40,
+            "workbench_dir": str(upgraded_dir),
+            "changes_applied": False,
+        }
+    else:
+        initial_dir = tmp_path / "wb-home/apps/workbench"
+        upgraded_dir = initial_dir
+        replacement_dir = tmp_path / "dev-b/apps/workbench"
+        replacement_source_root = replacement_dir
+        replacement_pinned = True
+        sync_result = {
+            "ok": True,
+            "status": "updated",
+            "revision": "a" * 40,
+            "workbench_dir": str(upgraded_dir),
+            "changes_applied": True,
+        }
+    for wb in (initial_dir, upgraded_dir, replacement_dir):
+        _make_built_workbench(wb)
 
     with tempfile.TemporaryDirectory(prefix="wb-rebind-", dir="/tmp") as raw_state:
         state_dir = Path(raw_state)
         socket_path = state_dir / "lifecycle.sock"
         (state_dir / "launch.json").write_text(
-            json.dumps({"appDir": str(wb_dir), "appDirPinned": False, "sourceRoot": str(releases_dir / "20261213T171903Z")}),
+            json.dumps({"appDir": str(initial_dir), "appDirPinned": False, "sourceRoot": str(old_release_a)}),
             encoding="utf-8",
         )
         stop_a, stops_a = _start_unix_workbench_listener(
@@ -1755,19 +1800,22 @@ def test_finish_upgrade_does_not_stop_replacement_pinned_instance_on_rebind(tmp_
                 "pid": os.getpid(),
                 "parent_pid": 0,
                 "url": "http://127.0.0.1:8796",
-                "app_dir": str(wb_dir),
+                "app_dir": str(initial_dir),
                 "state_dir": str(state_dir),
                 "running_threads": 0,
             },
         )
         stop_b_holder: list = []
-        stops_b: list[dict] = []
 
         def on_progress(stage: str) -> None:
             if "Restarting idle LoopX Workbench daemon" in stage:
                 stop_a()
                 (state_dir / "launch.json").write_text(
-                    json.dumps({"appDir": str(dev_b_dir), "appDirPinned": True, "sourceRoot": str(dev_b_dir)}),
+                    json.dumps({
+                        "appDir": str(replacement_dir),
+                        "appDirPinned": replacement_pinned,
+                        "sourceRoot": str(replacement_source_root),
+                    }),
                     encoding="utf-8",
                 )
                 stop_b, b_reqs = _start_unix_workbench_listener(
@@ -1780,13 +1828,12 @@ def test_finish_upgrade_does_not_stop_replacement_pinned_instance_on_rebind(tmp_
                         "pid": os.getpid(),
                         "parent_pid": 0,
                         "url": "http://127.0.0.1:8796",
-                        "app_dir": str(dev_b_dir),
+                        "app_dir": str(replacement_dir),
                         "state_dir": str(state_dir),
                         "running_threads": 0,
                     },
                 )
                 stop_b_holder.append(stop_b)
-                stops_b.extend(b_reqs)
                 stop_b_holder.append(b_reqs)
 
         monkeypatch.setenv("LOOPX_RELEASES_DIR", str(releases_dir))
@@ -1794,13 +1841,7 @@ def test_finish_upgrade_does_not_stop_replacement_pinned_instance_on_rebind(tmp_
         monkeypatch.setattr(
             upgrade_mod,
             "_sync_workbench_for_upgrade",
-            lambda *_args, **_kwargs: {
-                "ok": True,
-                "status": "updated",
-                "revision": "a" * 40,
-                "workbench_dir": str(wb_dir),
-                "changes_applied": True,
-            },
+            lambda *_args, **_kwargs: dict(sync_result),
         )
         monkeypatch.setattr(
             upgrade_mod,
@@ -1826,9 +1867,20 @@ def test_finish_upgrade_does_not_stop_replacement_pinned_instance_on_rebind(tmp_
             assert stops_a == []
             assert stop_b_holder, "progress hook did not swap to instance B"
             assert stop_b_holder[1] == [], f"instance B must never receive /stop: {stop_b_holder[1]}"
-            assert result["ok"] is True
-            assert result["upgrade_complete"] is True
-            assert result["workbench_upgrade"]["daemon_restart"] == "skipped_different_app_dir"
+            assert result["ok"] is expected_ok
+            assert result["upgrade_complete"] is expected_ok
+            assert result["workbench_upgrade"]["ok"] is expected_ok
+            assert result["workbench_upgrade"]["status"] == expected_status
+            assert result["workbench_upgrade"]["daemon_restart"] == expected_restart
+            rendered = render_upgrade_markdown(result)
+            if expected_ok:
+                assert rendered.startswith("LoopX upgrade completed.")
+            else:
+                assert result["workbench_upgrade"]["restart_required"] is True
+                assert "loopx workbench stop && loopx workbench start" in result["recommended_action"]
+                assert rendered.startswith("LoopX upgrade incomplete.")
+                assert "refresh_required" in rendered
+                assert "loopx workbench stop && loopx workbench start" in rendered
         finally:
             stop_a()
             if stop_b_holder:

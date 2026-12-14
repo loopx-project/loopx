@@ -848,6 +848,46 @@ def _workbench_stop_timed_out_result(
     return result
 
 
+def _reconcile_replacement_workbench(
+    workbench: dict[str, Any],
+    *,
+    recheck: dict[str, Any],
+    upgraded_app_dir: Path,
+    release_root_resolved: Path,
+    core_still_running: bool = False,
+    failure_status: str = "refresh_required",
+    failure_reason: str,
+    restart_error: str | None = None,
+) -> dict[str, Any]:
+    """Classify a different running Workbench instance observed after rebind without stopping it."""
+    replacement_skip, _ = _workbench_restart_eligibility(
+        recheck,
+        workbench,
+        upgraded_app_dir=upgraded_app_dir,
+        release_root_resolved=release_root_resolved,
+    )
+    if replacement_skip in {"skipped_different_app_dir", "not_needed"} and not core_still_running:
+        return {**workbench, "daemon_restart": replacement_skip}
+    if failure_status == "stop_timed_out":
+        return _workbench_stop_timed_out_result(
+            workbench,
+            reason=failure_reason,
+            daemon_restart="instance_changed",
+            restart_error=restart_error,
+        )
+    result: dict[str, Any] = {
+        **workbench,
+        "ok": False,
+        "status": "refresh_required",
+        "daemon_restart": "instance_changed",
+        "restart_required": True,
+        "reason": failure_reason,
+    }
+    if restart_error:
+        result["restart_error"] = restart_error
+    return result
+
+
 def _reconcile_workbench_stop_timeout(
     workbench: dict[str, Any],
     *,
@@ -883,18 +923,14 @@ def _reconcile_workbench_stop_timeout(
         and recheck_instance
         and recheck_instance != instance_id
     ):
-        replacement_skip, _ = _workbench_restart_eligibility(
-            recheck,
+        return _reconcile_replacement_workbench(
             workbench,
+            recheck=recheck,
             upgraded_app_dir=upgraded_app_dir,
             release_root_resolved=release_root_resolved,
-        )
-        if replacement_skip is not None and not core_still_running:
-            return {**workbench, "daemon_restart": replacement_skip}
-        return _workbench_stop_timed_out_result(
-            workbench,
-            reason="Workbench stop timed out and a different Workbench instance is now running",
-            daemon_restart="instance_changed",
+            core_still_running=core_still_running,
+            failure_status="stop_timed_out",
+            failure_reason="Workbench stop timed out and a different Workbench instance is now running",
             restart_error=restart_error,
         )
     return _workbench_stop_timed_out_result(
@@ -1142,22 +1178,27 @@ def _refresh_running_workbench(
                 )
                 if instance_changed:
                     if recheck is None:
-                        return {**workbench, "daemon_restart": "status_unavailable"}
+                        return {
+                            **workbench,
+                            "ok": False,
+                            "status": "refresh_required",
+                            "daemon_restart": "status_unavailable",
+                            "restart_required": True,
+                            "reason": "Workbench instance changed before stop completed and replacement status could not be verified",
+                        }
                     if recheck.get("service") != "loopx-workbench" or recheck.get("state") != "running":
                         return {**workbench, "daemon_restart": "not_running"}
-                    replacement_skip, _ = _workbench_restart_eligibility(
-                        recheck,
+                    return _reconcile_replacement_workbench(
                         workbench,
+                        recheck=recheck,
                         upgraded_app_dir=upgraded_app_dir,
                         release_root_resolved=release_root_resolved,
+                        failure_status="refresh_required",
+                        failure_reason=(
+                            "Workbench instance changed before stop completed and the replacement "
+                            "daemon still requires a refresh to adopt the upgraded release"
+                        ),
                     )
-                    if replacement_skip is not None:
-                        return {**workbench, "daemon_restart": replacement_skip}
-                    return {
-                        **workbench,
-                        "daemon_restart": "instance_changed",
-                        "restart_required": True,
-                    }
                 recheck_threads = recheck.get("running_threads") if recheck else None
                 if (
                     recheck is not None
@@ -1318,10 +1359,16 @@ def finish_upgrade(
                 "Wait for shutdown to finish, check `loopx workbench status`, then run `loopx workbench start`."
             )
         elif workbench.get("status") == "refresh_required":
-            action = (
-                "Workbench start reused an existing daemon running an older runtime release. "
-                "When idle, run `loopx workbench stop && loopx workbench start` to adopt the upgraded release."
-            )
+            if workbench.get("daemon_restart") == "instance_changed":
+                action = (
+                    "A different Workbench daemon started before stop completed and is still running an older runtime release. "
+                    "When idle, run `loopx workbench stop && loopx workbench start` to adopt the upgraded release."
+                )
+            else:
+                action = (
+                    "Workbench start reused an existing daemon running an older runtime release. "
+                    "When idle, run `loopx workbench stop && loopx workbench start` to adopt the upgraded release."
+                )
         else:
             action = "Check the Workbench installation and build requirements."
         payload["recommended_action"] = f"{action} Then retry the same `loopx upgrade` command."
@@ -1375,7 +1422,7 @@ def render_upgrade_markdown(payload: dict[str, Any]) -> str:
             wb_line += (
                 " (daemon restart required: run `loopx workbench stop && loopx workbench start`)"
             )
-        elif daemon_restart in {"stale_runtime_reused", "refresh_required"}:
+        elif daemon_restart in {"stale_runtime_reused", "refresh_required", "instance_changed"}:
             wb_line += (
                 " (daemon still on older runtime; run `loopx workbench stop && loopx workbench start` when idle)"
             )
