@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import sys
 from datetime import datetime, timezone
 from collections.abc import Callable, Mapping
@@ -10,6 +12,7 @@ from typing import Any
 
 from ...history import load_registry
 from ...materials import find_registry_goal, goal_repo
+from ...paths import validate_goal_id_path_segment
 from ...control_plane.quota.effect_program import SettlementIdentity
 from ...control_plane.work_items.autonomous_replan_obligation import (
     replan_obligation_id_from_packet,
@@ -33,18 +36,112 @@ from .runtime import (
 )
 
 
+MAX_QUOTA_DECISION_BYTES = 16 * 1024 * 1024
+
+
 def _mapping(value: object) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _require_identifier(value: object, *, flag: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{flag} must be non-empty")
+    if "\x00" in value or "\n" in value or "\r" in value:
+        raise ValueError(f"{flag} must not contain control characters")
+    if value != value.strip():
+        raise ValueError(f"{flag} must not have leading or trailing whitespace")
+    return value
+
+
+def _validate_goal_id(value: object) -> str:
+    return validate_goal_id_path_segment(_require_identifier(value, flag="--goal-id"))
+
+
+def _stat_symlink_or_entry(path: Path, *, broken_message: str, access_message: str) -> os.stat_result | None:
+    try:
+        lstat_info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(access_message) from exc
+    if not stat.S_ISLNK(lstat_info.st_mode):
+        return lstat_info
+    try:
+        return path.stat()
+    except OSError as exc:
+        raise ValueError(broken_message) from exc
+
+
+def _validate_file_path(
+    raw_value: object,
+    *,
+    flag: str,
+    allow_stdin: bool = False,
+) -> Path | None:
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        suffix = " or -" if allow_stdin else ""
+        raise ValueError(f"{flag} must be a non-empty file path{suffix}")
+    if "\x00" in raw_value or "\n" in raw_value or "\r" in raw_value:
+        raise ValueError(f"{flag} must not contain control characters")
+    if allow_stdin and raw_value == "-":
+        return None
+    try:
+        expanded = Path(raw_value).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} home directory could not be resolved") from exc
+    for parent in expanded.parents:
+        parent_stat = _stat_symlink_or_entry(
+            parent,
+            broken_message=f"{flag} parent path must not be a broken symlink",
+            access_message=f"{flag} parent path is not accessible",
+        )
+        if parent_stat is not None and not stat.S_ISDIR(parent_stat.st_mode):
+            raise ValueError(f"{flag} parent path must be a directory")
+    target_stat = _stat_symlink_or_entry(
+        expanded,
+        broken_message=f"{flag} must not be a broken symlink",
+        access_message=f"{flag} is not accessible",
+    )
+    if target_stat is not None:
+        if stat.S_ISDIR(target_stat.st_mode):
+            raise ValueError(f"{flag} must be a regular file, not a directory")
+        if not stat.S_ISREG(target_stat.st_mode):
+            raise ValueError(f"{flag} must be a regular file")
+    return expanded
+
+
+def _read_bounded_regular_file(path: Path, *, max_bytes: int) -> bytes:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise ValueError("--quota-decision-json must be a regular file")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > max_bytes:
+        raise ValueError("quota decision exceeds maximum supported size")
+    return raw
 
 
 def _render(payload: dict[str, object]) -> str:
     lines = ["# Agent Turn Recall", ""]
     for key in (
         "status",
+        "reason_code",
         "goal_id",
         "agent_id",
         "surface_id",
         "provider_call_count",
+        "error",
     ):
         if payload.get(key) is not None:
             lines.append(f"- {key}: `{payload[key]}`")
@@ -102,12 +199,20 @@ def register_agent_turn_recall_commands(
 
 
 def _goal_repo(registry_path: Path, goal_id: str) -> Path:
-    goal = find_registry_goal(load_registry(registry_path), goal_id)
+    try:
+        registry = load_registry(registry_path)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RuntimeError) as exc:
+        raise ValueError("registry must be readable JSON") from exc
+    goal = find_registry_goal(registry, goal_id)
     resolved = goal_repo(goal) if goal else None
     if resolved is None:
         raise ValueError(f"goal `{goal_id}` repository is unavailable")
-    repo = Path(resolved)
-    if not repo.is_dir():
+    try:
+        repo = Path(resolved).expanduser()
+        is_dir = repo.is_dir()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"goal `{goal_id}` repository is unavailable") from exc
+    if not is_dir:
         raise ValueError(f"goal `{goal_id}` repository is unavailable")
     return repo
 
@@ -121,14 +226,24 @@ def _receipt_path(repo: Path, goal_id: str, agent_id: str) -> Path:
 
 
 def _quota_decision(path_value: str) -> dict[str, Any]:
+    expanded = _validate_file_path(
+        path_value,
+        flag="--quota-decision-json",
+        allow_stdin=True,
+    )
     try:
-        if path_value == "-":
-            payload = json.load(sys.stdin)
+        if expanded is None:
+            raw_text = sys.stdin.read(MAX_QUOTA_DECISION_BYTES + 1)
+            if len(raw_text.encode("utf-8")) > MAX_QUOTA_DECISION_BYTES:
+                raise ValueError("quota decision exceeds maximum supported size")
+            payload = json.loads(raw_text.removeprefix("\ufeff"))
         else:
-            payload = json.loads(
-                Path(path_value).expanduser().read_text(encoding="utf-8")
+            raw_bytes = _read_bounded_regular_file(
+                expanded,
+                max_bytes=MAX_QUOTA_DECISION_BYTES,
             )
-    except (OSError, json.JSONDecodeError) as exc:
+            payload = json.loads(raw_bytes.decode("utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("quota decision must be readable JSON") from exc
     if not isinstance(payload, dict) or payload.get("mode") != "should-run":
         raise ValueError("quota decision must be one quota should-run object")
@@ -234,11 +349,32 @@ def handle_agent_turn_recall_command(
     if args.command != "agent-turn-recall":
         return None
     try:
-        goal_repo = _goal_repo(registry_path, args.goal_id)
+        goal_id = _validate_goal_id(args.goal_id)
+        agent_id = _require_identifier(args.agent_id, flag="--agent-id")
+        turn_instance_id = _require_identifier(
+            args.turn_instance_id,
+            flag="--turn-instance-id",
+        )
+        _validate_file_path(
+            args.quota_decision_json,
+            flag="--quota-decision-json",
+            allow_stdin=True,
+        )
+        session_ref = (
+            _require_identifier(args.session_ref, flag="--session-ref")
+            if args.session_ref is not None
+            else None
+        )
+        validated_registry = _validate_file_path(
+            str(registry_path),
+            flag="--registry",
+        )
+        assert validated_registry is not None
+        goal_repo = _goal_repo(validated_registry, goal_id)
         experiment_status, config = resolve_reward_memory_experiment(
-            registry_path=registry_path,
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
+            registry_path=validated_registry,
+            goal_id=goal_id,
+            agent_id=agent_id,
         )
         if config is None:
             payload: dict[str, Any] = {
@@ -246,8 +382,8 @@ def handle_agent_turn_recall_command(
                 "schema_version": AGENT_TURN_RECALL_SCHEMA_VERSION,
                 "status": str(experiment_status.get("status") or "not_available"),
                 "reason_code": experiment_status.get("reason_code"),
-                "goal_id": args.goal_id,
-                "agent_id": args.agent_id,
+                "goal_id": goal_id,
+                "agent_id": agent_id,
                 "experiment": experiment_status,
                 "provider_call_count": 0,
                 "grants_new_action_authority": False,
@@ -261,31 +397,31 @@ def handle_agent_turn_recall_command(
             try:
                 _validate_quota_identity(
                     quota_decision,
-                    goal_id=args.goal_id,
-                    agent_id=args.agent_id,
-                    turn_instance_id=args.turn_instance_id,
+                    goal_id=goal_id,
+                    agent_id=agent_id,
+                    turn_instance_id=turn_instance_id,
                 )
             except RuntimeError:
-                payload = _runtime_unavailable_payload(args.goal_id, args.agent_id)
+                payload = _runtime_unavailable_payload(goal_id, agent_id)
                 print_payload(payload, output_format(args), _render)
                 return 2
             situation = build_agent_turn_situation(
                 quota_decision,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-                turn_instance_id=args.turn_instance_id,
+                goal_id=goal_id,
+                agent_id=agent_id,
+                turn_instance_id=turn_instance_id,
                 workspace_ref=str(identity["workspace_ref"] or ""),
                 project_ref=str(identity["project_ref"] or ""),
                 user_ref=identity["user_ref"],
-                session_ref=_resolve_session_ref(identity, args.session_ref),
+                session_ref=_resolve_session_ref(identity, session_ref),
             )
-            receipt_path = _receipt_path(goal_repo, args.goal_id, args.agent_id)
+            receipt_path = _receipt_path(goal_repo, goal_id, agent_id)
             previous = None if args.force_refresh else _load_receipt(receipt_path)
             deduplicated = (
                 _deduplicated_payload(
                     previous,
-                    goal_id=args.goal_id,
-                    agent_id=args.agent_id,
+                    goal_id=goal_id,
+                    agent_id=agent_id,
                     situation=situation,
                 )
                 if previous
@@ -297,17 +433,17 @@ def handle_agent_turn_recall_command(
                 payload = deduplicated
             elif not args.execute:
                 payload = build_agent_turn_recall_preview(situation) | {
-                    "goal_id": args.goal_id,
-                    "agent_id": args.agent_id,
+                    "goal_id": goal_id,
+                    "agent_id": agent_id,
                     "experiment": experiment_status,
                 }
             else:
                 try:
-                    read_checkpoints = _read_authority_checkpoints(config, args.goal_id)
+                    read_checkpoints = _read_authority_checkpoints(config, goal_id)
                 except RuntimeError:
                     # This failure precedes the provider; do not fabricate a
                     # zero-call receipt for errors after recall has begun.
-                    payload = _runtime_unavailable_payload(args.goal_id, args.agent_id)
+                    payload = _runtime_unavailable_payload(goal_id, agent_id)
                     print_payload(payload, output_format(args), _render)
                     return 2
                 payload = run_agent_turn_recall(
@@ -316,8 +452,8 @@ def handle_agent_turn_recall_command(
                     observed_at=datetime.now(timezone.utc).isoformat(),
                     read_authority_checkpoints=read_checkpoints,
                 ) | {
-                    "goal_id": args.goal_id,
-                    "agent_id": args.agent_id,
+                    "goal_id": goal_id,
+                    "agent_id": agent_id,
                     "experiment": experiment_status,
                 }
                 if payload.get("status") in {"applied", "not_available"}:
@@ -325,8 +461,8 @@ def handle_agent_turn_recall_command(
                         receipt_path,
                         {
                             "schema_version": AGENT_TURN_RECALL_RECEIPT_SCHEMA_VERSION,
-                            "goal_id": args.goal_id,
-                            "agent_id": args.agent_id,
+                            "goal_id": goal_id,
+                            "agent_id": agent_id,
                             "turn_recall_id": payload.get("turn_recall_id"),
                             "situation_fingerprint": payload.get(
                                 "situation_fingerprint"
@@ -338,13 +474,18 @@ def handle_agent_turn_recall_command(
                     )
                     payload["same_turn_receipt_written"] = True
     except (OSError, TypeError, ValueError) as exc:
+        error_message = (
+            "agent turn recall filesystem operation failed"
+            if isinstance(exc, OSError)
+            else str(exc)
+        )
         payload = {
             "ok": False,
             "schema_version": AGENT_TURN_RECALL_SCHEMA_VERSION,
             "status": "invalid_request",
             "goal_id": args.goal_id,
             "agent_id": args.agent_id,
-            "error": str(exc),
+            "error": error_message,
             "provider_call_count": 0,
             "grants_new_action_authority": False,
             "quota_spend_performed": False,

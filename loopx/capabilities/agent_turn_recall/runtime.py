@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import tempfile
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -71,11 +72,31 @@ def agent_turn_recall_receipt_path(
     )
 
 
+MAX_AGENT_TURN_RECALL_RECEIPT_BYTES = 16 * 1024 * 1024
+
+
 def load_agent_turn_recall_receipt(path: Path) -> dict[str, Any] | None:
+    fd = -1
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(path, flags)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(MAX_AGENT_TURN_RECALL_RECEIPT_BYTES + 1)
+        if len(raw) > MAX_AGENT_TURN_RECALL_RECEIPT_BYTES:
+            return None
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if not isinstance(payload, dict):
         return None
     if payload.get("schema_version") != AGENT_TURN_RECALL_RECEIPT_SCHEMA_VERSION:
