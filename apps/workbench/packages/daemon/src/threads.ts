@@ -4029,6 +4029,11 @@ export class ThreadManager {
       if (err instanceof RouterSignalConflict && next.coalesce?.parts.every(part => part.kind === 'lark')) return;
       // The thread was archived or deleted in the meantime, or the message is no longer acceptable.
       console.error(`could not send a queued message: ${err instanceof Error ? err.message : err}`);
+      // A stale handoff belongs to its original task, never to the new parent as a retryable draft.
+      if (next.handoff && err instanceof HttpError && err.status === 409 && err.details?.code === 'parent_goal_mismatch') {
+        next.handoff.onDiscard(err);
+        return;
+      }
       // Transient errors keep the draft and its admission hook for manual retry.
       if (!this.store.getThread(threadId)) next.handoff?.onDiscard();
       else if (err instanceof HttpError && err.status === 409 && err.message === 'user_intervened') next.handoff?.onDiscard(err);

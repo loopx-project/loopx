@@ -1682,7 +1682,7 @@ export class StewardDispatchService {
     const live = this.deps.loopx.binding(route.parentThreadId);
     if (!live || live.goalMissing || live.goalId !== route.goalId ||
         (live.goalInstanceId ?? null) !== (route.goalInstanceId ?? null)) {
-      throw new HttpError(409, 'parent_goal_mismatch');
+      throw new HttpError(409, 'parent_goal_mismatch', { code: 'parent_goal_mismatch' });
     }
   }
 
@@ -2127,6 +2127,8 @@ export class StewardDispatchService {
     const now = new Date().toISOString();
     const prevStartedAt = task.startedAt;
     try {
+      // Workspace admission can outlive the parent binding.
+      this.assertMainRouteBinding(task.returnRoute);
       const targetThreadId = task.threadId;
       const thread: ThreadView = targetThreadId
         ? this.deps.manager.threadView(targetThreadId)
@@ -2184,6 +2186,8 @@ export class StewardDispatchService {
         ...(task.expectedLastTurnId !== undefined ? { expectedLastTurnId: task.expectedLastTurnId } : {}),
       }, undefined, false, undefined, {
         beforeStart: (id) => {
+          // A busy thread holds the admission hook until the actual Turn.
+          this.assertMainRouteBinding(task.returnRoute);
           const at = new Date().toISOString();
           const bound = this.deps.store.db.prepare(
             `UPDATE steward_tasks SET last_turn_id = ?, started_at = ?, updated_at = ?
@@ -2478,6 +2482,7 @@ export class StewardDispatchService {
       });
     }
 
+    for (const task of tasks) this.assertMainRouteBinding(task.returnRoute);
     const overrideById = new Map<string, StewardPlanTaskOverride>();
     if (Array.isArray(overrides)) {
       for (const item of overrides) {
@@ -2529,6 +2534,13 @@ export class StewardDispatchService {
         workspacePolicy,
         updatedAt: now,
       };
+      prepared.push(updated);
+    }
+
+    // Resolve all overrides before writing any of them. Selection can await I/O.
+    for (const task of prepared) this.assertMainRouteBinding(task.returnRoute);
+    for (const updated of prepared) {
+      if (!overrideById.has(updated.id)) continue;
       this.deps.store.db
         .prepare(
           `UPDATE steward_tasks
@@ -2545,7 +2557,6 @@ export class StewardDispatchService {
           now,
           updated.id,
         );
-      prepared.push(updated);
     }
 
     const started: StewardTaskRecord[] = [];

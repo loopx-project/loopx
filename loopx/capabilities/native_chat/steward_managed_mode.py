@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from .turn_release import guard_submission, session_owner
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
 from ...chat_store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
@@ -851,6 +852,7 @@ class ManagedSessionTurn:
             return None
         return turn
 
+    @guard_submission
     def submit(self, session_id: str, *, agent_id: str, operation_id: str,
                if_session_updated_at: str | None = None,
                todo_id: str | None = None, monitor_deadline: str | None = None,
@@ -863,7 +865,7 @@ class ManagedSessionTurn:
         from ...attached_session import managed_session_goal_commit
         from .steward_commands import native_goal_source
         controller = self.controller
-        with controller._session_adapter_lock(session_id):
+        with session_owner(controller, session_id), controller._session_adapter_lock(session_id):
             request = self._request(session_id, agent_id, operation_id, todo_id)
             if _automatic:
                 row = self.store.load_session(session_id)

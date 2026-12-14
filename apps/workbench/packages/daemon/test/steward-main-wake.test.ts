@@ -2977,3 +2977,70 @@ test('standing supervision stays with the instance that authorized future childr
     await h.close();
   }
 });
+
+test('approval requires the original instance after a parent is rebound', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+  try {
+    const main = await h.bindMainThread('goal_original');
+    const original = { ...h.loopx.bindings.get(main.id)!, goalInstanceId: 'ginst_' + 'a'.repeat(32) };
+    h.loopx.bindings.set(main.id, original);
+    const dispatch = h.ledger.dispatch;
+    const { task } = await dispatch.sessionHandoff({
+      mode: 'spawn', agent: 'codex', cwd: h.ws, objective: 'Read totals', readonly: true, requireApproval: true,
+      returnRoute: { channel: 'main_conversation', parentThreadId: main.id },
+    });
+    const approval = dispatch.approvePlan(task.id, [{ taskId: task.id, readonly: false, permissionMode: 'ask' }]);
+    h.loopx.bindings.set(main.id, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
+    await assert.rejects(approval, /parent_goal_mismatch/);
+    assert.equal(dispatch.getTask(task.id)?.readonly, true);
+    await assert.rejects(dispatch.approvePlan(task.id), /parent_goal_mismatch/);
+    assert.equal(dispatch.getTask(task.id)?.status, 'awaiting_approval');
+    assert.equal(dispatch.getTask(task.id)?.threadId, null);
+    assert.equal(h.workerAdapter.prompts.length, 0);
+    h.loopx.bindings.set(main.id, original);
+    await dispatch.approvePlan(task.id);
+    await waitFor(() => dispatch.getTask(task.id)?.status === 'idle');
+    assert.equal(h.workerAdapter.prompts.length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+for (const workspace of [true, false]) {
+  test(`queued ${workspace ? 'writer' : 'continuation'} requires the original instance after waiting`, async () => {
+    const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+    const release = Promise.withResolvers<void>();
+    try {
+      const dispatch = h.ledger.dispatch;
+      const main = await h.bindMainThread('goal_original');
+      const original = { ...h.loopx.bindings.get(main.id)!, goalInstanceId: 'ginst_' + 'a'.repeat(32) };
+      h.loopx.bindings.set(main.id, original);
+      h.workerAdapter.enqueue(async () => { await release.promise; return { stopReason: 'end_turn' }; });
+      const first = await dispatch.sessionHandoff({
+        mode: 'spawn', agent: 'codex', cwd: h.ws, objective: 'Check totals', readonly: !workspace,
+        workspace: workspace ? 'existing_queue' : 'none', doneWhen: ['Totals checked'],
+      });
+      await waitFor(() => h.workerAdapter.prompts.length === 1);
+      const returnRoute = { channel: 'main_conversation', parentThreadId: main.id };
+      const { task } = await dispatch.sessionHandoff(workspace ? {
+        mode: 'spawn', agent: 'codex', cwd: h.ws, objective: 'Write summary', readonly: false,
+        workspace: 'existing_queue', doneWhen: ['Summary written'], returnRoute,
+      } : {
+        mode: 'continue', targetKind: 'workbench_thread', targetId: first.threadId!,
+        message: 'Read details', readonly: true, queue: true, returnRoute,
+      });
+      if (workspace) assert.equal(task.status, 'queued_workspace');
+      else assert.equal(h.manager.threadView(first.threadId!).queued.length, 1);
+      h.loopx.bindings.set(main.id, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
+      release.resolve();
+      await waitFor(() => dispatch.getTask(task.id)?.status === 'failed' || h.workerAdapter.prompts.length > 1);
+      assert.equal(h.workerAdapter.prompts.length, 1);
+      assert.equal(dispatch.getTask(task.id)?.lastTurnId, null);
+      assert.deepEqual(h.manager.threadView(first.threadId!).queued, []);
+      assert.match(dispatch.getTask(task.id)?.errorMessage ?? '', /parent_goal_mismatch/);
+    } finally {
+      release.resolve();
+      await h.close();
+    }
+  });
+}
