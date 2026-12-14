@@ -407,3 +407,234 @@ def test_dsh_launch_expands_tilde_in_dsh_bin(
         environ={},
     )
     assert Path(dsh_bin) == fake_dsh
+
+
+def _cli_environment_with_repo_pythonpath(
+    tmp_path: Path,
+    capture_path: Path,
+) -> dict[str, str]:
+    environment = _cli_environment(tmp_path, capture_path)
+    repo_root = str(Path(__file__).parents[1])
+    existing = environment.get("PYTHONPATH")
+    environment["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{existing}" if existing else repo_root
+    )
+    return environment
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX trailing-space directory names")
+def test_dsh_launch_cli_preserves_whitespace_in_directory_paths(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "profile").mkdir()
+    (tmp_path / "profile ").mkdir()
+    (tmp_path / "agents").mkdir()
+    (tmp_path / "agents ").mkdir()
+    plain_runtime = tmp_path / "runtime"
+    spaced_runtime = tmp_path / "runtime "
+    plain_runtime.mkdir()
+    spaced_runtime.mkdir()
+    write_operator_provider(
+        runtime_root=plain_runtime,
+        environ={},
+        api_key="plain-runtime-key",
+        base_url="https://plain.invalid/v1",
+    )
+    write_operator_provider(
+        runtime_root=spaced_runtime,
+        environ={},
+        api_key="spaced-runtime-key",
+        base_url="https://spaced.invalid/v1",
+    )
+
+    launcher = _write_exec_capture_launcher(tmp_path)
+    capture_cli = tmp_path / "capture-cli.json"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "dsh-launch",
+            "--dsh-bin",
+            sys.executable,
+            "--dsh-home",
+            "profile ",
+            "--dsh-agents-home",
+            "agents ",
+            "--runtime-root",
+            "runtime ",
+            "--",
+            str(launcher),
+            "web",
+        ],
+        cwd=tmp_path,
+        env=_cli_environment_with_repo_pythonpath(tmp_path, capture_cli),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    captured = json.loads(capture_cli.read_text(encoding="utf-8"))
+    assert captured["dsh_home"] == "profile "
+    assert captured["dsh_agents_home"] == "agents "
+    assert captured["api_key_sha256"] == _sha256("spaced-runtime-key")
+    assert captured["base_url"] == "https://spaced.invalid/v1"
+
+    capture_env = tmp_path / "capture-env.json"
+    env_with_dsh_home = _cli_environment_with_repo_pythonpath(tmp_path, capture_env)
+    env_with_dsh_home["DSH_HOME"] = "profile "
+    completed_env = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "dsh-launch",
+            "--dsh-bin",
+            sys.executable,
+            "--runtime-root",
+            "runtime ",
+            "--",
+            str(launcher),
+            "web",
+        ],
+        cwd=tmp_path,
+        env=env_with_dsh_home,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert completed_env.returncode == 0, completed_env.stderr
+    captured_env = json.loads(capture_env.read_text(encoding="utf-8"))
+    assert captured_env["dsh_home"] == "profile "
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+@pytest.mark.parametrize(
+    ("extra_argv", "env_overrides", "expected_flag"),
+    [
+        (["--dsh-home", "link/new"], {}, "--dsh-home"),
+        (["--dsh-agents-home", "link/new"], {}, "--dsh-agents-home"),
+        (["--runtime-root", "link/new"], {}, "--runtime-root"),
+        ([], {"DSH_HOME": "link/new"}, "DSH_HOME"),
+    ],
+)
+def test_dsh_launch_cli_rejects_dangling_symlink_parent_without_launching_child(
+    tmp_path: Path,
+    extra_argv: list[str],
+    env_overrides: dict[str, str],
+    expected_flag: str,
+) -> None:
+    dangling_parent = tmp_path / "link"
+    dangling_parent.symlink_to(tmp_path / "missing-target")
+    launcher = _write_exec_capture_launcher(tmp_path)
+    capture_path = tmp_path / "capture.json"
+    env = _cli_environment_with_repo_pythonpath(tmp_path, capture_path)
+    env.update(env_overrides)
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "dsh-launch",
+            "--dsh-bin",
+            sys.executable,
+            *extra_argv,
+            "--",
+            str(launcher),
+            "web",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert completed.returncode == 2
+    assert completed.stdout == ""
+    assert f"{expected_flag} parent must be a directory" in completed.stderr
+    assert "Traceback" not in completed.stderr
+    assert not capture_path.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+def test_dsh_launch_cli_allows_new_directory_under_valid_symlink_parent(
+    tmp_path: Path,
+) -> None:
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    valid_link = tmp_path / "valid-link"
+    valid_link.symlink_to(real_parent)
+    launcher = _write_exec_capture_launcher(tmp_path)
+    capture_path = tmp_path / "capture.json"
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "dsh-launch",
+            "--dsh-bin",
+            sys.executable,
+            "--dsh-home",
+            "valid-link/new-home",
+            "--dsh-agents-home",
+            "valid-link/new-agents",
+            "--runtime-root",
+            "valid-link/new-runtime",
+            "--",
+            str(launcher),
+            "web",
+        ],
+        cwd=tmp_path,
+        env=_cli_environment_with_repo_pythonpath(tmp_path, capture_path),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    captured = json.loads(capture_path.read_text(encoding="utf-8"))
+    assert captured["dsh_home"] == "valid-link/new-home"
+    assert captured["dsh_agents_home"] == "valid-link/new-agents"
+
+
+def test_dsh_launch_validates_dsh_agents_home_before_reading_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    provider_called = False
+
+    def fail_provider(*_args: object, **_kwargs: object) -> dict[str, str]:
+        nonlocal provider_called
+        provider_called = True
+        raise AssertionError("provider lookup must not run before --dsh-agents-home validation")
+
+    monkeypatch.setattr(
+        "loopx.cli_commands.dsh_launch.operator_provider_environ",
+        fail_provider,
+    )
+    regular_file = tmp_path / "not-a-dir"
+    regular_file.write_text("x\n", encoding="utf-8")
+    dangling = tmp_path / "broken-parent"
+    dangling.symlink_to(tmp_path / "missing-target")
+
+    for invalid_agents_home in ("   ", str(regular_file), str(dangling / "child")):
+        code = handle_dsh_launch_command(
+            _args(tmp_path, dsh_agents_home=invalid_agents_home),
+            environ={},
+            exec_environment=lambda *_: (_ for _ in ()).throw(AssertionError("should not exec")),
+        )
+        assert code == 2
+        assert provider_called is False
+        stderr = capsys.readouterr().err
+        assert "--dsh-agents-home" in stderr
+        assert "Traceback" not in stderr
