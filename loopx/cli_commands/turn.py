@@ -158,6 +158,7 @@ def _handle_turn_command_scoped(
             or native_session_binding_resolver is None
         ):
             raise ValueError("an app-server Turn requires its original host connection and session resolver")
+        cli_oar_runtime = args.oar_runtime if args.host == "oar" and native_host_runner is None else None
         if native_spend_confirmation_only and (native_host_runner is None or not args.execute
                                                or not getattr(args, "resume_turn_key", None)):
             raise ValueError("quota confirmation requires the original native Turn")
@@ -397,6 +398,10 @@ def _handle_turn_command_scoped(
                 runtime_root, goal_id=args.goal_id, turn_key=args.resume_turn_key,
                 agent_id=args.agent_id, prepare_execution=bool(args.execute),
             )
+            if args.retry_failed_turn and "oar_runtime" in payload and (
+                cli_oar_runtime is None or payload["oar_runtime"] != cli_oar_runtime
+            ):
+                raise ValueError("Retry requires the original OAR runtime")
             if cli_start_replay is not None:
                 cli_start_replay.require_plan(payload)
             if getattr(args, "validation_from_task", False):
@@ -761,6 +766,8 @@ def _handle_turn_command_scoped(
             operator_environ = operator_provider_environ(bound_runtime_root=runtime_root)
 
             def _bind_plan_runtime_metadata(target_payload: dict[str, Any]) -> None:
+                if cli_oar_runtime is not None:
+                    target_payload["oar_runtime"] = cli_oar_runtime
                 if cli_start_sha256 is not None:
                     target_payload["cli_start_sha256"] = cli_start_sha256
                 if delegated_context is not None and (

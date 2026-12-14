@@ -137,3 +137,56 @@ def test_fractional_deadline_interrupts_native_turn_and_pins_the_recovery(tmp_pa
     finally:
         client.shutdown()
         client.close_transport()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_journal_retry_uses_original_oar_runtime(tmp_path, monkeypatch, capsys, provider):
+    from loopx.cli import main as cli_main
+    from loopx.control_plane.runtime.document_io import atomic_write_private_json
+    from loopx.control_plane.turn_driver import oar_turn_host
+    from tests.test_loopx_turn_driver import _write_live_fixture
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    monkeypatch.chdir(project)
+    client = NativeClient()
+    monkeypatch.setattr(oar_turn_host, "default_oar_client", lambda: client)
+
+    def cli(command, *flags):
+        code = cli_main([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "turn", command, "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture", *flags,
+        ])
+        return code, json.loads(capsys.readouterr().out)
+
+    def run(runtime_id, *flags):
+        return cli("run-once", "--host", "oar", "--oar-runtime", runtime_id,
+                   "--project", str(project), "--no-global-sync", "--execute", *flags)
+
+    # Two distinct runtime namespaces can issue the same native id.
+    for name in ("opencode", "pi"):
+        assert run(name, "--turn-instance-id", name)[0] == 0
+    client.outcome = OarHostError("executor_timeout", "fixture", failure_kind="executor_timeout")
+    code, failure = run("pi", "--turn-instance-id", "timeout")
+    assert code and client.sessions[-1]["resume"] == "original"
+    key = failure["resume_turn_key"]
+    journal = runtime / "goals/loopx-turn-fixture/turns" / (key.split(":")[-1] + ".json")
+    binding, = runtime.rglob("*.oar-pi.json")
+    original = json.loads(binding.read_bytes())
+    before = journal.read_bytes()
+
+    def can_retry():
+        _, result = cli("inspect-journal", "--turn-key", key, "--retry-failed-turn")
+        return result["recovery_decision"]["can_continue"]
+
+    assert can_retry()
+    atomic_write_private_json(binding, {**original, "session_id": "replacement"})
+    assert not can_retry()
+    atomic_write_private_json(binding, original)
+    assert can_retry()
+    client.outcome = {"kind": "ended", "outcome": {"kind": "completed"}}
+    retry = ("--resume-turn-key", key, "--retry-failed-turn")
+    assert run("opencode", *retry)[0] != 0
+    assert len(client.sessions) == 3 and journal.read_bytes() == before
+    code, result = run("pi", *retry)
+    assert code == 0 and result["status"] == "stopped"
+    assert len(client.sessions) == 4 and client.sessions[-1]["resume"] == "original"

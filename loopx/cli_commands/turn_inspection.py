@@ -103,6 +103,12 @@ def handle_turn_journal_inspection(
                 session_file = builtin_native_session_file(
                     session_host, managed_operation="operation_transport" in executor,
                 )
+            elif session_host == "oar" and "oar_runtime" in plan:
+                from ..control_plane.turn_driver.oar_turn_host import (
+                    normalize_oar_turn_runtime_id, oar_turn_session_file,
+                )
+
+                session_file = oar_turn_session_file(normalize_oar_turn_runtime_id(plan["oar_runtime"]))
 
         def resolve_session(turn_envelope: Mapping[str, Any]) -> dict[str, Any] | None:
             return codex_cli_session_binding(
