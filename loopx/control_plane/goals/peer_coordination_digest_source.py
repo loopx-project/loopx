@@ -933,7 +933,11 @@ def maybe_commit_captured_peer_coordination_cursor(
         from ...paths import resolve_runtime_root
 
         try:
-            runtime_path = resolve_runtime_root(load_registry(registry_path), runtime_root_arg)
+            runtime_path = resolve_runtime_root(
+                load_registry(registry_path),
+                runtime_root_arg,
+                registry_path=registry_path,
+            )
         except (OSError, ValueError):
             return False
     if runtime_path is None:

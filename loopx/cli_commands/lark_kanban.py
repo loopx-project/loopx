@@ -379,7 +379,9 @@ def handle_lark_kanban_command(
         activation_runtime_root = (
             Path(runtime_root_arg).expanduser()
             if runtime_root_arg is not None
-            else resolve_runtime_root(load_registry(registry_path), None)
+            else resolve_runtime_root(
+                load_registry(registry_path), None, registry_path=registry_path
+            )
         )
         activation = resolve_extension_activation(
             LARK_EXTENSION_ID,

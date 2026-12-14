@@ -98,7 +98,13 @@ def handle_research_checkpoint(args: argparse.Namespace, *, registry_path: Path,
             result = {"dry_run": True, "operation": args.operation, "execution_authority_granted": False,
                 "next_action": "Review the explicit source/destination and use --execute for this operation."}
         else:
-            root = Path(args.runtime_root).expanduser() if args.runtime_root else resolve_runtime_root(load_registry(registry_path))
+            root = (
+                Path(args.runtime_root).expanduser()
+                if args.runtime_root
+                else resolve_runtime_root(
+                    load_registry(registry_path), registry_path=registry_path
+                )
+            )
             env = {**os.environ, "LOOPX_REGISTRY": str(registry_path), "LOOPX_RUNTIME_ROOT": str(root),
                 "LOOPX_PROJECT": str(Path(args.project).resolve()), "LOOPX_GOAL_ID": args.goal_id,
                 "LOOPX_AGENT_ID": args.agent_id, "LOOPX_CODEX_SANDBOX": args.sandbox}

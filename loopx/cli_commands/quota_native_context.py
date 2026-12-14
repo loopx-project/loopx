@@ -189,7 +189,11 @@ def project_saved_context_capture(
                 raise ValueError("Native readiness recovery requires a bound complete Turn.")
             assert_complete_turn_decision(payload)
             registry_path = registry_path.resolve()
-            runtime_root = resolve_runtime_root(load_registry(registry_path), runtime_root_arg).resolve()
+            runtime_root = resolve_runtime_root(
+                load_registry(registry_path),
+                runtime_root_arg,
+                registry_path=registry_path,
+            ).resolve()
             require_native_recovery_lease(payload, claim_operation_id=prepared_claim,
                                           registry_path=registry_path, runtime_root=runtime_root)
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
