@@ -1084,6 +1084,21 @@ available through the same progressive reader, without a full-read obligation.
 Each base is a full saved version,
 so selective reading never creates a requirement to replay a chain of deltas.
 
+The local managed Inbox uses that same epoch and a separate file cursor.
+After compaction, a thread change or a different grant, read the current
+attention view before work. New requests, corrections, remaining work and
+peer result text stay visible. For large views, an assessed request can
+defer its original message and background. A peer result may keep its
+original brief and per-Turn read token together in the source. A change
+to deferred content is visible in the row digest.
+
+Read a marked row in full before acting on it. Substitute its
+`supporting_material_pointer` in the current `context_details.command_template`.
+Verify the source digest, follow selected pages through EOF and apply that
+page's shared guidance. If a delta's base view is uncertain, recover the
+current view first. Never repeat the Inbox read to recover a page. Viewing
+or selecting rows does not acknowledge or consume them.
+
 The model chooses the changes and details its current decision needs. It must
 understand applicable Goal intent, acceptance criteria, constraints and stops
 before dependent work, and the relevant operation/settlement contract before
@@ -1425,6 +1440,16 @@ SSH Goal 使用 `--runtime-profile codex_app_ssh_goal` 生成 context-config 和
 文件基线，同周期后续 Turn 再差分，无须模型先通读这份基线。
 基线缺失、损坏、不安全或不兼容时回退当前完整文件入口；超出 JavaScript 精确范围的
 整数也回退，以保留原值。每个基线都是完整保存版本，无须因选读而重放差分链。
+
+本机托管收件箱和工作上下文共用压缩周期，各自保存文件游标。压缩、更换线程或
+授权变化后，工作前先读本轮完整的待处理视图。新请求、更正、剩余工作和同伴回传
+正文仍然可见。大型收件箱可以按需读取已评估请求的原消息与背景。同伴回传的
+原始委派和本轮读取凭据也可以一并留在原文里。延后读取的内容变化会反映在行摘要中。
+
+处理带有 `supporting_material_pointer` 的记录前，先把指针代入本轮
+`context_details.command_template`，核验原文摘要，读完选中行的全部分页，并应用
+所在页的共享指引。无法确认差分基线时，先恢复本轮视图。恢复分页时不要再次调用
+收件箱读取命令。浏览和选读都不会自动接单或消费回传。
 
 模型自主选择本次决策需要的变化和详情：依赖性工作前理解适用的 Goal 意图、验收标准、
 约束及停止条件，执行副作用前理解相关操作/结算契约，验证时按需查证材料。
