@@ -27,6 +27,7 @@ Covers these Turn Driver & Executor invariants:
 - VT-TURN-DRIVER-08: Selection respects an owner interval and distinguishes
   its reservation from task writeback. Quota keeps waiting Todos open and
   automatic selection admits independent work or a revised Todo without a debit.
+  Fresh delegations reach the same member without replaying held work.
 
 - VT-TURN-DRIVER-09: A bounded progress segment hands off to read-only
   review even when a recent review reset the periodic interval.
@@ -2160,6 +2161,21 @@ def _check_managed_replan_wake(request, route, owner, trace):
     assert not request(route, {**settings, "continue_goal": False})["continue_goal"]
 
 
+def _request_handbook_review(root, base, project, home, goal, worker):
+    brief = root / "brief.json"
+    brief.write_text(json.dumps({
+        "schema_version": "collaboration_brief_v0", "purpose": "Check the handbook",
+        "context": "Review the printed section. " * 180 + "Check the final appendix.",
+        "inputs": [], "constraints": [], "acceptance": ["Check retained sections"],
+        "return_requirement": "Report verified differences",
+    }))
+    code, sent, _ = _run_json(*base, "manager-inbox", "request", "--goal-id", goal, "--agent-id", "peer",
+        "--peer-agent-id", worker, "--operation-id", "verify", "--brief-file", str(brief),
+        cwd=project, home_dir=home)
+    assert code == 0 and sent["ok"], sent
+    return sent["request_id"]
+
+
 @pytest.mark.skipif(os.name == "nt", reason="executable script fixture needs a POSIX shebang")
 @pytest.mark.parametrize("provider", ["sqlite", "file"])
 def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, provider: str) -> None:
@@ -2167,8 +2183,12 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
     goal, worker = "selection-reentry", "vt-worker"
     root = tmp_path.resolve()
     project, home, _, runtime, base = _bootstrap_goal(
-        root, goal_id=goal, agents=(worker,), init_git=True, provider=provider, write_scopes=("**",),
+        root, goal_id=goal, agents=(worker, "peer"), init_git=True, provider=provider, write_scopes=("**",),
     )
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=project, check=True)
+
+    attached = root / "attached"
+    subprocess.run(["git", "worktree", "add", "--quiet", "--detach", str(attached)], cwd=project, check=True)
 
     def add_task(part):
         code, added, _ = _run_json(
@@ -2182,7 +2202,7 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
     def preview():
         code, guard, _ = _run_json(
             *base, "quota", "should-run", "--goal-id", goal, "--agent-id", worker,
-            "--dry-run", "--context-delivery", "off", cwd=project, home_dir=home,
+            "--dry-run", "--context-delivery", "off", cwd=attached, home_dir=home,
         )
         assert code == 0 and guard["should_run"] and guard["effective_action"] == "normal_run", guard
         return guard["selected_todo"]["todo_id"]
@@ -2269,6 +2289,17 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
         assert revised[-1]["policy"]["type"] == "workspaceWrite"
         assert wake(7, retained=True) == revised
         assert_waits(*tasks, glossary, other)
+        # A new request can open one review while Quota still sees the held tasks.
+        sent = _request_handbook_review(root, base, project, home, goal, worker)
+        assert preview() in [*tasks, glossary]
+        review = wake(8)
+        assert review[-1]["policy"]["type"] == "readOnly" and not review[-1]["offered"]
+        assert review[-1]["thread"] == revised[-1]["thread"]
+        assert wake(8, retained=True) == review
+        receipts = [json.loads(p.read_text()) for p in (runtime / "goals" / goal / "turns").glob("*.json")]
+        reviewed, = [row for row in receipts if row["plan"]["route"]["kind"] == "replan_required"]
+        assert reviewed["result_kind"] == "wait" and sent + ":1" in json.dumps(reviewed)
+        assert len(receipts) == 6 and not _spend_run_rows(runtime, goal)
         assert not request(route, {**settings, "continue_goal": False})["continue_goal"]
 
 
@@ -2284,17 +2315,7 @@ def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, p
     # Multiple registered members use independent checkouts, including the
     # offline project whose synthetic origin has no remote tracking refs.
     subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=project, check=True)
-    brief = root / "brief.json"
-    brief.write_text(json.dumps({
-        "schema_version": "collaboration_brief_v0", "purpose": "Check the handbook",
-        "context": "Review the printed section. " * 180 + "Check the final appendix.",
-        "inputs": [], "constraints": [], "acceptance": ["Check retained sections"],
-        "return_requirement": "Report verified differences",
-    }))
-    code, sent, _ = _run_json(*base, "manager-inbox", "request", "--goal-id", goal, "--agent-id", "peer",
-        "--peer-agent-id", worker, "--operation-id", "verify", "--brief-file", str(brief),
-        cwd=project, home_dir=home)
-    assert code == 0 and sent["ok"], sent
+    _request_handbook_review(root, base, project, home, goal, worker)
     for args in (
         ["configure-goal", "--goal-id", goal, "--execution-replan-after-turns", "6"],
         ["todo", "add", "--goal-id", goal, "--role", "agent", "--claimed-by", worker,

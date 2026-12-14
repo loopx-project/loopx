@@ -71,6 +71,15 @@ test("a managed work identity is registration-bound and never chosen from the ex
   const automatic = {...params, session: {...session, continue_goal: true}, request: selection};
   assert.deepEqual(admitManagedSessionTurn(automatic).actor, request.actor);
   assert.throws(() => admitManagedSessionTurn({...automatic, session}));
+  const proof = {frontier_revision: "1".repeat(64) + ":3", held_advancement_digest: "a".repeat(64)};
+  const review = {...request, idle_delegation: proof, turn_instance_id: "managed-session.replan." + digest};
+  assert.deepEqual(admitManagedSessionTurn({...automatic, request: review}).actor, request.actor);
+  assert.throws(() => admitManagedSessionTurn({...params, request: review}));
+  for (const change of [{todo_id: "todo_a"}, {idle_delegation: {...proof, frontier_revision: "1".repeat(64) + ":0"}},
+    {idle_delegation: {...proof, held_advancement_digest: null}},
+    {idle_delegation: "invalid"}, {turn_instance_id: selection.turn_instance_id}, {creation_request: {}}]) {
+    assert.throws(() => admitManagedSessionTurn({...automatic, request: {...review, ...change}}));
+  }
   for (const change of [{turn_instance_id: "different"}, {todo_id: "todo_a"}, {advancement_choices: {}},
       {advancement_choices: {...revisions, todo_a: null}}, {advancement_choices: {todo_a: revisions.todo_a}}]) {
     assert.throws(() => admitManagedSessionTurn({...automatic, request: {...selection, ...change}}));
