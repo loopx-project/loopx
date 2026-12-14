@@ -88,7 +88,10 @@ for raw in sys.stdin:
         _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
     elif method in ("thread/start", "thread/resume"):
         thread_id = params.get("threadId") or thread_id
-        _send({{"id": req_id, "result": {{"thread": {{"id": thread_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": {{"type": "readOnly"}}}}}})
+        sandbox = {{"type": "readOnly"}}
+        if params.get("sandbox") == "workspace-write":
+            sandbox = {{"type": "workspaceWrite", "writableRoots": [os.getcwd()], "networkAccess": False}}
+        _send({{"id": req_id, "result": {{"thread": {{"id": thread_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": sandbox}}}})
     elif method == "turn/start":
         prompt = "".join(p.get("text", "") for p in (params.get("input") or []) if isinstance(p, dict))
         _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})

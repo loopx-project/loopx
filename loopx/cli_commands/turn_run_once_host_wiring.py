@@ -24,6 +24,7 @@ from ..control_plane.quota.settlement import (
     read_heartbeat_settlement,
 )
 from ..control_plane.quota.spend_sources import quota_spend_source_for_execution_context
+from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.turn_driver import inspect_loopx_turn_journal
 from ..control_plane.turn_driver.decision_capture import LocalChatHostRunner
 from ..control_plane.turn_driver.quiet_turn_store import build_cli_quiet_turn_option
@@ -606,6 +607,7 @@ def build_turn_settlement_callbacks(
     goal_ref: Any,
     delivery_workspace_path: Path | None,
     settlement_identity: SettlementIdentity,
+    native_task: bool,
     replan_guard_scoped: bool,
     replan_obligation_id: str | None,
     task_lease_proof: Callable[[], Any],
@@ -620,6 +622,14 @@ def build_turn_settlement_callbacks(
     Callable[..., None],
 ]:
     """Build spend, scheduler, and heartbeat-receipt callbacks bound to turn_run_once seams."""
+    # A later native Turn may already have settled when this one is repaired.
+    # Bind the admission and debit to the original work even on an explicit retry.
+    work = settlement_identity
+    obligation = work.replan_obligation_id or work.work_lane_obligation_id or work.request_subject is not None
+    todo = work.todo_id if native_task and work.todo_id and not obligation else None
+    source = (quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
+              if todo or obligation else None)
+
     def current_status() -> dict[str, object]:
         return cast(
             dict[str, object],
@@ -637,25 +647,12 @@ def build_turn_settlement_callbacks(
             goal_id=args.goal_id,
             slots=1,
             execute=True,
-            source=(quota_spend_source_for_execution_context(
-                payload.get("scheduler_execution_context"),
-            ) if (
-                settlement_identity.replan_obligation_id
-                or settlement_identity.request_subject is not None
-                or settlement_identity.work_lane_obligation_id
-            ) else "adapter"),
+            source=source or "adapter",
             agent_id=args.agent_id,
             workspace_path=delivery_workspace_path,
-            replan_obligation_id=settlement_identity.replan_obligation_id,
-            turn_instance_id=(
-                settlement_identity.turn_instance_id
-                if (
-                    settlement_identity.replan_obligation_id
-                    or settlement_identity.request_subject is not None
-                    or settlement_identity.work_lane_obligation_id
-                )
-                else None
-            ),
+            todo_id=todo,
+            replan_obligation_id=work.replan_obligation_id,
+            turn_instance_id=work.turn_instance_id if source else None,
             available_capabilities=args.available_capabilities,
             scheduler_execution_context=(
                 payload.get("scheduler_execution_context")
@@ -677,6 +674,14 @@ def build_turn_settlement_callbacks(
             if conflict.settlement_identity is not None and conflict.settlement_identity != settlement_identity:
                 raise
             spent = spend_once(effect_ref)
+        else:
+            # Quota can also reject the snapshot before entering the debit
+            # writer. Require its exact typed refusal for this original effect.
+            if (native_task and spent.get("ok") is False and spent.get("appended") is False
+                    and spent.get("mode") == "spend-slot" and spent.get("dry_run") is False
+                    and spent.get("error_code") == StaleCanonicalQuotaSourceError.code
+                    and spent.get("effect_ref") == effect_ref and spent.get("settlement_identity") == work.as_dict()):
+                spent = spend_once(effect_ref)
         if spent.get("ok") and (
             spent.get("appended")
             or spent.get("idempotent_replay")
@@ -758,15 +763,7 @@ def build_turn_settlement_callbacks(
             semantic_replan_guard_scoped=replan_guard_scoped,
             semantic_replan_obligation_id=replan_obligation_id,
             semantic_replan_capability_guard=capability_guard,
-            quota_spend_source=(
-                quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
-                if (
-                    settlement_identity.replan_obligation_id
-                    or settlement_identity.request_subject is not None
-                    or settlement_identity.work_lane_obligation_id
-                )
-                else None
-            ),
+            quota_spend_source=source,
             goal_ref=goal_ref,
             task_lease_proof=task_lease_proof(),
             task_lease_epoch=task_lease_epoch(),

@@ -23,10 +23,12 @@ async function createSettledTurnFixture(
     corruptRollout = false,
     corruptIndex = false,
     malformedPreparedLeaseTurns = [],
+    progress = false,
   }: {
     corruptRollout?: boolean;
     corruptIndex?: boolean;
     malformedPreparedLeaseTurns?: readonly string[];
+    progress?: boolean;
   } = {},
 ): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "replan-history-scoping-"));
@@ -78,7 +80,7 @@ async function createSettledTurnFixture(
         run_id: turnId,
         details: { settlement_effect_id: id.effect_id },
       }),
-      JSON.stringify({
+      ...(progress ? [] : [JSON.stringify({
         schema_version: "loopx_rollout_event_v0",
         event_id: `complete-${turnId}`,
         event_kind: "todo_complete",
@@ -86,7 +88,7 @@ async function createSettledTurnFixture(
         agent_id: AGENT_ID,
         run_id: turnId,
         details: { settlement_effect_id: id.effect_id, no_followup: false },
-      }),
+      })]),
     );
     indexLines.push(
       JSON.stringify({
@@ -96,6 +98,10 @@ async function createSettledTurnFixture(
         turn_instance_id: turnId,
         classification: "state_refreshed",
         delivery_outcome: "outcome_progress",
+        ...(progress ? {vision_checkpoint: {
+          schema_version: "vision_checkpoint_v0", agent_id: AGENT_ID, satisfied: true,
+          delivery_boundary: "in_flight_continuation", triggers: [{kind: "in_flight_continuation", todo_id: TODO_ID}],
+        }} : {}),
         settlement_identity: id,
       }),
       JSON.stringify({
@@ -687,5 +693,59 @@ test("excludes side-effect-free Turn archivals from periodic settled-work counts
     assert.equal(requireJsonObject(realTolerant.trigger, "trigger").kind, "periodic_review_due");
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a proven bounded segment requests one scoped Quota review even below cadence", async () => {
+  const end = "last-qualified-attempt";
+  const root = await createSettledTurnFixture(["earlier", end], {progress: true});
+  try {
+    const id = settlementIdentity({goal_id: GOAL_ID, agent_id: AGENT_ID, todo_id: TODO_ID, turn_instance_id: end});
+    const witness = {turn_instance_id: end, todo_id: TODO_ID, effect_id: id.effect_id};
+    const runs = [makeRunRow(end, 3), makeRunRow("earlier", 2)];
+    for (const tolerate of [true, false]) {
+      const req = makeRequest(root, runs, {tolerate, periodicThreshold: 6});
+      const project = async (overrides = {}) => (await projectSettledReplanHistory({
+        ...req, bounded_progress: [witness], ...overrides,
+      })).trigger;
+      const review = requireJsonObject(await project(), "review");
+      assert.equal(review.kind, "periodic_review_due");
+      assert.equal(review.todo_id, TODO_ID);
+      assert.equal(review.run_count, 2);
+      assert.equal(review.threshold, 6);
+      assert.deepEqual(await project(), review);
+      assert.equal(await project({bounded_progress: []}), null);
+      for (const patch of [{turn_instance_id: "missing"}, {todo_id: "other"}, {effect_id: "other"}]) {
+        assert.equal(await project({bounded_progress: [{...witness, ...patch}]}), null);
+      }
+      assert.equal(await project({runs: [makeRunRow("ack", 4, {ack: true}), ...runs]}), null);
+      assert.equal(await project({agent_id: "peer"}), null);
+      assert.equal(await project({operation: "progress"}), null);
+      assert.equal(await project({settlement_source: undefined}), null);
+      assert.deepEqual(await project({runs: [makeRunRow("ack", 5, {agent: "peer", ack: true}), ...runs]}), review);
+      const older = settlementIdentity({goal_id: GOAL_ID, agent_id: AGENT_ID, todo_id: TODO_ID, turn_instance_id: "earlier"});
+      const both = [{...witness, turn_instance_id: "earlier", effect_id: older.effect_id}, witness];
+      assert.deepEqual(await project({bounded_progress: both}), review);
+      assert.equal(await project({bounded_progress: both, runs: [makeRunRow("ack", 4, {ack: true}), ...runs]}), null);
+      const stalled = requireJsonObject(await project({
+        runs: [makeRunRow(end, 3, {progress: true}), makeRunRow("earlier", 2, {progress: true})],
+      }), "stall");
+      assert.equal(stalled.kind, "typed_progress_repeat");
+      const legacy = {settlement_source: {...req.settlement_source, checkpoints_only: true}};
+      assert.deepEqual(await project(legacy), review);
+      const unbound = [makeRunRow("unbound", 4), runs[0]];
+      assert.equal(await project({...legacy, runs: unbound, bounded_progress: [{...witness, turn_instance_id: "unbound"}]}), null);
+      // Public-run cadence counts unbound records. An inapplicable proof cannot switch its units.
+      const prior = {runs: unbound, periodic_threshold: 2, bounded_progress: []};
+      assert.deepEqual(await project({...legacy, ...prior}), await project({...prior, settlement_source: undefined}));
+      assert.equal(await project(prior), null);
+    }
+    const index = join(root, "goals", GOAL_ID, "runs", "index.jsonl");
+    await writeFile(index, "");
+    assert.equal((await projectSettledReplanHistory({
+      ...makeRequest(root, runs, {periodicThreshold: 6}), bounded_progress: [witness],
+    })).trigger, null, "a session alone is not a settlement");
+  } finally {
+    await rm(root, {recursive: true, force: true});
   }
 });
