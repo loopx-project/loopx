@@ -728,7 +728,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     const permission = /^\/api\/loopx\/goals\/([^/]+)\/permission$/.exec(path);
     if (permission && method === 'POST') {
       // As for one-shot escalations, a local transport alone cannot grant a wider sandbox.
-      if (!tokenMatches(bearer, token) && !deps.linkTokens?.check(bearer)?.ok) throw new HttpError(401, 'unauthorized');
+      if (!authCtx.isPermanentToken && !authCtx.isLinkToken) throw new HttpError(401, 'unauthorized');
       try {
         if (!deps.loopx) throw new HttpError(409, 'goal_binding_unavailable');
         const id = decodeURIComponent(permission[1]);
