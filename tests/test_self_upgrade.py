@@ -2074,6 +2074,17 @@ def test_refresh_running_workbench_refuses_stop_when_instance_id_is_missing(tmp_
                 "state": "stopped",
                 "core": {"url": "http://127.0.0.1:8767", "reachable": False, "managed": True},
             },
+            False,
+            "stop_timed_out",
+            0,
+        ),
+        (
+            {
+                "ok": True,
+                "service": "loopx-workbench",
+                "state": "stopped",
+                "core": {"url": "http://127.0.0.1:8767", "reachable": False, "managed": False},
+            },
             True,
             "restarted",
             1,
@@ -2751,8 +2762,45 @@ def test_finish_upgrade_retry_while_workbench_stopping_preserves_incomplete_unti
                 assert md.startswith("LoopX upgrade incomplete.")
                 assert "LoopX upgrade completed." not in md
 
-                # Stage 2: Workbench listener exits, but its managed Core is still reachable.
+                # Stage 2a: Workbench listener exits, and its managed Core is still
+                # alive (managed=True) but unresponsive to health probes (reachable=False).
+                import signal
+
                 stop_srv()
+                assert core_proc is not None and core_proc.poll() is None
+                core_proc.send_signal(signal.SIGSTOP)
+                paused_status = upgrade_mod._query_workbench_status(
+                    wrapper, env=os.environ.copy(), timeout_seconds=10, state_dir=str(state_dir)
+                )
+                assert paused_status is not None
+                assert paused_status["state"] == "stopped"
+                assert paused_status["core"]["managed"] is True
+                assert paused_status["core"]["reachable"] is False
+
+                while_core_unhealthy = finish_upgrade(dict(upgrade_input), timeout_seconds=10)
+                assert while_core_unhealthy["ok"] is False
+                assert while_core_unhealthy["upgrade_complete"] is False
+                assert while_core_unhealthy["workbench_upgrade"]["ok"] is False
+                assert while_core_unhealthy["workbench_upgrade"]["status"] == "stop_timed_out"
+                assert while_core_unhealthy["workbench_upgrade"]["daemon_restart"] == "stop_timed_out"
+                assert while_core_unhealthy["workbench_upgrade"]["restart_required"] is True
+                assert "managed Core" in while_core_unhealthy["workbench_upgrade"]["reason"]
+                assert core_proc.poll() is None
+                assert not start_log.exists()
+                md_unhealthy = render_upgrade_markdown(while_core_unhealthy)
+                assert md_unhealthy.startswith("LoopX upgrade incomplete.")
+                assert "LoopX upgrade completed." not in md_unhealthy
+
+                # Stage 2b: Managed Core resumes and becomes reachable again (same PID).
+                core_proc.send_signal(signal.SIGCONT)
+                resumed_status = upgrade_mod._query_workbench_status(
+                    wrapper, env=os.environ.copy(), timeout_seconds=10, state_dir=str(state_dir)
+                )
+                assert resumed_status is not None
+                assert resumed_status["state"] == "stopped"
+                assert resumed_status["core"]["managed"] is True
+                assert resumed_status["core"]["reachable"] is True
+
                 while_core_alive = finish_upgrade(dict(upgrade_input), timeout_seconds=10)
                 assert while_core_alive["ok"] is False
                 assert while_core_alive["upgrade_complete"] is False
@@ -2761,7 +2809,7 @@ def test_finish_upgrade_retry_while_workbench_stopping_preserves_incomplete_unti
                 assert while_core_alive["workbench_upgrade"]["daemon_restart"] == "stop_timed_out"
                 assert while_core_alive["workbench_upgrade"]["restart_required"] is True
                 assert "managed Core" in while_core_alive["workbench_upgrade"]["reason"]
-                assert core_proc is not None and core_proc.poll() is None
+                assert core_proc.poll() is None
                 assert not start_log.exists()
                 md_core = render_upgrade_markdown(while_core_alive)
                 assert md_core.startswith("LoopX upgrade incomplete.")
@@ -2779,6 +2827,12 @@ def test_finish_upgrade_retry_while_workbench_stopping_preserves_incomplete_unti
         finally:
             stop_srv()
             if core_proc is not None and core_proc.poll() is None:
+                import signal as _sig
+
+                try:
+                    core_proc.send_signal(_sig.SIGCONT)
+                except OSError:
+                    pass
                 core_proc.terminate()
                 core_proc.wait(timeout=5)
 

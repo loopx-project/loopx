@@ -821,11 +821,10 @@ def _workbench_restart_eligibility(
 
 def _managed_core_still_running(status: dict[str, Any] | None) -> bool:
     core = status.get("core") if isinstance(status, dict) else None
-    return (
-        isinstance(core, dict)
-        and core.get("managed") is True
-        and core.get("reachable") is True
-    )
+    # `workbench.ts` sets `core.managed` only after verifying both core.json and
+    # live process ownership; `core.reachable` is diagnostic health only and can
+    # time out while an owned Core process is still alive.
+    return isinstance(core, dict) and core.get("managed") is True
 
 
 def _workbench_stop_timed_out_result(
@@ -901,7 +900,7 @@ def _reconcile_workbench_stop_timeout(
     """Reconcile Workbench state after stop timed out or returned ``stopping``.
 
     Returns ``None`` only when readback proves shutdown finished cleanly (and any
-    managed Core is no longer reachable) so the caller may safely start the
+    managed Core process has exited) so the caller may safely start the
     upgraded daemon. Otherwise returns a terminal result without re-issuing stop.
     """
     core_still_running = _managed_core_still_running(recheck)
@@ -1237,6 +1236,11 @@ def _refresh_running_workbench(
                             "reason": "Workbench instance changed before stop completed and replacement status could not be verified",
                         }
                     if recheck.get("service") != "loopx-workbench" or recheck.get("state") != "running":
+                        if recheck.get("state") == "stopped" and _managed_core_still_running(recheck):
+                            return _workbench_stop_timed_out_result(
+                                workbench,
+                                reason="Workbench stopped, but its managed Core is still shutting down",
+                            )
                         return {**workbench, "daemon_restart": "not_running"}
                     return _reconcile_replacement_workbench(
                         workbench,
