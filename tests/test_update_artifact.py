@@ -436,6 +436,74 @@ def test_direction_gh_fallback_enforces_raw_byte_limit_strict_utf8_and_string_st
     assert update.target_direction("example/loopx", "1" * 40, "2" * 40) == "unknown"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group teardown test")
+def test_direction_gh_fallback_timeout_bounds_read_and_terminates_inherited_stdout_child(tmp_path, monkeypatch):
+    import signal
+    import time
+    from urllib.error import HTTPError
+    from loopx.cli_commands import update_source
+    from loopx.self_update import build_update_plan
+    from test_self_update_runtime_activation import doctor_payload
+
+    def rate_limited(url):
+        raise ValueError("Update metadata unavailable") from HTTPError(url, 403, "rate limited", None, None)
+
+    monkeypatch.setattr(update, "read_json", rate_limited)
+    monkeypatch.setattr(update_source, "resolve_artifact", lambda *_: {"source_revision": "2" * 40, "package_version": "2.4.3"})
+    monkeypatch.setattr(update, "_GH_COMPARE_TIMEOUT_SECONDS", 1.0)
+
+    child_pid_file = tmp_path / "child.pid"
+    bin_dir = tmp_path / "stub-launcher"
+    bin_dir.mkdir()
+    launcher = bin_dir / "gh"
+    # Simulate a shell wrapper that spawns a child inheriting stdout and waits
+    # for it, rather than replacing itself with exec.
+    launcher.write_text(
+        "\n".join([
+            "#!/usr/bin/env sh",
+            "sleep 15 &",
+            "child_pid=$!",
+            f"printf '%s' \"$child_pid\" > \"{child_pid_file}\"",
+            "wait \"$child_pid\"",
+            "exit $?",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+
+    started = time.monotonic()
+    plan = build_update_plan(
+        action="apply",
+        doctor_payload=doctor_payload(installed_commit="1" * 40),
+        resolve_remote=True,
+    )
+    elapsed = time.monotonic() - started
+
+    assert child_pid_file.is_file(), f"launcher was not invoked; plan={plan}"
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        assert elapsed < 3.5, f"expected bounded timeout near 1.0s, took {elapsed:.2f}s"
+        assert plan["source"]["direction"] == "unknown"
+        assert plan["plan"]["apply_supported"] is False
+        # Wait briefly for kernel reaping, then verify the inherited-stdout child exited.
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        assert alive is False, f"inherited-stdout child pid {child_pid} still alive after timeout"
+    finally:
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 def test_read_json_uses_github_vendor_accept_header_for_api_github(monkeypatch):
     seen = []
 

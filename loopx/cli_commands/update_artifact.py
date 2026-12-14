@@ -234,6 +234,29 @@ def _should_retry_compare_via_gh(exc: ValueError) -> bool:
     return isinstance(cause, (OSError, HTTPException))
 
 
+_GH_COMPARE_TIMEOUT_SECONDS = 5.0
+
+
+def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    import signal
+
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def _read_github_compare_via_gh(repo: str, current: str, target: str) -> dict[str, Any] | None:
     """Recover rate-limited public ancestry reads through an existing GitHub CLI session."""
     if not (
@@ -243,6 +266,7 @@ def _read_github_compare_via_gh(repo: str, current: str, target: str) -> dict[st
     ):
         return None
     import threading
+    import time
 
     path = f"repos/{repo}/compare/{current}...{target}?per_page=1&page=2"
     try:
@@ -259,50 +283,90 @@ def _read_github_compare_via_gh(repo: str, current: str, target: str) -> dict[st
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            start_new_session=os.name != "nt",
         )
     except OSError:
         return None
-    timed_out = threading.Event()
 
-    def _kill() -> None:
-        timed_out.set()
+    if proc.stdout is None:
+        _terminate_process_tree(proc)
         try:
-            proc.kill()
-        except OSError:
-            pass
-
-    timer = threading.Timer(5.0, _kill)
-    timer.daemon = True
-    timer.start()
-    raw = b""
-    try:
-        if proc.stdout is None:
-            return None
-        raw = proc.stdout.read(MAX_MANIFEST + 1)
-        if len(raw) > MAX_MANIFEST:
-            try:
-                proc.kill()
-            except OSError:
-                pass
             proc.wait(timeout=2)
-            return None
-        returncode = proc.wait(timeout=5)
-    except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError):
+            pass
         return None
-    finally:
-        timer.cancel()
-        if proc.stdout is not None:
-            proc.stdout.close()
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+
+    deadline = time.monotonic() + _GH_COMPARE_TIMEOUT_SECONDS
+    read_result: dict[str, Any] = {"raw": b"", "error": None}
+
+    def _read_stdout() -> None:
+        assert proc.stdout is not None
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            while total <= MAX_MANIFEST:
+                chunk = proc.stdout.read(min(16_384, MAX_MANIFEST + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            read_result["raw"] = b"".join(chunks)
+        except OSError as exc:
+            read_result["error"] = exc
+
+    reader = threading.Thread(target=_read_stdout, daemon=True)
+    reader.start()
+    raw = b""
+    returncode: int | None = None
+    try:
+        reader.join(timeout=max(0.0, deadline - time.monotonic()))
+        if reader.is_alive():
+            _terminate_process_tree(proc)
             try:
                 proc.wait(timeout=2)
             except (OSError, subprocess.SubprocessError):
                 pass
-    if timed_out.is_set() or returncode != 0 or len(raw) > MAX_MANIFEST:
+            reader.join(timeout=1.0)
+            return None
+        if read_result["error"] is not None:
+            return None
+        raw = read_result["raw"]
+        if len(raw) > MAX_MANIFEST:
+            _terminate_process_tree(proc)
+            try:
+                proc.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _terminate_process_tree(proc)
+            try:
+                proc.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return None
+        returncode = proc.wait(timeout=remaining)
+    except (OSError, subprocess.SubprocessError):
+        _terminate_process_tree(proc)
+        try:
+            proc.wait(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None
+    finally:
+        if proc.poll() is None:
+            _terminate_process_tree(proc)
+            try:
+                proc.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        reader.join(timeout=0.5)
+    if returncode != 0 or len(raw) > MAX_MANIFEST:
         return None
     try:
         value = json.loads(raw.decode("utf-8"))
