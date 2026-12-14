@@ -19,8 +19,11 @@ export function errorHttpStatus(message: string, status?: unknown): number | und
   const match = /(?:^\s*|\b(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|error|response|returned)(?:\s*[:=]\s*|\s+))([45]\d{2})\b(?!\.\d|\s*(?:ms|milliseconds?|seconds?|s|bytes?)\b)/i.exec(message);
   if (match) return Number(match[1]);
   // Outside a status position, require the complete HTTP reason phrase.
-  for (const [, code, reason] of message.matchAll(/[:(]\s*([45]\d{2})\s+([^()\r\n:]+)(?=\)|$)/gm)) {
-    if (STATUS_CODES[code!]?.toLowerCase() === reason!.trim().toLowerCase()) return Number(code);
+  for (const [, code, reason] of message.matchAll(/[:(]\s*([45]\d{2})\s+([^()\r\n:]+)(?=[()]|$)/gm)) {
+    const phrase = reason!.trim().toLowerCase();
+    if (STATUS_CODES[code!]?.toLowerCase() === phrase) return Number(code);
+    // RFC 2616, 7231 and 9110 use different names for 413.
+    if (code === '413' && /^(?:request entity|payload|content) too large$/.test(phrase)) return 413;
   }
   return undefined;
 }
