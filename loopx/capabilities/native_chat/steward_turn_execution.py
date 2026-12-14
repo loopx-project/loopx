@@ -853,6 +853,8 @@ def execute_steward_turn(
             try:
                 prompt += managed_inbox_read(actor=actor, authority=authority, registry_path=registry_path,
                                              runtime_root=runtime_root, workspace=Path(str(admitted["workspace_path"])),
+                                             bulk_context_reader=local_session and
+                                                 getattr(adapter.session, "bulk_context_reader", False) is True,
                                              prepare_context=prepare_inbox, receiver=receiver,
                                              work_turn_key=(native_request.get("turn_key")
                                                  if managed_todo_execution and not observation_only else None))

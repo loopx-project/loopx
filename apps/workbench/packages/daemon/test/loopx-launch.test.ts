@@ -369,6 +369,87 @@ test('joining a Goal works in its registered root, read-only unless the Goal was
   await rejects(service.join({ goalId: 'g-unknown', agent: 'codex' }), 409, 'goal_root_unknown');
 });
 
+test('joining a Goal ignores unrelated per-goal registry diagnostics while failing closed on target or global errors', async () => {
+  const schema = 'loopx_contract_error_diagnostic_v0';
+  const baseGoals = [
+    { id: 'g-a', repo: granted, status: 'active', coordination: { registered_agents: ['codex'] } },
+    { id: 'broken-fixture', repo: other, status: 'active', coordination: { registered_agents: ['codex'] } },
+    { id: 'shared-1', repo: other, status: 'active', coordination: { registered_agents: ['codex'] } },
+    { id: 'shared-2', repo: other, status: 'active', coordination: { registered_agents: ['codex'] } },
+  ];
+  const withRegistry = (registryResponse: Record<string, unknown>, registryExitCode = 1) => {
+    const h = harness();
+    writeFileSync(h.cli.registry, JSON.stringify({ goals: baseGoals, registryResponse, registryExitCode }));
+    return h;
+  };
+
+  // Unrelated goal-scoped error (e.g. leftover fixture missing adapter.kind): healthy Goal still joins.
+  const unrelatedGoal = withRegistry({
+    ok: false,
+    goals: baseGoals,
+    problems: ['broken-fixture: missing adapter.kind'],
+    problem_diagnostics: [{
+      schema_version: schema, severity: 'error', scope: 'goal',
+      code: 'registry_goal_missing_adapter_kind', message: 'broken-fixture: missing adapter.kind', goal_id: 'broken-fixture',
+    }],
+  });
+  const joined = await unrelatedGoal.service.join({ goalId: 'g-a', agent: 'codex' });
+  assert.equal(joined.workspace, granted);
+  assert.equal(joined.goalId, 'g-a');
+  await rejects(unrelatedGoal.service.join({ goalId: 'broken-fixture', agent: 'codex' }), 409, 'goal_root_unknown');
+
+  // Unrelated multi-goal error (e.g. shared state_file): unaffected Goal joins, affected Goals fail closed.
+  const unrelatedPair = withRegistry({
+    ok: false,
+    goals: baseGoals,
+    problems: ['state_file shared by multiple goals: shared-1, shared-2'],
+    problem_diagnostics: [{
+      schema_version: schema, severity: 'error', scope: 'goals',
+      code: 'registry_state_file_shared', message: 'state_file shared by multiple goals: shared-1, shared-2',
+      goal_ids: ['shared-1', 'shared-2'],
+    }],
+  });
+  assert.equal((await unrelatedPair.service.join({ goalId: 'g-a', agent: 'codex' })).workspace, granted);
+  await rejects(unrelatedPair.service.join({ goalId: 'shared-1', agent: 'codex' }), 409, 'goal_root_unknown');
+
+  // Target Goal itself failing -> fail closed.
+  const targetBroken = withRegistry({
+    ok: false,
+    goals: baseGoals,
+    problems: ['g-a: missing adapter.kind'],
+    problem_diagnostics: [{
+      schema_version: schema, severity: 'error', scope: 'goal',
+      code: 'registry_goal_missing_adapter_kind', message: 'g-a: missing adapter.kind', goal_id: 'g-a',
+    }],
+  });
+  await rejects(targetBroken.service.join({ goalId: 'g-a', agent: 'codex' }), 409, 'goal_root_unknown');
+
+  // Global diagnostic, load/envelope error, untyped problems, invalid schema, or exit code 2 -> fail closed for all Goals.
+  for (const [response, exitCode] of [
+    [{
+      ok: false, goals: baseGoals, problems: ['duplicate goal id: broken-fixture'],
+      problem_diagnostics: [{ schema_version: schema, severity: 'error', scope: 'global', code: 'registry_duplicate_goal_id', message: 'duplicate goal id: broken-fixture' }],
+    }, 1],
+    [{ ok: false, error: 'strict registry envelope digest mismatch', goals: baseGoals }, 1],
+    [{ ok: false, goals: baseGoals, problems: ['broken-fixture: missing adapter.kind'] }, 1],
+    [{
+      ok: false, goals: baseGoals, problems: ['a', 'b'],
+      problem_diagnostics: [{ schema_version: schema, severity: 'error', scope: 'goal', code: 'registry_goal_missing_adapter_kind', message: 'a', goal_id: 'broken-fixture' }],
+    }, 1],
+    [{
+      ok: false, goals: baseGoals, problems: ['broken-fixture: missing adapter.kind'],
+      problem_diagnostics: [{ schema_version: 'unknown_v9', severity: 'error', scope: 'goal', code: 'registry_goal_missing_adapter_kind', message: 'broken-fixture: missing adapter.kind', goal_id: 'broken-fixture' }],
+    }, 1],
+    [{
+      ok: false, goals: baseGoals, problems: ['broken-fixture: missing adapter.kind'],
+      problem_diagnostics: [{ schema_version: schema, severity: 'error', scope: 'goal', code: 'registry_goal_missing_adapter_kind', message: 'broken-fixture: missing adapter.kind', goal_id: 'broken-fixture' }],
+    }, 2],
+  ] as const) {
+    const blocked = withRegistry(response, exitCode);
+    await rejects(blocked.service.join({ goalId: 'g-a', agent: 'codex' }), 409, 'goal_root_unknown');
+  }
+});
+
 test('Controller profile checks use the bound Goal without granting execution or widening the validator scope', async () => {
   const projectSubdir = 'scoped-output';
   mkdirSync(join(granted, projectSubdir));

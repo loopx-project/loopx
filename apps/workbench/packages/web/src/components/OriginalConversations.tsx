@@ -531,18 +531,35 @@ function AgentConversations({
       timer = setTimeout(checkVisible, delayMs);
     }
 
+    // The lifetime signal cancels a selection. A deadline cancels only this GET
+    // pair, so a stuck directory or response body cannot also block recovery.
+    async function readHistory(target: OriginalConversation, revision: string | null) {
+      if (!initial) return readOriginalHistory(target, token, controller.signal, revision, setObserved);
+      const opening = !loadedHistory && !consecutiveFailures;
+      for (let attempt = 0; ; attempt++) {
+        const deadline = new AbortController();
+        const signal = AbortSignal.any([controller.signal, deadline.signal]);
+        const retryable = opening && attempt === 0;
+        const timeout = setTimeout(() => deadline.abort(), retryable ? 5_000 : 15_000);
+        try {
+          const result = await readOriginalHistory(target, token, signal, revision, setObserved);
+          signal.throwIfAborted();
+          return result;
+        } catch (error) {
+          // Retry once from registration, never from a previously authorized snapshot.
+          if (!retryable || !deadline.signal.aborted || controller.signal.aborted || !activeRef.current) throw error;
+        } finally {
+          clearTimeout(timeout);
+        }
+      }
+    }
+
     async function read(forceSnapshot = false) {
       if (inFlight || controller.signal.aborted || stopped) return;
       inFlight = true;
       try {
         if (selected) {
-          const result = await readOriginalHistory(
-            selected,
-            token,
-            controller.signal,
-            forceSnapshot ? null : lastRevision,
-            setObserved,
-          );
+          const result = await readHistory(selected, forceSnapshot ? null : lastRevision);
           if (controller.signal.aborted) return;
           consecutiveFailures = 0;
           setRefreshError(false);
@@ -571,7 +588,8 @@ function AgentConversations({
         }
       } catch (err) {
         if (controller.signal.aborted) return;
-        const unavailable = err instanceof OriginalSessionUnavailableError;
+        const unavailable = err instanceof OriginalSessionUnavailableError
+          || (readOnly && err instanceof OriginalConversationReadError && [401, 403, 404, 409].includes(err.status));
         if (selected && loadedHistory && !unavailable) {
           consecutiveFailures += 1;
           setRefreshError(true);

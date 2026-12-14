@@ -1091,6 +1091,11 @@ On a bound Quota work or review Turn, repeat the original Markdown
 after reading the entire opening. A stale or repeated confirmation fails.
 JSON, explicit cursor and exact request reads keep their existing scope.
 
+The initial Inbox Markdown stays within 5,000 bytes. A local managed Codex
+session with the native output budget can read subsequent pages of up to
+64,000 bytes, including the JSON wrapper. A smaller or unverified budget
+keeps the short reader. Recover a truncated range from the same capture.
+
 On managed Codex, return the current
 `read_confirmation` as `inbox_read` in the final JSON. Omit it when unsure.
 Only a successful original Turn or deliberate wait can confirm the read.
@@ -1458,6 +1463,10 @@ SSH Goal 使用 `--runtime-profile codex_app_ssh_goal` 生成 context-config 和
 已读消息可按需回看。Quota 的 Markdown 视图全部读完后，用原来的
 `manager-inbox read --attention-only` 命令追加 `--confirm-read <read_confirmation>` 确认。
 过期或重复确认会被拒绝。JSON、指定游标和按请求编号读取沿用原范围。
+
+收件箱 Markdown 首屏仍限 5,000 字节。确认支持原生输出预算的本地托管 Codex
+会话可按每页最多 64,000 字节读取后续内容，包含 JSON 封装。预算较小或无法核实时
+沿用小页。如果输出被截断，从同一份快照补读缺失的范围。
 
 托管 Codex 全部读完后，
 在最终 JSON 的 `inbox_read` 字段填入本轮的 `read_confirmation`。没有读完或
