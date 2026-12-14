@@ -34,7 +34,7 @@ from .capabilities.native_chat.codex_adapter import (
 from .capabilities.native_chat.session_queue import notify_steward_lane_waiters
 from .capabilities.native_chat.steward_managed_mode import require_managed_agent_session
 from .capabilities.native_chat.turn_release import (
-    QueueClaimGate, TurnReleaseWakeup, guard_control, guard_submission, session_owner,
+    QueueClaimGate, TurnReleaseWakeup, guard_control, guard_submission, leased_worker, session_owner,
 )
 from .control_plane.collaboration import conversation_scope
 from .capabilities.manager_runtime import load_bound_manager_runtime_profile
@@ -518,15 +518,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 return False
             self.turn_done_events[key] = done_event
         lease = ExitStack()
-        target = self._run_turn
-        if self.queue_claims:
-            def execute(**kwargs: Any) -> None:
-                with lease:
-                    self._run_turn(**kwargs)
-            target = execute
         try:
+            target = self._run_turn
             if self.queue_claims:
                 lease.enter_context(session_owner(self, session_id))
+                target = leased_worker(lease, target)
             worker = threading.Thread(target=target, kwargs={
                 "session_id": session_id, "turn_id": turn_id, "message": message, "attachments": attachments,
                 "adapter": adapter, "loopx_execution": loopx_execution, "done_event": done_event}, daemon=True)

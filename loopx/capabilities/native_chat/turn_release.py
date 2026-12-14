@@ -132,6 +132,14 @@ _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
 
+def leased_worker(lease: ExitStack, run: Callable[_P, None]) -> Callable[_P, None]:
+    """Transfer an admitted Session lease to its worker, preserving the callback signature."""
+    def execute(*args: _P.args, **kwargs: _P.kwargs) -> None:
+        with lease:
+            run(*args, **kwargs)
+    return execute
+
+
 def guard_control(control: Callable[_P, _T]) -> Callable[_P, _T]:
     """A retiring worker still owns controls until its last live Turn exits."""
     @wraps(control)
