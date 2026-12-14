@@ -192,7 +192,10 @@ def _require_non_empty_path(value: object, flag: str) -> Path:
     text = str(value)
     if not text.strip():
         raise ValueError(f"{flag} must be a non-empty path")
-    return Path(text).expanduser()
+    try:
+        return Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} home directory could not be resolved") from exc
 
 
 def _require_directory_candidate(path: Path, flag: str) -> Path:
@@ -295,20 +298,20 @@ def _resolve_agy_binding_paths(
     registry_was_configured: bool | None,
 ) -> tuple[str | None, str | None]:
     raw_reg = getattr(args, "registry", None)
-    if raw_reg is not None and not str(raw_reg).strip():
-        raise ValueError("--registry must be a non-empty path")
+    validated_registry = (
+        _require_non_empty_path(raw_reg, "--registry") if raw_reg is not None else None
+    )
     if registry_was_configured is None:
         from ..paths import default_registry_path
 
         configured_registry = bool(os.environ.get("LOOPX_REGISTRY")) or (
-            bool(raw_reg) and str(raw_reg) != str(default_registry_path())
+            validated_registry is not None
+            and str(raw_reg) != str(default_registry_path())
         )
     else:
         configured_registry = registry_was_configured
     resolved_registry = (
-        registry_path
-        if registry_path is not None
-        else (Path(str(raw_reg)).expanduser() if raw_reg else None)
+        registry_path if registry_path is not None else validated_registry
     )
     agy_registry = (
         str(resolved_registry.resolve())

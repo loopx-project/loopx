@@ -402,3 +402,94 @@ def test_slash_commands_valid_install_uninstall_and_inspect_roundtrip(
     inspect_payload = json.loads(inspect_proc.stdout)
     assert inspect_payload["ok"] is True
     assert inspect_payload["location"] == "absent"
+
+
+def test_slash_commands_handles_tilde_expansion_and_unresolvable_user_home(
+    tmp_path: Path,
+) -> None:
+    expanded_proc = _run_cli(
+        [
+            "--format",
+            "json",
+            "slash-commands",
+            "--install",
+            "--surface",
+            "codex",
+            "--codex-home",
+            "~/tilde-codex",
+        ],
+        tmp_path=tmp_path,
+    )
+    assert expanded_proc.returncode == 0, expanded_proc.stderr
+    assert json.loads(expanded_proc.stdout)["ok"] is True
+    assert (tmp_path / "home" / "tilde-codex" / "skills" / "loopx" / "SKILL.md").is_file()
+
+    missing_home = "~loopx-missing-account/path"
+    for cli_args, expected_schema, expected_flag in (
+        (
+            [
+                "--format",
+                "json",
+                "slash-commands",
+                "--dry-run",
+                "--surface",
+                "codex",
+                "--codex-home",
+                missing_home,
+            ],
+            "loopx_slash_command_install_v0",
+            "--codex-home",
+        ),
+        (
+            [
+                "--format",
+                "json",
+                "slash-commands",
+                "--inspect",
+                "--surface",
+                "pi",
+                "--pi-project",
+                missing_home,
+            ],
+            "loopx_pi_installation_readback_v0",
+            "--pi-project",
+        ),
+        (
+            [
+                "--format",
+                "json",
+                "--runtime-root",
+                missing_home,
+                "slash-commands",
+                "--dry-run",
+                "--surface",
+                "antigravity-app",
+                "--with-agy-hooks",
+                "--goal-id",
+                "goal-1",
+            ],
+            "loopx_slash_command_install_v0",
+            "--runtime-root",
+        ),
+        (
+            [
+                "--format",
+                "json",
+                "slash-commands",
+                "--dry-run",
+                "--surface",
+                "pi",
+                "--pi-project",
+                missing_home,
+            ],
+            "loopx_slash_command_install_v0",
+            "--pi-project",
+        ),
+    ):
+        proc = _run_cli(cli_args, tmp_path=tmp_path)
+        assert proc.returncode == 1, proc.stderr
+        assert "Traceback" not in proc.stderr
+        payload = json.loads(proc.stdout)
+        assert payload["ok"] is False
+        assert payload["schema_version"] == expected_schema
+        assert expected_flag in payload["reason"]
