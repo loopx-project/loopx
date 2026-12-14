@@ -1026,7 +1026,9 @@ function GoalRow({ token, goal, attention, waiting, onChanged, threads, onOpenTh
       <button type="button" className="overview-more" aria-expanded={expanded} onClick={onToggle}>{t(expanded ? 'loopx.panel.closeGoal' : 'loopx.panel.openGoal')}</button>
       {(goal.activationState === 'active' || goal.activationState === 'stopped') && <GoalLifecycle token={token} goal={goal} onChanged={onChanged} />}
     </div>
-    {expanded && renderInlineDetails && <GoalDetails token={token} goalId={goal.goalId} goal={goal} threads={threads} section={section} reportId={focused ? focusSignal?.reportId ?? null : null} onChanged={onChanged} onBrowseFiles={onBrowseFiles ?? (() => {})} onOpenConversation={bound ? () => onOpenThread(bound.id) : undefined} />}
+    {expanded && renderInlineDetails && <GoalDetails token={token} goalId={goal.goalId} goal={goal} threads={threads} section={section}
+      reportId={focused ? focusSignal?.reportId ?? null : null} onChanged={onChanged} onBrowseFiles={onBrowseFiles ?? (() => {})}
+      onSelectConversation={thread => onOpenThread(thread.id)} onOpenConversation={bound ? () => onOpenThread(bound.id) : undefined} />}
     {error && <p className="overview-empty overview-attention" role="alert">{error}</p>}
   </div>;
 }
