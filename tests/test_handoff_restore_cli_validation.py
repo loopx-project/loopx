@@ -135,3 +135,22 @@ def test_handoff_restore_expands_tilde_preserves_trailing_space_and_allows_valid
     assert proc_stdin.returncode == 0
     assert payload_stdin == {"ok": True, "handoff_text": "Restored handoff body."}
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("rel_path", ["missing/../broken", "missing/../broken/handoff.json"])
+def test_handoff_restore_rejects_broken_link_via_missing_dotdot(
+    tmp_path: Path,
+    rel_path: str,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    absent = outside / "absent"
+    (outside / "broken").symlink_to(absent)
+
+    proc, payload = _run_cli("--input", rel_path, cwd=outside)
+    assert proc.returncode == 1
+    assert payload["ok"] is False
+    assert payload["error_code"] == "input"
+    assert "--input" in payload["error"]
+    assert "broken symbolic link" in payload["error"]
+    assert not absent.exists()

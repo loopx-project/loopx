@@ -75,20 +75,59 @@ def _resolve_input_file(raw_input: str) -> Path:
         raise HandoffShardError(
             "input", f"--input could not expand home directory: {exc}"
         ) from exc
-    for ancestor in path.parents:
-        if ancestor.is_symlink() and not ancestor.exists():
-            raise HandoffShardError(
-                "input", "--input parent must not be a broken symbolic link"
-            )
-        if ancestor.exists() and not ancestor.is_dir():
-            raise HandoffShardError(
-                "input", "--input parent must be a directory, not a regular file"
-            )
-    if path.is_symlink() and not path.exists():
-        raise HandoffShardError("input", "--input must not be a broken symbolic link")
-    if path.exists() and path.is_dir():
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    current = Path(absolute.anchor)
+    missing_stack: list[str] = []
+    parts = [part for part in absolute.parts[1:] if part not in ("", ".")]
+    for index, part in enumerate(parts):
+        if part == "..":
+            if missing_stack:
+                missing_stack.pop()
+            else:
+                current = current.parent
+            continue
+        if missing_stack:
+            missing_stack.append(part)
+            continue
+        is_final = index == len(parts) - 1
+        next_path = current / part
+        if next_path.is_symlink():
+            if not next_path.exists():
+                msg = (
+                    "--input must not be a broken symbolic link"
+                    if is_final
+                    else "--input parent must not be a broken symbolic link"
+                )
+                raise HandoffShardError("input", msg)
+            target = next_path.resolve()
+            if is_final:
+                if target.is_dir():
+                    raise HandoffShardError("input", "--input must be a file path, not a directory")
+                current = target
+            else:
+                if not target.is_dir():
+                    raise HandoffShardError(
+                        "input", "--input parent must be a directory, not a regular file"
+                    )
+                current = target
+        elif next_path.exists():
+            if is_final:
+                if next_path.is_dir():
+                    raise HandoffShardError("input", "--input must be a file path, not a directory")
+                current = next_path
+            else:
+                if not next_path.is_dir():
+                    raise HandoffShardError(
+                        "input", "--input parent must be a directory, not a regular file"
+                    )
+                current = next_path
+        else:
+            missing_stack.append(part)
+    if not missing_stack and current.exists() and current.is_dir():
         raise HandoffShardError("input", "--input must be a file path, not a directory")
-    return path
+    for part in missing_stack:
+        current = current / part
+    return current
 
 
 def handle_handoff_restore(args: Any, *, output_format: Any, print_payload: Any) -> int:
