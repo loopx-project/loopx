@@ -3774,6 +3774,8 @@ export const ja: Messages = {
   'turns.automatic': '自動ターン',
   'turns.dispatch': '協働タスク',
   'turns.running': '実行中',
+  'turns.progressRecovered': '進捗の再保存に成功',
+  'turns.initialWriteback': '最初の書き込みは完了しませんでした。',
   'turns.verified': '検証済み',
   'turns.needs_user': '要確認',
   'turns.paused': '一時停止中',

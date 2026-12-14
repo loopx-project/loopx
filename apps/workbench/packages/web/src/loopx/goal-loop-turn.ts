@@ -58,6 +58,7 @@ export interface GoalInlineTurnItem {
   objective?: string | null;
   rationale?: string | null;
   evidenceSummary?: string | null;
+  progressRecovered?: true;
   artifacts?: GoalInlineTurnArtifact[];
   verifyNodeLabel?: string | null;
   gate?: GoalInlineTurnGate | null;

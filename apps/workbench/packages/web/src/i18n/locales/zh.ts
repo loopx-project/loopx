@@ -3776,6 +3776,8 @@ export const zh = {
   'turns.automatic': '自动回合',
   'turns.dispatch': '协创派工',
   'turns.running': '运行中',
+  'turns.progressRecovered': '进展已补写',
+  'turns.initialWriteback': '首次写回未完成。',
   'turns.verified': '已验真',
   'turns.needs_user': '需确认',
   'turns.paused': '已暂停',

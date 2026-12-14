@@ -3778,6 +3778,8 @@ export const en: Messages = {
   'turns.automatic': 'Auto turn',
   'turns.dispatch': 'Delegated',
   'turns.running': 'Running',
+  'turns.progressRecovered': 'Progress saved on retry',
+  'turns.initialWriteback': 'The initial write did not complete.',
   'turns.verified': 'Verified',
   'turns.needs_user': 'Review',
   'turns.paused': 'Paused',
