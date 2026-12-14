@@ -2023,7 +2023,7 @@ export class StewardSupervisionService {
               this.grantFingerprint(live.grant) !== this.grantFingerprint(admitted.grant)) {
               throw new HttpError(403, 'supervision_not_authorized');
             }
-          });
+          }, authorizedTask);
           this.opts.dispatch.markTaskReworkRunning(authorizedTask.id, sent.turnId ?? row.last_turn_id);
           retriedThreadIds.add(thread.id);
           result.retriesTriggered += 1;
@@ -2660,7 +2660,7 @@ export class StewardSupervisionService {
               threadId,
               message: reworkPrompt,
               expectedLastTurnId: latestTurnId,
-            }, assertReworkActive);
+            }, assertReworkActive, task);
             assertReworkActive();
             this.opts.dispatch.markTaskReworkRunning(task.id, sent.turnId ?? latestTurnId);
             sup.rework_count = nextRound;

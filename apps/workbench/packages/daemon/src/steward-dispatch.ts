@@ -1,3 +1,5 @@
+import { dispatchAdmission } from './worker-session-bindings.js';
+import { isWorkerSessionRetrievalEnabled } from './worker-session-retrieval.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -2180,6 +2182,7 @@ export class StewardDispatchService {
       // workspace to any existing consent before its first event becomes visible.
       this.supervisionWakePolicy?.onTaskDispatched(task);
 
+      const admission = this.sessionAdmission(task, thread.id, promptText);
       const started = await this.deps.manager.startTurn(thread.id, {
         text: promptText,
         queue: task.queueIfThreadBusy === true,
@@ -2195,6 +2198,7 @@ export class StewardDispatchService {
                AND supervision_fenced = 0 AND promoted_goal_id IS NULL`,
           ).run(id, at, at, task.id, thread.id);
           if (!bound.changes) throw new HttpError(409, 'user_intervened');
+          admission?.(id);
         },
         onDiscard: (error) => {
           const pending = this.getTask(task.id);
@@ -2963,8 +2967,15 @@ export class StewardDispatchService {
     return run();
   }
 
+  private sessionAdmission(task: StewardTaskRecord, threadId: string, prompt: string) {
+    if (task.threadId !== threadId || !isWorkerSessionRetrievalEnabled(this.deps.store)) return undefined;
+    const parent = task.returnRoute?.parentThreadId || task.returnRoute?.originId;
+    return dispatchAdmission(this.deps.store, task, threadId, prompt,
+      (parent && this.deps.loopx?.binding(parent)?.goalInstanceId) || null);
+  }
+
   /** Send a direct follow-up message to an existing Workbench thread with optional concurrency fence. */
-  async agentSend(input: StewardAgentSendInput, beforeStart?: () => void): Promise<StewardAgentSendResult> {
+  async agentSend(input: StewardAgentSendInput, beforeStart?: () => void, task?: StewardTaskRecord): Promise<StewardAgentSendResult> {
     const threadId = (input.threadId ?? '').trim();
     const message = (input.message ?? '').trim();
     if (!threadId) throw new HttpError(400, 'missing_thread_id');
@@ -2985,11 +2996,15 @@ export class StewardDispatchService {
     if (input.expectedLastTurnId !== undefined && input.expectedLastTurnId !== previousLastTurnId) {
       throw new HttpError(409, 'user_intervened');
     }
+    const admission = task && this.sessionAdmission(task, threadId, message);
     const started = await this.deps.manager.startTurn(threadId, {
       text: message,
       queue: input.queue === true,
       ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}),
-    }, undefined, false, undefined, beforeStart);
+    }, undefined, false, undefined, admission ? (turnId) => {
+      beforeStart?.();
+      admission(turnId);
+    } : beforeStart);
     return {
       threadId,
       turnId: 'turnId' in started ? started.turnId : null,
