@@ -1,7 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ProactiveSandbox, type SandboxPullRequestInput } from '../src/proactive-sandbox.js';
@@ -122,6 +122,25 @@ test('a replaced checkout at the registered path cannot act for the original rep
   assert.equal(readFileSync(join(root, 'notes.md'), 'utf8'), 'other work');
   assert.equal(git(root, 'status', '--porcelain'), '?? notes.md');
   assert.equal(git(dir, 'rev-parse', branch), git(dir, 'rev-parse', 'main'));
+});
+
+test('swapped checkouts in the same repository cannot borrow a registered matter path', async () => {
+  const dir = repo();
+  const { root, branch } = await sandbox.prepare(dir, 'm-1');
+  const other = join(scratch, `other-${++made}`);
+  git(dir, 'worktree', 'add', '--quiet', '-b', 'user-topic', other, 'main');
+  renameSync(root, root + '-moved');
+  renameSync(other, root);
+  renameSync(root + '-moved', other);
+  writeFileSync(join(root, 'draft.txt'), 'do not commit');
+  assert.equal(git(root, 'branch', '--show-current'), 'user-topic');
+  await assert.rejects(sandbox.prepare(dir, 'm-1'));
+  await assert.rejects(sandbox.commitAll(dir, 'm-1', 'wrong checkout'));
+  await assert.rejects(sandbox.discard(dir, 'm-1'));
+  assert.equal(git(dir, 'rev-parse', branch), git(dir, 'rev-parse', 'main'));
+  assert.equal(git(dir, 'rev-parse', 'user-topic'), git(dir, 'rev-parse', 'main'));
+  assert.equal(git(root, 'status', '--porcelain'), '?? draft.txt');
+  assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), 'do not commit');
 });
 
 test('prepare refuses a branch already checked out elsewhere', async () => {

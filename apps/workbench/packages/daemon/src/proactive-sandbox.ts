@@ -89,11 +89,19 @@ async function ownsSlot(repo: string, registered: Awaited<ReturnType<typeof regi
   if (slot.branch !== branch) {
     throw new HttpError(409, `工作树 ${root} 当前未检出分支 ${branch}，请先核对工作树中的改动`);
   }
-  // Git can retain the old registration when a new repository takes its place.
-  const common = (cwd: string) => git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
-    .then(out => out.replace(/\n$/, ''));
-  const [owner, actual] = await Promise.all([common(repo), common(root)]).catch(() => { throw conflict(); });
-  if (!samePath(owner, actual)) throw conflict();
+  // The registration can outlive its checkout. Check both directions of the
+  // link, including when two worktrees of this repository traded places.
+  const [common, gitDir, head] = await Promise.all([
+    git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+    git(root, ['rev-parse', '--absolute-git-dir']),
+    git(root, ['symbolic-ref', '--quiet', 'HEAD']),
+  ]).then(values => values.map(out => out.replace(/\n$/, ''))).catch(() => { throw conflict(); });
+  if (head !== `refs/heads/${branch}` || !samePath(dirname(gitDir), join(common, 'worktrees'))) throw conflict();
+  let linked: string;
+  try {
+    linked = readFileSync(join(gitDir, 'gitdir'), 'utf8').replace(/\n$/, '');
+  } catch { throw conflict(); }
+  if (!samePath(resolve(gitDir, linked), join(root, '.git'))) throw conflict();
   return true;
 }
 
