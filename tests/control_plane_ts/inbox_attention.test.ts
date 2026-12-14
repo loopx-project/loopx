@@ -98,3 +98,14 @@ test("warnings and unknown or contradictory versions can never be silenced by a 
   assert.throws(() => planInboxAttention({pages: [{...page, scan_complete: false}], confirmed: first.current}));
   assert.throws(() => planInboxAttention({pages: [page], confirmed: [null]}));
 });
+
+test("native reply commands rotate between reads but must agree within one read", () => {
+  const original = {...peer, acknowledge_command: "acknowledge-return --turn-instance-id first"};
+  const next = {...peer, acknowledge_command: "acknowledge-return --turn-instance-id next"};
+  const plan = (...items: unknown[]) => planInboxAttention({confirmed: first.current,
+    pages: [{ok: true, items: [], peer_returns: {items}}]});
+  assert.equal(plan(original).history.length, 1);
+  assert.equal(plan(next).history.length, 1);
+  assert.equal(plan({...next, text: "Correction."}).unread_count, 1);
+  assert.throws(() => plan(original, next));
+});

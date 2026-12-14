@@ -364,7 +364,7 @@ def _read_guidance(result: dict, *, exact: bool) -> None:
         )
 
 
-def _native_opening(args, registry_path, runtime_root, *, session, turn_id, confirmation):
+def _native_opening(args, registry_path, runtime_root, *, session, confirmation, **read_scope):
     """Read a verified native Turn through the same complete Inbox view as managed work."""
     from ..control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
     from ..capabilities.manager_context.inbox_delivery import InboxOpening, confirm_read, read_pages
@@ -381,8 +381,7 @@ def _native_opening(args, registry_path, runtime_root, *, session, turn_id, conf
             return {"ok": True, "read_confirmed": True}
     pages = read_pages(
         read_inbox, root=runtime_root, registry=registry_path, goal_id=goal, agent_id=agent, attention_only=True,
-        workspace=Path.cwd(), caller_goal_ref=reference, turn_instance_id=turn_id,
-        include_remaining_briefs=True,
+        workspace=Path.cwd(), caller_goal_ref=reference, **read_scope,
     )
     opening = InboxOpening(session)
     view = opening.opening(pages, runtime_root=runtime_root, capture=capture_context_recovery,
@@ -655,6 +654,10 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     requested_turn_id=getattr(args, "turn_instance_id", None),
                     context_root=context_root,
                 )
+            # Return reconciliation and assessed summaries belong to the
+            # original reader. Pagination must preserve its observation scope.
+            read_scope = dict(turn_instance_id=turn_id, summarize_assessed_requests=bool(
+                native_read and native_read.summarize_assessed_requests))
             session = None
             if opening and native_read is not None:
                 session = "codex-app:" + os.environ["CODEX_THREAD_ID"]
@@ -665,14 +668,13 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 session = "antigravity:" + normalize_thread_id(os.environ[ANTIGRAVITY_CONVERSATION_ID_ENV])
             if session:
                 result = _native_opening(args, registry_path, runtime_root, session=session,
-                                         turn_id=turn_id, confirmation=confirmation)
+                                         confirmation=confirmation, **read_scope)
             elif confirmation is not None:
                 raise ValueError("Inbox confirmation requires a current bound native Turn")
             else:
                 result = read_inbox(runtime_root, registry_path, args.goal_id, args.agent_id,
                                     workspace=Path.cwd(), cursor=cursor, operation_cursor=operation_cursor,
-                                    request_id=request_id, attention_only=attention_only, turn_instance_id=turn_id,
-                                    summarize_assessed_requests=bool(native_read and native_read.summarize_assessed_requests))
+                                    request_id=request_id, attention_only=attention_only, **read_scope)
                 _read_guidance(result, exact=request_id is not None)
         elif args.manager_inbox_action == "report":
             from ..capabilities.manager_context.roundtrip import report

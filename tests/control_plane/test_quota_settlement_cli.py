@@ -855,7 +855,8 @@ def test_original_native_replan_summarizes_assessed_inbox_requests(tmp_path, mon
         return packet
 
     original = opening()
-    assert fresh in {item["request_id"] for item in original["items"]}
+    assert [item["request_id"] for item in original["items"]] == [fresh]
+    assert original["open_request_summaries"] == compact["open_request_summaries"]
     offered = opening()
     assert offered["read_confirmation"] != original["read_confirmation"]
     assert _invoke_loopx_cli([*markdown, "--confirm-read", original["read_confirmation"]], cwd=project)[0] != 0

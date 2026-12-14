@@ -35,7 +35,9 @@ function messageVersion(section: string, row: JsonObject): string | null {
   } else {
     // The capability rotates on each work Turn. A new result, even under
     // the same key, is always new. Retain the capability only in the source.
-    const {read_token, ...content} = row;
+    // Native Quota also renders the same ephemeral fields into its CLI command.
+    const {read_token, acknowledge_command, ...content} = row;
+    if (acknowledge_command !== undefined && typeof acknowledge_command !== "string") return null;
     if (typeof row.text !== "string" || !row.text.trim()
         || row.result_key != null && (typeof row.result_key !== "string" || !row.result_key)
         || read_token !== undefined && (typeof read_token !== "string" || !BARE_SHA256_PATTERN.test(read_token))) return null;
@@ -53,7 +55,7 @@ export function planInboxAttention(params: JsonObject) {
   }
   const confirmed = new Set(params.confirmed);
   const versions = new Map<string, string>();
-  const peerTokens = new Map<string, unknown>();
+  const peerOffers = new Map<string, string>();
   const history: Array<{pointer: string} & JsonObject> = [];
   let pending = 0, awaiting = 0, returns = 0, repeated = false;
   const pages = params.pages.map((value, pageIndex): JsonObject => {
@@ -71,8 +73,9 @@ export function planInboxAttention(params: JsonObject) {
         if (!version) return true;
         const peer = section === "peer_returns";
         const key = JSON.stringify([section, row.request_id, peer ? row.result_key ?? "conclusion" : null]);
+        const offer = JSON.stringify([row.read_token, row.acknowledge_command]);
         if (versions.has(key)) {
-          if (versions.get(key) !== version || peer && peerTokens.get(key) !== row.read_token)
+          if (versions.get(key) !== version || peer && peerOffers.get(key) !== offer)
             throw new EffectRuntimeRequestError("conflicting Inbox versions");
           // Another stream's cursor repeated the same opening. Keep the first
           // source pointer and count each visible version once.
@@ -80,7 +83,7 @@ export function planInboxAttention(params: JsonObject) {
           return false;
         }
         versions.set(key, version);
-        if (peer) peerTokens.set(key, row.read_token);
+        if (peer) peerOffers.set(key, offer);
         if (!confirmed.has(version)) return true;
         if (peer) returns++;
         else if (section === "items" || row.direction === "incoming") {
