@@ -84,6 +84,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
             "prepare_quota_command_context",
             "validate_quota_command_context_request",
         ),
+        "loopx.cli_commands.quota_request": ("normalize_quota_goal_id",),
         "loopx.cli_commands.quota_failure_report": (
             "QUOTA_EVENT_KINDS",
             "captured_quota_failure_view",
@@ -432,8 +433,14 @@ def handle_quota_command(
         from .quota_receipt import QUOTA_RECEIPT_READBACK_SCHEMA, read_quota_receipt, render_quota_receipt
 
         try:
+            raw_goal_id = getattr(args, "goal_id", None)
+            routed_goal_id = (
+                raw_goal_id.strip()
+                if isinstance(raw_goal_id, str) and raw_goal_id.strip()
+                else raw_goal_id
+            )
             registry_path, runtime_root_arg = _quota_goal_source(
-                registry_path, runtime_root_arg, getattr(args, "goal_id", None),
+                registry_path, runtime_root_arg, routed_goal_id,
             )
         except QuotaCommandValidationError as exc:
             payload = {"ok": False, "schema_version": QUOTA_RECEIPT_READBACK_SCHEMA, "error": str(exc)}
@@ -469,6 +476,10 @@ def handle_quota_command(
 
     def execute() -> int:
         try:
+            if getattr(args, "goal_id", None) is not None:
+                args.goal_id = _export("normalize_quota_goal_id")(
+                    args.goal_id, command=args.quota_command
+                )
             source_registry, source_runtime = _quota_goal_source(
                 registry_path, runtime_root_arg, getattr(args, "goal_id", None),
             )

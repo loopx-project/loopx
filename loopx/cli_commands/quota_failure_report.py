@@ -47,6 +47,7 @@ from ..control_plane.quota.error_codes import (
 from ..control_plane.runtime.effect_client_errors import node_probe_diagnostic_fields
 from ..file_lock import lock_timeout_error_fields
 from ..install_contract import render_host_cli_command
+from ..paths import validate_goal_id_path_segment
 
 QUOTA_EVENT_KINDS = {
     "should-run": "quota_should_run",
@@ -59,16 +60,27 @@ QUOTA_EVENT_KINDS = {
 }
 
 
+def _has_valid_goal_id_for_log(payload: Mapping[str, object]) -> bool:
+    goal_id = payload.get("goal_id")
+    if not isinstance(goal_id, str) or not goal_id.strip():
+        return False
+    try:
+        normalized = validate_goal_id_path_segment(goal_id)
+    except ValueError:
+        return False
+    return not any(ord(ch) < 32 or ord(ch) == 127 for ch in normalized)
+
+
 def should_log_quota(command: str, payload: Mapping[str, object]) -> bool:
-    return command in QUOTA_EVENT_KINDS and (
-        command == "should-run"
-        or (
-            bool(payload.get("ok"))
-            and (
-                bool(payload.get("appended"))
-                or bool(payload.get("receipt_repair_required"))
-            )
-        )
+    if command not in QUOTA_EVENT_KINDS:
+        return False
+    if command == "should-run":
+        if payload.get("error_code") == "QUOTA_VALIDATION_FAILED" and not _has_valid_goal_id_for_log(payload):
+            return False
+        return True
+    return bool(payload.get("ok")) and (
+        bool(payload.get("appended"))
+        or bool(payload.get("receipt_repair_required"))
     )
 
 
@@ -635,6 +647,8 @@ def quota_validation_failure_payload(
             "runtime_root": runtime_root_arg,
             "error_code": "QUOTA_VALIDATION_FAILED",
             "error": str(exc),
+            "reason": str(exc),
+            "recommended_action": "fix the command arguments before retrying",
             "summary": {
                 "registered_goals": 0,
                 "health_blockers": 0,

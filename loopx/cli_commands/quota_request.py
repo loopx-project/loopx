@@ -4,6 +4,7 @@ import argparse
 
 from ..control_plane.quota.error_codes import QuotaCommandValidationError
 from ..control_plane.todos.contract import TODO_CONTINUATION_POLICY_VALUES
+from ..paths import validate_goal_id_path_segment
 
 QUOTA_SHOULD_RUN_DETAIL_SECTIONS = (
     "scheduler",
@@ -124,6 +125,37 @@ def register_quota_monitor_poll_request_arguments(
         )
 
 
+def normalize_quota_goal_id(goal_id: object, *, command: str) -> str | None:
+    """Validate and trim `--goal-id` for quota CLI commands.
+
+    Only an omitted `--goal-id` (`None`) requests whole-registry scope on
+    `status`/`plan`; explicit blank values and path-traversal or control-char
+    segments fail closed as typed validation errors before collection or routing.
+    """
+    if goal_id is None:
+        if command not in {"status", "plan"}:
+            raise QuotaCommandValidationError(
+                f"`loopx quota {command}` requires --goal-id"
+            )
+        return None
+    raw = str(goal_id)
+    if not raw.strip():
+        if command not in {"status", "plan"}:
+            raise QuotaCommandValidationError(
+                f"`loopx quota {command}` requires --goal-id"
+            )
+        raise QuotaCommandValidationError("goal id is required")
+    try:
+        normalized = validate_goal_id_path_segment(raw)
+    except ValueError as exc:
+        raise QuotaCommandValidationError(str(exc)) from exc
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in normalized):
+        raise QuotaCommandValidationError(
+            "goal id must not include control characters"
+        )
+    return normalized
+
+
 def validate_quota_command_request(args: argparse.Namespace) -> None:
     command = args.quota_command
     if getattr(args, "settled_replan_turn_id", None) is not None and not getattr(
@@ -170,10 +202,9 @@ def validate_quota_command_request(args: argparse.Namespace) -> None:
             "--delivery-workspace-path is only valid with `loopx quota spend-slot`"
         )
     begin_turn = bool(getattr(args, "begin_turn", False))
-    if command not in {"status", "plan"} and not getattr(args, "goal_id", None):
-        raise QuotaCommandValidationError(
-            f"`loopx quota {command}` requires --goal-id"
-        )
+    args.goal_id = normalize_quota_goal_id(
+        getattr(args, "goal_id", None), command=command
+    )
     scheduler_commands = {
         "scheduler-ack",
         "scheduler-ack-current",
