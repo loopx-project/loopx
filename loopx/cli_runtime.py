@@ -1396,7 +1396,7 @@ def _run_full_cli(raw_argv: list[str]) -> int:
         from .python_install_owner import split_cli_command_order
 
         command = _top_level_command(raw_argv)
-        order = split_cli_command_order() if command else ()
+        order = split_cli_command_order()
         if order and command not in order:
             # Only reject. Known commands still belong to the full parser.
             parser, subparsers = build_cli_parser()

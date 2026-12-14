@@ -1544,6 +1544,10 @@ def test_split_unknown_command_keeps_full_diagnostic_without_importing_providers
         for prefix in ([], ["--format=json"], ["--format", "bad"]):
             argv = [*prefix, "no-such-command", "--help"]
             assert rejected(cli_runtime.main, argv) == rejected(parser.parse_args, argv)
+        # A rejected global option can reach compatibility parsing without
+        # a command. Keep the full usage text without loading its handlers.
+        for argv in (["--registry"], ["--unknown"], ["--", "no-such-command"]):
+            assert rejected(cli_runtime._run_full_cli, argv) == rejected(parser.parse_args, argv)
 
     # A truncated but valid JSON list must not hide a real command.
     index.write_bytes(b'["version"]')
