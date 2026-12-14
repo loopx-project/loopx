@@ -10,11 +10,13 @@ from ..attached_session import (
     bind_attached_agent_session,
     claim_attached_agent_turn,
     complete_attached_agent_turn,
-    load_attached_session_registry,
     render_attached_session_broker_markdown,
 )
 from ..chat_store import CHAT_SESSION_MODE_ATTACHED, ChatSessionStore
-from ..paths import resolve_runtime_root
+from .worker_bridge_validation import (
+    resolve_attached_session_context,
+    validate_non_attached_worker_bridge_inputs,
+)
 from ..worker_bridge import (
     ATTACHED_SESSION_BRIDGE_COMMANDS,
     DEFAULT_ACTIVE_USER_CODEX_BIN,
@@ -416,12 +418,14 @@ def handle_worker_bridge_command(
     renderer = render_worker_bridge_install_contract_markdown
     try:
         if args.worker_bridge_command in ATTACHED_SESSION_BRIDGE_COMMANDS:
-            effective_registry_path = registry_path or Path(args.registry)
-            registry = load_attached_session_registry(effective_registry_path)
-            runtime_root = resolve_runtime_root(
+            (
+                effective_registry_path,
                 registry,
-                args.runtime_root,
-                registry_path=effective_registry_path,
+                runtime_root,
+                response_source,
+            ) = resolve_attached_session_context(
+                args,
+                registry_path=registry_path,
             )
             store = ChatSessionStore(runtime_root)
             renderer = render_attached_session_broker_markdown
@@ -463,11 +467,12 @@ def handle_worker_bridge_command(
                     wait_seconds=args.wait_seconds,
                 )
             else:
-                if args.response_json == "-":
+                if response_source == "-":
                     response = json.loads(sys.stdin.read())
                 else:
+                    assert isinstance(response_source, Path)
                     response = json.loads(
-                        Path(args.response_json).expanduser().read_text(encoding="utf-8")
+                        response_source.read_text(encoding="utf-8")
                     )
                 if not isinstance(response, dict):
                     raise ValueError("response JSON must be an object")
@@ -482,96 +487,100 @@ def handle_worker_bridge_command(
                     completion_id=args.completion_id,
                     response=response,
                 )
-        elif args.worker_bridge_command == "contract":
-            payload = build_worker_bridge_install_contract(
-                project_root=args.project_root,
-                runtime_root=args.worker_bridge_runtime_root,
-                python_bin=args.python_bin,
-                module=args.module,
-                scan_path=args.scan_path,
-                counter_trace_json=args.counter_trace_json,
-                classification=args.classification,
-            )
-        elif args.worker_bridge_command == "active-user-contract":
-            payload = build_active_user_intervention_channel_contract(
-                project_root=args.project_root,
-                runtime_root=args.active_user_runtime_root,
-                python_bin=args.python_bin,
-                module=args.module,
-                feed_jsonl=args.feed_jsonl,
-                observation_json=args.observation_json,
-                counter_trace_json=args.counter_trace_json,
-                classification=args.classification,
-                min_interval_seconds=args.min_interval_seconds,
-                max_interventions_per_task=args.max_interventions_per_task,
-            )
-        elif args.worker_bridge_command == "active-user-codex-simulator-contract":
-            payload = build_active_user_codex_simulator_contract(
-                project_root=args.project_root,
-                python_bin=args.python_bin,
-                module=args.module,
-                codex_bin=args.codex_bin,
-                context_dir=args.context_dir,
-                prompt_json=args.prompt_json,
-                simulator_output_json=args.simulator_output_json,
-                simulator_output_schema_json=args.simulator_output_schema_json,
-                feed_jsonl=args.feed_jsonl,
-            )
-        elif args.worker_bridge_command == "active-user-intervention":
-            payload = build_active_user_intervention(
-                seq=args.seq,
-                message=args.message,
-                trigger=args.trigger,
-                channel=args.channel,
-                created_after_worker_start=not bool(args.before_worker_start),
-            )
-            if args.jsonl:
-                print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
-                return 0
-        elif args.worker_bridge_command == "active-user-simulator-output":
-            if args.simulator_output_json == "-":
-                simulator_output = json.loads(sys.stdin.read())
-            else:
-                simulator_output = json.loads(
-                    Path(args.simulator_output_json)
-                    .expanduser()
-                    .read_text(encoding="utf-8")
-                )
-            payload = build_active_user_intervention_from_simulator_output(
-                seq=args.seq,
-                simulator_output=simulator_output,
-                created_after_worker_start=not bool(args.before_worker_start),
-            )
-            if args.jsonl:
-                print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
-                return 0
         else:
-            payload = observe_active_user_intervention_feed(
-                args.feed_jsonl,
-                worker_start_seq=args.worker_start_seq,
-            )
-            if args.observation_json:
-                payload["observation_written"] = write_active_user_observation_file(
-                    args.observation_json,
-                    payload,
+            validated = validate_non_attached_worker_bridge_inputs(args)
+            if args.worker_bridge_command == "contract":
+                payload = build_worker_bridge_install_contract(
+                    project_root=args.project_root,
+                    runtime_root=args.worker_bridge_runtime_root,
+                    python_bin=args.python_bin,
+                    module=args.module,
+                    scan_path=args.scan_path,
+                    counter_trace_json=args.counter_trace_json,
+                    classification=args.classification,
                 )
-            if args.counter_trace_json:
-                payload["counter_trace_written"] = (
-                    append_worker_bridge_counter_trace_row(
-                        args.counter_trace_json,
-                        command="active_user_observe",
-                        ok=bool(payload.get("ok")),
-                        goal_id=args.goal_id,
-                        mode=args.bridge_mode,
-                        classification=args.classification,
-                        observed_after_worker_start=payload.get(
-                            "observed_after_worker_start"
-                        ),
-                        worker_observation_proof=payload.get(
-                            "worker_observation_proof"
-                        ),
+            elif args.worker_bridge_command == "active-user-contract":
+                payload = build_active_user_intervention_channel_contract(
+                    project_root=args.project_root,
+                    runtime_root=args.active_user_runtime_root,
+                    python_bin=args.python_bin,
+                    module=args.module,
+                    feed_jsonl=args.feed_jsonl,
+                    observation_json=args.observation_json,
+                    counter_trace_json=args.counter_trace_json,
+                    classification=args.classification,
+                    min_interval_seconds=args.min_interval_seconds,
+                    max_interventions_per_task=args.max_interventions_per_task,
+                )
+            elif args.worker_bridge_command == "active-user-codex-simulator-contract":
+                payload = build_active_user_codex_simulator_contract(
+                    project_root=args.project_root,
+                    python_bin=args.python_bin,
+                    module=args.module,
+                    codex_bin=args.codex_bin,
+                    context_dir=args.context_dir,
+                    prompt_json=args.prompt_json,
+                    simulator_output_json=args.simulator_output_json,
+                    simulator_output_schema_json=args.simulator_output_schema_json,
+                    feed_jsonl=args.feed_jsonl,
+                )
+            elif args.worker_bridge_command == "active-user-intervention":
+                payload = build_active_user_intervention(
+                    seq=args.seq,
+                    message=args.message,
+                    trigger=args.trigger,
+                    channel=args.channel,
+                    created_after_worker_start=not bool(args.before_worker_start),
+                )
+                if args.jsonl:
+                    print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+                    return 0
+            elif args.worker_bridge_command == "active-user-simulator-output":
+                sim_source = validated["simulator_output_source"]
+                if sim_source == "-":
+                    simulator_output = json.loads(sys.stdin.read())
+                else:
+                    assert isinstance(sim_source, Path)
+                    simulator_output = json.loads(
+                        sim_source.read_text(encoding="utf-8")
                     )
+                payload = build_active_user_intervention_from_simulator_output(
+                    seq=args.seq,
+                    simulator_output=simulator_output,
+                    created_after_worker_start=not bool(args.before_worker_start),
                 )
+                if args.jsonl:
+                    print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+                    return 0
+            else:
+                payload = observe_active_user_intervention_feed(
+                    validated["feed_path"],
+                    worker_start_seq=args.worker_start_seq,
+                )
+                obs_path = validated["observation_path"]
+                if isinstance(obs_path, Path):
+                    payload["observation_written"] = write_active_user_observation_file(
+                        obs_path,
+                        payload,
+                    )
+                trace_path = validated["counter_trace_path"]
+                if isinstance(trace_path, Path):
+                    payload["counter_trace_written"] = (
+                        append_worker_bridge_counter_trace_row(
+                            trace_path,
+                            command="active_user_observe",
+                            ok=bool(payload.get("ok")),
+                            goal_id=args.goal_id,
+                            mode=args.bridge_mode,
+                            classification=args.classification,
+                            observed_after_worker_start=payload.get(
+                                "observed_after_worker_start"
+                            ),
+                            worker_observation_proof=payload.get(
+                                "worker_observation_proof"
+                            ),
+                        )
+                    )
     except Exception as exc:
         payload = {
             "ok": False,
