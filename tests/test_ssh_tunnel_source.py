@@ -15,7 +15,10 @@ from loopx.chat.ssh_source_api import SshSourceRequestMixin
 from loopx.control_plane.goals.ssh_lifecycle_transport import (
     apply_ssh_goal_lifecycle,
 )
-from loopx.control_plane.status.ssh_tunnel import ensure_ssh_source
+from loopx.control_plane.status.ssh_tunnel import (
+    SshTunnelError,
+    ensure_ssh_source,
+)
 from loopx.global_registry import sync_project_registry_to_global
 from loopx.history import load_registry
 
@@ -58,12 +61,13 @@ def test_ensure_ssh_source_opens_tunnel_and_returns_status_url() -> None:
 
 
 def test_ensure_ssh_source_starts_remote_status_when_missing() -> None:
+    calls: list[list[str]] = []
     probe_count = 0
 
     def fake_loopback(port: int, **kwargs: object) -> bool:
         nonlocal probe_count
         probe_count += 1
-        return probe_count >= 4
+        return probe_count >= 2
 
     with mock.patch(
         "loopx.control_plane.status.ssh_tunnel.configured_ssh_host_aliases",
@@ -75,12 +79,141 @@ def test_ensure_ssh_source_starts_remote_status_when_missing() -> None:
     ), mock.patch(
         "loopx.control_plane.status.ssh_tunnel._start_remote_status", return_value=None
     ) as start_remote, mock.patch(
-        "loopx.control_plane.status.ssh_tunnel.subprocess.run", return_value=None
+        "loopx.control_plane.status.ssh_tunnel.subprocess.run",
+        side_effect=lambda args, **kwargs: calls.append(list(args)),
     ):
-        result = ensure_ssh_source("ark-devbox", 8877, wait_seconds=0.01)
+        result = ensure_ssh_source("ark-devbox", 8877, wait_seconds=0.05)
 
     start_remote.assert_called_once_with("ark-devbox")
+    assert len(calls) == 1
+    assert calls[0][0] == "ssh"
     assert result["remote_started"] is True
+
+
+def test_ensure_ssh_source_does_not_open_tunnel_when_remote_loopx_is_missing() -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(args))
+        raise subprocess.CalledProcessError(
+            returncode=127,
+            cmd=args,
+            stderr="loopx not found on remote\n",
+        )
+
+    with mock.patch(
+        "loopx.control_plane.status.ssh_tunnel.configured_ssh_host_aliases",
+        return_value=["ark-devbox"],
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._loopback_status_ok", return_value=False
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._remote_status_ok", return_value=False
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel.subprocess.run", side_effect=fake_run
+    ):
+        with pytest.raises(SshTunnelError, match="loopx not found on remote") as exc_info:
+            ensure_ssh_source("ark-devbox", 8877, wait_seconds=0.01)
+
+    assert exc_info.value.status_code == 502
+    assert len(calls) == 1
+    assert "-L" not in calls[0]
+
+
+def test_ensure_ssh_source_surfaces_tunnel_stderr_and_timeouts() -> None:
+    def fake_tunnel_failure(args: list[str], **kwargs: object) -> None:
+        stderr_file = kwargs.get("stderr")
+        if stderr_file is not None and hasattr(stderr_file, "write"):
+            stderr_file.write(b"channel_setup_fwd_listener_tcpip: cannot listen to port: 8877\n")
+            stderr_file.flush()
+        raise subprocess.CalledProcessError(returncode=255, cmd=args)
+
+    with mock.patch(
+        "loopx.control_plane.status.ssh_tunnel.configured_ssh_host_aliases",
+        return_value=["ark-devbox"],
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._loopback_status_ok", return_value=False
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._remote_status_ok", return_value=True
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel.subprocess.run",
+        side_effect=fake_tunnel_failure,
+    ):
+        with pytest.raises(SshTunnelError, match="cannot listen to port: 8877") as exc_info:
+            ensure_ssh_source("ark-devbox", 8877, wait_seconds=0.01)
+
+    assert exc_info.value.status_code == 502
+
+    with mock.patch(
+        "loopx.control_plane.status.ssh_tunnel.configured_ssh_host_aliases",
+        return_value=["ark-devbox"],
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._loopback_status_ok", return_value=False
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._remote_status_ok", return_value=False
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel.subprocess.run",
+        side_effect=subprocess.TimeoutExpired(cmd=["ssh"], timeout=25),
+    ):
+        with pytest.raises(SshTunnelError, match="Timed out starting remote") as timeout_info:
+            ensure_ssh_source("ark-devbox", 8877, wait_seconds=0.01)
+
+    assert timeout_info.value.status_code == 504
+
+
+def test_ensure_ssh_source_reuses_existing_tunnel_after_restarting_remote_status() -> None:
+    probe_count = 0
+
+    def fake_loopback(port: int, **kwargs: object) -> bool:
+        nonlocal probe_count
+        probe_count += 1
+        return probe_count >= 2
+
+    with mock.patch(
+        "loopx.control_plane.status.ssh_tunnel.configured_ssh_host_aliases",
+        return_value=["ark-devbox"],
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._loopback_status_ok", fake_loopback
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._remote_status_ok", return_value=False
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._start_remote_status", return_value=None
+    ) as start_remote, mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._open_local_tunnel",
+        side_effect=SshTunnelError("Address already in use", status_code=502),
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._loopback_port_listening",
+        return_value=True,
+    ):
+        result = ensure_ssh_source("ark-devbox", 8877, wait_seconds=0.05)
+
+    start_remote.assert_called_once_with("ark-devbox")
+    assert result == {
+        "ok": True,
+        "status_url": "http://127.0.0.1:8877/status.json",
+        "tunnel_required": True,
+        "remote_started": True,
+    }
+
+
+def test_ensure_ssh_source_raises_bind_error_when_port_occupied_by_unrelated_service() -> None:
+    with mock.patch(
+        "loopx.control_plane.status.ssh_tunnel.configured_ssh_host_aliases",
+        return_value=["ark-devbox"],
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._loopback_status_ok", return_value=False
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._remote_status_ok", return_value=False
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._start_remote_status", return_value=None
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._open_local_tunnel",
+        side_effect=SshTunnelError("Address already in use", status_code=502),
+    ), mock.patch(
+        "loopx.control_plane.status.ssh_tunnel._loopback_port_listening",
+        return_value=True,
+    ):
+        with pytest.raises(SshTunnelError, match="Address already in use"):
+            ensure_ssh_source("ark-devbox", 8877, wait_seconds=0.01)
 
 
 def test_ensure_ssh_source_rejects_unknown_alias() -> None:
@@ -101,6 +234,8 @@ def test_ensure_ssh_source_rejects_invalid_port() -> None:
             ensure_ssh_source("ark-devbox", 22)
         with pytest.raises(ValueError, match="local tunnel port"):
             ensure_ssh_source("ark-devbox", "8877")
+        with pytest.raises(ValueError, match="local tunnel port"):
+            ensure_ssh_source("ark-devbox", True)
 
 
 class _SshSourceHandler(SshSourceRequestMixin):
@@ -157,6 +292,40 @@ def test_ssh_source_request_mixin_rejects_non_loopback_server() -> None:
     assert handler.errors == [
         ("SSH source management requires a loopback LoopX Chat server.", 403)
     ]
+
+
+def test_ssh_source_request_mixin_maps_tunnel_and_subprocess_errors() -> None:
+    handler = _SshSourceHandler()
+    with mock.patch(
+        "loopx.chat.ssh_source_api.ensure_ssh_source",
+        side_effect=SshTunnelError(
+            "LoopX is not installed on SSH host 'ark-devbox' (loopx not found on remote).",
+            status_code=502,
+        ),
+    ):
+        handler._ssh_source_ensure()
+    assert handler.errors == [
+        (
+            "LoopX is not installed on SSH host 'ark-devbox' (loopx not found on remote).",
+            502,
+        )
+    ]
+
+    timeout_handler = _SshSourceHandler()
+    with mock.patch(
+        "loopx.chat.ssh_source_api.ensure_ssh_source",
+        side_effect=subprocess.TimeoutExpired(cmd=["ssh"], timeout=25),
+    ):
+        timeout_handler._ssh_source_ensure()
+    assert timeout_handler.errors == [("SSH tunnel setup timed out.", 504)]
+
+    os_handler = _SshSourceHandler()
+    with mock.patch(
+        "loopx.chat.ssh_source_api.ensure_ssh_source",
+        side_effect=OSError("ssh executable not found"),
+    ):
+        os_handler._ssh_source_ensure()
+    assert os_handler.errors == [("SSH tunnel setup failed: ssh executable not found", 502)]
 
 
 def test_apply_ssh_goal_lifecycle_uses_remote_typed_contract_without_local_fallback() -> None:
