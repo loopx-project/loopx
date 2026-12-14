@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 
@@ -307,18 +308,114 @@ def _boundary_kind_from_classification(classification: str) -> str:
     }.get(classification, "unknown_registry_boundary")
 
 
+def _registry_boundary_error(
+    path_label: str,
+    *,
+    exists: bool,
+    error: str,
+) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "schema_version": "loopx_registry_boundary_v0",
+        "path_label": path_label,
+        "path_recorded": False,
+        "exists": exists,
+        "error": error,
+    }
+
+
+def _public_safe_boundary_os_error(exc: OSError) -> str:
+    detail = str(exc.strerror or "").strip()
+    return (
+        f"registry file could not be read: {detail}"
+        if detail
+        else "registry file could not be read"
+    )
+
+
+def _sanitize_boundary_error(
+    message: str,
+    *,
+    path: Path,
+    expanded: Path,
+    path_label: str,
+) -> str:
+    text = message.strip()
+    if not text:
+        return "invalid registry file"
+    replacement = path_label or "<registry>"
+    candidates = {str(path), str(expanded)}
+    try:
+        candidates.add(str(expanded.resolve()))
+    except OSError:
+        pass
+    for candidate in sorted(candidates, key=len, reverse=True):
+        if candidate and candidate != replacement:
+            text = text.replace(candidate, replacement)
+    return text
+
+
 def inspect_registry_boundary(path: Path) -> dict[str, Any]:
+    if not os.fspath(path).strip():
+        return _registry_boundary_error(
+            "",
+            exists=False,
+            error="registry path must not be blank",
+        )
     expanded = path.expanduser()
-    if not expanded.exists():
-        return {
-            "ok": False,
-            "schema_version": "loopx_registry_boundary_v0",
-            "path_label": expanded.name,
-            "path_recorded": False,
-            "exists": False,
-            "error": "registry file does not exist",
-        }
-    payload = load_registry(expanded)
+    path_label = expanded.name
+    try:
+        stat_result = expanded.stat()
+    except FileNotFoundError:
+        return _registry_boundary_error(
+            path_label,
+            exists=False,
+            error="registry file does not exist",
+        )
+    except OSError as exc:
+        return _registry_boundary_error(
+            path_label,
+            exists=False,
+            error=_public_safe_boundary_os_error(exc),
+        )
+    if stat.S_ISDIR(stat_result.st_mode):
+        return _registry_boundary_error(
+            path_label,
+            exists=True,
+            error="registry path is a directory, not a file",
+        )
+    if not stat.S_ISREG(stat_result.st_mode):
+        return _registry_boundary_error(
+            path_label,
+            exists=True,
+            error="registry path is not a regular file",
+        )
+    try:
+        payload = load_registry(expanded)
+        validated_registry_goals(payload)
+    except FileNotFoundError:
+        return _registry_boundary_error(
+            path_label,
+            exists=False,
+            error="registry file does not exist",
+        )
+    except OSError as exc:
+        return _registry_boundary_error(
+            path_label,
+            exists=True,
+            error=_public_safe_boundary_os_error(exc),
+        )
+    except ValueError as exc:
+        return _registry_boundary_error(
+            path_label,
+            exists=True,
+            error=_sanitize_boundary_error(
+                str(exc),
+                path=path,
+                expanded=expanded,
+                path_label=path_label,
+            ),
+        )
     markers = registry_private_markers(payload)
     classification = classify_registry_boundary(expanded, payload, markers)
     git = _registry_git_probe(expanded)
@@ -341,9 +438,10 @@ def inspect_registry_boundary(path: Path) -> dict[str, Any]:
     if classification == "public_safe_projection" and not github_push_allowed:
         risks.append("public_safe_projection_is_not_runtime_publish_artifact")
 
-    goal_count = len(registry_goals(payload))
+    goals = registry_goals(payload)
+    goal_count = len(goals)
     authority_source_count = 0
-    for goal in registry_goals(payload):
+    for goal in goals:
         sources = goal.get("authority_sources")
         if isinstance(sources, list):
             authority_source_count += len(sources)
