@@ -208,19 +208,27 @@ def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, mon
     assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes()[before:].splitlines()) == 1
 
 
-@pytest.mark.parametrize("provider,legacy", [("file", True), ("sqlite", False)])
+@pytest.mark.parametrize("provider,legacy,interrupt", [
+    ("file", True, False), ("sqlite", False, False), ("file", True, True), ("sqlite", False, True),
+    ("file", False, "lost"), ("sqlite", True, "lost"),
+    ("file", False, "portfolio"), ("sqlite", False, "portfolio"),
+])
 def test_managed_limit_uses_the_original_quota_review_then_one_new_segment(
-    steward, tmp_path, monkeypatch, provider, legacy,
+    steward, tmp_path, monkeypatch, provider, legacy, interrupt,
 ):
     """A periodic ACK before the limit cannot consume the final slot's review."""
     from loopx.capabilities.native_chat import managed_route
     from loopx.control_plane.turn_driver.loop_controller import DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
 
-    from test_managed_progress_recovery import _managed_progress
+    from test_managed_progress_recovery import _managed_progress, _repair_failed_turn
 
     service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     agent = owner["agent_id"]
+    if interrupt == "portfolio":
+        from test_managed_displaced_progress import _add_sibling, _select_task
+        sibling = _add_sibling(runtime, owner)
+        _select_task(monkeypatch, task)
     cap = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
     cadence = {"execution_replan_after_todos": 5} if legacy else {"execution_replan_after_turns": cap - 2}
     assert configure_goal(registry_path=runtime.registry_path, goal_id=owner["goal_id"], **cadence, execute=True)["ok"]
@@ -255,6 +263,8 @@ def test_managed_limit_uses_the_original_quota_review_then_one_new_segment(
         vision["vision_patch"]["acceptance_summary"] = f"Validate readiness group {len(reviews) + 1}."
         if len(reviews) != 2:
             vision["todo_delta"] = [f"retain:{task}"]
+        elif interrupt == "portfolio":
+            vision["todo_delta"] = [f"retain:{sibling}"]
         elif not legacy:
             vision["todo_delta"] = [f"retain:{unclaimed}"]
         reply["agent_vision_json"] = json.dumps(vision)
@@ -276,10 +286,43 @@ def test_managed_limit_uses_the_original_quota_review_then_one_new_segment(
     for index in range(1, cap):
         if index == cap - 2:
             step("replan_required")
+        if index == cap - 1 and interrupt == "portfolio":
+            break
         assert step("validated_progress")["client_turn_id"] == f"{original}.progress.{index}"
 
     def preview():
         return continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+
+    if interrupt == "portfolio":
+        from loopx import quota
+        from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+        from loopx.capabilities.native_chat import managed_progress
+
+        preview_slot = quota.build_quota_slot_preview
+
+        def stale_slot(*args, **kwargs):
+            if not kwargs.get("dry_run"):
+                raise StaleCanonicalQuotaSourceError("Concurrent work changed the snapshot.")
+            return preview_slot(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(quota, "build_quota_slot_preview", stale_slot)
+            last = finish(runtime, continuation.advance_idle_session(service, actor))
+        assert last["client_turn_id"] == f"{original}.progress.{cap - 1}"
+        failed = last["response"]["native_loopx"]
+        assert failed["agent_selection"]["todo_id"] == task and failed["result_kind"] == "quota_spend_failed"
+        saved = capture.read_bytes()
+        registry, root = managed_route.native_goal_source(runtime, actor["goal_id"])
+        _repair_failed_turn(registry, root, last["loopx_request"], failed)
+        assert managed_progress.settle_idle_progress(service, actor)
+        assert capture.read_bytes() == saved
+        assert preview()["effective_action"] == "autonomous_replan_required"
+        reviewed = step("replan_required")
+        assert managed_route._reviewed_work(runtime, actor, reviewed) == {sibling}
+        store._advancement_discovery = None
+        assert preview()["effective_action"] == "normal_run"
+        assert step("validated_progress")["loopx_request"]["todo_id"] == sibling
+        return
 
     if not legacy:
         unclaimed = cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
@@ -299,7 +342,66 @@ def test_managed_limit_uses_the_original_quota_review_then_one_new_segment(
     assert continuation.advance_idle_session(service, actor) is None
     assert continuation.continuation_status(runtime, store.load_session(sid))["next_eligible_at_ms"] == end + 60_000
     now_ms += 1
-    reviewed = step("replan_required")
+
+    from loopx import quota
+    from loopx.cli_commands import turn_run_once
+    from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+    # The first snapshot becomes stale after validation. With a second
+    # rejection the original operator retry must still recover the review.
+    attempts = []
+    perform = turn_run_once.refresh_state_run if legacy else quota.build_quota_slot_preview
+
+    def conflict(*args, **kwargs):
+        if not kwargs.get("dry_run"):
+            attempts.append(kwargs.get("turn_instance_id"))
+            if interrupt or len(attempts) == 1:
+                raise StaleCanonicalQuotaSourceError("another writer advanced the snapshot")
+        return perform(*args, **kwargs)
+
+    from loopx.control_plane.quota import spend_commit
+    from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+    commit = spend_commit.effect_runtime_result
+
+    def lose_reply(method, request, **kwargs):
+        if method != "quota.spend.commit" or request.get("execute") is not True:
+            return commit(method, request, **kwargs)
+        if request.get("operation") == "verify_committed":
+            raise OSError("probe unavailable")
+        commit(method, request, **kwargs)
+        raise EffectRuntimeResponseAmbiguous(method, timeout=10)
+
+    with monkeypatch.context() as patch:
+        if interrupt == "lost":
+            patch.setattr(spend_commit, "effect_runtime_result", lose_reply)
+        elif legacy:
+            patch.setattr(turn_run_once, "refresh_state_run", conflict)
+        else:
+            patch.setattr(quota, "build_quota_slot_preview", conflict)
+        reviewed = finish(runtime, continuation.advance_idle_session(service, actor))
+    if interrupt != "lost":
+        assert attempts == [reviewed["loopx_request"]["turn_instance_id"]] * 2
+    if interrupt:
+        failure = reviewed["response"]["native_loopx"]
+        if interrupt == "lost":
+            assert "receipt" not in failure and failure["journal_observation"]["journal_status"] == "in_progress"
+        else:
+            assert failure["result_kind"] == ("writeback_failed" if legacy else "quota_spend_failed"), failure
+        assert not managed_route._reviewed_work(runtime, actor, reviewed)
+        saved = capture.read_bytes()
+        registry, root = managed_route.native_goal_source(runtime, actor["goal_id"])
+        with managed_route.segment_review_scope(runtime, store, actor):
+            repaired = _repair_failed_turn(registry, root, reviewed["loopx_request"], failure)
+        assert repaired["status"] == "committed" and repaired["result_kind"] == "replan_required"
+        assert store.load_turn(sid, reviewed["turn_id"]) == reviewed and capture.read_bytes() == saved
+        for change in ({"replayed": True}, {"effects": {}}, {"quota_slot_spend_count": 1},
+                       {"receipt": {**failure.get("receipt", {}), "settlement_effect_id": "other"}}):
+            altered = {**reviewed, "response": {"native_loopx": {**failure, **change}}}
+            assert not managed_route._reviewed_work(runtime, actor, altered)
+        store._advancement_discovery = None
+    else:
+        result = reviewed["response"]["native_loopx"]
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1, result
     assert reviewed["client_turn_id"] == missing["client_turn_id"] + ".review.1"
     assert reviews[-1]["obligation_id"] == reviews[-2]["obligation_id"]
     assert managed_route._reviewed_work(runtime, actor, reviewed) == {task}

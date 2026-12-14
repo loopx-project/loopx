@@ -607,7 +607,7 @@ def _next_advancement(
         result = _completed_native_execution(turn)
         if result and result.get("ok") is False:
             from .managed_progress import recovered_progress
-            result = recovered_progress(store, turn)
+            result = recovered_progress(store, turn, controller=controller)
             if i == len(attempts) - 1:
                 final_recovery = result
         substituted = result is None
