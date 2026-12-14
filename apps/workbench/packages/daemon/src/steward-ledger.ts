@@ -40,6 +40,18 @@ import {
   type StewardReplyRecoveryDeps,
 } from './steward-reply-recovery.js';
 import type { ThreadManager, ThreadView } from './threads.js';
+import {
+  DisabledSessionRetrievalProvider,
+  isWorkerSessionRetrievalEnabled,
+  opaqueSessionRef,
+  parseSessionRetrievalInput,
+  resolveScopedSessionTargets,
+  WorkbenchSessionRetrievalProvider,
+  WorkerSessionRetrieval,
+  WORKER_SESSION_SCOPE_SCHEMA,
+  type WorkerSessionBindingTarget,
+  type WorkerSessionRetrievalResponse,
+} from './worker-session-retrieval.js';
 
 const EXTERNAL_HISTORY_CONCURRENCY = 4;
 
@@ -425,6 +437,8 @@ export class StewardLedgerService {
   readonly supervision: StewardSupervisionService;
   readonly inbox: StewardInboxService;
   readonly replyRecovery: StewardReplyRecoveryService;
+  private readonly disabledSessionRetrieval = new WorkerSessionRetrieval(new DisabledSessionRetrievalProvider());
+  private sessionRetrieval: WorkerSessionRetrieval | null = null;
   readonly credentialPath: string;
   readonly credentialFile: string;
   readonly socketPath: string;
@@ -517,7 +531,7 @@ export class StewardLedgerService {
     }
   }
 
-  private readonly mainTokens = new Map<string, { token: string; threadId: string; goalId: string }>();
+  private readonly mainTokens = new Map<string, { token: string; threadId: string; goalId: string; instance: string | null }>();
 
   /** Read the current LoopX Goal binding for a thread, if any. */
   loopxBinding(threadId: string): LoopxBinding | null {
@@ -529,9 +543,10 @@ export class StewardLedgerService {
     const binding = this.deps.loopx?.binding(threadId);
     if (!binding?.goalId) return undefined;
     let entry = this.mainTokens.get(threadId);
-    if (!entry || entry.goalId !== binding.goalId) {
+    if (!entry || entry.goalId !== binding.goalId || (entry.instance !== binding.goalInstanceId && this.isSessionRetrievalEnabled())) {
       entry = {
         token: randomBytes(32).toString('hex'),
+        instance: binding.goalInstanceId,
         threadId,
         goalId: binding.goalId,
       };
@@ -566,6 +581,136 @@ export class StewardLedgerService {
       }
     }
     throw new HttpError(403, 'unauthorized_caller_role');
+  }
+
+  isSessionRetrievalEnabled(): boolean {
+    return isWorkerSessionRetrievalEnabled(this.deps.store);
+  }
+
+  private getSessionRetrieval(): WorkerSessionRetrieval {
+    if (!this.isSessionRetrievalEnabled()) {
+      return this.disabledSessionRetrieval;
+    }
+    if (!this.sessionRetrieval) {
+      this.sessionRetrieval = new WorkerSessionRetrieval(new WorkbenchSessionRetrievalProvider(this.deps.store));
+    }
+    return this.sessionRetrieval;
+  }
+
+  /**
+   * High-frequency Controller -> Worker session retrieval over existing Steward / Goal-main credentials.
+   * Requires no chat collaboration toggle; child worker threads lack main credentials and cannot invoke it.
+   */
+  retrieveSession(
+    caller: { role: 'supervisor' } | { role: 'main_conversation'; threadId: string; goalId: string },
+    rawParams: Record<string, unknown>,
+  ): WorkerSessionRetrievalResponse {
+    if (rawParams.scope === 'peers') {
+      if (caller.role !== 'main_conversation' ||
+          this.mainTokens.get(caller.threadId)?.instance !== this.loopxBinding(caller.threadId)?.goalInstanceId) {
+        throw new HttpError(403, 'unauthorized_caller_role');
+      }
+      return this.deps.manager.references.retrieveSession(caller.threadId, rawParams, caller.goalId);
+    }
+    if (rawParams.scope !== undefined && rawParams.scope !== 'workers') throw new HttpError(400, 'invalid_session_scope');
+    const parsed = parseSessionRetrievalInput(rawParams);
+    const goalId =
+      caller.role === 'main_conversation'
+        ? caller.goalId
+        : typeof (rawParams.goalId ?? rawParams.goal_id) === 'string' && String(rawParams.goalId ?? rawParams.goal_id).trim()
+          ? String(rawParams.goalId ?? rawParams.goal_id).trim()
+          : undefined;
+    const parentThreadId =
+      caller.role === 'main_conversation'
+        ? caller.threadId
+        : typeof (rawParams.parentThreadId ?? rawParams.parent_thread_id) === 'string' && String(rawParams.parentThreadId ?? rawParams.parent_thread_id).trim()
+          ? String(rawParams.parentThreadId ?? rawParams.parent_thread_id).trim()
+          : undefined;
+
+    const tasks = this.dispatch.listTasks({
+      goalId: goalId ?? null,
+      parentThreadId: parentThreadId ?? null,
+      limit: 200,
+    });
+    const scopedThreadIds =
+      goalId || parentThreadId
+        ? this.dispatch.scopeChildren({ goalId, parentThreadId }).threadIds
+        : new Set(tasks.map((t) => t.threadId).filter((id): id is string => Boolean(id)));
+
+    const tasksByThread = new Map<string, StewardTaskRecord[]>();
+    for (const task of tasks) {
+      if (!task.threadId) continue;
+      const list = tasksByThread.get(task.threadId) ?? [];
+      list.push(task);
+      tasksByThread.set(task.threadId, list);
+    }
+
+    const allTargets: WorkerSessionBindingTarget[] = [];
+    for (const tid of scopedThreadIds) {
+      if (caller.role === 'main_conversation' && tid === caller.threadId) continue;
+      const threadTasks = tasksByThread.get(tid) ?? [];
+      const latestTask = threadTasks[0] ?? this.dispatch.latestTaskForThread(tid);
+      const thread = this.deps.store.getThread(tid);
+      const reqIds = new Set<string>();
+      for (const task of threadTasks) {
+        reqIds.add(task.id);
+        if (task.clientRequestId) reqIds.add(task.clientRequestId);
+      }
+      if (latestTask) {
+        reqIds.add(latestTask.id);
+        if (latestTask.clientRequestId) reqIds.add(latestTask.clientRequestId);
+      }
+      allTargets.push({
+        targetAgentId: tid,
+        targetName: latestTask?.title || thread?.title || tid,
+        threadId: tid,
+        sessionRef: opaqueSessionRef(tid),
+        role: 'worker',
+        hostObservedState: thread?.status ?? latestTask?.status ?? 'idle',
+        requestIds: [...reqIds],
+        todoIds: [],
+      });
+    }
+
+    const resolved = resolveScopedSessionTargets(
+      allTargets,
+      parsed,
+      (tid) => Boolean(this.deps.store.getThread(tid)),
+      this.isSessionRetrievalEnabled() ? { store: this.deps.store, goalId, parent: parentThreadId,
+        lifetime: parentThreadId ? this.deps.loopx?.binding(parentThreadId)?.goalInstanceId : null } : undefined,
+    );
+
+    const unitScopeId =
+      caller.role === 'main_conversation'
+        ? `goal:${caller.goalId}:${caller.threadId}`
+        : goalId
+          ? `goal:${goalId}`
+          : 'steward:supervisor';
+    const callerAgentId = caller.role === 'main_conversation' ? caller.threadId : 'steward-supervisor';
+
+    return this.getSessionRetrieval().execute(
+      {
+        operation: parsed.operation,
+        scope: {
+          schema_version: WORKER_SESSION_SCOPE_SCHEMA,
+          unit_scope_id: unitScopeId,
+          ...(goalId ? { goal_id: goalId } : {}),
+          caller_agent_id: callerAgentId,
+          ...(parsed.target ? { target_agent_id: parsed.target } : {}),
+          ...(parsed.requestId ? { request_id: parsed.requestId } : {}),
+          ...(parsed.todoId ? { todo_id: parsed.todoId } : {}),
+          ...(parsed.sessionRef ? { session_ref: parsed.sessionRef } : {}),
+        },
+        execute: parsed.execute,
+        query: parsed.query,
+        eventRef: parsed.eventRef,
+        facets: parsed.facets,
+        limit: parsed.limit,
+        offset: parsed.offset,
+        maxChars: parsed.maxChars,
+      },
+      resolved,
+    );
   }
 
   dispose(): void {
@@ -1649,7 +1794,7 @@ export class StewardLedgerService {
  * Enforces caller-credential ACL (`403 unauthorized_caller_role` to workers).
  */
 export function stewardServer(service: StewardLedgerService): Server {
-  const MAIN_ALLOWED_METHODS = new Set(['steward_task_list', 'steward_surface']);
+  const MAIN_ALLOWED_METHODS = new Set(['steward_task_list', 'steward_surface', 'steward_session_retrieve']);
   return createServer(async (req, res) => {
     try {
       const caller = service.verifyCaller(req.headers.authorization);
@@ -1881,6 +2026,8 @@ export function stewardServer(service: StewardLedgerService): Server {
                     : null,
               },
         );
+      } else if (method === 'steward_session_retrieve') {
+        result = service.retrieveSession(caller, params);
       } else if (method === 'steward_task_promote_goal') {
         const rawMode = params.mode ?? 'attach';
         if (rawMode !== 'attach') {

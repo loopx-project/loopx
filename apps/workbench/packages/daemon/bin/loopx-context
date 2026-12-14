@@ -57,6 +57,9 @@ loopx-context ask --text-file FILE|- [--timeout SECONDS]
 loopx-context main-tasks
 loopx-context main-surface
   Read the current loop's local task receipts and status. To delegate, open the Goal steward.
+loopx-context session locate|timeline|search|read-slice [TARGET] [--scope workers|peers|handover] [--request-id ID] [--todo-id ID] [--session-ref REF] [--binding-ref REF] [--session-generation ID] [--query TEXT] [--file PATH] [--tool NAME] [--exit-code N] [--event-kind KIND] [--event-ref REF] [--limit N] [--offset N] [--max-chars N] [--execute]
+  Scoped to the current LoopX Goal main conversation's dispatched workers (LOOPX_WORKBENCH_MAIN_SOCKET / LOOPX_WORKBENCH_MAIN_TOKEN) or a thread's read-only handover/reference chain (LOOPX_WORKBENCH_TOOLS_SOCKET or LOOPX_WORKBENCH_HANDOVER_SOCKET); no chat collaboration required. Default is preview; pass --execute to run read-only retrieval.
+  Read receipts report partial coverage when the Workbench thread has no verified work-attempt binding.
 FILE may be - for stdin.
 Members can message existing teammates; only the lead can spawn or stop members.
 A remote member's task is also written to a handoff markdown file on its machine, and the result it
@@ -70,8 +73,9 @@ ${toolsHelp}
 ${personalHelp}`);
   process.exit(0);
 }
+const retrievalOps = ['locate', 'timeline', 'search', 'read-slice'];
 try {
-  if (args[0] === 'session') {
+  if (args[0] === 'session' && !retrievalOps.includes(args[1])) {
     const { sessionCommand } = await import('../dist/adapters/loopx/session-reader.js');
     const result = await sessionCommand(args.slice(1));
     await new Promise(done => process.stdout.write(JSON.stringify(result) + '\n', done));
@@ -89,13 +93,15 @@ try {
     await toolsMain(args);
     process.exit(process.exitCode ?? 0);
   }
-  if (args[0] === 'main-tasks' || args[0] === 'main-surface') {
+  function rpc(method, params) {
     const socket = process.env.LOOPX_WORKBENCH_MAIN_SOCKET;
     const token = process.env.LOOPX_WORKBENCH_MAIN_TOKEN;
+    const retrieval = method === 'steward_session_retrieve';
     if (!socket || !token) {
+      if (retrieval && params.scope === 'peers') throw new Error('Peer retrieval requires a LoopX Goal conversation.');
       throw new Error(`Run "loopx-context ${args[0]}" inside a LoopX Goal main conversation (LOOPX_WORKBENCH_MAIN_SOCKET and LOOPX_WORKBENCH_MAIN_TOKEN are provided automatically; no chat collaboration toggle is required).`);
     }
-    const rpc = (method, params) => new Promise((resolvePromise, rejectPromise) => {
+    return new Promise((resolvePromise, rejectPromise) => {
       const payload = JSON.stringify({ method, params });
       const req = request({
         socketPath: socket,
@@ -111,17 +117,24 @@ try {
         res.setEncoding('utf8');
         res.on('data', (chunk) => { text += chunk; });
         res.on('end', () => {
-          console.log(text);
           if ((res.statusCode ?? 500) >= 400) process.exitCode = 1;
-          resolvePromise();
+          else if (retrieval) {
+            try {
+              const response = JSON.parse(text);
+              text = JSON.stringify(response?.ok === true && response.result !== undefined ? response.result : response);
+            } catch { /* Preserve a non-JSON response for diagnosis. */ }
+          }
+          process.stdout.write(text + '\n', error => error ? rejectPromise(error) : resolvePromise());
         });
       });
-      req.setTimeout(30000, () => req.destroy(new Error('Timed out reading loop status.')));
+      req.setTimeout(30000, () => req.destroy(new Error(retrieval ? 'Session read timed out.' : 'Timed out reading loop status.')));
       req.on('error', error => rejectPromise(error.code === 'EPERM' && error.syscall === 'connect'
         ? new Error('Loop status unavailable here. Check the conversation in Workbench.')
         : error));
       req.end(payload);
     });
+  }
+  if (args[0] === 'main-tasks' || args[0] === 'main-surface') {
     if (args.length !== 1) throw new Error('This command takes no arguments.');
     await rpc(args[0] === 'main-tasks' ? 'steward_task_list' : 'steward_surface', {});
     process.exit(process.exitCode ?? 0);
@@ -200,7 +213,72 @@ try {
     req.end(payload);
   };
 
-  if (args[0] === 'remote') {
+  if (args[0] === 'session') {
+    const [, operation, ...rest] = args;
+    const input = { op: 'session', operation: operation === 'read-slice' ? 'read_slice' : operation };
+    let scopeMode;
+    if (rest[0] && !rest[0].startsWith('--')) input.target = rest.shift();
+    const valueFlags = {
+      '--scope': '_scope',
+      '--request-id': 'requestId',
+      '--todo-id': 'todoId',
+      '--session-ref': 'sessionRef',
+      '--binding-ref': 'bindingRef',
+      '--session-generation': 'sessionGeneration',
+      '--request-revision': 'requestRevision',
+      '--turn-id': 'turnId',
+      '--attempt-id': 'attemptId',
+      '--query': 'query',
+      '--file': 'file',
+      '--tool': 'tool',
+      '--exit-code': 'exitCode',
+      '--event-kind': 'eventKinds',
+      '--event-ref': 'eventRef',
+      '--limit': 'limit',
+      '--offset': 'offset',
+      '--max-chars': 'maxChars',
+    };
+    while (rest.length) {
+      const flag = rest.shift();
+      if (flag === '--execute') {
+        if (input.execute) throw new Error('Duplicate argument: --execute');
+        input.execute = true;
+        continue;
+      }
+      const key = valueFlags[flag];
+      const value = rest.shift();
+      if (!Object.hasOwn(valueFlags, flag) || value === undefined || !value.trim()) throw new Error(`Invalid argument: ${flag}`);
+      if (key === '_scope') {
+        if (scopeMode !== undefined || !['workers', 'peers', 'handover'].includes(value)) {
+          throw new Error(`Invalid value for --scope: ${value} (expected workers, peers or handover).`);
+        }
+        scopeMode = value;
+        continue;
+      }
+      if (input[key] !== undefined) throw new Error(`Invalid argument: ${flag}`);
+      if (['exitCode', 'limit', 'offset', 'maxChars'].includes(key)) {
+        const parsed = Number(value);
+        if (!Number.isSafeInteger(parsed)) throw new Error(`Invalid integer for ${flag}: ${value}`);
+        if ((key === 'maxChars' || key === 'limit') && parsed <= 0) throw new Error(`${flag} must be positive`);
+        if (key === 'offset' && parsed < 0) throw new Error('--offset must be non-negative');
+        input[key] = parsed;
+      } else {
+        input[key] = key === 'eventKinds' ? [value] : value;
+      }
+    }
+
+    const hasMain = Boolean(process.env.LOOPX_WORKBENCH_MAIN_SOCKET && process.env.LOOPX_WORKBENCH_MAIN_TOKEN);
+    const useMain = scopeMode === 'workers' || scopeMode === 'peers' || (!scopeMode && hasMain);
+    if (useMain) {
+      const { op: _ignored, ...rpcParams } = input;
+      if (scopeMode === 'peers') rpcParams.scope = 'peers';
+      await rpc('steward_session_retrieve', rpcParams);
+      process.exit(process.exitCode ?? 0);
+    }
+
+    // Read-only Agent Handoff / identity-transition retrieval (uses TOOLS or HANDOVER socket, never team socket).
+    send(input, true);
+  } else if (args[0] === 'remote') {
     const [, action, member, ...rest] = args;
     if (!['ls', 'read', 'write'].includes(action) || !member) throw new Error('Use loopx-context remote ls|read|write MEMBER [PATH] [options].');
     const input = { op: 'remote', action, target: member };
