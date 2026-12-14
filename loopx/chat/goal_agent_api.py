@@ -1,10 +1,13 @@
-"""Loopback Chat API boundary for registering a named agent_id on an existing Goal."""
+"""Loopback Chat API boundary for registered Goal members and their original conversations."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..cli_commands.registry_admin import register_agent_via_source_registry
+
+if TYPE_CHECKING:
+    from ..chat_server import ChatRequestHandler
 
 CHAT_GOAL_AGENTS_PATH = "/api/chat/goals/agents"
 
@@ -92,3 +95,45 @@ def handle_register_goal_agent(handler: Any) -> None:
         },
         status=201 if result.get("written") else 200,
     )
+
+
+def handle_list_goal_agent_sessions(handler: ChatRequestHandler, query: dict[str, list[str]]) -> None:
+    # Agent registration is distinct from the executor's agent_id. Reuse Core's exact identity admission.
+    from ..capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
+    from .oar_observation import managed_oar_permission
+
+    if (set(query) - {"session_id"} != {"goal_id", "managed_agent_id"}
+            or any(len(values) != 1 or not values[0] for values in query.values())):
+        return handler._send_error("select one exact registered Goal and Agent", status=400)
+    goal_id, managed_agent_id = query["goal_id"][0], query["managed_agent_id"][0]
+    try:
+        # Directory reads follow the registered Goal. The execution host
+        # separately admits its private checkout before starting work.
+        identity = registered_managed_session_identity(registry_path=handler.server.registry_path,
+            goal_id=goal_id, agent_id=managed_agent_id)
+        store = handler.server.chat_store
+        # A bound sidebar already knows the receiver. Never enumerate siblings to refresh one row.
+        selected = query.get("session_id")
+        rows = ([{"session_id": selected[0]}] if selected else
+                store.list_sessions(goal_id=goal_id, channel_id=identity["channel_id"]))
+        sessions = []
+        for row in rows:
+            session = store.load_session(row["session_id"])
+            if not session or session.get("session_id") != row["session_id"] or session.get("managed_agent_id") != managed_agent_id:
+                continue
+            try:
+                registered_managed_session_identity(registry_path=handler.server.registry_path,
+                    goal_id=goal_id, agent_id=managed_agent_id, session=session)
+            except (ValueError, RuntimeError):
+                continue
+            if selected:
+                row = store.public_session(session)
+                permission = managed_oar_permission(handler.server.runtime_controller, session)
+                if permission is not None:
+                    row["managed_permission"] = permission
+            sessions.append(row)
+        return handler._send_json({"ok": True, "schema_version": "loopx_chat_session_list_v1",
+            "goal_id": goal_id, "managed_agent_id": managed_agent_id,
+            "goal_instance_id": identity["goal_instance_id"], "sessions": sessions})
+    except (ValueError, RuntimeError, OSError, KeyError):
+        return handler._send_error("The registered Agent's original managed conversations are unavailable.", status=409)

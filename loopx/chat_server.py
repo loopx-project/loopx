@@ -114,7 +114,7 @@ from .extensions.runtime import (
     resolve_extension_activation,
 )
 from .chat.completed_todos import CompletedTodoPages, CompletedTodoRequestMixin
-from .chat.goal_agent_api import CHAT_GOAL_AGENTS_PATH, handle_register_goal_agent
+from .chat.goal_agent_api import CHAT_GOAL_AGENTS_PATH, handle_list_goal_agent_sessions, handle_register_goal_agent
 from .presentation.explore_results_api import ExploreResultsRequestMixin
 from .presentation.research_analysis_api import RESEARCH_ANALYSIS_PATH, ResearchAnalysisRequestMixin
 from .presentation.goal_source_routing import (
@@ -546,12 +546,12 @@ class ChatRequestHandler(
                 mode=mode,
                 requested_endpoint=requested_endpoint,
                 agent_model_id=requested_model,
-                **({"managed_agent_id": body["managed_agent_id"]} if "managed_agent_id" in body else {}),
-                **({"subscription_slot": body["subscription_slot"]} if "subscription_slot" in body else {}),
-                **({"if_no_managed_session": body["if_no_managed_session"]} if "if_no_managed_session" in body else {}),
-                **({"agent_reasoning_effort": requested_effort} if requested_effort is not None else {}),
-                **({"project_ref": project_ref} if context_kind == "project" else {}),
-                **({"host_container": host_container} if context_kind == "manager" and host_container else {}),
+                managed_agent_id=body.get("managed_agent_id"),
+                subscription_slot=body.get("subscription_slot"),
+                if_no_managed_session=body.get("if_no_managed_session"),
+                agent_reasoning_effort=requested_effort,
+                project_ref=project_ref if context_kind == "project" else None,
+                host_container=host_container if context_kind == "manager" else None,
             )
         except ManagedSessionConflict as exc:
             self._send_error(str(exc), status=409, error_code="managed_session_conflict")
@@ -855,45 +855,7 @@ class ChatRequestHandler(
     def _list_sessions(self) -> None:
         query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
         if "managed_agent_id" in query or "session_id" in query:
-            # Agent registration is distinct from the executor's agent_id. Reuse Core's exact identity admission.
-            from .capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
-            if (set(query) - {"session_id"} != {"goal_id", "managed_agent_id"}
-                    or any(len(values) != 1 or not values[0] for values in query.values())):
-                return self._send_error("select one exact registered Goal and Agent", status=400)
-            goal_id, managed_agent_id = query["goal_id"][0], query["managed_agent_id"][0]
-            try:
-                # Directory reads follow the registered Goal. The execution host
-                # separately admits its private checkout before starting work.
-                identity = registered_managed_session_identity(registry_path=self.server.registry_path,
-                    goal_id=goal_id, agent_id=managed_agent_id)
-                store = self.server.chat_store
-                # A bound sidebar already knows the receiver. Never enumerate siblings to refresh one row.
-                selected = query.get("session_id")
-                rows = ([{"session_id": selected[0]}] if selected else
-                        store.list_sessions(goal_id=goal_id, channel_id=identity["channel_id"]))
-                sessions = []
-                for row in rows:
-                    session = store.load_session(row["session_id"])
-                    if not session or session.get("session_id") != row["session_id"] or session.get("managed_agent_id") != managed_agent_id:
-                        continue
-                    try:
-                        registered_managed_session_identity(registry_path=self.server.registry_path,
-                            goal_id=goal_id, agent_id=managed_agent_id, session=session)
-                    except (ValueError, RuntimeError):
-                        continue
-                    if selected:
-                        from .chat.oar_observation import managed_oar_permission
-
-                        row = store.public_session(session)
-                        permission = managed_oar_permission(self.server.runtime_controller, session)
-                        if permission is not None:
-                            row["managed_permission"] = permission
-                    sessions.append(row)
-                return self._send_json({"ok": True, "schema_version": "loopx_chat_session_list_v1",
-                    "goal_id": goal_id, "managed_agent_id": managed_agent_id,
-                    "goal_instance_id": identity["goal_instance_id"], "sessions": sessions})
-            except (ValueError, RuntimeError, OSError, KeyError):
-                return self._send_error("The registered Agent's original managed conversations are unavailable.", status=409)
+            return handle_list_goal_agent_sessions(self, query)
         if "conversation_binding_id" in query:
             if set(query) != {"conversation_binding_id"} or len(query["conversation_binding_id"]) != 1 or not query["conversation_binding_id"][0]:
                 return self._send_error("select one exact conversation binding without other Session filters", status=400)

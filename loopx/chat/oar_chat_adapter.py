@@ -26,10 +26,9 @@ from ..hosts.oar_client import (
     _bound_live_status,
     default_oar_client,
     is_oar_root_event,
-    oar_session_is_live,
 )
 
-from .oar_turn import OarChatTurn, OarChatTurns
+from .oar_turn import OarChatTurn, OarChatTurns, oar_session_is_live
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
