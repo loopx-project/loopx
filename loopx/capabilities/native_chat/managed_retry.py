@@ -9,7 +9,7 @@ from typing import Any
 
 from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
 from ...control_plane.turn_driver.loop_controller import (
-    DEFAULT_BOUNDED_PROGRESS_MAX_TURNS, ScheduledTurnCheck, scheduled_turn_followups,
+    DEFAULT_BOUNDED_PROGRESS_MAX_TURNS, ScheduledTurnCheck, ValidatedTurnReceipt, scheduled_turn_followups,
 )
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
@@ -17,6 +17,7 @@ from ...hosts.codex_rollout_file import codex_thread_idle_during
 from .steward_commands import native_goal_source
 from .steward_followup_reconcile import (
     _inspect_turn_native_journals,
+    has_no_turn_delivery_effects,
     has_steward_delivery_output,
 )
 from .steward_monitor_turns import (
@@ -538,16 +539,61 @@ def recent_automatic_turns(
     return history
 
 
+def _progress_after_wait(
+    store: Any, actor: Mapping[str, Any], todo_id: str, waited: Mapping[str, Any],
+    following: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    """Locate explicit progress inside this gap. The loop controller qualifies it below."""
+    prior = completed_native_execution(waited)
+    if (not prior or prior.get("ok") is not True or prior.get("replayed") is not False
+            or prior.get("status") != "stopped" or prior.get("result_kind") != "wait"
+            or has_steward_delivery_output(waited)):
+        return None
+    request, effects = waited.get("loopx_request"), prior.get("effects")
+    sid = actor.get("session_id")
+    if (not sid or actor.get("schema_version") != "loopx_managed_session_actor_v0"
+            or waited.get("session_id") != sid or waited.get("origin") != "native_loopx"
+            or waited.get("loopx_execution") is not True or not isinstance(request, Mapping)
+            or request.get("actor") != actor or request.get("work_kind") != "native_turn"
+            or request.get("operation") != "native_turn" or not request.get("host")
+            or request.get("todo_id") not in (None, todo_id)
+            or not isinstance(effects, Mapping) or not has_no_turn_delivery_effects(effects)):
+        return None
+    return direct_progress_in_gap(store, actor, todo_id, waited, following)
+
+
+def _superseded_wait(
+    store: Any, actor: Mapping[str, Any], turn: Mapping[str, Any], todo: str, base: str, step: int,
+    following: Mapping[str, Any] | None,
+) -> bool:
+    """Locate the same gap as the budget controller, even after a later manual reply."""
+    if step + 1 < DEFAULT_BOUNDED_PROGRESS_MAX_TURNS:
+        next_operation = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step + 1}"
+        next_slot = store.turn_for_client(actor["session_id"], "managed." + next_operation)
+        if next_slot:
+            following = next_slot
+    progress = _progress_after_wait(store, actor, todo, turn, following)
+    if not progress:
+        return False
+    try:
+        receipt = ValidatedTurnReceipt.from_execution(progress)
+    except (TypeError, ValueError):
+        return False
+    return (receipt.status == "committed"
+            and receipt.lineage == {"goal_id": actor["goal_id"], "agent_id": actor["agent_id"], "todo_id": todo})
+
+
 def held_choice_ids(
     store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], guard: Mapping[str, Any],
     revisions: Mapping[str, str], *, controller: Any = None, history: list[dict[str, Any]] | None = None,
+    earlier: list[dict[str, Any]] | None = None,
 ) -> set[str]:
     """A different sibling set must not reopen the same stopped Todo revision."""
     if history is None:
         history = recent_automatic_turns(store, session, actor, revisions)
     pending = dict(revisions)
     stopped: list[ScheduledTurnCheck] = []
-    for turn in history:
+    for position, turn in enumerate([*history, *(earlier or [])]):
         if not pending:
             break
         request, execution = turn.get("loopx_request"), completed_native_execution(turn)
@@ -566,6 +612,9 @@ def held_choice_ids(
             operation = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}" if step else base
             if _owned_execution(owner, turn, operation, choices):
                 pending.pop(tid)
+                if (position >= len(history) and execution.get("result_kind") == "wait"
+                        and _superseded_wait(store, actor, turn, tid, base, step, history[-1] if history else None)):
+                    break
                 exhausted = step + 1 == DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
                 if execution.get("status") == "stopped" or exhausted:
                     proof = stopped_turn_observation(controller, owner, turn, execution)

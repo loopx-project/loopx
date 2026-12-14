@@ -87,8 +87,8 @@ def test_segment_requires_the_last_slot_then_a_linked_review_and_survives_paging
     store = ChatSessionStore(tmp_path, startup_maintenance=False)
     assert current([]) == changed
     index = managed_history(store, sid, initial)
-    assert index.retained_choices(store, sid, changed, []) == [stop]
-    assert index.retained_choices(store, sid, changed, [stop]) == [stop]
+    assert index.earlier_choices(store, sid, changed, []) == [stop]
+    assert index.earlier_choices(store, sid, changed, [stop]) == []
     # A later review cannot grant another segment after a human stop or
     # retroactively qualify a use if the original review loses its binding.
     review(task)
@@ -96,3 +96,15 @@ def test_segment_requires_the_last_slot_then_a_linked_review_and_survives_paging
     targets[linked["turn_id"]] = set()
     assert current() == {other: initial[other]}
     assert current([]) == {other: initial[other]}
+
+    # Only the legacy stop survives in the conservative wait lookup.
+    # It is never proof of a new segment. Explicit submissions stay manual.
+    path = store._turn_path(sid, stop["turn_id"])
+    stop.pop("_automatic_continuation")
+    path.write_text(json.dumps(stop))
+    index = managed_history(store, sid, initial)
+    assert index.earlier_choices(store, sid, changed, []) == [stop]
+    assert (task, changed[task]) not in index.first
+    assert (task, changed[task]) not in index.last
+    path.write_text(json.dumps({**stop, "_automatic_continuation": False}))
+    assert managed_history(store, sid, initial).earlier_choices(store, sid, changed, []) == []

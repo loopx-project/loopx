@@ -9,7 +9,7 @@ from typing import Any
 
 from ...control_plane.runtime.time import parse_timestamp
 from .file_discovery import FileChatDiscovery
-from .managed_retry import completed_native_execution
+from .managed_retry import automatic_advancement, completed_native_execution
 
 
 def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
@@ -17,19 +17,25 @@ def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
     # current Turn and verify its ownership before using any receipt.
     client = turn.get("client_turn_id")
     started = parse_timestamp(turn.get("created_at"))
-    if (not isinstance(client, str) or not started or turn.get("turn_id") != path.stem
-            or turn.get("_automatic_continuation") is not True):
+    if not isinstance(client, str) or not started or turn.get("turn_id") != path.stem:
         return {}
     request = turn.get("loopx_request")
     if not isinstance(request, Mapping):
         return {}
     ref = {"id": path.stem, "client": client, "start": started}
     result = completed_native_execution(turn) or {}
+    choices = request.get("advancement_choices")
+    if turn.get("_automatic_continuation") is not True:
+        # Pre-provenance choices can retain a stop. They cannot establish
+        # a limit, a review or the start of a new segment.
+        if ("_automatic_continuation" in turn or not automatic_advancement(turn)
+                or not isinstance(choices, dict) or result.get("status") != "stopped"):
+            return {}
+        ref["retained_only"] = True
     if client.startswith("managed.replan."):
         return ref if result.get("result_kind") == "replan_required" and result.get("status") == "committed" else {}
     if not client.startswith("managed.advancement."):
         return {}
-    choices = request.get("advancement_choices")
     if isinstance(choices, dict):
         selection = result.get("agent_selection")
         todo = selection.get("todo_id") if isinstance(selection, Mapping) else None
@@ -71,7 +77,7 @@ class ManagedHistory:
     last_choice: dict[tuple[str, str], str] = field(default_factory=dict)
     reviews: list[dict[str, Any]] = field(default_factory=list)
 
-    def retained_choices(
+    def earlier_choices(
         self, store: Any, session: str, revisions: Mapping[str, str], window: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
         """Supplement retained waits only. This must never extend a recovery window."""
@@ -84,7 +90,7 @@ class ManagedHistory:
                 if not prior or prior.get("turn_id") != key:
                     raise ValueError("selected automatic Turn is unavailable")
                 older.append(prior)
-        return [*window, *older]
+        return older
 
 
 def managed_history(
@@ -100,8 +106,9 @@ def managed_history(
             index.reviews.append(item)
         elif item["todo"] in revisions:
             pair = (item["todo"], item["revision"])
-            index.first.setdefault(pair, item["start"])
-            index.last[pair] = item
             if item["choice"]:
                 index.last_choice[pair] = item["id"]
+            if not item.get("retained_only"):
+                index.first.setdefault(pair, item["start"])
+                index.last[pair] = item
     return index

@@ -18,7 +18,7 @@ from test_original_task_entry import (
 @pytest.mark.parametrize("mode", [
     "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
-    "selection-gap", "selection-gap-intervening",
+    "selection-gap", "selection-gap-intervening", "legacy-choice-gate",
 ])
 def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     environment, cart_host, storage_provider, monkeypatch, mode
@@ -29,6 +29,9 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     configure, *_ = environment
     configure(storage_provider)
     actions, request, controller, _capture, project, runtime = cart_host
+    legacy_gate = mode == "legacy-choice-gate"
+    if legacy_gate:
+        mode = "single-after-gate"
     single = mode in ("single", "resume-one", "repaired")
     waited = mode in ("resume-one", "resume-choice", "choose-after-wait")
     selection_gap = mode in ("selection-gap", "selection-gap-intervening")
@@ -265,6 +268,18 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             patch.setattr(spend_commit, "effect_runtime_result", interrupt)
             first, = pump_managed_session_monitors(controller)
             controller.wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=30)
+    elif legacy_gate:
+        # Simulate the original submitter before Chat persisted provenance.
+        submit = controller.store.accept_managed_turn
+
+        def historical_submit(*args, **kwargs):
+            kwargs.pop("automatic_continuation", None)
+            return submit(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(controller.store, "accept_managed_turn", historical_submit)
+            first, = pump_managed_session_monitors(controller)
+        assert "_automatic_continuation" not in first
     else:
         first, = pump_managed_session_monitors(controller)
     expected_bound = todo_id if single else None
@@ -293,6 +308,11 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         )
         row = next(t for t in native_agent_todos(controller, source["actor"]) if t["todo_id"] == selected)
         assert advancement_turn_id(row) == source["advancement_choices"][selected]
+        if legacy_gate:
+            store = controller.store
+            store.append_message(sid, role="agent", origin="native_loopx",
+                                 turn_id=first_done["turn_id"], text="x" * (512 * 1024))
+            assert store.previous_reply_turn(sid) is None
         controller._steward_monitor_next_check.clear()
         assert not pump_managed_session_monitors(controller)
         assert [scope for _, scope in dispatches] == ["readOnly", "workspaceWrite"]
@@ -465,6 +485,16 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             done = controller.wait_for_turn(session_id=sid, turn_id=resumed["turn_id"], timeout_sec=20)
             result = done["response"]["native_loopx"]
             assert result["status"] == "committed" and result["receipt"]["lineage"]["todo_id"] == selected
+            if mode == "resume-choice" and step == 1:
+                # A second explicit advance on B cannot hide the manual
+                # progress on A immediately preceding this automatic slot.
+                status, later = request(url, {"agent_id": "codex", "todo_id": selected,
+                                               "operation_id": "explicit-sibling-progress"})
+                assert status == 202
+                fresh_turn = controller.wait_for_turn(session_id=sid, turn_id=later["turn"]["turn_id"], timeout_sec=20)
+                sibling = fresh_turn["response"]["native_loopx"]
+                assert sibling["result_kind"] == "validated_progress" and sibling["status"] == "committed"
+                assert sibling["receipt"]["lineage"]["todo_id"] == selected
         assert len({thread for thread, _ in dispatches}) == 1
         return
     if mode in ("ambiguous", "stale", "retained", "new-wait"):

@@ -24,11 +24,10 @@ from .codex_context import cold_writer_busy
 from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution,
-    direct_progress_in_gap, held_choice_ids, next_replan_attempt, progress_after_failed_start,
+    _progress_after_wait, held_choice_ids, next_replan_attempt, progress_after_failed_start,
     progress_after_failed_choice, recent_automatic_turns, recovery_probe, retained_choice_owner,
     retry_candidate, scheduled_followup, stopped_turn_observation, owned_choice_execution,
 )
-from .steward_followup_reconcile import has_no_turn_delivery_effects, has_steward_delivery_output
 from .steward_commands import native_agent_todos, native_command, native_goal_source
 from .steward_monitor_turns import (
     ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
@@ -542,49 +541,6 @@ def _resolve_managed_advancement_operation_id(
     )
 
 
-def _progress_after_wait(
-    store: Any, actor: Mapping[str, Any], todo_id: str, waited: Mapping[str, Any],
-    following: Mapping[str, Any] | None,
-) -> Mapping[str, Any] | None:
-    """Locate explicit progress inside this gap. The loop controller qualifies it below."""
-    prior = _completed_native_execution(waited)
-    if (not prior or prior.get("ok") is not True or prior.get("replayed") is not False
-            or prior.get("status") != "stopped" or prior.get("result_kind") != "wait"
-            or has_steward_delivery_output(waited)):
-        return None
-    request, effects = waited.get("loopx_request"), prior.get("effects")
-    sid = actor.get("session_id")
-    if (not sid or actor.get("schema_version") != "loopx_managed_session_actor_v0"
-            or waited.get("session_id") != sid or waited.get("origin") != "native_loopx"
-            or waited.get("loopx_execution") is not True or not isinstance(request, Mapping)
-            or request.get("actor") != actor or request.get("work_kind") != "native_turn"
-            or request.get("operation") != "native_turn" or not request.get("host")
-            or request.get("todo_id") not in (None, todo_id)
-            or not isinstance(effects, Mapping) or not has_no_turn_delivery_effects(effects)):
-        return None
-    return direct_progress_in_gap(store, actor, todo_id, waited, following)
-
-
-def _superseded_wait(
-    store: Any, actor: Mapping[str, Any], turn: Mapping[str, Any], following: Mapping[str, Any] | None,
-) -> bool:
-    """An explicit, validated same-task advance can replace a paged-out wait."""
-    observed = _completed_native_execution(turn) or {}
-    selected = observed.get("agent_selection")
-    tid = selected.get("todo_id") if isinstance(selected, Mapping) else None
-    if not isinstance(tid, str):
-        return False
-    progress = _progress_after_wait(store, actor, tid, turn, following)
-    if not progress:
-        return False
-    try:
-        receipt = ValidatedTurnReceipt.from_execution(progress)
-    except (TypeError, ValueError):
-        return False
-    return (receipt.status == "committed"
-            and receipt.lineage == {"goal_id": actor["goal_id"], "agent_id": actor["agent_id"], "todo_id": tid})
-
-
 def _pending_replan(
     service: ManagedSessionTurn, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str,
 ) -> str | None:
@@ -999,15 +955,10 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         return None
     # A previous choice stays stopped even when the remaining portfolio
     # no longer requires an explicit selection.
-    selected_history = index.retained_choices(service.store, session, revisions, history)
-    # Explicit progress may occupy the gap immediately before the current
-    # automatic sequence. Keep the original budget across sibling selections.
-    if len(selected_history) > len(history):
-        following = history[-1] if history else None
-        selected_history = [*history, *(t for t in selected_history[len(history):]
-                                        if not _superseded_wait(service.store, actor, t, following))]
-    held = held_choice_ids(service.store, session_row, actor, guard, revisions, controller=service.controller,
-                           history=selected_history)
+    held = held_choice_ids(
+        service.store, session_row, actor, guard, revisions, controller=service.controller, history=history,
+        earlier=index.earlier_choices(service.store, session, revisions, history),
+    )
     if held:
         retained_wait(False)
         rows = [row for row in rows if row["todo_id"] not in held]
