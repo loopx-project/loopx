@@ -21,7 +21,7 @@ import { RpcError } from './adapters/jsonrpc.js';
 import { diagnosticFailure, modelLoginFailure } from './adapters/diagnostics.js';
 import { turnAnswer, type CoordinationManager, type CoordinationSetup } from './coordination.js';
 import { Injections, type InjectionGate } from './injections.js';
-import { goalThreadMode, permissionAvailable, type GoalAdapter, type LoopxPermission } from './adapters/loopx/binding.js';
+import { goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, permissionAvailable, type GoalAdapter, type LoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxHooks } from './adapters/loopx/service.js';
 import { parseProgress, progressInstructions, PROGRESS_STAGES, type ProgressStage } from './progress-report.js';
 import { habitsPath, isEditableArticle, isWritingStage, newestArticle, noteFile, saveArticle, writingInstructions, type WritingState } from './writing.js';
@@ -361,6 +361,7 @@ export interface AgentInfo {
 export { HttpError };
 
 interface PendingApproval {
+  kind?: string;
   threadId: string;
   turnId: string;
   title: string;
@@ -574,6 +575,7 @@ export class ThreadManager {
 
   /** Snapshot of every live pending approval request across all threads. */
   listPendingApprovals(): Array<{
+    kind?: string;
     approvalId: string;
     threadId: string;
     turnId: string;
@@ -582,6 +584,7 @@ export class ThreadManager {
   }> {
     return [...this.approvals.entries()].map(([approvalId, p]) => ({
       approvalId,
+      ...(p.kind ? { kind: p.kind } : {}),
       threadId: p.threadId,
       turnId: p.turnId,
       title: p.title,
@@ -1522,13 +1525,17 @@ export class ThreadManager {
    * exact question, including startup. `recordPrompt: false` omits its input from hub history;
    * native agent session retention is still owned by the adapter.
    */
-  async askOnce(agent: string, text: string, opts: { model?: string | null; title?: string; timeoutMs?: number; signal?: AbortSignal; recordPrompt?: boolean } = {}): Promise<string> {
+  async askOnce(agent: string, text: string, opts: {
+    model?: string | null; effort?: string | null; title?: string;
+    timeoutMs?: number; signal?: AbortSignal; recordPrompt?: boolean;
+  } = {}): Promise<string> {
     opts.signal?.throwIfAborted();
     const adapter = this.adapters.get(agent);
     if (!adapter) throw new HttpError(400, `unknown agent: ${agent}`);
     const modes = adapter.capabilities.permissionModes;
     const thread = await this.createThread({
       agent, cwd: '', scratch: true, title: opts.title ?? 'LoopX', model: opts.model ?? null,
+      effort: opts.effort ? await this.validateEffortOrNull(agent, opts.model ?? null, opts.effort) : null,
       permissionMode: modes.includes('ask') ? 'ask' : modes[0],
     });
     await this.updateThread(thread.id, { archived: true });
@@ -1892,6 +1899,12 @@ export class ThreadManager {
   /** Use the same binding and imported-session facts as the loop list. */
   isLoopxThread(id: string): boolean {
     return Boolean(this.sessionInfo(this.getThread(id)).loopxInfo);
+  }
+
+  availableGoalPermissions(id: string): LoopxPermission[] {
+    const thread = this.store.getThread(id);
+    const adapter = thread && !thread.archivedAt && this.adapters.get(thread.agent);
+    return adapter && goalAgentFor(adapter.id) ? LOOPX_PERMISSIONS.filter(p => permissionAvailable(adapter, p).ok) : [];
   }
 
   private goalSessionMode(adapter: GoalAdapter, permission: LoopxPermission): PermissionMode | undefined {
@@ -4848,6 +4861,7 @@ export class ThreadManager {
         return new Promise<ApprovalDecision>((resolve) => {
           const cancel = () => this.resolveApproval(approvalId, { cancelled: true });
           this.approvals.set(approvalId, {
+            kind: typeof req.toolCall?.kind === 'string' ? req.toolCall.kind : undefined,
             threadId,
             turnId,
             title: req.title,

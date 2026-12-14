@@ -100,7 +100,7 @@ export interface ManagerHistoryPage {
 export interface ManagerSessionSnapshot {
   messages: ManagerMessage[];
   activeTurn: ManagerActiveTurn | null;
-  historyPage?: ManagerHistoryPage | null;
+  historyPage: ManagerHistoryPage | null;
 }
 
 /** Number of recent messages loaded on initial Steward open and refresh. */
@@ -252,7 +252,7 @@ export async function openManagerSession(
     sessionId: created.session_id,
     messages: snapshot.messages,
     activeTurn: snapshot.activeTurn,
-    historyPage: snapshot.historyPage ?? null,
+    historyPage: snapshot.historyPage,
   };
 }
 
@@ -780,7 +780,7 @@ export async function loadOlderManagerHistory(
   goalId?: string,
 ): Promise<{ messages: ManagerMessage[]; historyPage: ManagerHistoryPage | null }> {
   const snapshot = await readManagerSessionSnapshot(token, sessionId, signal, { limit, cursor, goalId });
-  return { messages: snapshot.messages, historyPage: snapshot.historyPage ?? null };
+  return { messages: snapshot.messages, historyPage: snapshot.historyPage };
 }
 
 /** The stored conversation, oldest first, ready to render before any new turn runs. */

@@ -1,8 +1,9 @@
 /** The daemon's LoopX Goal routes (`/api/loopx/...`): who can hold a Goal, launching one, and its bar. */
+import type { LoopxBinding } from '../../../daemon/src/adapters/loopx/binding';
 import { localeTag, t } from '../i18n';
 import { loopxApiPath } from './host-url';
 
-export type GoalPermission = 'read_only' | 'workspace_auto' | 'full_access';
+export type GoalPermission = LoopxBinding['permission'];
 
 export interface AgentHandoff {
   phase: 'creating' | 'reading' | 'releasing' | 'activating' | 'completed';
@@ -34,20 +35,10 @@ export interface AgentHandoffPreview {
   handoff?: AgentHandoff;
 }
 
-export interface GoalBinding {
-  canHandoff?: boolean;
-  nativeHistory?: boolean;
+export type GoalBinding = Pick<LoopxBinding,
+  'goalId' | 'goalAgentId' | 'managedAgentId' | 'goalInstanceId' | 'workspace' | 'permission' | 'goalTitle' | 'basis' | 'canHandoff' | 'nativeHistory' | 'managedLaunch'> & {
   handoff?: AgentHandoff;
-  managedLaunch?: { sessionId?: string; confirmed?: boolean };
-  goalId: string;
-  goalAgentId: string;
-  goalTitle?: string;
-  basis?: 'core' | 'content' | 'workbench';
-  managedAgentId: string | null;
-  goalInstanceId: string | null;
-  workspace: string;
-  permission: GoalPermission;
-}
+};
 
 /** Link views can open a bound receiver, never a directory or an unconfirmed replacement. */
 export function hasLinkedReceiver(binding?: GoalBinding | null): boolean {

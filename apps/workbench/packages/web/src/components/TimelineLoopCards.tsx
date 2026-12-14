@@ -1,3 +1,4 @@
+import { GoalInlineTurns, type TurnActions } from './GoalInlineTurns';
 import type { AgentInfo, StewardTaskRecord } from '../api';
 import { AgentMark } from './icons';
 import { t } from '../i18n';
@@ -173,6 +174,7 @@ export function TimelineDispatchCard({
 export function renderTimelineOverlayEntries(
   entries: readonly TimelineOverlayEntry[] | undefined,
   opts: {
+    goalTurns?: TurnActions;
     agents: readonly AgentInfo[];
     onOpenChildThread: (threadId: string) => void;
     onOpenEntity?: (target: EntityTarget) => void;
@@ -181,6 +183,9 @@ export function renderTimelineOverlayEntries(
 ) {
   if (!entries || entries.length === 0) return null;
   return entries.map((entry) => {
+    if (entry.kind === 'goal_turns') {
+      return opts.goalTurns && <GoalInlineTurns key={entry.key} items={entry.items} actions={opts.goalTurns} />;
+    }
     return (
       <TimelineDispatchCard
         key={entry.key}

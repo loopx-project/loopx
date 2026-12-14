@@ -3,6 +3,7 @@
  * with their own status, priority, owner, dependencies and class, plus the Core Todo read/write APIs
  * (dry-run/apply creation, exact detail inspection, completed history pagination, delivery map and typed updates).
  */
+import type { GoalInlineTurnArtifact } from './goal-loop-turn';
 import { LoopxStatusError } from './status';
 import { getLoopxHostId, loopxApiPath } from './host-url';
 import {
@@ -55,6 +56,8 @@ export interface Task {
   resumeReady: boolean | null;
   note: string | null;
   evidence: string | null;
+  reviewMaterials?: GoalInlineTurnArtifact[];
+  status?: string;
   /** Prerequisite task ids (normalized from depends_on, blocked_by and todo_done:<id> resume_when). */
   dependsOn: string[];
   blockedBy: string[];
@@ -138,12 +141,21 @@ function resumeTodoDependency(resumeWhen: string | null): string | null {
   return id || null;
 }
 
+export function isTaskDone(status: string | null) {
+  return status === 'done' || status === 'completed' || status === 'verified';
+}
+
+function taskState(status: string | null, done: unknown): TaskState {
+  if (done === true || isTaskDone(status)) return 'done';
+  return status === 'blocked' || status === 'deferred' ? status : 'open';
+}
+
 function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
   const r = rec(raw), id = str(r.todo_id), rawText = str(r.text) ?? str(r.title);
   if (!id || !rawText) return null;
   const role: TaskRole = r.role === 'user' || r.role === 'agent' ? r.role : fallbackRole;
   const status = str(r.status);
-  const state: TaskState = r.done === true || status === 'done' ? 'done' : status === 'blocked' ? 'blocked' : status === 'deferred' ? 'deferred' : 'open';
+  const state = taskState(status, r.done);
   const prefix = PRIORITY_PREFIX.exec(rawText)?.[1] ?? null;
   const priority = str(r.priority) ?? prefix;
   const resumeWhen = str(r.resume_when);
@@ -155,7 +167,8 @@ function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
   const blocks = uniqueIds([...strList(r.blocks), ...successorTodoIds, unblocksTodoId]);
   const archiveState = str(r.archive_state);
   return {
-    id, role, state, priority,
+    id, role, state, priority, status: status ?? undefined,
+    reviewMaterials: parseReviewMaterials(r.review_materials),
     title: str(r.title) ?? rawText.replace(PRIORITY_PREFIX, ''),
     text: rawText,
     owner: str(r.claimed_by),
@@ -485,7 +498,7 @@ export interface TodoDetail {
   completionValidationSha256: string | null;
   completionValidationRevision: string | null;
   completionValidationHistory: TodoValidationRevision[];
-  reviewMaterials: string[];
+  reviewMaterials: GoalInlineTurnArtifact[];
   reviewBasis: Raw | null;
   targetKey?: string | null;
   cadence?: string | null;
@@ -503,13 +516,16 @@ function parseResumeCondition(raw: unknown): string | null {
   return str(obj.summary) ?? str(obj.description) ?? str(obj.condition) ?? str(obj.kind) ?? null;
 }
 
-function parseReviewMaterials(raw: unknown): string[] {
+export function parseReviewMaterials(raw: unknown): GoalInlineTurnArtifact[] {
   if (!Array.isArray(raw)) return [];
-  return raw.flatMap(entry => {
-    if (typeof entry === 'string' && entry.trim()) return [entry];
+  return raw.flatMap<GoalInlineTurnArtifact>(entry => {
     const obj = rec(entry);
-    const label = str(obj.title) ?? str(obj.label) ?? str(obj.path) ?? str(obj.kind);
-    return label ? [label] : [];
+    const value = str(entry);
+    const path = str(obj.path) ?? (value && /\/|\.\w+$/.test(value) ? value : null);
+    const href = str(obj.href) ?? str(obj.url) ?? path ?? undefined;
+    const label = str(obj.title) ?? str(obj.label) ?? value ?? href ?? str(obj.kind);
+    const file = obj.kind === 'file' || obj.kind === 'screenshot' || (path && href === path);
+    return label ? [{ label, href, kind: file ? 'file' : 'link' }] : [];
   });
 }
 
@@ -532,7 +548,7 @@ export function parseGoalTodoDetail(payload: unknown, fallbackRole: TaskRole = '
   const text = str(p.text);
   if (!todoId || !text) throw new TodoApiError(502, 'bad_detail', 'the core returned an incomplete task detail');
   const status = str(p.status) ?? 'open';
-  const state: TaskState = status === 'done' ? 'done' : status === 'blocked' ? 'blocked' : status === 'deferred' ? 'deferred' : 'open';
+  const state = taskState(status, p.done);
   const role: TaskRole = p.role === 'user' || p.role === 'agent' ? p.role : fallbackRole;
   const resumeWhen = str(p.resume_when);
   const depFromResume = resumeTodoDependency(resumeWhen);

@@ -35,6 +35,12 @@ else if (args.includes('unbind-agent-thread')) {
       ...(execute ? { loaded: Boolean(goal.stillLoaded) } : { exists: changed || Boolean(goal.plistLeft) }) },
     antigravity_hooks: { status: changed || goal.hookLeft ? execute ? 'retired' : 'would_retire' : 'absent' } }));
 }
+else if (args.includes('quota') && args.includes('status')) {
+  console.log(JSON.stringify({ ok: true, groups: { eligible: [
+    { goal_id: 'foreign', quota: { token_budget: 7 } },
+    { goal_id: 'g', quota: { tokens_used: 80, token_budget: 320 }, project_asset: { stop_condition: 'goal_complete' } },
+  ] } }));
+}
 else if (args.includes('run-once')) {
   if (args.includes('--execute') || args[args.indexOf('--goal-id') + 1] !== 'g-a'
       || args[args.indexOf('--agent-id') + 1] !== 'registered-agent') process.exit(1);
