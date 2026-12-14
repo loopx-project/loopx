@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 import urllib.error
 import urllib.request
 from xml.parsers.expat import ExpatError
@@ -29,6 +30,7 @@ from ..file_lock import exclusive_file_lock, write_bytes_atomic, write_json_atom
 from ..release_manifest import RUNTIME_IDENTITY_SCHEMA_VERSION
 from .. import runtime_activation as activation
 from .native_provider_distribution import provider_pinned as _provider_pinned
+from . import chat_rollout
 
 
 _OBSERVER_LABEL = "com.loopx.codex-native-accounts"
@@ -582,6 +584,35 @@ def qualify_expected_python_runtime(
     return qualified
 
 
+def _chat_binding(payload: chat_rollout.Message, updated: chat_rollout.Message, target: Path,
+                  python: str, identity: chat_rollout.Message,
+                  service: str) -> str | None:
+    """Only roll a sibling snapshot under the same interpreter and manager route."""
+    key = chat_rollout.BINDING
+    binding = payload.get("EnvironmentVariables", {}).get(key)
+    requested = os.environ.get("LOOPX_CHAT_ROLLING")
+    if not binding and requested != "1":
+        return None
+    launcher = _launcher(payload)[0]
+    previous = Path(launcher[0])
+    if binding:
+        updated["EnvironmentVariables"].pop(key)
+    if service != "chat" or requested == "0" or "--no-open" not in launcher:
+        return None
+    releases = target.parent.parent.parent
+    if target.parent.name != "scripts" or releases.name != "releases":
+        return None
+    if not (target.parent.parent / "loopx/hosts/chat_rollout.py").is_file():
+        return None
+    if chat_rollout._launcher(releases, identity) != target:
+        raise ValueError("service_runtime_route_unverified")
+    if (isinstance(binding, str) and binding and previous.parent.parent.parent == releases
+            and _retarget(payload, str(previous), python) == payload):
+        return binding
+    updated.setdefault("EnvironmentVariables", {})[key] = uuid.uuid4().hex
+    return None
+
+
 def _align_managed_runtime(
     executable: str,
     journal: Path,
@@ -599,6 +630,7 @@ def _align_managed_runtime(
     plists = [Path.home() / "Library/LaunchAgents" / f"com.loopx.{kind}.plist"
         for kind in service_kinds]
     originals, updates, pids, endpoints = {}, {}, {}, {}
+    rolling = None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for plist in plists:
         if not plist.exists():
@@ -614,6 +646,10 @@ def _align_managed_runtime(
             raise ValueError("service_runtime_route_unverified")
         endpoints[plist] = _endpoint(payload)
         updated = _retarget(payload, str(target), python)
+        if plist.stem == "com.loopx.chat":
+            binding = _chat_binding(payload, updated, target, python, identity, service)
+            if binding and pid:
+                rolling = binding, pid, original, Path(_launcher(payload)[0][0])
         if updated != payload:
             originals[plist] = original
             updates[plist] = plistlib.dumps(updated)
@@ -644,7 +680,11 @@ def _align_managed_runtime(
             if not loaded or not pid:
                 raise ValueError("native_observer_owner_unverified")
             observer_root = root
-            candidate = _retarget_observer(payload, python, target)
+            # A compatible roll keeps the observer pinned to the supervisor.
+            # A provider change still needs the ordinary fenced handoff.
+            if rolling and _retarget_observer(payload, python, rolling[3]) != payload:
+                rolling = None
+            candidate = _retarget_observer(payload, python, rolling[3] if rolling else target)
             if candidate != payload:
                 originals[observer] = original
                 updates[observer] = plistlib.dumps(candidate)
@@ -653,6 +693,20 @@ def _align_managed_runtime(
                 if chat[0] not in updates:
                     originals[chat[0]] = updates[chat[0]] = chat[0].read_bytes()
                     pids[chat[0]] = activation._managed_service_pid(chat[0])
+    if rolling:
+        binding, pid, original, _ = rolling
+        if (chat[0].read_bytes() != original
+                or activation._managed_service_state(chat[0]) != (True, pid)):
+            raise ValueError("service_runtime_route_unverified")
+        if observer_root is not None:
+            _verify_observer(observer, native.NativeAccounts(observer_root), time.time() - 480, expected_observer)
+        if expected_python_identity is not None and qualify_expected_python_runtime(
+                executable, expected_python_identity) != (target, identity, python):
+            raise activation.RuntimeActivationIdentityUnverified()
+        chat_rollout.request_roll(binding, pid, identity)
+        _verify_services(endpoints, identity)
+        return {"status": "aligned", "runtime_identity": identity, "restarted_services": [],
+                "readiness_verified": True}
     if not updates:
         _verify_services(endpoints, identity)
         if observer_root is not None:
