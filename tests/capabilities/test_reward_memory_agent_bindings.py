@@ -162,6 +162,72 @@ def test_independent_private_enable_preview_and_disable_preserve_shared_route(in
     assert {k: v for k, v in read_goal(registry)["control_plane"]["reward_memory"].items() if k != "agent_bindings"} == shared
 
 
+@pytest.mark.parametrize("during", ["normalize", "preflight"])
+def test_enablement_requires_the_config_that_was_probed(independent, monkeypatch, during):
+    from loopx.capabilities.reward_memory import configuration, experiment
+
+    registry, config, provider = independent
+    before = registry.read_bytes()
+    original = config.read_bytes()
+    owner, method = ((experiment, "_normalize_v1") if during == "normalize"
+                     else (configuration, "preflight_reward_memory_experiment_config"))
+    call = getattr(owner, method)
+
+    def replace_after_read(*args, **kwargs):
+        result = call(*args, **kwargs)
+        if during == "preflight" or result["project_provider_binding"].get("actor_peer_id"):
+            replacement = config.with_suffix(".new")
+            replacement.write_bytes(original + b"\n")
+            replacement.replace(config)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, method, replace_after_read)
+        with pytest.raises(ValueError, match="config changed"):
+            enable_writer(registry)
+    assert registry.read_bytes() == before
+    assert (provider.write_calls > 0) == (during == "preflight")
+    assert enable_writer(registry)["written"] is True
+    assert status_for(registry, "writer")["available"] is True
+
+
+def test_private_config_outside_project_never_reaches_preflight(independent, tmp_path):
+    registry, config, provider = independent
+    before = registry.read_bytes()
+    external = tmp_path / "external.json"
+    config.replace(external)
+    config.symlink_to(external)
+    with pytest.raises(ValueError, match="config is unavailable"):
+        enable_writer(registry)
+    assert registry.read_bytes() == before
+    assert provider.preview_calls == provider.write_calls == 0
+
+
+def test_recall_rejects_different_bytes_even_if_original_file_returns(independent, monkeypatch):
+    from loopx.capabilities.reward_memory import experiment
+
+    registry, config, _ = independent
+    enable_writer(registry)
+    original = config.read_bytes()
+    changed = json.loads(original)
+    changed["automation"]["automatic_recall"] = False
+    config.write_text(json.dumps(changed))
+    normalize = experiment._normalize_v1
+
+    def restore_after_read(raw):
+        result = normalize(raw)
+        config.write_bytes(original)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(experiment, "_normalize_v1", restore_after_read)
+        status, loaded = resolve_reward_memory_experiment(
+            registry_path=registry, goal_id="binding-goal", agent_id="writer",
+        )
+    assert status["status"] == "enablement_stale" and loaded is None
+    assert status_for(registry, "writer")["available"] is True
+
+
 def test_override_drift_or_invalid_receipt_never_uses_shared_fallback(independent):
     registry, config, _ = independent
     enable_writer(registry)
