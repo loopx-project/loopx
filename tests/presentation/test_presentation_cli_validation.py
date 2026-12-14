@@ -284,3 +284,45 @@ def test_cli_package_and_rollback_success_round_trip(tmp_path: Path) -> None:
     assert rb.returncode == 0, rb.stderr or rb.stdout
     assert "- **mode**: `rollback`" in rb.stdout
     assert "- **active_revision**: `rev-1`" in rb.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ~user home expansion behavior")
+@pytest.mark.parametrize(
+    ("sub_argv_fn", "expected_flag"),
+    [
+        (
+            lambda site, out: _package_args(Path("~loopx-missing-account/site"), str(out)),
+            "--site-dir",
+        ),
+        (
+            lambda site, out: _package_args(site, "~loopx-missing-account/out"),
+            "--output-dir",
+        ),
+        (
+            lambda site, out: _package_args(site, str(out), "--state-dir", "~loopx-missing-account/state"),
+            "--state-dir",
+        ),
+        (
+            lambda site, out: ["rollback", "--output-dir", "~loopx-missing-account/out"],
+            "--output-dir",
+        ),
+        (
+            lambda site, out: ["verify-readback", "--output-dir", "~loopx-missing-account/out"],
+            "--output-dir",
+        ),
+    ],
+)
+def test_cli_handles_unknown_tilde_user_without_traceback(
+    tmp_path: Path,
+    sub_argv_fn: Any,
+    expected_flag: str,
+) -> None:
+    site = _make_site(tmp_path)
+    out = tmp_path / "out"
+    proc = _run_presentation_cli(*sub_argv_fn(site, out), cwd=tmp_path)
+    assert proc.returncode == 2
+    assert proc.stderr == ""
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False
+    assert expected_flag in payload["error"]
+

@@ -173,7 +173,10 @@ def _require_non_empty_path(raw: str, *, flag: str) -> Path:
     stripped = raw.strip()
     if not stripped:
         raise StaticSiteContractError(f"{flag} must not be blank")
-    return Path(stripped).expanduser()
+    try:
+        return Path(stripped).expanduser()
+    except RuntimeError as exc:
+        raise StaticSiteContractError(f"invalid {flag}: {exc}") from exc
 
 
 def _optional_non_empty_path(raw: str | None, *, flag: str) -> Path | None:

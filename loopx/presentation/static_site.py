@@ -411,8 +411,15 @@ def _default_state_dir(output_dir: Path) -> Path:
     return output_dir.parent / f".{output_dir.name}.loopx-state"
 
 
+def _expand_path(path: Path, *, label: str) -> Path:
+    try:
+        return path.expanduser()
+    except RuntimeError as exc:
+        raise StaticSiteContractError(f"invalid {label}: {exc}") from exc
+
+
 def _validate_directory_target(path: Path, *, label: str) -> Path:
-    expanded = path.expanduser()
+    expanded = _expand_path(path, label=label)
     if expanded.is_symlink() and not expanded.is_dir():
         raise StaticSiteContractError(
             f"{label} must be a directory, not a non-directory or broken symlink: {expanded}"
@@ -476,7 +483,7 @@ def package_static_site(
     link_check: str,
     execute: bool = False,
 ) -> dict[str, object]:
-    site_dir = site_dir.expanduser().resolve()
+    site_dir = _expand_path(site_dir, label="site_dir").resolve()
     output_dir = _validate_directory_target(
         output_dir,
         label="output_dir",
