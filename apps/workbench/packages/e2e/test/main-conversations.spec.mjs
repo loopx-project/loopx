@@ -864,8 +864,7 @@ test('the original Goal conversation keeps refreshing after a partial delivery',
   ];
   const turns = fakeCore.state.stewardTurns.length;
   await openLoop(page, scope);
-  await page.locator('[data-loop-goal="' + scope.goalId + '"] .loop-goal-title').click();
-  await page.getByTestId('managed-goal-steward-switch').click();
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
   const receipts = page.locator('.steward-delegations');
   await receipts.getByText('已采纳', {exact: true}).waitFor({timeout: 12_000});
   assert.equal(await receipts.getByText('已回传', {exact: true}).count(), 1);
