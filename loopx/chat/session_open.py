@@ -45,6 +45,7 @@ from ..capabilities.native_chat.model_settings import (
     session_model_settings_pending,
 )
 from ..capabilities.native_chat.rollover_history import rollover_history
+from ..capabilities.native_chat.turn_release import guard_control, guard_submission, session_owner
 from ..capabilities.native_chat.steward_managed_mode import (
     MANAGED_SESSION_EXECUTOR_HOSTS,
     prepare_managed_session_route,
@@ -89,6 +90,28 @@ if TYPE_CHECKING:
 # The executor a Goal-scoped session runs on when the caller makes no explicit
 # pick. The steward channel does not use this: it resolves its own default.
 DEFAULT_GOAL_AGENT_ID = "codex"
+
+
+def session_context(controller: ChatRuntimeController, session: dict[str, object],
+                    goal_context: Callable[[str], dict[str, object]]) -> dict[str, object]:
+    if session.get("project_context") is not None:
+        return controller.project_contexts.session_context(session)
+    if is_manager_channel(session.get("channel_id")):
+        channel_id = str(session["channel_id"])
+        raw_steward_ctx = session.get("steward_context")
+        steward_ctx = raw_steward_ctx if isinstance(raw_steward_ctx, dict) else None
+        private_global = is_private_global_manager_scope(conversation_scope(session))
+        return {
+            "project": manager_workspace(
+                controller.store.root,
+                channel_id,
+                steward_context=steward_ctx,
+                private_global_scope=private_global,
+            ),
+            "objective": manager_agent_objective(private_global_scope=private_global),
+            "title": "LoopX global manager",
+        }
+    return goal_context(str(session["goal_id"]))
 
 
 def require_regular_session_paths(chat_store: ChatSessionStore, session_id: str) -> None:
@@ -595,6 +618,7 @@ class ChatSessionLifecycleMixin:
             )
         raise ValueError(f"unknown Agent endpoint: {agent_id}")
 
+    @guard_submission
     def open_session(
         self,
         *,
@@ -946,6 +970,21 @@ class ChatSessionLifecycleMixin:
             return self._ensure_adapter_locked(session, work_dir=work_dir, objective=objective)
 
     def _ensure_adapter_locked(
+        self,
+        session: dict[str, Any],
+        *,
+        work_dir: Path,
+        objective: str,
+        interrupted_turn_id: str | None = None,
+        accepted_turn_id: str | None = None,
+        goal_commit: ManagedSessionGoalCommit | None = None,
+    ) -> ChatRuntimeAdapter:
+        with session_owner(self, str(session["session_id"])):
+            return self._prepare_owned_adapter(
+                session, work_dir=work_dir, objective=objective, interrupted_turn_id=interrupted_turn_id,
+                accepted_turn_id=accepted_turn_id, goal_commit=goal_commit)
+
+    def _prepare_owned_adapter(
         self,
         session: dict[str, Any],
         *,
@@ -1456,6 +1495,8 @@ class ChatSessionLifecycleMixin:
                 adapter.close_session()
             return True
 
+    @guard_submission
+    @guard_control
     def resume_session(self, *, session_id: str, work_dir: Path, objective: str) -> dict[str, Any]:
         goal_commit = managed_session_goal_commit(
             store=self.store, registry_path=self.registry_path, session_id=session_id,
