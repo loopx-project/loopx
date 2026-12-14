@@ -155,3 +155,43 @@ def test_linked_apps_directory_keeps_external_checkout_untouched(tmp_path):
     assert result.returncode != 0
     assert "local staging directory" in result.stderr
     assert receipt.read_text() == "original checkout receipt"
+
+
+@pytest.mark.skipif(not shutil.which("npm"), reason="requires npm workspaces")
+@pytest.mark.parametrize("existing_ui", [False, True])
+def test_failed_daemon_build_joins_staging_and_preserves_published_ui(tmp_path, monkeypatch, existing_ui):
+    source = SCRIPT.parents[1] / "apps/workbench"
+    manifest = json.loads((source / "package.json").read_text())
+    (tmp_path / "package.json").write_text(json.dumps({
+        "name": "fixture", "private": True, "workspaces": ["packages/*"],
+        "scripts": {"build": manifest["scripts"]["build"]},
+    }))
+    (tmp_path / "scripts").mkdir()
+    shutil.copy(source / "scripts/build-workspaces.mjs", tmp_path / "scripts")
+    for name, package, script in (
+        ("daemon", "@loopx/workbench-daemon", """
+import { writeFileSync } from 'node:fs';
+writeFileSync('attempted', 'yes');
+process.exitCode = 7;
+"""),
+        ("web", "@loopx/workbench-web", """
+import { writeFileSync } from 'node:fs';
+setTimeout(() => writeFileSync('finished', 'yes'), 250);
+"""),
+        ("ext-loopx", "@calli/ext-loopx", "import { writeFileSync } from 'node:fs'; writeFileSync('ran', 'yes')"),
+    ):
+        directory = tmp_path / "packages" / name
+        directory.mkdir(parents=True)
+        (directory / "package.json").write_text(json.dumps({
+            "name": package, "version": "1.0.0", "scripts": {"build": "node build.mjs"},
+        }))
+        (directory / "build.mjs").write_text(script)
+    web = tmp_path / "packages/web"
+    if existing_ui:
+        (web / "dist").mkdir()
+    monkeypatch.setenv("LOOPX_WORKBENCH_RELEASE_BUILD", "1")
+    result = subprocess.run(["npm", "run", "build"], cwd=tmp_path, timeout=30)
+    assert result.returncode != 0
+    assert (tmp_path / "packages/daemon/attempted").is_file()
+    assert (web / "finished").exists() == (sys.platform == "darwin" and not existing_ui)
+    assert not (tmp_path / "packages/ext-loopx/ran").exists()
