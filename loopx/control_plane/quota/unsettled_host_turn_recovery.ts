@@ -25,6 +25,8 @@ import {
   committedGoalHeartbeatReceiptsFromSnapshot,
   readGoalRolloutEventSnapshot,
 } from "../rollout_receipt_log.ts";
+import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
+import {autoArchiveCooldownElapsed} from "./side_effect_free_turn_archival_record.ts";
 import { isCommittedMonitorPollEffect } from "./settlement_phase.ts";
 import {
   normalizeHeartbeatReplanObligationId,
@@ -36,12 +38,14 @@ import {
   awaitingQuotaSpend,
   candidateReadbackBinding,
   MISSING_RECEIPT_NAMES,
+  archivalDispatchConflict,
   assessCloseoutReceipts,
   selectCloseoutCandidates,
   type PriorHostTurnCloseoutCandidate,
 } from "./prior_turn_closeout.ts";
 import {
   committedMonitorPollFromSnapshot,
+  indexedEvents,
   QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
   readAdmittedQuotaSettlementFromSnapshot,
   readQuotaSettlementSnapshot,
@@ -92,6 +96,7 @@ export const ACCEPTED_CLOSEOUTS = [
 export type AcceptedCloseout = (typeof ACCEPTED_CLOSEOUTS)[number];
 
 interface PreflightRequest {
+  observedMicros: bigint | null;
   runtime_root: string;
   goal_id: string;
   agent_id: string;
@@ -129,6 +134,7 @@ function decodePreflightRequest(value: unknown): PreflightRequest {
   }
   return {
     runtime_root: runtimeRoot,
+    observedMicros: typeof request.observed_at === "string" ? parseTodoTimestampMicros(request.observed_at, true) : null,
     inspect_current_execution_loss: request.inspect_current_execution_loss === true,
     goal_id: goalId,
     agent_id: requireNonEmptyString(request.agent_id, "agent_id"),
@@ -292,30 +298,28 @@ async function preflightPriorHostTurnCloseoutForOwner(
       continue;
     }
     const { missingReceipts, resumeJournalConfirmed } = closeout;
+    const identity = settlementIdentity({
+      goal_id: request.goal_id, agent_id: request.agent_id, ...candidateReadbackBinding(selected),
+    });
     let executionLoss: JsonObject | null = null;
     const original = jsonObject(readback.original_prepared_receipt);
-    if (original && selected.binding_kind === "todo" && missingReceipts.length === 2
-        && readback.replay_phase === "open" && readback.writeback_run == null && readback.writeback_event == null
-        && readback.spend_run == null && readback.spend_event == null
-        && readback.completion_event == null && readback.supersede_event == null) {
+    const openWithoutEffects = missingReceipts.length === 2 && readback.replay_phase === "open"
+      && readback.writeback_run == null && readback.writeback_event == null
+      && readback.spend_run == null && readback.spend_event == null
+      && readback.completion_event == null && readback.supersede_event == null;
+    if (original && selected.binding_kind === "todo" && openWithoutEffects) {
       const {observeFencedExecution} = await import("./execution_loss_closeout.ts");
-      executionLoss = await observeFencedExecution(request.runtime_root, settlementIdentity({
-        goal_id: request.goal_id, agent_id: request.agent_id, todo_id: selected.binding_id,
-        turn_instance_id: selected.prior_turn_instance_id,
-      }), original);
+      executionLoss = await observeFencedExecution(request.runtime_root, identity, original);
     }
     if (currentTurn && !executionLoss) continue;
     const monitorPoll = selected.binding_kind === "todo"
-      ? committedMonitorPollFromSnapshot(settlementSnapshot, {
-        goal_id: request.goal_id, agent_id: request.agent_id,
-        turn_instance_id: selected.prior_turn_instance_id,
-        todo_id: selected.binding_id,
-      }, request.owner) : null;
-    const archivalSideEffectFree = missingReceipts.length === 2
-      && readback.writeback_run == null && readback.writeback_event == null
-      && readback.spend_run == null && readback.spend_event == null
-      && readback.completion_event == null && readback.supersede_event == null
-      && !resumeJournalConfirmed && monitorPoll === null;
+      ? committedMonitorPollFromSnapshot(settlementSnapshot, identity, request.owner) : null;
+    const recordedAt = jsonObject(readback.heartbeat_receipt)?.recorded_at;
+    const archivalSideEffectFree = openWithoutEffects
+      && !resumeJournalConfirmed && monitorPoll === null
+      && archivalDispatchConflict(request.runtime_root, indexedEvents(
+        settlementSnapshot, identity.goal_id, identity.agent_id, identity.turn_instance_id,
+      ), identity, request.owner) === null;
     return {
       schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_RESULT_SCHEMA,
       status: "candidate",
@@ -331,7 +335,10 @@ async function preflightPriorHostTurnCloseoutForOwner(
         ...(executionLoss === null ? {} : {execution_loss: executionLoss}) },
       archival_eligibility: {
         side_effect_free: archivalSideEffectFree,
-        prior_recorded_at: optionalHeartbeatString(jsonObject(readback.heartbeat_receipt)?.recorded_at),
+        prior_recorded_at: optionalHeartbeatString(recordedAt),
+        ...(request.observedMicros === null ? {} : {
+          auto_stale_turn: archivalSideEffectFree && autoArchiveCooldownElapsed(recordedAt, request.observedMicros),
+        }),
       },
     };
   }
