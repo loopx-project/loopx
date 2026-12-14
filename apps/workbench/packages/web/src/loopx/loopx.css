@@ -4219,6 +4219,16 @@ button.goal-distance-chip:hover {
 @media (max-width: 600px) { .research-turn-costs button { min-height: 44px; } }
 .original-external-row { cursor: default; }
 
+.dialog.research-usage-dialog { min-width: 0; max-width: 100vw; }
+.research-usage-table { width: 100%; min-width: 0; table-layout: fixed; }
+.research-usage-table th, .research-usage-table td { white-space: normal; overflow-wrap: anywhere; }
+.research-usage-table th:first-child { width: 36%; }
+.research-usage-table caption { text-align: left; color: var(--muted); margin: 12px 0; }
+.research-usage-comparison .research-turn-cost-controls { flex-wrap: wrap; }
+.research-usage-comparison .goal-task-btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+
+@media (max-width: 600px) { .research-usage-dialog button { min-height: 44px; } }
+
 .bridge-model-editor { display: grid; gap: 12px; padding: 14px; margin-block: 6px; background: var(--surface-2); border-radius: var(--radius); }
 .bridge-model-fields { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1.5fr) minmax(0, .75fr); gap: 10px; }
 .bridge-model-field { min-width: 0; display: grid; gap: 5px; color: var(--muted); font-size: 12px; }
