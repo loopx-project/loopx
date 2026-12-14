@@ -38,6 +38,10 @@ ADVANCEMENT_PROGRESS_STEP_PREFIX = ".progress."
 Recover = Callable[[str, Mapping[str, Any]], bool]
 
 
+def _review_needs_journal(execution: Mapping[str, Any]) -> bool:
+    return execution.get("result_kind") in ("validation_failed", "writeback_failed")
+
+
 def retry_candidate(
     store: Any, actor: Mapping[str, Any], operation: str, prior: Mapping[str, Any],
     recover: Recover | None,
@@ -83,6 +87,11 @@ def retry_candidate(
             attempts.append((retry, existing))
             continue
         existing_native = completed_native_execution(existing) or {}
+        if (operation.startswith("replan.") and existing.get("_automatic_continuation") is True
+                and _review_needs_journal(existing_native)):
+            # Startup recovery is exhausted. Return the executed review to
+            # the original ownership, journal and changed-basis checks.
+            return None, existing
         if (operation.startswith("monitor.") and expected.get("registered_watch")
                 and (existing_native.get("result_kind") == "host_failure"
                      or (existing_native.get("result_kind") == "validation_failed"
@@ -594,7 +603,7 @@ def next_replan_attempt(
             if not completed or not execution:
                 return None, None
             evidence = None
-            if execution.get("result_kind") in ("validation_failed", "writeback_failed"):
+            if _review_needs_journal(execution):
                 evidence = _journal_observation(service.controller, actor, previous, execution, review=True)
             waits.append(ScheduledTurnCheck(execution, review_observation=evidence))
             ends.append(completed.timestamp())
