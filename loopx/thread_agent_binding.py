@@ -57,6 +57,10 @@ class ThreadBindingRequestError(ValueError):
     """The caller supplied an invalid host-thread identity."""
 
 
+class AgentNotRegisteredError(ValueError):
+    error_kind = "agent_not_registered"
+
+
 @dataclass(frozen=True)
 class _RegistryThreadBindingRequest:
     host_surface: str | None
@@ -581,7 +585,7 @@ def _binding_context(
         for item in (registered if isinstance(registered, list) else [])
     }
     if agent_id not in registered_ids:
-        raise ValueError(
+        raise AgentNotRegisteredError(
             f"agent_id={agent_id!r} is not registered for goal {goal_id!r}"
         )
     current = _bindings_for_goal(goal)
