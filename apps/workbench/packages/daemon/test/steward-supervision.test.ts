@@ -246,6 +246,7 @@ verified: pytest tests/test_csv.py (12/12 passed)
   }
   assert.equal(classifyTurnError('upstream returned 401.5 ms (HTTP 503)').kind, 'transient');
   assert.equal(classifyTurnError('upstream failed: 413 ms (request id: abc)').kind, 'transient');
+  assert.equal(classifyTurnError('upstream failed: 413 Payload Too Larger').kind, 'transient');
   assert.equal(classifyTurnError('upstream failed: 413 request ID').kind, 'transient');
   assert.equal(classifyTurnError('upstream failed (413 request ID)').kind, 'transient');
   assert.equal(classifyTurnError('upstream returned 403').kind, 'permanent');
@@ -538,6 +539,7 @@ test('30s rule-first tick: 429 exponential auto-retry applies only to Steward ta
       'upstream returned 403 Forbidden',
       'upstream request failed (413 Payload Too Large)',
       'upstream request failed: 413 Payload Too Large',
+      'upstream request failed: 413 Payload Too Large: request body exceeds limit',
       'upstream request failed: 413 Payload Too Large (request id: abc)',
       'upstream request failed: 413 Request Entity Too Large (request id: abc)',
       'upstream request failed: 413 Content Too Large (request id: abc)',
