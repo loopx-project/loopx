@@ -144,9 +144,11 @@ def _handle_turn_command_scoped(
         recovery_command = getattr(args, "host_recovery_command_json", None)
         if recovery_command is not None:
             from ..control_plane.turn_driver.host_recovery import GenericHostRecoveryDescriptor
-            if args.host != "generic-cli" or not getattr(args, "validation_command_json", None):
-                raise ValueError("--host-recovery-command-json requires generic-cli and --validation-command-json")
-            host_recovery = GenericHostRecoveryDescriptor.parse(recovery_command)
+            if args.host not in {"generic-cli", "codex-cli"} or not getattr(args, "validation_command_json", None):
+                raise ValueError("--host-recovery-command-json requires generic-cli or codex-cli with --validation-command-json")
+            host_recovery = GenericHostRecoveryDescriptor.parse(
+                recovery_command, validator=args.validation_command_json if args.host == "codex-cli" else None,
+            )
         args.execution_mode = turn_cli_execution_mode(args.host, args.execution_mode)
         if args.host == "oar":
             from ..control_plane.turn_driver.oar_turn_host import normalize_oar_turn_runtime_id

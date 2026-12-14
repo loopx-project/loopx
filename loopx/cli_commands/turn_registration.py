@@ -245,8 +245,9 @@ def register_turn_commands(
     adapters.add_argument(
         "--host-recovery-command-json",
         help=(
-            "Trusted generic-cli argv prefix for read-only receipt lookup. LoopX appends "
-            "the original Turn key and sends the captured request on stdin. Supply the same "
+            "Trusted read-only receipt lookup for generic-cli or direct codex-cli. LoopX appends "
+            "the original Turn key and sends the captured request (Codex dispatch fingerprints "
+            "only) on stdin. Codex retry requires verified host termination and absence of effects. Supply the same "
             "prefix at dispatch and explicit resume, with an independent validation command."
         ),
     )
