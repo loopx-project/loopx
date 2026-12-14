@@ -63,6 +63,11 @@ def _resolve_project_dir(raw_project: object) -> Path:
         raise ValueError(
             f"--project could not expand home directory: {exc}"
         ) from exc
+    for ancestor in candidate.parents:
+        if ancestor.is_symlink() and not ancestor.exists():
+            raise ValueError("--project parent must not be a broken symbolic link")
+        if ancestor.exists() and not ancestor.is_dir():
+            raise ValueError("--project parent must be a directory, not a regular file")
     if candidate.is_symlink() and not candidate.exists():
         raise ValueError("--project must not be a broken symbolic link")
     if candidate.exists() and not candidate.is_dir():

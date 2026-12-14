@@ -295,3 +295,48 @@ def test_missing_home_user_project_fails_closed_without_traceback(
         error_substring="--project could not expand home directory",
     )
     assert list(outside.iterdir()) == []
+
+
+def test_deepresearch_rejects_broken_and_file_parent_ancestors_allows_valid_symlink_parent(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    broken_link = tmp_path / "broken-parent"
+    broken_link.symlink_to(tmp_path / "missing-target")
+    regular_file = tmp_path / "regular-parent"
+    regular_file.write_text("file\n", encoding="utf-8")
+    valid_target = tmp_path / "valid-target"
+    valid_target.mkdir()
+    valid_link = tmp_path / "valid-parent"
+    valid_link.symlink_to(valid_target)
+
+    for parent, fragment in ((broken_link, "broken symbolic link"), (regular_file, "regular file")):
+        proc = _run_cli(
+            "--format",
+            "json",
+            "deepresearch",
+            "status",
+            "--project",
+            str(parent / "new-proj"),
+            cwd=outside,
+        )
+        assert proc.returncode == 1
+        payload = json.loads(proc.stdout)
+        assert payload["ok"] is False
+        assert "--project" in payload["error"]
+        assert fragment in payload["error"]
+
+    proc_ok = _run_cli(
+        "--format",
+        "json",
+        "deepresearch",
+        "status",
+        "--project",
+        str(valid_link / "new-proj"),
+        cwd=outside,
+    )
+    payload_ok = json.loads(proc_ok.stdout)
+    assert "broken symbolic link" not in str(payload_ok.get("error") or "")
+    assert "regular file" not in str(payload_ok.get("error") or "")
+    assert list(outside.iterdir()) == []
