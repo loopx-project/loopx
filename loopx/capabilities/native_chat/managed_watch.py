@@ -50,7 +50,9 @@ def _observation(
     if expected["actor"] != actor or turn.get("loopx_request") != {**expected, "registered_watch": source}:
         return None
     facts: dict[str, Any] = {"source": source, "host": expected["host"]}
-    if result.get("result_kind") == "host_failure":
+    if (result.get("result_kind") == "host_failure"
+            or (result.get("result_kind") == "validation_failed"
+                and result.get("validation_stage") == "host_result_contract")):
         facts["journal"] = _journal_observation(service.controller, actor, turn, result, watch=True)
     return ScheduledTurnCheck(result, watch_observation=facts)
 

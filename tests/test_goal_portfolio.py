@@ -555,3 +555,352 @@ def test_portfolio_resolves_code_once_per_read_and_keeps_registration_live(
     assert second["inventory_revision"] != first["inventory_revision"]
     assert second["goals"][0]["progress"] == "unknown"
     assert state.read_bytes() == state_before
+
+
+def _batch_status_with_contract(
+    ids: tuple[str, ...],
+    *,
+    diagnostics: list[dict[str, object]],
+    global_registry: dict[str, object] | None = None,
+    contract_overrides: dict[str, object] | None = None,
+    status_overrides: dict[str, object] | None = None,
+) -> dict[str, object]:
+    from loopx.control_plane.goals.contract_health import contract_error_views
+
+    views = contract_error_views(
+        [item for item in diagnostics if isinstance(item, dict)]
+    )
+    contract: dict[str, object] = {
+        "ok": False,
+        "summary": {"errors": len(views["errors"]), "warnings": 0, "checks": 1},
+        "errors": list(views["errors"]),
+        "error_diagnostics": list(diagnostics),
+        "global_errors": list(views["global_errors"]),
+        "goal_errors": dict(views["goal_errors"]),
+    }
+    if contract_overrides:
+        contract.update(contract_overrides)
+    payload: dict[str, object] = {
+        "ok": False,
+        "global_registry": {"ok": True} if global_registry is None else global_registry,
+        "contract": contract,
+        "contract_summary": dict(contract["summary"])
+        if isinstance(contract.get("summary"), dict)
+        else contract.get("summary"),
+        "contract_errors": list(views["errors"])[:3],
+        "contract_errors_total_count": len(views["errors"]),
+        "contract_errors_truncated": len(views["errors"]) > 3,
+        "run_history": {
+            "goals": [status(goal_id)["run_history"]["goals"][0] for goal_id in ids]
+        },
+    }
+    if status_overrides:
+        payload.update(status_overrides)
+    return payload
+
+
+def test_batch_scoped_contract_failure_preserves_healthy_sibling_goals(
+    tmp_path, reads, monkeypatch
+):
+    from loopx.control_plane.goals.contract_health import contract_error_diagnostic
+
+    ids = ("alpha", "beta", "gamma")
+    path = registry(tmp_path, ids)
+    diag = contract_error_diagnostic(
+        code="canonical_authority_required",
+        message="beta: canonical Todo contract unavailable",
+        goal_id="beta",
+    )
+    batch = _batch_status_with_contract(ids, diagnostics=[diag])
+    calls: list[str | None] = []
+    monkeypatch.setattr(
+        portfolio,
+        "collect_status",
+        lambda **kw: calls.append(kw.get("goal_id")) or deepcopy(batch),
+    )
+
+    result = portfolio.build_goal_portfolio(registry_path=path, limit=10, now=NOW)
+    assert calls == [None]
+    by_id = {row["goal_id"]: row for row in result["goals"]}
+    assert by_id["alpha"]["quality"] == "verified"
+    assert by_id["alpha"]["progress"] == "recorded_delivery_available"
+    assert "core_status_health_unverified" not in by_id["alpha"]["warnings"]
+    assert by_id["gamma"]["quality"] == "verified"
+    assert by_id["gamma"]["progress"] == "recorded_delivery_available"
+    assert by_id["beta"]["quality"] == "unreadable"
+    assert by_id["beta"]["progress"] == "unknown"
+    assert "core_status_health_unverified" in by_id["beta"]["warnings"]
+    assert result["coverage"]["verified"] == 2
+    assert result["coverage"]["unreadable"] == 1
+    assert result["coverage"]["complete"] is False
+
+
+def test_batch_scoped_multi_goal_contract_failure_and_state_file_missing(
+    tmp_path, reads, monkeypatch
+):
+    from loopx.control_plane.goals.contract_health import contract_error_diagnostic
+
+    ids = ("alpha", "beta", "gamma", "delta")
+    path = registry(tmp_path, ids)
+    diag = contract_error_diagnostic(
+        code="registry_conflict",
+        message="beta, gamma: shared state conflict",
+        goal_ids=["beta", "gamma"],
+    )
+    batch = _batch_status_with_contract(
+        ids,
+        diagnostics=[diag],
+        global_registry={
+            "ok": True,
+            "findings": [{"kind": "state_file_missing", "goal_id": "delta"}],
+        },
+    )
+    monkeypatch.setattr(portfolio, "collect_status", lambda **kw: deepcopy(batch))
+
+    result = portfolio.build_goal_portfolio(registry_path=path, limit=10, now=NOW)
+    by_id = {row["goal_id"]: row for row in result["goals"]}
+    assert by_id["alpha"]["quality"] == "verified"
+    assert by_id["alpha"]["progress"] == "recorded_delivery_available"
+    for failed_id in ("beta", "gamma", "delta"):
+        assert by_id[failed_id]["quality"] == "unreadable", by_id[failed_id]
+        assert by_id[failed_id]["progress"] == "unknown"
+        assert "core_status_health_unverified" in by_id[failed_id]["warnings"]
+    assert result["coverage"]["verified"] == 1
+    assert result["coverage"]["unreadable"] == 3
+    assert result["coverage"]["complete"] is False
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "global_diagnostic",
+        "unregistered_goal",
+        "unregistered_goals_member",
+        "empty_diagnostics",
+        "malformed_schema",
+        "unknown_scope",
+        "extra_raw_error",
+        "extra_top_level_contract_error",
+        "summary_error_count_mismatch",
+        "unhealthy_global_registry",
+        "contract_ok_true_despite_status_false",
+    ],
+)
+def test_batch_contract_failure_fails_closed_on_global_or_untrusted_payloads(
+    tmp_path, reads, monkeypatch, tamper
+):
+    from loopx.control_plane.goals.contract_health import contract_error_diagnostic
+
+    ids = ("alpha", "beta")
+    path = registry(tmp_path, ids)
+    base_diag = contract_error_diagnostic(
+        code="canonical_authority_required",
+        message="beta: canonical Todo contract unavailable",
+        goal_id="beta",
+    )
+    diagnostics: list[dict[str, object]] = [base_diag]
+    global_registry: dict[str, object] = {"ok": True}
+    contract_overrides: dict[str, object] = {}
+    status_overrides: dict[str, object] = {}
+
+    if tamper == "global_diagnostic":
+        diagnostics.append(
+            contract_error_diagnostic(
+                code="registry_corrupt",
+                message="registry unreadable",
+            )
+        )
+    elif tamper == "unregistered_goal":
+        diagnostics = [
+            contract_error_diagnostic(
+                code="canonical_authority_required",
+                message="ghost-goal: canonical Todo contract unavailable",
+                goal_id="ghost-goal",
+            )
+        ]
+    elif tamper == "unregistered_goals_member":
+        diagnostics = [
+            contract_error_diagnostic(
+                code="registry_conflict",
+                message="beta, ghost-goal: conflict",
+                goal_ids=["beta", "ghost-goal"],
+            )
+        ]
+    elif tamper == "empty_diagnostics":
+        diagnostics = []
+        contract_overrides = {"errors": ["beta: untyped failure"], "summary": {"errors": 1}}
+    elif tamper == "malformed_schema":
+        diagnostics = [{**base_diag, "schema_version": "unexpected_v9"}]
+    elif tamper == "unknown_scope":
+        diagnostics = [{**base_diag, "scope": "workspace"}]
+    elif tamper == "extra_raw_error":
+        contract_overrides = {
+            "errors": [base_diag["message"], "untyped global error"],
+        }
+    elif tamper == "extra_top_level_contract_error":
+        status_overrides = {"contract_errors": ["tampered top-level error"]}
+    elif tamper == "summary_error_count_mismatch":
+        contract_overrides = {"summary": {"errors": 2, "warnings": 0, "checks": 1}}
+    elif tamper == "unhealthy_global_registry":
+        global_registry = {"ok": False}
+    elif tamper == "contract_ok_true_despite_status_false":
+        contract_overrides = {"ok": True}
+
+    batch = _batch_status_with_contract(
+        ids,
+        diagnostics=diagnostics,
+        global_registry=global_registry,
+        contract_overrides=contract_overrides,
+        status_overrides=status_overrides,
+    )
+    monkeypatch.setattr(portfolio, "collect_status", lambda **kw: deepcopy(batch))
+
+    result = portfolio.build_goal_portfolio(registry_path=path, limit=10, now=NOW)
+    for row in result["goals"]:
+        assert row["quality"] == "unreadable", (tamper, row)
+        assert row["progress"] == "unknown", (tamper, row)
+        assert "core_status_health_unverified" in row["warnings"], (tamper, row)
+    assert result["coverage"]["verified"] == 0
+    assert result["coverage"]["unreadable"] == 2
+    assert result["coverage"]["complete"] is False
+
+
+def test_single_goal_read_never_bypasses_unhealthy_status(
+    tmp_path, reads, monkeypatch
+):
+    from loopx.control_plane.goals.contract_health import contract_error_diagnostic
+
+    ids = ("alpha", "beta")
+    path = registry(tmp_path, ids)
+    diag = contract_error_diagnostic(
+        code="canonical_authority_required",
+        message="beta: canonical Todo contract unavailable",
+        goal_id="beta",
+    )
+    unhealthy = _batch_status_with_contract(ids, diagnostics=[diag])
+    monkeypatch.setattr(portfolio, "collect_status", lambda **kw: deepcopy(unhealthy))
+
+    result = portfolio.build_goal_portfolio(
+        registry_path=path, goal_ids=["alpha"], now=NOW
+    )
+    assert result["goals"][0]["quality"] == "unreadable"
+    assert "core_status_health_unverified" in result["goals"][0]["warnings"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_shipped_cli_goal_portfolio_isolates_unmigrated_goal_in_mixed_registry(
+    tmp_path, monkeypatch, provider
+):
+    from tests.control_plane.canonical_authority_fixture import (
+        initialize_canonical_source_fixture,
+        isolate_sqlite_runtime,
+    )
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    registry_path = runtime / "registry.global.json"
+    goals = []
+    state_by_goal = {}
+    for goal_id in ("healthy", "unmigrated"):
+        project = tmp_path / goal_id
+        project.mkdir()
+        state = project / "ACTIVE_GOAL_STATE.md"
+        state.write_text(
+            "---\nstatus: active\nowner_mode: goal\n---\n\n"
+            "## Agent Todo\n\n- [ ] Verify the registered work.\n"
+            f"  <!-- loopx:todo todo_id=todo_{goal_id} role=agent "
+            "task_class=advancement_task status=open -->\n"
+        )
+        goals.append(
+            {
+                "id": goal_id,
+                "repo": str(project),
+                "state_file": state.name,
+                "status": "active",
+                "domain": "software",
+                "adapter": {
+                    "kind": "read_only_project_map_v0",
+                    "status": "connected-read-only",
+                },
+                "coordination": {"registered_agents": ["worker"]},
+            }
+        )
+        state_by_goal[goal_id] = state
+    initialize_canonical_source_fixture(
+        runtime,
+        "healthy",
+        state_path=state_by_goal["healthy"],
+        provider=provider,
+    )
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "0.1",
+                "registry_role": "global-local",
+                "common_runtime_root": str(runtime),
+                "goals": goals,
+            },
+            indent=2,
+        )
+    )
+    before_registry = registry_path.read_bytes()
+    before_unmigrated = state_by_goal["unmigrated"].read_bytes()
+
+    batch_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--registry",
+            str(registry_path),
+            "--runtime-root",
+            str(runtime),
+            "--format",
+            "json",
+            "goal-portfolio",
+            "--limit",
+            "10",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert batch_proc.returncode == 0, batch_proc.stderr
+    batch_payload = json.loads(batch_proc.stdout)
+
+    single_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--registry",
+            str(registry_path),
+            "--runtime-root",
+            str(runtime),
+            "--format",
+            "json",
+            "goal-portfolio",
+            "--goal-id",
+            "healthy",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert single_proc.returncode == 0, single_proc.stderr
+    single_payload = json.loads(single_proc.stdout)
+
+    by_id = {row["goal_id"]: row for row in batch_payload["goals"]}
+    single_healthy = single_payload["goals"][0]
+    assert by_id["unmigrated"]["quality"] == "unreadable"
+    assert "core_status_health_unverified" in by_id["unmigrated"]["warnings"]
+    assert by_id["healthy"]["quality"] == single_healthy["quality"]
+    assert by_id["healthy"]["quality"] != "unreadable"
+    assert "core_status_health_unverified" not in by_id["healthy"]["warnings"]
+    assert [a["agent_id"] for a in by_id["healthy"]["agents"]] == ["worker"]
+    assert by_id["healthy"]["agents"][0]["source_verified"] is True
+    assert batch_payload["coverage"]["unreadable"] == 1
+    assert batch_payload["coverage"]["complete"] is False
+    assert registry_path.read_bytes() == before_registry
+    assert state_by_goal["unmigrated"].read_bytes() == before_unmigrated

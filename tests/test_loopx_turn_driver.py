@@ -1247,15 +1247,12 @@ def test_default_agent_session_reuses_planning_across_completed_todos(tmp_path, 
 
 @pytest.mark.parametrize("provider", ["sqlite"])
 def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch, provider):
-    from types import SimpleNamespace
-
     from loopx.cli_commands import turn_dsh_host
     from loopx.control_plane.turn_driver.codex_sessions import (
         _session_path,
         _store_codex_cli_session,
         load_codex_cli_session,
     )
-    from loopx.hosts.dsh import session_profile
 
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     monkeypatch.chdir(project)
@@ -1284,9 +1281,6 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch,
     operation_path = _session_path(runtime, lineage)
     original_operation = operation_path.read_bytes()
     assert session_action() == "start_new"
-    monkeypatch.setattr(session_profile, "version", lambda _distribution: "0.2.3a3")
-    monkeypatch.setitem(sys.modules, "deepseek_harness",
-                        SimpleNamespace(DeepSeekHarness=SimpleNamespace(resume_session=lambda _id: None)))
     request = {"work_contract": {}, "session": {"action": "start_new", "context_policy": {"mode": "resume"}}}
     profile = {
         "provider": "deepseek-official", "model": "fixture-model", "reasoning_effort": "high",

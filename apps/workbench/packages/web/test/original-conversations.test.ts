@@ -1593,12 +1593,14 @@ test('OriginalConversations handles register validation, server 409, partial lau
     assert.equal(ui.root.findAllByProps({ 'data-register-agent-form': 'true' }).length, 1);
     assert.ok(JSON.stringify(ui.toJSON()).includes(tr('loopx.original.registerAgentDuplicate')));
 
+    assert.equal(changedCalls, 1, 'a duplicate refreshes the roster without claiming the member');
+
     // 3. Register succeeds + startManagedSession fails (424) -> keeps newly registered agent selected and shows exact launch error.
     mode = 'launch-fail';
     posts.length = 0;
     await act(async () => { ui.root.findByProps({ 'data-register-agent-input': 'true' }).props.onChange({ target: { value: 'fresh-peer' } }); });
     await act(async () => { await ui.root.findByProps({ 'data-register-agent-form': 'true' }).props.onSubmit({ preventDefault() {} }); await flush(); await flush(); });
-    assert.equal(changedCalls, 1);
+    assert.equal(changedCalls, 2);
     assert.equal(ui.root.findAllByProps({ 'data-register-agent-form': 'true' }).length, 0);
     const partialJson = JSON.stringify(ui.toJSON());
     assert.ok(partialJson.includes('fresh-peer'), 'newly registered agent stays visible even when session launch fails');
@@ -1622,8 +1624,13 @@ test('OriginalConversations handles register validation, server 409, partial lau
     await act(async () => { ui.root.findByProps({ 'data-register-agent-input': 'true' }).props.onChange({ target: { value: 'first-worker' } }); });
     await act(async () => { await ui.root.findByProps({ 'data-register-agent-submit': 'register' }).props.onClick(); await flush(); await flush(); });
     assert.deepEqual(posts, ['/api/loopx/api/chat/goals/agents']);
-    assert.equal(changedCalls, 2);
+    assert.equal(changedCalls, 3);
     assert.ok(JSON.stringify(ui.toJSON()).includes('first-worker'));
+    await act(async () => ui.update(React.createElement(OriginalConversations, {
+      goalId: 'goal', agents: [], token: 'tok', directReader: true,
+    })));
+    assert.equal(JSON.stringify(ui.toJSON()).includes('first-worker'), false, 'a fresh roster supersedes the receipt');
+    assert.equal(ui.root.findAllByProps({ 'data-managed-start': 'true' }).length, 0);
   } finally {
     await act(async () => ui?.unmount());
   }

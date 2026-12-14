@@ -1,7 +1,8 @@
 # Newcomer Command Path
 
 LoopX should feel like one product path before it feels like a CLI catalog.
-For a first-time user, the default surface is:
+To start in [Workbench](getting-started.md#open-workbench), open LoopX.app.
+If you already have a project open in an assistant, start there instead:
 
 1. Install LoopX and its entry for the assistant you use.
 2. Open the project in that assistant.
@@ -40,9 +41,16 @@ the same task text may appear as `/loopx <task text>`.
 
 ## Choose The Loop Driver
 
-LoopX preserves objective state, gates, todos, quota, and evidence. It does not
-replace the app or CLI that runs the next agent turn. Pick the driver that
-matches the surface you already use:
+**Attached (LoopX Quota)** keeps the existing host in charge of execution.
+Its plugin or heartbeat asks `loopx quota should-run` whether to proceed.
+[Binding that session to Chat](../integrations/attached-agent-session-broker.md)
+is a separate, explicit step.
+
+**Managed (LoopX Turn)** lets LoopX start and supervise the runtime.
+[Try one turn with a validator](../product/runtimes/codex-cli/loopx-turn-codex-cli-quickstart.md)
+if you want LoopX to drive the work. The same quota and approval rules apply.
+
+For a host-driven loop, choose the hook your host supports:
 
 | Surface | Start with | What keeps it moving |
 | --- | --- | --- |

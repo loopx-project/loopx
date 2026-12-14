@@ -112,11 +112,13 @@ export class ManagedSessions {
   }
 
   protected async continuation({ source, sessionId }: Pointer) {
-    const native = await this.request<{ session_id: string; managed_agent_id: string; available: boolean; continue_goal?: boolean; can_prepare_continuation?: boolean }>(
+    const native = await this.request<{ session_id: string; managed_agent_id: string; available: boolean; continue_goal?: boolean; continuation_paused?: boolean; can_prepare_continuation?: boolean }>(
       `/api/chat/sessions/${sessionId}/native-turn?` + new URLSearchParams({ agent_id: source.agentId }));
     this.require(native.session_id === sessionId && native.managed_agent_id === source.agentId
       && (native.available === true || native.continue_goal === true)
-      && (native.continue_goal === undefined || typeof native.continue_goal === 'boolean'), 'receiver');
+      && (native.continue_goal === undefined || typeof native.continue_goal === 'boolean')
+      && (native.continuation_paused === undefined || (typeof native.continuation_paused === 'boolean'
+        && typeof native.continue_goal === 'boolean' && !(native.continuation_paused && native.continue_goal))), 'receiver');
     return native;
   }
 
