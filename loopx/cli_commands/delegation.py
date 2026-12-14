@@ -53,32 +53,77 @@ def _expand_path(value: object, flag: str) -> Path:
         raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
 
 
-def _validate_path_ancestors(path: Path, flag: str) -> None:
-    for ancestor in path.parents:
-        if ancestor.is_symlink() and not ancestor.exists():
-            raise ValueError(f"{flag} parent must not be a broken symbolic link")
-        if ancestor.exists() and not ancestor.is_dir():
-            raise ValueError(f"{flag} parent must be a directory, not a regular file")
+def _validate_resolved_path(path: Path, flag: str, *, expect_dir: bool) -> Path:
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    current = Path(absolute.anchor)
+    missing_stack: list[str] = []
+    parts = [part for part in absolute.parts[1:] if part not in ("", ".")]
+    for index, part in enumerate(parts):
+        if part == "..":
+            if missing_stack:
+                missing_stack.pop()
+            else:
+                current = current.parent
+            continue
+        if missing_stack:
+            missing_stack.append(part)
+            continue
+        is_final = index == len(parts) - 1
+        next_path = current / part
+        if next_path.is_symlink():
+            if not next_path.exists():
+                msg = (
+                    f"{flag} must not be a broken symbolic link"
+                    if is_final
+                    else f"{flag} parent must not be a broken symbolic link"
+                )
+                raise ValueError(msg)
+            target = next_path.resolve()
+            if is_final and not expect_dir:
+                if target.is_dir():
+                    raise ValueError(f"{flag} must be a file path, not a directory")
+                current = target
+            else:
+                if not target.is_dir():
+                    msg = (
+                        f"{flag} must be a directory path, not a regular file"
+                        if is_final
+                        else f"{flag} parent must be a directory, not a regular file"
+                    )
+                    raise ValueError(msg)
+                current = target
+        elif next_path.exists():
+            if is_final and not expect_dir:
+                if next_path.is_dir():
+                    raise ValueError(f"{flag} must be a file path, not a directory")
+                current = next_path
+            else:
+                if not next_path.is_dir():
+                    msg = (
+                        f"{flag} must be a directory path, not a regular file"
+                        if is_final
+                        else f"{flag} parent must be a directory, not a regular file"
+                    )
+                    raise ValueError(msg)
+                current = next_path
+        else:
+            missing_stack.append(part)
+    if not missing_stack and current.exists():
+        if expect_dir and not current.is_dir():
+            raise ValueError(f"{flag} must be a directory path, not a regular file")
+        if not expect_dir and current.is_dir():
+            raise ValueError(f"{flag} must be a file path, not a directory")
+    for part in missing_stack:
+        current = current / part
+    return current
 
 
 def _expand_file_path(value: object, flag: str) -> Path:
-    path = _expand_path(value, flag)
-    _validate_path_ancestors(path, flag)
-    if path.is_symlink() and not path.exists():
-        raise ValueError(f"{flag} must not be a broken symbolic link")
-    if path.exists() and path.is_dir():
-        raise ValueError(f"{flag} must be a file path, not a directory")
-    return path
+    return _validate_resolved_path(_expand_path(value, flag), flag, expect_dir=False)
 
 
 def _expand_dir_path(value: object, flag: str) -> Path:
-    path = _expand_path(value, flag)
-    _validate_path_ancestors(path, flag)
-    if path.is_symlink() and not path.exists():
-        raise ValueError(f"{flag} must not be a broken symbolic link")
-    if path.exists() and not path.is_dir():
-        raise ValueError(f"{flag} must be a directory path, not a regular file")
-    return path
+    return _validate_resolved_path(_expand_path(value, flag), flag, expect_dir=True)
 
 
 def handle_delegation(

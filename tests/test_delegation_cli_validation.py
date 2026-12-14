@@ -692,3 +692,38 @@ def test_delegation_rejects_broken_and_file_parent_ancestors_allows_valid_symlin
     assert proc_ok.returncode == 0
     assert payload_ok["ok"] is True
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("rel_path", ["missing/../broken", "missing/../broken/bindings.json"])
+def test_delegation_rejects_broken_link_via_missing_dotdot(
+    tmp_path: Path,
+    rel_path: str,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    registry = tmp_path / "registry.json"
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    absent = outside / "absent"
+    (outside / "broken").symlink_to(absent)
+
+    proc, payload = _run_cli(
+        "--registry",
+        str(registry),
+        "--runtime-root",
+        str(runtime_root),
+        "delegation",
+        "list",
+        "--goal-id",
+        "goal-a",
+        "--agent-id",
+        "lead",
+        "--execution-config",
+        rel_path,
+        cwd=outside,
+    )
+    assert proc.returncode == 1
+    assert payload["ok"] is False
+    assert "--execution-config" in payload["error"]
+    assert "broken symbolic link" in payload["error"]
+    assert not absent.exists()
