@@ -53,9 +53,28 @@ def _compact_run(run: dict[str, Any]) -> dict[str, Any]:
     return compact
 
 
+def _is_missing_goal_placeholder(goal: dict[str, Any]) -> bool:
+    if goal.get("registry_member") is not False or goal.get("index_exists") is not False:
+        return False
+    latest_runs = goal.get("latest_runs")
+    if isinstance(latest_runs, list) and latest_runs:
+        return False
+    if goal.get("latest_status_run") is not None:
+        return False
+    return (
+        goal.get("raw_index_records") in (None, 0)
+        and goal.get("unique_runs") in (None, 0)
+        and goal.get("unreadable_index_rows") in (None, 0)
+    )
+
+
 def _goal_record(history_payload: dict[str, Any], goal_id: str) -> dict[str, Any] | None:
     for goal in history_payload.get("goals") or []:
-        if isinstance(goal, dict) and str(goal.get("id") or "") == goal_id:
+        if (
+            isinstance(goal, dict)
+            and str(goal.get("id") or "") == goal_id
+            and not _is_missing_goal_placeholder(goal)
+        ):
             return goal
     return None
 
@@ -253,15 +272,16 @@ def build_dreaming_dry_run_proposal(
     history, mutate active project truth, grant an agent command, or spend quota.
     """
 
+    safe_goal_id = validate_goal_id_path_segment(goal_id)
     safe_limit = max(1, min(int(limit), 50))
-    goal = _goal_record(history_payload, goal_id)
+    goal = _goal_record(history_payload, safe_goal_id)
     if not goal:
         return {
             "ok": False,
             "schema_version": DREAMING_DRY_RUN_SCHEMA_VERSION,
-            "goal_id": goal_id,
+            "goal_id": safe_goal_id,
             "dry_run": True,
-            "error": f"goal_id not found in history payload: {goal_id}",
+            "error": f"goal_id not found in history payload: {safe_goal_id}",
             "side_effects": {
                 "project_files_mutated": False,
                 "active_state_mutated": False,
@@ -275,12 +295,12 @@ def build_dreaming_dry_run_proposal(
     classification = _classification_for_proposal_type(proposal_type)
     evidence_window = f"last_{len(runs)}_non_neutral_runs" if runs else "no_recent_non_neutral_runs"
     proposal_id = _proposal_id(
-        goal_id=goal_id,
+        goal_id=safe_goal_id,
         proposal_type=proposal_type,
         evidence_window=evidence_window,
         runs=runs,
     )
-    question = _operator_question(goal_id, proposal_type)
+    question = _operator_question(safe_goal_id, proposal_type)
     server_planning_contract = build_server_managed_planning_contract()
     dreaming = {
         "schema_version": DREAMING_PROPOSAL_SCHEMA_VERSION,
@@ -297,7 +317,7 @@ def build_dreaming_dry_run_proposal(
         "server_planning_contract": server_planning_contract,
     }
     preview = {
-        "goal_id": goal_id,
+        "goal_id": safe_goal_id,
         "classification": classification,
         "recommended_action": (
             "Review this advisory dreaming proposal; approve, defer, or reject "
@@ -310,7 +330,7 @@ def build_dreaming_dry_run_proposal(
     return {
         "ok": True,
         "schema_version": DREAMING_DRY_RUN_SCHEMA_VERSION,
-        "goal_id": goal_id,
+        "goal_id": safe_goal_id,
         "dry_run": True,
         "proposal_id": proposal_id,
         "classification": classification,
@@ -426,13 +446,17 @@ def record_dreaming_proposal_decision(
     validate_public_safe_text("todo_text", todo_text)
     if decision not in DREAMING_PROPOSAL_DECISIONS:
         raise ValueError(f"decision must be one of: {', '.join(sorted(DREAMING_PROPOSAL_DECISIONS))}")
-    if decision == "approve" and not todo_text:
+    if decision == "approve" and not str(todo_text or "").strip():
         raise ValueError("--todo-text is required when --decision approve")
     if decision != "approve" and todo_text:
         raise ValueError("--todo-text is only valid when --decision approve")
 
     registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(registry, runtime_root_override)
+    runtime_root = resolve_runtime_root(
+        registry,
+        runtime_root_override,
+        registry_path=registry_path,
+    )
     projection_route, compact_projection_route = prepare_material_projection_route(
         registry_path=registry_path,
         goal_id=safe_goal_id,

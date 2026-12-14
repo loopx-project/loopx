@@ -11,7 +11,7 @@ from ..dreaming import (
     render_dreaming_markdown,
 )
 from ..history import collect_history, load_registry
-from ..paths import resolve_runtime_root
+from ..paths import resolve_runtime_root, validate_goal_id_path_segment
 
 
 PrintPayload = Callable[
@@ -97,18 +97,23 @@ def handle_dreaming_command(
     selected_format = output_format(args)
     try:
         if args.dreaming_command == "dry-run":
+            safe_goal_id = validate_goal_id_path_segment(args.goal_id)
             registry = load_registry(registry_path)
-            runtime_root = resolve_runtime_root(registry, runtime_root_arg)
+            runtime_root = resolve_runtime_root(
+                registry,
+                runtime_root_arg,
+                registry_path=registry_path,
+            )
             history_payload = collect_history(
                 registry_path=registry_path,
                 runtime_root=runtime_root,
-                goal_id=args.goal_id,
+                goal_id=safe_goal_id,
                 limit=max(1, min(int(args.limit), 50)),
                 include_runtime_goals=False,
             )
             payload = build_dreaming_dry_run_proposal(
                 history_payload,
-                goal_id=args.goal_id,
+                goal_id=safe_goal_id,
                 limit=args.limit,
             )
         elif args.dreaming_command == "decide":
