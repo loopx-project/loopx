@@ -1341,6 +1341,7 @@ function rowToExtractedRecord(r: StoredTurnRow): ExtractedTurnRecord {
 }
 
 interface RedactedSlice {
+  partial: boolean;
   redactedEntries: WorkerSessionSliceResult['entries'];
   totalChars: number;
   isClosed: boolean;
@@ -2455,18 +2456,29 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     if (toolTargetId && !rawEntries.some(Boolean)) return missing;
 
     // Flatten with per-entry redaction, then apply bounded window [offset, offset + maxChars).
-    const redactedEntries = rawEntries
-      .filter((entry): entry is { event_kind: SessionEventKind; text: string } => entry !== null)
-      .map((entry) => {
-        const safe = redactRetrievalText(entry.text);
-        for (const r of safe.redactions) redactions.add(r);
-        return { event_kind: entry.event_kind, text: safe.text };
-      });
-    const totalChars = redactedEntries.reduce((acc, e) => acc + e.text.length, 0);
-    const result = { redactedEntries, totalChars, isClosed, redactions: [...redactions] };
-    // Only fixed snapshots are immutable. Bound retained text and entry overhead independently.
-    if (fixed && totalChars <= HARD_SLICE_MAX_CHARS * this.maxCandidateTurns &&
-        redactedEntries.length <= this.maxEventsPerSync) {
+    const redactedEntries: WorkerSessionSliceResult['entries'] = [];
+    let totalChars = 0;
+    let partial = false;
+    // Retain a bounded prefix. Never promise a page that would require
+    // replaying the turn. Individual tools remain separately addressable.
+    const limit = HARD_SLICE_MAX_CHARS * this.maxCandidateTurns;
+    for (const entry of rawEntries) {
+      if (!entry) continue;
+      if (fixed && (redactedEntries.length >= this.maxEventsPerSync || totalChars >= limit)) {
+        partial = true;
+        break;
+      }
+      const safe = redactRetrievalText(entry.text, fixed ? limit - totalChars : undefined);
+      for (const r of safe.redactions) redactions.add(r);
+      redactedEntries.push({ event_kind: entry.event_kind, text: safe.text });
+      totalChars += safe.text.length;
+      if (safe.truncated) {
+        partial = true;
+        break;
+      }
+    }
+    const result = { redactedEntries, totalChars, partial, isClosed, redactions: [...redactions] };
+    if (fixed) {
       reserveSlot();
       this.sliceReads.set(key, result);
     }
@@ -2502,7 +2514,8 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
 
     const consumed = opts.maxChars - remaining;
     const nextOffset = offset + consumed < totalChars ? offset + consumed : null;
-    if (nextOffset !== null) redactions.add('oversized_payload');
+    const truncated = result.partial || nextOffset !== null;
+    if (truncated) redactions.add('oversized_payload');
 
     return {
       slice: {
@@ -2513,11 +2526,11 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         offset,
         next_offset: nextOffset,
         total_chars: totalChars,
-        truncated: nextOffset !== null,
+        truncated,
         entries: slicedEntries,
       },
       sourceClass: isClosed ? 'local_indexed_history' : 'live_host_observation',
-      coverageState: 'complete',
+      coverageState: result.partial ? 'partial' : 'complete',
       redactions: [...redactions],
     };
   }

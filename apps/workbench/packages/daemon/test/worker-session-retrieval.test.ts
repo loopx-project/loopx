@@ -536,6 +536,39 @@ test('fixed handoff slice bounds SQLite reads and resumes a tool spanning pages'
     h.store.db.prepare('DELETE FROM context_reference_grants WHERE owner = ?').run('long-reader');
     assert.equal((await read('long-reader', 0)).context.slice, undefined);
 
+    appendTurnEvents(h.store, 'source', 'large', {
+      ask: 'build', closed: false,
+      tools: Array.from({ length: 5 }, (_, i) => ({
+        id: 'log' + i, name: 'shell', output: String(i).repeat(110_000),
+      })),
+    });
+    for (let i = 0; i < 1194; i++) h.store.appendEvent('source', 'large', 'message.delta', { text: '.' });
+    h.store.appendEvent('source', 'large', 'turn.done', { stopReason: 'end_turn' });
+    grant('long-reader');
+    counts.length = 0;
+    const large = (offset: number, ref = 'large:turn') => h.runHandoverCli('long-reader', [
+      'session', 'read-slice', 'source', '--event-ref', ref, '--max-chars', '64', '--offset', String(offset), '--execute',
+    ]);
+    for (let i = 0; i < 2; i++) assert.equal((await large(0)).context.slice, undefined);
+    const first = await large(0);
+    assert.equal(first.receipt.coverage_state, 'partial');
+    assert.equal(first.receipt.reason_code, 'budget_truncated');
+    const end = first.context.slice!.total_chars;
+    assert.ok(end > 128 && end <= 512_000);
+    for (const offset of [64, 128, 0]) {
+      const page = (await large(offset)).context.slice!;
+      assert.equal(page.next_offset, offset + 64);
+      if (!offset) assert.deepEqual(page, first.context.slice);
+    }
+    const last = (await large(end - 1)).context.slice!;
+    assert.equal(last.next_offset, null);
+    assert.equal(last.truncated, true);
+    assert.deepEqual(counts, [600, 600, 1]);
+    for (let i = 0; i < 2; i++) assert.equal((await large(0, 'large:tool:log4')).context.slice, undefined);
+    const tool = await large(0, 'large:tool:log4');
+    assert.ok(tool.context.slice!.total_chars >= 110_000);
+    assert.match(tool.context.slice!.entries[0]!.text, /44444/);
+
     h.store.appendEvent('source', 'next', 'turn.started', { text: 'inspect' });
     h.store.appendEvent('source', 'next', 'tool.start', { id: 'slow', name: 'shell' });
     for (let i = 0; i < 598; i++) h.store.appendEvent('source', 'next', 'message.delta', { text: '.' });
