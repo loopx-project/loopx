@@ -20,6 +20,7 @@ from ..dash_server import (
     DEFAULT_DASH_HOST,
     DEFAULT_DASH_PORT,
     DEFAULT_DASH_REFRESH_SECONDS,
+    normalize_dash_goal_id,
     serve_dash,
 )
 from ..presentation.projections.session_dash import (
@@ -158,12 +159,27 @@ def _handle_serve(
     output_format: FormatSelector,
 ) -> int:
     try:
+        focus_goal_id = normalize_dash_goal_id(args.goal_id)
+    except ValueError as exc:
+        print_payload(
+            {
+                "ok": False,
+                "mode": "serve",
+                "registry": str(registry_path),
+                "error_code": "invalid_goal_id",
+                "error": str(exc),
+            },
+            output_format(args),
+            _render_markdown,
+        )
+        return 1
+    try:
         serve_dash(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
             host=args.host,
             port=args.port,
-            goal_id=args.goal_id,
+            goal_id=focus_goal_id,
             refresh_seconds=args.refresh_seconds,
             verbose=bool(args.verbose),
         )
@@ -189,9 +205,22 @@ def _handle_generate(
     print_payload: PrintPayload,
     output_format: FormatSelector,
 ) -> int:
-    focus_goal_id = (
-        str(args.goal_id).strip() or None if args.goal_id is not None else None
-    )
+    try:
+        focus_goal_id = normalize_dash_goal_id(args.goal_id)
+    except ValueError as exc:
+        print_payload(
+            {
+                "ok": False,
+                "mode": "generate",
+                "focus_goal_id": None,
+                "error_code": "invalid_goal_id",
+                "error": str(exc),
+                "write_performed": False,
+            },
+            output_format(args),
+            _render_markdown,
+        )
+        return 1
     try:
         status_payload = collect_status(
             registry_path=registry_path,
