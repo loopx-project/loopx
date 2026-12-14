@@ -734,6 +734,8 @@ class ManagedSessionTurn:
                 result["message_read_only"] = True
             result["can_prepare_continuation"] = True
             result["continue_goal"] = session.get("continue_goal") is True
+            # Unlike a newly opened receiver, an explicit pause survives preparation and resume.
+            result["continuation_paused"] = session.get("continue_goal") is False
             if result["continue_goal"]:
                 routes = list(authorized_continuation_reply_routes(session))
                 result.update(continuation=continuation_status(self.controller, session),
