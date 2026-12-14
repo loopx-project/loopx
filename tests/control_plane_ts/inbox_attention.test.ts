@@ -49,6 +49,38 @@ test("changes to a brief, revision, follow-through, result or receipt always reo
   }
 });
 
+test("a read receipt does not reopen a corrected request, but a decision or correction does", () => {
+  const revision = {schema_version: "collaboration_request_control_v0", request_id: request.request_id,
+    revision: 2, revision_digest: "f".repeat(64), control_version: 1, read_at: null, read_readback: "not_recorded"};
+  const controlled = (control: object) => ({...page, items: [{...request, request_revision: 2,
+    request_revision_digest: revision.revision_digest, request_control_view: control}]});
+  const {current} = planInboxAttention({pages: [controlled(revision)], confirmed: []});
+  const seen = {...revision, read_at: "2025-01-02T00:00:00Z", read_readback: "recorded", control_version: 2};
+  const changed = (fields: object) =>
+    planInboxAttention({pages: [controlled({...seen, ...fields})], confirmed: current}).pages[0]!.items;
+  assert.deepEqual(changed({}), []);
+  for (const delta of [{brief: {purpose: "New evidence"}}, {assessment: {decision: "defer"}},
+    {cancellation: {reason: "Stop"}}, {active_reservation: {id: "other"}}, {read_readback: "unavailable"},
+    {terminal_effects: [{status: "committed"}]}, {schema_version: "future"}, {revision: 3}]) {
+    assert.deepEqual(changed(delta), controlled({...seen, ...delta}).items);
+  }
+});
+
+test("independent cursors may repeat a request, summary and return without multiplying them", () => {
+  const operations = {items: [{id: "another operation"}]};
+  const pages = [page, {...page, operations}];
+  const cold = planInboxAttention({pages, confirmed: []});
+  assert.equal(cold.unread_count, 3);
+  assert.deepEqual(cold.pages[0], page);
+  assert.deepEqual(cold.pages[1]!.items, []);
+  assert.deepEqual(cold.pages[1]!.operations, operations);
+  const next = planInboxAttention({pages, confirmed: first.current});
+  assert.deepEqual(next.earlier, {rows: 3, pending: 1, awaiting_conclusion: 0, peer_returns: 1});
+  assert.deepEqual(next.history.map(row => row.pointer).sort(),
+    ["/pages/0/items/0", "/pages/0/open_request_summaries/0", "/pages/0/peer_returns/items/0"]);
+  assert.deepEqual(next.pages[1]!.operations, operations);
+});
+
 test("warnings and unknown or contradictory versions can never be silenced by a read", () => {
   for (const item of [{...request, warnings: ["conflict"]}, {...request, schema_version: "future"},
     {...request, inbox_state: "receipt_unavailable"}, {...request, request_id: ""},

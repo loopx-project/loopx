@@ -108,12 +108,11 @@ class ManagedInbox:
                 goal_id=str(actor["goal_id"]), agent_id=str(actor["agent_id"]))
             plan = effect_runtime_result("collaboration.inbox.attention", {"pages": pages, "confirmed": confirmed})
             current = plan["current"]
-            view = pages
+            view = plan["pages"] or pages
             if plan["history"]:
                 source = capture_context_recovery({"pages": pages, "history": plan["history"]}, runtime_root=runtime_root)
                 if source.get("available") is False:
                     return pages
-                view = plan["pages"]
                 view[0]["previously_read"] = {**plan["earlier"], "index_pointer": "/history",
                                               "sha256": source["sha256"], "select_command": source["select_command"]}
             if plan["unread_count"]:

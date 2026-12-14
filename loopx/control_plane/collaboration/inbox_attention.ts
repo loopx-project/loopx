@@ -1,4 +1,5 @@
 /** Read status changes the opening only. Inbox receipts and work stay authoritative. */
+import {REQUEST_CONTROL_SCHEMA} from "./request_control_contract.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
@@ -12,7 +13,20 @@ function messageVersion(section: string, row: JsonObject): string | null {
     if ((row.schema_version !== "loopx_manager_context_entry_v1" && row.schema_version !== "loopx_manager_context_entry_v2")
         || (row.inbox_state !== "pending" && row.inbox_state !== "awaiting_conclusion") || !jsonObject(row.brief)
         || !follow || follow.step === "recover_evidence" || row.return_replies != null
-        || control?.active_reservation != null || control?.read_readback === "unavailable") return null;
+        || control?.active_reservation != null) return null;
+    if (row.request_control_view != null) {
+      // The scoped read can record its own observation after the row was
+      // projected. Do not make the next Turn read that receipt as a revision.
+      if (!control || control.schema_version !== REQUEST_CONTROL_SCHEMA
+          || control.request_id !== row.request_id || control.revision !== row.request_revision
+          || control.revision_digest !== row.request_revision_digest
+          || control.assessment_readback === "unavailable"
+          || !Number.isSafeInteger(control.control_version) || Number(control.control_version) < 0
+          || !(control.read_readback === "recorded" && typeof control.read_at === "string"
+            || control.read_readback === "not_recorded" && control.read_at === null)) return null;
+      const {read_at, read_readback, control_version, ...content} = control;
+      return canonicalAuthoritySha256([section, {...row, request_control_view: content}]);
+    }
   } else if (section === "open_request_summaries") {
     if (row.step === "recover_evidence" || row.step === "reconcile_reservation"
         || (row.direction !== "outgoing" && row.direction !== "incoming")
@@ -41,7 +55,7 @@ export function planInboxAttention(params: JsonObject) {
   const versions = new Map<string, string>();
   const peerTokens = new Map<string, unknown>();
   const history: Array<{pointer: string} & JsonObject> = [];
-  let pending = 0, awaiting = 0, returns = 0;
+  let pending = 0, awaiting = 0, returns = 0, repeated = false;
   const pages = params.pages.map((value, pageIndex): JsonObject => {
     const page = requireJsonObject(value, "Inbox page");
     const peers = page.peer_returns === undefined ? undefined : requireJsonObject(page.peer_returns, "peer returns");
@@ -57,8 +71,13 @@ export function planInboxAttention(params: JsonObject) {
         if (!version) return true;
         const peer = section === "peer_returns";
         const key = JSON.stringify([section, row.request_id, peer ? row.result_key ?? "conclusion" : null]);
-        if (versions.has(key) && (versions.get(key) !== version || peer && peerTokens.get(key) !== row.read_token)) {
-          throw new EffectRuntimeRequestError("conflicting Inbox versions");
+        if (versions.has(key)) {
+          if (versions.get(key) !== version || peer && peerTokens.get(key) !== row.read_token)
+            throw new EffectRuntimeRequestError("conflicting Inbox versions");
+          // Another stream's cursor repeated the same opening. Keep the first
+          // source pointer and count each visible version once.
+          repeated = true;
+          return false;
         }
         versions.set(key, version);
         if (peer) peerTokens.set(key, row.read_token);
@@ -85,7 +104,8 @@ export function planInboxAttention(params: JsonObject) {
   const unreadCount = current.filter(version => !confirmed.has(version)).length;
   return {current, history, unread_count: unreadCount,
     earlier: {rows: history.length, pending, awaiting_conclusion: awaiting, peer_returns: returns},
-    pages: history.length ? pages.filter((page, index) => !index || hasContent(page)).map(withAgendaPointer) : []};
+    pages: history.length ? pages.filter((page, index) => !index || hasContent(page)).map(withAgendaPointer)
+      : repeated ? pages : []};
 }
 
 // Drop only empty continuation envelopes. Never discard another stream or a
