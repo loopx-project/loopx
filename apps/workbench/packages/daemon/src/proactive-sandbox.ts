@@ -351,17 +351,24 @@ export class ProactiveSandbox {
 
   /**
    * What the matter's branch changed: `git diff --numstat` from its merge-base with the
-   * default branch to the branch tip. Binary files count as 0/0 and are listed.
+   * default branch to one commit. Binary files count as 0/0 and are listed.
    */
-  async changes(repoPath: string, matterId: string): Promise<SandboxChanges> {
+  async changes(repoPath: string, matterId: string, candidateSha?: string): Promise<SandboxChanges> {
+    const { files } = await this.comparison(repoPath, matterId, candidateSha);
+    return { files };
+  }
+
+  private async comparison(repoPath: string, matterId: string, candidateSha?: string) {
     assertMatterId(matterId);
     const repo = resolve(repoPath);
     await assertRepository(repo);
     const branch = ProactiveSandbox.branchFor(matterId);
     if (!(await branchExists(repo, branch))) throw new HttpError(404, `沙盒分支 ${branch} 不存在：该事项还没有准备过沙盒`);
+    const tip = candidateSha ?? (await git(repo, ['rev-parse', '--verify', `refs/heads/${branch}`])).trim();
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(tip)) throw new HttpError(409, '无法确定沙盒提交');
     const base = await defaultBranch(repo);
-    const mergeBase = (await git(repo, ['merge-base', base, branch])).trim();
-    const numstat = await git(repo, ['diff', '--numstat', mergeBase, branch]);
+    const mergeBase = (await git(repo, ['merge-base', base, tip])).trim();
+    const numstat = await git(repo, ['diff', '--numstat', mergeBase, tip, '--']);
     const files: SandboxChanges['files'] = [];
     for (const line of numstat.split('\n')) {
       if (!line.trim()) continue;
@@ -376,17 +383,13 @@ export class ProactiveSandbox {
         deletions: deletions === '-' ? 0 : Number(deletions),
       });
     }
-    return { files };
+    return { files, repo, mergeBase, tip };
   }
 
-  /** Returns per-file stats plus a bounded unified diff patch for UI inspection. */
-  async diffText(repoPath: string, matterId: string): Promise<SandboxDiff> {
-    const { files } = await this.changes(repoPath, matterId);
-    const repo = resolve(repoPath);
-    const branch = ProactiveSandbox.branchFor(matterId);
-    const base = await defaultBranch(repo);
-    const mergeBase = (await git(repo, ['merge-base', base, branch])).trim();
-    const raw = await git(repo, ['diff', '--no-color', mergeBase, branch]);
+  /** Read both the stats and patch from the same immutable comparison. */
+  async diffText(repoPath: string, matterId: string, candidateSha?: string): Promise<SandboxDiff> {
+    const { files, repo, mergeBase, tip } = await this.comparison(repoPath, matterId, candidateSha);
+    const raw = await git(repo, ['diff', '--no-color', mergeBase, tip, '--']);
     const truncated = Buffer.byteLength(raw, 'utf8') > MAX_PATCH_BYTES;
     return { files, patch: truncated ? raw.slice(0, MAX_PATCH_BYTES) : raw, truncated };
   }

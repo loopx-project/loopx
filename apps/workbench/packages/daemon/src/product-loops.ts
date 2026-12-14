@@ -1510,7 +1510,7 @@ export class ProductLoopsService {
       let error = runnerResult.error;
       try {
         const candidate = await this.sandbox.commitAll(initial.repoPath, key, `Implement ${solution.title}`);
-        const changes = await this.sandbox.changes(initial.repoPath, key);
+        const changes = await this.sandbox.changes(initial.repoPath, key, candidate.sha);
         // A configured command can verify a completed runner's work independently.
         // It cannot turn a partial write left by an aborted runner into a release.
         if (!runnerFailed && initial.testCommand?.length) {
@@ -1538,7 +1538,8 @@ export class ProductLoopsService {
       let diff: SandboxDiff | undefined;
       if (files.length) {
         try {
-          diff = await this.sandbox.diffText(initial.repoPath, key);
+          diff = await this.sandbox.diffText(initial.repoPath, key, candidateSha);
+          files = diff.files;
         } catch {
           diff = undefined;
         }
@@ -1571,7 +1572,24 @@ export class ProductLoopsService {
         });
         this.setStage(this.getLoop(loopId), 'review');
       };
-      if (hardFailed || !candidateSha) return failBuild(error ?? 'Build failed');
+      const failChangedCheckout = (reason: string) => {
+        files = [];
+        diff = undefined;
+        testReport = '';
+        return failBuild(reason);
+      };
+      if (hardFailed || !candidateSha) {
+        // Failed builds skip publication. Recheck after reading diagnostics
+        // before associating them with a branch the user can still edit.
+        if (candidateSha) {
+          try {
+            await this.sandbox.assertCandidate(initial.repoPath, key, candidateSha);
+          } catch (changed) {
+            return failChangedCheckout(errMsg(changed));
+          }
+        }
+        return failBuild(error ?? 'Build failed');
+      }
 
       // Successful build: PR publishing is best-effort and never merges. Missing gh/auth or a
       // failed push leaves a reviewable local branch instead of discarding verified work.
@@ -1595,10 +1613,7 @@ export class ProductLoopsService {
       } catch (prError) {
         // Transport failures return a local branch. A failed preflight cannot
         // attribute the test report or diff to the current branch at all.
-        files = [];
-        diff = undefined;
-        testReport = '';
-        return failBuild(errMsg(prError));
+        return failChangedCheckout(errMsg(prError));
       }
 
       const saved = this.mutate(loopId, loop => {

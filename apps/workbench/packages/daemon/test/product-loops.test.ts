@@ -890,6 +890,46 @@ for (const transport of ['push', 'gh'] as const) {
   });
 }
 
+for (const drift of [true, false]) test(`failed diagnostics after reload stay with the tested checkout (drift=${drift})`, async () => {
+  let root = '';
+  class LateCommit extends ProactiveSandbox {
+    override async diffText(repo: string, id: string, sha?: string) {
+      if (drift) {
+        writeFileSync(join(root, 'later.ts'), 'export const later = true;\n');
+        git(root, 'add', 'later.ts');
+        git(root, 'commit', '-m', 'unrelated work');
+      }
+      return super.diffText(repo, id, sha);
+    }
+  }
+  const h: Harness = harness({
+    sandbox: new LateCommit(),
+    build: async context => {
+      root = context.sandbox.root;
+      return h.build(context);
+    },
+  });
+  const loop = await createLoop(h, { testCommand: [process.execPath, '-e', 'console.log("failure detail");process.exit(1)'] });
+  const observed = await h.service.runProbe(loop.id);
+  await h.service.buildCycle(loop.id, observed.activeCycle!.id);
+  const restarted = new ProductLoopsService({ dataDir: h.dataDir });
+  services.push(restarted);
+  const cycle = restarted.getLoop(loop.id).cycle!;
+  assert.equal(cycle.stage, 'failed');
+  assert.equal(cycle.build?.testStatus, 'failed');
+  assert.deepEqual(h.prCommands, []);
+  assert.equal(existsSync(join(root, 'later.ts')), drift);
+  if (drift) {
+    assert.deepEqual(cycle.build!.files, []);
+    assert.equal(cycle.build!.patch, undefined);
+    assert.equal(cycle.build!.testReport, undefined);
+  } else {
+    assert.deepEqual(cycle.build!.files.map(file => file.path), ['fix.ts']);
+    assert.match(cycle.build!.patch!, /fix\.ts/);
+    assert.match(cycle.build!.testReport!, /failure detail/);
+  }
+});
+
 test('failed verification or empty sandbox work never opens a PR', async () => {
   const h = harness({
     build: async () => ({ error: 'verification failed', testStatus: 'failed' }),
