@@ -44,7 +44,7 @@ def _managed_progress(steward, tmp_path, monkeypatch, provider):
     return service, sid, actor, tid, capture
 
 
-def _expired_turn(steward, tmp_path, monkeypatch, provider):
+def _expired_turn(steward, tmp_path, monkeypatch, provider, *, automatic=False):
     service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
     _, runtime, *_ = steward
     native = commands.native_command
@@ -68,7 +68,14 @@ def _expired_turn(steward, tmp_path, monkeypatch, provider):
     with monkeypatch.context() as patch:
         patch.setattr(commands, "native_command", short_lease)
         patch.setattr(execution_preparation, "_hard_lease_execution_bound", expire_before_writeback)
-        accepted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="lease-test", todo_id=tid)
+        operation = "lease-test"
+        if automatic:
+            from loopx.capabilities.native_chat.managed_goal_continuation import advancement_turn_id
+            row = next(r for r in commands.native_agent_todos(runtime, actor) if r["todo_id"] == tid)
+            operation = advancement_turn_id(row)
+        accepted, created = service.submit(
+            sid, agent_id=actor["agent_id"], operation_id=operation, todo_id=tid, _automatic=automatic,
+        )
         assert created
         turn = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
     failure = turn["response"]["native_loopx"]
