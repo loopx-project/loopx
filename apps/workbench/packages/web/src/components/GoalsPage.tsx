@@ -248,7 +248,7 @@ export function GoalsPage({
                     {onOpenGoalSteward && <button type="button" className="goals-row-steward"
                       data-testid={`goals-row-steward-${item.goal.goalId}`}
                       aria-label={t('loopx.goalSteward.openFor', item.title)}
-                      onClick={event => { event.stopPropagation(); onOpenGoalSteward(item); }}>
+                      onClick={event => { event?.stopPropagation(); onOpenGoalSteward(item); }}>
                       {t('loopx.goalSteward.title')}
                     </button>}
                     {onOpenGoalDetail && item.boundThread && <button type="button" className="goals-row-detail-btn"

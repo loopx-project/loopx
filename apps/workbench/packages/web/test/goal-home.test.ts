@@ -396,7 +396,8 @@ test('Overview retries reads, reveals the full revision only on demand and keeps
     const files = root().findByProps({ className: 'goal-home-step' }).findByType('button');
     assert.ok(files.children.includes(t('loopx.home.files')));
     await click(files);
-    assert.equal(root().findByProps({ 'data-testid': 'managed-goal-tab-files' }).props['aria-current'], 'page');
+    assert.ok(root().findByProps({ 'data-testid': 'managed-goal-more' }).props.className.includes('is-active'));
+    assert.equal(root().findByProps({ className: 'managed-goal-more-label' }).children[0], t('loopx.tabFiles'));
     await click(root().findByProps({ 'data-testid': 'managed-goal-tab-overview' }));
     assert.equal(next(), first[0]);
     await click(button(t('loopx.home.undo')));

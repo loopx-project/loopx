@@ -201,7 +201,7 @@ test('needs-you parity and reader hashes survive reloads including the Goal stew
   const backStrip = appSource.slice(appSource.indexOf('const backStrip ='), appSource.indexOf('const canCompact ='));
   assert.doesNotMatch(backStrip, /fromGoalsThread/);
   assert.doesNotMatch(backStrip, /readerGoalId/);
-  assert.match(appSource, /readerGoalId \|\| fromGoalsThread \? \(\s*<button[^>]+goal-reader-back[^>]+onClick=\{openGoalsPage\}/);
+  assert.match(appSource, /readerGoalId \|\| fromGoalsThread \? \(\s*<button[^>]+goal-reader-back[^>]+onClick=\{(?:goalReturn\.onBack|openGoalsPage)\}/);
   const homeStyles = readFileSync(new URL('../src/components/goal-home.css', import.meta.url), 'utf8');
   assert.match(homeStyles, /\.topbar:has\(\.goal-reader-tools\)[^{]*\{[^}]*height: calc\(48px[^}]*flex-wrap: nowrap/);
   assert.match(appSource, /goal-reader-tools" ref=\{setGoalTools\}[\s\S]*?managed-goal-open-main/);
