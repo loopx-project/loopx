@@ -493,6 +493,7 @@ def test_regular_non_watch_wait_with_empty_write_scope_does_not_report_task_read
         adapter.start_native_task_turn = lambda *a, **kw: {"message": wait_answer}
         adapter.set_launch_guard = lambda *a, **kw: None
         adapter.close_session = lambda: None
+        adapter.detach_for_shutdown = lambda: None
         adapter.close = lambda: None
 
     sid = session["session_id"]
