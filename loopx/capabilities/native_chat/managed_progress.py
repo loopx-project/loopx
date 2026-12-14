@@ -7,7 +7,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
-from ...control_plane.effect_program import SettlementIdentity
+from ...control_plane.effect_program import ReceiptBoundReplayPhase, SettlementIdentity
 from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, exclusive_file_lock
@@ -15,7 +15,7 @@ from .steward_commands import native_command, native_goal_source
 from .steward_turn_common import committed_steward_result_matches_request
 
 
-def _failure(turn: Mapping[str, Any]) -> dict[str, Any] | None:
+def _failure(turn: Mapping[str, Any], *, read_committed: bool = False) -> dict[str, Any] | None:
     from .managed_retry import completed_native_execution
 
     request = turn.get("loopx_request")
@@ -30,14 +30,76 @@ def _failure(turn: Mapping[str, Any]) -> dict[str, Any] | None:
     recovery = observation.get("recovery_decision") if isinstance(observation, Mapping) else None
     if not isinstance(recovery, Mapping):
         return None
-    if recovery.get("resume_from") == "durable_writeback" and result.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE:
+    if recovery.get("resume_from") == "durable_writeback" and (
+        read_committed or result.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
+    ):
         return result
     return result if recovery.get("resume_from") == "quota_spend" else None
 
 
-def recovered_progress(store: Any, turn: Mapping[str, Any]) -> Mapping[str, Any] | None:
+def _committed_progress(controller: Any, turn: Mapping[str, Any], failure: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Project an independently repaired original. Never backfill an old reply over newer work."""
+    from ...cli_commands.turn_settlement_probes import read_original_settlement
+    from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
+
+    request = turn["loopx_request"]
+    actor = request["actor"]
+    if (turn.get("_automatic_continuation") is not True or turn.get("session_id") != actor.get("session_id")
+            or turn.get("origin") != "native_loopx" or turn.get("loopx_execution") is not True):
+        return None
+    goal, agent, key = actor["goal_id"], actor["agent_id"], failure["resume_turn_key"]
+    registry, root = native_goal_source(controller, goal)
+    journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
+    if not journal or journal.get("status") != "committed" or journal.get("result_kind") != "validated_progress":
+        return None
+    plan = journal["plan"]
+    todo = request.get("todo_id")
+    if todo is None:
+        selection = failure.get("agent_selection")
+        choices = request.get("advancement_choices")
+        if not isinstance(selection, Mapping) or not isinstance(choices, Mapping):
+            return None
+        todo = selection.get("todo_id")
+        if selection.get("host_invoked") is not True or todo not in choices:
+            return None
+    if not isinstance(todo, str):
+        return None
+    identity = SettlementIdentity(goal, agent, todo, request["turn_instance_id"])
+    if not isinstance(plan, Mapping) or not isinstance(journal.get("host"), Mapping):
+        return None
+    goal_ref = plan.get("goal_ref")
+    if ((goal_ref is not None and not isinstance(goal_ref, Mapping))
+            or plan["transaction"]["settlement_plan"]["identity"] != identity.as_dict()
+            or journal["turn_key"] != key or journal["host"]["kind"] != request.get("host")
+            or (goal_ref or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
+        return None
+    inspected = inspect_loopx_turn_journal(root, goal_id=goal, agent_id=agent, turn_key=key)
+    if (inspected.get("journal_consistent") is not True or inspected.get("journal_status") != "committed"
+            or not isinstance(inspected.get("recovery_decision"), Mapping)
+            or inspected["recovery_decision"].get("action") != "return_existing"):
+        return None
+    from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
+
+    result = execution_payload(plan, journal, execute=True, replayed=True, effects=empty_turn_effects())
+    receipt = ValidatedTurnReceipt.from_execution(result, interrupted=failure)
+    if receipt.settlement_effect_id != identity.effect_id:
+        return None
+    evidence = read_original_settlement(
+        runtime_root=root, registry_path=registry, goal_ref=goal_ref, settlement_identity=identity,
+    )
+    if (evidence.replay_phase == ReceiptBoundReplayPhase.SETTLED and evidence.delivery.failure is None
+            and evidence.spend.failure is None and evidence.writeback.failure is None
+            and all(isinstance(row, Mapping) and row.get("settlement_identity") == identity.as_dict()
+                    for row in (evidence.writeback_run, evidence.spend_run))):
+        return result
+    return None
+
+
+def recovered_progress(
+    store: Any, turn: Mapping[str, Any], *, controller: Any = None,
+) -> Mapping[str, Any] | None:
     """Read a later native receipt for the same interrupted settlement. Never change the failed response."""
-    failure = _failure(turn)
+    failure = _failure(turn, read_committed=controller is not None)
     if failure is None:
         return None
     request = turn["loopx_request"]
@@ -48,6 +110,10 @@ def recovered_progress(store: Any, turn: Mapping[str, Any]) -> Mapping[str, Any]
         if event["kind"] != "native_loopx.result":
             continue
         value = event["payload"]
+        if value == failure or not _failure(turn):
+            # Other writeback failures are read-only. Require the original
+            # committed journal and its debit, never a chat event alone.
+            break
         if (not isinstance(value, Mapping) or value.get("resume_turn_key") != failure["resume_turn_key"]
                 or value.get("result_kind") != "validated_progress" or value.get("status") != "committed"
                 or value.get("ok") is not True):
@@ -66,6 +132,12 @@ def recovered_progress(store: Any, turn: Mapping[str, Any]) -> Mapping[str, Any]
         except (KeyError, ValueError, TypeError):
             return None
         return None
+    if controller is not None:
+        try:
+            return _committed_progress(controller, turn, failure)
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+            # Unavailable proof cannot substitute an ordinary Chat failure.
+            return None
     return None
 
 
@@ -76,18 +148,24 @@ def _fields(source: Mapping[str, Any], *names: str) -> dict[str, Any]:
 def _settlement_facts(
     service: Any, turn: dict[str, Any], failure: dict[str, Any], root: Path,
     *, later: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     request = turn["loopx_request"]
     actor = request["actor"]
     goal, agent, key = actor["goal_id"], actor["agent_id"], failure["resume_turn_key"]
     journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
     if not journal:
         raise ValueError("managed progress journal unavailable")
-    inspection = inspect_loopx_turn_journal(root, goal_id=goal, agent_id=agent, turn_key=key)
     plan = journal["plan"]
     identity = plan["transaction"]["settlement_plan"]["identity"]
+    # Omitted Todo selection is legal. Use the actual Turn binding to
+    # distinguish a review without a lease, even when its reply was lost.
+    if identity.get("replan_obligation_id"):
+        return None
+    inspection = inspect_loopx_turn_journal(root, goal_id=goal, agent_id=agent, turn_key=key)
     contract = plan["work_contract"]
-    tid = identity["todo_id"]
+    tid = identity.get("todo_id")
+    if not isinstance(tid, str) or not tid:
+        raise ValueError("managed progress requires a task settlement")
     basis: dict[str, Any] = {
         "prior": _fields(turn, "session_id", "client_turn_id", "origin", "status", "loopx_execution", "created_at", "completed_at"),
         "failure": _fields(failure, "ok", "schema_version", "mode", "status", "result_kind",
@@ -283,6 +361,8 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
         registry, root = native_goal_source(controller, actor["goal_id"])
         try:
             facts = _settlement_facts(service, turn, failure, root, later=later or None)
+            if facts is None:
+                return False
             admission = service.admit(turn["loopx_request"], progress_settlement=facts)
         except (OSError, ValueError):
             # Missing historical evidence cannot authorize a write or pin a

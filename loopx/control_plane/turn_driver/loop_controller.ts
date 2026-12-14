@@ -12,6 +12,7 @@ import { stripPythonWhitespace } from "../coordination/todo_agents.ts";
 import { pythonFieldText } from "../todos/read_codec.ts";
 import { reviewedPathTodos } from "../work_items/replan_context.ts";
 import { interpretTurnJournal } from "./turn_journal.ts";
+import { preparedSpend, preparedWriteback } from "./turn_journal_effect_readback.ts";
 import { normalizeHostFailure } from "./host_failure.ts";
 import { taskValidationFailure } from "./task_validation_failure.ts";
 import { TURN_CONTROLLER_CONTRACT, TURN_RESULT_KINDS,
@@ -437,11 +438,52 @@ function scheduledFollowup(params: JsonObject): JsonObject {
       typeof params.wait_count === "number" ? params.wait_count + index : null))};
 }
 
+/** Bind a settled replay to the original host invocation. An ambiguous
+ * dispatch leaves only its inspection, never a fabricated failed receipt. */
+function repairedInvocation(run: JsonObject, original: JsonObject, actor: JsonObject): boolean {
+  const receipt = object(run.receipt), effects = object(original.effects);
+  if (run.replayed !== true || run.dry_run !== false || run.execution_mode !== "isolated-headless"
+      || run.status !== "committed" || run.ok !== true || receipt.status !== run.status
+      || run.schema_version !== "loopx_turn_execution_v0" || run.schema_version !== original.schema_version
+      || receipt.ok !== true || receipt.result_kind !== run.result_kind
+      || receipt.schema_version !== "loopx_turn_receipt_validation_v0"
+      || object(run.effects).host_invoked !== false || object(run.effects).state_written !== false
+      || object(run.effects).quota_spent !== false || object(run.effects).scheduler_acknowledged !== false
+      || original.ok !== false || !text(receipt.turn_key) || original.resume_turn_key !== receipt.turn_key) return false;
+  // Selection precedes execution. Its host invocation and any interval reservation
+  // survive even when the following settlement lost its response.
+  const selected = has(original, "agent_selection"), choice = object(original.agent_selection);
+  if (selected && (run.result_kind !== "validated_progress" || choice.host_invoked !== true
+      || !text(choice.todo_id) || choice.todo_id !== object(receipt.lineage).todo_id)) return false;
+  if (original.status === "failed") {
+    const failure = object(original.receipt), written = original.result_kind === "quota_spend_failed";
+    return originalScheduledExecution(original, actor, false)
+      && (written || original.result_kind === "writeback_failed")
+      && failure.failed_phase === (written ? "quota_spend" : "durable_writeback")
+      && (effects.state_written === written || (selected && effects.state_written === true))
+      && effects.quota_spent === false && effects.scheduler_acknowledged === false
+      && original.quota_slot_spend_count === 0 && failure.turn_key === receipt.turn_key
+      && failure.settlement_effect_id === receipt.settlement_effect_id
+      && isDeepStrictEqual(failure.lineage, receipt.lineage);
+  }
+  const observed = object(original.journal_observation);
+  return original.mode === "run_once" && original.effects_scope === "current_invocation"
+    && !["receipt", "status", "result_kind", "quota_slot_spend_count", "replayed", "settlement_result",
+         "dry_run", "execution_mode"].some(key => has(original, key))
+    && effects.host_invoked === (selected ? true : null)
+    && (effects.state_written === null || (selected && effects.state_written === true))
+    && effects.quota_spent === null && effects.scheduler_acknowledged === null
+    && observed.scope === "original_turn" && observed.status === "observed"
+    && (preparedSpend(observed) || preparedWriteback(observed));
+}
+
 function reviewedWork(params: JsonObject): JsonObject {
   const run = object(params.execution), actor = object(params.actor), row = object(params.row);
   const receipt = object(run.receipt), origin = object(receipt.lineage);
   const source = object(row._source_facts), binding = object(source.settlement_identity);
-  if (!originalScheduledExecution(run, actor) || run.status !== "committed" ||
+  const bound = has(params, "interrupted") ? repairedInvocation(run, object(params.interrupted), actor)
+    : originalScheduledExecution(run, actor);
+  if (!bound || run.status !== "committed" ||
       run.result_kind !== "replan_required" || run.quota_slot_spend_count !== 1 ||
       origin.todo_id !== "" || !origin.replan_obligation_id ||
       origin.replan_obligation_id !== binding.replan_obligation_id ||
@@ -503,11 +545,13 @@ function unspentStop(result: JsonObject, evidence: unknown): boolean {
 function exhaustedRecovery(original: JsonObject, value: unknown, actor: JsonObject): JsonObject {
   const run = object(value), selection = object(original.agent_selection);
   const receipt = object(run.receipt), origin = object(receipt.lineage);
-  if (original.schema_version !== "loopx_turn_execution_v0" || original.ok !== false
-      || original.mode !== "run_once" || original.effects_scope !== "current_invocation"
-      || has(original, "receipt") || has(original, "result_kind") || has(original, "status")
-      || has(original, "settlement_result")
-      || object(original.effects).host_invoked !== true || selection.host_invoked !== true
+  const interrupted = original.status === "failed"
+    ? repairedInvocation(run, original, actor)
+    : original.schema_version === "loopx_turn_execution_v0" && original.ok === false
+      && original.mode === "run_once" && original.effects_scope === "current_invocation"
+      && !has(original, "receipt") && !has(original, "result_kind") && !has(original, "status")
+      && !has(original, "settlement_result");
+  if (!interrupted || object(original.effects).host_invoked !== true || selection.host_invoked !== true
       || !text(selection.todo_id) || selection.todo_id !== origin.todo_id
       || origin.agent_id !== actor.agent_id || origin.goal_id !== actor.goal_id
       || !text(original.resume_turn_key) || original.resume_turn_key !== receipt.turn_key
@@ -650,7 +694,14 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
 export function controllerRequest(params: JsonObject): JsonObject {
   try {
     switch (params.operation) {
-      case "receipt": return {ok: true, value: qualifyExecution(params.execution, object(params.integer_facts), params.request_identity)};
+      case "receipt": {
+        const value = qualifyExecution(params.execution, object(params.integer_facts), params.request_identity);
+        if (has(params, "interrupted")) requireThat(
+          repairedInvocation(object(params.execution), object(params.interrupted), object(value.lineage)),
+          "interrupted Turn does not match this settlement",
+        );
+        return {ok: true, value};
+      }
       case "route": return {ok: true, value: {route: typedTurnRoute(object(params.decision),
         jsonObject(params.historical_route_text) ?? undefined)}};
       case "disposition": return {ok: true, value: decideLoopDisposition(params)};
