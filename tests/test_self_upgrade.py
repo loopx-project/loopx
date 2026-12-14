@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import plistlib
 import subprocess
+from typing import Any
 from unittest import mock
 
 import pytest
