@@ -3,12 +3,17 @@
 import json
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
+
 from ..agent_registry import registered_agent_ids_for_goal
 from ..control_plane.collaboration.inbox import acknowledge
 from ..control_plane.projects.registry_codec import load_project_registry
 from ..control_plane.collaboration.peers import InboxReadResponseAmbiguous
 from ..file_lock import lock_timeout_error_fields
 from ..presentation.answer_instruction import collaboration_answer_instruction
+
+if TYPE_CHECKING:
+    from ..control_plane.turn_driver.session_context import InboxDelivery
 
 
 class ManagerInboxCommandError(ValueError):
@@ -142,6 +147,7 @@ def _read_markdown(
     runtime_root: Path,
     max_inline_output_bytes: int | None = None,
     cursors_followed: bool = False,
+    prepare_context: "InboxDelivery | None" = None,
 ) -> tuple[str, bool]:
     """Deliver the already-recorded scoped read without repeating its effects."""
     from ..control_plane.turn_driver.native_context_profile import (
@@ -174,7 +180,26 @@ def _read_markdown(
     from .context_machine import capture_context_recovery
 
     if size <= MAX_REQUEST_BYTES:
-        reference = capture_context_recovery(view, runtime_root=runtime_root, index_and_select=False)
+        prepared = prepare_context(view, output_bytes) if prepare_context and cursors_followed else None
+        if prepared is None:
+            reference = capture_context_recovery(view, runtime_root=runtime_root, index_and_select=False)
+        else:
+            reference, delta = prepared
+            if delta is not None:
+                compact = _render_read_markdown(delta)
+                compact_bytes = len((compact + os.linesep).encode("utf-8"))
+                if compact_bytes <= min(inline_limit, output_bytes):
+                    return compact, True
+                # Keep large comparisons with their immutable source. The full
+                # Inbox remains the sole baseline even when paging the changes.
+                if compact_bytes < size:
+                    from ..control_plane.turn_driver.decision_capture import capture_context_projection
+
+                    try:
+                        reference = capture_context_projection(delta, directory=Path(reference["path"]).parent,
+                            filename="required-context.json", max_page_output_bytes=output_bytes)
+                    except (OSError, ValueError):
+                        pass  # Read the exact current snapshot instead.
         if reference.get("available") is not False:
             path = Path(reference["path"])
             digest = reference["sha256"]
