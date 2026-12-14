@@ -533,6 +533,24 @@ test('30s rule-first tick: 429 exponential auto-retry applies only to Steward ta
       false,
     );
 
+    for (const message of [
+      'Error code: 503 - {"error":{"message":"Service Unavailable"}}',
+      'Error code: 500 - {"error":{"message":"Internal Server Error"}}',
+    ]) {
+      const before = h.adapter.prompts.length;
+      h.adapter.enqueue(async () => { throw new Error(message); });
+      const [task] = (await h.ledger.dispatch.taskPlan({
+        tasks: [{ title: message, objective: 'retry service', cwd: h.workdir, readonly: true }],
+      })).tasks;
+      h.ledger.supervision.grantTaskSupervision(task!.id);
+      await waitFor(() => h.store.getThread(task!.threadId!)?.status === 'error');
+      assert.equal((await h.ledger.supervision.tick(h.now())).retriesScheduled, 1);
+      h.advanceMs(61_000);
+      assert.equal((await h.ledger.supervision.tick(h.now())).retriesTriggered, 1);
+      await waitFor(() => h.store.getThread(task!.threadId!)?.status === 'idle');
+      assert.equal(h.adapter.prompts.length, before + 2);
+    }
+
     // Case C: Steward task hitting permanent error never schedules automatic retry; surfaces permanent_error alert card immediately.
     for (const message of [
       '401 Unauthorized: Invalid API key',

@@ -16,7 +16,7 @@ export class HttpError extends Error {
 export function errorHttpStatus(message: string, status?: unknown): number | undefined {
   const explicit = String(status ?? '').trim();
   if (/^[45]\d{2}$/.test(explicit)) return Number(explicit);
-  const match = /(?:^\s*|\b(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|error|response|returned)(?:\s*[:=]\s*|\s+))([45]\d{2})\b(?!\.\d|\s*(?:ms|milliseconds?|seconds?|s|bytes?)\b)/i.exec(message);
+  const match = /(?:^\s*|\b(?:http(?:\/\d(?:\.\d)?)?|(?:status|error)(?:[ _-]?code)?|response|returned)(?:\s*[:=]\s*|\s+))([45]\d{2})\b(?!\.\d|\s*(?:ms|milliseconds?|seconds?|s|bytes?)\b)/i.exec(message);
   if (match) return Number(match[1]);
   // Match the reason itself, independent of any following provider details.
   // RFC 2616, 7231 and 9110 use different names for 413.
