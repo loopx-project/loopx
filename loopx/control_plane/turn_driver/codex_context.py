@@ -164,10 +164,33 @@ def _read(path: Path, *, private: bool = True) -> dict[str, Any]:
     return result
 
 
+def _validate_context_identifier(value: object, *, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("context configuration requires exact goal-id and agent-id")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{label} contains invalid control characters")
+    if value != value.strip():
+        raise ValueError(f"{label} must not have leading or trailing whitespace")
+    return value
+
+
 def _private_root(directory: str) -> Path:
-    root = Path(directory).expanduser().absolute()
-    root = root.parent.resolve(strict=True) / root.name
-    info = root.lstat()
+    if not isinstance(directory, str) or not directory.strip():
+        raise ValueError("context directory must be a non-empty path")
+    if "\x00" in directory:
+        raise ValueError("context directory contains an invalid NUL byte")
+    try:
+        expanded = Path(directory).expanduser()
+    except RuntimeError as exc:
+        raise ValueError("context directory home path could not be expanded") from exc
+    try:
+        root = expanded.absolute()
+        root = root.parent.resolve(strict=True) / root.name
+        info = root.lstat()
+    except OSError as exc:
+        raise ValueError(
+            "context directory must already exist, be private and belong to this user"
+        ) from exc
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("context directory must already exist, be private and belong to this user")
     return root
@@ -183,6 +206,11 @@ def codex_context_directory(*, directory: str | None = None, root: str | None = 
     if directory is not None and root is not None:
         raise ValueError("choose codex-context-dir or codex-context-root")
     if root is None:
+        if directory is not None:
+            if not isinstance(directory, str) or not directory.strip():
+                raise ValueError("context directory must be a non-empty path")
+            if "\x00" in directory:
+                raise ValueError("context directory contains an invalid NUL byte")
         return directory
     parent = _private_root(root)
     session = session if session is not None else os.environ.get("CODEX_THREAD_ID")
@@ -507,11 +535,14 @@ def codex_context_configuration(directory: str, *, goal_id: str, agent_id: str,
     Authentication, endpoints, providers and connection modes remain native.
     """
     import shlex
+    from ...paths import validate_goal_id_path_segment
 
     if scenario not in CONTEXT_DELIVERY_SCENARIOS:
         raise ValueError("unsupported native context configuration scenario")
-    if not goal_id or not agent_id:
-        raise ValueError("context configuration requires exact goal-id and agent-id")
+    goal_id = validate_goal_id_path_segment(
+        _validate_context_identifier(goal_id, label="goal_id")
+    )
+    agent_id = _validate_context_identifier(agent_id, label="agent_id")
     directory = str(_private_root(directory))
     option = "--codex-context-root" if session_root else "--codex-context-dir"
     activation_args = ["--context-delivery", "on"] if progressive_enabled else [
