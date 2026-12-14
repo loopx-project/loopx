@@ -32,6 +32,7 @@ from loopx.extensions.lark.joined_chat_speak_policy import (
     TRIGGER_MENTION_IN_OBSERVE_ONLY,
     TRIGGER_PROACTIVE_AMBIENT,
     decide_speak_grant,
+    evaluate_joined_chat_event,
     inspect_joined_chat_speak_status,
     is_joined_chat_reply_authorized,
     joined_chat_policy_store_path,
@@ -790,3 +791,96 @@ def test_end_to_end_collector_scope_and_inbox_reply_speak_grant_enforcement(tmp_
     )
     assert allowed_proactive["ok"] is True
     assert allowed_proactive["status"] == "preview_ready"
+
+
+def test_config_read_only_alert_transition_dismisses_pending_requests_with_chat_isolation(
+    tmp_path: Path,
+) -> None:
+    """Switching a chat to read_only_alert_chat_ids must dismiss only that chat's pending requests."""
+    store_path = tmp_path / "joined-chat-speak-policy.json"
+    # Create pending requests in two different chats plus one settled request in target chat.
+    ev_a1 = evaluate_joined_chat_event(
+        store_path,
+        chat_id="oc_alerttarget01",
+        message_id="om_alert_m1",
+        sender_id="ou_stranger_01",
+        addressed_to_bot=True,
+        message_preview="Hi @SyntheticBot first mention",
+        owner_open_ids=["ou_owner_01"],
+    )
+    assert ev_a1["action"] == "speak_grant_requested"
+    req_a1 = ev_a1["request_id"]
+    assert req_a1
+
+    # Settle req_a1 as denied, then reopen and create a second pending request in oc_alerttarget01.
+    decide_speak_grant(
+        store_path,
+        request_id=req_a1,
+        decision=DECISION_DENY,
+        actor_id="ou_owner_01",
+        execute=True,
+    )
+    ev_a2 = evaluate_joined_chat_event(
+        store_path,
+        chat_id="oc_alerttarget01",
+        message_id="om_alert_m2",
+        sender_id="ou_stranger_02",
+        addressed_to_bot=True,
+        message_preview="Hi @SyntheticBot second mention",
+        owner_open_ids=["ou_owner_01"],
+    )
+    assert ev_a2["action"] == "speak_grant_requested"
+    req_a2 = ev_a2["request_id"]
+
+    # Create an unrelated pending request in another chat.
+    ev_b = evaluate_joined_chat_event(
+        store_path,
+        chat_id="oc_otherchat0002",
+        message_id="om_other_m1",
+        sender_id="ou_stranger_03",
+        addressed_to_bot=True,
+        message_preview="Hi @SyntheticBot other chat",
+        owner_open_ids=["ou_owner_01"],
+    )
+    assert ev_b["action"] == "speak_grant_requested"
+    req_b = ev_b["request_id"]
+
+    # Switch oc_alerttarget01 into read_only_alert_chat_ids and collect an ordinary message.
+    ev_muted = evaluate_joined_chat_event(
+        store_path,
+        chat_id="oc_alerttarget01",
+        message_id="om_alert_m3",
+        sender_id="ou_stranger_02",
+        addressed_to_bot=False,
+        message_preview="ordinary alert notification",
+        owner_open_ids=["ou_owner_01"],
+        read_only_alert_chat_ids=["oc_alerttarget01"],
+    )
+    assert ev_muted["action"] == "observe_read_only_alert"
+    assert ev_muted["speak_policy"] == SPEAK_POLICY_READ_ONLY_ALERT
+
+    status = inspect_joined_chat_speak_status(store_path)
+    pending_ids = [r["request_id"] for r in status["pending_requests"]]
+    assert pending_ids == [req_b]
+    raw_state = json.loads(store_path.read_text(encoding="utf-8"))
+    by_id = {r["request_id"]: r for r in raw_state["requests"]}
+    assert by_id[req_a1]["status"] == "denied"
+    assert by_id[req_a2]["status"] == "dismissed_read_only_alert"
+    assert by_id[req_b]["status"] == "pending"
+
+    # Repeated collection also repairs any pre-existing stale pending row in an already-muted chat.
+    by_id[req_a2]["status"] = "pending"
+    store_path.write_text(json.dumps(raw_state), encoding="utf-8")
+    ev_repeat = evaluate_joined_chat_event(
+        store_path,
+        chat_id="oc_alerttarget01",
+        message_id="om_alert_m4",
+        sender_id="ou_stranger_02",
+        addressed_to_bot=False,
+        message_preview="second ordinary alert notification",
+        owner_open_ids=["ou_owner_01"],
+        read_only_alert_chat_ids=["oc_alerttarget01"],
+    )
+    assert ev_repeat["action"] == "observe_read_only_alert"
+    status_after = inspect_joined_chat_speak_status(store_path)
+    assert [r["request_id"] for r in status_after["pending_requests"]] == [req_b]
