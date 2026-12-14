@@ -606,6 +606,12 @@ def matches_staged_successor(
         and isinstance(spec.get("text"), str)
         and todo.get("action_kind") == spec.get("action_kind")
         and todo.get("target_key") == spec.get("target_key")
+        # The create_successor contract supplies only an action and target.
+        # Newly bound execution requirements must receive their own review.
+        and all(todo.get(key) is None for key in ("task_repository", "task_domain", "continuation_policy"))
+        and all(todo.get(key) in (None, []) for key in (
+            "required_write_scopes", "required_capabilities", "target_capabilities", "explore_result_node_refs",
+        ))
     ):
         return False
     try:
@@ -630,7 +636,8 @@ def _is_published_replan_successor_candidate(
     return (
         todo.get("status") in {"open", "deferred", "blocked", "done"}
         and (not is_archived or todo.get("done") is True or todo.get("status") == "done")
-        and not is_staged_deferred_candidate(todo)
+        # Losing a claim cannot turn an unpublished placeholder into a published task.
+        and todo.get("resume_when") != STAGED_REPLAN_SUCCESSOR_RESUME_WHEN
         and bool(todo.get("replan_obligation_id"))
         and (replan_obligation_id is None or todo.get("replan_obligation_id") == replan_obligation_id)
     )

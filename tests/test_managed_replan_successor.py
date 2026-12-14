@@ -93,7 +93,10 @@ def test_create_preview_keeps_independent_semantic_refusals():
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("phase", ["writeback", "publication"])
-def test_changed_successor_cannot_inherit_review_or_publication(tmp_path, monkeypatch, provider, phase):
+@pytest.mark.parametrize("field, replacement", [
+    ("target_key", "substituted"), ("task_repository", "git:github.com/acme/widgets"),
+])
+def test_changed_successor_cannot_inherit_review_or_publication(tmp_path, monkeypatch, provider, phase, field, replacement):
     import test_loopx_turn_replan_successor as scenario
     from loopx.control_plane.turn_driver.replan_successor_publication import reconcile_settled_replan_successors
 
@@ -117,10 +120,10 @@ def test_changed_successor_cannot_inherit_review_or_publication(tmp_path, monkey
             row = current()
             assert row["status"] == "deferred"
             code, update = scenario._cli_json([*prefix, "todo", "update", "--goal-id", goal, "--agent-id", agent,
-                "--role", "agent", "--todo-id", row["todo_id"], "--action-kind", "validate",
-                "--target-key", "substituted", "--reason", "A different task was proposed."])
+                "--role", "agent", "--todo-id", row["todo_id"],
+                "--" + field.replace("_", "-"), replacement, "--reason", "A different task was proposed."])
             assert code == 0 and update["ok"]
-            assert current()["target_key"] == "substituted"
+            assert current()[field] == replacement
             changed.append(row["todo_id"])
         return original(**kwargs)
 
@@ -136,4 +139,27 @@ def test_changed_successor_cannot_inherit_review_or_publication(tmp_path, monkey
         assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
     reconcile_settled_replan_successors(registry_path=registry, runtime_root=root,
         runtime_root_arg=str(root), goal_id=goal, agent_id=agent)
-    assert current()["status"] == "deferred" and current()["target_key"] == "substituted"
+    assert current()["status"] == "deferred" and current()[field] == replacement
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_claim_recovery_keeps_pending_publication_receipt(tmp_path, monkeypatch, provider):
+    import test_loopx_turn_replan_successor as scenario
+    from loopx.control_plane.turn_driver.replan_successor_publication import reconcile_settled_replan_successors
+
+    project, root, registry = scenario._write_live_fixture(tmp_path, provider=provider)
+    workspace = project / "separate-checkout"
+    workspace.mkdir()
+    scenario._complete_initial_todo(monkeypatch, root, registry, workspace)
+    calls = {"host": 0}
+    staged, _ = scenario._trigger_before_publish_exit(monkeypatch=monkeypatch, registry=registry, runtime=root,
+        host_project=workspace, turn_instance_id="recover-claim", calls=calls)
+    goal, agent = "loopx-turn-fixture", "codex-fixture"
+    for change, expected in [(["--clear-claim"], []), (["--claimed-by", agent], [staged])]:
+        code, result = scenario._cli_json(["--registry", str(registry), "--runtime-root", str(root),
+            "--format", "json", "todo", "update", "--goal-id", goal, "--agent-id", agent, "--role", "agent",
+            "--todo-id", staged, "--reason", "Recheck the original assignment.", *change])
+        assert code == 0 and result["ok"]
+        assert reconcile_settled_replan_successors(registry_path=registry, runtime_root=root,
+            runtime_root_arg=str(root), goal_id=goal, agent_id=agent) == expected
+    scenario._assert_successor_published(registry, root, staged)
+    assert calls == {"host": 1}
