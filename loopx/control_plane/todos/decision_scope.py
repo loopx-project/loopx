@@ -374,17 +374,38 @@ def _readiness_facts(item: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _bounded_agent_identity(value: object) -> object:
+    if not isinstance(value, Mapping):
+        return value
+    return {"agent_id": value.get("agent_id")}
+
+
+def _bounded_work_lane_contract(value: object) -> object:
+    if not isinstance(value, Mapping):
+        return value
+    bounded: dict[str, object] = {}
+    if "lane" in value:
+        bounded["lane"] = value.get("lane")
+    if "must_attempt_work" in value:
+        bounded["must_attempt_work"] = value.get("must_attempt_work")
+    return bounded
+
+
 def _global_readiness_request(payload: Mapping[str, object]) -> dict[str, object]:
     """Bound transport to candidate containers; TS alone selects their list keys."""
-    bounded = {
+    bounded: dict[str, object] = {
         key: payload.get(key)
         for key in ("selected_todo", "agent_lane_next_action", "normal_delivery_allowed")
     }
     decoded = {
         f"/{key}": _readiness_facts(value)
-        for key, value in bounded.items()
-        if isinstance(value, dict)
+        for key in ("selected_todo", "agent_lane_next_action")
+        if isinstance(value := bounded.get(key), dict)
     }
+    bounded["agent_identity"] = _bounded_agent_identity(payload.get("agent_identity"))
+    bounded["work_lane_contract"] = _bounded_work_lane_contract(
+        payload.get("work_lane_contract")
+    )
     for container_key in ("agent_todo_summary", "agent_scope_frontier"):
         container = payload.get(container_key)
         lists = {

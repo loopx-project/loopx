@@ -297,6 +297,12 @@ def test_global_readiness_request_bounds_codecs_and_reuses_gate_selection():
     request = decision_scope._global_readiness_request({
         "selected_todo": AGENT_ITEM,
         "normal_delivery_allowed": True,
+        "agent_identity": {"agent_id": "agent-a", "extra": "ignored"},
+        "work_lane_contract": {
+            "lane": "advancement_task",
+            "must_attempt_work": True,
+            "action": "ignored prose",
+        },
         "unrelated": {"items": [{"todo_id": "unrelated"}]},
         "agent_todo_summary": {
             "future_list": [AGENT_ITEM, None],
@@ -307,7 +313,13 @@ def test_global_readiness_request_bounds_codecs_and_reuses_gate_selection():
     })
     assert set(request["payload"]) == {
         "selected_todo", "agent_lane_next_action", "normal_delivery_allowed",
+        "agent_identity", "work_lane_contract",
         "agent_todo_summary", "agent_scope_frontier",
+    }
+    assert request["payload"]["agent_identity"] == {"agent_id": "agent-a"}
+    assert request["payload"]["work_lane_contract"] == {
+        "lane": "advancement_task",
+        "must_attempt_work": True,
     }
     assert request["payload"]["agent_todo_summary"] == {"future_list": [AGENT_ITEM, None]}
     assert set(request["decoded"]) == {

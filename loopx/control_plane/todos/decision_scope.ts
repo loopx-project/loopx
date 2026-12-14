@@ -424,8 +424,7 @@ export function projectGlobalTodoReadiness(value: unknown): JsonObject {
         add(`${containerKey}.${key}`, item, `/${containerKey}/${key}/${index}`));
     }
   }
-  const selected = object(payload.selected_todo)
-    ? readinessCodecText(requireJsonObject(decoded["/selected_todo"], "selected codec"), "identity_text") : "";
+  const selected = selectedRunnableTodoId(payload, decoded, records);
   for (const [todoId, record] of records) {
     const sources = [...record.sources];
     const blocked = sources.some(source =>
@@ -452,6 +451,49 @@ export function projectGlobalTodoReadiness(value: unknown): JsonObject {
 // false, zero and an empty object must survive the first-source merge.
 function readinessMissing(value: unknown): boolean {
   return value == null || value === "" || (Array.isArray(value) && !value.length);
+}
+
+function hasUnscopedAgentIdentity(value: unknown): boolean {
+  if (value == null) return true;
+  if (!object(value)) return false;
+  if (value.agent_id == null) return true;
+  return typeof value.agent_id === "string" && !stripPythonWhitespace(value.agent_id);
+}
+
+function allowsUnscopedAdvancementLane(value: unknown): boolean {
+  if (value == null) return true;
+  if (!object(value) || value.lane !== "advancement_task") return false;
+  return value.must_attempt_work === undefined || value.must_attempt_work === true;
+}
+
+function selectedRunnableTodoId(
+  payload: JsonObject,
+  decoded: JsonObject,
+  records: Map<string, {item: JsonObject; facts: JsonObject; sources: Set<string>; statuses: Set<string>}>,
+): string {
+  if (object(payload.selected_todo)) {
+    return readinessCodecText(requireJsonObject(decoded["/selected_todo"], "selected codec"), "identity_text");
+  }
+  if (payload.selected_todo != null || payload.agent_lane_next_action != null ||
+      payload.normal_delivery_allowed !== true ||
+      !hasUnscopedAgentIdentity(payload.agent_identity) ||
+      !allowsUnscopedAdvancementLane(payload.work_lane_contract)) {
+    return "";
+  }
+  const summary = object(payload.agent_todo_summary) ? payload.agent_todo_summary : {};
+  const first = Array.isArray(summary.first_executable_items) ? summary.first_executable_items[0] : undefined;
+  if (!object(first)) return "";
+  const facts = requireJsonObject(
+    decoded["/agent_todo_summary/first_executable_items/0"],
+    "decoded /agent_todo_summary/first_executable_items/0",
+  );
+  const candidateId = readinessCodecText(facts, "identity_text");
+  if (!candidateId) return "";
+  const record = records.get(candidateId);
+  if (!record || record.facts.done === true || record.item.done === true) return "";
+  const eligible = [...record.statuses].every(status =>
+    status === "open" || status === "blocked" || (status === "deferred" && record.item.resume_ready === true));
+  return eligible ? candidateId : "";
 }
 
 // Preserve legacy scalar spelling (including Python booleans and floats) at

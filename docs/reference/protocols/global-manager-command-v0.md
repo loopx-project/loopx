@@ -318,9 +318,11 @@ The focused response contains:
   warnings observed before that warning list is capped.
 
 Readiness and work kind are orthogonal. Only readiness-classified items enter
-the response: `runnable` requires the quota-selected todo and
-`normal_delivery_allowed=true`; `blocked` requires an explicit blocked
-projection or a formally verified todo-level gate relation; and
+the response: `runnable` requires `normal_delivery_allowed=true` with the
+quota-selected todo (or, for an unscoped `advancement_task` goal without an
+explicit `selected_todo` or `agent_lane_next_action`, the head of
+`agent_todo_summary.first_executable_items`); `blocked` requires an explicit
+blocked projection or a formally verified todo-level gate relation; and
 `deferred_ready` requires structured resume readiness. `work_kind=review`
 requires an exact underscore-separated `review` or `reviewer` token in
 `action_kind`, never title or text inference. Therefore, review counts overlap readiness counts;

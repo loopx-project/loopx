@@ -887,3 +887,168 @@ def test_peer_source_budget_preserves_complete_counts_before_display_limit(
     result = build_payload(tmp_path, agent_id=agents[-1], limit=1)
     assert [row["todo_id"] for row in result["todos"]] == [f"todo_{agents[-1]}"]
     assert reads == {"status": 1, "quota": [agents[-1]]}
+
+
+def test_unscoped_advancement_goal_classifies_first_executable_todo_as_runnable(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    first = {
+        "todo_id": "todo-exec-1",
+        "status": "open",
+        "priority": "P1",
+        "text": "Advance first executable task",
+        "action_kind": "deliver_change",
+    }
+    second = {
+        "todo_id": "todo-exec-2",
+        "status": "open",
+        "priority": "P2",
+        "text": "Secondary backlog task",
+        "action_kind": "deliver_change",
+    }
+    unscoped_runnable = {
+        "ok": True,
+        "goal_id": "goal-unscoped",
+        "normal_delivery_allowed": True,
+        "work_lane_contract": {
+            "lane": "advancement_task",
+            "must_attempt_work": True,
+        },
+        "agent_todo_summary": {
+            "first_executable_items": [first, second],
+        },
+        "recommended_action": "Advance the first executable agent todo.",
+    }
+    scoped_without_selection = {
+        "ok": True,
+        "goal_id": "goal-scoped-unselected",
+        "normal_delivery_allowed": True,
+        "agent_identity": {"agent_id": "agent-a", "registered": True},
+        "work_lane_contract": {
+            "lane": "advancement_task",
+            "must_attempt_work": True,
+        },
+        "agent_todo_summary": {
+            "first_executable_items": [{**first, "todo_id": "todo-scoped-leak"}],
+        },
+    }
+    non_advancement_lane = {
+        "ok": True,
+        "goal_id": "goal-monitor-lane",
+        "normal_delivery_allowed": True,
+        "work_lane_contract": {
+            "lane": "continuous_monitor",
+            "must_attempt_work": True,
+        },
+        "agent_todo_summary": {
+            "first_executable_items": [{**first, "todo_id": "todo-monitor-leak"}],
+        },
+    }
+    denied = {
+        "ok": True,
+        "goal_id": "goal-denied",
+        "normal_delivery_allowed": False,
+        "work_lane_contract": {
+            "lane": "advancement_task",
+            "must_attempt_work": True,
+        },
+        "agent_todo_summary": {
+            "first_executable_items": [{**first, "todo_id": "todo-denied-leak"}],
+        },
+    }
+    quotas = {
+        "goal-unscoped": unscoped_runnable,
+        "goal-scoped-unselected": scoped_without_selection,
+        "goal-monitor-lane": non_advancement_lane,
+        "goal-denied": denied,
+    }
+    patch_manager_reads(
+        monkeypatch,
+        status=status_for(*quotas),
+        quotas=quotas,
+    )
+
+    payload = build_payload(tmp_path)
+
+    assert payload["ok"] is True
+    assert [todo["todo_id"] for todo in payload["todos"]] == ["todo-exec-1"]
+    assert payload["todos"][0]["goal_id"] == "goal-unscoped"
+    assert payload["todos"][0]["readiness"] == "runnable"
+    assert payload["summary"]["runnable_count"] == 1
+    assert payload["summary"]["matched_todo_count"] == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_goal_projects_runnable_todo_end_to_end_via_cli(
+    provider: str,
+    tmp_path: Path,
+) -> None:
+    import json
+    import os
+    import subprocess
+    import sys
+
+    from loopx.control_plane.testing.canary_harness import (
+        import_fixture_authority,
+        project_state_path,
+        write_fixture_registry,
+    )
+
+    home = tmp_path / "home"
+    project = home / "project"
+    runtime_root = home / "runtime"
+    registry = project / ".loopx" / "registry.json"
+    write_fixture_registry(
+        project=project,
+        runtime_root=runtime_root,
+        registry_path=registry,
+        goal_id="unscoped-goal",
+        domain="synthetic",
+        adapter_kind="generic_project_goal_v0",
+        registered_agents=(),
+        quota_allowed_slots=10,
+    )
+    state = project_state_path(project, "unscoped-goal")
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(
+        "---\nstatus: active\nupdated_at: 2026-12-13T00:00:00+00:00\n---\n\n"
+        "# Synthetic unscoped goal\n\n## Agent Todo\n\n"
+        "- [ ] [P1] Advance first unscoped task.\n"
+        "  <!-- loopx:todo todo_id=todo_unscoped_first status=open "
+        "task_class=advancement_task -->\n\n"
+        "- [ ] [P2] Follow up secondary unscoped task.\n"
+        "  <!-- loopx:todo todo_id=todo_unscoped_second status=open "
+        "task_class=advancement_task -->\n\n"
+        "## User Todo\n",
+        encoding="utf-8",
+    )
+    import_fixture_authority(registry, "unscoped-goal", provider=provider)
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.entrypoint",
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            "global-todos",
+        ],
+        env={**os.environ, "HOME": str(home)},
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    payload = json.loads(proc.stdout)
+
+    assert payload["ok"] is True
+    assert payload["summary"]["runnable_count"] == 1
+    assert payload["summary"]["matched_todo_count"] == 1
+    assert [row["todo_id"] for row in payload["todos"]] == ["todo_unscoped_first"]
+    assert payload["todos"][0]["goal_id"] == "unscoped-goal"
+    assert payload["todos"][0]["readiness"] == "runnable"
+    assert payload["groups"]["runnable"] == payload["todos"]
