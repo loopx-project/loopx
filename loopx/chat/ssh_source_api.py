@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import subprocess
 from typing import Any
 
 from ..control_plane.goals.ssh_lifecycle_transport import (
     apply_ssh_goal_lifecycle,
 )
-from ..control_plane.status.ssh_tunnel import ensure_ssh_source
+from ..control_plane.status.ssh_tunnel import SshTunnelError, ensure_ssh_source
 from ..status_server import is_loopback_host
 
 
@@ -55,8 +56,17 @@ class SshSourceRequestMixin:
                 body.get("local_port"),
                 ssh_config_path=getattr(self.server, "ssh_config_path", None),
             )
+        except SshTunnelError as exc:
+            self._send_error(str(exc), status=exc.status_code)
+            return
         except (ValueError, TypeError) as exc:
             self._send_error(str(exc), status=400)
+            return
+        except subprocess.TimeoutExpired:
+            self._send_error("SSH tunnel setup timed out.", status=504)
+            return
+        except (OSError, subprocess.SubprocessError) as exc:
+            self._send_error(f"SSH tunnel setup failed: {exc}", status=502)
             return
         self._send_json(result)
 
