@@ -94,11 +94,19 @@ def inspect_remote_authority(registry_path: Path, goal_id: str, agent_id: str | 
     from ..runtime.runtime_projection_route import resolve_goal_command_source
 
     try:
+        if not str(registry_path).strip():
+            raise ValueError("registry path must be non-empty")
+        expanded_registry = Path(registry_path).expanduser()
+        if expanded_registry.is_symlink() and not expanded_registry.exists():
+            raise OSError("registry symlink target is missing")
         # A shared registry is only a projection. Resolve before reading either
         # the binding or actor membership; a runtime override cannot own either.
-        source_registry, _ = resolve_goal_command_source(registry_path, None, goal_id)
-        goal = load_goal_from_registry(source_registry, goal_id)
-    except (OSError, ValueError):
+        source_registry, _ = resolve_goal_command_source(expanded_registry, None, goal_id)
+        expanded_source = Path(source_registry).expanduser()
+        if expanded_source.is_symlink() and not expanded_source.exists():
+            raise OSError("source registry symlink target is missing")
+        goal = load_goal_from_registry(expanded_source, goal_id)
+    except (OSError, ValueError, RuntimeError):
         return _inspection_io_failure(
             "remote_authority_registry_unreadable", "The selected Goal's source registry could not be read.",
             "Check the registry's source route, format and local access permissions.",
