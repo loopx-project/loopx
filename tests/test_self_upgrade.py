@@ -1589,18 +1589,37 @@ def test_refresh_running_workbench_skips_when_stopped_or_already_current(
     assert seen == ["status"]
 
 
-def _start_unix_workbench_listener(socket_path: Path, status_payload: dict):
+def _start_unix_workbench_listener(
+    socket_path: Path,
+    status_payload: dict,
+    *,
+    shutdown_delay_seconds: float | None = None,
+):
     import socket as sock_mod
     import threading
 
+    live_status = dict(status_payload)
     stop_requests: list[dict] = []
     closed = threading.Event()
+    timers: list[threading.Timer] = []
     srv = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
     if socket_path.exists():
         socket_path.unlink()
     srv.bind(str(socket_path))
     srv.listen(8)
     srv.settimeout(0.1)
+
+    def close_listener() -> None:
+        closed.set()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        if socket_path.exists():
+            try:
+                socket_path.unlink()
+            except OSError:
+                pass
 
     def serve() -> None:
         while not closed.is_set():
@@ -1611,7 +1630,12 @@ def _start_unix_workbench_listener(socket_path: Path, status_payload: dict):
             except OSError:
                 break
             with conn:
-                raw = conn.recv(8192).decode("utf-8", "replace")
+                try:
+                    raw = conn.recv(8192).decode("utf-8", "replace")
+                except OSError:
+                    continue
+                if not raw:
+                    continue
                 head_lines = raw.split("\r\n")
                 req_line = head_lines[0] if head_lines else ""
                 parts = req_line.split(" ")
@@ -1623,13 +1647,19 @@ def _start_unix_workbench_listener(socket_path: Path, status_payload: dict):
                         k, v = line.split(":", 1)
                         headers[k.strip().lower()] = v.strip()
                 if method == "GET" and path == "/status":
-                    code, body = 200, status_payload
+                    code, body = 200, dict(live_status)
                 elif method == "POST" and path.startswith("/stop"):
                     stop_requests.append({"path": path, "instance": headers.get("x-loopx-instance")})
-                    if headers.get("x-loopx-instance") != status_payload.get("instance_id"):
+                    if headers.get("x-loopx-instance") != live_status.get("instance_id"):
                         code, body = 409, {"ok": False, "error": "Workbench instance changed; retry status."}
                     else:
-                        code, body = 200, {"ok": True, "state": "stopping", "instance_id": status_payload.get("instance_id")}
+                        live_status["state"] = "stopping"
+                        code, body = 200, {"ok": True, "state": "stopping", "instance_id": live_status.get("instance_id")}
+                        if shutdown_delay_seconds is not None:
+                            timer = threading.Timer(shutdown_delay_seconds, close_listener)
+                            timer.daemon = True
+                            timers.append(timer)
+                            timer.start()
                 else:
                     code, body = 404, {"ok": False, "error": "not found"}
                 encoded = json.dumps(body).encode("utf-8")
@@ -1639,23 +1669,19 @@ def _start_unix_workbench_listener(socket_path: Path, status_payload: dict):
                     f"Content-Length: {len(encoded)}\r\n"
                     "Connection: close\r\n\r\n"
                 ).encode("utf-8") + encoded
-                conn.sendall(resp)
+                try:
+                    conn.sendall(resp)
+                except OSError:
+                    continue
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
 
     def stop_server() -> None:
-        closed.set()
-        try:
-            srv.close()
-        except OSError:
-            pass
+        for timer in timers:
+            timer.cancel()
+        close_listener()
         thread.join(timeout=2)
-        if socket_path.exists():
-            try:
-                socket_path.unlink()
-            except OSError:
-                pass
 
     return stop_server, stop_requests
 
@@ -1901,3 +1927,358 @@ def test_refresh_running_workbench_refuses_stop_when_instance_id_is_missing(tmp_
     result = upgrade_mod._refresh_running_workbench(payload, workbench, timeout_seconds=30)
     assert result["daemon_restart"] == "status_unavailable"
     assert seen == ["status"]
+
+
+@pytest.mark.parametrize(
+    "recheck_payload,expected_ok,expected_restart,expected_starts",
+    [
+        (
+            {
+                "ok": True,
+                "service": "loopx-workbench",
+                "instance_id": "inst-timeout",
+                "state": "stopping",
+                "core": {"url": "http://127.0.0.1:8767", "reachable": False, "managed": True},
+            },
+            False,
+            "stop_timed_out",
+            0,
+        ),
+        (
+            {
+                "ok": True,
+                "service": "loopx-workbench",
+                "instance_id": "inst-timeout",
+                "state": "running",
+                "running_threads": 0,
+                "core": {"url": "http://127.0.0.1:8767", "reachable": True, "managed": True},
+            },
+            False,
+            "stop_timed_out",
+            0,
+        ),
+        (
+            None,
+            False,
+            "stop_timed_out",
+            0,
+        ),
+        (
+            {
+                "ok": True,
+                "service": "loopx-workbench",
+                "state": "stopped",
+                "core": {"url": "http://127.0.0.1:8767", "reachable": True, "managed": True},
+            },
+            False,
+            "stop_timed_out",
+            0,
+        ),
+        (
+            {
+                "ok": True,
+                "service": "loopx-workbench",
+                "state": "stopped",
+                "core": {"url": "http://127.0.0.1:8767", "reachable": False, "managed": True},
+            },
+            True,
+            "restarted",
+            1,
+        ),
+    ],
+)
+def test_finish_upgrade_reconciles_stop_subprocess_timeout(
+    tmp_path: Path,
+    monkeypatch,
+    recheck_payload: dict | None,
+    expected_ok: bool,
+    expected_restart: str,
+    expected_starts: int,
+):
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    releases_dir, _ = _setup_release_wrapper(tmp_path, "20261214T042211Z")
+    wb_dir = tmp_path / "wb-home/apps/workbench"
+    _make_built_workbench(wb_dir)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setenv("LOOPX_RELEASES_DIR", str(releases_dir))
+    calls: list[list[str]] = []
+    status_calls = 0
+
+    def fake_run(cmd, **_kwargs):
+        nonlocal status_calls
+        calls.append(list(cmd))
+        sub = cmd[4]
+        if sub == "status":
+            status_calls += 1
+            if status_calls == 1:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps({
+                        "ok": True,
+                        "service": "loopx-workbench",
+                        "instance_id": "inst-timeout",
+                        "state": "running",
+                        "app_dir": str(wb_dir),
+                        "state_dir": str(state_dir),
+                        "running_threads": 0,
+                        "core": {"url": "http://127.0.0.1:8767", "reachable": True, "managed": True},
+                    }),
+                    "",
+                )
+            if recheck_payload is None:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=3)
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({**recheck_payload, "state_dir": str(state_dir)}),
+                "",
+            )
+        if sub == "stop":
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=3)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "state": "running"}), "")
+
+    monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        upgrade_mod,
+        "_sync_workbench_for_upgrade",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "status": "updated",
+            "revision": "a" * 40,
+            "workbench_dir": str(wb_dir),
+            "changes_applied": True,
+        },
+    )
+    monkeypatch.setattr(
+        upgrade_mod,
+        "_upgrade_desktop",
+        lambda *_args, **_kwargs: {"ok": True, "status": "ready", "readback": {"app_version": "2.0.0"}},
+    )
+    result = finish_upgrade(
+        {
+            "ok": True,
+            "execute_requested": True,
+            "execution": {"installed_runtime_identity": {"package_version": "2.4.3", "release_id": "20261214T042211Z"}},
+            "desktop_upgrade": {"status": "planned"},
+        },
+        timeout_seconds=3,
+    )
+    stop_calls = [cmd for cmd in calls if cmd[4] == "stop"]
+    start_calls = [cmd for cmd in calls if cmd[4] == "start"]
+    assert len(stop_calls) == 1
+    assert len(start_calls) == expected_starts
+    assert result["ok"] is expected_ok
+    assert result["upgrade_complete"] is expected_ok
+    assert result["workbench_upgrade"]["daemon_restart"] == expected_restart
+    if expected_ok:
+        assert "--with-core" in start_calls[0]
+    else:
+        assert result["workbench_upgrade"]["status"] == "stop_timed_out"
+        assert result["workbench_upgrade"]["restart_error"] == "TimeoutExpired"
+        assert "still shutting down" in result["recommended_action"]
+
+
+@pytest.mark.parametrize(
+    "use_different_dir,expected_ok,expected_restart",
+    [
+        (True, True, "skipped_different_app_dir"),
+        (False, False, "instance_changed"),
+    ],
+)
+def test_finish_upgrade_stop_timeout_with_replacement_instance_never_restops(
+    tmp_path: Path,
+    monkeypatch,
+    use_different_dir: bool,
+    expected_ok: bool,
+    expected_restart: str,
+):
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    releases_dir, _ = _setup_release_wrapper(tmp_path, "20261214T042211Z")
+    wb_dir = tmp_path / "wb-home/apps/workbench"
+    dev_dir = tmp_path / "dev-b/apps/workbench"
+    _make_built_workbench(wb_dir)
+    _make_built_workbench(dev_dir)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setenv("LOOPX_RELEASES_DIR", str(releases_dir))
+    calls: list[list[str]] = []
+    status_calls = 0
+
+    def fake_run(cmd, **_kwargs):
+        nonlocal status_calls
+        calls.append(list(cmd))
+        sub = cmd[4]
+        if sub == "status":
+            status_calls += 1
+            if status_calls == 1:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps({
+                        "ok": True,
+                        "service": "loopx-workbench",
+                        "instance_id": "inst-a",
+                        "state": "running",
+                        "app_dir": str(wb_dir),
+                        "state_dir": str(state_dir),
+                        "running_threads": 0,
+                    }),
+                    "",
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "ok": True,
+                    "service": "loopx-workbench",
+                    "instance_id": "inst-b",
+                    "state": "running",
+                    "app_dir": str(dev_dir if use_different_dir else wb_dir),
+                    "state_dir": str(state_dir),
+                    "running_threads": 0,
+                    "core": {"url": "http://127.0.0.1:8767", "reachable": False, "managed": False},
+                }),
+                "",
+            )
+        if sub == "stop":
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=3)
+        raise AssertionError(f"unexpected workbench command: {cmd}")
+
+    monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        upgrade_mod,
+        "_sync_workbench_for_upgrade",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "status": "updated",
+            "revision": "a" * 40,
+            "workbench_dir": str(wb_dir),
+            "changes_applied": True,
+        },
+    )
+    monkeypatch.setattr(
+        upgrade_mod,
+        "_upgrade_desktop",
+        lambda *_args, **_kwargs: {"ok": True, "status": "ready", "readback": {"app_version": "2.0.0"}},
+    )
+    result = finish_upgrade(
+        {
+            "ok": True,
+            "execute_requested": True,
+            "execution": {"installed_runtime_identity": {"package_version": "2.4.3", "release_id": "20261214T042211Z"}},
+            "desktop_upgrade": {"status": "planned"},
+        },
+        timeout_seconds=3,
+    )
+    stop_calls = [cmd for cmd in calls if cmd[4] == "stop"]
+    assert len(stop_calls) == 1
+    assert stop_calls[0][-2:] == ["--expected-instance-id", "inst-a"]
+    assert [cmd for cmd in calls if cmd[4] == "start"] == []
+    assert result["ok"] is expected_ok
+    assert result["upgrade_complete"] is expected_ok
+    assert result["workbench_upgrade"]["daemon_restart"] == expected_restart
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix domain sockets test")
+def test_finish_upgrade_real_unix_socket_outer_stop_timeout_does_not_report_complete(
+    tmp_path: Path, monkeypatch
+):
+    import tempfile
+    import time
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    repo_root = Path(__file__).resolve().parents[1]
+    releases_dir = tmp_path / "releases"
+    new_release = releases_dir / "20261214T042211Z"
+    (new_release / "scripts").mkdir(parents=True)
+    wrapper = new_release / "scripts/loopx"
+    start_log = tmp_path / "start-calls.log"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f"for arg in \"$@\"; do if [ \"$arg\" = \"start\" ]; then echo \"$*\" >> \"{start_log}\"; fi; done\n"
+        f"PYTHONPATH={repo_root} exec {sys.executable} -m loopx.cli \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    wb_dir = tmp_path / "wb-home/apps/workbench"
+    _make_built_workbench(wb_dir)
+
+    with tempfile.TemporaryDirectory(prefix="wb-timeout-", dir="/tmp") as raw_state:
+        state_dir = Path(raw_state)
+        socket_path = state_dir / "lifecycle.sock"
+        (state_dir / "launch.json").write_text(
+            json.dumps({
+                "appDir": str(wb_dir),
+                "appDirPinned": False,
+                "sourceRoot": str(releases_dir / "20261213T171903Z"),
+            }),
+            encoding="utf-8",
+        )
+        stop_srv, stop_requests = _start_unix_workbench_listener(
+            socket_path,
+            {
+                "ok": True,
+                "service": "loopx-workbench",
+                "instance_id": "inst-slow",
+                "state": "running",
+                "pid": os.getpid(),
+                "parent_pid": 0,
+                "url": "http://127.0.0.1:8796",
+                "app_dir": str(wb_dir),
+                "state_dir": str(state_dir),
+                "running_threads": 0,
+            },
+            shutdown_delay_seconds=5.0,
+        )
+        monkeypatch.setenv("LOOPX_RELEASES_DIR", str(releases_dir))
+        monkeypatch.setenv("WORKBENCH_STATE_DIR", str(state_dir))
+        monkeypatch.setattr(
+            upgrade_mod,
+            "_sync_workbench_for_upgrade",
+            lambda *_args, **_kwargs: {
+                "ok": True,
+                "status": "updated",
+                "revision": "a" * 40,
+                "workbench_dir": str(wb_dir),
+                "changes_applied": True,
+            },
+        )
+        monkeypatch.setattr(
+            upgrade_mod,
+            "_upgrade_desktop",
+            lambda *_args, **_kwargs: {"ok": True, "status": "ready", "readback": {"app_version": "2.0.0"}},
+        )
+        try:
+            result = finish_upgrade(
+                {
+                    "ok": True,
+                    "execute_requested": True,
+                    "execution": {
+                        "installed_runtime_identity": {
+                            "package_version": "2.4.3",
+                            "release_id": "20261214T042211Z",
+                        }
+                    },
+                    "desktop_upgrade": {"status": "planned"},
+                },
+                timeout_seconds=3,
+            )
+            assert result["ok"] is False
+            assert result["upgrade_complete"] is False
+            assert result["workbench_upgrade"]["ok"] is False
+            assert result["workbench_upgrade"]["status"] == "stop_timed_out"
+            assert result["workbench_upgrade"]["daemon_restart"] == "stop_timed_out"
+            assert result["workbench_upgrade"]["restart_error"] == "TimeoutExpired"
+            assert "still shutting down" in result["recommended_action"]
+            assert stop_requests == [{"path": "/stop", "instance": "inst-slow"}]
+            assert not start_log.exists()
+            deadline = time.monotonic() + 5.0
+            while socket_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not socket_path.exists()
+        finally:
+            stop_srv()

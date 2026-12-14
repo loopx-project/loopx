@@ -805,6 +805,91 @@ def _workbench_restart_eligibility(
     return None, state_dir
 
 
+def _managed_core_still_running(status: dict[str, Any] | None) -> bool:
+    core = status.get("core") if isinstance(status, dict) else None
+    return (
+        isinstance(core, dict)
+        and core.get("managed") is True
+        and core.get("reachable") is True
+    )
+
+
+def _workbench_stop_timed_out_result(
+    workbench: dict[str, Any],
+    *,
+    reason: str,
+    daemon_restart: str = "stop_timed_out",
+    restart_error: str | None = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        **workbench,
+        "ok": False,
+        "status": "stop_timed_out",
+        "daemon_restart": daemon_restart,
+        "restart_required": True,
+        "reason": reason,
+    }
+    if restart_error:
+        result["restart_error"] = restart_error
+    return result
+
+
+def _reconcile_workbench_stop_timeout(
+    workbench: dict[str, Any],
+    *,
+    recheck: dict[str, Any] | None,
+    instance_id: str,
+    upgraded_app_dir: Path,
+    release_root_resolved: Path,
+    reason: str,
+    restart_error: str | None = None,
+) -> dict[str, Any] | None:
+    """Reconcile Workbench state after stop timed out or returned ``stopping``.
+
+    Returns ``None`` only when readback proves shutdown finished cleanly (and any
+    managed Core is no longer reachable) so the caller may safely start the
+    upgraded daemon. Otherwise returns a terminal result without re-issuing stop.
+    """
+    core_still_running = _managed_core_still_running(recheck)
+    if (
+        isinstance(recheck, dict)
+        and recheck.get("state") == "stopped"
+        and not core_still_running
+    ):
+        return None
+    recheck_instance = (
+        recheck.get("instance_id").strip()
+        if isinstance(recheck, dict) and isinstance(recheck.get("instance_id"), str)
+        else ""
+    )
+    if (
+        isinstance(recheck, dict)
+        and recheck.get("service") == "loopx-workbench"
+        and recheck.get("state") == "running"
+        and recheck_instance
+        and recheck_instance != instance_id
+    ):
+        replacement_skip, _ = _workbench_restart_eligibility(
+            recheck,
+            workbench,
+            upgraded_app_dir=upgraded_app_dir,
+            release_root_resolved=release_root_resolved,
+        )
+        if replacement_skip is not None and not core_still_running:
+            return {**workbench, "daemon_restart": replacement_skip}
+        return _workbench_stop_timed_out_result(
+            workbench,
+            reason="Workbench stop timed out and a different Workbench instance is now running",
+            daemon_restart="instance_changed",
+            restart_error=restart_error,
+        )
+    return _workbench_stop_timed_out_result(
+        workbench,
+        reason=reason,
+        restart_error=restart_error,
+    )
+
+
 def _refresh_running_workbench(
     payload: dict[str, Any],
     workbench: dict[str, Any],
@@ -882,6 +967,21 @@ def _refresh_running_workbench(
             encoding="utf-8",
             timeout=max(1, min(timeout_seconds, 30)),
         )
+    except subprocess.TimeoutExpired as error:
+        recheck = _query_workbench_status(
+            wrapper, env=child_env, timeout_seconds=timeout_seconds, state_dir=state_dir
+        )
+        reconciled = _reconcile_workbench_stop_timeout(
+            workbench,
+            recheck=recheck,
+            instance_id=instance_id,
+            upgraded_app_dir=upgraded_app_dir,
+            release_root_resolved=release_root_resolved,
+            reason="Workbench stop command timed out before confirming shutdown",
+            restart_error=type(error).__name__,
+        )
+        if reconciled is not None:
+            return reconciled
     except (OSError, subprocess.SubprocessError) as error:
         return {
             **workbench,
@@ -889,86 +989,80 @@ def _refresh_running_workbench(
             "restart_required": True,
             "restart_error": type(error).__name__,
         }
-    stop_payload = _parse_json_object(stop_proc.stdout) or {}
-    if (
-        stop_proc.returncode != 0
-        or stop_payload.get("ok") is not True
-        or stop_payload.get("state") != "stopped"
-    ):
-        recheck = _query_workbench_status(
-            wrapper, env=child_env, timeout_seconds=timeout_seconds, state_dir=state_dir
-        )
-        if stop_payload.get("state") == "stopping":
-            # Stop was already accepted and the daemon (or managed Core) did not
-            # finish draining within the wait window. Only proceed to start if
-            # readback confirms shutdown finished cleanly; never misclassify as
-            # deferred_busy or report upgrade_complete=true while still draining.
-            recheck_core = recheck.get("core") if isinstance(recheck, dict) else None
-            core_still_running = (
-                isinstance(recheck_core, dict)
-                and recheck_core.get("managed") is True
-                and recheck_core.get("reachable") is True
+    else:
+        stop_payload = _parse_json_object(stop_proc.stdout) or {}
+        if (
+            stop_proc.returncode != 0
+            or stop_payload.get("ok") is not True
+            or stop_payload.get("state") != "stopped"
+        ):
+            recheck = _query_workbench_status(
+                wrapper, env=child_env, timeout_seconds=timeout_seconds, state_dir=state_dir
             )
-            if (
-                recheck is None
-                or recheck.get("state") != "stopped"
-                or core_still_running
+            if stop_payload.get("state") == "stopping" or (
+                isinstance(recheck, dict) and recheck.get("state") == "stopping"
             ):
-                return {
-                    **workbench,
-                    "ok": False,
-                    "status": "stop_timed_out",
-                    "daemon_restart": "stop_timed_out",
-                    "restart_required": True,
-                    "reason": str(
+                # Stop was already accepted and the daemon (or managed Core) did not
+                # finish draining within the wait window. Only proceed to start if
+                # readback confirms shutdown finished cleanly; never misclassify as
+                # deferred_busy or report upgrade_complete=true while still draining.
+                reconciled = _reconcile_workbench_stop_timeout(
+                    workbench,
+                    recheck=recheck,
+                    instance_id=instance_id,
+                    upgraded_app_dir=upgraded_app_dir,
+                    release_root_resolved=release_root_resolved,
+                    reason=str(
                         stop_payload.get("error")
                         or "Workbench shutdown did not finish within the wait window"
                     ),
-                }
-        else:
-            recheck_instance = (
-                recheck.get("instance_id").strip()
-                if isinstance(recheck, dict) and isinstance(recheck.get("instance_id"), str)
-                else ""
-            )
-            instance_changed = (
-                stop_payload.get("error_code") == "instance_mismatch"
-                or (
-                    recheck is not None
-                    and (
-                        recheck.get("state") != "running"
-                        or recheck_instance != instance_id
+                )
+                if reconciled is not None:
+                    return reconciled
+            else:
+                recheck_instance = (
+                    recheck.get("instance_id").strip()
+                    if isinstance(recheck, dict) and isinstance(recheck.get("instance_id"), str)
+                    else ""
+                )
+                instance_changed = (
+                    stop_payload.get("error_code") == "instance_mismatch"
+                    or (
+                        recheck is not None
+                        and (
+                            recheck.get("state") != "running"
+                            or recheck_instance != instance_id
+                        )
                     )
                 )
-            )
-            if instance_changed:
-                if recheck is None:
-                    return {**workbench, "daemon_restart": "status_unavailable"}
-                if recheck.get("service") != "loopx-workbench" or recheck.get("state") != "running":
-                    return {**workbench, "daemon_restart": "not_running"}
-                replacement_skip, _ = _workbench_restart_eligibility(
-                    recheck,
-                    workbench,
-                    upgraded_app_dir=upgraded_app_dir,
-                    release_root_resolved=release_root_resolved,
-                )
-                if replacement_skip is not None:
-                    return {**workbench, "daemon_restart": replacement_skip}
-                return {
-                    **workbench,
-                    "daemon_restart": "instance_changed",
-                    "restart_required": True,
-                }
-            recheck_threads = recheck.get("running_threads") if recheck else None
-            if (
-                recheck is not None
-                and recheck.get("state") == "running"
-                and recheck_instance == instance_id
-                and type(recheck_threads) is int
-                and recheck_threads > 0
-            ):
-                return {**workbench, "daemon_restart": "deferred_busy", "restart_required": True}
-            return {**workbench, "daemon_restart": "stop_failed", "restart_required": True}
+                if instance_changed:
+                    if recheck is None:
+                        return {**workbench, "daemon_restart": "status_unavailable"}
+                    if recheck.get("service") != "loopx-workbench" or recheck.get("state") != "running":
+                        return {**workbench, "daemon_restart": "not_running"}
+                    replacement_skip, _ = _workbench_restart_eligibility(
+                        recheck,
+                        workbench,
+                        upgraded_app_dir=upgraded_app_dir,
+                        release_root_resolved=release_root_resolved,
+                    )
+                    if replacement_skip is not None:
+                        return {**workbench, "daemon_restart": replacement_skip}
+                    return {
+                        **workbench,
+                        "daemon_restart": "instance_changed",
+                        "restart_required": True,
+                    }
+                recheck_threads = recheck.get("running_threads") if recheck else None
+                if (
+                    recheck is not None
+                    and recheck.get("state") == "running"
+                    and recheck_instance == instance_id
+                    and type(recheck_threads) is int
+                    and recheck_threads > 0
+                ):
+                    return {**workbench, "daemon_restart": "deferred_busy", "restart_required": True}
+                return {**workbench, "daemon_restart": "stop_failed", "restart_required": True}
 
     start_cmd = [str(wrapper), "--format", "json", "workbench", "start", *state_args]
     core = status.get("core")
