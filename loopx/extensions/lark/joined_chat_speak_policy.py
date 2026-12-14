@@ -858,19 +858,28 @@ def list_authorized_joined_chat_routes(
     return authorized_routes
 
 
-def has_authorized_pending_joined_message(
-    *, project: str | Path, inbox_config_path: str | Path
+def is_joined_inbox_message_idle_eligible(
+    inbox_cfg: Mapping[str, Any],
+    item: Mapping[str, Any],
+    *,
+    route: str | None = None,
 ) -> bool:
-    """Return True iff a dynamic joined inbox has an authorized pending mention or one-shot replay."""
-    inbox_cfg = load_lark_event_inbox_config(project=project, config_path=inbox_config_path)
-    if not inbox_cfg.get("enabled"):
+    """Single per-message eligibility rule shared by routed urgency and idle dispatch."""
+    if not isinstance(item, Mapping) or item.get("sender_type") == "app":
+        return False
+    mid = str(item.get("message_id") or "").strip()
+    if not mid:
         return False
     reply_cfg = inbox_cfg.get("reply") or {}
     if reply_cfg.get("enabled") is not True:
         return False
     chat_id = str(reply_cfg.get("chat_id") or "").strip()
     inbox_path = inbox_cfg.get("inbox_path")
-    if not isinstance(inbox_path, Path) or inbox_path.name != joined_chat_route_key(chat_id):
+    if not isinstance(inbox_path, Path) or not LARK_CHAT_ID_PATTERN.fullmatch(chat_id):
+        return False
+    if inbox_path.name != joined_chat_route_key(chat_id):
+        return False
+    if route is not None and str(item.get("route_key") or route) != route:
         return False
     policy_store = inbox_path.parent / "joined-chat-speak-policy.json"
     if not policy_store.is_file():
@@ -879,22 +888,30 @@ def has_authorized_pending_joined_message(
     row = state["chats"].get(chat_id)
     if not isinstance(row, Mapping):
         return False
-    approved_ids = set(str(m) for m in (row.get("approved_message_ids") or []) if isinstance(m, str))
+    approved_ids = {
+        str(m) for m in (row.get("approved_message_ids") or []) if isinstance(m, str) and m
+    }
+    is_addressed = bool(item.get("addressed_to_bot") is True or item.get("reply_to_bot") is True)
+    if not is_addressed and mid not in approved_ids:
+        return False
+    return is_dynamic_joined_inbox_outbound_allowed(
+        inbox_cfg, source_event=item, source_message_id=mid
+    )
+
+
+def has_authorized_pending_joined_message(
+    *, project: str | Path, inbox_config_path: str | Path
+) -> bool:
+    """Return True iff a dynamic joined inbox has an authorized pending mention or one-shot replay."""
+    inbox_cfg = load_lark_event_inbox_config(project=project, config_path=inbox_config_path)
+    if not inbox_cfg.get("enabled"):
+        return False
     items = inspect_lark_event_inbox(project=project, config_path=inbox_config_path, limit=0).get("items") or []
-    for item in items:
-        if not isinstance(item, Mapping):
-            continue
-        mid = str(item.get("message_id") or "").strip()
-        if not mid:
-            continue
-        is_addressed = bool(item.get("addressed_to_bot") is True or item.get("reply_to_bot") is True)
-        if not is_addressed and mid not in approved_ids:
-            continue
-        if is_dynamic_joined_inbox_outbound_allowed(
-            inbox_cfg, source_event=item, source_message_id=mid
-        ):
-            return True
-    return False
+    return any(
+        is_joined_inbox_message_idle_eligible(inbox_cfg, item)
+        for item in items
+        if isinstance(item, Mapping)
+    )
 
 
 def build_speak_grant_approval_card(

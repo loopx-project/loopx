@@ -491,3 +491,213 @@ def test_managed_inbox_steering_expands_joined_wildcard_and_delivers_authorized_
     assert len(submitted) == 1
     assert "om_steer_hit0001" in submitted[0]["prompt"]
     assert "om_steer_miss001" not in submitted[0]["prompt"]
+
+
+@pytest.mark.parametrize("grant_decision", [DECISION_GRANT_REPLY_ON_MENTION, "grant_full_participant"])
+def test_idle_dispatch_under_full_participant_and_reply_on_mention_selects_mention_not_earlier_chatter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grant_decision: str
+) -> None:
+    """Earlier unmentioned chatter A never steals the idle turn triggered by later mention B."""
+    from loopx.extensions.lark import managed_inbox_steering as steering
+
+    project = _init_project(tmp_path)
+    cfg = _write_collector(project)
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(json.dumps({"goals": []}), encoding="utf-8")
+
+    chat_id = "oc_backlogchat01"
+    events = [
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_bk_a",
+            "message_id": "om_backlog_msg_a",
+            "create_time": "1734162000000",
+            "chat_id": chat_id,
+            "sender_type": "user",
+            "sender_id": "ou_peer_bk000001",
+            "content": json.dumps({"text": "Ordinary ambient chatter A before mention"}),
+            "mentions": [],
+        },
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_bk_b",
+            "message_id": "om_backlog_msg_b",
+            "create_time": "1734162001000",
+            "chat_id": chat_id,
+            "sender_type": "user",
+            "sender_id": "ou_peer_bk000002",
+            "content": json.dumps({"text": "@SyntheticBot please handle real request B"}),
+            "mentions": [{"id": {"open_id": "ou_bot0000000002"}, "name": "SyntheticBot"}],
+        },
+    ]
+    _run_collector_events(tmp_path, project, cfg, events)
+    store_path = joined_chat_policy_store_path(project, ".loopx/inbox/joined-chats")
+    decide_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        decision=grant_decision,
+        actor_id="ou_owner_hot0001",
+        execute=True,
+    )
+
+    urg = project_routed_lark_event_inbox_urgency(
+        project=project,
+        config_path=cfg,
+        allowed_reply_routes=[JOINED_CHAT_WILDCARD_ROUTE],
+    )
+    assert urg["reply_due"] is True
+
+    sid = "f" * 32
+    actor = {"session_id": sid, "goal_id": "g-bk", "agent_id": "worker-bk", "workspace_path": str(project)}
+    session_row = {
+        "session_id": sid,
+        "goal_id": "g-bk",
+        "managed_agent_id": "worker-bk",
+        "continue_goal": True,
+        "continuation_reply_routes": [JOINED_CHAT_WILDCARD_ROUTE],
+        "active_turn_id": None,
+    }
+    submitted: list[dict[str, Any]] = []
+
+    class _StubStore:
+        root = runtime_root / "chat"
+        def load_session(self, session_id: str) -> dict[str, Any]: return dict(session_row)
+        def queued_turns(self, session_id: str) -> list[Any]: return []
+        def turn_for_client(self, session_id: str, client_turn_id: str) -> Any: return None
+        def steering_receipt(self, session_id: str, ingress_id: str) -> Any: return None
+
+    class _StubController:
+        def __init__(self) -> None:
+            self.store = _StubStore()
+            self.coordination_runtime_root = runtime_root
+        def enqueue_turn(self, *, session_id: str, message: str, **kwargs: Any) -> tuple[dict[str, Any], bool]:
+            row = {"turn_id": "turn-bk-1", "session_id": session_id, "prompt": message, **kwargs}
+            submitted.append(row)
+            return row, True
+
+    class _StubService:
+        def __init__(self) -> None:
+            self.controller = _StubController()
+            self.store = self.controller.store
+        def _request(self, session_id: str, agent_id: str, op: str) -> dict[str, Any]:
+            return {"session_id": session_id, "agent_id": agent_id, "op": op}
+        def admit(self, req: Any, **kwargs: Any) -> None: return None
+
+    monkeypatch.setattr(steering, "native_goal_source", lambda _c, _g: (registry_path, runtime_root))
+    monkeypatch.setattr(steering, "resolve_goal_project_route", lambda **_kw: ({"id": "g-bk", "lark_inbox_config": str(cfg)}, project, str(cfg)))
+    monkeypatch.setattr(steering, "goal_inbox_config", lambda _g, agent_id=None: str(cfg))
+    monkeypatch.setattr(steering, "_resolve_lark_activation", lambda *_a, **_kw: {"enabled": True})
+    monkeypatch.setattr(steering, "emit_received_feedback", lambda **_kw: {"ok": True})
+    monkeypatch.setattr(steering, "emit_processing_feedback", lambda **_kw: {"ok": True})
+
+    delivered = steering.deliver_idle_mention(_StubService(), actor, JOINED_CHAT_WILDCARD_ROUTE)
+    assert delivered is not None and len(submitted) == 1
+    assert "om_backlog_msg_b" in submitted[0]["prompt"]
+    assert "om_backlog_msg_a" not in submitted[0]["prompt"]
+
+
+def test_idle_dispatch_approve_once_selects_only_explicitly_approved_ambient_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`approve_once` dispatches the exact approved ambient message while skipping earlier unapproved chatter."""
+    from loopx.extensions.lark import managed_inbox_steering as steering
+
+    project = _init_project(tmp_path)
+    cfg = _write_collector(project)
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(json.dumps({"goals": []}), encoding="utf-8")
+
+    chat_id = "oc_oncechat00001"
+    events = [
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_once_1",
+            "message_id": "om_once_skip0001",
+            "create_time": "1734163000000",
+            "chat_id": chat_id,
+            "sender_type": "user",
+            "sender_id": "ou_peer_once0001",
+            "content": json.dumps({"text": "Unapproved ambient message"}),
+            "mentions": [],
+        },
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_once_2",
+            "message_id": "om_once_keep0001",
+            "create_time": "1734163001000",
+            "chat_id": chat_id,
+            "sender_type": "user",
+            "sender_id": "ou_peer_once0002",
+            "content": json.dumps({"text": "Staging issue requiring approved ambient note"}),
+            "mentions": [],
+        },
+    ]
+    _run_collector_events(tmp_path, project, cfg, events)
+    store_path = joined_chat_policy_store_path(project, ".loopx/inbox/joined-chats")
+    req = request_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id="om_once_keep0001",
+        proposed_intent="Share staging root cause",
+        execute=True,
+    )
+    decide_speak_grant(
+        store_path,
+        request_id=req["request"]["request_id"],
+        decision=DECISION_APPROVE_ONCE,
+        actor_id="ou_owner_hot0001",
+        execute=True,
+    )
+
+    sid = "a" * 32
+    actor = {"session_id": sid, "goal_id": "g-once", "agent_id": "worker-once", "workspace_path": str(project)}
+    session_row = {
+        "session_id": sid,
+        "goal_id": "g-once",
+        "managed_agent_id": "worker-once",
+        "continue_goal": True,
+        "continuation_reply_routes": [JOINED_CHAT_WILDCARD_ROUTE],
+        "active_turn_id": None,
+    }
+    submitted: list[dict[str, Any]] = []
+
+    class _StubStore:
+        root = runtime_root / "chat"
+        def load_session(self, session_id: str) -> dict[str, Any]: return dict(session_row)
+        def queued_turns(self, session_id: str) -> list[Any]: return []
+        def turn_for_client(self, session_id: str, client_turn_id: str) -> Any: return None
+        def steering_receipt(self, session_id: str, ingress_id: str) -> Any: return None
+
+    class _StubController:
+        def __init__(self) -> None:
+            self.store = _StubStore()
+            self.coordination_runtime_root = runtime_root
+        def enqueue_turn(self, *, session_id: str, message: str, **kwargs: Any) -> tuple[dict[str, Any], bool]:
+            row = {"turn_id": "turn-once-1", "session_id": session_id, "prompt": message, **kwargs}
+            submitted.append(row)
+            return row, True
+
+    class _StubService:
+        def __init__(self) -> None:
+            self.controller = _StubController()
+            self.store = self.controller.store
+        def _request(self, session_id: str, agent_id: str, op: str) -> dict[str, Any]:
+            return {"session_id": session_id, "agent_id": agent_id, "op": op}
+        def admit(self, req: Any, **kwargs: Any) -> None: return None
+
+    monkeypatch.setattr(steering, "native_goal_source", lambda _c, _g: (registry_path, runtime_root))
+    monkeypatch.setattr(steering, "resolve_goal_project_route", lambda **_kw: ({"id": "g-once", "lark_inbox_config": str(cfg)}, project, str(cfg)))
+    monkeypatch.setattr(steering, "goal_inbox_config", lambda _g, agent_id=None: str(cfg))
+    monkeypatch.setattr(steering, "_resolve_lark_activation", lambda *_a, **_kw: {"enabled": True})
+    monkeypatch.setattr(steering, "emit_received_feedback", lambda **_kw: {"ok": True})
+    monkeypatch.setattr(steering, "emit_processing_feedback", lambda **_kw: {"ok": True})
+
+    delivered = steering.deliver_idle_mention(_StubService(), actor, JOINED_CHAT_WILDCARD_ROUTE)
+    assert delivered is not None and len(submitted) == 1
+    assert "om_once_keep0001" in submitted[0]["prompt"]
+    assert "om_once_skip0001" not in submitted[0]["prompt"]

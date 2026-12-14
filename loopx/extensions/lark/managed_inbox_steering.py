@@ -47,6 +47,7 @@ from .inbox_reply import CommandRunner
 from .joined_chat_speak_policy import (
     JOINED_CHAT_WILDCARD_ROUTE,
     is_dynamic_joined_inbox_outbound_allowed,
+    is_joined_inbox_message_idle_eligible,
     is_joined_chat_route_key,
     is_route_authorized_by_session,
     list_authorized_joined_chat_routes,
@@ -775,13 +776,8 @@ def deliver_idle_mention(
     for item in rows:
         message_id = str(item.get("message_id") or "")
         if is_dynamic:
-            if not message_id or not is_dynamic_joined_inbox_outbound_allowed(
-                source_cfg, source_event=item, source_message_id=message_id
-            ):
-                continue
-            if not _idle_mention(item, route) and not (
-                item.get("sender_type") != "app"
-                and str(item.get("route_key") or route) == route
+            if not message_id or not is_joined_inbox_message_idle_eligible(
+                source_cfg, item, route=route
             ):
                 continue
         elif not _idle_mention(item, route):
