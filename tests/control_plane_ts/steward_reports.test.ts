@@ -951,6 +951,40 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
   const check = (change = {}) => admitManagedSessionTurn({goal, session, request, goal_active: true,
     queued_turn_count: 0, continuation_retry: {...basis, ...change}}).retry_allowed;
   assert.equal(check(), true);
+  // The original worker did not invoke even the selection model. The next
+  // automatic check may repeat admission for exactly the same obligation.
+  for (const [host, endpoint, adapter_kind] of [
+    ["oar", "agy-cli", "oar_runtime"], ["ark-managed-agent", "ark-managed-agent", "ark_managed_agent"],
+    ["codex-app-server", "codex", "codex_app_server"],
+  ]) {
+    const current = {...request, host};
+    const worker = {...session, agent_id: endpoint, executor_endpoint_id: endpoint, adapter_kind};
+    const refusal = {...lock, error_code: "quota_canonical_source_changed"};
+    const retry = (result = {}, change = {}, observed = {}) => admitManagedSessionTurn({
+      goal, session: worker, request: current, goal_active: true, queued_turn_count: 0,
+      continuation_retry: {...basis, prior: {...prior, loopx_request: current, automatic_advancement: true,
+        response: {native_loopx: {...refusal, ...result}}, ...change}, ...observed},
+    }).retry_allowed;
+    assert.equal(retry(), true);
+    assert.equal(retry(lock), true);
+    for (const patch of [
+      {error_code: "other"}, {effects_scope: "replayed"}, {receipt: {}}, {resume_turn_key: "recorded"},
+      {quota_slot_spend_count: 1}, {replayed: 1}, {agent_selection: {host_invoked: true}}, {agent_selection: {todo_id: "todo_a"}},
+      ...Object.keys(effects).map(key => ({effects: {...effects, [key]: true}})),
+    ]) assert.equal(retry(patch), false);
+    for (const patch of [
+      {automatic_advancement: false}, {automatic_advancement: undefined}, {upstream_turn_id: "started"},
+      {loopx_request: {...current, host: "other"}}, {delta_count: 1},
+    ]) assert.equal(retry({}, patch), false);
+    for (const patch of [{journal: "unknown"}, {journal: "zero_write"}, {cooled: false}, {obligation: null}, {obligation: "other"}]) {
+      assert.equal(retry({}, {}, patch), false);
+    }
+    if (host !== "codex-app-server") {
+      assert.equal(retry(lock, {automatic_advancement: false}), false);
+      assert.equal(retry({}, {status: "failed", error_code: "model_auth_unavailable", response: null,
+        first_event_at: null, started_at: null}), false);
+    }
+  }
   const interrupted = {...prior, status: "failed", error_code: "model_auth_unavailable",
     started_at: null, first_event_at: null, response: null};
   assert.equal(check({prior: interrupted}), true);
@@ -993,6 +1027,7 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
     continuation_retry: {prior: {...before, ...priorChange}, cooled: true, before_start: true, journal: "absent", ...change},
   }).retry_allowed;
   assert.equal(migrated(), true);
+  assert.equal(migrated({response: {native_loopx: {...lock, error_code: "quota_canonical_source_changed"}}}), false);
   // Only automatic submission can carry a validated set of choices. A
   // caller can pick a similar operation ID for an explicit single Todo.
   assert.equal(migrated({automatic_advancement: undefined}), true);
