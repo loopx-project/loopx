@@ -2300,6 +2300,7 @@ fn a_failed_service_set_stops_owned_children() {
                 kind: ServiceKind::Chat,
             }),
             healed: false,
+            scan_roots_notice: None,
             result: Err(ServiceError("LoopX chat did not become ready".into())),
         }],
         SelectedRuntime {
@@ -2484,6 +2485,7 @@ fn private_recovery_cannot_start_an_unowned_or_development_service() {
         SERVICE_KINDS.map(|_| ServiceOutcome {
             owned: None,
             healed: false,
+            scan_roots_notice: None,
             result: Ok(()),
         }),
         SelectedRuntime {

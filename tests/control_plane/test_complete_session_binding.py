@@ -481,3 +481,23 @@ def test_dsh_initialization_compares_the_binding_used_for_resume(
     with pytest.raises(ValueError, match="DSH binding changed during SDK initialization"):
         selected.store("initialized")
     assert read(runtime, lineage=lineage)["session_id"] == "replacement"
+
+
+@pytest.mark.parametrize(("host", "stage", "digest"), [
+    ("codex-cli", "host_result_contract", None),
+    ("codex-cli", "task_postcondition", "a" * 64),
+    ("generic-cli", "host_result_contract", "a" * 64),
+])
+def test_failed_validation_rejects_unrelated_session_witness(host, stage, digest):
+    from loopx.control_plane.turn_driver.session_recovery import assess_failed_turn_retry_request, build_host_recovery_record
+
+    journal = {
+        "plan": {"host": {"kind": host}},
+        "host_recovery": build_host_recovery_record("resume_session", native_session_sha256=digest),
+        "receipt": {"failed_phase": "validation"},
+        "validation_stage": stage,
+    }
+    _, check, error = assess_failed_turn_retry_request(
+        {}, journal, session_binding_resolver=lambda _: pytest.fail("must reject before binding lookup"),
+    )
+    assert error is not None and check["reason"] == "host_failure_phase_mismatch"

@@ -496,6 +496,12 @@ def _resolve_managed_advancement_operation_id(
     )
 
 
+def _review_obligation(guard: Mapping[str, Any]) -> str | None:
+    packet = guard.get("replan_action_packet")
+    key = packet.get("obligation_id") if isinstance(packet, Mapping) else None
+    return key if isinstance(key, str) and key else None
+
+
 def _pending_replan(
     service: ManagedSessionTurn, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str,
 ) -> str | None:
@@ -776,8 +782,18 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
             actor = prepare_worktree(service, actor, dict(repair), enrolling=enrolling)
             continue
         known = action if isinstance(action, str) and action in EffectiveAction._value2member_map_ else None
-        supported = action in (EffectiveAction.NORMAL_RUN.value, EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value,
-                               EffectiveAction.LARK_INBOX_REPLY_DUE.value)
+        if guard.get("should_run") is True and action == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value:
+            # Quota requests a review, but an earlier attempt can still own it.
+            # The worker checks after the busy fence. Preview must check too,
+            # without submitting the review or the idle fallback.
+            if enrolling:
+                obligation = _review_obligation(guard)
+                if not obligation:
+                    record_check(controller, sid, "blocked", action=known)
+                elif _pending_replan(service, actor, guard, obligation):
+                    record_check(controller, sid, "eligible", action=known)
+            return actor, guard
+        supported = action in (EffectiveAction.NORMAL_RUN.value, EffectiveAction.LARK_INBOX_REPLY_DUE.value)
         record_check(controller, sid, "eligible" if guard.get("should_run") is True and supported
                      else "blocked" if guard.get("should_run") is True else "waiting", action=known)
         return actor, guard
@@ -828,8 +844,9 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         # preemption cleared, keeping the same execution context for binding.
     operation: str | None
     if action == "autonomous_replan_required":
-        obligation = (guard.get("replan_action_packet") or {}).get("obligation_id")
-        if not isinstance(obligation, str) or not obligation:
+        obligation = _review_obligation(guard)
+        if not obligation:
+            record_check(service.controller, session, "blocked", action=action)
             return None
         operation = _pending_replan(service, actor, guard, obligation)
         if not operation:
