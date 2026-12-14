@@ -78,6 +78,7 @@ interface Props {
   onThreadMenu: (thread: Thread, x: number, y: number) => void;
   onSectionMenu: (section: Section, x: number, y: number) => void;
   onNewSection: () => void;
+  onRenameGoal?: (goalId: string, title: string) => void;
   coreDirectory?: {
     active?: boolean;
     selectedGoalId?: string | null;
@@ -197,6 +198,7 @@ export function Sidebar({
   onSectionMenu,
   onNewSection,
   coreDirectory,
+  onRenameGoal,
   onOpenSteward,
   onLeaveSteward,
   stewardActive = false,
@@ -969,6 +971,13 @@ export function Sidebar({
             {need && <span className="sidebar-ws-dot is-waiting" role="img" aria-label={t('sidebar.statusGroup.need')} />}
             <span className="loop-goal-count">{group.items.length}</span>
           </button>
+          {group.available && !group.hostId && !directory?.failure && onRenameGoal && (
+            <button type="button" className="loop-goal-rename" data-testid={`loop-goal-rename-${group.goalId}`}
+              aria-label={t('loopx.goal.rename')} title={t('loopx.goal.rename')}
+              onClick={() => onRenameGoal(group.goalId, group.editableTitle)}>
+              <IconEdit size={13} />
+            </button>
+          )}
         </div>
         {open && <div className="loop-goal-members">{group.items.map(item => hostedEntry(item))}</div>}
       </section>

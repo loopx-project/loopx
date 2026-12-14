@@ -602,3 +602,16 @@ test('loop groups coalesce typed bindings across workspaces but never across hos
   const live = groupLoopsByGoal([loop('a', 'one'), loop('e', 'one', null, true)], [{ goalId: 'one', title: 'Current' }]);
   assert.deepEqual(live.map(g => [g.available, g.title]), [[true, 'Current'], [false, 'Example']]);
 });
+
+test('loop groups disambiguate cleaned titles without editing the suffix or appending a repeated id', () => {
+  const goals = [
+    { goalId: 'one', title: '[P1] Advance the goal: /workspace/report/SPEC.md' },
+    { goalId: 'two', title: 'C:\\Samples\\draft\\SPEC.md' },
+    { goalId: 'three', title: 'three' }, { goalId: 'four', title: 'three' },
+  ];
+  const groups = groupLoopsByGoal(goals.map(({ goalId }) => ({
+    hostId: null, thread: thread(goalId, { loopxInfo: { goalId, goalTitle: 'Legacy', basis: 'core', source: 'binding' } }),
+  })), goals);
+  assert.deepEqual(groups.map(g => g.title), ['SPEC.md · one', 'SPEC.md · two', 'three', 'three · four']);
+  assert.deepEqual(groups.map(g => g.editableTitle), ['SPEC.md', 'SPEC.md', 'three', 'three']);
+});

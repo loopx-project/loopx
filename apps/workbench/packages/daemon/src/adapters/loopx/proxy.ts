@@ -65,6 +65,7 @@ function proxiedWorkspaceRef(root: string): string {
 export interface ProxyToCoreOptions {
   /** Authoritative Workbench workdirs enforced on proxied goal.create previews. */
   allowedWorkdirs?: readonly string[];
+  onGoalTitle?: (goalId: string, title: string) => void;
 }
 
 interface ProxyRejection {
@@ -143,6 +144,37 @@ function validateProxiedActionPreview(payload: Buffer, allowedWorkdirs?: readonl
   return null;
 }
 
+/** Observe successful JSON responses only. Never buffer event streams or delay forwarding. */
+function observeTitles(answer: IncomingMessage, path: string, notify: NonNullable<ProxyToCoreOptions['onGoalTitle']>) {
+  if (answer.statusCode !== 200 || !(path === '/status.json' || path === '/api/chat/status'
+    || /^\/api\/actions\/[^/]+\/apply$/.test(path))) return;
+  const chunks: Buffer[] = [];
+  let size = 0;
+  const limit = 8 * 1024 * 1024;
+  answer.on('data', (chunk: Buffer) => {
+    size += chunk.length;
+    if (size <= limit) chunks.push(chunk);
+  });
+  answer.on('end', () => {
+    if (size > limit) return;
+    try {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const proposal = body.proposal;
+      const receipt = proposal?.receipt;
+      if (proposal?.action_kind === 'goal.update' && proposal.status === 'applied'
+        && receipt?.projection_verified && ['goal_renamed', 'goal_title_unchanged'].includes(receipt.outcome)) {
+        const ids = receipt.resource_ids;
+        if (typeof ids?.goal_id === 'string' && typeof ids.title === 'string') notify(ids.goal_id, ids.title);
+      }
+      for (const goal of body.run_history?.goals ?? body.goals ?? []) {
+        const id = goal?.id ?? goal?.goal_id;
+        const title = goal?.display_name ?? goal?.title;
+        if (goal?.registry_member !== false && typeof id === 'string' && typeof title === 'string' && title.trim()) notify(id, title);
+      }
+    } catch { /* Cache refresh cannot change the Core response. */ }
+  });
+}
+
 /** Streams the request to the core and the answer back, so event streams (SSE) keep flowing. */
 export function proxyToCore(
   req: IncomingMessage,
@@ -175,6 +207,7 @@ export function proxyToCore(
         headers: { ...headers, host: core.host, ...(payload.length || (req.method !== 'GET' && req.method !== 'HEAD') ? { 'content-length': String(payload.length) } : {}) } },
       (answer) => {
         res.writeHead(answer.statusCode ?? 502, forwardable(answer.headers, DROP_RESPONSE));
+        if (options?.onGoalTitle) observeTitles(answer, path, options.onGoalTitle);
         answer.pipe(res);
         answer.on('end', resolve);
         answer.on('error', () => { res.destroy(); resolve(); });

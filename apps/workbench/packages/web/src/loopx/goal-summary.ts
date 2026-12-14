@@ -1,3 +1,4 @@
+import { compactGoalText, GOAL_SUMMARY_PREFIX } from '../../../daemon/src/adapters/loopx/goal-title';
 import type { GoalSurfaceProgress } from '../../../daemon/src/adapters/loopx/goal-progress';
 import { t } from '../i18n';
 import { statusWord, type GoalState } from './launch';
@@ -18,11 +19,7 @@ export interface GoalTodoProgress {
   percent: number;
 }
 
-/** Presentation only. Keep the original task, link targets and workspace untouched. */
-export function compactGoalText(clean: string): string {
-  const label = clean.replace(/^\[P[0-4]\]\s*/i, '').replace(GOAL_SUMMARY_PREFIX, '');
-  return (label || clean).replace(/(^|[\s:：,，(\[「"'])\/(?:[^/\s，。；：]+\/)+([^/\s，。；：]+)\/?/gu, '$1$2');
-}
+export { compactGoalText };
 
 export function goalDisplayTitle(raw: string, objective?: string | null): string {
   const title = compactGoalText(raw.trim().replace(/\s+/g, ' '));
@@ -32,9 +29,6 @@ export function goalDisplayTitle(raw: string, objective?: string | null): string
   }
   return title;
 }
-
-/** Matches boilerplate Goal-advancement prefixes emitted by Core todos when repeating the Goal title. */
-const GOAL_SUMMARY_PREFIX = /^(?:(推进目标直到满足|advance the goal until it is met)|(?:推进|执行|完成|处理|继续|跟进)?(?:当前)?(?:目标|任务|goal)(?:直到满足)?|(?:advance|continue|work\s+on|complete|execute|pursue)\s+(?:(?:this|the)\s+)?goal(?: until it is met)?|goal)\s*[:：\-–—]\s*/i;
 
 /** The daemon's goalCreateRequest persists the first task in the creation language. */
 const GOAL_COMPLETION_PREFIXES = ['[P1] 推进目标直到满足：', '[P1] Advance the goal until it is met: '];
