@@ -3,9 +3,13 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import __version__
 from .control_plane.runtime.node_probe import node_typescript_flags, resolve_node_executable
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
 
 
 def pin_utf8_stdio() -> None:
@@ -167,11 +171,28 @@ class _StdoutStreamProxy:
         except BrokenPipeError as exc:
             raise _StdoutBrokenPipeError(exc.errno, exc.strerror) from exc
 
-    def writelines(self, lines: object) -> object:
+    def writelines(self, lines: Iterable[object]) -> object:
         writer = getattr(self._stream, "writelines")
+        iterator = iter(lines)
+        source_exc: BaseException | None = None
+
+        def _guarded_lines() -> Iterator[object]:
+            nonlocal source_exc
+            while True:
+                try:
+                    line = next(iterator)
+                except StopIteration:
+                    return
+                except BrokenPipeError as exc:
+                    source_exc = exc
+                    raise
+                yield line
+
         try:
-            return writer(lines)
+            return writer(_guarded_lines())
         except BrokenPipeError as exc:
+            if exc is source_exc:
+                raise
             raise _StdoutBrokenPipeError(exc.errno, exc.strerror) from exc
 
     def flush(self) -> None:

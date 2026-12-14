@@ -211,6 +211,139 @@ def test_entrypoint_subprocess_does_not_swallow_separate_broken_pipe_even_when_s
     assert "BrokenPipeError" in proc.stderr
 
 
+@pytest.mark.parametrize("binary", [False, True], ids=["text_writelines", "buffer_writelines"])
+@pytest.mark.parametrize("stdout_closed", [False, True], ids=["stdout_open", "stdout_also_closed"])
+def test_entrypoint_subprocess_writelines_does_not_swallow_generator_broken_pipe(
+    binary: bool,
+    stdout_closed: bool,
+) -> None:
+    """Fail closed: a BrokenPipeError inside a writelines iterable must propagate even when stdout is closed."""
+
+    yield_expr = "b'line\\n'" if binary else "'line\\n'"
+    target_call = "sys.stdout.buffer.writelines(gen())" if binary else "sys.stdout.writelines(gen())"
+    code = (
+        "import os, sys, loopx.cli_runtime as cli_runtime, loopx.entrypoint as ep\n"
+        "def fake_runtime_main(argv=None):\n"
+        "    def gen():\n"
+        "        r_fd, w_fd = os.pipe()\n"
+        "        os.close(r_fd)\n"
+        "        try:\n"
+        "            os.write(w_fd, b'internal payload')\n"
+        "        finally:\n"
+        "            os.close(w_fd)\n"
+        f"        yield {yield_expr}\n"
+        f"    {target_call}\n"
+        "    return 0\n"
+        "cli_runtime.main = fake_runtime_main\n"
+        "raise SystemExit(ep.main())\n"
+    )
+    if stdout_closed:
+        out_r, out_w = os.pipe()
+        os.close(out_r)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", code, "status"],
+                stdout=out_w,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=_subprocess_env(),
+                timeout=30,
+            )
+        finally:
+            os.close(out_w)
+    else:
+        proc = subprocess.run(
+            [sys.executable, "-c", code, "status"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_subprocess_env(),
+            timeout=30,
+        )
+
+    assert proc.returncode == 1
+    assert "BrokenPipeError" in proc.stderr
+
+
+@pytest.mark.parametrize("stream_kind", ["text", "buffer"])
+def test_entrypoint_subprocess_writelines_iterator_failure_after_first_line_is_not_swallowed(
+    stream_kind: str,
+) -> None:
+    """Fail closed: a BrokenPipeError on a subsequent yield in writelines() must propagate untagged."""
+
+    write_call = (
+        "sys.stdout.writelines(gen())"
+        if stream_kind == "text"
+        else "sys.stdout.buffer.writelines(gen())"
+    )
+    first_item = "'ok\\n'" if stream_kind == "text" else "b'ok\\n'"
+    code = (
+        "import os, sys, loopx.cli_runtime as cli_runtime, loopx.entrypoint as ep\n"
+        "def fake_runtime_main(argv=None):\n"
+        "    def gen():\n"
+        f"        yield {first_item}\n"
+        "        r_fd, w_fd = os.pipe()\n"
+        "        os.close(r_fd)\n"
+        "        try:\n"
+        "            os.write(w_fd, b'second item internal failure')\n"
+        "        finally:\n"
+        "            os.close(w_fd)\n"
+        f"        yield {first_item}\n"
+        f"    {write_call}\n"
+        "    return 0\n"
+        "cli_runtime.main = fake_runtime_main\n"
+        "raise SystemExit(ep.main())\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code, "status"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_subprocess_env(),
+        timeout=30,
+    )
+
+    assert proc.returncode == 1
+    assert "BrokenPipeError" in proc.stderr
+
+
+@pytest.mark.parametrize("stream_kind", ["text", "buffer"])
+def test_entrypoint_subprocess_writelines_confirmed_stdout_broken_pipe_exits_quietly(
+    stream_kind: str,
+) -> None:
+    """Real stdout write failure during writelines() must still exit quietly with SIGPIPE status."""
+
+    write_call = (
+        "sys.stdout.writelines('x' * 65536 for _ in range(16))"
+        if stream_kind == "text"
+        else "sys.stdout.buffer.writelines(b'x' * 65536 for _ in range(16))"
+    )
+    code = (
+        "import sys, loopx.cli_runtime as cli_runtime, loopx.entrypoint as ep\n"
+        "def fake_runtime_main(argv=None):\n"
+        f"    {write_call}\n"
+        "    return 0\n"
+        "cli_runtime.main = fake_runtime_main\n"
+        "raise SystemExit(ep.main())\n"
+    )
+    out_r, out_w = os.pipe()
+    os.close(out_r)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", code, "status"],
+            stdout=out_w,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_subprocess_env(),
+            timeout=30,
+        )
+    finally:
+        os.close(out_w)
+
+    assert proc.returncode == EXPECTED_SIGPIPE_EXIT
+    assert proc.stderr == ""
+
+
 def test_in_process_main_with_explicit_argv_never_redirects_os_fd(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -247,7 +380,10 @@ def test_in_process_internal_broken_pipe_propagates_and_restores_stdout(
     assert sys.stdout is stream
 
 
-@pytest.mark.parametrize("method", ["write", "writelines", "flush", "buffer_write", "buffer_flush"])
+@pytest.mark.parametrize(
+    "method",
+    ["write", "writelines", "flush", "buffer_write", "buffer_writelines", "buffer_flush"],
+)
 def test_stdout_stream_proxy_tags_confirmed_stdout_broken_pipes(
     monkeypatch: pytest.MonkeyPatch,
     method: str,
@@ -257,6 +393,11 @@ def test_stdout_stream_proxy_tags_confirmed_stdout_broken_pipes(
             if method == "buffer_write":
                 raise BrokenPipeError(32, "stdout buffer broken")
             return len(data)
+
+        def writelines(self, lines: object) -> None:
+            for _ in lines:  # type: ignore[attr-defined]
+                if method == "buffer_writelines":
+                    raise BrokenPipeError(32, "stdout buffer writelines broken")
 
         def flush(self) -> None:
             if method == "buffer_flush":
@@ -273,8 +414,9 @@ def test_stdout_stream_proxy_tags_confirmed_stdout_broken_pipes(
             return super().write(s)
 
         def writelines(self, lines: object) -> None:
-            if method == "writelines":
-                raise BrokenPipeError(32, "stdout writelines broken")
+            for _ in lines:  # type: ignore[attr-defined]
+                if method == "writelines":
+                    raise BrokenPipeError(32, "stdout writelines broken")
 
         def flush(self) -> None:
             if method == "flush":
@@ -290,6 +432,8 @@ def test_stdout_stream_proxy_tags_confirmed_stdout_broken_pipes(
             sys.stdout.flush()
         elif method == "buffer_write":
             sys.stdout.buffer.write(b"hello")
+        elif method == "buffer_writelines":
+            sys.stdout.buffer.writelines([b"hello\n"])
         elif method == "buffer_flush":
             sys.stdout.buffer.flush()
         return 0
