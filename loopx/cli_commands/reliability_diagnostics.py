@@ -159,6 +159,8 @@ def _normalize_ingest_record(record: Any, goal_id: str) -> _AcceptedIngestRecord
 
 
 def _ingest(path: Path, goal_id: str, source: str) -> dict[str, Any]:
+    if not source.strip():
+        raise ValueError("--input must be a non-empty file path or '-'")
     if source == "-":
         lines = sys.stdin.read().splitlines()
     else:
@@ -226,6 +228,25 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _resolve_runtime_root(
+    registry_path: Path, runtime_root_arg: str | None
+) -> Path:
+    if runtime_root_arg is not None:
+        if not str(runtime_root_arg).strip():
+            raise ValueError("--runtime-root must be a non-empty path")
+        return resolve_runtime_root({}, runtime_root_arg, registry_path=registry_path)
+    expanded_registry = registry_path.expanduser()
+    if expanded_registry.is_symlink() and not expanded_registry.exists():
+        raise FileNotFoundError(f"registry path is a broken symlink: {registry_path}")
+    registry = load_registry(registry_path)
+    raw_common = registry.get("common_runtime_root")
+    if raw_common is not None and (
+        not isinstance(raw_common, str) or not raw_common.strip()
+    ):
+        raise ValueError("registry common_runtime_root must be a non-empty path")
+    return resolve_runtime_root(registry, None, registry_path=registry_path)
+
+
 def handle_reliability_diagnostics_command(
     args: argparse.Namespace,
     *,
@@ -237,12 +258,8 @@ def handle_reliability_diagnostics_command(
     if args.command != "reliability-diagnostics":
         return None
     goal_id = str(args.goal_id)
-    runtime_root = resolve_runtime_root(
-        load_registry(registry_path) if registry_path.is_file() else {},
-        runtime_root_arg,
-        registry_path=registry_path,
-    )
     try:
+        runtime_root = _resolve_runtime_root(registry_path, runtime_root_arg)
         command = args.reliability_diagnostics_command
         path = resolve_ledger_path(runtime_root, goal_id, for_write=command == "ingest")
         if command == "ingest":
