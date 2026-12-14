@@ -613,11 +613,15 @@ def _safe_validation_summary(prefix: str, detail: object = "") -> str:
 
 def _is_missing_dry_run_successor_rejection(exc: ReplanWritebackRejected) -> bool:
     delta = exc.semantic_delta or {}
-    if delta.get("reason_code"):
-        return False
-    obligation = exc.obligation or {}
     required = delta.get("required_any_of")
-    if isinstance(required, list) and "new_runnable_successor" in required:
+    accepts_successor = isinstance(required, list) and "new_runnable_successor" in required
+    if reason := delta.get("reason_code"):
+        # The validated create preview has no durable Todo yet. Only an empty
+        # frontier that explicitly accepts that Todo can await materialization.
+        # The actual writeback must still qualify the runnable successor.
+        return reason == "replan_empty_frontier_requires_actionable_transition" and accepts_successor
+    obligation = exc.obligation or {}
+    if accepts_successor:
         return True
     satisfying = obligation.get("satisfying_semantic_outcomes")
     return (

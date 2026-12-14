@@ -580,7 +580,7 @@ def _read_candidate_todo(
     return todo
 
 
-def _is_staged_deferred_candidate(todo: Mapping[str, Any] | None) -> bool:
+def is_staged_deferred_candidate(todo: Mapping[str, Any] | None) -> bool:
     return (
         isinstance(todo, Mapping)
         and todo.get("role") == "agent"
@@ -606,7 +606,7 @@ def _is_published_replan_successor_candidate(
     return (
         todo.get("status") in {"open", "deferred", "blocked", "done"}
         and (not is_archived or todo.get("done") is True or todo.get("status") == "done")
-        and not _is_staged_deferred_candidate(todo)
+        and not is_staged_deferred_candidate(todo)
         and bool(todo.get("replan_obligation_id"))
         and (replan_obligation_id is None or todo.get("replan_obligation_id") == replan_obligation_id)
     )
@@ -922,7 +922,7 @@ def reconcile_settled_replan_successors(
     candidates_by_id: dict[str, Mapping[str, Any]] = {
         str(t["todo_id"]): t
         for t in (listed.get("todos") or [])
-        if _is_staged_deferred_candidate(t)
+        if is_staged_deferred_candidate(t)
         and t.get("todo_id")
         and (agent_id is None or t.get("claimed_by") == agent_id)
     }
@@ -1054,7 +1054,7 @@ def is_settled_unpublished_replan_successor_todo(
         goal_id=goal_id,
         todo_id=todo_id,
     )
-    if not _is_staged_deferred_candidate(todo):
+    if not is_staged_deferred_candidate(todo):
         return False
     assert todo is not None
     return todo_id in _settled_unpublished_ready_ids(
@@ -1094,7 +1094,7 @@ def projected_settled_unpublished_selected_todo_context_result(
         include_acceptance=False,
     )
     raw = listed.get("todo")
-    if not _is_staged_deferred_candidate(raw):
+    if not is_staged_deferred_candidate(raw):
         return None
     assert isinstance(raw, Mapping)
     if todo_id not in _settled_unpublished_ready_ids(
@@ -1142,7 +1142,7 @@ def project_settled_unpublished_replan_todo_fields(
     """Read-only projection opening settled-but-unpublished staged replan successors in memory."""
     rows = canonical.get("todo_contract_rows") if "todo_contract_rows" in canonical else canonical.get("todos")
     if registry_path is None or not any(
-        _is_staged_deferred_candidate(row) for row in (rows or [])
+        is_staged_deferred_candidate(row) for row in (rows or [])
     ):
         return dict(canonical["_todo_fields"])
     active, effective_runtime = _active_goal_runtime(
@@ -1166,7 +1166,7 @@ def project_settled_unpublished_replan_todo_fields(
     candidates_by_id = {
         str(t["todo_id"]): t
         for t in full_todos
-        if _is_staged_deferred_candidate(t) and t.get("todo_id")
+        if is_staged_deferred_candidate(t) and t.get("todo_id")
     }
     if not candidates_by_id:
         return dict(canonical["_todo_fields"])

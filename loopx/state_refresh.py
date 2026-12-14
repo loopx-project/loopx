@@ -168,6 +168,8 @@ def _project_staged_replan_successor_planning_source(
     oracle_registry_is_source: bool,
     registry: Mapping[str, object] | None,
 ) -> RefreshPlanningSource:
+    from .control_plane.turn_driver.replan_successor_publication import is_staged_deferred_candidate
+
     canonical = planning_source.canonical_snapshot
     raw_todos = canonical.get("todos")
     if not isinstance(raw_todos, list):
@@ -176,7 +178,7 @@ def _project_staged_replan_successor_planning_source(
         index for index, item in enumerate(raw_todos)
         if isinstance(item, Mapping)
         and item.get("todo_id") == staged_todo_id
-        and item.get("status") == "deferred"
+        and is_staged_deferred_candidate(item)
         and item.get("claimed_by") == agent_id
         and item.get("replan_obligation_id") == replan_obligation_id
     ]
@@ -214,6 +216,7 @@ def _project_staged_replan_successor_planning_source(
         planning_source.events,
         dict(fields),
         planning_source.canonical_snapshot,
+        staged_successor_id=staged_todo_id,
     )
 
 
@@ -548,7 +551,14 @@ def refresh_state_run(
         def _load_planning_source(*ps_args: object, **ps_kwargs: object) -> RefreshPlanningSource:
             ps_source = load_refresh_planning_source(*ps_args, **ps_kwargs)
             if staged_replan_successor_todo_id is not None and not dry_run:
+                from .control_plane.turn_driver.replan_successor_publication import staged_successor_todo_id
+
                 assert normalized_replan_obligation_id is not None
+                identity = admission.settlement_identity
+                if (identity is None or identity.goal_id != safe_goal_id or identity.agent_id != normalized_agent_id
+                        or identity.replan_obligation_id != normalized_replan_obligation_id
+                        or staged_successor_todo_id(identity) != staged_replan_successor_todo_id):
+                    raise ValueError("staged successor does not belong to this replan settlement")
                 return _project_staged_replan_successor_planning_source(
                     ps_source,
                     goal_id=safe_goal_id,
