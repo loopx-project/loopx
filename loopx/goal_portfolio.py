@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from collections import Counter
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -14,7 +15,15 @@ from typing import Any
 from .agent_registry import registered_agent_ids_for_goal
 from .control_plane.effect_runtime import effect_runtime_request_scope
 from .control_plane.goals.activation import goal_activation_state
+from .control_plane.goals.contract_health import (
+    CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION,
+    CONTRACT_ERROR_SCOPE_GOAL,
+    CONTRACT_ERROR_SCOPE_GOALS,
+    contract_error_views,
+    project_contract_health_for_goal,
+)
 from .control_plane.goals.goal_ref_validation import exact_goal_ref
+from .control_plane.quota.decision_summary import goal_missing_state_blocker
 from .control_plane.quota.should_run import build_quota_should_run
 from .global_todos import _classify_goal_todos
 from .history import decode_registry_snapshot
@@ -140,6 +149,122 @@ def _delivery(context: dict[str, Any], *, goal_id: str) -> dict[str, Any] | None
     }
 
 
+def _scoped_contract_failed_goal_ids(
+    status: Mapping[str, object],
+    *,
+    registered_goal_ids: frozenset[str],
+) -> frozenset[str] | None:
+    """Return affected registered Goal IDs only when a batch status failure is
+    strictly explained by typed per-Goal contract diagnostics; fail closed
+    (None) on global, malformed, unattributed, or non-contract failures."""
+    if status.get("ok") is not False:
+        return None
+    global_registry = status.get("global_registry")
+    if global_registry is not None and (
+        not isinstance(global_registry, Mapping)
+        or global_registry.get("ok") is not True
+    ):
+        return None
+    contract = status.get("contract")
+    if not isinstance(contract, Mapping) or contract.get("ok") is not False:
+        return None
+    diagnostics = contract.get("error_diagnostics")
+    if not isinstance(diagnostics, list) or not diagnostics:
+        return None
+    validated: list[dict[str, Any]] = []
+    for raw in diagnostics:
+        if not isinstance(raw, Mapping):
+            return None
+        if raw.get("schema_version") != CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION:
+            return None
+        message = raw.get("message")
+        if not isinstance(message, str) or not message.strip():
+            return None
+        scope = raw.get("scope")
+        if scope == CONTRACT_ERROR_SCOPE_GOAL:
+            goal_id = raw.get("goal_id")
+            if (
+                not isinstance(goal_id, str)
+                or goal_id.strip() not in registered_goal_ids
+            ):
+                return None
+        elif scope == CONTRACT_ERROR_SCOPE_GOALS:
+            goal_ids = raw.get("goal_ids")
+            if (
+                not isinstance(goal_ids, list)
+                or not goal_ids
+                or any(
+                    not isinstance(item, str)
+                    or item.strip() not in registered_goal_ids
+                    for item in goal_ids
+                )
+            ):
+                return None
+        else:
+            return None
+        validated.append(dict(raw))
+    views = contract_error_views(validated)
+    if views["global_errors"] or not views["errors"]:
+        return None
+    raw_global_errors = contract.get("global_errors")
+    if raw_global_errors is not None and (
+        not isinstance(raw_global_errors, list) or bool(raw_global_errors)
+    ):
+        return None
+    raw_errors = contract.get("errors")
+    if raw_errors is not None and raw_errors != views["errors"]:
+        return None
+    for summary_obj in (contract.get("summary"), status.get("contract_summary")):
+        if summary_obj is None:
+            continue
+        if not isinstance(summary_obj, Mapping):
+            return None
+        if "errors" in summary_obj:
+            err_count = summary_obj["errors"]
+            if type(err_count) is not int or err_count != len(views["errors"]):
+                return None
+    total_count = status.get("contract_errors_total_count")
+    if total_count is not None and (
+        type(total_count) is not int or total_count != len(views["errors"])
+    ):
+        return None
+    status_errors = status.get("contract_errors")
+    if status_errors is not None and (
+        not isinstance(status_errors, list)
+        or status_errors != views["errors"][: len(status_errors)]
+        or (
+            status.get("contract_errors_truncated") is False
+            and len(status_errors) != len(views["errors"])
+        )
+    ):
+        return None
+    return frozenset(views["goal_errors"].keys())
+
+
+def _goal_source_health_ok(
+    status: dict[str, Any],
+    *,
+    goal_id: str,
+    shared_status_used: bool,
+    scoped_failed_goal_ids: frozenset[str] | None,
+) -> bool:
+    if status.get("ok") is True:
+        return True
+    if not shared_status_used or scoped_failed_goal_ids is None:
+        return False
+    if goal_missing_state_blocker(status, goal_id=goal_id) is not None:
+        return False
+    if goal_id in scoped_failed_goal_ids:
+        return False
+    contract = status.get("contract")
+    if not isinstance(contract, Mapping):
+        return False
+    return (
+        project_contract_health_for_goal(dict(contract), goal_id=goal_id).get("ok")
+        is True
+    )
+
+
 def _read_goal(
     goal: dict[str, Any],
     *,
@@ -152,6 +277,7 @@ def _read_goal(
     include_goal_attention: bool = False,
     shared_status: dict[str, Any] | None = None,
     source_versions_before: dict[str, str | None] | None = None,
+    scoped_failed_goal_ids: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     goal_id = goal["id"]
     agents = registered_agent_ids_for_goal(goal)
@@ -232,7 +358,12 @@ def _read_goal(
         elif stale:
             row["warnings"].append("recorded_progress_expired")
         partial = not agents or len(agents) > 8
-        source_ok = status.get("ok") is True
+        source_ok = _goal_source_health_ok(
+            status,
+            goal_id=goal_id,
+            shared_status_used=shared_status is not None,
+            scoped_failed_goal_ids=scoped_failed_goal_ids,
+        )
         for agent_id in agents[:8]:
             quota = (initial_quota if include_goal_attention and agent_id == agents[0]
                      else build_quota_should_run(status, goal_id=goal_id, agent_id=agent_id))
@@ -435,6 +566,13 @@ def build_goal_portfolio(
             )
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             shared_status = {"ok": False}
+    shared_failed_goal_ids = (
+        _scoped_contract_failed_goal_ids(
+            shared_status, registered_goal_ids=frozenset(inventory.keys())
+        )
+        if shared_status is not None
+        else None
+    )
     rows = []
     for goal_id in selected:
         if goal_id in stopped:
@@ -474,6 +612,7 @@ def build_goal_portfolio(
                     include_goal_attention=include_goal_attention,
                     shared_status=shared_status,
                     source_versions_before=before.get(goal_id),
+                    scoped_failed_goal_ids=shared_failed_goal_ids,
                 )
             )
         if include_goal_instance_id:
