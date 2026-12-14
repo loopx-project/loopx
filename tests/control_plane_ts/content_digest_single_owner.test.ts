@@ -124,6 +124,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/collaboration/delegation.ts",
   "control_plane/collaboration/delegation_result_use.ts",
   "control_plane/collaboration/goal_instance_lifecycle.ts",
+  "control_plane/collaboration/inbox_attention.ts",
   "control_plane/collaboration/inbox_read.ts",
   "control_plane/collaboration/inbox_receipts.ts",
   "control_plane/collaboration/managed_progress.ts",
