@@ -1530,7 +1530,7 @@ def test_draining_listener_defers_before_any_status_restart(managed, rolling_pai
     assert plists == {p: p.read_bytes() for p in agents.glob("*.plist")}
 
 
-@pytest.mark.parametrize("drift", ["stable", "retarget", "registry", "symlink", "removed"])
+@pytest.mark.parametrize("drift", ["stable", "retarget", "registry", "symlink", "removed", "truncated"])
 def test_full_roll_rechecks_observer_binding_after_status(
     managed, rolling_pair, managed_with_observer, monkeypatch, drift,
 ):
@@ -1568,6 +1568,8 @@ def test_full_roll_rechecks_observer_binding_after_status(
             observer.symlink_to(saved)
         elif drift == "removed":
             observer.unlink()
+        elif drift == "truncated":
+            observer.write_bytes(b'<?xml version="1.0"?><plist version="1.0"><dict>')
 
     monkeypatch.setattr(managed_runtime, "_verify_services", after_status)
     if drift == "stable":
