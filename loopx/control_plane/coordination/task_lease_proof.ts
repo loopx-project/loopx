@@ -141,6 +141,33 @@ export function leasedTodoEditRejection(todo: JsonObject, intent: JsonObject): {
   return null;
 }
 
+export function actorlessHardLeaseRecovery(registeredAgents: readonly string[]): {
+  action: "resolve_acquire_rejection";
+  execution_authority_granted: false;
+  reason_code: "owner_not_registered" | "actor_required";
+  reason: string;
+} {
+  if (registeredAgents.length === 0) {
+    return {
+      action: "resolve_acquire_rejection",
+      execution_authority_granted: false,
+      reason_code: "owner_not_registered",
+      reason:
+        "This hard_lease Goal has no registered agents, so no execution lease can be acquired. " +
+        "Register an agent with `loopx register-agent --goal-id <goal-id> --agent-id <agent-id> --execute` " +
+        "before claiming work, or review switching policy when quiescent (`loopx handoff-mode set --goal-id <goal-id> --mode soft_claim`).",
+    };
+  }
+  return {
+    action: "resolve_acquire_rejection",
+    execution_authority_granted: false,
+    reason_code: "actor_required",
+    reason:
+      "This hard_lease Todo operation requires --agent-id for a registered agent holding the claim " +
+      "and active execution lease. Pass --agent-id and claim or inspect this Todo before retrying.",
+  };
+}
+
 /** Diagnostic only: acquisition still rechecks the current head and its CAS.
  * Reuse admission rather than recommend a new lease solely from its expiry. */
 export function todoUpdateLeaseRecovery(head: JsonObject, input: CoordinationTodoUpdateInput, mode: string): TodoUpdateLeaseRecovery {
@@ -277,7 +304,12 @@ export function todoUpdateLeaseRecovery(head: JsonObject, input: CoordinationTod
       expected_role: input.expected_role, registered_agents: input.registered_agents,
       operation_id: "recovery-probe", manage_execution: true, dry_run: true, now: input.now},
       null, lease?.owner).status === "accepted";
-  if (todo.claimed_by !== input.actor_agent_id && !reclaimExpired && !isBoundUserActionMetadataUpdate(todo, input)) {
+  const claimedBy = typeof todo.claimed_by === "string" && todo.claimed_by.length > 0 ? todo.claimed_by : null;
+  if (mode === "hard_lease" && input.actor_agent_id === null &&
+      (claimedBy === null || input.registered_agents.length === 0)) {
+    return {...base, ...actorlessHardLeaseRecovery(input.registered_agents)};
+  }
+  if (claimedBy !== input.actor_agent_id && !reclaimExpired && !isBoundUserActionMetadataUpdate(todo, input)) {
     return {...base, action: "reconcile_lease_owner",
       reason: "A leased update requires the actor to own the Todo claim. Reconcile ownership before acquiring execution authority."};
   }
