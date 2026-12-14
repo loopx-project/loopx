@@ -1150,20 +1150,9 @@ def test_query_bounds_registry_loads_and_lifecycle_rpcs_across_many_entries(tmp_
     assert counts == {"load": 2, "scope": 2, "decide_rpc": 0}
 
 
-def test_query_preserves_unreadable_and_lifecycle_rejection_parity_in_batches(tmp_path, monkeypatch):
-    from loopx.capabilities.manager_context import tracking
-    from loopx.capabilities.manager_context.roundtrip import report
+def _revise_handoff(root, registry):
     from loopx.chat_store import ChatSessionStore
-    from loopx.control_plane.collaboration import goal_instance_scope as gis
     from loopx.control_plane.collaboration.request_control_source import execute_request_control
-
-    inst_a = "ginst_" + "a" * 32
-    inst_hist = "ginst_" + "b" * 32
-    inst_mismatch = "ginst_" + "c" * 32
-    inst_other = "ginst_" + "d" * 32
-    root = tmp_path / "runtime"
-    registry = tmp_path / "registry.json"
-    _write_source_registry(registry, [("goal-a", inst_a)], runtime_root=root)
 
     store = ChatSessionStore(root)
     session = store.create_session(
@@ -1204,6 +1193,96 @@ def test_query_preserves_unreadable_and_lifecycle_rejection_parity_in_batches(tm
         },
         execute=True,
     )["view"]
+    return store, session, turn, ctrl_receipt, revised
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_followup_waits_for_current_revision(tmp_path, monkeypatch, provider):
+    from types import SimpleNamespace
+    from loopx.chat.coordination import apply_context_handoff
+    from loopx.capabilities.manager_context import tracking
+    from loopx.capabilities.manager_context.execution import _NOT_DELIVERED
+    from loopx.control_plane.collaboration import request_control_source
+    from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
+    from loopx.control_plane.goals.acceptance import transition_goal_acceptance_lifecycle
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    _, root, _ = promoted_create_fixture(tmp_path, provider=provider, registered_agents=["worker"])
+    registry = tmp_path / "source.json"
+    _write_source_registry(registry, [("goal-a", "ginst_" + "a" * 32)], runtime_root=root)
+    original = "2026-01-01T00:00:00Z"
+    monkeypatch.setattr(tracking, "_now", lambda: original)
+    monkeypatch.setattr(request_control_source, "_now", lambda: "2026-01-01T09:00:00Z")
+    store, session, turn, receipt, _ = _revise_handoff(root, registry)
+    key = receipt["request_id"] + ".2.unacknowledged"
+    request = {"goal_id": "goal-a", "agent_id": "worker", "followup_key": key}
+
+    def inspect(at):
+        monkeypatch.setattr(tracking, "_now", lambda: at)
+        page = query(root, registry, goal_ids=["goal-a"], owner_scope=True,
+                     source_session_id=session["session_id"], channel_id="manager", source_store=store)
+        row, = tracking.followthrough_page(root, page, session_id=session["session_id"],
+                                           channel_id="manager", source_store=store)
+        assert row["delivery"]["at"] == original
+        snapshot = tracking.delegation_snapshot([row], {}, [])
+        assert snapshot["items"][0]["request_control"] == {
+            "control_state": "open", "revision_created_at": "2026-01-01T09:00:00Z",
+        }
+        return row["followthrough"]
+
+    def remind():
+        return deliver(root, registry, session=session, turn=turn, request=request, source_store=store)
+
+    def send_from_chat():
+        return apply_context_handoff(
+            SimpleNamespace(coordination_runtime_root=root, registry_path=registry, store=store),
+            {"kind": "owner_portfolio"}, session, turn,
+            {"message": "Observed progress.", "context_handoff": request}, {}, execution_allowed=lambda: True,
+        )
+
+    # A matching alias alone cannot authorize a reminder.
+    assert inspect("2026-01-01T13:00:00Z")["followup_key"] == key
+    with pytest.raises(ValueError, match="Core Todo authority unavailable") as refusal_error:
+        remind()
+    assert isinstance(refusal_error.value.__cause__, LocalCoordinationAuthorityUnavailable)
+    refusal = send_from_chat()
+    assert refusal["message"] == "Observed progress.\n\n" + _NOT_DELIVERED
+    assert "context_handoff_receipt" not in refusal and "context_execution" not in refusal
+    assert "canonical" not in refusal["message"] and "ginst_" not in refusal["message"]
+    assert not list((_root(root) / "followups").glob("*.json"))
+    transition_goal_acceptance_lifecycle(
+        runtime_root=root, goal_id="goal-a", operation_id="bind-followup",
+        transition={"kind": "bind_existing", "goal_ref": receipt["goal_ref"]},
+    )
+    assert inspect("2026-01-01T12:59:59Z")["bucket"] == "active_healthy"
+    with pytest.raises(ValueError, match="no longer needs"):
+        remind()
+    assert not list((_root(root) / "followups").glob("*.json"))
+    assert inspect("2026-01-01T13:00:00Z")["followup_key"] == key
+    delivered = send_from_chat()
+    assert delivered["context_execution"] == {"submitted": False}
+    assert delivered["context_handoff_receipt"]["followup_key"] == key
+    assert not delivered["context_handoff_receipt"]["replayed"]
+    assert remind()["replayed"]
+    assert len(list((_root(root) / "followups").glob("*.json"))) == 1
+
+
+def test_query_preserves_unreadable_and_lifecycle_rejection_parity_in_batches(tmp_path, monkeypatch):
+    from loopx.capabilities.manager_context import tracking
+    from loopx.capabilities.manager_context.roundtrip import report
+    from loopx.control_plane.collaboration import goal_instance_scope as gis
+
+    inst_a = "ginst_" + "a" * 32
+    inst_hist = "ginst_" + "b" * 32
+    inst_mismatch = "ginst_" + "c" * 32
+    inst_other = "ginst_" + "d" * 32
+    root = tmp_path / "runtime"
+    registry = tmp_path / "registry.json"
+    _write_source_registry(registry, [("goal-a", inst_a)], runtime_root=root)
+
+    _, _, _, ctrl_receipt, revised = _revise_handoff(root, registry)
+    ctrl_rid = ctrl_receipt["request_id"]
     acknowledge(
         root, "goal-a", "worker", ctrl_rid, "adopt", "Accepted",
         registry=registry, caller_goal_ref=ctrl_receipt["goal_ref"],

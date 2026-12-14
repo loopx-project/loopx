@@ -623,6 +623,15 @@ test("delegation follow-through respects current work, missing receipts, gated r
     signal_scope: {schema_version: "steward_signal_monitor_scope_v0", include_portfolio: false, include_inbox: false, delegation_filter: {}},
     delegation_snapshot: {items}, observed_at: "2026-12-05T06:00:00Z", previous_hash,
   });
+  const revised = {...current, decision: {}, request_revision: 2};
+  for (const revision_created_at of [undefined, "invalid", "2026-12-04T00:59:59Z", "2026-12-05T06:00:01Z"]) {
+    const gap = inspect([{...revised, request_control: {revision_created_at}}]);
+    assert.equal(gap.observation_incomplete, true);
+    assert.equal(gap.material_change, false);
+  }
+  const revisedAt = (revision_created_at: string) => inspect([{...revised, request_control: {revision_created_at}}]);
+  assert.equal(revisedAt("2026-12-05T02:00:01Z").material_change, false);
+  assert.equal(revisedAt("2026-12-05T02:00:00Z").material_change, true);
   const fresh = {...current, linked_activity: ["2026-12-05T05:00:00Z"]};
   const prior = inspect([current]);
   assert.equal(prior.material_change, true);
