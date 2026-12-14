@@ -136,51 +136,67 @@ def _broken_pipe_exit_code() -> int:
     return 128 + int(sigpipe) if sigpipe is not None else 1
 
 
-def _stdout_is_broken_pipe() -> bool:
-    """Confirm sys.stdout itself broke so internal pipe/socket errors still surface."""
-
-    stream = sys.stdout
-    if stream is None or getattr(stream, "closed", False):
-        return False
-    fd: int | None = None
-    try:
-        raw_fd = stream.fileno()
-        if isinstance(raw_fd, int) and raw_fd >= 0:
-            fd = raw_fd
-    except (AttributeError, OSError, ValueError):
-        fd = None
-    if fd is not None:
-        import select
-
-        poll_factory = getattr(select, "poll", None)
-        if poll_factory is not None:
-            try:
-                poller = poll_factory()
-                poller.register(fd, select.POLLOUT)
-                events = poller.poll(0)
-            except (OSError, ValueError):
-                return False
-            broken_mask = getattr(select, "POLLERR", 0) | getattr(select, "POLLHUP", 0)
-            return any(bool(mask & broken_mask) for _, mask in events)
-    try:
-        stream.flush()
-    except BrokenPipeError:
-        return True
-    except (AttributeError, OSError, ValueError):
-        return False
-    return False
+class _StdoutBrokenPipeError(BrokenPipeError):
+    """BrokenPipeError confirmed to originate from writing or flushing sys.stdout."""
 
 
-def _silence_broken_stdout(*, redirect_fd: bool) -> None:
+class _StdoutStreamProxy:
+    """Wrap sys.stdout (and its optional .buffer) so only stdout broken pipes are tagged."""
+
+    __slots__ = ("_stream", "_buffer_proxy")
+
+    def __init__(self, stream: object, *, wrap_buffer: bool = True) -> None:
+        self._stream = stream
+        raw_buffer = getattr(stream, "buffer", None) if wrap_buffer else None
+        self._buffer_proxy = (
+            _StdoutStreamProxy(raw_buffer, wrap_buffer=False)
+            if raw_buffer is not None
+            else None
+        )
+
+    @property
+    def buffer(self) -> object:
+        if self._buffer_proxy is not None:
+            return self._buffer_proxy
+        return getattr(self._stream, "buffer")
+
+    def write(self, data: object) -> object:
+        writer = getattr(self._stream, "write")
+        try:
+            return writer(data)
+        except BrokenPipeError as exc:
+            raise _StdoutBrokenPipeError(exc.errno, exc.strerror) from exc
+
+    def writelines(self, lines: object) -> object:
+        writer = getattr(self._stream, "writelines")
+        try:
+            return writer(lines)
+        except BrokenPipeError as exc:
+            raise _StdoutBrokenPipeError(exc.errno, exc.strerror) from exc
+
+    def flush(self) -> None:
+        flusher = getattr(self._stream, "flush")
+        try:
+            flusher()
+        except BrokenPipeError as exc:
+            raise _StdoutBrokenPipeError(exc.errno, exc.strerror) from exc
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._stream, name)
+
+
+def _silence_broken_stdout(stream: object, *, redirect_fd: bool) -> None:
     """Redirect stdout's OS descriptor to devnull so interpreter shutdown stays quiet."""
 
     if not redirect_fd:
         return
-    stream = sys.stdout
     if stream is None or getattr(stream, "closed", False):
         return
     try:
-        fd = stream.fileno()
+        fileno = getattr(stream, "fileno", None)
+        if not callable(fileno):
+            return
+        fd = fileno()
         if not isinstance(fd, int) or fd < 0:
             return
         devnull = os.open(os.devnull, os.O_WRONLY)
@@ -192,8 +208,7 @@ def _silence_broken_stdout(*, redirect_fd: bool) -> None:
         return
 
 
-def _flush_stdout() -> None:
-    stream = sys.stdout
+def _flush_stdout(stream: object) -> None:
     if stream is None or getattr(stream, "closed", False):
         return
     flush = getattr(stream, "flush", None)
@@ -233,27 +248,38 @@ def main(argv: list[str] | None = None) -> int:
     redirect_fd = argv is None
     if argv is None:
         pin_utf8_stdio()
+    original_stdout = sys.stdout
+    proxy: _StdoutStreamProxy | None = None
+    if (
+        original_stdout is not None
+        and not getattr(original_stdout, "closed", False)
+        and not isinstance(original_stdout, _StdoutStreamProxy)
+    ):
+        proxy = _StdoutStreamProxy(original_stdout)
+        setattr(sys, "stdout", proxy)
     try:
-        code = _dispatch_entrypoint(raw_argv, argv)
-    except SystemExit as exc:
         try:
-            _flush_stdout()
-        except BrokenPipeError:
-            _silence_broken_stdout(redirect_fd=redirect_fd)
-            if exc.code in (0, None):
-                return _broken_pipe_exit_code()
-        raise
-    except BrokenPipeError:
-        if not _stdout_is_broken_pipe():
+            code = _dispatch_entrypoint(raw_argv, argv)
+        except SystemExit as exc:
+            try:
+                _flush_stdout(sys.stdout)
+            except BrokenPipeError:
+                _silence_broken_stdout(original_stdout, redirect_fd=redirect_fd)
+                if exc.code in (0, None):
+                    return _broken_pipe_exit_code()
             raise
-        _silence_broken_stdout(redirect_fd=redirect_fd)
-        return _broken_pipe_exit_code()
-    try:
-        _flush_stdout()
-    except BrokenPipeError:
-        _silence_broken_stdout(redirect_fd=redirect_fd)
-        return _broken_pipe_exit_code() if code == 0 else code
-    return code
+        except _StdoutBrokenPipeError:
+            _silence_broken_stdout(original_stdout, redirect_fd=redirect_fd)
+            return _broken_pipe_exit_code()
+        try:
+            _flush_stdout(sys.stdout)
+        except BrokenPipeError:
+            _silence_broken_stdout(original_stdout, redirect_fd=redirect_fd)
+            return _broken_pipe_exit_code() if code == 0 else code
+        return code
+    finally:
+        if proxy is not None and sys.stdout is proxy:
+            setattr(sys, "stdout", original_stdout)
 
 
 if __name__ == "__main__":

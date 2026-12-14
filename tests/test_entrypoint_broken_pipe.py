@@ -5,7 +5,6 @@ import os
 import signal
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -165,6 +164,53 @@ def test_entrypoint_subprocess_does_not_swallow_internal_broken_pipe_when_stdout
     assert "internal socket broken" in proc.stderr
 
 
+@pytest.mark.parametrize("stdout_closed", [False, True], ids=["stdout_open", "stdout_also_closed"])
+def test_entrypoint_subprocess_does_not_swallow_separate_broken_pipe_even_when_stdout_closed(
+    stdout_closed: bool,
+) -> None:
+    """Fail closed: writing to a separate broken OS pipe must surface even if stdout is disconnected."""
+
+    code = (
+        "import os, loopx.cli_runtime as cli_runtime, loopx.entrypoint as ep\n"
+        "def fake_runtime_main(argv=None):\n"
+        "    r_fd, w_fd = os.pipe()\n"
+        "    os.close(r_fd)\n"
+        "    try:\n"
+        "        os.write(w_fd, b'internal payload')\n"
+        "    finally:\n"
+        "        os.close(w_fd)\n"
+        "    return 0\n"
+        "cli_runtime.main = fake_runtime_main\n"
+        "raise SystemExit(ep.main())\n"
+    )
+    if stdout_closed:
+        out_r, out_w = os.pipe()
+        os.close(out_r)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", code, "status"],
+                stdout=out_w,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=_subprocess_env(),
+                timeout=30,
+            )
+        finally:
+            os.close(out_w)
+    else:
+        proc = subprocess.run(
+            [sys.executable, "-c", code, "status"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_subprocess_env(),
+            timeout=30,
+        )
+
+    assert proc.returncode == 1
+    assert "BrokenPipeError" in proc.stderr
+
+
 def test_in_process_main_with_explicit_argv_never_redirects_os_fd(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -173,18 +219,21 @@ def test_in_process_main_with_explicit_argv_never_redirects_os_fd(
             raise BrokenPipeError(32, "Broken pipe")
 
     dup2_calls: list[tuple[int, int]] = []
-    monkeypatch.setattr(sys, "stdout", BrokenStream())
+    broken = BrokenStream()
+    monkeypatch.setattr(sys, "stdout", broken)
     monkeypatch.setattr(os, "dup2", lambda src, dst: dup2_calls.append((src, dst)))
 
     code = entrypoint.main(["--version"])
     assert code == EXPECTED_SIGPIPE_EXIT
     assert dup2_calls == []
+    assert sys.stdout is broken
 
 
-def test_in_process_internal_broken_pipe_propagates_with_healthy_stdout(
+def test_in_process_internal_broken_pipe_propagates_and_restores_stdout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stream)
     monkeypatch.setattr(
         entrypoint,
         "_dispatch_entrypoint",
@@ -195,56 +244,59 @@ def test_in_process_internal_broken_pipe_propagates_with_healthy_stdout(
 
     with pytest.raises(BrokenPipeError, match="internal transport closed"):
         entrypoint.main(["status"])
+    assert sys.stdout is stream
 
 
-def test_stdout_is_broken_pipe_classifies_streams_accurately(
+@pytest.mark.parametrize("method", ["write", "writelines", "flush", "buffer_write", "buffer_flush"])
+def test_stdout_stream_proxy_tags_confirmed_stdout_broken_pipes(
     monkeypatch: pytest.MonkeyPatch,
+    method: str,
 ) -> None:
-    # 1. Closed-reader OS pipe -> True (POSIX poll detects POLLERR/POLLHUP)
-    if hasattr(os, "pipe"):
-        read_fd, write_fd = os.pipe()
-        os.close(read_fd)
-        broken_writer = os.fdopen(write_fd, "w", encoding="utf-8")
-        try:
-            monkeypatch.setattr(sys, "stdout", broken_writer)
-            assert entrypoint._stdout_is_broken_pipe() is True
-        finally:
-            devnull = os.open(os.devnull, os.O_WRONLY)
-            try:
-                os.dup2(devnull, broken_writer.fileno())
-            finally:
-                os.close(devnull)
-            broken_writer.close()
+    class BrokenBuffer:
+        def write(self, data: bytes) -> int:
+            if method == "buffer_write":
+                raise BrokenPipeError(32, "stdout buffer broken")
+            return len(data)
 
-        # 2. Healthy open OS pipe -> False
-        read_fd2, write_fd2 = os.pipe()
-        healthy_writer = os.fdopen(write_fd2, "w", encoding="utf-8")
-        try:
-            monkeypatch.setattr(sys, "stdout", healthy_writer)
-            assert entrypoint._stdout_is_broken_pipe() is False
-        finally:
-            healthy_writer.close()
-            os.close(read_fd2)
-
-    # 3. Regular file -> False
-    with tempfile.TemporaryFile("w", encoding="utf-8") as regular_file:
-        monkeypatch.setattr(sys, "stdout", regular_file)
-        assert entrypoint._stdout_is_broken_pipe() is False
-
-    # 4. Closed stream -> False
-    closed = io.StringIO()
-    closed.close()
-    monkeypatch.setattr(sys, "stdout", closed)
-    assert entrypoint._stdout_is_broken_pipe() is False
-
-    # 5. Non-fileno healthy stream -> False
-    monkeypatch.setattr(sys, "stdout", io.StringIO())
-    assert entrypoint._stdout_is_broken_pipe() is False
-
-    # 6. Non-fileno broken stream -> True
-    class BrokenFlushStream(io.StringIO):
         def flush(self) -> None:
-            raise BrokenPipeError(32, "Broken pipe")
+            if method == "buffer_flush":
+                raise BrokenPipeError(32, "stdout buffer flush broken")
 
-    monkeypatch.setattr(sys, "stdout", BrokenFlushStream())
-    assert entrypoint._stdout_is_broken_pipe() is True
+    class BrokenTextStream(io.StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.buffer = BrokenBuffer()
+
+        def write(self, s: str) -> int:
+            if method == "write":
+                raise BrokenPipeError(32, "stdout write broken")
+            return super().write(s)
+
+        def writelines(self, lines: object) -> None:
+            if method == "writelines":
+                raise BrokenPipeError(32, "stdout writelines broken")
+
+        def flush(self) -> None:
+            if method == "flush":
+                raise BrokenPipeError(32, "stdout flush broken")
+            super().flush()
+
+    def dispatch(raw_argv: list[str], argv: list[str] | None) -> int:
+        if method == "write":
+            sys.stdout.write("hello")
+        elif method == "writelines":
+            sys.stdout.writelines(["hello\n"])
+        elif method == "flush":
+            sys.stdout.flush()
+        elif method == "buffer_write":
+            sys.stdout.buffer.write(b"hello")
+        elif method == "buffer_flush":
+            sys.stdout.buffer.flush()
+        return 0
+
+    stream = BrokenTextStream()
+    monkeypatch.setattr(sys, "stdout", stream)
+    monkeypatch.setattr(entrypoint, "_dispatch_entrypoint", dispatch)
+
+    assert entrypoint.main(["status"]) == EXPECTED_SIGPIPE_EXIT
+    assert sys.stdout is stream
