@@ -753,6 +753,20 @@ differed. Artifact Brier scores tied and settlement Brier was worse with
 Recall (0.00820 / 0.00745). These observations leave calibration and stable
 transfer open. Billing, human effort and operating costs remain incomplete.
 
+**Could the forecasts still hold when submitted?** All eight estimates fell
+short of total Host time. The archived notification and reservation release
+controls each predicted 45 seconds. By the call that recorded the prediction,
+49.955 and 51.120 seconds respectively had elapsed since native task start.
+The call tells us when the estimate was submitted, not when it was formed.
+
+For a retrospective comparison without arm labels, subtract native time to
+that call from Host time for each earlier notification, including the failed
+control. The mean difference of 45.438 seconds includes overhead outside the
+native session. Adding it to native elapsed time at each retry submission
+gave mean absolute errors of 6.52 / 4.82 seconds. Using the earlier pooled
+Host mean alone gave 9.07 / 13.14 seconds. Both estimates beat the submitted
+forecasts on these two cases per arm. Neither was selected prospectively.
+
 **What changes when both original Turns must settle?** Keep the failed
 control in the registered results above. In the three pairs where both Turns
 settled, Recall used 8 fewer requests, 4,559 fewer uncached input tokens,
