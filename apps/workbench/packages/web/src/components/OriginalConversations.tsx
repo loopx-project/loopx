@@ -1007,7 +1007,9 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
   const host = getLoopxHostId();
   // A verified write bridges only the current snapshot. The next read owns the full list.
   const [receipt, setReceipt] = useState<{ before: string[]; members: string[] } | null>(null);
-  const [rosterCheck, setRosterCheck] = useState<{ before: string[]; id: string; launchRequested: boolean } | null>(null);
+  const [rosterCheck, setRosterCheck] = useState<{
+    before: string[] | null; id: string; launchRequested: boolean; duplicate: boolean;
+  } | null>(null);
   const [registerOpen, setRegisterOpen] = useState(false);
   const [draftAgentId, setDraftAgentId] = useState('');
   const [registerExecutors, setRegisterExecutors] = useState<ManagedExecutorOption[]>([]);
@@ -1059,8 +1061,15 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
 
   const roster = agents;
   const mergedAgents = receipt?.before === roster ? receipt.members : roster;
-  const recovered = rosterCheck && roster.includes(rosterCheck.id) ? rosterCheck : null;
-  const awaitingRoster = rosterCheck?.before === roster && !!onAgentsChanged;
+  // A poll can land during the POST, including in the same render as its failure.
+  // Compare against the roster at refresh time, never the one captured at submit.
+  if (rosterCheck?.before === null) setRosterCheck({ ...rosterCheck, before: roster });
+  const check = rosterCheck && rosterCheck.id === normalizeAgentIdDraft(draftAgentId) ? rosterCheck : null;
+  const recovered = check && roster.includes(check.id) ? check : null;
+  const awaitingRoster = !!check && check.before === roster && !!onAgentsChanged;
+  const errorMessage = check
+    ? t(check.duplicate ? 'loopx.original.registerAgentDuplicate' : 'loopx.original.registerAgentUnknown')
+    : registerError;
 
   async function handleRegisterSubmit(mode: 'launch' | 'register') {
     if (!active || !canRegister || host !== getLoopxHostId() || registerCtrlRef.current) return;
@@ -1118,8 +1127,7 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
       const duplicate = cause instanceof RegisterGoalAgentError && cause.status === 409
         && cause.errorKind === 'agent_identity_already_registered';
       if (duplicate || !(cause instanceof RegisterGoalAgentError) || cause.status < 400 || cause.status === 408 || cause.status >= 500) {
-        setRosterCheck({ before: roster, id: normalized, launchRequested: mode === 'launch' });
-        setRegisterError(t(duplicate ? 'loopx.original.registerAgentDuplicate' : 'loopx.original.registerAgentUnknown'));
+        setRosterCheck({ before: null, id: normalized, launchRequested: mode === 'launch', duplicate });
         onAgentsChanged?.();
       } else if (cause.errorKind === 'agent_identity_invalid' || cause.errorKind === 'agent_identity_empty') {
         setRegisterError(t('loopx.original.registerAgentInvalid'));
@@ -1139,7 +1147,7 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
     if (recovered) setDraftAgentId('');
     setRegisterOpen(false);
     setRegisterError(null);
-    setRosterCheck(null);
+    if (recovered || rosterCheck?.before !== roster) setRosterCheck(null);
   }
 
   const registerPanel = !canRegister || !registerOpen ? null : recovered ? (
@@ -1176,7 +1184,6 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
           disabled={registerBusy !== null}
           onChange={event => {
             setDraftAgentId(event.target.value);
-            setRosterCheck(null);
             setRegisterError(null);
           }}
         />
@@ -1236,10 +1243,10 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
           {t('common.cancel')}
         </button>
       </div>
-      {registerError && <div className="original-register-actions">
-        <span role="alert" className="goal-failure">{registerError}</span>
-        {rosterCheck && onAgentsChanged && <button type="button" className="text-btn" data-register-agent-refresh="true"
-          onClick={() => onAgentsChanged()}>{t('loopx.original.registerAgentRefresh')}</button>}
+      {errorMessage && <div className="original-register-actions">
+        <span role="alert" className="goal-failure">{errorMessage}</span>
+        {check && onAgentsChanged && <button type="button" className="text-btn" data-register-agent-refresh="true"
+          onClick={() => { setRosterCheck({ ...check, before: null }); onAgentsChanged(); }}>{t('loopx.original.registerAgentRefresh')}</button>}
       </div>}
     </form>
   );

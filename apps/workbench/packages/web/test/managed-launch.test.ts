@@ -311,6 +311,38 @@ for (const [outcome, reply] of Object.entries(uncertain)) {
   });
 }
 
+test('a poll before a lost reply cannot unlock the draft before its own roster check', async ctx => {
+  const h = await submitRegistration(ctx, uncertain.disconnect);
+  await h.update({ agents: [] }); // A newer poll still predates the recovery request.
+  await h.finish();
+  const submit = () => h.ui.root.findByProps({ 'data-register-agent-submit': 'launch' });
+  assert.equal(submit().props.disabled, true);
+  await act(async () => h.find('input').props.onChange({ target: { value: 'different' } }));
+  assert.equal(submit().props.disabled, false, 'a different member is independent');
+  await act(async () => h.find('cancel').props.onClick());
+  await act(async () => h.find('open').props.onClick());
+  await act(async () => h.find('input').props.onChange({ target: { value: ' writer ' } }));
+  await h.submit();
+  assert.deepEqual(h.writes, [agentsPath]);
+  await h.update({ agents: ['editor'] });
+  assert.equal(submit().props.disabled, false, 'a new check confirmed the member is absent');
+  await act(async () => h.find('refresh').props.onClick());
+  await h.submit();
+  assert.deepEqual(h.writes, [agentsPath]);
+  await h.update({ agents: ['editor', 'writer'] });
+  assert.ok(h.find('view'));
+  assert.equal(h.refreshes(), 2);
+});
+
+test('a poll that already contains the member allows inspection without another write', async ctx => {
+  const h = await submitRegistration(ctx, uncertain.disconnect);
+  await h.update({ agents: ['editor', 'writer'] });
+  await h.finish();
+  await act(async () => h.find('view').props.onClick());
+  assert.equal(text(h.ui.root.findByProps({ 'aria-pressed': true })), 'writer');
+  assert.deepEqual(h.writes, [agentsPath]);
+});
+
 test('register only reconciles the actual member without offering a failed launch', async ctx => {
   const h = await submitRegistration(ctx, () => new Response(null, { status: 503 }), 'register only');
   await h.finish();
