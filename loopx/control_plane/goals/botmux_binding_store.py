@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from enum import Enum
@@ -18,6 +20,8 @@ BOTMUX_PROVIDER = "botmux"
 BOTMUX_DEFAULT_ENDPOINT = "http://127.0.0.1:7891"
 BOTMUX_DEFAULT_TOKEN_ENV = "BOTMUX_DASHBOARD_TOKEN"
 BOTMUX_HTTP_TIMEOUT_SECONDS = 4.0
+_MAX_BINDING_BYTES = 16 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
 
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PRIVATE_PACKET_KEYS = frozenset(
@@ -176,9 +180,54 @@ def _as_string_dict(value: object) -> Payload | None:
     return normalized
 
 
+def validate_botmux_binding_path(path: Path | str) -> Path:
+    """Expand and validate a botmux runtime binding file path without blocking."""
+    raw = os.fspath(path)
+    if not raw.strip() or "\x00" in raw:
+        raise ValueError("Botmux Goal Channel runtime binding path is invalid")
+    try:
+        binding_path = Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(
+            "Botmux Goal Channel runtime binding home directory could not be resolved"
+        ) from exc
+    try:
+        info = os.lstat(binding_path)
+    except FileNotFoundError:
+        return binding_path
+    except OSError as exc:
+        raise ValueError("Botmux Goal Channel runtime binding path is invalid") from exc
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            target_info = os.stat(binding_path)
+        except FileNotFoundError as exc:
+            raise ValueError(
+                "Botmux Goal Channel runtime binding symlink target is missing"
+            ) from exc
+        except OSError as exc:
+            raise ValueError(
+                "Botmux Goal Channel runtime binding path is invalid"
+            ) from exc
+        info = target_info
+    if stat.S_ISDIR(info.st_mode):
+        raise ValueError(
+            "Botmux Goal Channel runtime binding path must be a regular file, not a directory"
+        )
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(
+            "Botmux Goal Channel runtime binding path must be a regular file"
+        )
+    return binding_path
+
+
 def default_botmux_runtime_binding_path(registry_path: Path) -> Path:
     """Return the local-private binding path beside a project source registry."""
-    expanded = registry_path.expanduser().resolve()
+    try:
+        expanded = registry_path.expanduser().resolve()
+    except (RuntimeError, OSError) as exc:
+        raise ValueError(
+            "Botmux Goal Channel runtime binding requires a project source registry"
+        ) from exc
     if expanded.parent.name != ".loopx":
         raise ValueError(
             "Botmux Goal Channel runtime binding requires a project source registry"
@@ -188,13 +237,66 @@ def default_botmux_runtime_binding_path(registry_path: Path) -> Path:
 
 def read_botmux_runtime_binding(path: Path) -> Payload:
     """Read and validate the local-private botmux runtime binding file."""
-    binding_path = path.expanduser()
-    if not binding_path.exists():
+    binding_path = validate_botmux_binding_path(path)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(binding_path, flags)
+    except FileNotFoundError:
         return {
             "schema_version": BOTMUX_RUNTIME_BINDING_SCHEMA_VERSION,
             "bindings": {},
         }
-    raw_payload = cast(object, json.loads(binding_path.read_text(encoding="utf-8")))
+    except IsADirectoryError as exc:
+        raise ValueError(
+            "Botmux Goal Channel runtime binding path must be a regular file, not a directory"
+        ) from exc
+    except OSError as exc:
+        raise ValueError(
+            "Botmux Goal Channel runtime binding file could not be read"
+        ) from exc
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            raise ValueError(
+                "Botmux Goal Channel runtime binding path must be a regular file, not a directory"
+            )
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(
+                "Botmux Goal Channel runtime binding path must be a regular file"
+            )
+        if info.st_size > _MAX_BINDING_BYTES:
+            raise ValueError(
+                "Botmux Goal Channel runtime binding file exceeds maximum allowed size"
+            )
+        while True:
+            chunk = os.read(fd, _READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_BINDING_BYTES:
+                raise ValueError(
+                    "Botmux Goal Channel runtime binding file exceeds maximum allowed size"
+                )
+            chunks.append(chunk)
+    except OSError as exc:
+        raise ValueError(
+            "Botmux Goal Channel runtime binding file could not be read"
+        ) from exc
+    finally:
+        os.close(fd)
+    try:
+        text = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            "Botmux Goal Channel runtime binding file must be valid UTF-8"
+        ) from exc
+    raw_payload = cast(object, json.loads(text))
     payload = _as_string_dict(raw_payload)
     if (
         payload is None

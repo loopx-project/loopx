@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -36,6 +38,9 @@ from ..extensions.lark.goal_channel_operation import (
     OperationExecutorDriftError,
     confirmed_operation_executor,
 )
+
+_MAX_OPERATION_JSON_BYTES = 16 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +169,133 @@ def register_goal_channel_operation_commands(
             parser.add_argument("--outcome-json", required=True)
 
 
+def _validate_required_text(
+    value: object,
+    flag_name: str,
+    *,
+    allow_newlines: bool = False,
+) -> str:
+    text = "" if value is None else str(value)
+    if not text.strip() or "\x00" in text:
+        raise ValueError(f"{flag_name} must be non-empty")
+    for character in text:
+        code = ord(character)
+        if allow_newlines and character in "\r\n\t":
+            continue
+        if code < 32 or code == 127:
+            raise ValueError(f"{flag_name} contains invalid control characters")
+    return text
+
+
+def _expand_cli_file_path(value: object, flag_name: str) -> Path:
+    raw = "" if value is None else os.fspath(value) if isinstance(value, os.PathLike) else str(value)
+    if not raw.strip() or "\x00" in raw:
+        raise ValueError(f"{flag_name} must be a non-empty file path")
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag_name} home directory could not be resolved") from exc
+
+
+def _validate_optional_existing_regular_file(path: Path, flag_name: str) -> Path:
+    expanded = _expand_cli_file_path(path, flag_name)
+    try:
+        info = os.lstat(expanded)
+    except FileNotFoundError:
+        return expanded
+    except OSError as exc:
+        raise ValueError(f"{flag_name} path is invalid") from exc
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            info = os.stat(expanded)
+        except FileNotFoundError as exc:
+            raise ValueError(f"{flag_name} symlink target is missing") from exc
+        except OSError as exc:
+            raise ValueError(f"{flag_name} path is invalid") from exc
+    if stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"{flag_name} must be a regular file, not a directory")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{flag_name} must be a regular file")
+    return expanded
+
+
+def _read_bounded_regular_json_object(
+    path: Path,
+    *,
+    flag_name: str,
+    max_bytes: int | None = None,
+) -> dict[str, Any]:
+    limit = _MAX_OPERATION_JSON_BYTES if max_bytes is None else max_bytes
+    expanded = _expand_cli_file_path(path, flag_name)
+    try:
+        lstat_info = os.lstat(expanded)
+    except FileNotFoundError as exc:
+        raise ValueError(f"{flag_name} file does not exist") from exc
+    except OSError as exc:
+        raise ValueError(f"{flag_name} path is invalid") from exc
+    if stat.S_ISLNK(lstat_info.st_mode):
+        try:
+            target_info = os.stat(expanded)
+        except FileNotFoundError as exc:
+            raise ValueError(f"{flag_name} symlink target is missing") from exc
+        except OSError as exc:
+            raise ValueError(f"{flag_name} path is invalid") from exc
+        if stat.S_ISDIR(target_info.st_mode):
+            raise ValueError(f"{flag_name} must be a regular file, not a directory")
+        if not stat.S_ISREG(target_info.st_mode):
+            raise ValueError(f"{flag_name} must be a regular file")
+    elif stat.S_ISDIR(lstat_info.st_mode):
+        raise ValueError(f"{flag_name} must be a regular file, not a directory")
+    elif not stat.S_ISREG(lstat_info.st_mode):
+        raise ValueError(f"{flag_name} must be a regular file")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(expanded, flags)
+    except FileNotFoundError as exc:
+        raise ValueError(f"{flag_name} file does not exist") from exc
+    except IsADirectoryError as exc:
+        raise ValueError(f"{flag_name} must be a regular file, not a directory") from exc
+    except OSError as exc:
+        raise ValueError(f"{flag_name} file could not be read") from exc
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"{flag_name} must be a regular file, not a directory")
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{flag_name} must be a regular file")
+        if info.st_size > limit:
+            raise ValueError(f"{flag_name} exceeds maximum allowed size")
+        while True:
+            chunk = os.read(fd, _READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"{flag_name} exceeds maximum allowed size")
+            chunks.append(chunk)
+    except OSError as exc:
+        raise ValueError(f"{flag_name} file could not be read") from exc
+    finally:
+        os.close(fd)
+    try:
+        text = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{flag_name} must be valid UTF-8") from exc
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{flag_name} must be valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("operation request JSON must be an object")
+    return parsed
+
+
 def _parse_operation_request(args: argparse.Namespace) -> _OperationRequest | None:
     command = _GoalChannelOperationCommand.parse(
         getattr(args, "goal_channel_command", None)
@@ -172,38 +304,61 @@ def _parse_operation_request(args: argparse.Namespace) -> _OperationRequest | No
         return None
     target_path_arg = getattr(args, "target_path", None)
     target_path_override = (
-        Path(str(target_path_arg)).expanduser() if target_path_arg else None
+        _expand_cli_file_path(target_path_arg, "--target-path")
+        if target_path_arg is not None
+        else None
     )
+    goal_id = _validate_required_text(getattr(args, "goal_id", None), "--goal-id")
     if command in {
         _GoalChannelOperationCommand.INSPECT,
         _GoalChannelOperationCommand.CONSUME,
         _GoalChannelOperationCommand.REPORT,
     }:
-        outcome_path = getattr(args, "outcome_json", None)
+        outcome_raw = getattr(args, "outcome_json", None)
+        outcome_path = (
+            _expand_cli_file_path(outcome_raw, "--outcome-json")
+            if command is _GoalChannelOperationCommand.REPORT or outcome_raw is not None
+            else None
+        )
+        consumption_raw = getattr(args, "consumption_id", None)
+        consumption_id = (
+            _validate_required_text(consumption_raw, "--consumption-id")
+            if command is _GoalChannelOperationCommand.CONSUME or consumption_raw is not None
+            else None
+        )
         return _AgentOperation(
             command=command,
-            goal_id=str(args.goal_id),
-            agent_id=str(args.agent_id),
-            proposal_id=str(args.proposal_id),
-            host_surface=str(args.host_surface),
-            thread_id=str(args.thread_id),
+            goal_id=goal_id,
+            agent_id=_validate_required_text(getattr(args, "agent_id", None), "--agent-id"),
+            proposal_id=_validate_required_text(getattr(args, "proposal_id", None), "--proposal-id"),
+            host_surface=_validate_required_text(getattr(args, "host_surface", None), "--host-surface"),
+            thread_id=_validate_required_text(getattr(args, "thread_id", None), "--thread-id"),
             execute=bool(getattr(args, "execute", False)),
-            consumption_id=getattr(args, "consumption_id", None),
-            outcome_path=Path(str(outcome_path)).expanduser() if outcome_path else None,
+            consumption_id=consumption_id,
+            outcome_path=outcome_path,
+            target_path_override=target_path_override,
         )
     if command is _GoalChannelOperationCommand.PREPARE:
         return _PrepareOperation(
-            goal_id=str(args.goal_id),
-            agent_id=str(args.agent_id),
-            summary=str(args.summary),
-            idempotency_key=str(args.idempotency_key),
-            request_path=Path(str(args.request_json)).expanduser(),
+            goal_id=goal_id,
+            agent_id=_validate_required_text(getattr(args, "agent_id", None), "--agent-id"),
+            summary=_validate_required_text(
+                getattr(args, "summary", None),
+                "--summary",
+                allow_newlines=True,
+            ),
+            idempotency_key=_validate_required_text(
+                getattr(args, "idempotency_key", None), "--idempotency-key"
+            ),
+            request_path=_expand_cli_file_path(
+                getattr(args, "request_json", None), "--request-json"
+            ),
             execute=bool(getattr(args, "execute", False)),
             target_path_override=target_path_override,
         )
     return _DeliverOperation(
-        goal_id=str(args.goal_id),
-        proposal_id=str(args.proposal_id),
+        goal_id=goal_id,
+        proposal_id=_validate_required_text(getattr(args, "proposal_id", None), "--proposal-id"),
         execute=bool(getattr(args, "execute", False)),
         target_path_override=target_path_override,
     )
@@ -223,9 +378,11 @@ def _operation_target_path(
     return default_goal_channel_target_path(runtime_root)
 
 
-def _operation_error_packet(
+def _operation_error_packet_for_command(
     *,
-    request: _OperationRequest,
+    command: _GoalChannelOperationCommand,
+    goal_id: str | None,
+    execute: bool,
     blocker: str,
     summary: str,
     external_write_performed: bool = False,
@@ -234,9 +391,9 @@ def _operation_error_packet(
 ) -> dict[str, Any]:
     packet = operation_packet(
         ok=False,
-        goal_id=request.goal_id,
-        operation=request.command.value.replace("-", "_"),
-        execute=request.execute,
+        goal_id=goal_id,
+        operation=command.value.replace("-", "_"),
+        execute=execute,
         status="blocked",
         blocker=blocker,
         public_summary=summary,
@@ -246,6 +403,27 @@ def _operation_error_packet(
     if failure_stage:
         packet["failure_stage"] = failure_stage
     return packet
+
+
+def _operation_error_packet(
+    *,
+    request: _OperationRequest,
+    blocker: str,
+    summary: str,
+    external_write_performed: bool = False,
+    failure_stage: str | None = None,
+    details: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    return _operation_error_packet_for_command(
+        command=request.command,
+        goal_id=request.goal_id,
+        execute=request.execute,
+        blocker=blocker,
+        summary=summary,
+        external_write_performed=external_write_performed,
+        failure_stage=failure_stage,
+        details=details,
+    )
 
 
 def _safe_validation_reason(exc: BaseException) -> str:
@@ -277,7 +455,32 @@ def run_goal_channel_operation(
     *,
     context: GoalChannelOperationContext,
 ) -> dict[str, Any] | None:
-    request = _parse_operation_request(args)
+    command = _GoalChannelOperationCommand.parse(
+        getattr(args, "goal_channel_command", None)
+    )
+    if command is None:
+        return None
+    raw_goal_id = getattr(args, "goal_id", None)
+    fallback_goal_id = (
+        str(raw_goal_id)
+        if isinstance(raw_goal_id, str)
+        and raw_goal_id.strip()
+        and "\x00" not in raw_goal_id
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_goal_id)
+        else None
+    )
+    fallback_execute = bool(getattr(args, "execute", False))
+    try:
+        request = _parse_operation_request(args)
+    except ValueError as exc:
+        return _operation_error_packet_for_command(
+            command=command,
+            goal_id=fallback_goal_id,
+            execute=fallback_execute,
+            blocker="invalid_configuration",
+            summary="the Goal Channel configuration is invalid",
+            details={"validation_reason": _safe_validation_reason(exc)},
+        )
     if request is None:
         return None
     try:
@@ -308,10 +511,17 @@ def run_goal_channel_operation(
             # An unexpected success from a mismatched/older runtime still may
             # not bypass this adapter's missing authenticated transport.
             raise ActionConflictError("no authenticated host transport is connected")
-        target_path = _operation_target_path(request, context)
+        target_path = _validate_optional_existing_regular_file(
+            _operation_target_path(request, context),
+            "--target-path",
+        )
+        binding_path = _validate_optional_existing_regular_file(
+            context.binding_path,
+            "--binding-path",
+        )
         binding = (
             binding_for_goal(
-                read_goal_channel_binding(context.binding_path),
+                read_goal_channel_binding(binding_path),
                 request.goal_id,
             )
             or {}
@@ -346,7 +556,7 @@ def run_goal_channel_operation(
             proposal_id=request.proposal_id,
             action_store_root=context.source_runtime_root / "chat" / "actions",
             runtime_root=context.source_runtime_root,
-            binding_path=context.binding_path,
+            binding_path=binding_path,
             target_path=target_path,
             expected_goal_id=request.goal_id,
             execute=request.execute,
@@ -415,9 +625,10 @@ def _prepare_goal_channel_operation(
     executor_binding_resolver: Callable[[Mapping[str, Any], Path], Mapping[str, Any]]
     | None = None,
 ) -> dict[str, Any]:
-    request = json.loads(request_path.read_text(encoding="utf-8"))
-    if not isinstance(request, dict):
-        raise ValueError("operation request JSON must be an object")
+    request = _read_bounded_regular_json_object(
+        request_path,
+        flag_name="--request-json",
+    )
     parameters = {**request, "goal_id": goal_id, "agent_id": agent_id}
     if isinstance(parameters.get("executor"), Mapping):
         # Reject executor drift before a durable proposal or idempotency row exists.

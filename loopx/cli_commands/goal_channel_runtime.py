@@ -6,6 +6,9 @@ import argparse
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from ..control_plane.goals.botmux_binding_store import (
+    validate_botmux_binding_path,
+)
 from ..control_plane.goals.botmux_runtime import (
     BOTMUX_DEFAULT_ENDPOINT,
     BOTMUX_DEFAULT_TOKEN_ENV,
@@ -91,31 +94,54 @@ def _add_runtime_common_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _validate_runtime_text(
+    value: object,
+    *,
+    field_name: str,
+    allow_newlines: bool = False,
+) -> str:
+    text = str(value)
+    if not text.strip() or "\x00" in text:
+        raise ValueError(f"{field_name} must be non-empty")
+    for character in text:
+        code = ord(character)
+        if allow_newlines and character in "\r\n\t":
+            continue
+        if code < 32 or code == 127:
+            raise ValueError(f"{field_name} contains invalid control characters")
+    return text
+
+
 def run_goal_channel_runtime(
     args: argparse.Namespace,
     *,
     registry: Mapping[str, object],
     registry_path: Path,
 ) -> dict[str, object]:
-    goal_id = str(args.goal_id)
+    goal_id = str(getattr(args, "goal_id", "") or "")
     execute = bool(getattr(args, "execute", False))
-    runtime_binding_path = (
-        Path(str(args.runtime_binding_path)).expanduser()
-        if getattr(args, "runtime_binding_path", None)
-        else default_botmux_runtime_binding_path(registry_path)
-    )
-    runtime_command = str(args.goal_channel_runtime_command)
+    runtime_command = str(getattr(args, "goal_channel_runtime_command", "") or "")
     try:
+        goal_id = _validate_runtime_text(goal_id, field_name="--goal-id")
+        raw_binding_path = getattr(args, "runtime_binding_path", None)
+        if raw_binding_path is not None:
+            runtime_binding_path = validate_botmux_binding_path(str(raw_binding_path))
+        else:
+            runtime_binding_path = validate_botmux_binding_path(
+                default_botmux_runtime_binding_path(registry_path)
+            )
         if runtime_command == "setup":
             payload = setup_botmux_runtime(
                 registry=registry,
                 registry_path=registry_path,
                 goal_id=goal_id,
                 binding_path=runtime_binding_path,
-                endpoint=args.endpoint,
-                bot_id=args.bot_id,
-                chat_id=args.chat_id,
-                token_env=args.token_env,
+                endpoint=_validate_runtime_text(args.endpoint, field_name="--endpoint"),
+                bot_id=_validate_runtime_text(args.bot_id, field_name="--bot-id"),
+                chat_id=_validate_runtime_text(args.chat_id, field_name="--chat-id"),
+                token_env=_validate_runtime_text(
+                    args.token_env, field_name="--token-env"
+                ),
                 execute=execute,
             )
         elif runtime_command == "doctor":
@@ -124,13 +150,27 @@ def run_goal_channel_runtime(
                 binding_path=runtime_binding_path,
             )
         elif runtime_command == "trigger":
+            instruction = (
+                _validate_runtime_text(
+                    args.instruction,
+                    field_name="--instruction",
+                    allow_newlines=True,
+                )
+                if args.instruction is not None
+                else None
+            )
+            turn_key = (
+                _validate_runtime_text(args.turn_key, field_name="--turn-key")
+                if args.turn_key is not None
+                else None
+            )
             payload = trigger_botmux_runtime(
                 registry=registry,
                 registry_path=registry_path,
                 goal_id=goal_id,
                 binding_path=runtime_binding_path,
-                instruction=args.instruction,
-                turn_key=args.turn_key,
+                instruction=instruction,
+                turn_key=turn_key,
                 execute=execute,
             )
         elif runtime_command == "status":
@@ -147,7 +187,7 @@ def run_goal_channel_runtime(
             )
         else:
             raise ValueError(f"unknown goal-channel runtime command: {runtime_command}")
-    except ValueError:
+    except (ValueError, OSError):
         payload = {
             "schema_version": "loopx_goal_channel_runtime_operation_v0",
             "ok": False,
