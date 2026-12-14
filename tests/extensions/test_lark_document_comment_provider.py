@@ -494,7 +494,7 @@ def test_lark_provider_rejects_non_ascii_comment_timestamp(
         provider.page_reader(_connector(), None, 100)
 
 
-@pytest.mark.parametrize("scenario", ["direct", "late_duplicate", "resume_duplicate", "changed_id"])
+@pytest.mark.parametrize("scenario", ["direct", "late_duplicate", "resume_duplicate", "changed_id", "legacy_duplicate", "legacy_direct"])
 def test_lark_document_comment_callsite_runs_read_effect_reply_readback_ack(
     tmp_path: Path, scenario: str,
 ) -> None:
@@ -536,7 +536,7 @@ def test_lark_document_comment_callsite_runs_read_effect_reply_readback_ack(
             assert payload["content"]["elements"][0]["text_run"]["text"] == (
                 created_reply_text
             )
-            if scenario != "direct":
+            if scenario not in {"direct", "legacy_direct"}:
                 marker.update(json.loads(payload["extra"]))
                 raise ConnectionResetError
             return _completed(
@@ -553,7 +553,9 @@ def test_lark_document_comment_callsite_runs_read_effect_reply_readback_ack(
             call_order.append("provider_readback")
             page = _reply_page(created_reply_text, extra=marker)
             reads = call_order.count("provider_readback")
-            if scenario == "resume_duplicate" and reads == 2:
+            if (scenario in {"resume_duplicate", "legacy_duplicate"} and reads == 2) or (
+                scenario == "legacy_direct" and reads == 1
+            ):
                 return _completed({"ok": False}, returncode=1)
             if reads >= 2 and marker:
                 items = page["data"]["items"]
@@ -615,7 +617,28 @@ def test_lark_document_comment_callsite_runs_read_effect_reply_readback_ack(
         reply_text=created_reply_text,
         execute=True,
     )
-    if scenario != "direct":
+    if scenario.startswith("legacy_"):
+        with pytest.raises(LarkDocumentCommentProviderError):
+            reply_and_settle_document_comment_event(**params, response_writer=provider.response_writer)
+        data = json.loads(reply_store.read_text())
+        entry = next(iter(data["entries"].values()))
+        assert entry["status"] == "pending_readback"
+        assert entry.pop("recovered") == (scenario == "legacy_duplicate")
+        reply_store.write_text(json.dumps(data))
+        client = LarkCliDocumentCommentProvider(target=_target(), reply_store=reply_store, runner=runner)
+        duplicate = scenario == "legacy_duplicate"
+        if duplicate:
+            with pytest.raises(LarkDocumentCommentProviderError):
+                reply_and_settle_document_comment_event(**params, response_writer=client.response_writer)
+        else:
+            result = reply_and_settle_document_comment_event(**params, response_writer=client.response_writer)
+            assert result["status"] == "acknowledged"
+        assert inspect_external_connector_inbox(
+            project=tmp_path, binding=registration["connector"],
+        )["pending_count"] == int(duplicate)
+        assert call_order.count("provider_reply") == 1
+        return
+    if scenario not in {"direct", "legacy_direct"}:
         for _ in range(2):
             client = LarkCliDocumentCommentProvider(target=_target(), reply_store=reply_store, runner=runner)
             with pytest.raises(LarkDocumentCommentProviderError):

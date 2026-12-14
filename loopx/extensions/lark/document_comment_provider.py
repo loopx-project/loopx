@@ -1014,6 +1014,7 @@ class LarkCliDocumentCommentProvider:
         comment_id: str,
         idempotency_key: str,
         expected_text: str,
+        legacy_reply_id: str | None = None,
     ) -> str | None:
         recovered = None
         for items in self._reply_pages(
@@ -1022,7 +1023,13 @@ class LarkCliDocumentCommentProvider:
             comment_id=comment_id,
         ):
             for item in items:
-                if _reply_idempotency_key(item) != idempotency_key:
+                key = _reply_idempotency_key(item)
+                # Old direct-create receipts can lack a visible operation key.
+                # Keep scanning for a conflicting keyed reply even in that case.
+                if legacy_reply_id and item.get("reply_id") == legacy_reply_id:
+                    if key and key != idempotency_key:
+                        raise LarkDocumentCommentProviderError("comment_reply_recovery_pending")
+                elif key != idempotency_key:
                     continue
                 if _reply_text(item) != expected_text:
                     raise LarkDocumentCommentProviderError(
@@ -1139,7 +1146,7 @@ class LarkCliDocumentCommentProvider:
                         "json",
                     ],
                 )
-            recovered = entries[idempotency_key].get("recovered") is True
+            recovered = existing.get("recovered") if isinstance(existing, Mapping) else False
             if not reply_id:
                 recovered = True
                 reply_id = self._recover_reply_id(
@@ -1155,7 +1162,7 @@ class LarkCliDocumentCommentProvider:
             entries[idempotency_key] = {
                 **dict(entries[idempotency_key]),
                 "reply_id": reply_id,
-                **({"recovered": True} if recovered else {}),
+                **({"recovered": recovered} if isinstance(recovered, bool) else {}),
                 "status": "pending_readback",
             }
             self._write_reply_store(
@@ -1172,9 +1179,10 @@ class LarkCliDocumentCommentProvider:
                 comment_id=comment_id,
                 expected_text=normalized_text,
             )
-            if recovered:
+            if recovered is not False:
                 verified = self._recover_reply_id(
                     **readback, idempotency_key=idempotency_key,
+                    legacy_reply_id=reply_id if recovered is not True else None,
                 ) == reply_id
             else:
                 verified = self._reply_readback(**readback, reply_id=reply_id)
