@@ -63,16 +63,39 @@ def _resolve_project_dir(raw_project: object) -> Path:
         raise ValueError(
             f"--project could not expand home directory: {exc}"
         ) from exc
-    for ancestor in candidate.parents:
-        if ancestor.is_symlink() and not ancestor.exists():
-            raise ValueError("--project parent must not be a broken symbolic link")
-        if ancestor.exists() and not ancestor.is_dir():
-            raise ValueError("--project parent must be a directory, not a regular file")
-    if candidate.is_symlink() and not candidate.exists():
-        raise ValueError("--project must not be a broken symbolic link")
-    if candidate.exists() and not candidate.is_dir():
-        raise ValueError("--project must be a directory path, not a regular file")
-    return candidate.resolve()
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    current = Path(candidate.anchor)
+    missing_stack: list[str] = []
+    for part in candidate.parts[1:]:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if missing_stack:
+                missing_stack.pop()
+            else:
+                current = current.parent
+            continue
+        if missing_stack:
+            missing_stack.append(part)
+            continue
+        next_path = current / part
+        if next_path.is_symlink():
+            if not next_path.exists():
+                raise ValueError("--project must not be a broken symbolic link")
+            target = next_path.resolve()
+            if not target.is_dir():
+                raise ValueError("--project must be a directory path, not a regular file")
+            current = target
+        elif next_path.exists():
+            if not next_path.is_dir():
+                raise ValueError("--project must be a directory path, not a regular file")
+            current = next_path
+        else:
+            missing_stack.append(part)
+    for part in missing_stack:
+        current = current / part
+    return current.resolve()
 
 
 def _parse_contradiction_resolutions(values: list[str] | None) -> list[dict[str, Any]]:

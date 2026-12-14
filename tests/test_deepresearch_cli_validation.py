@@ -340,3 +340,64 @@ def test_deepresearch_rejects_broken_and_file_parent_ancestors_allows_valid_syml
     assert "broken symbolic link" not in str(payload_ok.get("error") or "")
     assert "regular file" not in str(payload_ok.get("error") or "")
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("project_rel", ["missing/../broken", "missing/../broken/child"])
+def test_deepresearch_start_rejects_broken_link_reached_after_missing_dotdot(
+    tmp_path: Path,
+    project_rel: str,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    absent = outside / "absent"
+    broken = outside / "broken"
+    broken.symlink_to(absent)
+    assert not (outside / "missing").exists()
+    assert not absent.exists()
+
+    proc = _run_cli(
+        "--format",
+        "json",
+        "deepresearch",
+        "start",
+        "--project",
+        project_rel,
+        "--question",
+        "Should broken links via missing/.. be rejected?",
+        cwd=outside,
+    )
+
+    assert proc.returncode == 1
+    assert "Traceback" not in proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False
+    assert payload["action"] == "start"
+    assert "broken symbolic link" in payload["error"]
+    assert not absent.exists()
+    assert not (outside / "missing").exists()
+
+
+def test_deepresearch_start_allows_new_project_below_valid_symlink(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real_root = tmp_path / "real-root"
+    real_root.mkdir()
+    valid_link = outside / "valid-link"
+    valid_link.symlink_to(real_root)
+
+    proc = _run_cli(
+        "--format",
+        "json",
+        "deepresearch",
+        "start",
+        "--project",
+        "valid-link/new-study",
+        "--question",
+        "Can a new project start below a valid symlink?",
+        cwd=outside,
+    )
+
+    assert proc.returncode == 0
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert (real_root / "new-study" / ".loopx" / "deepresearch" / "research.json").is_file()
