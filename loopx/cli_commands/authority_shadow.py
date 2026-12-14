@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import math
 from collections.abc import Callable
 from pathlib import Path
 
-from ..paths import effective_runtime_root
+from ..control_plane.projects.registry_codec import load_registry
 from ..file_lock import LockAcquireTimeoutError
+from ..paths import effective_runtime_root, validate_goal_id_path_segment
+from ..registry import find_registry_goal
 
 
 AUTHORITY_SHADOW_CLI_SCHEMA = "loopx_authority_shadow_cli_v0"
@@ -153,20 +156,29 @@ def handle_authority_shadow_command(
         from ..control_plane.coordination.local_authority_shadow_history import OutboxError
 
         try:
+            if runtime_root_arg is not None and not str(runtime_root_arg).strip():
+                raise ValueError("--runtime-root must be a non-empty path")
+            goal_id = validate_goal_id_path_segment(str(args.goal_id))
             # The same resolver every writer hook uses, so drain and status address
             # the lineage those hooks wrote.
             runtime_root = effective_runtime_root(registry_path, runtime_root_arg)
             if action == "drain":
+                if args.max_entries < 1:
+                    raise ValueError("--max-entries must be at least 1")
+                if not math.isfinite(args.budget_seconds) or args.budget_seconds <= 0:
+                    raise ValueError("--budget-seconds must be a finite number greater than 0")
+                if not math.isfinite(args.lock_timeout_seconds) or args.lock_timeout_seconds < 0:
+                    raise ValueError("--lock-timeout-seconds must be a finite number >= 0")
+                if find_registry_goal(load_registry(registry_path), goal_id) is None:
+                    raise ValueError(f"goal '{goal_id}' is not registered")
                 from ..control_plane.coordination.local_authority_shadow_adapter import (
                     drain_local_authority_shadow_outbox,
                 )
 
-                if args.max_entries < 1:
-                    raise ValueError("--max-entries must be at least 1")
                 result = drain_local_authority_shadow_outbox(
                     registry_path=registry_path,
                     runtime_root=runtime_root,
-                    goal_id=args.goal_id,
+                    goal_id=goal_id,
                     max_entries=args.max_entries,
                     budget_seconds=args.budget_seconds,
                     lock_timeout_seconds=args.lock_timeout_seconds,
@@ -182,7 +194,7 @@ def handle_authority_shadow_command(
                     **local_authority_shadow_status(
                         registry_path=registry_path,
                         runtime_root=runtime_root,
-                        goal_id=args.goal_id,
+                        goal_id=goal_id,
                     ),
                 }
         except OutboxError as exc:
