@@ -333,10 +333,11 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   });
 
   let opened = false;
+  let accessOpened = false;
   let ui!: ReactTestRenderer;
   await act(async () => { ui = create(React.createElement(ManagedConversation, {
     threadId: 'old', handoff: { ...handoff, priorPreparationTurnIds: ['earlier'], subscriptionSlot: 'private-slot' },
-    active: true, readOnly: true, token: 'test', onOpened: () => { openedCount++; }, onSource: () => { opened = true; },
+    active: true, readOnly: true, token: 'test', onOpenAccess: () => { accessOpened = true; }, onOpened: () => { openedCount++; }, onSource: () => { opened = true; },
   })); });
   t.after(async () => { await act(async () => ui.unmount()); });
   const text = () => JSON.stringify(ui.toJSON());
@@ -347,6 +348,8 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   assert.deepEqual(foreground, [reads[0].slice(4), base + '/received']);
   assert.ok(text().includes(tr('loopx.handoff.turnLimit', 8)));
   assert.ok(text().includes(tr('loopx.handoff.linkReadOnly')));
+  ui.root.findAllByType('button').find(b => b.children.includes(tr('loopx.handoff.replyAccess')))!.props.onClick();
+  assert.equal(accessOpened, true);
   assert.doesNotMatch(text(), /internal-route|private-slot|Initial preparation|Receiver instructions|HANDOFF_READ|data-managed-(continue|advance)/);
   assert.equal(ui.root.findAllByType('textarea').length, 0);
   const sourceButton = ui.root.findByProps({ role: 'group', 'aria-label': tr('loopx.handoff.managed') });
@@ -361,15 +364,50 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   assert.match(text(), /Latest chapter delivered/);
 
   const binding = { ...source, goalAgentId: 'source', managedAgentId: 'editor', workspace: 'book', permission: 'workspace_auto' as const };
-  const launch = (sessionId?: string) => React.createElement(LaunchedConversation, {
-    binding: { ...binding, managedLaunch: { sessionId } }, active: true, readOnly: true, token: 'test',
+  // Operators can reply to a confirmed session without owner controls or a directory.
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const ownerKey = JSON.stringify(['loopx.original.send', 'book', 'edition', 'editor', 'received']);
+  const readsOfAttempts: string[] = [];
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem(key: string) {
+      readsOfAttempts.push(key);
+      return key === ownerKey ? JSON.stringify({ message: 'private draft', id: 'owner' }) : null;
+    },
+  } });
+  t.after(() => {
+    if (previousStorage) Object.defineProperty(globalThis, 'sessionStorage', previousStorage);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
+  });
+  const operator = (readOnly = false, operatorLinkId = 'reader') => React.createElement(ManagedConversation, {
+    threadId: 'old', handoff: { ...handoff, subscriptionSlot: 'private-slot' },
+    active: true, operatorLinkId, readOnly, token: 'test',
+  });
+  await act(async () => { ui.update(operator()); });
+  assert.equal(ui.root.findAllByType('textarea').length, 1);
+  assert.ok(!text().includes(tr('loopx.handoff.linkReadOnly')));
+  assert.doesNotMatch(text(), /internal-route|private-slot|data-managed-(controls|continue|advance)|original-task/);
+  assert.equal(ui.root.findByType('textarea').props.value, '');
+  await act(async () => { ui.update(operator(false, 'second')); });
+  assert.equal(readsOfAttempts.length, 2);
+  assert.equal(new Set(readsOfAttempts).size, 2);
+  assert.equal(readsOfAttempts.includes(ownerKey), false);
+  await act(async () => { ui.update(operator(true)); });
+  assert.equal(ui.root.findAllByType('textarea').length, 0);
+
+  const launch = (sessionId?: string, operator = false) => React.createElement(LaunchedConversation, {
+    binding: { ...binding, managedLaunch: { sessionId } }, active: true, readOnly: !operator, operatorLinkId: operator ? 'reader' : undefined, token: 'test',
   });
   await act(async () => { ui.update(launch('received')); });
   assert.match(text(), /Latest chapter delivered/);
   assert.equal(ui.root.findAllByType('textarea').length, 0);
+  await act(async () => { ui.update(launch('received', true)); });
+  assert.equal(ui.root.findAllByType('textarea').length, 1);
+  assert.doesNotMatch(text(), /internal-route|data-managed-controls|original-task/);
   const allowed = ['?goal_id=book&managed_agent_id=editor&session_id=received', '/received', '/received/native-turn?agent_id=editor'].map(p => 'GET ' + base + p);
   assert.deepEqual(new Set(reads), new Set(allowed));
   reads.length = 0;
+  await act(async () => { ui.update(launch(undefined, true)); });
+  assert.equal(ui.toJSON(), null);
   await act(async () => { ui.update(launch()); });
   assert.equal(ui.toJSON(), null);
   assert.deepEqual(reads, []);
