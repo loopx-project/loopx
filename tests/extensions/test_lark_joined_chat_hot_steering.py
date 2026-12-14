@@ -1,0 +1,493 @@
+"""Tests for Phase 2 dynamic joined-chat hot steering (`joined:*`) and Owner approval cards."""
+
+from __future__ import annotations
+
+import io
+import json
+import stat
+import subprocess
+import sys
+from contextlib import redirect_stdout
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from loopx.cli_runtime import main as loopx_main
+from loopx.extensions.lark.event_collector_runtime import run_lark_event_collector
+from loopx.extensions.lark.joined_chat_speak_policy import (
+    DECISION_APPROVE_ONCE,
+    DECISION_GRANT_REPLY_ON_MENTION,
+    JOINED_CHAT_WILDCARD_ROUTE,
+    TRIGGER_PROACTIVE_AMBIENT,
+    decide_speak_grant,
+    inspect_joined_chat_speak_status,
+    is_joined_chat_route_key,
+    is_route_authorized_by_session,
+    joined_chat_policy_store_path,
+    joined_chat_route_key,
+    list_authorized_joined_chat_routes,
+    request_speak_grant,
+)
+from loopx.extensions.lark.routed_inbox import (
+    project_routed_lark_event_inbox_urgency,
+    resolve_routed_lark_inbox_route,
+)
+
+
+def _init_project(tmp_path: Path) -> Path:
+    project = tmp_path / "proj"
+    project.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    (project / ".gitignore").write_text(".loopx/\n", encoding="utf-8")
+    return project
+
+
+def _write_collector(
+    project: Path,
+    *,
+    owner_open_ids: list[str] | None = None,
+    read_only_alert_chat_ids: list[str] | None = None,
+) -> Path:
+    cfg_dir = project / ".loopx" / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "primary-inbox.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_inbox_config_v0",
+                "enabled": True,
+                "inbox_dir": ".loopx/inbox/primary",
+                "capture_scope": "configured_chat_all",
+                "material_review": {"enabled": True, "drain_limit": 12},
+                "reply": {
+                    "enabled": True,
+                    "bot_app_id": "cli_testbot002",
+                    "bot_open_id": "ou_bot0000000002",
+                    "bot_display_name": "SyntheticBot",
+                    "sender_profile": "synthetic-bot",
+                    "sender_identity": "bot",
+                    "chat_id": "oc_primaryhot0001",
+                    "placement_policy": "source_thread",
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    collector_cfg = cfg_dir / "collector.json"
+    collector_cfg.write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_collector_config_v1",
+                "enabled": True,
+                "identity": "bot",
+                "profile": "synthetic-bot",
+                "service_name": "loopx-synthetic-hot-ingress",
+                "supervisor": "systemd",
+                "routes": [
+                    {
+                        "route_key": "primary-route",
+                        "chat_id": "oc_primaryhot0001",
+                        "event_inbox_config": ".loopx/config/primary-inbox.json",
+                    }
+                ],
+                "joined_chats_policy": {
+                    "enabled": True,
+                    "mode": "observe_all_joined",
+                    "inbox_root": ".loopx/inbox/joined-chats",
+                    "owner_open_ids": owner_open_ids or ["ou_owner_hot0001"],
+                    "read_only_alert_chat_ids": read_only_alert_chat_ids or ["oc_alerthot00001"],
+                    "allow_proactive_speak_requests": True,
+                    "reply_template": {
+                        "bot_app_id": "cli_testbot002",
+                        "bot_open_id": "ou_bot0000000002",
+                        "bot_display_name": "SyntheticBot",
+                        "sender_profile": "synthetic-bot",
+                    },
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return collector_cfg
+
+
+def _run_collector_events(tmp_path: Path, project: Path, cfg: Path, events: list[dict[str, Any]]) -> dict[str, Any]:
+    fake_cli = tmp_path / "fake-lark-cli-hot"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "if 'event' in args and 'consume' in args:\n"
+        f"    for row in {events!r}:\n"
+        "        print(json.dumps(row, ensure_ascii=False), flush=True)\n"
+        "elif 'auth' in args:\n"
+        "    print(json.dumps({'app_id': 'cli_testbot002'}))\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+    return run_lark_event_collector(
+        project=project,
+        config_path=cfg,
+        lark_cli_executable=str(fake_cli),
+    )
+
+
+def _run_cli_json(argv: list[str]) -> tuple[int, dict[str, Any]]:
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        code = loopx_main(argv)
+    return code, json.loads(buf.getvalue())
+
+
+def test_joined_wildcard_route_matching_and_routed_inbox_hot_wakeup(tmp_path: Path) -> None:
+    """`joined:*` wakes routed urgency and resolves inbox strictly after Speak-Grant approval."""
+    project = _init_project(tmp_path)
+    cfg = _write_collector(project)
+    stranger_chat = "oc_strangerhot01"
+    alert_chat = "oc_alerthot00001"
+    ambient_chat = "oc_ambienthot001"
+    stranger_route = joined_chat_route_key(stranger_chat)
+    alert_route = joined_chat_route_key(alert_chat)
+    ambient_route = joined_chat_route_key(ambient_chat)
+
+    assert is_joined_chat_route_key(stranger_route) is True
+    assert is_joined_chat_route_key("joined-invalid") is False
+    assert is_route_authorized_by_session(stranger_route, ("primary-route", JOINED_CHAT_WILDCARD_ROUTE)) is True
+    assert is_route_authorized_by_session("unknown-route", ("primary-route", JOINED_CHAT_WILDCARD_ROUTE)) is False
+
+    events = [
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_hot_stranger_1",
+            "message_id": "om_hot_stranger1",
+            "create_time": "1734160000000",
+            "chat_id": stranger_chat,
+            "sender_type": "user",
+            "sender_id": "ou_peer_hot00001",
+            "content": json.dumps({"text": "@SyntheticBot please check status"}),
+            "mentions": [{"id": {"open_id": "ou_bot0000000002"}, "name": "SyntheticBot"}],
+        },
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_hot_alert_1",
+            "message_id": "om_hot_alert0001",
+            "create_time": "1734160001000",
+            "chat_id": alert_chat,
+            "sender_type": "user",
+            "sender_id": "ou_owner_hot0001",
+            "content": json.dumps({"text": "@SyntheticBot alert ping"}),
+            "mentions": [{"id": {"open_id": "ou_bot0000000002"}, "name": "SyntheticBot"}],
+        },
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_hot_ambient_1",
+            "message_id": "om_hot_ambient01",
+            "create_time": "1734160002000",
+            "chat_id": ambient_chat,
+            "sender_type": "user",
+            "sender_id": "ou_peer_hot00002",
+            "content": json.dumps({"text": "Discussing a regression in staging without mention"}),
+            "mentions": [],
+        },
+    ]
+    res = _run_collector_events(tmp_path, project, cfg, events)
+    assert res["captured_count"] == 3
+
+    # Before approval: zero authorized dynamic routes, reply_due=False, route lookup fails closed.
+    assert list_authorized_joined_chat_routes(project=project, config_path=cfg) == []
+    urg_before = project_routed_lark_event_inbox_urgency(
+        project=project,
+        config_path=cfg,
+        allowed_reply_routes=["primary-route", JOINED_CHAT_WILDCARD_ROUTE],
+    )
+    assert urg_before["reply_due"] is False
+    with pytest.raises(ValueError, match="configured route_key"):
+        resolve_routed_lark_inbox_route(project=project, config_path=cfg, route_key=stranger_route)
+    with pytest.raises(ValueError, match="configured route_key"):
+        resolve_routed_lark_inbox_route(project=project, config_path=cfg, route_key=alert_route)
+
+    # Owner approves weak-trigger ambient message via approve_once -> immediately wakes routed urgency!
+    store_path = joined_chat_policy_store_path(project, ".loopx/inbox/joined-chats")
+    weak_req = request_speak_grant(
+        store_path,
+        chat_id=ambient_chat,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id="om_hot_ambient01",
+        proposed_intent="Share staging root cause",
+        execute=True,
+    )
+    decide_speak_grant(
+        store_path,
+        request_id=weak_req["request"]["request_id"],
+        decision=DECISION_APPROVE_ONCE,
+        actor_id="ou_owner_hot0001",
+        execute=True,
+    )
+    urg_ambient = project_routed_lark_event_inbox_urgency(
+        project=project,
+        config_path=cfg,
+        allowed_reply_routes=[JOINED_CHAT_WILDCARD_ROUTE],
+    )
+    assert urg_ambient["reply_due"] is True
+    resolved_ambient = resolve_routed_lark_inbox_route(
+        project=project, config_path=cfg, route_key=ambient_route
+    )
+    assert resolved_ambient.endswith(f"{ambient_route}/inbox.json")
+
+    # Owner grants reply_on_mention on stranger chat -> immediately discoverable and resolvable!
+    pending_id = inspect_joined_chat_speak_status(store_path)["pending_requests"][0]["request_id"]
+    decide_speak_grant(
+        store_path,
+        request_id=pending_id,
+        decision=DECISION_GRANT_REPLY_ON_MENTION,
+        actor_id="ou_owner_hot0001",
+        execute=True,
+    )
+    dyn_keys = [r["route_key"] for r in list_authorized_joined_chat_routes(project=project, config_path=cfg)]
+    assert stranger_route in dyn_keys and ambient_route in dyn_keys and alert_route not in dyn_keys
+    resolved_stranger = resolve_routed_lark_inbox_route(
+        project=project, config_path=cfg, route_key=stranger_route
+    )
+    assert resolved_stranger.endswith(f"{stranger_route}/inbox.json")
+
+
+def test_speak_cards_cli_renders_owner_approval_cards_and_deduplicates_notifications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`speak-cards --only-unnotified --execute` renders public-safe cards once without spamming."""
+    from loopx.cli_commands import lark_inbox as lark_inbox_cli
+
+    monkeypatch.setattr(
+        lark_inbox_cli, "_resolve_lark_activation", lambda *_a, **_kw: {"enabled": True}
+    )
+    project = _init_project(tmp_path)
+    cfg = _write_collector(project)
+    store_path = joined_chat_policy_store_path(project, ".loopx/inbox/joined-chats")
+    req = request_speak_grant(
+        store_path,
+        chat_id="oc_cardchat00001",
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id="om_card_msg00001",
+        proposed_intent="Offer verified fix summary",
+        execute=True,
+    )
+    req_id = req["request"]["request_id"]
+
+    # Dry-run preview renders the card without marking notified_at.
+    rc_prev, prev = _run_cli_json(
+        [
+            "--format", "json", "lark-inbox", "speak-cards",
+            "--project", str(project), "--config", str(cfg), "--only-unnotified",
+        ]
+    )
+    assert rc_prev == 0 and prev["ok"] is True and prev["executed"] is False
+    assert prev["card_count"] == 1
+    card_item = prev["cards"][0]
+    assert card_item["request_id"] == req_id
+    assert card_item["card"]["schema"] == "2.0"
+    assert "oc_cardchat00001" not in json.dumps(card_item)
+    assert "approve_once --execute" in json.dumps(card_item)
+
+    # Execute marks notified_at so subsequent --only-unnotified returns 0 cards.
+    rc_exec, executed = _run_cli_json(
+        [
+            "--format", "json", "lark-inbox", "speak-cards",
+            "--project", str(project), "--config", str(cfg), "--only-unnotified", "--execute",
+        ]
+    )
+    assert rc_exec == 0 and executed["executed"] is True and executed["card_count"] == 1
+    rc_again, again = _run_cli_json(
+        [
+            "--format", "json", "lark-inbox", "speak-cards",
+            "--project", str(project), "--config", str(cfg), "--only-unnotified",
+        ]
+    )
+    assert rc_again == 0 and again["card_count"] == 0
+
+    # Without --only-unnotified, pending card remains visible until decided.
+    rc_all, all_cards = _run_cli_json(
+        [
+            "--format", "json", "lark-inbox", "speak-cards",
+            "--project", str(project), "--config", str(cfg),
+        ]
+    )
+    assert rc_all == 0 and all_cards["card_count"] == 1
+
+
+def test_configure_continuation_accepts_joined_wildcard_and_rejects_arbitrary_wildcards() -> None:
+    """`configure_continuation` accepts `joined:*` while still rejecting arbitrary wildcard tokens."""
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+
+    class _DummyLock:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *args):
+            return False
+
+    class _DummyStore:
+        def __init__(self) -> None:
+            self.session = {
+                "session_id": "s" * 32,
+                "goal_id": "g1",
+                "managed_agent_id": "worker-1",
+                "continue_goal": True,
+                "continuation_reply_routes": ["primary-route"],
+            }
+
+        def load_session(self, sid: str):
+            return dict(self.session)
+
+        def update_session(self, sid: str, **kwargs):
+            self.session.update(kwargs)
+
+    class _DummyController:
+        def _session_adapter_lock(self, sid: str):
+            return _DummyLock()
+
+    turn_svc = object.__new__(ManagedSessionTurn)
+    turn_svc.store = _DummyStore()
+    turn_svc.controller = _DummyController()
+    turn_svc._request = lambda *a, **kw: {}
+    turn_svc.admit = lambda *a, **kw: None
+
+    ok = turn_svc.configure_continuation(
+        "s" * 32,
+        agent_id="worker-1",
+        continue_goal=True,
+        reply_routes=["primary-route", JOINED_CHAT_WILDCARD_ROUTE],
+    )
+    assert ok["ok"] is True
+    assert ok["reply_routes"] == ["primary-route", JOINED_CHAT_WILDCARD_ROUTE]
+    assert turn_svc.store.session["continuation_reply_routes"] == [
+        "primary-route",
+        JOINED_CHAT_WILDCARD_ROUTE,
+    ]
+
+    with pytest.raises(ValueError, match="reply_routes"):
+        turn_svc.configure_continuation(
+            "s" * 32,
+            agent_id="worker-1",
+            continue_goal=True,
+            reply_routes=["*"],
+        )
+
+
+def test_managed_inbox_steering_expands_joined_wildcard_and_delivers_authorized_idle_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`deliver_idle_mention(..., 'joined:*')` ignores observe_only and dispatches authorized dynamic chats."""
+    from loopx.extensions.lark import managed_inbox_steering as steering
+
+    project = _init_project(tmp_path)
+    cfg = _write_collector(project)
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(json.dumps({"goals": []}), encoding="utf-8")
+
+    stranger_chat = "oc_steermiss0001"
+    owner_chat = "oc_steerhit00001"
+    owner_route = joined_chat_route_key(owner_chat)
+
+    events = [
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_sm_1",
+            "message_id": "om_steer_miss001",
+            "create_time": "1734161000000",
+            "chat_id": stranger_chat,
+            "sender_type": "user",
+            "sender_id": "ou_peer_steer001",
+            "content": json.dumps({"text": "@SyntheticBot unapproved ping"}),
+            "mentions": [{"id": {"open_id": "ou_bot0000000002"}, "name": "SyntheticBot"}],
+        },
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_sm_2",
+            "message_id": "om_steer_hit0001",
+            "create_time": "1734161001000",
+            "chat_id": owner_chat,
+            "sender_type": "user",
+            "sender_id": "ou_owner_hot0001",
+            "content": json.dumps({"text": "@SyntheticBot approved owner fast-track"}),
+            "mentions": [{"id": {"open_id": "ou_bot0000000002"}, "name": "SyntheticBot"}],
+        },
+    ]
+    _run_collector_events(tmp_path, project, cfg, events)
+
+    sid = "d" * 32
+    actor = {
+        "session_id": sid,
+        "goal_id": "g-hot",
+        "agent_id": "worker-hot",
+        "workspace_path": str(project),
+    }
+    session_row = {
+        "session_id": sid,
+        "goal_id": "g-hot",
+        "managed_agent_id": "worker-hot",
+        "continue_goal": True,
+        "continuation_reply_routes": ["primary-route", JOINED_CHAT_WILDCARD_ROUTE],
+        "active_turn_id": None,
+    }
+    submitted: list[dict[str, Any]] = []
+
+    class _StubStore:
+        def __init__(self) -> None:
+            self.root = runtime_root / "chat"
+
+        def load_session(self, session_id: str) -> dict[str, Any]:
+            return dict(session_row)
+
+        def queued_turns(self, session_id: str) -> list[Any]:
+            return []
+
+        def turn_for_client(self, session_id: str, client_turn_id: str) -> Any:
+            return None
+
+        def steering_receipt(self, session_id: str, ingress_id: str) -> Any:
+            return None
+
+    class _StubController:
+        def __init__(self) -> None:
+            self.store = _StubStore()
+            self.coordination_runtime_root = runtime_root
+
+        def enqueue_turn(self, *, session_id: str, message: str, **kwargs: Any) -> tuple[dict[str, Any], bool]:
+            row = {"turn_id": "turn-joined-1", "session_id": session_id, "prompt": message, **kwargs}
+            submitted.append(row)
+            return row, True
+
+    class _StubService:
+        def __init__(self) -> None:
+            self.controller = _StubController()
+            self.store = self.controller.store
+
+        def _request(self, session_id: str, agent_id: str, op: str) -> dict[str, Any]:
+            return {"session_id": session_id, "agent_id": agent_id, "op": op}
+
+        def admit(self, req: Any, **kwargs: Any) -> None:
+            return None
+
+    monkeypatch.setattr(steering, "native_goal_source", lambda _c, _g: (registry_path, runtime_root))
+    monkeypatch.setattr(
+        steering,
+        "resolve_goal_project_route",
+        lambda **_kw: ({"id": "g-hot", "lark_inbox_config": str(cfg)}, project, str(cfg)),
+    )
+    monkeypatch.setattr(steering, "goal_inbox_config", lambda _g, agent_id=None: str(cfg))
+    monkeypatch.setattr(steering, "_resolve_lark_activation", lambda *_a, **_kw: {"enabled": True})
+    monkeypatch.setattr(steering, "emit_received_feedback", lambda **_kw: {"ok": True})
+    monkeypatch.setattr(steering, "emit_processing_feedback", lambda **_kw: {"ok": True})
+
+    svc = _StubService()
+    # Concrete unauthorized joined route must fail closed even when session has joined:*
+    assert steering._enrolled(svc, actor, owner_route)["session_id"] == sid
+    delivered = steering.deliver_idle_mention(svc, actor, JOINED_CHAT_WILDCARD_ROUTE)
+    assert delivered is not None and delivered["turn_id"] == "turn-joined-1"
+    assert len(submitted) == 1
+    assert "om_steer_hit0001" in submitted[0]["prompt"]
+    assert "om_steer_miss001" not in submitted[0]["prompt"]

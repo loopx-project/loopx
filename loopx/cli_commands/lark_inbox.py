@@ -44,6 +44,7 @@ _LAZY_HOST_EXPORTS = {
     "cli_request_joined_chat_speak_grant": "loopx.extensions.lark.joined_chat_speak_policy",
     "cli_decide_joined_chat_speak_grant": "loopx.extensions.lark.joined_chat_speak_policy",
     "cli_register_agent_created_joined_chat": "loopx.extensions.lark.joined_chat_speak_policy",
+    "cli_render_speak_grant_cards": "loopx.extensions.lark.joined_chat_speak_policy",
     "catch_up_lark_group_history": "loopx.extensions.lark.group_history",
     "complete_lark_event_inbox_reactions": "loopx.extensions.lark.inbox_reactions",
     "mark_lark_event_inbox_processing": "loopx.extensions.lark.inbox_reactions",
@@ -431,6 +432,15 @@ def register_lark_inbox_commands(
     speak_reg.add_argument("--agent-id", required=True)
     speak_reg.add_argument("--reason")
     speak_reg.add_argument("--execute", action="store_true")
+    speak_cards = sub.add_parser(
+        "speak-cards",
+        help="Render Lark Interactive Approval Cards for pending Speak-Grant requests.",
+    )
+    add_subcommand_format(speak_cards)
+    speak_cards.add_argument("--project", default=".")
+    speak_cards.add_argument("--config", required=True)
+    speak_cards.add_argument("--only-unnotified", action="store_true")
+    speak_cards.add_argument("--execute", action="store_true")
     card_templates = sub.add_parser(
         "card-templates",
         help="List, describe, or render built-in preset Lark interactive card templates.",
@@ -1191,6 +1201,13 @@ def handle_lark_inbox_command(
                 chat_id=args.chat_id,
                 agent_id=args.agent_id,
                 reason=args.reason,
+                execute=args.execute,
+            )
+        elif args.lark_inbox_command == "speak-cards":
+            payload = _host_export("cli_render_speak_grant_cards")(
+                project=args.project,
+                config_path=args.config,
+                only_unnotified=args.only_unnotified,
                 execute=args.execute,
             )
         else:

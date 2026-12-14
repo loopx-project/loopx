@@ -28,13 +28,18 @@ import re
 from typing import Any
 
 from ...file_lock import exclusive_file_lock
-from .event_inbox import lark_event_mentions_bot, load_lark_event_inbox_config
+from .event_inbox import (
+    inspect_lark_event_inbox,
+    lark_event_mentions_bot,
+    load_lark_event_inbox_config,
+)
 from .identity_shapes import LARK_CHAT_ID_PATTERN, LARK_OPEN_ID_PATTERN
 from .private_json import write_private_json_atomic
 
 JOINED_CHAT_SPEAK_POLICY_SCHEMA_VERSION = "lark_joined_chat_speak_policy_v0"
 JOINED_CHAT_MODE_EXPLICIT = "explicit_routes_only"
 JOINED_CHAT_MODE_OBSERVE_ALL = "observe_all_joined"
+JOINED_CHAT_WILDCARD_ROUTE = "joined:*"
 SUPPORTED_JOINED_CHAT_MODES = frozenset(
     {JOINED_CHAT_MODE_EXPLICIT, JOINED_CHAT_MODE_OBSERVE_ALL}
 )
@@ -74,6 +79,7 @@ SUPPORTED_SPEAK_DECISIONS = frozenset(
 )
 
 _MESSAGE_ID_RE = re.compile(r"^om_[A-Za-z0-9_-]{4,128}$")
+_JOINED_ROUTE_KEY_RE = re.compile(r"^joined-[0-9a-f]{12}$")
 _MAX_RETAINED_REQUESTS = 200
 _MAX_ONE_SHOT_GRANTS_PER_CHAT = 64
 
@@ -105,6 +111,21 @@ def joined_chat_route_key(chat_id: str) -> str:
     cleaned = _validate_chat_id(chat_id)
     digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
     return f"joined-{digest}"
+
+
+def is_joined_chat_route_key(route_key: str | None) -> bool:
+    return bool(_JOINED_ROUTE_KEY_RE.fullmatch(str(route_key or "").strip()))
+
+
+def is_route_authorized_by_session(
+    route: str, authorized_routes: Sequence[str] | set[str] | frozenset[str]
+) -> bool:
+    cleaned = str(route or "").strip()
+    if not cleaned:
+        return False
+    if cleaned in authorized_routes:
+        return True
+    return JOINED_CHAT_WILDCARD_ROUTE in authorized_routes and is_joined_chat_route_key(cleaned)
 
 
 def joined_chat_policy_store_path(project: str | Path, inbox_root: str | Path) -> Path:
@@ -785,6 +806,183 @@ def is_dynamic_joined_inbox_outbound_allowed(
         message_id=source_message_id or None,
         is_mention=is_mention,
     )
+
+
+def list_authorized_joined_chat_routes(
+    *, project: str | Path, config_path: str | Path
+) -> list[dict[str, Any]]:
+    """Discover dynamically materialized joined chats with active speak authorization."""
+    from .event_collector import load_lark_event_collector_config
+
+    config = load_lark_event_collector_config(project=project, config_path=config_path)
+    joined = config.get("joined_chats_policy") or {}
+    if joined.get("enabled") is not True or joined.get("mode") != JOINED_CHAT_MODE_OBSERVE_ALL:
+        return []
+    root = Path(config["project"]).expanduser().resolve()
+    inbox_root_ref = str(joined["inbox_root"]).strip().rstrip("/")
+    store_path = joined_chat_policy_store_path(root, inbox_root_ref)
+    if not store_path.is_file():
+        return []
+    state = _load_store(store_path)
+    excluded = {str(x) for x in (joined.get("exclude_chat_ids") or ())}
+    alert_locked = {str(x) for x in (joined.get("read_only_alert_chat_ids") or ())}
+    authorized_routes: list[dict[str, Any]] = []
+    for cid, row in sorted(state["chats"].items()):
+        if cid in excluded or cid in alert_locked:
+            continue
+        policy = str(row.get("speak_policy") or SPEAK_POLICY_OBSERVE_ONLY)
+        approved_ids = [
+            str(m) for m in (row.get("approved_message_ids") or []) if isinstance(m, str) and m
+        ]
+        if policy == SPEAK_POLICY_READ_ONLY_ALERT:
+            continue
+        if policy not in {SPEAK_POLICY_REPLY_ON_MENTION, SPEAK_POLICY_FULL_PARTICIPANT} and not approved_ids:
+            continue
+        route_key = str(row.get("route_key") or joined_chat_route_key(cid))
+        if not is_joined_chat_route_key(route_key):
+            continue
+        config_rel = f"{inbox_root_ref}/{route_key}/inbox.json"
+        inbox_cfg_path = (root / config_rel).resolve()
+        if not inbox_cfg_path.is_relative_to(root) or not inbox_cfg_path.is_file():
+            continue
+        authorized_routes.append(
+            {
+                "route_key": route_key,
+                "chat_id": cid,
+                "event_inbox_config_ref": config_rel,
+                "event_inbox_config_path": inbox_cfg_path,
+                "speak_policy": policy,
+                "approved_message_ids": approved_ids,
+            }
+        )
+    return authorized_routes
+
+
+def has_authorized_pending_joined_message(
+    *, project: str | Path, inbox_config_path: str | Path
+) -> bool:
+    """Return True iff a dynamic joined inbox has an authorized pending mention or one-shot replay."""
+    inbox_cfg = load_lark_event_inbox_config(project=project, config_path=inbox_config_path)
+    if not inbox_cfg.get("enabled"):
+        return False
+    reply_cfg = inbox_cfg.get("reply") or {}
+    if reply_cfg.get("enabled") is not True:
+        return False
+    chat_id = str(reply_cfg.get("chat_id") or "").strip()
+    inbox_path = inbox_cfg.get("inbox_path")
+    if not isinstance(inbox_path, Path) or inbox_path.name != joined_chat_route_key(chat_id):
+        return False
+    policy_store = inbox_path.parent / "joined-chat-speak-policy.json"
+    if not policy_store.is_file():
+        return False
+    state = _load_store(policy_store)
+    row = state["chats"].get(chat_id)
+    if not isinstance(row, Mapping):
+        return False
+    approved_ids = set(str(m) for m in (row.get("approved_message_ids") or []) if isinstance(m, str))
+    items = inspect_lark_event_inbox(project=project, config_path=inbox_config_path, limit=0).get("items") or []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        mid = str(item.get("message_id") or "").strip()
+        if not mid:
+            continue
+        is_addressed = bool(item.get("addressed_to_bot") is True or item.get("reply_to_bot") is True)
+        if not is_addressed and mid not in approved_ids:
+            continue
+        if is_dynamic_joined_inbox_outbound_allowed(
+            inbox_cfg, source_event=item, source_message_id=mid
+        ):
+            return True
+    return False
+
+
+def build_speak_grant_approval_card(
+    request: Mapping[str, Any], *, collector_config_ref: str = ""
+) -> dict[str, Any]:
+    """Build a public-safe Lark Interactive Card payload for one pending Speak-Grant request."""
+    summary = render_speak_grant_approval_summary(request)
+    req_id = str(summary.get("request_id") or "")
+    route_key = str(summary.get("route_key") or "")
+    trigger_label = str(summary.get("trigger_label") or "")
+    intent = str(summary.get("proposed_intent") or "")
+    msg_id = str(summary.get("message_id") or "")
+    cfg_hint = collector_config_ref or "<collector-config>"
+    cmd_prefix = f"loopx lark-inbox speak-decide --config {cfg_hint} --request-id {req_id} --decision"
+    lines = [
+        f"**申请编号**：`{req_id}`（第 {summary['generation']} 代）",
+        f"**路由标识**：`{route_key}`",
+        f"**触发类型**：{trigger_label}",
+    ]
+    if msg_id:
+        lines.append(f"**关联消息**：`{msg_id}`")
+    if intent:
+        lines.append(f"**拟发言意图**：{intent}")
+    lines.extend(
+        [
+            "",
+            "**可选审批决策**：",
+            f"- 仅批这一次：`{cmd_prefix} approve_once --execute`",
+            f"- 授权 @Bot 回复：`{cmd_prefix} grant_reply_on_mention --execute`",
+            f"- 授权深度参与：`{cmd_prefix} grant_full_participant --execute`",
+            f"- 永久静音告警群：`{cmd_prefix} set_read_only_alert --execute`",
+            f"- 拒绝：`{cmd_prefix} deny --execute`",
+        ]
+    )
+    return {
+        "schema_version": "lark_speak_grant_approval_card_v0",
+        "request_id": req_id,
+        "route_key": route_key,
+        "card": {
+            "schema": "2.0",
+            "header": {
+                "title": {"tag": "plain_text", "content": f"发言权申请审批 · {trigger_label}"},
+                "template": "blue" if summary.get("trigger_kind") == TRIGGER_MENTION_IN_OBSERVE_ONLY else "turquoise",
+            },
+            "body": {
+                "elements": [
+                    {"tag": "markdown", "content": "\n".join(lines)},
+                ]
+            },
+        },
+        "summary": summary,
+    }
+
+
+def cli_render_speak_grant_cards(
+    *,
+    project: str | Path,
+    config_path: str | Path,
+    only_unnotified: bool = False,
+    execute: bool = False,
+) -> dict[str, Any]:
+    """Render Owner approval cards for pending Speak-Grant requests and optionally mark notified."""
+    _, store_path = _load_joined_policy_store_for_collector(project=project, config_path=config_path)
+    cfg_ref = str(config_path)
+    with exclusive_file_lock(_policy_lock_path(store_path), operation="lark_joined_chat_policy"):
+        state = _load_store(store_path)
+        cards: list[dict[str, Any]] = []
+        now = _utc_now()
+        mutated = False
+        for req in state["requests"]:
+            if req.get("status") != "pending":
+                continue
+            if only_unnotified and req.get("notified_at"):
+                continue
+            cards.append(build_speak_grant_approval_card(req, collector_config_ref=cfg_ref))
+            if execute and not req.get("notified_at"):
+                req["notified_at"] = now
+                mutated = True
+        if mutated:
+            _save_store(store_path, state)
+        return {
+            "ok": True,
+            "schema_version": "lark_speak_grant_approval_cards_v0",
+            "executed": bool(execute),
+            "only_unnotified": bool(only_unnotified),
+            "card_count": len(cards),
+            "cards": cards,
+        }
 
 
 def inspect_joined_chat_speak_status(store_path: Path) -> dict[str, Any]:

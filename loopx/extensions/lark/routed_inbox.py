@@ -25,6 +25,13 @@ from .event_inbox import (
     settle_lark_event_inbox_material_review,
 )
 from .inbox_reply import read_verified_reply_receipt
+from .joined_chat_speak_policy import (
+    JOINED_CHAT_WILDCARD_ROUTE,
+    has_authorized_pending_joined_message,
+    is_joined_chat_route_key,
+    is_route_authorized_by_session,
+    list_authorized_joined_chat_routes,
+)
 
 
 class LarkInboxConfigUnavailableError(ValueError):
@@ -414,6 +421,19 @@ def _routed_urgency(
         and (allowed_reply_set is None or route_key in allowed_reply_set)
         for route_key, projection in route_projections
     )
+    if not reply_due and allowed_reply_set is not None and (
+        JOINED_CHAT_WILDCARD_ROUTE in allowed_reply_set
+        or any(is_joined_chat_route_key(r) for r in allowed_reply_set)
+    ):
+        for dyn in list_authorized_joined_chat_routes(project=root, config_path=config_path):
+            dyn_key = str(dyn["route_key"])
+            if not is_route_authorized_by_session(dyn_key, allowed_reply_set):
+                continue
+            if has_authorized_pending_joined_message(
+                project=root, inbox_config_path=dyn["event_inbox_config_ref"]
+            ):
+                reply_due = True
+                break
     material_review_due = (
         False
         if defer_material_review_preemption
@@ -578,6 +598,12 @@ def resolve_routed_lark_inbox_route(
         for route in routes
         if str(route["route_key"]) == requested
     ]
+    if not matches and is_joined_chat_route_key(requested):
+        matches = [
+            str(dyn["event_inbox_config_ref"])
+            for dyn in list_authorized_joined_chat_routes(project=project, config_path=config_path)
+            if str(dyn["route_key"]) == requested
+        ]
     if not requested or len(matches) != 1:
         raise ValueError(
             "routed Lark inbox requires exactly one configured route_key"
