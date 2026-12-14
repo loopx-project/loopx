@@ -117,10 +117,10 @@ class ManagedHistory:
 
 
 def managed_history(
-    store: Any, session: str, revisions: Mapping[str, str], *, active: str | None = None,
+    store: Any, session: str, revisions: Mapping[str, str] | None, *, active: str | None = None,
 ) -> ManagedHistory:
     index = ManagedHistory()
-    if not revisions or not hasattr(type(store), "_turn_discovery_rows"):
+    if revisions == {} or not hasattr(type(store), "_turn_discovery_rows"):
         return index
     for item in sorted(_references(store, session), key=lambda ref: (ref["start"], ref["id"])):
         if item["id"] == active:
@@ -129,7 +129,7 @@ def managed_history(
             index.explicit.setdefault(item["explicit"], []).append((item["start"], item["id"]))
         elif "todo" not in item:
             index.reviews.append(item)
-        elif item["todo"] in revisions:
+        elif revisions is None or item["todo"] in revisions:
             pair = (item["todo"], item["revision"])
             if item["choice"]:
                 index.last_choice[pair] = item["id"]

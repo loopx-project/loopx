@@ -454,9 +454,9 @@ def should_wake_managed_continuation(turn: Mapping[str, Any]) -> bool:
     if (not result or result.get("status") != "committed" or result.get("replayed")
             or result.get("result_kind") not in ("validated_progress", "replan_required")):
         return False
-    client_id = str(turn.get("client_turn_id") or "")
-    last_step = f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1}"
-    return not (automatic_advancement(turn) and client_id.endswith(last_step))
+    # The final slot also needs an immediate review check. The operation
+    # name alone cannot establish automatic submission or extend the budget.
+    return turn.get("_automatic_continuation") is True or not automatic_advancement(turn)
 
 
 def _bound_continuation_decision(
@@ -769,16 +769,18 @@ def _alternative_workspace_repair(
 def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str], *,
                        session: Mapping[str, Any] | None = None, enrolling: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Use the same admitted directory in the idle preview, binding and execution."""
+    from .managed_route import segment_review_scope
     from .steward_managed_mode import managed_session_host_for_session
 
     controller, sid = service.controller, actor["session_id"]
     turn_host = managed_session_host_for_session(session or {})
     for attempt in range(2):
         path = actor.get("workspace_path")
-        guard = _should_run_guard(
-            controller, goal_id=actor["goal_id"], agent_id=actor["agent_id"], allowed_reply_routes=routes,
-            workspace=Path(path) if path else None, turn_host=turn_host,
-        )
+        with segment_review_scope(controller, service.store, actor, session=session or {}):
+            guard = _should_run_guard(
+                controller, goal_id=actor["goal_id"], agent_id=actor["agent_id"], allowed_reply_routes=routes,
+                workspace=Path(path) if path else None, turn_host=turn_host,
+            )
         action = guard.get("effective_action")
         eligibility = (guard.get("automation_cadence_readback") or {}).get("eligibility") or {}
         if eligibility.get("eligible_now") is False:

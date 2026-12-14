@@ -28,6 +28,9 @@ Covers these Turn Driver & Executor invariants:
   its reservation from task writeback. Quota keeps waiting Todos open and
   automatic selection admits independent work or a revised Todo without a debit.
 
+- VT-TURN-DRIVER-09: A bounded progress segment hands off to read-only
+  review even when a recent review reset the periodic interval.
+
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
 (TypeScript, Rust, or Go).
@@ -1745,6 +1748,41 @@ for line in sys.stdin:
             else:
                 outcome = {"result_kind": "wait", "classification": "observation",
                            "summary": "Source material pending.", "next_action": "Check updated material."}
+        elif Path(__file__).with_suffix(".progress").exists():
+            if policy.get("type") == "readOnly":
+                prompt = "\n".join(item.get("text", "") for item in params["input"])
+                context = json.JSONDecoder().raw_decode(prompt.split("Steward governance replan context (data):\n", 1)[1])[0]
+                review = context["review"]
+                expected = Path(__file__).with_suffix(".progress").read_text()
+                if any(t.get("todo_id") == expected and t["run_count"] == 2 for t in review["triggers"]):
+                    outcome = {"result_kind": "wait", "classification": "observation",
+                               "summary": "Waiting for the final section.", "next_action": "Check the source."}
+                else:
+                    assert any(t["run_count"] == 6 for t in review["triggers"])
+                    vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed",
+                              "vision_patch": {"acceptance_summary": "Verify the remaining sections."},
+                              "path_delta": {"schema_version": "goal_path_delta_v0", "outcome": "replan",
+                                  "prior_assumption": "All sections were ready.", "observed_reality": "More checks remain.",
+                                  "retained": ["Check the last sections."],
+                                  "evidence_refs": [review["recent_evidence"][0]["evidence_ref"]]},
+                              "stride_decision": context["writeback"]["stride_control"]["minimal_example"],
+                              "todo_delta": ["retain:" + expected]}
+                    outcome = {"result_kind": "replan_required", "classification": "periodic_review",
+                               "summary": "Keep checking remaining sections.", "next_action": "Inspect the next section.",
+                               "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
+                               "work_evidence": ["Six checks."], "validation_evidence": ["Read the checks."],
+                               "path_delta_mode": "material_replan", "agent_vision_json": json.dumps(vision)}
+            else:
+                vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed",
+                          "vision_patch": {"acceptance_summary": "Check every handbook section."},
+                          "path_delta": {"schema_version": "goal_path_delta_v0", "outcome": "continue",
+                              "prior_assumption": "The handbook is ready.", "observed_reality": "Sections remain.",
+                              "retained": ["Verify the next section."], "evidence_refs": ["README.md"]}}
+                outcome = {"result_kind": "validated_progress", "classification": "implementation",
+                           "summary": "Checked another section.", "next_action": "Check remaining sections.",
+                           "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
+                           "path_delta_mode": "unchanged", "agent_vision_json": json.dumps(vision),
+                           "work_evidence": ["Checked the introduction."], "validation_evidence": ["Read the section."]}
         elif policy.get("type") == "workspaceWrite":
             (cwd / "README.md").write_text("checked\n")
             if not Path(__file__).with_suffix(".dirty").exists():
@@ -2089,4 +2127,50 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
         assert revised[-1]["policy"]["type"] == "workspaceWrite"
         assert wake(7, retained=True) == revised
         assert_waits(*tasks, glossary, other)
+        assert not request(route, {**settings, "continue_goal": False})["continue_goal"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="executable script fixture needs a POSIX shebang")
+@pytest.mark.parametrize("provider", ["sqlite", "file"])
+def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, provider: str) -> None:
+    """The public managed wake must request a review, never a ninth task or an empty queue."""
+    goal, worker = "bounded-review", "vt-worker"
+    root = tmp_path.resolve()
+    project, home, _, runtime, base = _bootstrap_goal(
+        root, goal_id=goal, agents=(worker,), init_git=True, provider=provider, write_scopes=("**",),
+    )
+    for args in (
+        ["configure-goal", "--goal-id", goal, "--execution-replan-after-turns", "6"],
+        ["todo", "add", "--goal-id", goal, "--role", "agent", "--claimed-by", worker,
+         "--text", "Verify the handbook sections.", "--task-class", "advancement_task", "--action-kind", "validate"],
+    ):
+        code, result, _ = _run_json(*base, *args, "--execute", cwd=project, home_dir=home)
+        assert code == 0 and result["ok"], result
+    todo = result["todo_id"]
+    with _managed_chat(root, home, base) as (request, trace):
+        trace.with_suffix(".progress").write_text(todo)
+        opened = request("", {"goal_id": goal, "managed_agent_id": worker, "agent_id": "codex", "mode": "new"})
+        route = "/" + opened["session"]["session_id"] + "/native-turn"
+        settings = {"agent_id": worker, "continue_goal": True}
+        assert request(route, settings)["continue_goal"]
+        status = route + "?agent_id=" + worker
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            if (trace.exists() and len(trace.read_text().splitlines()) >= 10
+                    and request(status)["continuation"]["state"] != "running"):
+                break
+            time.sleep(0.25)
+        # Observe the wait without sitting through the next polling interval.
+        assert request(route, settings)["continue_goal"]
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            view = request(status)["continuation"]
+            if view["state"] not in ("checking", "eligible"):
+                break
+            time.sleep(0.25)
+        assert view["state"] == "scheduled" and view["next_eligible_at_ms"] > time.time() * 1000, view
+        calls = [json.loads(line) for line in trace.read_text().splitlines()]
+        assert [call["policy"]["type"] for call in calls] == ["workspaceWrite"] * 6 + ["readOnly"] + ["workspaceWrite"] * 2 + ["readOnly"]
+        assert len({call["thread"] for call in calls}) == 1
+        assert len(_spend_run_rows(runtime, goal)) == 9
         assert not request(route, {**settings, "continue_goal": False})["continue_goal"]

@@ -206,3 +206,100 @@ def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, mon
     assert repeated["response"]["native_loopx"]["receipt"] == failure["receipt"]
     assert next_replan_attempt(service, actor, snapshot, fresh["obligation_id"], now_ms=end + 7_200_000) == (None, None)
     assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes()[before:].splitlines()) == 1
+
+
+@pytest.mark.parametrize("provider,legacy", [("file", True), ("sqlite", False)])
+def test_managed_limit_uses_the_original_quota_review_then_one_new_segment(
+    steward, tmp_path, monkeypatch, provider, legacy,
+):
+    """A periodic ACK before the limit cannot consume the final slot's review."""
+    from loopx.capabilities.native_chat import managed_route
+    from loopx.control_plane.turn_driver.loop_controller import DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
+
+    from test_managed_progress_recovery import _managed_progress
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    agent = owner["agent_id"]
+    cap = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
+    cadence = {"execution_replan_after_todos": 5} if legacy else {"execution_replan_after_turns": cap - 2}
+    assert configure_goal(registry_path=runtime.registry_path, goal_id=owner["goal_id"], **cadence, execute=True)["ok"]
+    actor = service._request(sid, agent, "preview")["actor"]
+    finalize = steward_turn_execution._finalize_candidate_and_build_result
+    reviews = []
+    completed = 0
+
+    def answer(host, **kwargs):
+        nonlocal completed
+        if not kwargs["governance_work"]:
+            completed += 1
+            progress = json.loads(kwargs["response"]["message"])
+            if not legacy and completed == cap:
+                progress["delivery_outcome"] = "primary_goal_outcome"
+            progress.update(vision_unchanged_reason="", agent_vision_json=json.dumps({
+                "schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed",
+                "vision_patch": {"acceptance_summary": f"Validate readiness group {len(reviews) + 1}."},
+                "path_delta": {
+                    "schema_version": "goal_path_delta_v0", "outcome": "continue",
+                    "prior_assumption": "The file needs validation.", "observed_reality": "The file is ready.",
+                    "retained": ["Check the outstanding source."], "evidence_refs": ["managed-source.txt"],
+                },
+            }))
+            return finalize(host, **{**kwargs, "response": {"message": json.dumps(progress)}})
+        starts = [c["params"] for c in map(json.loads, capture.read_bytes().splitlines()) if c["method"] == "turn/start"]
+        context, _ = json.JSONDecoder().raw_decode(starts[-1]["input"][0]["text"].split(
+            "Steward governance replan context (data):\n", 1)[1])
+        reviews.append(context["review"])
+        reply = _decision(context)
+        vision = json.loads(reply["agent_vision_json"])
+        vision["vision_patch"]["acceptance_summary"] = f"Validate readiness group {len(reviews) + 1}."
+        if len(reviews) != 2:
+            vision["todo_delta"] = [f"retain:{task}"]
+        reply["agent_vision_json"] = json.dumps(vision)
+        return finalize(host, **{**kwargs, "response": {"message": json.dumps(reply)}})
+
+    monkeypatch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", answer)
+
+    def step(kind):
+        pending = continuation.advance_idle_session(service, actor)
+        assert pending, continuation.continuation_status(runtime, store.load_session(sid))
+        done = finish(runtime, pending)
+        assert done["status"] == "completed", done.get("error")
+        result = done["response"]["native_loopx"]
+        assert result["result_kind"] == kind and result["status"] == "committed", result
+        assert result["quota_slot_spend_count"] == 1
+        return done
+
+    original = step("validated_progress")["client_turn_id"]
+    for index in range(1, cap):
+        if index == cap - 2:
+            step("replan_required")
+        assert step("validated_progress")["client_turn_id"] == f"{original}.progress.{index}"
+
+    def preview():
+        return continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+
+    first = preview()
+    assert first["effective_action"] == "autonomous_replan_required"
+    store._advancement_discovery = None
+    assert preview()["replan_action_packet"]["obligation_id"] == first["replan_action_packet"]["obligation_id"]
+    missing = finish(runtime, continuation.advance_idle_session(service, actor))
+    stopped = missing["response"]["native_loopx"]
+    assert stopped["result_kind"] == "wait" and stopped["status"] == "stopped", stopped
+    assert stopped["quota_slot_spend_count"] == 0
+    end = int(parse_timestamp(missing["completed_at"]).timestamp() * 1000)
+    now_ms = end + 59_999
+    monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: now_ms * 1_000_000))
+    assert continuation.advance_idle_session(service, actor) is None
+    assert continuation.continuation_status(runtime, store.load_session(sid))["next_eligible_at_ms"] == end + 60_000
+    now_ms += 1
+    reviewed = step("replan_required")
+    assert reviewed["client_turn_id"] == missing["client_turn_id"] + ".review.1"
+    assert reviews[-1]["obligation_id"] == reviews[-2]["obligation_id"]
+    assert managed_route._reviewed_work(runtime, actor, reviewed) == {task}
+    assert reviews[-1]["obligation_id"] != reviews[0]["obligation_id"]
+    assert any(t.get("todo_id") == task and t["run_count"] == 2 for t in reviews[-1]["triggers"])
+    assert preview()["effective_action"] == "normal_run"
+    following = step("validated_progress")
+    assert following["client_turn_id"] == "managed." + managed_route._next_segment(original.removeprefix("managed."))
+    assert len(reviews) == 3
