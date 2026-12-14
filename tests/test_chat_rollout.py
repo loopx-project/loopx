@@ -127,6 +127,8 @@ else:
         assert proc.poll() is None
         assert request("readiness")["runtime_identity"] == targets["first"]
         verify_connections(targets["first"])
+        chat_rollout.check_roll(binding, proc.pid, targets["second"])
+        assert request("readiness")["runtime_identity"] == targets["first"]
         a = create()
         first = submit(a, "wait for steer")
         other = create()
@@ -142,6 +144,9 @@ else:
                 chat_rollout.request_roll(binding, proc.pid, targets["second"])
         else:
             chat_rollout.request_roll(binding, proc.pid, targets["second"])
+            chat_rollout.check_roll(binding, proc.pid, targets["second"])
+            with pytest.raises(RuntimeActivationDeferred, match="chat_work_pending"):
+                chat_rollout.check_roll(binding, proc.pid, targets["first"])
             with pytest.raises(RuntimeActivationDeferred, match="chat_work_pending"):
                 chat_rollout.request_roll(binding, proc.pid, targets["first"])
         selected = targets["first" if late_failure else "second"]
@@ -204,3 +209,29 @@ def test_managed_poll_defers_only_the_session_still_owned_by_a_peer(ordinary, mo
         assert seen == ["peer"]
     pump.pump_managed_session_monitors(controller)
     assert seen == ["peer", "old", "peer"]
+
+
+def test_check_cannot_activate_even_on_an_older_listener(monkeypatch):
+    identity = {"release_id": "candidate"}
+    with (tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as server,
+          ThreadPoolExecutor(max_workers=1) as pool):
+        path = Path(tmp) / "control"
+        monkeypatch.setattr(chat_rollout, "directory", lambda binding: Path(tmp))
+        server.bind(str(path))
+        server.listen(1)
+        server.settimeout(5)
+
+        def legacy():
+            with server.accept()[0] as client:
+                client.settimeout(5)
+                request = chat_rollout.receive(client)
+                chat_rollout.send(client, {"ready": None})
+                return request
+
+        probe = pool.submit(legacy)
+        chat_rollout.check_roll("binding", 40, identity)
+        assert probe.result() == {"pid": 40, "check_identity": identity}
+        roll = pool.submit(legacy)
+        with pytest.raises(RuntimeError, match="not activated"):
+            chat_rollout.request_roll("binding", 40, identity)
+        assert roll.result() == {"pid": 40, "identity": identity}

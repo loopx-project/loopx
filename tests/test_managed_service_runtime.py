@@ -1343,6 +1343,7 @@ def rolling_pair(managed, monkeypatch):
                         lambda name: (*targets[name], interpreter[0]))
     rolls = []
     monkeypatch.setattr(chat_rollout, "request_roll", lambda *args: rolls.append(args))
+    monkeypatch.setattr(chat_rollout, "check_roll", lambda *args: None)
     monkeypatch.setenv("LOOPX_CHAT_ROLLING", "1")
     assert align_managed_runtime("first", service="chat")["restarted_services"] == [label]
     bootstrap = plist.read_bytes()
@@ -1508,3 +1509,22 @@ def test_explicit_opt_out_applies_to_full_service_updates(managed, rolling_pair,
     assert set(align_managed_runtime("second")["restarted_services"]) == {"com.loopx.chat", "com.loopx.status"}
     assert chat_rollout.BINDING not in loaded["com.loopx.chat"]["EnvironmentVariables"]
     assert not rolls
+
+
+def test_draining_listener_defers_before_any_status_restart(managed, rolling_pair, monkeypatch):
+    from loopx.hosts import chat_rollout
+    _, agents, _, _, calls, _ = managed
+    targets, _, rolls, binding, _ = rolling_pair
+    plists = {p: p.read_bytes() for p in agents.glob("*.plist")}
+    checks = []
+
+    def draining(*args):
+        checks.append(args)
+        raise activation.RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"])
+
+    monkeypatch.setattr(chat_rollout, "check_roll", draining)
+    with pytest.raises(activation.RuntimeActivationDeferred, match="chat_work_pending"):
+        align_managed_runtime("second")
+    assert checks == [(binding, 900, targets["second"][1])]
+    assert not calls and not rolls
+    assert plists == {p: p.read_bytes() for p in agents.glob("*.plist")}
