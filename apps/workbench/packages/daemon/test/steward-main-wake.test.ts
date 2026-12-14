@@ -2686,3 +2686,56 @@ test('a rejected interrupt cannot erase a successful worker result', async () =>
     await h.close();
   }
 });
+
+test('only an explicitly deferred result can wake the parent across the boot cutoff', async () => {
+  for (const mode of ['review', 'disabled', 'expired', 'quiet'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'steward-deferred-'));
+    const boot = () => createWakeHarness({
+      dir, wakeEnabled: true, wakeDebounceMs: 0, supervisionEnabled: mode !== 'disabled',
+      wakeStartedAtMs: Date.now() + 5_000,
+      ...(mode === 'expired' ? { maxWakeStaleAgeMs: 1, wakeNow: () => Date.now() + 5_000 } : {}),
+    });
+    try {
+      const first = await createWakeHarness({ dir, wakeEnabled: mode !== 'quiet', wakeDebounceMs: 0 });
+      const main = await first.bindMainThread('goal_deferred');
+      const route = { channel: 'main_conversation' as const, goalId: 'goal_deferred', parentThreadId: main.id, originId: main.id };
+      first.ledger.supervision.setLoopAutoSupervision({ ...route, enabled: true });
+      first.workerAdapter.enqueue(async (_input, hooks) => {
+        if (mode === 'disabled') throw new Error('HTTP 429 Too Many Requests: rate_limit_exceeded');
+        hooks.emit({ type: 'message.delta', data: { text: '<closeout status="done">\ndid: Updated parser\nverified: tests pass\n</closeout>' } });
+        return { stopReason: 'end_turn' };
+      });
+      const { task } = await first.ledger.dispatch.sessionHandoff({
+        mode: 'spawn', agent: 'codex', cwd: first.ws, title: 'Parser', objective: 'Update parser',
+        doneWhen: ['tests pass'], returnRoute: route,
+      });
+      await waitFor(() => first.ledger.supervision.hasPendingRecovery(first.ledger.dispatch.getTask(task.id)!));
+      const turn = first.ledger.dispatch.getTask(task.id)!.lastTurnId;
+      assert.ok(turn);
+      assert.equal(first.turnStartsFor(main.id).length, 0);
+      await first.close(false);
+
+      for (let restart = 0; restart < 2; restart++) {
+        const h = await boot();
+        try {
+          h.loopx.bindings.set(main.id, first.loopx.bindings.get(main.id)!);
+          const tick = await h.ledger.supervision.tick(h.now());
+          assert.equal(tick.retriesTriggered, 0);
+          assert.equal(tick.reviewsRun, restart || mode === 'disabled' ? 0 : 1);
+          const expected = mode === 'review' || mode === 'disabled' ? 1 : 0;
+          if (expected) await waitFor(() => h.turnStartsFor(main.id).length === 1);
+          await sleep(60);
+          assert.equal(h.turnStartsFor(main.id).length, expected, mode);
+          const live = h.ledger.dispatch.getTask(task.id)!;
+          assert.equal(live.lastTurnId, turn);
+          if (expected) assert.equal(live.mainWakeFingerprint, mode === 'disabled' ? `failed:${turn}` : `idle:${turn}`);
+          if (mode === 'review') assert.equal(h.ledger.supervision.getTaskReviewState(task.id)?.reviewStatus, 'pending_verification');
+        } finally {
+          await h.close(false);
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

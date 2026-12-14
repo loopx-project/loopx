@@ -1014,7 +1014,7 @@ export class StewardSupervisionService {
   private ticking = false;
   private reconcileGrants = false;
   private lastEnabled: boolean | null = null;
-  // Only this boot's child transitions can wake a parent. Retry deadlines remain in SQLite.
+  // Dispatch restores explicitly deferred child transitions. Retry deadlines remain in SQLite.
   private readonly pendingRecovery = new Map<string, string>();
   // Two callers can finish collecting evidence before the worker has started.
   private readonly sendingRework = new Set<string>();

@@ -580,6 +580,9 @@ export class StewardDispatchService {
       loopx: deps.loopx,
       getTask: (taskId) => this.getTask(taskId),
       latestTaskForThread: (threadId) => this.latestTaskForThread(threadId),
+      takeDeferral: (id, turnId) => Boolean(deps.store.db.prepare(
+        'UPDATE steward_tasks SET deferred_wake_turn_id = NULL WHERE id = ? AND deferred_wake_turn_id = ? AND last_turn_id = ?',
+      ).run(id, turnId, turnId).changes),
       markDelivered: (taskId, fingerprint, wokenAt) => this.markMainWakeDelivered(taskId, fingerprint, wokenAt),
       enabled: deps.wakeEnabled,
       debounceMs: deps.wakeDebounceMs,
@@ -606,6 +609,30 @@ export class StewardDispatchService {
   setSupervisionWakePolicy(policy: SupervisionWakePolicy | null): void {
     this.supervisionWakePolicy = policy;
     this.mainWake.setSupervisionPolicy(policy);
+    if (policy) this.restoreDeferredWakes(policy);
+  }
+
+  private restoreDeferredWakes(policy: SupervisionWakePolicy): void {
+    // Only recover a handoff recorded when both supervision and parent wake were active.
+    // A missing delivery fingerprint alone is never evidence that a wake was owed.
+    const db = this.deps.store.db;
+    if (!this.mainWake.isEnabled()) {
+      db.exec('UPDATE steward_tasks SET deferred_wake_turn_id = NULL WHERE deferred_wake_turn_id IS NOT NULL');
+      return;
+    }
+    const deferred = db.prepare(
+      `SELECT id FROM steward_tasks WHERE deferred_wake_turn_id IS NOT NULL AND deferred_wake_turn_id = last_turn_id AND status IN ('idle', 'failed')`,
+    ).all() as Array<{ id: string }>;
+    for (const { id } of deferred) {
+      const task = this.getTask(id);
+      if (!task?.threadId || !task.lastTurnId || (task.status !== 'idle' && task.status !== 'failed')) continue;
+      if (this.deps.store.latestStartedTurn(task.threadId)?.turnId !== task.lastTurnId) continue;
+      if (task.promotedGoalId || task.supervisionFenced || this.latestTaskForThread(task.threadId)?.id !== id) continue;
+      policy.queueRecovery(task);
+      if (!policy.hasPendingRecovery(task)) {
+        this.notifyMainWake(task.id, { reason: task.status, turnId: task.lastTurnId });
+      }
+    }
   }
 
   /** Schedule a debounced Main Conversation wake for a task (no-op for non-main or ineligible tasks). */
@@ -713,6 +740,7 @@ export class StewardDispatchService {
         promoted_at TEXT,
         supervision_fenced INTEGER NOT NULL DEFAULT 0,
         pending_promotion_json TEXT,
+        deferred_wake_turn_id TEXT,
         main_wake_fingerprint TEXT,
         main_woken_at TEXT
       );
@@ -765,6 +793,9 @@ export class StewardDispatchService {
     if (!cols.has('result_summary')) {
       this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN result_summary TEXT`);
     }
+    if (!cols.has('deferred_wake_turn_id')) {
+      this.deps.store.db.exec('ALTER TABLE steward_tasks ADD COLUMN deferred_wake_turn_id TEXT');
+    }
     const migratedMainWake = !cols.has('main_wake_fingerprint');
     if (migratedMainWake) {
       this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN main_wake_fingerprint TEXT`);
@@ -784,6 +815,7 @@ export class StewardDispatchService {
       `);
     }
     this.deps.store.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_steward_deferred_wake ON steward_tasks(deferred_wake_turn_id) WHERE deferred_wake_turn_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_promoted_goal ON steward_tasks(promoted_goal_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_parent_goal ON steward_tasks(parent_goal_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_parent_thread ON steward_tasks(parent_thread_id);
@@ -3148,7 +3180,14 @@ export class StewardDispatchService {
         continue;
       }
       this.supervisionWakePolicy?.queueRecovery(updated);
-      if (this.supervisionWakePolicy?.hasPendingRecovery(updated)) continue;
+      if (this.supervisionWakePolicy?.hasPendingRecovery(updated)) {
+        if (this.mainWake.isEnabled()) {
+          this.deps.store.db.prepare(
+            'UPDATE steward_tasks SET deferred_wake_turn_id = last_turn_id WHERE id = ? AND last_turn_id = ?',
+          ).run(updated.id, updated.lastTurnId);
+        }
+        continue;
+      }
       const turnId = ev.turnId ?? updated.lastTurnId;
       if (settled.nextStatus === 'idle') {
         this.mainWake.schedule(updated, { reason: 'idle', turnId });

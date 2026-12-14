@@ -126,6 +126,7 @@ export interface MainConversationWakeDeps {
   loopx?: LoopxService;
   getTask: (taskId: string) => StewardTaskRecord | null;
   latestTaskForThread: (threadId: string) => StewardTaskRecord | null;
+  takeDeferral: (taskId: string, turnId: string) => boolean;
   markDelivered: (taskId: string, fingerprint: string, wokenAt: string) => void;
   debounceMs?: number;
   /**
@@ -134,7 +135,7 @@ export interface MainConversationWakeDeps {
    */
   enabled?: boolean;
   now?: () => number;
-  /** Daemon boot boundary (ms since epoch): transitions older than this cutoff never wake Main Conversation. */
+  /** Daemon boot boundary (ms since epoch): older transitions need a matching supervision deferral. */
   startedAtMs?: number;
   /** Maximum age (ms) for a settled transition to remain eligible to wake Main Conversation. */
   maxStaleAgeMs?: number;
@@ -145,6 +146,7 @@ interface PendingWakeEntry {
   signal: MainWakeSignal;
   fingerprint: string;
   retries: number;
+  deferredTurnId?: string;
   transitionAtIso?: string | null;
 }
 
@@ -382,6 +384,7 @@ export class MainConversationWakeRelay {
     task: StewardTaskRecord,
     signal: MainWakeSignal,
     transitionAtIso?: string | null,
+    deferredTurnId?: string,
   ): boolean {
     const token = this.transitionToken(task, signal);
     if (this.startupReconciledTurns.get(task.id) === token) return false;
@@ -429,7 +432,8 @@ export class MainConversationWakeRelay {
     }
 
     if (!Number.isFinite(transitionAtMs)) return true;
-    if (transitionAtMs < this.startedAtMs - STARTUP_GRACE_MS) return false;
+    const deferred = deferredTurnId && deferredTurnId === task.lastTurnId && deferredTurnId === signal.turnId;
+    if (!deferred && transitionAtMs < this.startedAtMs - STARTUP_GRACE_MS) return false;
     if (this.maxStaleAgeMs > 0 && this.now() - transitionAtMs > this.maxStaleAgeMs) return false;
     return true;
   }
@@ -463,6 +467,20 @@ export class MainConversationWakeRelay {
     signal: MainWakeSignal,
     opts: { delayMs?: number; retries?: number; transitionAtIso?: string | null } = {},
   ): boolean {
+    // Consume only the recorded task/Turn handoff. A later crash during delivery is
+    // an unknown send outcome, never permission to replay the parent Turn.
+    const turnId = signal.turnId;
+    const deferred = this.enabled && !this.disposed && turnId && turnId === task.lastTurnId &&
+      (task.status === 'idle' || task.status === 'failed' || task.status === 'completed') &&
+      this.deps.takeDeferral(task.id, turnId);
+    return this.enqueue(task, signal, { ...opts, deferredTurnId: deferred ? turnId : undefined });
+  }
+
+  private enqueue(
+    task: StewardTaskRecord,
+    signal: MainWakeSignal,
+    opts: { delayMs?: number; retries?: number; transitionAtIso?: string | null; deferredTurnId?: string },
+  ): boolean {
     if (this.disposed || !this.enabled) return false;
     const parentThreadId = resolveMainParentThreadId(task);
     if (!parentThreadId) return false;
@@ -471,13 +489,14 @@ export class MainConversationWakeRelay {
 
     const fingerprint = buildMainWakeFingerprint(task, signal);
     if (this.isAlreadyCoveredByDelivered(task, signal, fingerprint)) return false;
-    if (!this.isFreshTransitionForWake(task, signal, opts.transitionAtIso)) return false;
+    if (!this.isFreshTransitionForWake(task, signal, opts.transitionAtIso, opts.deferredTurnId)) return false;
 
     const entry: PendingWakeEntry = {
       taskId: task.id,
       signal,
       fingerprint,
       retries: opts.retries ?? 0,
+      ...(opts.deferredTurnId ? { deferredTurnId: opts.deferredTurnId } : {}),
       ...(opts.transitionAtIso !== undefined ? { transitionAtIso: opts.transitionAtIso } : {}),
     };
 
@@ -588,7 +607,7 @@ export class MainConversationWakeRelay {
     if (checkDelivered && this.isAlreadyCoveredByDelivered(liveTask, entry.signal, fingerprint)) {
       return null;
     }
-    if (!this.isFreshTransitionForWake(liveTask, entry.signal, entry.transitionAtIso)) {
+    if (!this.isFreshTransitionForWake(liveTask, entry.signal, entry.transitionAtIso, entry.deferredTurnId)) {
       return null;
     }
 
@@ -771,9 +790,10 @@ export class MainConversationWakeRelay {
           const prevEntry = retryMap.get(item.task.id);
           const nextRetries = (prevEntry?.retries ?? 0) + 1;
           if (nextRetries <= MAX_QUEUE_FULL_RETRIES) {
-            this.schedule(item.task, item.signal, {
+            this.enqueue(item.task, item.signal, {
               delayMs: Math.max(this.debounceMs, QUEUE_FULL_RETRY_MIN_MS),
               retries: nextRetries,
+              ...(prevEntry?.deferredTurnId ? { deferredTurnId: prevEntry.deferredTurnId } : {}),
               ...(prevEntry?.transitionAtIso !== undefined ? { transitionAtIso: prevEntry.transitionAtIso } : {}),
             });
           } else {
