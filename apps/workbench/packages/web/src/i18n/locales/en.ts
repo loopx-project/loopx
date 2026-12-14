@@ -3567,6 +3567,7 @@ export const en: Messages = {
   'loopx.overview.openConversation': 'Open conversation',
   'loopx.overview.openFailed': (detail: string) => `Could not open conversation: ${detail}`,
   'loopx.overview.summary': (active: number, total: number) => `${active} active · ${total} ${total === 1 ? 'goal' : 'goals'}`,
+  'loopx.hostTurns.externalActivity': 'External activity',
   'loopx.hostTurns.title': 'Host turns',
   'loopx.hostTurns.open': (n: number) => `${n} open`,
   'loopx.hostTurns.observed': 'Observed',

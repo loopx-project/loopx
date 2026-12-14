@@ -3563,6 +3563,7 @@ export const ja: Messages = {
   'loopx.overview.openConversation': '会話を開く',
   'loopx.overview.openFailed': (detail: string) => `会話を開けませんでした：${detail}`,
   'loopx.overview.summary': (active: number, total: number) => `${active} 件が有効 · 目標 ${total} 件`,
+  'loopx.hostTurns.externalActivity': '外部アクティビティ',
   'loopx.hostTurns.title': 'ホストのターン',
   'loopx.hostTurns.open': (n: number) => `${n} 件が未終了`,
   'loopx.hostTurns.observed': '観測時刻',

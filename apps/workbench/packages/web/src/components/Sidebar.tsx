@@ -1044,7 +1044,7 @@ export function Sidebar({
                 <summary className="loop-goal-dispatch-row" data-testid="sidebar-dispatched-row" data-dispatch-source={entry.source}>
                   <IconChevron size={12} />
                   <span className="wb-dispatch-name" title={entry.displayName}>{entry.displayName}</span>
-                  <span className="wb-dispatch-source">{t('loopx.original.title')}</span>
+                  <span className="wb-dispatch-source">{t('loopx.hostTurns.externalActivity')}</span>
                   <span className="wb-dispatch-state">{t('loopx.hostTurns.turn_open')}</span>
                 </summary>
                 <small>

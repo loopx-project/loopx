@@ -3565,6 +3565,7 @@ export const zh = {
   'loopx.overview.openConversation': '打开对话',
   'loopx.overview.openFailed': (detail: string) => `对话未打开：${detail}`,
   'loopx.overview.summary': (active: number, total: number) => `${active} 活跃 · ${total} 个目标`,
+  'loopx.hostTurns.externalActivity': '外部活动',
   'loopx.hostTurns.title': '宿主轮次',
   'loopx.hostTurns.open': (n: number) => `${n}个未结束`,
   'loopx.hostTurns.observed': '观测时间',

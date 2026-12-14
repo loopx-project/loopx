@@ -118,6 +118,8 @@ test('an unmatched host turn stays inline and a replaced Goal module cannot blan
     const group = page.locator('[data-loop-goal="proposal"]');
     const row = group.getByTestId('sidebar-dispatched-row');
     await row.waitFor();
+    assert.equal(await row.locator('.wb-dispatch-source').innerText(), '外部活动');
+    await shot(page, `activity-${mobile ? 'phone' : 'desktop'}-${theme}`);
     const start = page.url();
     if (mobile) await row.tap();
     else await row.press('Enter');
