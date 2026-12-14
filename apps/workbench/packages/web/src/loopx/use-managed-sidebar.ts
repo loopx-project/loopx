@@ -28,16 +28,18 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
       async function read(owner: string) {
         for (const goal of pending) {
           if (signal.aborted) return;
-          const deadline = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
-          const sessions = await managedSidebarSessions(goal.goalId, goal.registeredAgents, bound, owner, deadline)
+          const publish = (sessions: OriginalConversation[]) => {
+            if (signal.aborted) return;
+            setSnapshot(previous => {
+              const rows = new Map(previous?.token === owner ? previous.rows : []);
+              if (sessions.length) rows.set(goal.goalId, sessions.map(row => ({ ...row, goalTitle: goal.title })));
+              else rows.delete(goal.goalId);
+              return { token: owner, rows };
+            });
+          };
+          const sessions = await managedSidebarSessions(goal.goalId, goal.registeredAgents, bound, owner, signal, publish)
             .catch(() => []);
-          if (signal.aborted) return;
-          setSnapshot(previous => {
-            const rows = new Map(previous?.token === owner ? previous.rows : []);
-            if (sessions.length) rows.set(goal.goalId, sessions.map(row => ({ ...row, goalTitle: goal.title })));
-            else rows.delete(goal.goalId);
-            return { token: owner, rows };
-          });
+          if (!sessions.length) publish([]);
         }
       }
       await Promise.all([read(token), read(token)]);

@@ -224,8 +224,11 @@ export async function managedSidebarGoals(token: string, signal: AbortSignal) {
 /** A general list is a hint only. The registered directory owns membership and incarnation. */
 export async function managedSidebarSessions(
   goalId: string, members: readonly string[] | undefined, bound: ReadonlySet<string>, token: string, signal: AbortSignal,
-): Promise<OriginalConversation[]> {
-  const index = await get(`${base}?${new URLSearchParams({ goal_id: goalId })}`, token, signal, null, 'low');
+  onVerified?: (sessions: OriginalConversation[]) => void,
+) {
+  // A member can exhaust its own request, never the time budget of a sibling.
+  const requestSignal = () => AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  const index = await get(`${base}?${new URLSearchParams({ goal_id: goalId })}`, token, requestSignal(), null, 'low');
   if (index.schema_version !== 'loopx_chat_session_list_v1' || !Array.isArray(index.sessions)) {
     throw new Error('Invalid session index');
   }
@@ -242,10 +245,14 @@ export async function managedSidebarSessions(
   const rows: OriginalConversation[] = [];
   for (const [agentId, ids] of candidates) {
     signal.throwIfAborted();
-    // A removed member may still have history in the general index.
-    const current = await originalConversations(goalId, agentId, token, signal, null).catch(() => []);
+    const request = requestSignal();
+    const current = await originalConversations(goalId, agentId, token, request, null).catch(() => []);
     signal.throwIfAborted();
-    for (const row of current) if (ids.delete(row.sessionId)) rows.push(row);
+    if (request.aborted) continue;
+    const verified = current.filter(row => ids.delete(row.sessionId));
+    if (!verified.length) continue;
+    rows.push(...verified);
+    onVerified?.(rows.slice());
   }
   return rows;
 }
