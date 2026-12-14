@@ -11,6 +11,9 @@ from ..contract import (
     render_contract_markdown,
 )
 from ..paths import display_path_text
+from ..control_plane.coordination.local_authority import (
+    LocalCoordinationAuthorityUnavailable,
+)
 from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.runtime.effect_client_errors import node_probe_diagnostic_fields
 from ..control_plane.runtime.status_projection_cache import (
@@ -154,6 +157,8 @@ def handle_status_command(
     standalone_core: bool = False,
     registry_was_configured: bool = True,
 ) -> int:
+    normalized_goal_id = str(args.goal_id or "").strip() or None
+    resolved_runtime_root: Path | None = None
     empty_status_allowed = standalone_core and not (
         args.goal_id or args.agent_id or args.include_task_graph
         or args.use_projection_cache or args.write_projection_cache
@@ -168,6 +173,7 @@ def handle_status_command(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
         )
+        resolved_runtime_root = runtime_root
         payload = None
         cache_metadata = None
         with effect_runtime_request_scope():
@@ -244,31 +250,51 @@ def handle_status_command(
             item.pop("next_action_basis", None)
     except Exception as exc:
         node_diagnostic = node_probe_diagnostic_fields(exc)
+        error_runtime_root = (
+            runtime_root_arg
+            if runtime_root_arg is not None
+            else (str(resolved_runtime_root) if resolved_runtime_root is not None else None)
+        )
+        authority_goal_id = (
+            str(exc.payload.get("goal_id") or "").strip() or None
+            if isinstance(exc, LocalCoordinationAuthorityUnavailable)
+            and isinstance(exc.payload, dict)
+            else None
+        )
+        item_goal_id = normalized_goal_id or authority_goal_id or "loopx-status"
+        waiting_on = (
+            "user_or_controller"
+            if isinstance(exc, LocalCoordinationAuthorityUnavailable)
+            else "codex"
+        )
+        error_item: dict[str, object] = {
+            "goal_id": item_goal_id,
+            "status": "status_collection_failed",
+            "waiting_on": waiting_on,
+            "severity": "high",
+            "recommended_action": node_diagnostic.get("recommended_action", str(exc)),
+            "source": "status",
+        }
         payload = {
             "ok": False,
             "registry": str(registry_path),
-            "runtime_root": runtime_root_arg,
+            "runtime_root": error_runtime_root,
+            **({"goal_filter": normalized_goal_id} if normalized_goal_id else {}),
             "error": str(exc),
             **node_diagnostic,
             "attention_queue": {
                 "available": False,
                 "item_count": 1,
-                "needs_user_or_controller": 0,
-                "needs_codex": 1,
+                "needs_user_or_controller": 1 if waiting_on == "user_or_controller" else 0,
+                "needs_codex": 1 if waiting_on == "codex" else 0,
                 "watching_external_evidence": 0,
-                "items": [
-                    {
-                        "goal_id": "loopx-status",
-                        "status": "status_collection_failed",
-                        "waiting_on": "codex",
-                        "severity": "high",
-                        "recommended_action": node_diagnostic.get("recommended_action", str(exc)),
-                        "source": "status",
-                    }
-                ],
+                "items": [error_item],
             },
         }
         _annotate_status_collection_error(payload, exc)
+        error_code = payload.get("error_code")
+        if isinstance(error_code, str) and error_code:
+            error_item["error_code"] = error_code
     print_payload(
         display_report_value(payload),
         output_format(args),

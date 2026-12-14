@@ -121,12 +121,15 @@ def append_status_overview_markdown(
         f"- runs: `{payload.get('run_count')}`",
         *render_projection_envelope_markdown(payload.get("projection_envelope")),
     ])
-    _append_scalar_fields(lines, payload, "- ", ("diagnostic_code", "recommended_action"))
+    _append_scalar_fields(lines, payload, "- ", ("error", "error_code", "diagnostic_code", "recommended_action"))
+    recovery = _map(_map(payload.get("authority_read")).get("recovery"))
+    if recovery.get("action"):
+        backup = f" backup_required={recovery['backup_required']}" if "backup_required" in recovery else ""
+        lines.append(f"- recovery: action=`{_scalar(recovery, 'action')}`{backup}")
     status_contract = _map(payload.get("status_contract"))
     if status_contract:
         fields = ("schema_version", "minimum_dashboard_schema_version", "producer")
-        details = ", ".join(f"{field}={status_contract.get(field)}" for field in fields)
-        lines.append(f"- status_contract: {details}")
+        lines.append("- status_contract: " + ", ".join(f"{field}={status_contract.get(field)}" for field in fields))
     if payload.get("goal_filter"):
         lines.append(f"- goal_filter: `{payload.get('goal_filter')}`")
     projection_scope = _map(payload.get("goal_projection")).get("scope")
@@ -134,13 +137,7 @@ def append_status_overview_markdown(
         lines.append(f"- activation_filter: `{projection_scope}`")
     contract = _map(payload.get("contract"))
     summary = _map(contract.get("summary"))
-    lines.append(
-        "- contract: "
-        f"ok={contract.get('ok')}, "
-        f"errors={summary.get('errors')}, "
-        f"warnings={summary.get('warnings')}, "
-        f"checks={summary.get('checks')}"
-    )
+    lines.append(f"- contract: ok={contract.get('ok')}, errors={summary.get('errors')}, warnings={summary.get('warnings')}, checks={summary.get('checks')}")
     contract_errors = _seq(payload.get("contract_errors"))
     contract_warnings = _seq(payload.get("contract_warnings"))
     if contract_errors or contract_warnings:
@@ -797,6 +794,9 @@ def append_attention_queue_item_header_markdown(
     action = _scalar(item, "recommended_action")
     if action:
         lines.append(f"  - action: {action}")
+    error_code = _scalar(item, "error_code")
+    if error_code:
+        lines.append(f"  - error_code: {error_code}")
     active_state_action = _scalar(item, "active_state_next_action")
     if active_state_action:
         lines.append(f"  - active_state_next_action: {active_state_action}")
@@ -948,10 +948,9 @@ def append_attention_queue_project_asset_markdown(
     goal_todo_scope_suffix: str = "",
 ) -> None:
     project_asset = _map(item.get("project_asset"))
-    lines.append(
-        "  - project_asset_source: "
-        + ("project_asset" if project_asset else "legacy/raw fallback; owner/gate/stop are not project_asset-backed")
-    )
+    if not project_asset and item.get("status") == "status_collection_failed" and item.get("source") == "status":
+        return
+    lines.append("  - project_asset_source: " + ("project_asset" if project_asset else "legacy/raw fallback; owner/gate/stop are not project_asset-backed"))
     if not project_asset:
         return
     lines.append(
