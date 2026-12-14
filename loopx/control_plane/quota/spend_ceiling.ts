@@ -1000,7 +1000,10 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
     return {...projection(store, s), written: p.execute === true, preview: p.execute !== true};
   };
   const mutating = (operation === "configure" && p.execute === true)
-    || operation === "admit" || operation === "settle" || operation === "release";
+    || operation === "admit" || operation === "settle" || operation === "release"
+    // A launch permit is handed out under the same store lock as the hold it
+    // consumes; two racers must never both observe the same `pending` record.
+    || operation === "begin_launch";
   return mutating ? withFileMutationLock(path, act) : act();
 }
 
