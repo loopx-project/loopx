@@ -541,7 +541,7 @@ def handle_explore_command(
             print_payload(payload, fmt, render_explore_markdown)
             return 0 if payload.get("ok") else 1
         registry = load_registry(registry_path)
-        runtime_root = resolve_runtime_root(registry, runtime_root_arg)
+        runtime_root = resolve_runtime_root(registry, runtime_root_arg, registry_path=registry_path)
         if args.explore_command in (
             {"schema", "source-history-reconcile"} | FEISHU_SINK_EXPLORE_COMMANDS
         ):

@@ -181,15 +181,14 @@ def project_saved_context_capture(
             recovery=full_reference, reader_argv=reader_argv, source_unverified=True)
 
     if prepared_claim is not None:
-        from ..history import load_registry
-        from ..paths import resolve_runtime_root
+        from ..paths import effective_runtime_root
 
         try:
             if not complete or registry_path is None:
                 raise ValueError("Native readiness recovery requires a bound complete Turn.")
             assert_complete_turn_decision(payload)
             registry_path = registry_path.resolve()
-            runtime_root = resolve_runtime_root(load_registry(registry_path), runtime_root_arg).resolve()
+            runtime_root = effective_runtime_root(registry_path, runtime_root_arg).resolve()
             require_native_recovery_lease(payload, claim_operation_id=prepared_claim,
                                           registry_path=registry_path, runtime_root=runtime_root)
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
