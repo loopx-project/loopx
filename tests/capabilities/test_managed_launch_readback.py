@@ -30,7 +30,12 @@ def test_first_wake_does_not_overwrite_a_newer_pause(steward, tmp_path, monkeypa
     def current():
         return store.load_session(sid)
 
+    def inspecting():
+        return ManagedSessionTurn(controller).inspect(sid, agent_id=agent)
+
     stamp = store.public_session(current())["updated_at"]
+    assert inspecting()["continuation_paused"] is False
+    assert "continue_goal" not in store.public_session(current())
     status, prepared = post(prepare_continuation=True)
     assert status == 200 and prepared["can_guard_launch"] is True
     assert current()["updated_at"] == stamp
@@ -50,6 +55,10 @@ def test_first_wake_does_not_overwrite_a_newer_pause(steward, tmp_path, monkeypa
     assert paused["continue_goal"] is False and paused["updated_at"] != stamp
     for invalid in (None, "", 1, True, {}, stamp):
         assert post(continue_goal=True, if_session_updated_at=invalid)[0] == 409
+    assert "continue_goal" not in store.public_session(paused)
+    assert inspecting()["continuation_paused"] is True
+    assert post(prepare_continuation=True)[0] == 200
+    assert inspecting()["continuation_paused"] is True
     fresh = paused["updated_at"]
     assert post(continue_goal=False, if_session_updated_at=fresh)[0] == 409
     assert post(continue_goal=True, if_session_updated_at=fresh, reply_routes=[])[0] == 409
@@ -57,6 +66,7 @@ def test_first_wake_does_not_overwrite_a_newer_pause(steward, tmp_path, monkeypa
     assert post(continue_goal=True, if_session_updated_at=fresh)[0] == 200
     enabled = current()
     assert enabled["continue_goal"] is True
+    assert inspecting()["continuation_paused"] is False
     assert post(continue_goal=True, if_session_updated_at=enabled["updated_at"])[0] == 409
     assert current() == enabled
     assert post(continue_goal=False)[0] == 200
