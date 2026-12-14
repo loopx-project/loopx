@@ -29,6 +29,30 @@ pytest -q tests/verify_tree/
 
 When `LOOPX_PRIVATE_VERIFY_TREES_DIR` is unset or empty, `tests/control_plane/test_external_verify_tree_pack_mount_contract.py` resolves `external_pack_bindings.json` cleanly and records the typed unmounted status `skipped_unmounted_public_contributor`—it neither fails nor fakes a `passed` result for the unmounted private pack.
 
+## Interrupted Steward reports (SYS-3, J10)
+
+[steward_publication.json](steward_publication.json) gives the expected
+effects for one due report. The reviewed route uses File and SQLite.
+The direct route keeps the SQLite case where the first attempt writes
+the report and commits the coverage cursor before losing the response.
+
+| Reviewed route | State to read back before continuing |
+| --- | --- |
+| Review response lost | One open review and no complete message |
+| Interrupted before cursor commit | The same review and one complete message in the original session |
+| Cursor response lost | The same review and message, with coverage through the due time |
+
+Restart the controller at each boundary using the same store. Verify that
+the generation and original Turn remain unchanged, the model starts once,
+and quota is charged once. After recovery, poll again and check that the
+session reports verified publication with the original message ID.
+
+Run the public fixture with the native report adapter and synthetic model.
+
+```sh
+uv run --extra test python -m pytest -q tests/test_native_steward_reports.py -k report_publication_recovery
+```
+
 ## Optional Private Pack Mount Contract (`LOOPX_PRIVATE_VERIFY_TREES_DIR`)
 
 Maintainers with access to `loopx-project/loopx-verify-trees` may mount a local checkout by setting `LOOPX_PRIVATE_VERIFY_TREES_DIR` to the checkout root directory:
