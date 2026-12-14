@@ -123,6 +123,14 @@ def _require_git_diff_base(args: argparse.Namespace) -> str:
     return base_ref
 
 
+def _validate_directory_ancestors(path: Path, flag_name: str) -> None:
+    for candidate in (path, *path.parents):
+        if candidate.is_symlink() and not candidate.is_dir():
+            raise ValueError(f"{flag_name} must be a directory")
+        if candidate.exists() and not candidate.is_dir():
+            raise ValueError(f"{flag_name} must be a directory")
+
+
 def _resolve_goal_receipt_context(
     raw_goal_id: str | None,
     *,
@@ -137,21 +145,23 @@ def _resolve_goal_receipt_context(
     goal_id = validate_goal_id_path_segment(goal_id)
     if registry_path is None:
         raise ValueError("--goal-id receipt verification requires a registry path")
-    if runtime_root_arg is not None and not str(runtime_root_arg).strip():
-        raise ValueError("--runtime-root must not be empty")
+    expanded_runtime_arg: str | None = None
+    if runtime_root_arg is not None:
+        expanded_rt = _expand_cli_path(runtime_root_arg, "--runtime-root")
+        _validate_directory_ancestors(expanded_rt, "--runtime-root")
+        expanded_runtime_arg = str(expanded_rt)
     registry = load_registry(registry_path)
     try:
         runtime_root = resolve_runtime_root(
             registry,
-            runtime_root_arg,
+            expanded_runtime_arg,
             registry_path=registry_path,
         )
     except RuntimeError as exc:
         raise ValueError(
             "--runtime-root home directory could not be expanded"
         ) from exc
-    if runtime_root.is_file() or (runtime_root.is_symlink() and not runtime_root.is_dir()):
-        raise ValueError("--runtime-root must be a directory")
+    _validate_directory_ancestors(runtime_root, "--runtime-root")
     return goal_id, registry_path, runtime_root
 
 

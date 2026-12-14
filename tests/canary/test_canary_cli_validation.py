@@ -343,7 +343,9 @@ def test_canary_premerge_goal_id_and_runtime_root_fail_closed(
     for bad_runtime, expected in (
         ("   ", "--runtime-root must not be empty"),
         (str(file_runtime), "--runtime-root must be a directory"),
+        (str(file_runtime / "nested" / "rt"), "--runtime-root must be a directory"),
         (str(dangling_runtime), "--runtime-root must be a directory"),
+        (str(dangling_runtime / "nested" / "rt"), "--runtime-root must be a directory"),
     ):
         res = _run_canary_cli(
             "--format",
@@ -386,7 +388,25 @@ def test_canary_release_qualification_validates_paths_utf8_and_blank_flags(
             "--repo-root must be a directory",
         ),
         (
+            [
+                "--manifest-json",
+                str(valid_manifest),
+                "--repo-root",
+                str(file_repo / "nested" / "repo"),
+            ],
+            "--repo-root must be a directory",
+        ),
+        (
             ["--manifest-json", str(valid_manifest), "--repo-root", str(dangling_repo)],
+            "--repo-root must be a directory",
+        ),
+        (
+            [
+                "--manifest-json",
+                str(valid_manifest),
+                "--repo-root",
+                str(dangling_repo / "nested" / "repo"),
+            ],
             "--repo-root must be a directory",
         ),
         (

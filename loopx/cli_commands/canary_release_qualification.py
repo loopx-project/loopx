@@ -90,8 +90,11 @@ def build_canary_release_qualification_payload(args: argparse.Namespace) -> dict
             args.manifest_json, "--manifest-json"
         )
         repo_root = _expand_qualification_path(args.repo_root, "--repo-root")
-        if repo_root.is_file() or (repo_root.is_symlink() and not repo_root.is_dir()):
-            raise ValueError("--repo-root must be a directory")
+        for candidate in (repo_root, *repo_root.parents):
+            if (candidate.is_symlink() and not candidate.is_dir()) or (
+                candidate.exists() and not candidate.is_dir()
+            ):
+                raise ValueError("--repo-root must be a directory")
         raw_prior_stable_version = getattr(args, "prior_stable_version", None)
         prior_stable_version: str | None = None
         if raw_prior_stable_version is not None:
