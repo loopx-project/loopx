@@ -2,8 +2,9 @@
 
 import json
 import os
+import stat
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..agent_registry import registered_agent_ids_for_goal
 from ..control_plane.collaboration.inbox import acknowledge
@@ -14,6 +15,259 @@ from ..presentation.answer_instruction import collaboration_answer_instruction
 
 if TYPE_CHECKING:
     from ..control_plane.turn_driver.session_context import InboxDelivery
+
+
+_MAX_MANAGER_INBOX_JSON_BYTES = 128_000
+
+_ACTION_OPTION_RULES: tuple[tuple[str, str, frozenset[str], bool], ...] = (
+    ("peer_agent_id", "--peer-agent-id", frozenset({"request", "control"}), False),
+    ("require_host_route", "--require-host-route", frozenset({"request"}), True),
+    ("peer_thread_link", "--peer-thread-link", frozenset({"request"}), False),
+    ("peer_host_surface", "--peer-host-surface", frozenset({"request"}), False),
+    ("brief_file", "--brief-file", frozenset({"request"}), False),
+    ("parent_request_id", "--parent-request-id", frozenset({"request"}), False),
+    ("operation_id", "--operation-id", frozenset({"request", "control"}), False),
+    ("decision", "--decision", frozenset({"acknowledge"}), False),
+    ("reason", "--reason", frozenset({"acknowledge"}), False),
+    ("reply_text", "--reply-text", frozenset({"report"}), False),
+    ("phase", "--phase", frozenset({"report"}), False),
+    ("related_todo_id", "--related-todo-id", frozenset({"link"}), True),
+    ("evidence_id", "--evidence-id", frozenset({"link"}), True),
+    (
+        "channel_id",
+        "--channel-id",
+        frozenset({
+            "configure-read-scope",
+            "configure-delivery-scope",
+            "configure-ssh-read-scope",
+            "grant-delivery-target",
+            "revoke-delivery-target",
+        }),
+        False,
+    ),
+    ("ssh_host", "--ssh-host", frozenset({"configure-ssh-read-scope"}), False),
+    (
+        "read_goal_id",
+        "--read-goal-id",
+        frozenset({"configure-read-scope", "configure-ssh-read-scope"}),
+        True,
+    ),
+    ("offset", "--offset", frozenset({"status", "reconciliation"}), False),
+    ("limit", "--limit", frozenset({"status", "reconciliation"}), False),
+    (
+        "request_id",
+        "--request-id",
+        frozenset({
+            "read",
+            "acknowledge-return",
+            "acknowledge",
+            "link",
+            "report",
+            "status",
+            "reconciliation",
+            "control",
+        }),
+        False,
+    ),
+)
+
+_NON_EMPTY_IDENTIFIER_FLAGS: tuple[tuple[str, str], ...] = (
+    ("goal_id", "--goal-id"),
+    ("agent_id", "--agent-id"),
+    ("peer_agent_id", "--peer-agent-id"),
+    ("goal_instance_id", "--goal-instance-id"),
+    ("request_id", "--request-id"),
+    ("operation_id", "--operation-id"),
+    ("parent_request_id", "--parent-request-id"),
+    ("request_digest", "--request-digest"),
+    ("channel_id", "--channel-id"),
+    ("ssh_host", "--ssh-host"),
+    ("sender_id", "--sender-id"),
+    ("confirm_read", "--confirm-read"),
+    ("update_id", "--update-id"),
+    ("result_key", "--result-key"),
+    ("read_token", "--read-token"),
+    ("turn_instance_id", "--turn-instance-id"),
+    ("cursor", "--cursor"),
+    ("operation_cursor", "--operation-cursor"),
+    ("peer_thread_link", "--peer-thread-link"),
+    ("chat_url", "--chat-url"),
+)
+
+_NON_EMPTY_LIST_FLAGS: tuple[tuple[str, str], ...] = (
+    ("read_goal_id", "--read-goal-id"),
+    ("related_todo_id", "--related-todo-id"),
+    ("evidence_id", "--evidence-id"),
+    ("attachment_ref", "--attachment-ref"),
+)
+
+_READ_ONLY_ACTIONS = frozenset({"read", "status", "reconciliation"})
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _validate_non_empty_text(value: object, *, flag: str) -> str:
+    if not isinstance(value, str) or not value.strip() or _has_control_chars(value):
+        raise ValueError(f"{flag} must be a non-empty value without control characters")
+    return value
+
+
+def _expand_user_path(raw_path: object, *, flag: str) -> Path:
+    if not isinstance(raw_path, str) or not raw_path.strip() or _has_control_chars(raw_path):
+        raise ValueError(f"{flag} must be a non-empty path without control characters")
+    try:
+        return Path(raw_path).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} contains an unexpandable home directory") from exc
+
+
+def _validate_directory_option(raw_path: object, *, flag: str) -> str | None:
+    if raw_path is None:
+        return None
+    expanded = _expand_user_path(raw_path, flag=flag)
+    try:
+        st = os.lstat(expanded)
+    except FileNotFoundError:
+        for ancestor in expanded.parents:
+            try:
+                anc_st = os.lstat(ancestor)
+            except FileNotFoundError:
+                continue
+            except NotADirectoryError as exc:
+                raise ValueError(f"{flag} parent path must be a directory") from exc
+            except OSError as exc:
+                raise ValueError(f"{flag} cannot be accessed") from exc
+            if stat.S_ISLNK(anc_st.st_mode):
+                try:
+                    target_st = os.stat(ancestor)
+                except FileNotFoundError as exc:
+                    raise ValueError(f"{flag} parent path is a broken symlink") from exc
+                except OSError as exc:
+                    raise ValueError(f"{flag} cannot be accessed") from exc
+                if not stat.S_ISDIR(target_st.st_mode):
+                    raise ValueError(f"{flag} parent path must be a directory")
+            elif not stat.S_ISDIR(anc_st.st_mode):
+                raise ValueError(f"{flag} parent path must be a directory")
+            break
+        return str(expanded)
+    except NotADirectoryError as exc:
+        raise ValueError(f"{flag} parent path must be a directory") from exc
+    except OSError as exc:
+        raise ValueError(f"{flag} cannot be accessed") from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target_st = os.stat(expanded)
+        except FileNotFoundError as exc:
+            raise ValueError(f"{flag} is a broken symlink") from exc
+        except OSError as exc:
+            raise ValueError(f"{flag} cannot be accessed") from exc
+        if not stat.S_ISDIR(target_st.st_mode):
+            raise ValueError(f"{flag} must be a directory")
+    elif not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{flag} must be a directory")
+    return str(expanded)
+
+
+def _load_bounded_json_object(
+    raw_path: object,
+    *,
+    flag: str,
+    size_error: str,
+    non_object_error: str,
+    max_bytes: int = _MAX_MANAGER_INBOX_JSON_BYTES,
+) -> dict[str, Any]:
+    expanded = _expand_user_path(raw_path, flag=flag)
+    try:
+        st = os.lstat(expanded)
+    except FileNotFoundError as exc:
+        raise ValueError(f"{flag} does not exist") from exc
+    except NotADirectoryError as exc:
+        raise ValueError(f"{flag} parent path must be a directory") from exc
+    except OSError as exc:
+        raise ValueError(f"{flag} cannot be accessed") from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target_st = os.stat(expanded)
+        except FileNotFoundError as exc:
+            raise ValueError(f"{flag} is a broken symlink") from exc
+        except NotADirectoryError as exc:
+            raise ValueError(f"{flag} parent path must be a directory") from exc
+        except OSError as exc:
+            raise ValueError(f"{flag} cannot be accessed") from exc
+        if not stat.S_ISREG(target_st.st_mode):
+            raise ValueError(f"{flag} must be a regular file")
+    elif not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{flag} must be a regular file")
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(expanded, open_flags)
+    except OSError as exc:
+        raise ValueError(f"{flag} cannot be read") from exc
+    try:
+        fd_stat = os.fstat(fd)
+        if not stat.S_ISREG(fd_stat.st_mode):
+            raise ValueError(f"{flag} must be a regular file")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            raw = stream.read(max_bytes + 1)
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"{flag} cannot be read") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if len(raw) > max_bytes:
+        raise ValueError(size_error)
+    try:
+        parsed = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{flag} must contain valid UTF-8 JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(non_object_error)
+    return parsed
+
+
+def _public_safe_os_error(exc: OSError) -> str:
+    if exc.filename is not None or exc.filename2 is not None:
+        return exc.strerror or "filesystem operation failed"
+    return str(exc) or "filesystem operation failed"
+
+
+def _validate_manager_inbox_inputs(args: Any) -> tuple[str | None, str | None]:
+    action = args.manager_inbox_action
+    for attr, flag, allowed, truthy_only in _ACTION_OPTION_RULES:
+        value = getattr(args, attr, None)
+        present = bool(value) if truthy_only else value is not None
+        if present and action not in allowed:
+            raise ValueError(f"{flag} is not supported for manager-inbox {action}")
+    if getattr(args, "execute", False) and action in _READ_ONLY_ACTIONS:
+        raise ValueError(f"--execute is not supported for manager-inbox {action}")
+    for attr, flag in _NON_EMPTY_IDENTIFIER_FLAGS:
+        value = getattr(args, attr, None)
+        if value is not None:
+            _validate_non_empty_text(value, flag=flag)
+    for attr, flag in _NON_EMPTY_LIST_FLAGS:
+        values = getattr(args, attr, None)
+        if values:
+            for item in values:
+                _validate_non_empty_text(item, flag=flag)
+    request_revision = getattr(args, "request_revision", None)
+    if request_revision is not None and (isinstance(request_revision, bool) or request_revision <= 0):
+        raise ValueError("--request-revision must be positive")
+    context_directory = _validate_directory_option(
+        getattr(args, "codex_context_dir", None), flag="--codex-context-dir",
+    )
+    context_root = _validate_directory_option(
+        getattr(args, "codex_context_root", None), flag="--codex-context-root",
+    )
+    return context_directory, context_root
 
 
 class ManagerInboxCommandError(ValueError):
@@ -319,7 +573,7 @@ def register_manager_inbox(subparsers, add_format):
     parser.add_argument("--attention-only", action="store_true",
                         help="For read: page through incoming briefs, summaries of partial conclusions and open sent requests.")
     parser.add_argument(
-        "--phase", choices=("decision", "conclusion"), default="conclusion"
+        "--phase", choices=("decision", "conclusion"), default=None
     )
     parser.add_argument("--reply-text")
     parser.add_argument("--remaining-work", help="For report: accepted work still owed after this partial conclusion; pair with --resume-when. No Todo or execution is created.")
@@ -346,8 +600,8 @@ def register_manager_inbox(subparsers, add_format):
         help="For Markdown read: verified per-call tool output budget for an inline page. "
              "The host's native declaration also limits it.",
     )
-    parser.add_argument("--offset", type=int, default=0)
-    parser.add_argument("--limit", type=int, default=8)
+    parser.add_argument("--offset", type=int, default=None)
+    parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--cursor", help="For read: continue with a request, peer result or native child result cursor.")
     parser.add_argument("--operation-cursor", help="For read: continue the independent original-operation page.")
     parser.add_argument("--decision", choices=("adopt", "defer", "reject", "no_change"))
@@ -409,11 +663,14 @@ def _native_opening(args, registry_path, runtime_root, *, session, confirmation,
 
 def handle_manager_inbox(args, registry_path, runtime_root):
     fmt = getattr(args, "subcommand_format", None) or getattr(args, "format", None)
+    session = None
+    max_inline_output_bytes = None
     try:
         context_directory = getattr(args, "codex_context_dir", None)
         context_root = getattr(args, "codex_context_root", None)
         if args.manager_inbox_action != "read" and (context_directory is not None or context_root is not None):
             raise ValueError("Codex context location is only supported for read")
+        context_directory, context_root = _validate_manager_inbox_inputs(args)
         remainder = getattr(args, "remaining_work", None)
         resume = getattr(args, "resume_when", None)
         attention_only = getattr(args, "attention_only", False)
@@ -438,7 +695,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 raise ValueError("--remaining-work and --resume-when require report and each other")
         if args.manager_inbox_action == "original-conversation":
             from ..control_plane.collaboration.peers import original_conversation_request
-            if not args.conversation_operation or not args.conversation_file:
+            if not args.conversation_operation or getattr(args, "conversation_file", None) is None:
                 raise ValueError("--conversation-operation and --conversation-file are required")
             caller_goal_ref = None
             if args.goal_instance_id is not None:
@@ -446,16 +703,17 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 if not args.goal_id:
                     raise ValueError("--goal-instance-id requires --goal-id")
                 caller_goal_ref = exact_goal_ref(args.goal_id, args.goal_instance_id)
-            with Path(args.conversation_file).open("rb") as stream:
-                raw = stream.read(128001)
-            if len(raw) > 128000:
-                raise ValueError("original conversation parameters are too large")
-            parameters = json.loads(raw)
-            if not isinstance(parameters, dict) or any(key in parameters for key in ("operation", "requester", "coordination_runtime_root")):
+            parameters = _load_bounded_json_object(
+                args.conversation_file,
+                flag="--conversation-file",
+                size_error="original conversation parameters are too large",
+                non_object_error="conversation parameters cannot assert source identity or routing",
+            )
+            if any(key in parameters for key in ("operation", "requester", "coordination_runtime_root")):
                 raise ValueError("conversation parameters cannot assert source identity or routing")
             result = original_conversation_request(runtime_root, registry_path, args.goal_id, args.agent_id,
                 operation=args.conversation_operation, parameters=parameters, caller_goal_ref=caller_goal_ref,
-                **({"chat_url": args.chat_url} if args.chat_url else {}))
+                **({"chat_url": args.chat_url} if getattr(args, "chat_url", None) is not None else {}))
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         if any(getattr(args, key, None) is not None for key in ("conversation_operation", "conversation_file", "chat_url")):
@@ -478,13 +736,14 @@ def handle_manager_inbox(args, registry_path, runtime_root):
             if not receiver:
                 raise ValueError("control requires the original receiver in --peer-agent-id")
             parameters = {}
-            if args.control_file:
-                with Path(args.control_file).open("rb") as stream:
-                    raw = stream.read(128_001)
-                if len(raw) > 128_000:
-                    raise ValueError("request control parameters are too large")
-                parameters = json.loads(raw)
-                if not isinstance(parameters, dict) or "operation_id" in parameters:
+            if getattr(args, "control_file", None) is not None:
+                parameters = _load_bounded_json_object(
+                    args.control_file,
+                    flag="--control-file",
+                    size_error="request control parameters are too large",
+                    non_object_error="control parameters must be an object; use --operation-id for retry identity",
+                )
+                if "operation_id" in parameters:
                     raise ValueError("control parameters must be an object; use --operation-id for retry identity")
             if args.control_operation in {"revise", "cancel"}:
                 parameters["operation_id"] = args.operation_id
@@ -567,11 +826,11 @@ def handle_manager_inbox(args, registry_path, runtime_root):
         if args.manager_inbox_action == "request":
             from ..control_plane.collaboration.peers import request
             from ..control_plane.collaboration.peer_host_route import resolve_peer_host_route
-            if not args.brief_file:
+            if getattr(args, "brief_file", None) is None:
                 raise ValueError("--brief-file is required for a peer request")
             if args.peer_agent_id not in registered_agent_ids_for_goal(goal):
                 raise _same_goal_peer_refusal(args.goal_id, args.agent_id, args.peer_agent_id)
-            if (args.peer_thread_link or args.peer_host_surface) and not args.require_host_route:
+            if (args.peer_thread_link is not None or args.peer_host_surface is not None) and not args.require_host_route:
                 raise ValueError("peer host selection requires --require-host-route")
             route = None
             if args.require_host_route:
@@ -601,12 +860,14 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                         f"peer host route {route['status']}: {route['reason']}; "
                         "no request was recorded"
                     )
-            with Path(args.brief_file).open("rb") as stream:
-                raw = stream.read(128_001)
-            if len(raw) > 128_000:
-                raise ValueError("peer brief file is too large")
+            brief_payload = _load_bounded_json_object(
+                args.brief_file,
+                flag="--brief-file",
+                size_error="peer brief file is too large",
+                non_object_error="brief must be an object",
+            )
             result = request(runtime_root, registry_path, args.goal_id, args.agent_id,
-                             args.peer_agent_id, args.operation_id, json.loads(raw), args.parent_request_id,
+                             args.peer_agent_id, args.operation_id, brief_payload, args.parent_request_id,
                              host_route=route["selected_route"] if route is not None else None)
             if route is not None:
                 selected = route["selected_route"]
@@ -689,7 +950,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 args.goal_id,
                 args.agent_id,
                 args.request_id or "",
-                args.phase,
+                getattr(args, "phase", None) or "conclusion",
                 args.reply_text or "",
                 update_id=getattr(args, "update_id", None),
                 attachment_refs=getattr(args, "attachment_ref", None),
@@ -716,15 +977,21 @@ def handle_manager_inbox(args, registry_path, runtime_root):
             )
             from ..control_plane.collaboration.inbox import read_inbox_transaction
 
+            raw_offset = getattr(args, "offset", None)
+            raw_limit = getattr(args, "limit", None)
             with collaboration_goal_scope(registry_path, goal_id=args.goal_id, agents=(args.agent_id,)) as scope:
                 result = read_inbox_transaction(runtime_root, {
                     "operation": "reconciliation", "goal_id": args.goal_id, "agent_id": args.agent_id,
-                    "request_id": args.request_id, "offset": args.offset, "limit": args.limit,
+                    "request_id": args.request_id,
+                    "offset": 0 if raw_offset is None else raw_offset,
+                    "limit": 8 if raw_limit is None else raw_limit,
                     "escalate_after_seconds": args.escalate_after_seconds,
                 }, scope=scope)
         elif args.manager_inbox_action == "status":
             from ..capabilities.manager_context.tracking import followthrough_page, query
 
+            raw_offset = getattr(args, "offset", None)
+            raw_limit = getattr(args, "limit", None)
             result = {
                 "ok": True,
                 **query(
@@ -734,8 +1001,8 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     owner_scope=True,
                     request_id=args.request_id,
                     agent_id=args.agent_id,
-                    offset=args.offset,
-                    limit=args.limit,
+                    offset=0 if raw_offset is None else raw_offset,
+                    limit=8 if raw_limit is None else raw_limit,
                 ),
             }
             result["rows"] = followthrough_page(runtime_root, result)
@@ -760,8 +1027,15 @@ def handle_manager_inbox(args, registry_path, runtime_root):
             "error_code": exc.error_code,
             **exc.details,
         }
-    except (OSError, ValueError) as exc:
-        result = {"ok": False, "error": str(exc), **lock_timeout_error_fields(exc)}
+    except OSError as exc:
+        lock_fields = lock_timeout_error_fields(exc)
+        result = {
+            "ok": False,
+            "error": str(exc) if lock_fields else _public_safe_os_error(exc),
+            **lock_fields,
+        }
+    except (ValueError, RuntimeError) as exc:
+        result = {"ok": False, "error": str(exc)}
     if args.manager_inbox_action == "read" and fmt == "markdown" and result["ok"]:
         body, ok = _read_markdown(
             result,
