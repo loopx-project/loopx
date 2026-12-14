@@ -39,6 +39,7 @@ DIRECT_LOADER_ALLOWLIST = {
     "loopx/cli_commands/registry_authority_read.py",
     "loopx/configure_goal.py",
     "loopx/control_plane/collaboration/goal_instance_scope.py",
+    "loopx/control_plane/collaboration/links.py",
     "loopx/control_plane/collaboration/peers.py",
     "loopx/control_plane/collaboration/request_control_source.py",
     "loopx/control_plane/collaboration/request_amendment.py",
@@ -63,6 +64,7 @@ DIRECT_LOADER_ALLOWLIST = {
 # Storage-location readers grant no runtime action. Exceptions name the exact
 # functions; another direct loader in any listed module must still fail.
 METADATA_READER_FUNCTIONS = {
+    "loopx/control_plane/collaboration/links.py": {"_request_todos"},
     "loopx/runtime.py": {"_archive_source_goal_refs"},
     "loopx/capabilities/native_chat/project_context.py": {"coordination_runtime_root"},
     "loopx/capabilities/native_chat/steward_commands.py": {"native_goal_source"},
@@ -113,6 +115,16 @@ def _assert_recreation_reader_is_location_only(tree: ast.Module) -> None:
     }
 
 
+def test_linked_todos_read_only_the_registry_root() -> None:
+    # The registry locates the store. Exact GoalRef and canonical storage own Todo reads.
+    source = (REPO_ROOT / "loopx/control_plane/collaboration/links.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    loaders = [node for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == "load_project_registry"]
+    assert len(loaders) == 1
+    expected = ast.parse('load_project_registry(scope.registry_path).get("common_runtime_root")', mode="eval").body
+    assert any(ast.dump(node) == ast.dump(expected) for node in ast.walk(tree) if isinstance(node, ast.Call))
+
+
 def test_direct_project_registry_loaders_have_source_session_denial() -> None:
     callers: set[str] = set()
     for path in iter_python_sources(REPO_ROOT / "loopx"):
@@ -155,7 +167,7 @@ def test_direct_project_registry_loaders_have_source_session_denial() -> None:
     closeout_tree = ast.parse(
         (REPO_ROOT / "loopx/control_plane/quota/execution_preparation.py").read_text(encoding="utf-8")
     )
-    _assert_direct_loader_functions(closeout_tree, {"commit_execution_loss_closeout"})
+    _assert_direct_loader_functions(closeout_tree, {"_run_administrative_closeout_commit"})
     # Metadata discovery and named lifecycle/settings owners grant no generic
     # runtime admission. Keep every exception at its exact function; HTTP and
     # native creation tests additionally prove the executable refusal boundary.
