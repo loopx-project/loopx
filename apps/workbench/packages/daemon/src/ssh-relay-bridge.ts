@@ -16,7 +16,7 @@ export const SSH_RELAY_PORT_BASE = 18796;
 export const SSH_RELAY_PORT_SPAN = 200;
 
 export const LOOPX_INSTALL_COMMAND =
-  'curl -fsSL https://raw.githubusercontent.com/loopx-project/loopx/main/scripts/install.sh | bash';
+  'curl -fsSL https://raw.githubusercontent.com/loopx-project/loopx/main/scripts/install-from-github.sh | bash';
 export const NODE_UPGRADE_COMMAND = 'nvm install 24 && nvm alias default 24';
 
 export type SshTunnelFailure =
@@ -321,6 +321,7 @@ const REMOTE_PROBE_SCRIPT = [
   '    [ -x "$d/bin/node" ] && PATH="$d/bin:$PATH" && break',
   '  done',
   'fi',
+  'export PATH',
   'bin="$HOME/.local/bin/loopx"',
   '[ -x "$bin" ] || bin="$(command -v loopx 2>/dev/null || true)"',
   'node_bin="$(command -v node 2>/dev/null || true)"',
@@ -332,6 +333,16 @@ const REMOTE_PROBE_SCRIPT = [
   '  wb_json="$("$bin" workbench status --format json 2>/dev/null || true)"',
   '  wb_one="$(printf "%s" "$wb_json" | tr "\\r\\n" "  ")"',
   '  printf "WORKBENCH_STATUS=%s\\n" "$wb_one"',
+  '  wb_dir=""',
+  '  for cand in "${LOOPX_WORKBENCH_DIR:-}" "${LOOPX_WORKBENCH_BUNDLED_DIR:-}" "${LOOPX_WORKBENCH_HOME:-}/apps/workbench" "$HOME/.local/share/loopx-workbench/apps/workbench" "$HOME/.local/share/loochat/apps/workbench" "$HOME/.local/share/loopx/current/apps/workbench"; do',
+  '    [ -n "$cand" ] && [ -f "$cand/packages/daemon/dist/index.js" ] && wb_dir="$cand" && break',
+  '  done',
+  '  if [ -z "$wb_dir" ] && [ -d "$HOME/.local/share/loopx/releases" ]; then',
+  '    for rel in $(ls -1d "$HOME/.local/share/loopx/releases"/* 2>/dev/null | sort -r); do',
+  '      [ -f "$rel/apps/workbench/packages/daemon/dist/index.js" ] && wb_dir="$rel/apps/workbench" && break',
+  '    done',
+  '  fi',
+  '  printf "WORKBENCH_DIR=%s\\n" "$wb_dir"',
   'fi',
 ].join('\n');
 
@@ -347,6 +358,7 @@ const REMOTE_BOOTSTRAP_SCRIPT = [
   '    [ -x "$d/bin/node" ] && PATH="$d/bin:$PATH" && break',
   '  done',
   'fi',
+  'export PATH',
   'IFS= read -r HUB_URL',
   'IFS= read -r HUB_TOKEN',
   '[ -n "$HUB_URL" ] && [ -n "$HUB_TOKEN" ] || { echo "missing hub credentials on stdin" >&2; exit 2; }',
@@ -504,12 +516,25 @@ export async function probeRemoteSshHost(
     }
   }
 
+  const workbenchState = typeof wbStatus?.state === 'string' ? wbStatus.state : undefined;
+  const hasWorkbenchDirKey = Object.prototype.hasOwnProperty.call(kv, 'WORKBENCH_DIR');
+  if (hasWorkbenchDirKey && !kv.WORKBENCH_DIR && workbenchState !== 'running') {
+    return {
+      alias,
+      ok: false,
+      code: 'workbench_missing',
+      error: `LoopX Workbench bundle is not installed on ${alias}.`,
+      remediationCommand: LOOPX_INSTALL_COMMAND,
+      details,
+    };
+  }
+
   return {
     alias,
     ok: true,
     details: {
       ...details,
-      ...(typeof wbStatus?.state === 'string' ? { workbenchState: wbStatus.state } : {}),
+      ...(workbenchState ? { workbenchState } : {}),
     },
   };
 }
@@ -530,26 +555,6 @@ export async function bootstrapRemoteWorkbenchOverSsh(
     { input: `${hubUrl}\n${opts.joinToken}\n`, timeoutMs: 45_000 },
   );
 
-  if (result.code !== 0) {
-    const detail = summarizeSshStderr(result.stderr) || summarizeSshStderr(result.stdout);
-    const err = new Error(
-      detail || `Failed to start LoopX Workbench on ${opts.alias} (exit ${result.code}).`,
-    ) as Error & { sshCode?: SshProbeFailure; remediationCommand?: string };
-    if (result.code === 127 || detail.toLowerCase().includes('loopx not found')) {
-      err.sshCode = 'loopx_missing';
-      err.remediationCommand = LOOPX_INSTALL_COMMAND;
-    } else if (detail.toLowerCase().includes('node.js 24.21.0')) {
-      err.sshCode = 'node_too_old';
-      err.remediationCommand = NODE_UPGRADE_COMMAND;
-    } else if (detail.toLowerCase().includes('workbench')) {
-      err.sshCode = 'workbench_missing';
-      err.remediationCommand = LOOPX_INSTALL_COMMAND;
-    } else {
-      err.sshCode = classifySshFailure(result.stderr, result.code);
-    }
-    throw err;
-  }
-
   let parsed: Record<string, unknown> | null = null;
   try {
     const trimmed = result.stdout.trim();
@@ -559,17 +564,24 @@ export async function bootstrapRemoteWorkbenchOverSsh(
     parsed = null;
   }
 
-  if (parsed && parsed.ok === false) {
-    const msg = typeof parsed.error === 'string' ? parsed.error : `Workbench failed to start on ${opts.alias}.`;
-    const err = new Error(msg) as Error & { sshCode?: SshProbeFailure; remediationCommand?: string };
-    if (msg.toLowerCase().includes('node.js 24.21.0')) {
+  if (result.code !== 0 || (parsed && parsed.ok === false)) {
+    const parsedMsg = typeof parsed?.error === 'string' ? parsed.error : '';
+    const detail = parsedMsg || summarizeSshStderr(result.stderr) || summarizeSshStderr(result.stdout);
+    const err = new Error(
+      detail || `Failed to start LoopX Workbench on ${opts.alias} (exit ${result.code}).`,
+    ) as Error & { sshCode?: SshProbeFailure; remediationCommand?: string };
+    const lower = detail.toLowerCase();
+    if (result.code === 127 || lower.includes('loopx not found')) {
+      err.sshCode = 'loopx_missing';
+      err.remediationCommand = LOOPX_INSTALL_COMMAND;
+    } else if (lower.includes('node.js 24.21.0')) {
       err.sshCode = 'node_too_old';
       err.remediationCommand = NODE_UPGRADE_COMMAND;
-    } else if (msg.toLowerCase().includes('workbench')) {
+    } else if (lower.includes('workbench')) {
       err.sshCode = 'workbench_missing';
       err.remediationCommand = LOOPX_INSTALL_COMMAND;
     } else {
-      err.sshCode = 'ssh_failed';
+      err.sshCode = classifySshFailure(result.stderr, result.code);
     }
     throw err;
   }

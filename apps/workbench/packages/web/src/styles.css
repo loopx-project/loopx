@@ -9311,6 +9311,65 @@ div.file-card:hover { background: var(--surface); }
   padding-top: 4px;
 }
 
+.host-pop-ssh-list {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.host-discovered-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.host-discovered-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.host-discovered-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.host-discovered-filter {
+  width: 170px;
+  max-width: 100%;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12.5px;
+}
+
+.host-discovered-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.host-discovered-row .panel-row-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--mono);
+  font-size: 13.5px;
+}
+
+.host-discovered-toggle {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+
 .host-add-modes {
   display: inline-flex;
   align-self: flex-start;

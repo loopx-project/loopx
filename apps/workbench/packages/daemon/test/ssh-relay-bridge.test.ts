@@ -110,9 +110,20 @@ test('probeRemoteSshHost returns actionable diagnostics for missing loopx, old n
       stderr: '',
     }),
   });
-  assert.equal(missingWorkbench.ok, false);
-  assert.equal(missingWorkbench.code, 'workbench_missing');
-  assert.equal(missingWorkbench.remediationCommand, LOOPX_INSTALL_COMMAND);
+  const missingWorkbenchDir = await probeRemoteSshHost('devbox', {
+    runCommand: async (): Promise<SshCommandResult> => ({
+      code: 0,
+      stdout:
+        'LOOPX_BIN=/home/user/.local/bin/loopx\n' +
+        'NODE_VERSION=v24.24.0\n' +
+        'WORKBENCH_STATUS={"ok":true,"state":"stopped"}\n' +
+        'WORKBENCH_DIR=\n',
+      stderr: '',
+    }),
+  });
+  assert.equal(missingWorkbenchDir.ok, false);
+  assert.equal(missingWorkbenchDir.code, 'workbench_missing');
+  assert.equal(missingWorkbenchDir.remediationCommand, LOOPX_INSTALL_COMMAND);
 });
 
 test('HostRegistry.addSsh rejects unknown aliases and unready hosts without creating entries or tunnels', async () => {
@@ -262,7 +273,7 @@ test('HostRegistry.addSsh rolls back host entry and stops tunnel when remote boo
       runCommand: async (_cmd: string, _args: string[], opts?: { input?: string }): Promise<SshCommandResult> => {
         if (opts?.input !== undefined) {
           return {
-            code: 0,
+            code: 1,
             stdout: '{"ok":false,"error":"Workbench build is missing"}\n',
             stderr: '',
           };
@@ -279,7 +290,11 @@ test('HostRegistry.addSsh rolls back host entry and stops tunnel when remote boo
   try {
     await assert.rejects(
       hosts.addSsh({ alias: 'devbox' }),
-      (err: unknown) => err instanceof HttpError && err.status === 422 && err.details?.code === 'workbench_missing',
+      (err: unknown) =>
+        err instanceof HttpError
+        && err.status === 422
+        && err.message === 'Workbench build is missing'
+        && err.details?.code === 'workbench_missing',
     );
     assert.equal(children.length, 1);
     assert.equal(children[0].killed, true);

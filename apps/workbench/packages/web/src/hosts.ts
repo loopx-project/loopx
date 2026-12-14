@@ -43,9 +43,37 @@ export function hostProblem(code: HostFailure | undefined, detail?: string): str
 // switcher does not blink out and in.
 let known: HostInfo[] = [];
 let knownLoaded = false;
+let knownSshAliases: string[] = [];
+let knownSshLoaded = false;
 
 /** How often the machines are asked about while the page is in front. */
 const HOSTS_POLL_MS = 10_000;
+
+/** Explicit SSH Host aliases discovered locally from ~/.ssh/config (read-only, no SSH traffic). */
+export function useSshAliases(token: string): { aliases: string[]; loaded: boolean; reload: () => Promise<void> } {
+  const [state, setState] = useState({ aliases: knownSshAliases, loaded: knownSshLoaded });
+  const reload = useCallback(async () => {
+    if (!token) return;
+    try {
+      const { aliases } = await new Api(token).sshHostAliases();
+      const changed = !knownSshLoaded || JSON.stringify(aliases) !== JSON.stringify(knownSshAliases);
+      knownSshAliases = aliases;
+      knownSshLoaded = true;
+      if (changed) setState({ aliases, loaded: true });
+    } catch {
+      if (!knownSshLoaded) {
+        knownSshLoaded = true;
+        setState({ aliases: knownSshAliases, loaded: true });
+      }
+    }
+  }, [token]);
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  return { ...state, reload };
+}
 
 /**
  * The hub's other machines, kept fresh. `loaded` is false until the hub has answered once: until
