@@ -48,6 +48,30 @@ export function captureLinkToken(href: string = location.href): 'kept' | 'none' 
   return 'kept';
 }
 
+// Loopback only controls the import affordance. It never grants access.
+export function canImportLocalLogin(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    return (url.protocol === 'http:' || url.protocol === 'https:')
+      && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  } catch { return false; }
+}
+
+/** Read only a user-selected Workbench .env. Never evaluate shell syntax,
+ * infer a token from other keys, or send the file to the daemon. */
+export async function localLoginCandidate(file: File): Promise<string | null> {
+  if (file.name !== '.env' || !file.size || file.size > 64 * 1024) return null;
+  const values = new Set<string>();
+  for (const line of (await file.text()).split(/\r?\n/)) {
+    const match = line.match(/^\s*(?:export\s+)?(?:LOOPX_WORKBENCH|LOOCHAT|CALLI|RAH)_TOKEN\s*=\s*(.*)$/);
+    if (!match || !match[1]) continue;
+    const literal = match[1].match(/^(["']?)([A-Za-z0-9._~+/=-]+)\1(?:\s+#.*)?\s*$/);
+    if (!literal || literal[2].startsWith('wl_')) return null;
+    values.add(literal[2]);
+  }
+  return values.size === 1 ? [...values][0] : null;
+}
+
 export type LinkTokenScope = 'read' | 'operator';
 
 export type AuthKind =
@@ -71,7 +95,10 @@ export class AuthKindError extends Error {
 export async function fetchAuthKind(token: string | undefined, signal?: AbortSignal): Promise<AuthKind> {
   let res: Response;
   try {
-    res = await fetch('/api/auth/kind', { headers: token ? { Authorization: `Bearer ${token}` } : {}, signal });
+    res = await fetch('/api/auth/kind', {
+      headers: token ? { Authorization: `Bearer ${token}` } : {}, signal,
+      mode: 'same-origin', redirect: 'error', cache: 'no-store',
+    });
   } catch (cause) {
     if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
     throw new AuthKindError('unreachable');
