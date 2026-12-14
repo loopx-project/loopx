@@ -278,21 +278,35 @@ Complete Turn 来源。已保存的执行尝试和受支持的回滚继续使用
 
 #### 5.7.1 Workbench 的职责迁移与代码退役
 
-以 [Workbench 的督办服务](../../../apps/workbench/packages/daemon/src/steward-supervision.ts)
-为例，先收敛授权和通知判断，再迁移巡检。**管家决定是否跟进委派，Workbench 负责
-读取会话事实、校验授权和执行宿主操作。** 下面按调用方列出拟议改动。
+[#10982](https://github.com/loopx-project/loopx/pull/10982) 合入后，普通会话的恢复由
+[Workbench 督办服务](../../../apps/workbench/packages/daemon/src/steward-supervision.ts)处理。
+**管家判断是否需要跟进委派，Workbench 核对宿主授权并执行操作。** 下表按
+`fe0431720c` 核对调用方。
 
-| 现有路径 | 收敛后的职责与删除条件 |
+| 已落地的职责 | 仍需保留或验证的边界 |
 | --- | --- |
-| [Web 端](../../../apps/workbench/packages/web/src/loopx/supervision.ts)的 `executeLoopSupervision` 和 `useLoopMatterState` 都能逐项授权。后台在派发时调用 `autoGrantLoopTaskIfEligible`，还会定期调用 `reconcileStandingLoopSupervision` 补授权。 | 先让后台用同一条规则处理范围启停、新任务派发和重启补查。保留逐任务授权作为操作边界，显式撤销优先。范围接口能回读已授权、已撤销和跳过原因后，删除 Web 端的批量授权与撤销循环、`selectTasksForStandingSupervision` 自动补授及本地补授尝试记录。前端只提交用户选择并呈现回执。 |
-| [派发](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts)和[主会话唤醒](../../../apps/workbench/packages/daemon/src/steward-main-wake.ts)用 `willAutoRetryFailedTask`、`willAutoReviewIdleTask` 预测是否暂缓通知，`tick` 再判断是否执行。 | 让普通会话的重试和评审路径在安排动作时记录对应任务和 Turn 的处理状态。派发与唤醒共读该状态，移除对未来动作的预测。保留发送前的新旧 Turn 核对和执行前的授权复核。若动作被撤销、耗尽或中断，重新检查是否仍欠原对话一次通知。 |
-| `tick` 扫描线程，`emitPeriodicLoopPatrolSummaries` 按父会话重算阻塞、待验收和摘要指纹。 | 将 `inspectTurn`、`detectNoProgressLoop`、`parseWorkerCloseout` 的结果按授权投影为会话事实。两种管家触发方式共用这些事实和[委派观察](../../../loopx/control_plane/collaboration/steward_monitor_presets.ts)的 `evaluateDelegationObservation`。仅对能核实原委派关联的工作，由管家统一判断停滞、合并提醒。覆盖原有提醒及去重后，移除该范围的定时汇总和为它重复进行的扫描。 |
-| `reviewTask` 既收集证据，也能触发返工。[收件箱](../../../apps/workbench/packages/daemon/src/steward-inbox.ts)展示问题、告警与验收结果。 | 保留普通会话的错误分类、限次重试、授权检查和人工验收入口。把证据读取与返工发送分开。自报完成仍待核验，管家读取已有评审结论，避免再次发起同一轮评审。已由 Goal 接管时，停用 Workbench 对该工作的自动重试和返工，收件箱只展示原执行链返回的状态。 |
+| 范围变更、派发和启动补查共用 `applyStandingGrant`。[Web 端](../../../apps/workbench/packages/web/src/loopx/supervision.ts)不再批量授权，也不从浏览器存储推断权限。 | 保留逐任务授权和跳过原因。再次启用范围可以恢复因范围关闭而撤销的授权，不能覆盖用户对单项任务的撤销。 |
+| [派发](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts)调用 `queueRecovery`。[主会话唤醒](../../../apps/workbench/packages/daemon/src/steward-main-wake.ts)按任务和 Turn 核对待处理状态，不再预测是否自动重试或评审。 | 待处理状态在进程内。执行前重查授权，撤销或耗尽时重新检查原通知。重启后保留去重与过期检查，不能把内存记录当作持久投递回执。 |
+| 按父会话定时汇总的路径已移除。普通会话仍用 `inspectTurn`、`detectNoProgressLoop` 和 `parseWorkerCloseout` 检查运行状态。 | 两种管家触发方式仍需在同一批已核实委派上对照[委派观察](../../../loopx/control_plane/collaboration/steward_monitor_presets.ts)的 `evaluateDelegationObservation`，核对遗漏、重复提醒和额外调用。 |
+| Goal 接管的线程不进入外层自动重试和返工。普通任务的 `reviewTask` 仍能读取证据并派发返工。[收件箱](../../../apps/workbench/packages/daemon/src/steward-inbox.ts)展示问题、告警和评审结果。 | 将证据读取与返工派发分开，跨触发方式复用同一轮评审结论。保留限次重试与人工验收，自报完成仍待核验。 |
 
 **切换边界。** 管家的观察范围与宿主的操作授权分开保存。开启 Monitor 不得自动授予重试或返工权限。
 沿原派发记录核对委派 ID、版本、任务、Turn 和回传目标。向管家提供所需的状态和证据引用，
 不复制会话全文。若两个入口同时要求返工，执行方按同一任务、Turn 和评审轮次只受理一次。
 结果未知时先查原回执。Workbench 的临时错误恢复仍遵守认证失效和额度耗尽时的暂停条件。
+
+**切换前的候选验证。** 以下三条路径分别验证，尚未把 Workbench 派发与 Core 的原始委派逐条关联。
+
+| 问题 | 观察结果 | 限制 |
+| --- | --- | --- |
+| 两个入口会重复评审同一份报告吗？ | [#11175](https://github.com/loopx-project/loopx/pull/11175) 的 `703547e451` 上，两次并发 HTTP 评审返回同一份待核验结论，只保存一条记录。基线保存了两条。 | 守护进程只在同一进程内共享进行中的评审，重启后失效。 |
+| 重启后原会话能收到暂缓发送的通知吗？ | [#11177](https://github.com/loopx-project/loopx/pull/11177) 的 `a30dced58f` 上，编译后的 macOS 守护进程使用 SQLite 和模拟适配器，原路由未变时投递一次。解绑、更换 Goal、替换实例或为旧绑定补上实例时均保留待发记录，不投递。 | 新旧绑定都没有实例标识时，无法辨别同名 Goal 重建。此前 Linux 验证覆盖的是 `a4d34eacc3`。 |
+| 修订后的请求何时超时？ | [#11200](https://github.com/loopx-project/loopx/pull/11200) 的 `de8b40c939` 上，请求在 00:00 送达，09:00 修订。到 12:59:59 两个 Core 入口均未提醒。13:00 接收方收件箱只显示一条第二版提醒，重放和两个入口的后续检查均未重复提醒。 | 使用 Debian ARM64、File 和 SQLite、受控时钟及本地收件箱。Goal 绑定缺失、正在退役或相互冲突时均未写入新回执。未测试外部投递。 |
+
+在 #11177 的 `c54fda9fac` 上，主会话换绑 Goal 实例后，同一客户端请求的并发重试和落库后重试
+均被拒绝。恢复原绑定后返回原任务。选择代理期间换绑不会占用请求键。仅凭客户端请求键无法
+识别 Core 委派。在 #11200 的 `eab38c22db` 上，提醒缺少绑定时 Chat 保留原答复。补齐绑定后，
+接收方只看到一条提醒。Workbench 能读回这段历史，尚不能证明守护进程完成了投递。
 
 **验收示例。** 在没有子任务时开启督办并明确授权后续任务，关闭页面后派发任务，再重启后台并重开页面。
 任务只能获得一次有效授权。随后撤销该授权，重开页面或后台补查均不得恢复它。
@@ -360,7 +374,28 @@ Complete Turn 来源。已保存的执行尝试和受支持的回滚继续使用
 其中 41,061 项有结果。[补充任务](https://github.com/loopx-project/loopx/actions/runs/47269218908)
 在 Linux x86_64、Python 3.11.18 下通过，补齐原任务缺少结果的 3,260 项。选中与报告的用例
 标识摘要一致，与原任务的结果没有重叠，全部收集用例现均有结果。这份验收记录适用于该
-冻结版本。后续版本和安装版 Workbench 的 Linux 组合验收仍开放。
+冻结版本。后续版本需单独验收。
+
+**Linux 安装版 Workbench 恢复。** 在
+[`c5b76b3d23`](https://github.com/loopx-project/loopx/tree/c5b76b3d23e96b516ea724abf11530a8cd7be316)
+上，Debian 12 ARM64 使用 `--no-service` 安装 Workbench，守护进程调用安装版 Core 2.4.3 CLI。
+原生 Codex 0.177.4 使用 bubblewrap 0.8.0 和固定响应的本地提供方。File 和 SQLite 上缺少
+`.codex` 目录时，Worker 命令都未启动。独立校验发现产物缺失，显式重试只重复校验，
+没有调用宿主或扣额。
+
+测试环境负责人补回目录后，新 Turn 完成原 Todo，后续修订沿用新的一对角色会话。
+各后端共扣额两次，重放两次成功记录没有再扣额。守护进程重启后，三份回执均可由各自的
+Controller 读回，另一 Controller 和 Worker 的读取均被拒绝。日志、会话原文和扣额记录
+逐字节保留。本轮覆盖守护进程 API 与 CLI，未覆盖浏览器、Core HTTP 和自动恢复。
+
+后续 Debian ARM64 验证使用 [#11172](https://github.com/loopx-project/loopx/pull/11172)
+的 `8eea01935a` 和 Workbench `a4d34eacc3`。在 File 和 SQLite 上，重启后 Chromium 在
+1280 和 390 像素宽度下都能显示失败和已提交的 Turn。CLI 不可用时，守护进程返回 409，
+页面禁用发送。恢复 CLI 后读回同一 Turn 标识，日志、会话原文和扣额记录保持不变。
+
+另一组 SQLite 对照保留全部受保护目录。将 `CODEX_HOME` 放在 `/tmp` 下时，沙箱启动器
+无法执行。仅将程序移至 `/usr/bin` 仍失败。会话目录改放用户主目录后成功，工作区仍在
+`/tmp` 下，Worker 权限配置保持不变。
 
 Core 和 Research 2.4.1 的实装组合在 File、SQLite 上均通过共用回归。卸载后，历史
 Turn 的原命令与新 Turn 捕获的命令均可分页读取同一 Goal 已确认和已反驳的证据。
@@ -529,6 +564,46 @@ GPT-5.6-Sol。每个任务每组只有一次 Host 尝试。表中同一任务的
 [逐轮核对实际交验、原后置检查与重放](https://github.com/loopx-project/loopx/pull/9688#issuecomment-7296065904)。
 [LoopX 源码版本](https://github.com/loopx-project/loopx/tree/21c6ddf4782617b2eec4f733010bf8c79ed7e3d2)
 
+**跨任务 Recall 对照。** 在
+[`e3973d33ea`](https://github.com/loopx-project/loopx/tree/e3973d33eaa652fa945ca3d7bb43d168e260930e)
+上，四对 SQLite 任务均使用 GPT-5.6-Sol、中等推理强度，每组各一个 Turn，宿主限时 150 秒，
+验证限时 12 秒。每类任务均覆盖两种执行顺序。表中各列按 Recall 开启 / 关闭列出合计值。
+耗时包括准备、执行、独立评估与日志核验。每类任务还向开启组计入一次提供方冷启动和经验写入成本。
+
+| 任务 | 独立检查通过数 | 原 Turn 结算数 | 观测请求数 | 耗时（秒） | 子进程 CPU（秒） |
+| --- | --- | --- | --- | --- | --- |
+| 通知 | 26 / 26 | 2 / 1 | 16 / 26 | 195.44 / 209.43 | 9.80 / 7.74 |
+| 重试条件 | 28 / 28 | 2 / 2 | 17 / 22 | 197.40 / 217.70 | 9.13 / 8.72 |
+
+八次运行的 73 次原生工具调用均按调用 ID 匹配到返回。通知组开启和关闭 Recall 时分别调用
+14 / 24 次，重试组为 15 / 20 次。到决策回执为止分别少 10 和 6 次，之后分别持平和多 1 次。
+两组 Turn 日志的逻辑大小分别增加 49,579 和 45,082 字节，未计共享存储和峰值占用。
+
+通知对照组的失败计入合计。另一次预试因磁盘耗尽而中止，未完成配对。重试条件任务开启 Recall 后，
+原生记录显示决策回执前少用 47.78 秒，之后多用 4.37 秒。宿主耗时预测的平均绝对误差为
+18.10 / 45.31 秒，事后按组用先前通知任务的均值预测则为 2.48 / 1.59 秒。两类任务的记录合同
+不同。产物 Brier 分数持平，开启组的结算 Brier 分数更差（0.00820 / 0.00745）。校准和稳定
+迁移仍待验证。账单、人力和运维成本尚未完整计量。
+
+**只看双方原 Turn 都结算的任务，结论有什么变化？** 上表保留失败的对照。在双方均结算的三对任务中，
+开启 Recall 少用 8 次请求、4,559 个未缓存输入 token、371,328 个缓存输入 token 和 1,322 个输出 token，
+子进程 CPU 时间增加 1.86 秒。按原登记的配对数均摊启动与经验写入成本，这三对任务快 9.70 秒。
+若由它们承担两类任务的全部启动和经验写入成本，反而慢 3.03 秒。再去掉 sealed-release 一对，
+未缓存输入也反转为多用 2,211 个 token。这是看到结算结果后选出的子集。
+
+另一次迁移验证使用
+[`5635f4e66f`](https://github.com/loopx-project/loopx/tree/5635f4e66f87c80b5df2c7ae4f993e66df1fcbbb)。
+两组各通过 24 项独立检查，各结算两项任务中的一项。开启组结算的是当前回执任务，关闭组结算的是
+旧版字段缺失任务。在已观测的记录中，开启组多用 10,726 个未缓存输入 token，少用 592,256 个缓存输入
+token 和 1,624 个输出 token。关闭组一次中止的尝试缺少完整用量。两组结算数相同，完成的任务不同，
+无法据此认定同等成果的完整成本下降。
+
+这两项迁移任务中，开启组实测总耗时少 81.98 秒，子进程 CPU 时间多 0.73 秒。将冷启动的
+23.36 秒计入开启组，预检准备时间各自承担后，耗时差缩小到 52.06 秒。从服务就绪到开跑还剩
+262.43 秒无法归属，其中包括检查和可能的空闲时间。若开启组额外承担的开销比关闭组多出
+52.06 秒以上，耗时结论就会反转。中止的对照会话有 17 条不同的响应，最后一次累计计数与前一次
+相同，不能重复累加，也不能据此排除未计量的请求。
+
 ### C1 原生 Host 冷启动完整上下文对照
 
 2026-12-01，旧 quota packet 和当前 Complete Turn 在隔离 File 存储上执行同一个末尾 Todo，读取同一份不可变证据。
@@ -577,6 +652,12 @@ Complete Turn 由运行时负责扣额，额外一次捕获内容补读返回了
 这对恢复用例中，Complete Turn 的实测耗时和模型用量更低。上面的冷启动对照观测到更高耗时和用量。
 两对均为固定顺序。写回后中断仍需单独验证。
 [逐轮重算中断恢复、原回执与用量](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7299508121)。
+
+**回执被拒后的重试。** [#11170](https://github.com/loopx-project/loopx/pull/11170)
+的 `193ed3c434` 使用 Codex CLI 0.172.0 和本地固定响应，在 File 和 SQLite 上分别验证。
+首份回执缺少必要的后继任务。替换会话绑定后，每种存储连续两次拒绝重试，原日志不变，
+没有请求提供方。恢复原绑定后，同一 Turn 只提交一个后继、扣额一次。预览和终态重放均未
+改变会话记录或扣额次数。修正后的响应由测试提供，模型是否采纳重试指引仍待验证。
 
 ### C3/C4 同一 C1 Turn 的原生角色恢复
 
@@ -769,6 +850,18 @@ File 和 SQLite 的普通路径仍尝试创建已存在的会话，遭拒后只�
 使用 OAR `0.145.0` 和 DSH CLI `0.3.0-rc.1`，每种存储各跑五个场景。跨进程续接能看到首轮回复，
 新会话看不到。注入派发前故障后，显式重试能恢复原 Turn。更换模型或缺失历史时拒绝续接，
 未新增模型请求或扣额。这组检查从新绑定开始。两组对照均由本地提供方返回固定响应并写入测试产物。
+
+**旧会话身份核验。** 安装版 Core 2.4.1 在 File 和 SQLite 上共启动 12 次，分别对两个 SDK
+单独改变端点或输出上限。只改端点时，Turn 标识、原生会话 ID 和受管执行器配置保持相同。
+`0.1.5rc1` 没有留下端点绑定，`0.2.2rc2` 保存的配置摘要可以区分两种变化。
+[OAR 配置摘要](../../../loopx/hosts/dsh/session_profile.py)包含执行引擎，仅凭旧 SDK
+配置匹配不能授权切换引擎。
+
+**重新注册无法证明旧会话归属。** [#11160](https://github.com/loopx-project/loopx/pull/11160)
+的 `0094ab49fe` 使用完整 CLI 在 File 和 SQLite 上分别注册隔离的 `source_session_v1` Goal。
+Core 2.4.1 和 2.4.3 在同一存储上读到相同的实例标识。该配置只支持生命周期管理，四次 DSH
+启动都在请求提供方和扣额前被拒绝。完整 CLI 在两种存储上也都无法创建 Todo。
+新注册记录无法证明旧会话属于该实例。
 
 默认切换前还需验证实装 OAR 路径能依据权威记录将旧会话绑定到原 Goal、Agent、Todo 和启动配置，
 归属不明时拒绝恢复，跨进程续接时保留原日志且每个 Turn 只结算一次。
