@@ -604,9 +604,10 @@ export class MainConversationWakeRelay {
       // A foreground Turn can outlive the binding that admitted this report.
       const binding = this.deps.loopx.binding(parentThreadId);
       const route = liveTask.returnRoute;
+      // A legacy route without an instance can only match a legacy binding.
       if (!binding?.goalId || binding.goalMissing ||
         (route?.goalId && route.goalId !== binding.goalId) ||
-        (route?.goalInstanceId && route.goalInstanceId !== binding.goalInstanceId)) return null;
+        (route?.goalInstanceId ?? null) !== (binding.goalInstanceId ?? null)) return null;
     }
 
     const fingerprint = buildMainWakeFingerprint(liveTask, entry.signal);

@@ -165,7 +165,11 @@ async function createWakeHarness(opts: HarnessOptions = {}) {
   const attachments = new AttachmentStore(dataDir);
   const dirs = new Workdirs([ws]);
   const manager = new ThreadManager(store, adapters, dirs, attachments);
-  const loopx = new LoopxService({ dataDir, adapters, dirs });
+  // The synthetic Goals belong to this fixture, never the developer's CLI or registry.
+  const loopx = new LoopxService({
+    dataDir, adapters, dirs,
+    cli: { command: [process.execPath, join(import.meta.dirname, 'fixtures/fake-loopx.mjs')] },
+  });
   loopx.attach(manager);
   manager.loopx = loopx;
 
@@ -2761,13 +2765,19 @@ test('only an explicitly deferred result can wake the parent across the boot cut
 });
 
 test('a queued report rechecks the original parent Goal and instance before starting', async () => {
-  for (const change of ['none', 'unbind', 'other_goal', 'new_instance'] as const) {
+  for (const change of [
+    'none', 'unchanged_legacy', 'unbind', 'other_goal', 'new_instance', 'legacy_to_instance', 'instance_to_legacy',
+  ] as const) {
+    const unchanged = change === 'none' || change === 'unchanged_legacy';
     const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0, supervisionEnabled: true });
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     try {
       const main = await h.bindMainThread('goal_original');
-      const original = { ...h.loopx.bindings.get(main.id)!, goalInstanceId: 'ginst_' + 'a'.repeat(32) };
+      const original = {
+        ...h.loopx.bindings.get(main.id)!,
+        goalInstanceId: change === 'legacy_to_instance' || change === 'unchanged_legacy' ? null : 'ginst_' + 'a'.repeat(32),
+      };
       h.loopx.bindings.set(main.id, original);
       const route = { channel: 'main_conversation', goalId: original.goalId, parentThreadId: main.id, originId: main.id };
       h.ledger.supervision.setLoopAutoSupervision({ ...route, enabled: true });
@@ -2788,13 +2798,19 @@ test('a queued report rechecks the original parent Goal and instance before star
       const sibling = await h.bindMainThread(original.goalId, 'Another conversation');
       if (change === 'unbind') h.loopx.bindings.delete(main.id);
       if (change === 'other_goal') h.loopx.bindings.set(main.id, { ...original, goalId: 'other' });
-      if (change === 'new_instance') h.loopx.bindings.set(main.id, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
+      if (change === 'instance_to_legacy') h.loopx.bindings.set(main.id, { ...original, goalInstanceId: null });
+      if (change === 'new_instance' || change === 'legacy_to_instance') {
+        h.loopx.bindings.set(main.id, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
+      }
       release();
-      await waitFor(() => h.manager.threadView(main.id).queued.length === 0);
-      await sleep(80);
-      assert.equal(h.turnStartsFor(main.id).filter(e => e.data.childTaskReport).length, change === 'none' ? 1 : 0, change);
+      // The queue empties before asynchronous admission finishes.
+      await waitFor(() => {
+        const view = h.manager.threadView(main.id);
+        return view.queued.length === 0 && view.status === 'idle';
+      });
+      assert.equal(h.turnStartsFor(main.id).filter(e => e.data.childTaskReport).length, unchanged ? 1 : 0, change);
       assert.equal(h.turnStartsFor(sibling.id).length, 0);
-      assert.equal(!!current().mainWakeFingerprint, change === 'none');
+      assert.equal(!!current().mainWakeFingerprint, unchanged);
       assert.equal(h.manager.threadView(main.id).queued.length, 0);
     } finally {
       release();
