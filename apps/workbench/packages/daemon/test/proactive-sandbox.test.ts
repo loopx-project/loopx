@@ -94,8 +94,34 @@ test('prepare refuses a slot that is taken and a matter id that is not safe', as
   mkdirSync(slot, { recursive: true });
   writeFileSync(join(slot, 'precious.txt'), 'not ours to touch\n');
   await assert.rejects(sandbox.prepare(dir, 'm-9'), /已存在/);
+  await assert.rejects(sandbox.commitAll(dir, 'm-9', 'must stay local'), /已存在/);
+  await assert.rejects(sandbox.discard(dir, 'm-9'), /已存在/);
   assert.equal(existsSync(join(slot, 'precious.txt')), true, 'what is in the slot is left alone');
   await assert.rejects(sandbox.prepare(dir, '../escape'), /事项 ID/);
+});
+
+test('discard cannot claim a directory when there is no repository', async () => {
+  const dir = join(scratch, 'missing-repository');
+  const slot = join(dir, '.worktrees', 'loopx-proactive-m-1');
+  mkdirSync(slot, { recursive: true });
+  writeFileSync(join(slot, 'notes.md'), 'other work');
+  await assert.rejects(sandbox.discard(dir, 'm-1'), /已存在/);
+  assert.equal(readFileSync(join(slot, 'notes.md'), 'utf8'), 'other work');
+});
+
+test('a replaced checkout at the registered path cannot act for the original repository', async () => {
+  const dir = repo();
+  const { root, branch } = await sandbox.prepare(dir, 'm-1');
+  rmSync(root, { recursive: true, force: true });
+  mkdirSync(root);
+  git(root, 'init', '--quiet', `--initial-branch=${branch}`);
+  writeFileSync(join(root, 'notes.md'), 'other work');
+  await assert.rejects(sandbox.prepare(dir, 'm-1'), /已存在/);
+  await assert.rejects(sandbox.commitAll(dir, 'm-1', 'must stay local'), /已存在/);
+  await assert.rejects(sandbox.discard(dir, 'm-1'), /已存在/);
+  assert.equal(readFileSync(join(root, 'notes.md'), 'utf8'), 'other work');
+  assert.equal(git(root, 'status', '--porcelain'), '?? notes.md');
+  assert.equal(git(dir, 'rev-parse', branch), git(dir, 'rev-parse', 'main'));
 });
 
 test('prepare refuses a branch already checked out elsewhere', async () => {
@@ -104,7 +130,7 @@ test('prepare refuses a branch already checked out elsewhere', async () => {
   git(dir, 'worktree', 'add', '--quiet', '-b', 'loopx/proactive/m-1', other, 'main');
   await assert.rejects(sandbox.prepare(dir, 'm-1'), (error: Error) =>
     error.message.includes('已在别处检出') && error.message.includes(other));
-  assert.equal(existsSync(ProactiveSandbox.worktreeFor(dir, 'm-1')), false);
+  assert.equal(existsSync(join(dir, '.worktrees', 'loopx-proactive-m-1')), false);
   assert.equal(git(other, 'branch', '--show-current'), 'loopx/proactive/m-1');
 });
 
@@ -116,6 +142,8 @@ test('a reused slot on a different branch or detached HEAD never belongs to the 
     else git(root, 'switch', '--quiet', '-c', 'user-topic');
     writeFileSync(join(root, 'local.txt'), 'in progress');
     await assert.rejects(sandbox.prepare(dir, 'm-1'), /分支/);
+    await assert.rejects(sandbox.commitAll(dir, 'm-1', 'must stay local'), /分支/);
+    assert.equal(git(root, 'status', '--porcelain'), '?? local.txt');
     await assert.rejects(sandbox.discard(dir, 'm-1'), /分支/);
     assert.equal(readFileSync(join(root, 'local.txt'), 'utf8'), 'in progress');
     assert.equal(git(root, 'branch', '--show-current'), detached ? '' : 'user-topic');

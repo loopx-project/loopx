@@ -8,7 +8,7 @@
  * walks HEAD for commits carrying that trailer, newest first.
  */
 import { execFile } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { HttpError } from './errors.js';
@@ -80,12 +80,21 @@ async function registeredWorktrees(cwd: string) {
   });
 }
 
-function ownsSlot(registered: Awaited<ReturnType<typeof registeredWorktrees>>, root: string, branch: string): boolean {
+async function ownsSlot(repo: string, registered: Awaited<ReturnType<typeof registeredWorktrees>>, root: string, branch: string): Promise<boolean> {
+  const path = lstatSync(root, { throwIfNoEntry: false });
+  if (!path) return false;
+  const conflict = () => new HttpError(409, `${root} 已存在，但无法确认它是本仓库的工作树，请先核对目录中的改动`);
   const slot = registered.find(tree => samePath(tree.root, root));
-  if (slot && slot.branch !== branch) {
+  if (!slot || !path.isDirectory() || !existsSync(join(root, '.git'))) throw conflict();
+  if (slot.branch !== branch) {
     throw new HttpError(409, `工作树 ${root} 当前未检出分支 ${branch}，请先核对工作树中的改动`);
   }
-  return !!slot;
+  // Git can retain the old registration when a new repository takes its place.
+  const common = (cwd: string) => git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
+    .then(out => out.replace(/\n$/, ''));
+  const [owner, actual] = await Promise.all([common(repo), common(root)]).catch(() => { throw conflict(); });
+  if (!samePath(owner, actual)) throw conflict();
+  return true;
 }
 
 /** Keeps `<repo>/.worktrees/` out of `git status`, without touching the tracked .gitignore. */
@@ -309,13 +318,12 @@ export class ProactiveSandbox {
     await git(repo, ['worktree', 'prune']);
     const registered = await registeredWorktrees(repo);
     const hasBranch = await branchExists(repo, branch);
-    if (ownsSlot(registered, root, branch)) {
+    if (await ownsSlot(repo, registered, root, branch)) {
       if (!hasBranch) throw new HttpError(409, `沙盒 worktree ${root} 还在，但它的分支 ${branch} 已不存在；请手动删掉这个目录后重试`);
       return { root, branch }; // a live run continues where it is
     }
     if (hasBranch) {
       // The worktree was lost but the branch lives: hang a fresh checkout of it back on.
-      if (existsSync(root)) throw new HttpError(409, `${root} 已存在，但不是本仓库的 worktree；请手动移走或删除后再试`);
       const elsewhere = registered.find(tree => tree.branch === branch);
       if (elsewhere) throw new HttpError(409, `分支 ${branch} 已在别处检出（${elsewhere.root}），请先处理那个工作树`);
       await git(repo, ['worktree', 'add', '--quiet', root, branch]).catch((err: GitError) => {
@@ -326,7 +334,6 @@ export class ProactiveSandbox {
     // A fresh run branches from the default branch; git itself refuses a branch checked out elsewhere.
     const base = await defaultBranch(repo);
     await git(repo, ['worktree', 'add', '--quiet', '-b', branch, root, base]).catch((err: GitError) => {
-      if (/already exists/i.test(err.stderr)) throw new HttpError(409, `${root} 已存在，但不是本仓库的 worktree；请手动移走或删除后再试`);
       throw new HttpError(409, `无法从 ${base} 切出沙盒分支 ${branch}：${err.message}`);
     });
     return { root, branch };
@@ -381,7 +388,10 @@ export class ProactiveSandbox {
   async commitAll(repoPath: string, matterId: string, message: string): Promise<{ committed: boolean; sha?: string }> {
     assertMatterId(matterId);
     const root = ProactiveSandbox.worktreeFor(repoPath, matterId);
-    if (!existsSync(root)) throw new HttpError(404, `沙盒 worktree 不存在：${root}`);
+    const repo = resolve(repoPath);
+    if (!await ownsSlot(repo, await registeredWorktrees(repo), root, ProactiveSandbox.branchFor(matterId))) {
+      throw new HttpError(404, `沙盒 worktree 不存在：${root}`);
+    }
     const status = await git(root, ['status', '--porcelain']);
     if (!status.trim()) {
       return { committed: false, sha: (await git(root, ['rev-parse', 'HEAD'])).trim() };
@@ -496,7 +506,7 @@ export class ProactiveSandbox {
     return { commit: (await git(repo, ['rev-parse', 'HEAD'])).trim() };
   }
 
-  /** Removes the worktree and deletes the branch. Gone means gone: no trace must remain. */
+  /** Remove the owned checkout and branch. An unrelated directory is never cleanup evidence. */
   async discard(repoPath: string, matterId: string): Promise<void> {
     assertMatterId(matterId);
     const repo = resolve(repoPath);
@@ -504,14 +514,12 @@ export class ProactiveSandbox {
     const root = ProactiveSandbox.worktreeFor(repoPath, matterId);
     const inRepo = await git(repo, ['rev-parse', '--git-dir']).then(() => true, () => false);
     if (!inRepo) {
-      // The repository is gone already: nothing of the sandbox can outlive it, but tidy the slot.
-      if (existsSync(root)) rmSync(root, { recursive: true, force: true });
+      await ownsSlot(repo, [], root, branch);
       return;
     }
     await git(repo, ['worktree', 'prune']);
     const registered = await registeredWorktrees(repo);
-    if (ownsSlot(registered, root, branch)) await git(repo, ['worktree', 'remove', '--force', root]);
-    else if (existsSync(root)) rmSync(root, { recursive: true, force: true }); // a slot git forgot about
+    if (await ownsSlot(repo, registered, root, branch)) await git(repo, ['worktree', 'remove', '--force', root]);
     await git(repo, ['branch', '-D', branch]).catch((err: GitError) => {
       if (/not found/i.test(`${err.message} ${err.stderr ?? ''}`)) return; // gone is fine; the rest is worth seeing
       throw new HttpError(409, `无法删除分支 ${branch}：${err.message}`);
