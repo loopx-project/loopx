@@ -2988,6 +2988,24 @@ def test_openviking_pending_commit_entry_not_pruned_across_200_turns_never_repla
         assert final_recovery["committed"] is True
         assert len(target_idempotency_keys) == 2
         assert len(set(target_idempotency_keys)) == 2
+
+        # Immediate replay of the exact same immutable journal must NOT re-issue /commit!
+        commits_before_replay = commit_attempts
+        replayed = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-pcommit",
+            agent_id="a-pcommit",
+            epoch="ep-pcommit",
+            turn_key="tk-compact-0",
+            inbound_summary="TARGET_COMPACT_IN",
+            outbound_summary="TARGET_COMPACT_OUT",
+            compacted=True,
+        )
+        assert replayed["status"] in {"deduped", "synced"}
+        assert replayed["appended"] == 0
+        assert replayed["committed"] is False
+        assert replayed["external_writes_performed"] is False
+        assert commit_attempts == commits_before_replay
     finally:
         server.shutdown()
         server.server_close()

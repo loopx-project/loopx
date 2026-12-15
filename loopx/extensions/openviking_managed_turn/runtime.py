@@ -779,6 +779,9 @@ def sync_managed_turn_memory(
                 )
                 if commit_needed_after_append and entry.get("commit") not in {"committed", "uncertain"}:
                     entry["commit"] = "failed_retryable"
+                else:
+                    turn_ledger.pop(effective_key, None)
+                    turn_ledger[effective_key] = entry
                 _prune_settled_turn_ledger(turn_ledger)
                 _persist_epoch_state(state_path, state)
             turns_since_commit = int(state.get("turns_since_commit") or 0)
@@ -848,6 +851,8 @@ def sync_managed_turn_memory(
                         }
                     confirmed.committed = True
                     entry["commit"] = "committed"
+                    turn_ledger.pop(effective_key, None)
+                    turn_ledger[effective_key] = entry
                     state["turns_since_commit"] = 0
                     _prune_settled_turn_ledger(turn_ledger)
                     _persist_epoch_state(state_path, state)
