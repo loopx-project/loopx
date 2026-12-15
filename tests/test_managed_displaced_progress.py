@@ -7,7 +7,7 @@ import pytest
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_progress as progress
 from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
 from loopx.control_plane.effect_program import SettlementIdentity
-from test_managed_progress_recovery import _expired_turn, steward_fixture
+from test_managed_progress_recovery import _check_recovered_view, _expired_turn, steward_fixture
 from test_native_steward_turn_host import cli
 
 steward = steward_fixture
@@ -57,6 +57,62 @@ def test_sibling_does_not_orphan_validated_progress(steward, tmp_path, monkeypat
     events = store.events_after(sid, first["turn_id"], None)
     assert sum(e["kind"] == "native_loopx.result" and e["payload"].get("status") == "committed"
                for e in events) == 1
+    _check_recovered_view(store, runtime, first, independent=True)
+    _check_displaced_summary(store, runtime, first, messages, events, monkeypatch)
+    assert store.previous_reply_turn(sid) == latest and store.messages(sid) == messages
+    assert capture.read_bytes() == saved
+
+
+def _check_displaced_summary(store, runtime, turn, messages, events, monkeypatch):
+    from loopx.capabilities.native_chat.turn_feedback import project_native_turn_feedback
+
+    sid, tid = turn["session_id"], turn["turn_id"]
+    event = deepcopy(next(e for e in events if e["kind"] == "native_loopx.result"
+                          and e["payload"].get("status") == "committed"))
+    event["payload"]["summary"] = "Not an original answer."
+    original = next(row for row in messages if row.get("message_id") == f"managed.{tid}.completed")
+    reads = []
+    load = progress.load_turn_journal
+
+    def capture(path):
+        reads.append(load(path))
+        return reads[-1]
+
+    def project(source=messages):
+        answer, = project_native_turn_feedback([original], sid, source=source, store=store, controller=runtime)
+        assert "Not an original answer." not in answer["text"]
+        return answer
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the projector must reuse the existing history and skip already delivered answers")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "messages", unexpected)
+        patch.setattr(store, "read_history_message", unexpected)
+        patch.setattr(store, "events_after", lambda *args: [event])
+        patch.setattr(progress, "load_turn_journal", unexpected)
+        # No answer lookup for scheduling or when the separate delivery is on another page.
+        assert progress.recovered_progress(store, turn, controller=runtime)
+        settled = {"role": "agent", "origin": "native_loopx", "message_id": "settled." + tid, "turn_id": tid}
+        assert "progress_summary" not in project([*messages, settled])
+        patch.setattr(progress, "load_turn_journal", capture)
+        assert project()["progress_summary"] == "Verified the original readiness signal."
+        journal, = reads
+        plan = journal["plan"]
+        for changed in (
+            None, {**journal, "status": "failed"}, {**journal, "turn_key": "other"},
+            {**journal, "goal_id": "other"}, {**journal, "host": {"kind": "other"}},
+            {**journal, "plan": {**plan, "goal_ref": {"goal_instance_id": "other"}}},
+            {**journal, "receipt": {}},
+            {**journal, "receipt": {**journal["receipt"], "settlement_effect_id": "other"}},
+            {**journal, "host_result": {**journal["host_result"], "summary": "x" * 401}},
+        ):
+            patch.setattr(progress, "load_turn_journal", lambda path, candidate=changed: candidate)
+            answer = project()
+            assert answer["progress_recovered"] and "progress_summary" not in answer
+        patch.setattr(progress, "load_turn_journal", unexpected)
+        event["payload"]["receipt"] = {}
+        assert project() == original
 
 
 def _active(service, actor):
