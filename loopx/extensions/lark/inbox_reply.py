@@ -26,7 +26,10 @@ from .event_inbox import (
 from .private_json import write_private_json_atomic
 from .identity_shapes import LARK_APP_ID_PATTERN, LARK_OPEN_ID_PATTERN, reply_parent_observations
 from .inbox_reactions import complete_lark_event_inbox_reactions
-from .joined_chat_speak_policy import is_dynamic_joined_inbox_outbound_allowed
+from .joined_chat_speak_policy import (
+    consume_dynamic_joined_inbox_one_shot_grant,
+    is_dynamic_joined_inbox_outbound_allowed,
+)
 from .presentation.markdown_post import (
     lark_markdown_post_content,
     lark_markdown_preview_matches,
@@ -1214,6 +1217,11 @@ def _deliver_lark_inbox_outbound(
         except (OSError, ValueError) as exc:
             receipt_persisted = False
             receipt_persist_error = str(exc) or exc.__class__.__name__
+    if verified and receipt_persisted is not False and source_message_id:
+        consume_dynamic_joined_inbox_one_shot_grant(
+            config,
+            source_message_id=source_message_id,
+        )
     reaction_cleanup = (
         complete_lark_event_inbox_reactions(
             project=project,
