@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ...chat_runtime import ChatRuntimeController
     from ...chat_store import ChatSessionStore
+    from .managed_progress import ProgressReadback
 
 LEGACY_FALLBACK = "本轮任务尚未完成；执行状态已保留。"
 # Older execution receipts carry this public binding diagnostic only as text.
@@ -66,30 +67,39 @@ _RECOVERED = "本轮进展已补写。首次写回未完成。"
 
 def _recovered(
     turn: Mapping[str, object], store: ChatSessionStore, controller: ChatRuntimeController | None,
-) -> bool:
-    from .managed_progress import recovered_progress
+) -> ProgressReadback | None:
+    from .managed_progress import recovered_progress_readback
 
     session_id = turn.get("session_id")
     request = turn.get("loopx_request")
     actor = request.get("actor") if isinstance(request, Mapping) else None
     if (not isinstance(actor, Mapping) or turn.get("status") != "completed"
             or not isinstance(session_id, str) or actor.get("session_id") != session_id):
-        return False
+        return None
     try:
         session = store.load_session(session_id)
         if not isinstance(session, Mapping) or any(session.get(field) != actor.get(key) for field, key in (
             ("session_id", "session_id"), ("goal_id", "goal_id"),
             ("managed_agent_id", "agent_id"), ("goal_instance_id", "goal_instance_id"),
         )):
-            return False
-        return recovered_progress(store, turn, controller=controller) is not None
+            return None
+        return recovered_progress_readback(store, turn, controller=controller)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         # A missing or temporarily unavailable proof leaves the old answer visible.
-        return False
+        return None
+
+
+def _settled_turn(row: Mapping[str, object], session_id: str) -> str | None:
+    tid = row.get("turn_id")
+    if (isinstance(tid, str) and row.get("session_id", session_id) == session_id and row.get("role") == "agent"
+            and row.get("origin") == "native_loopx" and row.get("message_id") == f"settled.{tid}"):
+        return tid
+    return None
 
 
 def _feedback(
-    turn: Mapping[str, object], text: str, *, store: ChatSessionStore | None, controller: ChatRuntimeController | None,
+    turn: Mapping[str, object], text: str, *, store: ChatSessionStore | None,
+    controller: ChatRuntimeController | None, already_shown: Callable[[str], bool],
 ) -> dict[str, object]:
     response = turn.get("response")
     if (turn.get("origin") != "native_loopx" or turn.get("loopx_execution") is not True
@@ -102,8 +112,14 @@ def _feedback(
     original = incomplete_turn_feedback(result)
     if text not in (LEGACY_FALLBACK, original):
         return {}
-    if store is not None and result.get("ok") is False and _recovered(turn, store, controller):
-        return {"text": _RECOVERED, "progress_recovered": True}
+    if store is not None and result.get("ok") is False:
+        progress = _recovered(turn, store, controller)
+        if progress:
+            tid = turn.get("turn_id")
+            if progress.summary and isinstance(tid, str) and not already_shown(tid):
+                return {"text": f"{progress.summary}\n\n{_RECOVERED}",
+                        "progress_recovered": True, "progress_summary": progress.summary}
+            return {"text": _RECOVERED, "progress_recovered": True}
     return {"text": original} if text == LEGACY_FALLBACK else {}
 
 
@@ -111,15 +127,28 @@ def project_native_turn_feedback(
     rows: list[dict[str, object]], session_id: str,
     load_turn: Callable[[str, str], Mapping[str, object] | None] | None = None,
     *, store: ChatSessionStore | None = None, controller: ChatRuntimeController | None = None,
+    source: list[dict[str, object]] | None = None,
 ) -> list[dict[str, object]]:
     projected = []
+    settled: set[str] | None = None
+
+    def already_shown(tid: str) -> bool:
+        # A page can split the answers. Index the source only if a journal
+        # would contribute a missing summary, never once per Turn.
+        nonlocal settled
+        if settled is None:
+            history = source if source is not None else rows
+            settled = {key for item in history if (key := _settled_turn(item, session_id))}
+        return tid in settled
+
     for row in rows:
         # The marker is a view fact. Imported or archived rows cannot supply it.
-        if "progress_recovered" in row:
-            row = {k: v for k, v in row.items() if k != "progress_recovered"}
+        if "progress_recovered" in row or "progress_summary" in row:
+            row = {k: v for k, v in row.items() if k not in ("progress_recovered", "progress_summary")}
         turn_id, text = row.get("turn_id"), row.get("text")
         projected.append(row)
-        if row.get("role") != "agent" or not isinstance(turn_id, str) or not turn_id or not isinstance(text, str):
+        if (row.get("role") != "agent" or not isinstance(turn_id, str) or not turn_id or not isinstance(text, str)
+                or row.get("session_id", session_id) != session_id):
             continue
         # A separately appended business summary can share the exact wording.
         if row.get("message_id") == f"settled.{turn_id}":
@@ -137,7 +166,8 @@ def project_native_turn_feedback(
             continue
         if not turn or turn.get("session_id") != session_id or turn.get("turn_id") != turn_id:
             continue
-        update = _feedback(turn, text, store=store if original else None, controller=controller)
+        update = _feedback(turn, text, store=store if original else None, controller=controller,
+                           already_shown=already_shown)
         if update:
             projected[-1] = {**row, **update}
     return projected
@@ -149,15 +179,27 @@ def project_native_terminal_feedback(
 ) -> dict[str, object]:
     """Present the effective message on replay, preserving the original receipt and SSE cursor."""
     payload = event.get("payload")
-    response = payload.get("response") if isinstance(payload, Mapping) else None
+    if not isinstance(payload, Mapping):
+        return event
+    response = payload.get("response")
     if (event.get("kind") != "turn.completed" or not isinstance(response, Mapping)
             or turn.get("session_id") != session_id or turn.get("turn_id") != turn_id
+            or event.get("session_id", session_id) != session_id or event.get("turn_id", turn_id) != turn_id
             or response != turn.get("response")):
         return event
     text = response.get("message")
     if not isinstance(text, str) or (text not in _FAILURE_COPIES and text != LEGACY_FALLBACK):
         return event
-    update = _feedback(turn, text, store=store, controller=controller)
+
+    def already_shown(tid: str) -> bool:
+        try:
+            return _settled_turn(store.read_history_message(session_id, f"settled.{tid}"), session_id) == tid
+        except KeyError:
+            return False
+        except (OSError, ValueError):
+            return True  # Unavailable history cannot authorize another copy.
+
+    update = _feedback(turn, text, store=store, controller=controller, already_shown=already_shown)
     if not update.get("progress_recovered"):
         return event
     return {**event, "payload": {**payload, "response": {**response, "message": update["text"]}}}

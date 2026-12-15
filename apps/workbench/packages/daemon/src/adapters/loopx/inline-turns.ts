@@ -233,7 +233,7 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
         || (goal.goal_instance_id != null && goal.goal_instance_id !== session.goal_instance_id)
         || session.active_turn_id === id || active_turn?.turn_id === id) continue;
       if (msg.progress_recovered === true && msg.message_id === 'managed.' + id + '.completed' && msg.origin == null) {
-        recovery.set(id, { at });
+        recovery.set(id, { at, summary: text(msg.progress_summary) ?? undefined });
       }
       const saved = recovery.get(id);
       if (saved && msg.message_id === 'settled.' + id && msg.origin === 'native_loopx'

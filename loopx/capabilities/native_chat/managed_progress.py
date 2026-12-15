@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import nullcontext
+from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...control_plane.effect_program import ReceiptBoundReplayPhase, SettlementIdentity
 from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
@@ -13,6 +14,10 @@ from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, exclusive_file_lock
 from .steward_commands import native_command, native_goal_source
 from .steward_turn_common import committed_steward_result_matches_request
+
+if TYPE_CHECKING:
+    from ...chat_runtime import ChatRuntimeController
+    from ...chat_store import ChatSessionStore
 
 
 def _failure(turn: Mapping[str, Any], *, read_committed: bool = False) -> dict[str, Any] | None:
@@ -37,7 +42,28 @@ def _failure(turn: Mapping[str, Any], *, read_committed: bool = False) -> dict[s
     return result if recovery.get("resume_from") == "quota_spend" else None
 
 
-def _committed_progress(controller: Any, turn: Mapping[str, Any], failure: Mapping[str, Any]) -> Mapping[str, Any] | None:
+@dataclass(frozen=True)
+class ProgressReadback:
+    execution: Mapping[str, object]
+    summary: str | None = None
+
+
+def _original_summary(journal: Mapping[str, object], key: str) -> str | None:
+    """Only the accepted Host field used for a normal managed Chat answer."""
+    from ...control_plane.turn_driver.host_candidate import LOOPX_TURN_RESULT_SCHEMA, TEXT_LIMITS
+    from ...control_plane.turn_driver.replan_successor import bounded_public_text
+
+    host = journal.get("host_result")
+    if (not isinstance(host, Mapping) or host.get("schema_version") != LOOPX_TURN_RESULT_SCHEMA
+            or host.get("turn_key") != key or host.get("result_kind") != "validated_progress"):
+        return None
+    summary = bounded_public_text(host, "summary", limit=TEXT_LIMITS["summary"], required=False, errors=[])
+    if summary and all(ch.isprintable() or ch in "\r\n\t" for ch in summary):
+        return summary
+    return None
+
+
+def _committed_progress(controller: Any, turn: Mapping[str, Any], failure: Mapping[str, Any]) -> ProgressReadback | None:
     """Project an independently repaired original. Never backfill an old reply over newer work."""
     from ...cli_commands.turn_settlement_probes import read_original_settlement
     from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
@@ -74,9 +100,9 @@ def _committed_progress(controller: Any, turn: Mapping[str, Any], failure: Mappi
             or (goal_ref or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
         return None
     inspected = inspect_loopx_turn_journal(root, goal_id=goal, agent_id=agent, turn_key=key)
+    decision = inspected.get("recovery_decision")
     if (inspected.get("journal_consistent") is not True or inspected.get("journal_status") != "committed"
-            or not isinstance(inspected.get("recovery_decision"), Mapping)
-            or inspected["recovery_decision"].get("action") != "return_existing"):
+            or not isinstance(decision, Mapping) or decision.get("action") != "return_existing"):
         return None
     from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
 
@@ -91,7 +117,7 @@ def _committed_progress(controller: Any, turn: Mapping[str, Any], failure: Mappi
             and evidence.spend.failure is None and evidence.writeback.failure is None
             and all(isinstance(row, Mapping) and row.get("settlement_identity") == identity.as_dict()
                     for row in (evidence.writeback_run, evidence.spend_run))):
-        return result
+        return ProgressReadback(result, _original_summary(journal, key))
     return None
 
 
@@ -99,14 +125,24 @@ def recovered_progress(
     store: Any, turn: Mapping[str, Any], *, controller: Any = None,
 ) -> Mapping[str, Any] | None:
     """Read a later native receipt for the same interrupted settlement. Never change the failed response."""
+    recovered = recovered_progress_readback(store, turn, controller=controller)
+    return recovered.execution if recovered else None
+
+
+def recovered_progress_readback(
+    store: ChatSessionStore, turn: Mapping[str, object], *, controller: ChatRuntimeController | None = None,
+) -> ProgressReadback | None:
+    """Keep the original execution and any independently recovered answer separate."""
     failure = _failure(turn, read_committed=controller is not None)
     if failure is None:
         return None
-    request = turn["loopx_request"]
-    actor = request.get("actor")
-    if not isinstance(actor, dict) or not all(isinstance(turn.get(k), str) for k in ("session_id", "turn_id")):
+    request, sid, tid = turn["loopx_request"], turn.get("session_id"), turn.get("turn_id")
+    if not isinstance(request, Mapping) or not isinstance(sid, str) or not isinstance(tid, str):
         return None
-    for event in reversed(store.events_after(turn["session_id"], turn["turn_id"], None)):
+    actor = request.get("actor")
+    if not isinstance(actor, dict):
+        return None
+    for event in reversed(store.events_after(sid, tid, None)):
         if event["kind"] != "native_loopx.result":
             continue
         value = event["payload"]
@@ -128,7 +164,9 @@ def recovered_progress(
             )
             if (value["receipt"]["turn_key"] == failure["resume_turn_key"]
                     and value["receipt"]["settlement_effect_id"] == identity.effect_id):
-                return value
+                # Automatic recovery delivers its own settled message. Never
+                # use a summary supplied by a Chat event as an original answer.
+                return ProgressReadback(value)
         except (KeyError, ValueError, TypeError):
             return None
         return None

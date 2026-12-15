@@ -774,11 +774,10 @@ class ChatRequestHandler(
                 self.server.runtime_controller.coordination_runtime_root, store, session_id,
                 registry=self.server.registry_path, selection=selection,
                 project_history_messages=(lambda messages: media.insert(messages, markers)) if markers else None,
+                project_page=lambda rows, source: project_native_turn_feedback(
+                    rows, session_id, store=store, controller=self.server.runtime_controller, source=source),
                 project_provider=lambda rows: self._link_history_images(
-                    session_id, session, selection, project_private_reply_history(
-                        store, session, project_native_turn_feedback(
-                            rows, session_id, store=store, controller=self.server.runtime_controller,
-                        ))))
+                    session_id, session, selection, project_private_reply_history(store, session, rows)))
             if ("session" in payload and supports_steering_images(session)
                     and is_loopback_host(str(self.server.server_address[0]))):
                 payload["session"] = {**payload["session"], "steering_images": True}
