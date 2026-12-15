@@ -208,6 +208,52 @@ def _is_descending_by_timestamp(events: Sequence[Mapping[str, Any]], *, default:
     return default
 
 
+def _segment_order_hint(segment: Sequence[Mapping[str, Any]]) -> bool | None:
+    """Infer descending (True) vs ascending (False) from agent.* vs session.status_idle order."""
+    idle_idx: int | None = None
+    agent_idx: int | None = None
+    for idx, item in enumerate(segment):
+        ev_type = str(item.get("type") or "")
+        if idle_idx is None and ev_type == "session.status_idle":
+            idle_idx = idx
+        elif agent_idx is None and (
+            ev_type.startswith("agent.") or ev_type == "user.tool_result"
+        ):
+            agent_idx = idx
+    if idle_idx is not None and agent_idx is not None:
+        return idle_idx < agent_idx
+    return None
+
+
+def _anchor_page_is_descending(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    idx_a: int,
+    idx_s: int | None,
+) -> bool:
+    if idx_s is not None:
+        return idx_a < idx_s
+    first_ts = str(events[0].get("created_at") or "")
+    last_ts = str(events[-1].get("created_at") or "")
+    if first_ts and last_ts and first_ts != last_ts:
+        return first_ts > last_ts
+    before = events[:idx_a]
+    after = events[idx_a + 1 :]
+    after_has_user = any(str(item.get("type") or "") == "user.message" for item in after)
+    before_has_user = any(str(item.get("type") or "") == "user.message" for item in before)
+    if after_has_user != before_has_user:
+        return after_has_user
+    before_hint = _segment_order_hint(before)
+    if before_hint is not None:
+        return before_hint
+    after_hint = _segment_order_hint(after)
+    if after_hint is not None:
+        return after_hint
+    if idx_a == 0 and after and str(after[0].get("type") or "") == "session.status_idle":
+        return True
+    return idx_a > 0
+
+
 def _slice_session_events_window(
     events: list[dict[str, Any]],
     *,
@@ -224,7 +270,7 @@ def _slice_session_events_window(
         if idx_a is None:
             return events
         idx_s = next((i for i, item in enumerate(events) if str(item.get("id") or "") in stop_set), None)
-        is_desc = (idx_a < idx_s) if idx_s is not None else (idx_a > 0)
+        is_desc = _anchor_page_is_descending(events, idx_a=idx_a, idx_s=idx_s)
         if is_desc:
             events.reverse()
             idx_a = len(events) - 1 - idx_a

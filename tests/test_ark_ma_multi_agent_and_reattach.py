@@ -1563,3 +1563,198 @@ def test_ark_ma_reattach_uses_registered_independent_worktree_for_self_hosted_to
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ark_ma_reattach_descending_page_anchor_at_index_zero_waits_for_new_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: descending /events page with anchor at index 0 must never complete with prior turn answer."""
+    from loopx.capabilities.native_chat.steward_managed_mode import (
+        registered_managed_session_identity,
+    )
+    from loopx.file_lock import (
+        _lock_id,
+        lock_holder_host_label,
+        lock_holder_machine_id,
+        lock_holder_path,
+    )
+
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    project_root = tmp_path / "repo"
+    project_root.mkdir()
+    registry_path = tmp_path / "registry.json"
+    goal_id = "goal-reattach-desc"
+    agent_id = "worker-desc"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "runtime_root": str(runtime_root),
+                "goals": [
+                    {
+                        "id": goal_id,
+                        "goal_instance_id": "ginst-desc-0001",
+                        "name": "Reattach Desc Order Test",
+                        "repo": str(project_root.resolve()),
+                        "status": "active",
+                        "registered_agents": [agent_id],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    identity = registered_managed_session_identity(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        workspace=project_root,
+    )
+    upstream_sid = "sid-reattach-desc-1"
+    poll_state = {"event_polls": 0, "user_posts": 0}
+
+    class _DescendingHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path.endswith("/events"):
+                poll_state["event_polls"] += 1
+                # Descending order (newest first): anchor is at index 0 on polls 1-2!
+                prior_desc = [
+                    {"id": "evt-u-2", "type": "user.message", "content": [{"type": "text", "text": "question two"}]},
+                    {"id": "evt-idle-1", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                    {"id": "evt-msg-1", "type": "agent.message", "content": [{"type": "text", "text": "ANSWER_ONE"}]},
+                    {"id": "evt-u-1", "type": "user.message", "content": [{"type": "text", "text": "question one"}]},
+                ]
+                if poll_state["event_polls"] >= 3:
+                    data = [
+                        {"id": "evt-idle-2", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                        {"id": "evt-msg-2", "type": "agent.message", "content": [{"type": "text", "text": "ANSWER_TWO"}]},
+                        *prior_desc,
+                    ]
+                else:
+                    data = prior_desc
+                self._send(200, {"data": data, "has_more": False})
+                return
+            status = "idle" if poll_state["event_polls"] >= 3 else "running"
+            self._send(200, {"id": upstream_sid, "status": status})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length else b"{}"
+            if b"user.message" in raw:
+                poll_state["user_posts"] += 1
+            self._send(200, {"data": []})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _DescendingHandler)
+    port = server.server_address[1]
+    base_url = f"http://127.0.0.1:{port}/api/v3"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cfg_path = machine_configuration_store_path(runtime_root)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": "loopx_machine_configuration_v0",
+                    "namespaces": {
+                        ARK_MANAGED_AGENT_NAMESPACE: {
+                            "schema_version": ARK_MANAGED_AGENT_SCHEMA,
+                            "agent_bindings": {
+                                agent_id: {
+                                    "ark_agent_id": "ark-agent-desc",
+                                    "use_model_auth": False,
+                                }
+                            },
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("LOOPX_ARK_MA_BASE_URL", base_url)
+        monkeypatch.setenv("ARK_API_KEY", "platform-base-key")
+        monkeypatch.delenv("LOOPX_ARK_MA_AGENT_ID", raising=False)
+        monkeypatch.delenv("LOOPX_ARK_MA_CLI", raising=False)
+
+        store = ChatSessionStore(runtime_root)
+        session = store.create_session(
+            goal_id=goal_id,
+            goal_instance_id=identity["goal_instance_id"],
+            managed_agent_id=agent_id,
+            managed_workspace_path=str(project_root.resolve()),
+            agent_id=ARK_MA_CHAT_AGENT_ID,
+            executor_endpoint_id=ARK_MA_CHAT_AGENT_ID,
+            adapter_kind=ARK_MA_CHAT_ADAPTER_KIND,
+            upstream_thread_id=upstream_sid,
+            upstream_mode="default",
+            channel_id=identity["channel_id"],
+        )
+        turn, _ = store.create_turn(
+            session["session_id"],
+            client_turn_id="client-desc-2",
+            message="question two",
+            origin="web",
+        )
+        store.update_turn(
+            session["session_id"],
+            turn["turn_id"],
+            expected_statuses={"queued", "starting", "running"},
+            status="running",
+            upstream_turn_id=format_ark_ma_upstream_turn_id(upstream_sid, "evt-u-2"),
+        )
+        lock_path = store.turn_execution_lock_path(session["session_id"], turn["turn_id"])
+        holder_path = lock_holder_path(lock_path)
+        holder_path.parent.mkdir(parents=True, exist_ok=True)
+        holder_record: dict[str, Any] = {
+            "schema_version": "loopx_file_lock_holder_v1",
+            "pid": 99999999,
+            "host": lock_holder_host_label(),
+            "lock_id": _lock_id(lock_path),
+            "agent_id": "loopx-chat",
+            "operation": "execute_chat_turn",
+            "policy": "single_flight",
+            "acquired_at": "2026-12-15T00:00:00Z",
+        }
+        mid = lock_holder_machine_id()
+        if mid is not None:
+            holder_record["machine_id"] = mid
+        holder_path.write_text(json.dumps(holder_record), encoding="utf-8")
+
+        controller = ChatRuntimeController(
+            store=store,
+            registry_path=registry_path,
+            codex_bin="codex",
+        )
+        try:
+            controller.recover_exited_turn(session["session_id"], turn["turn_id"])
+            deadline = time.monotonic() + 10.0
+            final_turn = store.load_turn(session["session_id"], turn["turn_id"])
+            while (
+                time.monotonic() < deadline
+                and final_turn
+                and final_turn.get("status") in {"starting", "running", "completing"}
+            ):
+                time.sleep(0.05)
+                final_turn = store.load_turn(session["session_id"], turn["turn_id"])
+            assert final_turn is not None
+            assert final_turn["status"] == "completed", final_turn
+            assert poll_state["user_posts"] == 0
+            assert (final_turn.get("response") or {}).get("message") == "ANSWER_TWO"
+        finally:
+            controller.close()
+    finally:
+        server.shutdown()
+        server.server_close()
