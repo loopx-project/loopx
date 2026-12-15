@@ -1,3 +1,4 @@
+import { ConversationSkeleton } from './ConversationSkeleton';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -32,6 +33,9 @@ import {
 } from '../loopx/original-conversations';
 import {
   applyManagerEvent,
+  applyOlderManagerHistoryPage,
+  reconcileManagerSnapshot,
+  type ManagerHistoryReconcileResult,
   parseManagerActiveTurn,
   interruptManagerTurn,
   streamManagerEvents,
@@ -110,7 +114,7 @@ type View =
   | { kind: 'loading' }
   | { kind: 'error'; status?: number }
   | { kind: 'list'; rows: OriginalConversation[]; instance: string | null }
-  | { kind: 'history'; messages: ManagerMessage[]; imagesEnabled: boolean };
+  | ({ kind: 'history'; imagesEnabled: boolean } & ManagerHistoryReconcileResult);
 
 type LiveTurnView = Pick<ManagerTurn, 'turnId' | 'startedAt' | 'answer' | 'steps' | 'workSteps' | 'earlierSteps' | 'error'> & {
   steered: SteeringUpdate[];
@@ -489,6 +493,9 @@ function AgentConversations({
   activeRef.current = active;
   const activeTurnRef = useRef<ManagerActiveTurn | null>(activeTurn);
   activeTurnRef.current = activeTurn;
+  const earlierRef = useRef<((cursor: string) => void) | null>(null);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [earlierError, setEarlierError] = useState(false);
   const manualRefreshRef = useRef<(() => void) | null>(null);
   const pausePollingRef = useRef<(() => void) | null>(null);
   const resumePollingRef = useRef<(() => void) | null>(null);
@@ -551,6 +558,12 @@ function AgentConversations({
     let consecutiveFailures = 0;
     let inFlight = false;
     let stopped = false;
+    // Switching the executor can retain the verified conversation and its page.
+    let paged = view.kind === 'history' && !!view.historyPage;
+    let pendingRefresh = false;
+    let pendingCursor: string | undefined;
+    setLoadingEarlier(false);
+    setEarlierError(false);
 
     function schedule(delayMs: number) {
       clearTimeout(timer);
@@ -558,42 +571,66 @@ function AgentConversations({
       timer = setTimeout(checkVisible, delayMs);
     }
 
-    // The lifetime signal cancels a selection. A deadline cancels only this GET
-    // pair, so a stuck directory or response body cannot also block recovery.
-    async function readHistory(target: OriginalConversation, revision: string | null) {
+    // A single deadline covers registration and the body. Reissuing a slow opening
+    // after five seconds used to start another full projection on the same Core.
+    async function readHistory(target: OriginalConversation, revision: string | null, cursor?: string) {
       if (!initial) return readOriginalHistory(target, token, controller.signal, revision, setObserved);
-      const opening = !loadedHistory && !consecutiveFailures;
-      for (let attempt = 0; ; attempt++) {
-        const deadline = new AbortController();
-        const signal = AbortSignal.any([controller.signal, deadline.signal]);
-        const retryable = opening && attempt === 0;
-        const timeout = setTimeout(() => deadline.abort(), retryable ? 5_000 : 15_000);
-        try {
-          const result = await readOriginalHistory(target, token, signal, revision, setObserved);
-          signal.throwIfAborted();
-          return result;
-        } catch (error) {
-          // Retry once from registration, never from a previously authorized snapshot.
-          if (!retryable || !deadline.signal.aborted || controller.signal.aborted || !activeRef.current) throw error;
-        } finally {
-          clearTimeout(timeout);
-        }
+      const deadline = new AbortController();
+      const signal = AbortSignal.any([controller.signal, deadline.signal]);
+      const timeout = setTimeout(() => deadline.abort(), 15_000);
+      let aborted!: () => void;
+      const cancelled = new Promise<never>((_, reject) => {
+        aborted = () => reject(signal.reason);
+        signal.addEventListener('abort', aborted, { once: true });
+      });
+      try {
+        const page = !loadedHistory || paged ? { limit: 20, cursor } : undefined;
+        return await Promise.race([cancelled, readOriginalHistory(target, token, signal, revision,
+          cursor ? undefined : setObserved, page)]);
+      } finally {
+        clearTimeout(timeout);
+        signal.removeEventListener('abort', aborted);
       }
     }
 
-    async function read(forceSnapshot = false) {
-      if (inFlight || controller.signal.aborted || stopped) return;
+    async function read(forceSnapshot = false, cursor?: string) {
+      if (controller.signal.aborted || stopped) return;
+      if (inFlight) {
+        pendingRefresh ||= forceSnapshot;
+        if (cursor) pendingCursor = cursor;
+        return;
+      }
       inFlight = true;
       try {
         if (selected) {
-          const result = await readHistory(selected, forceSnapshot ? null : lastRevision);
+          const result = await readHistory(selected, forceSnapshot ? null : lastRevision, cursor);
           if (controller.signal.aborted) return;
+          if (cursor) {
+            if (result?.historyPage?.order !== 'tail' || result.historyPage.prevCursor === cursor) throw new Error('Invalid older page');
+            setView(prev => prev.kind !== 'history' || prev.historyPage?.prevCursor !== cursor ? prev : {
+              ...prev, ...applyOlderManagerHistoryPage({
+                current: prev.messages, gap: prev.gap, olderMessages: result.messages, olderHistoryPage: result.historyPage,
+              }),
+            });
+            return;
+          }
           consecutiveFailures = 0;
           setRefreshError(false);
           loadedHistory = true;
           if (result) {
+            paged = !!result.historyPage;
             lastRevision = result.transcriptRevision;
-            setView({ kind: 'history', messages: result.messages, imagesEnabled: result.imagesEnabled });
+            setView(prev => {
+              const current = prev.kind === 'history' && result.historyPage ? prev : null;
+              return {
+                kind: 'history', imagesEnabled: result.imagesEnabled,
+                ...reconcileManagerSnapshot({
+                  existing: current?.messages ?? null, currentHistoryPage: current?.historyPage ?? null,
+                  gap: current?.gap ?? null, expandedOlder: current?.expandedOlder ?? false,
+                  snapshotMessages: result.messages, snapshotHistoryPage: result.historyPage,
+                }),
+              };
+            });
             if (result.activeTurn) {
               activeTurnRef.current = result.activeTurn;
               setActiveTurn(result.activeTurn);
@@ -620,8 +657,10 @@ function AgentConversations({
       } catch (err) {
         if (controller.signal.aborted) return;
         const unavailable = err instanceof OriginalSessionUnavailableError
-          || (linked && err instanceof OriginalConversationReadError && [401, 403, 404, 409].includes(err.status));
-        if (selected && loadedHistory && !unavailable) {
+          || ((linked || initial) && err instanceof OriginalConversationReadError && [401, 403, 404, 409].includes(err.status));
+        if (cursor && !unavailable) {
+          setEarlierError(true);
+        } else if (selected && loadedHistory && !unavailable) {
           consecutiveFailures += 1;
           setRefreshError(true);
         } else {
@@ -640,7 +679,16 @@ function AgentConversations({
         }
       } finally {
         inFlight = false;
-        if (selected && activeRef.current && !controller.signal.aborted && !stopped && !activeTurnRef.current) {
+        if (controller.signal.aborted) return;
+        if (cursor) setLoadingEarlier(false);
+        if (pendingRefresh && !stopped) {
+          pendingRefresh = false;
+          void read(true);
+        } else if (pendingCursor && !stopped) {
+          const next = pendingCursor;
+          pendingCursor = undefined;
+          void read(false, next);
+        } else {
           schedule(originalPollDelayMs(consecutiveFailures));
         }
       }
@@ -652,6 +700,11 @@ function AgentConversations({
       else void read();
     }
 
+    earlierRef.current = cursor => {
+      setLoadingEarlier(true);
+      setEarlierError(false);
+      void read(false, cursor);
+    };
     manualRefreshRef.current = () => {
       if (controller.signal.aborted || stopped) return;
       clearTimeout(timer);
@@ -668,6 +721,7 @@ function AgentConversations({
     };
     if (!initial || activeRef.current) void read();
     return () => {
+      earlierRef.current = null;
       manualRefreshRef.current = null;
       pausePollingRef.current = null;
       resumePollingRef.current = null;
@@ -973,6 +1027,7 @@ function AgentConversations({
     </div>
   ) : null;
 
+  const earlier = initial && view.kind === 'history' ? view.historyPage?.prevCursor : null;
   const history = view.kind === 'history' ? view.messages : undefined;
   const processFor = storedTurnWork(history, token, selected?.sessionId, activeTurn?.turnId);
   const notice = !activeTurn && control?.continueGoal
@@ -1075,7 +1130,10 @@ function AgentConversations({
         activeTurn={activeTurn}
         imagesEnabled={view.imagesEnabled}
         messageReadOnly={control?.messageReadOnly}
-        onHistory={messages => { setRefreshError(false); setView({ ...view, messages }); }}
+        onHistory={messages => {
+          setRefreshError(false);
+          setView({ ...view, messages, historyPage: null, gap: null, expandedOlder: false });
+        }}
         onTurnStarted={(turn, input) => {
           setRefreshError(false);
           setControlError(null);
@@ -1137,7 +1195,7 @@ function AgentConversations({
     {view.kind === 'history' && selected && canManage && !control && activeControlError && activeControlError !== activeStartContinueError && (
       <p role="alert" className="goal-failure">{activeControlError}</p>
     )}
-    {view.kind === 'loading' && <p role="status" className="goal-empty">{t('common.loading')}</p>}
+    {view.kind === 'loading' && (initial ? <ConversationSkeleton /> : <p role="status" className="goal-empty">{t('common.loading')}</p>)}
     {view.kind === 'error' && (stoppedDirectory && view.status === 409
       ? <p role="status" className="goal-empty">{t('loopx.original.stoppedDirectory')}</p>
       : <p role="alert" className="goal-failure">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>)}
@@ -1164,9 +1222,16 @@ function AgentConversations({
           </button>
         </div>}
       </div>)}
+    {earlier && <div className="steward-history-more">
+      <button type="button" className="steward-history-more-btn" data-original-load-earlier="true"
+        disabled={loadingEarlier} aria-busy={loadingEarlier} onClick={() => earlierRef.current?.(earlier)}>
+        {loadingEarlier ? t('loopx.stewardHistory.loadingEarlier') : t('loopx.stewardHistory.loadEarlier')}
+      </button>
+      {earlierError && <p className="steward-history-more-error" role="alert">{t('loopx.stewardHistory.loadEarlierFailed')}</p>}
+    </div>}
     {directReader && !initial && liveBubble}
     {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader && !initial ? newestTurnsFirst(view.messages) : view.messages).map((message, index) =>
-      <li key={message.id} className={message.role === 'user' ? 'row user' : 'row assistant'}>
+      <li key={message.id} data-message-key={message.id} className={message.role === 'user' ? 'row user' : 'row assistant'}>
         {active && message.turnId && !preparationIds.has(message.turnId) && processFor(message)}
         {message.role === 'user' ? <div className="bubble">
           <ConversationImages images={message.images} />
@@ -1231,7 +1296,7 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
   if (!handoff.sessionId || handoff.phase !== 'completed') return null;
   const initial = { goalId, agentId, instance: goalInstanceId, sessionId: handoff.sessionId, updatedAt: null };
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
-    <AgentConversations onOpened={onOpened} key={handoff.sessionId} initial={initial} access={access} source={{ cadence: linked ? null : cadence, onSource }} handoffs={[handoff]} directReader active={active}
+    <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, goalInstanceId, agentId, handoff.sessionId])} initial={initial} access={access} source={{ cadence: linked ? null : cadence, onSource }} handoffs={[handoff]} directReader active={active}
       goalId={goalId} agentId={agentId} token={token} />
   </section>;
 }

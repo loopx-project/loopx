@@ -2,6 +2,8 @@ import {
   buildManagerTurnEventsPath,
   parseManagerActiveTurn,
   parseManagerHistory,
+  parseManagerHistoryPage,
+  managerHistoryQuery,
   type ChatImage,
   type ManagerActiveTurn,
 } from './manager';
@@ -156,10 +158,13 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
   };
 }
 
-async function get(path: string, token: string | undefined, signal: AbortSignal, hostId?: string | null, priority?: RequestInit['priority'], legacyPath?: string, openingInstance?: string | null): Promise<Row> {
+async function get(path: string, token: string | undefined, signal: AbortSignal, hostId?: string | null, priority?: RequestInit['priority'], legacyPath?: string, openingInstance?: string | null, limit?: number): Promise<Row> {
   const headers: Record<string, string> = { Authorization: `Bearer ${token ?? ''}` };
   // Older Core versions ignore this preference and return the same verified directory.
-  if (openingInstance !== undefined) headers['X-LoopX-Managed-History'] = JSON.stringify(openingInstance);
+  if (openingInstance !== undefined) {
+    headers['X-LoopX-Managed-History'] = JSON.stringify(openingInstance);
+    if (limit) headers['X-LoopX-Managed-History-Limit'] = String(limit);
+  }
   const response = await fetch(loopxApiPath(path, hostId), { priority, headers, signal });
   if (response.status === 400 && legacyPath && !signal.aborted) return get(legacyPath, token, signal, hostId, priority);
   if (!response.ok) throw new OriginalConversationReadError(response.status);
@@ -183,12 +188,12 @@ export async function originalConversations(
 
 export async function readManagedDirectory(
   goalId: string, agentId: string, token: string | undefined, signal: AbortSignal,
-  hostId?: string | null, sessionId?: string, openingInstance?: string | null,
+  hostId?: string | null, sessionId?: string, openingInstance?: string | null, limit?: number,
 ) {
   const query = new URLSearchParams({ goal_id: goalId, managed_agent_id: agentId });
   const directory = `${base}?${query}`;
   if (sessionId) query.set('session_id', sessionId);
-  const result = await get(`${base}?${query}`, token, signal, hostId, 'high', sessionId ? directory : undefined, openingInstance);
+  const result = await get(`${base}?${query}`, token, signal, hostId, 'high', sessionId ? directory : undefined, openingInstance, limit);
   const instance = result.goal_instance_id;
   if (result.schema_version !== 'loopx_chat_session_list_v1' || result.goal_id !== goalId || result.managed_agent_id !== agentId
     || !(instance === null || typeof instance === 'string' && instance.length > 0) || !Array.isArray(result.sessions)) {
@@ -302,13 +307,15 @@ export async function originalHistory(target: OriginalConversation, token: strin
 export async function readOriginalHistory(
   target: OriginalConversation, token: string | undefined, signal: AbortSignal, previousRevision?: string | null,
   onSession?: (session: OriginalConversation) => void,
+  page?: { limit: number; cursor?: string },
 ) {
   // Registration or the Goal lifetime can change between opening the list and selecting a row.
   const endpoint = loopxApiPath(base);
   // An explicit executor or subscription must still be checked before requesting history.
-  const opening = previousRevision == null && !target.executorId && target.subscriptionSlot === undefined;
+  const opening = !page?.cursor && previousRevision == null && !target.executorId && target.subscriptionSlot === undefined;
   const { rows: current, history } = await readManagedDirectory(target.goalId, target.agentId, token, signal,
-    undefined, target.sessionId, opening ? target.instance : undefined);
+    undefined, target.sessionId, opening ? target.instance : undefined, page?.limit);
+  signal.throwIfAborted();
   const row = current.find(row => row.sessionId === target.sessionId && row.instance === target.instance);
   if (!row || endpoint !== loopxApiPath(base)) throw new OriginalSessionUnavailableError('Session no longer registered');
   if ((target.executorId && target.executorId !== row.executorId)
@@ -316,13 +323,19 @@ export async function readOriginalHistory(
     throw new OriginalSessionUnavailableError('Conversation binding changed');
   }
   const rowRevision = row.transcriptRevision ?? null;
-  if (rowRevision !== null && previousRevision != null && rowRevision === previousRevision && !row.activeTurnId) {
+  if (!page?.cursor && rowRevision !== null && previousRevision != null && rowRevision === previousRevision && !row.activeTurnId) {
     // Refresh model and permission metadata even when no messages changed.
     if (!signal.aborted) onSession?.(row);
     return null;
   }
+  // Legacy directories that ignore the inline preference keep their original full read.
+  const query = page && !opening ? `?${managerHistoryQuery(page)}` : '';
+  const detail = `${base}/${encodeURIComponent(target.sessionId)}`;
+  // Only a rejected tail preference can fall back to the same verified session.
+  // A bad cursor must never substitute a full transcript for an earlier page.
+  const legacy = query && !page?.cursor ? detail : undefined;
   const snapshot = opening && history !== undefined
-    ? history : await get(`${base}/${encodeURIComponent(target.sessionId)}`, token, signal, undefined, 'high');
+    ? history : await get(detail + query, token, signal, getLoopxHostId(), 'high', legacy);
   if (!object(snapshot) || snapshot.ok !== true || snapshot.schema_version !== 'loopx_chat_store_v1' || !matches(snapshot.session, target.goalId, target.agentId, target.instance)
     || snapshot.session.session_id !== target.sessionId || !Array.isArray(snapshot.messages)) throw new OriginalSessionUnavailableError('Unverified conversation history');
   const snapshotRevision = parseTranscriptRevision(snapshot.session.transcript_revision);
@@ -335,6 +348,7 @@ export async function readOriginalHistory(
   if (!signal.aborted) onSession?.(observed);
   const activeTurn: ManagerActiveTurn | null = parseManagerActiveTurn(target.sessionId, snapshot);
   return {
+    historyPage: parseManagerHistoryPage(snapshot.message_page),
     imagesEnabled: snapshot.session.steering_images === true,
     messages: parseManagerHistory(snapshot.messages, { goalId: target.goalId, includeImages: snapshot.session.steering_images === true }),
     transcriptRevision: snapshotRevision ?? rowRevision,
