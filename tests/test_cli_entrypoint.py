@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tomllib
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -1314,7 +1315,21 @@ def test_selected_read_and_refusal_parity_without_loading_full_cli(tmp_path: Pat
         out = dict(row)
         stdout = str(out.get("stdout") or "")
         if stdout.startswith("{"):
-            out["stdout"] = json.dumps(_scrub_volatile(json.loads(stdout)), sort_keys=True)
+            payload = json.loads(stdout)
+            if envelope := payload.get("projection_envelope"):
+                # Independent CLI runs can cross a second boundary. Check each
+                # age against its own clock and still compare status and alerts.
+                served = datetime.fromisoformat(envelope["served_at"])
+                for source in envelope["sources"]:
+                    last_read = source["last_read_at"]
+                    if last_read is None:
+                        assert source["staleness_seconds"] is None
+                        continue
+                    elapsed = served - datetime.fromisoformat(last_read)
+                    age = source["staleness_seconds"]
+                    assert type(age) is int and age == max(0, int(elapsed.total_seconds()))
+                    source["staleness_seconds"] = "<verified age>"
+            out["stdout"] = json.dumps(_scrub_volatile(payload), sort_keys=True)
         return out
 
     assert [_normalize_batch_row(r) for r in selected] == [_normalize_batch_row(r) for r in full]
