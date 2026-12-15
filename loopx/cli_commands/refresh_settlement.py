@@ -24,6 +24,7 @@ from ..control_plane.quota.settlement import (
     SettlementIdentity, attach_settlement_progress, read_heartbeat_settlement, render_owed_host_command,
     settlement_result_payload,
 )
+from ..paths import effective_runtime_root
 
 
 def refresh_from_current_source(
@@ -42,10 +43,7 @@ def refresh_from_current_source(
         if not request.get("dry_run"):
             registry = request["registry_path"]
             if root is None:
-                from ..control_plane.projects.registry_codec import load_registry
-                from ..paths import resolve_runtime_root
-
-                root = resolve_runtime_root(load_registry(registry), request["runtime_root_override"])
+                root = effective_runtime_root(registry, request["runtime_root_override"])
             prior = read_heartbeat_settlement(
                 root, goal_id=goal, agent_id=agent, todo_id=todo, turn_instance_id=turn,
                 replan_obligation_id=review, registry_path=registry, goal_ref=request.get("goal_ref"),
@@ -68,10 +66,7 @@ def settle_requested_refresh(payload, args, registry_path, goal_ref):
     """Keep refresh's optional settlement composition with its existing owner."""
     if not getattr(args, "settle_turn", False):
         return
-    from ..control_plane.projects.registry_codec import load_registry
-    from ..paths import resolve_runtime_root
-
-    runtime_root = resolve_runtime_root(load_registry(registry_path), args.runtime_root)
+    runtime_root = effective_runtime_root(registry_path, args.runtime_root)
     settle_refreshed_turn(payload, registry_path=registry_path, runtime_root=runtime_root,
         goal_id=args.goal_id, agent_id=args.agent_id, todo_id=args.todo_id,
         replan_obligation_id=args.replan_obligation_id,

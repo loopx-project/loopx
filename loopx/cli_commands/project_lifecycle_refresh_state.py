@@ -42,8 +42,7 @@ from ..control_plane.work_items.semantic_replan_writeback import (
     project_replan_writeback_rejection,
 )
 from ..file_lock import lock_timeout_error_fields
-from ..history import load_registry
-from ..paths import resolve_runtime_root
+from ..paths import effective_runtime_root
 from ..state_refresh import (
     DEFAULT_REFRESH_ACTION,
     DEFAULT_REFRESH_CLASSIFICATION,
@@ -674,7 +673,7 @@ def handle_refresh_state_command(
                 from .context_machine import capture_context_recovery
 
                 reference = capture_context_recovery(recovery,
-                    runtime_root=resolve_runtime_root(load_registry(registry_path), args.runtime_root))
+                    runtime_root=effective_runtime_root(registry_path, args.runtime_root))
                 transition["context_recovery"] = {
                     "received_context_id": recovery["received_context_id"],
                     "current_context_id": recovery["replan_context"]["context_id"],
@@ -717,11 +716,7 @@ def handle_refresh_state_command(
 
         record_verified_agent_capability_observation(
             registry_path=registry_path,
-            runtime_root=resolve_runtime_root(
-                load_registry(registry_path),
-                args.runtime_root,
-                registry_path=registry_path,
-            ),
+            runtime_root=effective_runtime_root(registry_path, args.runtime_root),
             goal_id=args.goal_id,
             agent_id=str(args.agent_id),
             available=args.available_capabilities,
@@ -737,9 +732,7 @@ def handle_refresh_state_command(
         stage_reward_memory_outcome_candidate(
             payload,
             registry_path=registry_path,
-            runtime_root=resolve_runtime_root(
-                load_registry(registry_path), args.runtime_root
-            ),
+            runtime_root=effective_runtime_root(registry_path, args.runtime_root),
             goal_id=args.goal_id,
             agent_id=str(args.agent_id),
             todo_id=str(args.todo_id),
@@ -840,10 +833,7 @@ def handle_refresh_state_command(
             getattr(args, "todo_id", None)
             or getattr(args, "replan_obligation_id", None)
         ):
-            runtime_root = resolve_runtime_root(
-                load_registry(registry_path),
-                args.runtime_root,
-            )
+            runtime_root = effective_runtime_root(registry_path, args.runtime_root)
             settlement_readback = read_heartbeat_settlement(
                 runtime_root,
                 goal_id=args.goal_id,
