@@ -578,16 +578,18 @@ def test_advance_idle_session_retained_wait_preserves_and_clears_inbox_drift_war
     assert configured.get("ok") is True, configured
 
     service.configure_continuation(sid, agent_id=agent_id, continue_goal=True)
-    first_turn = continuation.advance_idle_session(service, actor)
+    idle_actor = service._request(sid, agent_id, "preview")["actor"]
+    first_turn = continuation.advance_idle_session(service, idle_actor)
     assert first_turn is not None
     completed = host_mod.finish(runtime, first_turn)
-    assert completed["response"]["native_loopx"]["status"] == "committed", completed
+    receipt = completed["response"]["native_loopx"]
+    assert receipt["status"] == "stopped" and receipt["result_kind"] == "wait", completed
     capture_after_wait = capture.stat().st_size
 
     # 1. Clean config: preview + idle check -> retained_wait, task_read_only=True, no drift flags.
     clean_preview = service.prepare_continuation(sid, agent_id=agent_id)["continuation"]
     assert "inbox_binding_drifted" not in clean_preview
-    assert continuation.advance_idle_session(service, actor) is None
+    assert continuation.advance_idle_session(service, idle_actor) is None
     assert capture.stat().st_size == capture_after_wait
     clean_inspect = service.inspect(sid, agent_id=agent_id)["continuation"]
     clean_status = continuation.continuation_status(runtime, store.load_session(sid))
@@ -603,7 +605,7 @@ def test_advance_idle_session_retained_wait_preserves_and_clears_inbox_drift_war
     drifted_preview = service.prepare_continuation(sid, agent_id=agent_id)["continuation"]
     assert drifted_preview["inbox_binding_drifted"] is True, drifted_preview
     assert drifted_preview["inbox_binding_status"] == "drifted", drifted_preview
-    assert continuation.advance_idle_session(service, actor) is None
+    assert continuation.advance_idle_session(service, idle_actor) is None
     assert capture.stat().st_size == capture_after_wait
     drifted_inspect = service.inspect(sid, agent_id=agent_id)["continuation"]
     drifted_status = continuation.continuation_status(runtime, store.load_session(sid))
@@ -618,7 +620,7 @@ def test_advance_idle_session_retained_wait_preserves_and_clears_inbox_drift_war
     inbox_cfg.write_text(original_cfg_text, encoding="utf-8")
     restored_preview = service.prepare_continuation(sid, agent_id=agent_id)["continuation"]
     assert "inbox_binding_drifted" not in restored_preview
-    assert continuation.advance_idle_session(service, actor) is None
+    assert continuation.advance_idle_session(service, idle_actor) is None
     assert capture.stat().st_size == capture_after_wait
     restored_inspect = service.inspect(sid, agent_id=agent_id)["continuation"]
     restored_status = continuation.continuation_status(runtime, store.load_session(sid))
