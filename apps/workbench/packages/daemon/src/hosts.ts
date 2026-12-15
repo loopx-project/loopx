@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { HttpError } from './errors.js';
@@ -151,9 +152,9 @@ export class HostRegistry {
     const id = this.freeId(label);
     const { token, hash } = newJoinToken(id);
     const entry: HostEntry = { id, label, tokenHash: hash };
+    this.save([...this.entries.values(), entry]);
     this.entries.set(id, entry);
     this.relays.set(id, new RelayLink(id, hash));
-    this.save();
     return { ...this.info(entry), token };
   }
 
@@ -258,13 +259,23 @@ export class HostRegistry {
         throw new HttpError(503, 'host registration was cancelled before completion');
       }
 
-      // Commit atomically only after bootstrap succeeds and the registry is still active.
+      // Persist the candidate snapshot before publishing durable in-memory maps so a failed
+      // local save never leaves an unpersisted host, live tunnel, or lingering 409 alias lock.
+      try {
+        this.save([...this.entries.values(), entry]);
+      } catch (err) {
+        this.pendingRelays.delete(relay);
+        this.pendingTunnels.delete(tunnel);
+        relay.stop();
+        tunnel.stop();
+        throw err;
+      }
+
       this.pendingRelays.delete(relay);
       this.pendingTunnels.delete(tunnel);
       this.entries.set(id, entry);
       this.relays.set(id, relay);
       this.tunnels.set(id, tunnel);
-      this.save();
       return this.info(entry);
     } finally {
       this.pendingAliases.delete(alias);
@@ -276,12 +287,14 @@ export class HostRegistry {
   }
 
   remove(id: string): void {
-    if (!this.entries.delete(id)) throw new HttpError(404, 'machine not found');
+    if (!this.entries.has(id)) throw new HttpError(404, 'machine not found');
+    const remaining = [...this.entries.values()].filter((entry) => entry.id !== id);
+    this.save(remaining);
+    this.entries.delete(id);
     this.relays.get(id)?.stop();
     this.relays.delete(id);
     this.tunnels.get(id)?.stop();
     this.tunnels.delete(id);
-    this.save();
   }
 
   /** Refreshes connection state and nudges any supervised SSH reverse tunnel to reconnect now. */
@@ -421,8 +434,15 @@ export class HostRegistry {
     return id;
   }
 
-  private save(): void {
+  private save(hosts: Iterable<HostEntry> = this.entries.values()): void {
     if (!this.file) return;
-    writeFileSync(this.file, `${JSON.stringify({ hosts: [...this.entries.values()] }, null, 2)}\n`, { mode: 0o600 });
+    const tmp = `${this.file}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+    try {
+      writeFileSync(tmp, `${JSON.stringify({ hosts: [...hosts] }, null, 2)}\n`, { mode: 0o600 });
+      renameSync(tmp, this.file);
+    } catch (err) {
+      try { rmSync(tmp, { force: true }); } catch { /* ignore temp cleanup failure */ }
+      throw err;
+    }
   }
 }

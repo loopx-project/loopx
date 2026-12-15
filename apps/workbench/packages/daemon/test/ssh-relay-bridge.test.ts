@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -631,6 +631,108 @@ test('provisional RelayLink accepts initial node WebSocket during bootstrap befo
     assert.equal(added.target, 'devbox.internal');
     assert.equal(added.version, '0.1.0');
     assert.equal(hosts.list().length, 1);
+  } finally {
+    ws?.close();
+    server.close();
+    hosts.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('failed local save after remote bootstrap keeps existing state intact, stops tunnel/relay, and allows retry', async () => {
+  const { createServer } = await import('node:http');
+  const { WebSocket } = await import('ws');
+  const root = mkdtempSync(join(tmpdir(), 'loopx-ssh-save-fail-'));
+  const stateDir = join(root, 'state');
+  const movedStateDir = join(root, 'state-moved');
+  mkdirSync(stateDir, { recursive: true });
+  const config = makeSshConfig(root);
+  const hostsFile = join(stateDir, 'hosts.json');
+  const children: FakeSshChild[] = [];
+  let ws: InstanceType<typeof WebSocket> | null = null;
+  let wsClosed = false;
+  let shouldMoveStateDir = true;
+  let hosts!: HostRegistry;
+
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+
+  hosts = new HostRegistry({
+    file: hostsFile,
+    hubPort: addr.port,
+    ssh: {
+      sshConfigPath: config,
+      tunnelReadyGraceMs: 15,
+      spawn: (() => {
+        const child = new FakeSshChild();
+        children.push(child);
+        return child as unknown as ChildProcess;
+      }) as typeof import('node:child_process').spawn,
+      runCommand: async (_cmd: string, _args: string[], opts?: { input?: string }): Promise<SshCommandResult> => {
+        if (opts?.input !== undefined) {
+          const [, joinToken] = opts.input.trim().split('\n');
+          if (shouldMoveStateDir) {
+            await new Promise<void>((resolve, reject) => {
+              ws = new WebSocket(`ws://127.0.0.1:${addr.port}/api/relay/connect`, {
+                headers: { Authorization: `Bearer ${joinToken}` },
+              });
+              ws.once('close', () => { wsClosed = true; });
+              ws.once('open', () => {
+                ws?.send(JSON.stringify({ type: 'hello', hostname: 'devbox.internal', version: '0.1.0' }));
+                setTimeout(resolve, 25);
+              });
+              ws.once('error', reject);
+            });
+            // Simulate the state directory becoming temporarily unavailable right before save().
+            renameSync(stateDir, movedStateDir);
+            shouldMoveStateDir = false;
+          }
+          return { code: 0, stdout: '{"ok":true,"state":"running"}\n', stderr: '' };
+        }
+        return {
+          code: 0,
+          stdout: 'LOOPX_BIN=/home/user/.local/bin/loopx\nNODE_VERSION=v24.23.0\nWORKBENCH_DIR=/opt/workbench\n',
+          stderr: '',
+        };
+      },
+    },
+  });
+  server.on('upgrade', (req, socket, head) => {
+    if (!hosts.relay.upgrade(req, socket, head)) socket.destroy();
+  });
+
+  try {
+    hosts.add({ label: 'existing' });
+    const beforeDisk = readFileSync(hostsFile, 'utf8');
+
+    await assert.rejects(
+      hosts.addSsh({ alias: 'devbox', label: 'Dev Box' }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ENOENT',
+    );
+
+    // Restore state directory and verify zero state/file/connection leakage.
+    renameSync(movedStateDir, stateDir);
+    assert.deepEqual(hosts.list().map((h) => h.id), ['existing']);
+    assert.equal(readFileSync(hostsFile, 'utf8'), beforeDisk);
+    assert.equal(children.length, 1);
+    assert.equal(children[0].killed, true);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(wsClosed, true);
+
+    // Subsequent unrelated saves must never drag the failed devbox entry into hosts.json.
+    hosts.add({ label: 'other' });
+    const afterOther = JSON.parse(readFileSync(hostsFile, 'utf8')) as { hosts: Array<{ id: string }> };
+    assert.deepEqual(afterOther.hosts.map((h) => h.id), ['existing', 'other']);
+
+    // Retrying the same alias succeeds cleanly (no lingering 409 lock).
+    const retried = await hosts.addSsh({ alias: 'devbox', label: 'Dev Box' });
+    assert.equal(retried.id, 'dev-box');
+    assert.equal(retried.sshAlias, 'devbox');
+    assert.equal(children.length, 2);
+    assert.equal(children[1].killed, false);
+    const afterRetry = JSON.parse(readFileSync(hostsFile, 'utf8')) as { hosts: Array<{ id: string }> };
+    assert.deepEqual(afterRetry.hosts.map((h) => h.id), ['existing', 'other', 'dev-box']);
   } finally {
     ws?.close();
     server.close();
