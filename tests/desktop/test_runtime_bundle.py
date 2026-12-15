@@ -94,6 +94,18 @@ class RuntimeBundleBuildTests(unittest.TestCase):
         identity.write_bytes(b"previous identity")
         return archive, identity
 
+    def test_changed_input_cannot_replace_a_published_pair(self):
+        archive, identity = self.previous_outputs()
+        (self.root / "loopx/web/chat/bundle-manifest.json").write_text(
+            json.dumps({"source_revision": self.revision, "source_files": {
+                "README.md": hashlib.sha256(b"new frontend").hexdigest(),
+            }}), encoding="utf-8",
+        )
+        with self.assertRaisesRegex(RuntimeError, "desktop build input differs from committed source: README.md"):
+            bundle.build(self.root)
+        self.assertEqual(archive.read_bytes(), b"previous archive")
+        self.assertEqual(identity.read_bytes(), b"previous identity")
+
     def test_unqualified_default_keeps_previous_archive_and_identity(self):
         archive, identity = self.previous_outputs()
         with patch.object(bundle, "observe_default_contract", return_value={"surface": "unsupported"}):
