@@ -123,7 +123,7 @@ def test_jev_uses_the_installed_review_api_or_fails(monkeypatch: pytest.MonkeyPa
     adapter = PACKAGES_ROOT / "loopx-jev" / "src" / "loopx_jev" / "_review.py"
     # Once Core has provided its public API, JEV must not reach back into
     # private modules even when those imports would return identical objects.
-    public = {"loopx.entrypoint", "loopx.file_lock", progress_review.__name__}
+    public = {"loopx.extensions", "loopx.entrypoint", "loopx.file_lock", progress_review.__name__}
     with monkeypatch.context() as isolated:
         for module in set(_pins()["imports"]["loopx-jev"]) - public:
             isolated.setitem(sys.modules, module, None)
@@ -131,10 +131,49 @@ def test_jev_uses_the_installed_review_api_or_fails(monkeypatch: pytest.MonkeyPa
     for name in operations["__all__"]:
         assert operations[name] is getattr(progress_review, name)
 
+    from loopx.release_candidate import progress_review_api_check
+
+    assert progress_review_api_check()["ok"]
     incomplete = ModuleType(progress_review.__name__)
     incomplete.__spec__ = ModuleSpec(incomplete.__name__, loader=None)
+    monkeypatch.setitem(sys.modules, incomplete.__name__, None)
+    assert not progress_review_api_check()["ok"]
     monkeypatch.setitem(sys.modules, incomplete.__name__, incomplete)
+    assert not progress_review_api_check()["ok"]
     with pytest.raises(ImportError):
+        runpy.run_path(str(adapter))
+
+
+def test_deep_doctor_reports_broken_review_declarations(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx import extensions, release_candidate
+
+    with monkeypatch.context() as isolated:
+        isolated.delattr(extensions, "PROGRESS_REVIEW_EXPORTS")
+        assert not release_candidate.progress_review_api_check()["ok"]
+    with monkeypatch.context() as isolated:
+        isolated.setattr(extensions, "PROGRESS_REVIEW_EXPORTS", ())
+        assert not release_candidate.progress_review_api_check()["ok"]
+
+    def fail_import(*args):
+        raise RuntimeError("private initialization details")
+
+    monkeypatch.setattr(release_candidate.importlib, "import_module", fail_import)
+    check = release_candidate.progress_review_api_check()
+    assert not check["ok"] and check["required"]
+    assert "RuntimeError" in check["detail"] and "private" not in check["detail"]
+
+
+def test_jev_rejects_missing_declared_api_without_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx import extensions
+
+    adapter = PACKAGES_ROOT / "loopx-jev" / "src" / "loopx_jev" / "_review.py"
+    paths = [str(tmp_path / "loopx/extensions")]
+    monkeypatch.setattr(extensions, "__path__", paths)
+    monkeypatch.setattr(extensions.__spec__, "submodule_search_locations", paths)
+    monkeypatch.delitem(sys.modules, "loopx.extensions.progress_review", raising=False)
+    with pytest.raises(ImportError, match="loopx.extensions.progress_review"):
         runpy.run_path(str(adapter))
 
 
@@ -154,10 +193,11 @@ def test_jev_rejects_missing_recorded_review_api(
     (info / "RECORD").write_text(f'"{recorded}",,\n', encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.delitem(sys.modules, "loopx.extensions.progress_review", raising=False)
-    # Metadata from a second installation must not disable legacy support.
     paths = [str(tmp_path / "other/loopx/extensions")]
     monkeypatch.setattr(extensions, "__path__", paths)
     monkeypatch.setattr(extensions.__spec__, "submodule_search_locations", paths)
+    monkeypatch.delattr(extensions, "PROGRESS_REVIEW_EXPORTS")
+    # Metadata from a second installation must not disable legacy support.
     assert runpy.run_path(str(adapter))["criterion_basis"].__module__ == "<run_path>"
     paths[:] = [str(tmp_path / "loopx/extensions")]
     with pytest.raises(ImportError, match="loopx.extensions.progress_review"):

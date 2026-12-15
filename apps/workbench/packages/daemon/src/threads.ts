@@ -13,10 +13,11 @@ import { LoopGoalDraft } from './loop-goal-draft.js';
 import { AutoHandover, type AutoHandoverView, type HandoverTarget, type SettledOutcome } from './auto-handover.js';
 import { QuotaResume, type ResumeView } from './quota-resume.js';
 import type { VoiceTransport } from './voice-sessions.js';
+import type { ObservedHostSubagent } from './subagent-tool.js';
 import { VoiceConversation } from './voice-conversation.js';
 import { turnOutcome } from './lifecycle.js';
 import { UserInputs, type InputSubmission } from './user-input.js';
-import type { HistoryTurn, LoginState, SystemPrompt, WorkMode } from './adapters/types.js';
+import type { HistoryTurn, LoginState, SubagentObservation, SystemPrompt, WorkMode } from './adapters/types.js';
 import { RpcError } from './adapters/jsonrpc.js';
 import { diagnosticFailure, modelLoginFailure } from './adapters/diagnostics.js';
 import { turnAnswer, type CoordinationManager, type CoordinationSetup } from './coordination.js';
@@ -146,6 +147,14 @@ export interface ModelQueueView {
 }
 
 type ModelQueueState = ModelQueueView & { turnId: string };
+
+interface SubagentRead {
+  adapter: AgentAdapter;
+  thread: Pick<ThreadRecord, 'id' | 'agent' | 'agentSessionId' | 'cwd'>;
+  listeners: Set<() => void>;
+  result?: SubagentObservation | null;
+  finished?: number;
+}
 
 /** A thread as the API returns it: the stored record plus values worked out from it. */
 export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
@@ -1608,6 +1617,92 @@ export class ThreadManager {
 
   listThreads(opts: { archived?: boolean } = {}): ThreadView[] {
     return this.store.listThreads(opts).map((t) => this.view(t));
+  }
+
+  async threadSubagents(id: string): Promise<ObservedHostSubagent[]> {
+    const thread = this.getThread(id);
+    if (!thread.agentSessionId) return [];
+    const adapter = this.adapters.get(thread.agent);
+    if (!adapter?.observeSubagents) return [];
+    return (await adapter.observeSubagents(thread.agentSessionId, thread.cwd)).rows;
+  }
+
+  // A sidebar poll must not queue a second scan behind a multi-GB native
+  // transcript, even when another tab asks for the same threads in a new order.
+  private readonly subagentReads = new Map<string, SubagentRead>();
+
+  private observeThreadChildren(thread: ThreadRecord) {
+    const session = thread.agentSessionId;
+    const adapter = this.adapters.get(thread.agent);
+    if (!session || !adapter?.observeSubagents) return null;
+    const current = this.subagentReads.get(thread.id);
+    if (current && current.adapter === adapter && current.thread.agentSessionId === session
+      && current.thread.cwd === thread.cwd && current.thread.agent === thread.agent) return current;
+    if (this.subagentReads.size >= 128 && !current) return null;
+    const { id, agent, agentSessionId, cwd } = thread;
+    const read: SubagentRead = { adapter, thread: { id, agent, agentSessionId, cwd }, listeners: new Set() };
+    this.subagentReads.set(thread.id, read);
+    const finish = (result: SubagentObservation | null) => {
+      read.result = result;
+      read.finished = Date.now();
+      for (const notify of read.listeners) notify();
+      read.listeners.clear();
+    };
+    const observe = adapter.observeSubagents.bind(adapter);
+    void Promise.resolve().then(() => observe(session, thread.cwd)).then(finish, () => finish(null));
+    return read;
+  }
+
+  async listThreadSubagents(ids?: readonly string[]): Promise<{
+    byThread: Record<string, ObservedHostSubagent[]>;
+    observedThreadIds: string[];
+  }> {
+    let selected: ThreadRecord[];
+    if (ids !== undefined) {
+      const seen = new Set<string>();
+      selected = [];
+      for (const id of ids) {
+        if (typeof id !== 'string' || !id || seen.has(id)) continue;
+        seen.add(id);
+        const thread = this.store.getThread(id);
+        if (thread && !thread.archivedAt) selected.push(thread);
+        if (seen.size >= 64) break;
+      }
+    } else {
+      selected = this.store.listThreads().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 64);
+    }
+    // A late result is available to the next normal poll. Never retain
+    // callbacks from timed-out HTTP requests on an unresponsive adapter.
+    const cutoff = Date.now() - 15_000;
+    for (const [id, read] of this.subagentReads) {
+      if (read.finished !== undefined && read.finished < cutoff) this.subagentReads.delete(id);
+    }
+    const reads = selected.map(thread => this.observeThreadChildren(thread)).filter(read => read !== null);
+    const pending = reads.filter(read => read.result === undefined);
+    if (pending.length) await new Promise<void>(resolve => {
+      let remaining = pending.length;
+      const finish = () => {
+        clearTimeout(timer);
+        for (const read of pending) read.listeners.delete(done);
+        resolve();
+      };
+      const done = () => { if (--remaining === 0) finish(); };
+      const timer = setTimeout(finish, 500);
+      for (const read of pending) read.listeners.add(done);
+    });
+    const byThread: Record<string, ObservedHostSubagent[]> = {};
+    const observedThreadIds: string[] = [];
+    for (const { thread, adapter, result } of reads) {
+      if (result === undefined) continue; // Unknown is different from zero active children.
+      const { id } = thread;
+      if (this.subagentReads.get(id)?.thread === thread) this.subagentReads.delete(id);
+      const now = this.store.getThread(id);
+      if (!result || !now || now.archivedAt || now.agentSessionId !== thread.agentSessionId
+        || now.agent !== thread.agent || now.cwd !== thread.cwd || this.adapters.get(now.agent) !== adapter) continue;
+      if (result.complete || result.rows.length) byThread[id] = result.rows;
+      if (result.complete) observedThreadIds.push(id);
+    }
+    return { byThread, observedThreadIds };
   }
 
   generalSettings(): GeneralSettings {

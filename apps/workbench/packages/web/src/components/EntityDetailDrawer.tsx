@@ -18,6 +18,7 @@ import {
   cleanReviewingSummary,
   formatScopeFolderTail,
   isTaskSupervisable,
+  matchesReviewTurn,
   redactRawPathsInText,
 } from '../loopx/supervision';
 import { formatSupervisionActionsLocalized } from '../loopx/steward-board';
@@ -42,7 +43,6 @@ export interface EntityDetailDrawerProps {
   tasks: readonly StewardTaskRecord[];
   goals: readonly LoopxGoal[];
   attention: readonly LoopxAttention[];
-  reviewingTaskIds?: ReadonlySet<string>;
   /** Optional StewardSurfaceItem fallback when opened from StewardBoard. */
   surfaceItem?: StewardSurfaceItem | null;
   /** Whether global steward supervision is currently enabled (for status hint). */
@@ -91,7 +91,6 @@ export function EntityDetailDrawer({
   tasks,
   goals,
   attention,
-  reviewingTaskIds,
   surfaceItem = null,
   supervisionEnabled,
   backLabel,
@@ -122,7 +121,7 @@ export function EntityDetailDrawer({
   const [taskMissing, setTaskMissing] = useState(false);
 
   // Task verification review evidence (GET /api/steward/tasks/:id/reviews?limit=1)
-  const [reviewRecord, setReviewRecord] = useState<StewardTaskReviewRecord | null>(null);
+  const [loadedReview, setReviewRecord] = useState<StewardTaskReviewRecord | null>(null);
   const [reviewLoading, setReviewLoading] = useState(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
   const [reviewLoaded, setReviewLoaded] = useState(false);
@@ -272,15 +271,19 @@ export function EntityDetailDrawer({
   }, [token, target.kind, target.id, reloadNonce]);
 
   const task = target.kind === 'task' ? (localTask ?? fetchedTask) : null;
-  const matchedSurfaceItem =
+  const surfaceRow =
     target.kind === 'task' && surfaceItem && (surfaceItem.taskId === target.id || surfaceItem.id === target.id)
       ? surfaceItem
       : null;
+  const matchedSurfaceItem = task && surfaceRow?.status === 'steward_reviewing' &&
+    !matchesReviewTurn(surfaceRow, task) ? null : surfaceRow;
   const isTaskReviewing = Boolean(
-    target.kind === 'task' &&
-      reviewingTaskIds?.has(target.id) &&
-      (task ? task.status === 'idle' : Boolean(matchedSurfaceItem)),
+    matchedSurfaceItem?.status === 'steward_reviewing' && matchedSurfaceItem.taskId === target.id &&
+      matchedSurfaceItem.threadId && matchedSurfaceItem.turnId && (!task || task.status === 'idle'),
   );
+  const expectedLastTurnId = task ? task.lastTurnId : matchedSurfaceItem?.turnId;
+  const reviewRecord = loadedReview?.taskId === target.id &&
+    (expectedLastTurnId === undefined || loadedReview.turnId === expectedLastTurnId) ? loadedReview : null;
   const shouldLoadReviews = Boolean(
     target.kind === 'task' &&
       !api.demo &&
@@ -317,7 +320,7 @@ export function EntityDetailDrawer({
       alive = false;
       ctrl.abort();
     };
-  }, [api, shouldLoadReviews, target.id, reloadNonce]);
+  }, [api, shouldLoadReviews, target.id, expectedLastTurnId, reloadNonce]);
 
   // Load per-task supervision grant so the collapsed work-details section always shows current truth.
   useEffect(() => {
@@ -607,7 +610,7 @@ export function EntityDetailDrawer({
                   onClick={() =>
                     void runAction(
                       async () => {
-                        await api.stewardReviewTask(effectiveTaskId, { action: 'accept' });
+                        await api.stewardReviewTask(effectiveTaskId, { expectedLastTurnId, action: 'accept' });
                       },
                       t('entity.drawer.reviewAccepted'),
                     )
@@ -624,7 +627,7 @@ export function EntityDetailDrawer({
                   onClick={() =>
                     void runAction(
                       async () => {
-                        await api.stewardReviewTask(effectiveTaskId, { action: 'rework' });
+                        await api.stewardReviewTask(effectiveTaskId, { expectedLastTurnId, action: 'rework' });
                       },
                       t('entity.drawer.reviewReworkRequested'),
                     )

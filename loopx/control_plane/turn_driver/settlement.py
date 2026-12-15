@@ -539,6 +539,14 @@ def execute_turn_driver_settlement(
 
     reduction = reduce()
     decision = str(reduction.get("decision") or "")
+    if spend_confirmation_only and decision == "complete" and "quota_spend" in completed_phases:
+        # A saved debit skips provider execution. Recheck its original
+        # artifacts under the Turn lock before finishing the scheduler tail.
+        ref = f"{committed_effect_id}#quota_spend"
+        if not committed_effect_id or not _confirmed_spend(
+            _read_prepared_effect(resolvers, SettlementStepKind.QUOTA_SPEND, ref), ref,
+        ):
+            raise ValueError("the original quota spend is still unconfirmed")
     while decision == "execute":
         provider_effects = reduction.get("provider_effects")
         if not isinstance(provider_effects, list) or not provider_effects:

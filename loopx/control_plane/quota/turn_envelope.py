@@ -609,8 +609,8 @@ def prepare_context_delivery(
         continuity=dict(continuity) if continuity is not None else None)
     if native_projection is not None:
         source["native_projection"] = dict(native_projection)
-        if include_initial_read_plan:
-            source["include_initial_read_plan"] = True
+    if include_initial_read_plan:
+        source["include_initial_read_plan"] = True
     if include_vision_detail:
         source["include_vision_detail"] = True
     if include_goal_acceptance_detail:

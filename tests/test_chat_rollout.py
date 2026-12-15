@@ -32,9 +32,11 @@ def until(condition):
 
 @pytest.mark.parametrize("late_failure", [False, True])
 def test_rolling_http(ordinary, tmp_path, monkeypatch, late_failure):
-    with tempfile.TemporaryDirectory(dir="/tmp") as home:
-        monkeypatch.setenv("HOME", home)
-        run_roll(ordinary, tmp_path, late_failure)
+    # The supervisor and workers inherit this directory. A relative HOME keeps
+    # the Unix control socket short even under a deeply nested pytest root.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", "home")
+    run_roll(ordinary, tmp_path, late_failure)
 
 
 def run_roll(ordinary, tmp_path, late_failure):
@@ -57,6 +59,19 @@ def run_roll(ordinary, tmp_path, late_failure):
         targets[name] = release_runtime_identity(version)
         adapter = version / "codex"
         source = script.replace(str(capture), str(version / "calls"))
+        # Codex keeps one native writer per thread until the adapter exits.
+        # Distinct processes sharing the same durable thread must contend.
+        source = source.replace('"durable-thread"', 'thread_id').replace(
+            '    elif method in {"thread/start", "thread/resume"}:',
+            '''    elif method in {"thread/start", "thread/resume"}:
+        import fcntl, uuid
+        thread_id = request["params"].get("threadId") or str(uuid.uuid4())
+        writer = open(%r + "/" + thread_id, "a")
+        try:
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(json.dumps({"id": request_id, "error": {"code": -32000, "message": "already owned"}}), flush=True)
+            continue''' % str(tmp_path))
         adapter.write_text(source)
         adapter.chmod(0o700)
         if name != "broken":
@@ -127,6 +142,8 @@ else:
         assert proc.poll() is None
         assert request("readiness")["runtime_identity"] == targets["first"]
         verify_connections(targets["first"])
+        chat_rollout.check_roll(binding, proc.pid, targets["second"])
+        assert request("readiness")["runtime_identity"] == targets["first"]
         a = create()
         first = submit(a, "wait for steer")
         other = create()
@@ -142,6 +159,9 @@ else:
                 chat_rollout.request_roll(binding, proc.pid, targets["second"])
         else:
             chat_rollout.request_roll(binding, proc.pid, targets["second"])
+            chat_rollout.check_roll(binding, proc.pid, targets["second"])
+            with pytest.raises(RuntimeActivationDeferred, match="chat_work_pending"):
+                chat_rollout.check_roll(binding, proc.pid, targets["first"])
             with pytest.raises(RuntimeActivationDeferred, match="chat_work_pending"):
                 chat_rollout.request_roll(binding, proc.pid, targets["first"])
         selected = targets["first" if late_failure else "second"]
@@ -169,11 +189,14 @@ else:
             until(lambda: store.load_session(victim)["active_turn_id"] is None)
             assert store.load_turn(victim, lost)["status"] == "failed"
         assert store.load_turn(a, later)["status"] == "queued"
-        request(f"sessions/{other}/turns/{stop}/interrupt", {})
-        assert store.load_turn(other, stop)["status"] == "interrupted"
         request(f"sessions/{a}/turns/{first}/steer", {"message": "Continue", "client_ingress_id": "adjust-one"})
         completed(a, first)
         completed(a, later)
+        # The second thread is still running on the predecessor. Its writer
+        # cannot hold this session's next Turn hostage or lose interruption.
+        assert store.load_session(other)["active_turn_id"] == stop
+        request(f"sessions/{other}/turns/{stop}/interrupt", {})
+        assert store.load_turn(other, stop)["status"] == "interrupted"
         verify_connections(selected)
 
         def count(name):
@@ -204,3 +227,29 @@ def test_managed_poll_defers_only_the_session_still_owned_by_a_peer(ordinary, mo
         assert seen == ["peer"]
     pump.pump_managed_session_monitors(controller)
     assert seen == ["peer", "old", "peer"]
+
+
+def test_check_cannot_activate_even_on_an_older_listener(monkeypatch):
+    identity = {"release_id": "candidate"}
+    with (tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as server,
+          ThreadPoolExecutor(max_workers=1) as pool):
+        path = Path(tmp) / "control"
+        monkeypatch.setattr(chat_rollout, "directory", lambda binding: Path(tmp))
+        server.bind(str(path))
+        server.listen(1)
+        server.settimeout(5)
+
+        def legacy():
+            with server.accept()[0] as client:
+                client.settimeout(5)
+                request = chat_rollout.receive(client)
+                chat_rollout.send(client, {"ready": None})
+                return request
+
+        probe = pool.submit(legacy)
+        chat_rollout.check_roll("binding", 40, identity)
+        assert probe.result() == {"pid": 40, "check_identity": identity}
+        roll = pool.submit(legacy)
+        with pytest.raises(RuntimeError, match="not activated"):
+            chat_rollout.request_roll("binding", 40, identity)
+        assert roll.result() == {"pid": 40, "identity": identity}

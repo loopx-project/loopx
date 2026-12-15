@@ -226,6 +226,29 @@ test("only independent incoming work reaches planning, including beyond the visi
   assert.throws(() => projectDelegationTurnContext({batches: [{...batch, planning_request: {}}]}));
 });
 
+test("only a complete, current unsupplied intake may wake an otherwise retained lane", () => {
+  const prior = observation({todo_ids: [], receipt: {kind: "pending"}});
+  const newer = {...request, request_id: "b".repeat(64)};
+  const unsupplied = observation({request: newer, todo_ids: [], unsupplied: true, receipt: {kind: "pending",
+    request_control_view: {revision: 3, control_state: "active"}}});
+  const batch = (...observations: object[]) => projectDelegationTurnItems({observations});
+  const plan = (batches: object[], patch = {}) => {
+    const result = projectDelegationTurnContext({batches, scan_complete: true, unavailable_count: 0, ...patch});
+    return (result.unfinished_delegations as Record<string, unknown>).planning_request;
+  };
+  const expected = {agent_id: "worker", request_id: newer.request_id, request_revision: 3};
+  for (const batches of [[batch(prior, unsupplied)], [batch(unsupplied, prior)],
+    [batch(...Array.from({length: 128}, () => prior)), batch(unsupplied)]]) {
+    assert.deepEqual(plan(batches), {...expected, unsupplied: true});
+    assert.deepEqual(plan(batches, {unavailable_count: 1}), expected);
+    assert.deepEqual(plan(batches, {scan_complete: false}), expected);
+  }
+  for (const change of [{direction: "outgoing"}, {todo_ids: ["todo_artifact"]}, {evidence_unavailable: true}]) {
+    assert.equal(plan([batch({...unsupplied, ...change})]), undefined);
+  }
+  assert.deepEqual(plan([batch({...unsupplied, unsupplied: false})]), expected);
+});
+
 test("waiting requests remain visible while fresh intake takes precedence across batches", () => {
   const remainingWork = {summary: "Verify the second artifact", resume_when: "The requester sends it"};
   const waiting = observation({todo_ids: [], receipt: {kind: "awaiting_conclusion", recorded_decision: "adopt",

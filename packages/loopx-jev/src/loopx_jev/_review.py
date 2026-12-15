@@ -13,6 +13,10 @@ def _require_legacy_core() -> None:
     from importlib.metadata import distributions
     from io import StringIO
 
+    import loopx.extensions
+
+    if hasattr(loopx.extensions, "PROGRESS_REVIEW_EXPORTS"):
+        raise ImportError("Core is missing its declared loopx.extensions.progress_review API")
     package = find_spec("loopx.extensions")
     if package is None or not package.submodule_search_locations:
         raise ImportError("Cannot locate the active loopx.extensions package")

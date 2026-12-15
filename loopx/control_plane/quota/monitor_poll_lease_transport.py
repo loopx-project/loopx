@@ -223,6 +223,7 @@ def resolve_due_monitor_candidate(
     goal_id: str,
     todo_id: str | None,
     target_key: str | None,
+    selection_identity: Payload | None = None,
 ) -> Payload:
     if registry_path is None or not (todo_id or target_key):
         return {}
@@ -263,6 +264,18 @@ def resolve_due_monitor_candidate(
         item = evaluated
     if not monitor_todo_is_due(item):
         return {}
+    if selection_identity is not None:
+        # Reuse the scheduler's scoped selection on the exact source record.
+        # A registry deadline alone cannot establish capability or eligibility.
+        from ..todos.quota_selection import project_quota_planning
+
+        selection = project_quota_planning(
+            {}, all_open_items=[item], source_open_count=1, agent_identity=selection_identity,
+            filter_user_gate_blocks_agent=False,
+            available_capabilities=selection_identity.get("runtime_available_capabilities"),
+        )
+        if not selection["lanes"]["monitor_due_items"]:
+            return {}
     return {
         "due": True,
         "todo_id": normalize_todo_id(item.get("todo_id")),

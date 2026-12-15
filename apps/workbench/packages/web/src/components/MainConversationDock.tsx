@@ -45,6 +45,7 @@ export interface MainConversationDockProps {
   goalId: string;
   goal?: LoopxGoal | null;
   threadEvents?: readonly StoredEvent[];
+  hostSubagents?: readonly import('../loopx/goal-dispatch-activity').DispatchedAgentEntry[];
   localThreads?: readonly Thread[];
   delegations?: readonly ManagerDelegation[];
   coreFailure?: string | null;
@@ -114,7 +115,7 @@ export function MainConversationDock({
   token,
   thread,
   goalId,
-  goal, threadEvents, localThreads, delegations, coreFailure, onOpenGoalSteward,
+  goal, threadEvents, hostSubagents, localThreads, delegations, coreFailure, onOpenGoalSteward,
   agents,
   sharedState: state,
   openTab,
@@ -150,11 +151,11 @@ export function MainConversationDock({
   );
   const dockDispatched = useMemo(() => {
     const workbenchTasks = inProgressTasks.map(item => item.task);
-    const summary = deriveGoalDispatchedAgents({ goalId, goal, agents, delegations, threadEvents,
+    const summary = deriveGoalDispatchedAgents({ goalId, goal, agents, delegations, threadEvents, hostSubagents,
       localThreads: localThreads ?? [thread], workbenchTasks });
     // A fully quiet Goal has no pill. If all live turns already have task rows, only the records remain here.
     return summary.activeCount ? filterDockDispatchedEntries(summary, workbenchTasks) : { ...summary, entries: [] };
-  }, [goalId, goal, agents, delegations, threadEvents, localThreads, thread, inProgressTasks]);
+  }, [goalId, goal, agents, delegations, threadEvents, hostSubagents, localThreads, thread, inProgressTasks]);
   const showDispatched = dockDispatched.entries.length > 0;
   const dispatchTitle = dockDispatched.activeCount ? t('loopx.dispatch.title') : t('loopx.dispatch.records', dockDispatched.entries.length);
   const openSteward = onOpenGoalSteward ?? onOpenGoal;
@@ -537,7 +538,7 @@ export function MainConversationDock({
             disabled: busy,
             onSelect: () =>
               void runDetailApprovalAction(busyKey, () =>
-                api.stewardReviewTask(card.taskId, { action: 'accept' }),
+                api.stewardReviewTask(card.taskId, { expectedLastTurnId: card.turnId, action: 'accept' }),
               ),
           },
           {
@@ -547,7 +548,7 @@ export function MainConversationDock({
             disabled: busy,
             onSelect: () =>
               void runDetailApprovalAction(busyKey, () =>
-                api.stewardReviewTask(card.taskId, { action: 'rework' }),
+                api.stewardReviewTask(card.taskId, { expectedLastTurnId: card.turnId, action: 'rework' }),
               ),
           },
         ],
@@ -1147,7 +1148,7 @@ export function MainConversationDock({
                         disabled={approvalBusySet.has(`accept:${item.task.id}`)}
                         onClick={() =>
                           void runScopedApprovalAction(`accept:${item.task.id}`, () =>
-                            api.stewardReviewTask(item.task.id, { verdict: 'accepted' }),
+                            api.stewardReviewTask(item.task.id, { expectedLastTurnId: item.task.lastTurnId, verdict: 'accepted' }),
                           )
                         }
                       >

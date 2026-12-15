@@ -424,6 +424,7 @@ def test_refresh_state_dispatches_and_replays_post_writeback_sidecar(
         project_lifecycle_refresh_state,
         "read_heartbeat_settlement",
         lambda *args, **kwargs: SimpleNamespace(
+            heartbeat_receipt=None,
             identity=SimpleNamespace(value=None),
             delivery=SimpleNamespace(failure=None),
             progress={
@@ -441,7 +442,7 @@ def test_refresh_state_dispatches_and_replays_post_writeback_sidecar(
     )
     monkeypatch.setattr(
         project_lifecycle_refresh_state,
-        "resolve_runtime_root",
+        "effective_runtime_root",
         lambda *args, **kwargs: runtime_root,
     )
     monkeypatch.setattr(

@@ -250,7 +250,6 @@ Ark 和 MemT 通过这两个公开模块接入，import ratchet 分别记录两�
 
 Finance 价值发现通过[公开的展示接口](../../reference/extensions.md#presentation-surfaces)
 查找校验器、识别本地路径，并按版本和摘要读取已发布的投影。渲染器在生成卡片前核对目标 Goal。
-JEV 仍直接依赖进展评审、验收和 Effect 运行时的私有模块。
 
 独立安装的 Codex provider-routing host 通过
 `loopx.extensions.chat_service_guard` 接入其已有、已获授权的托管 Chat consumer
@@ -269,8 +268,10 @@ JEV 声明的安装依赖是 `loopx` 发行包。其评审适配器通过公开�
 触发判断、写入回执、读取完成要求、查询验收标准依据并校验证据范围。Core
 保留既有回执和 TypeScript 决策职责。观察行为不授予结算 Turn 或确认义务的
 权限。仅当 Core 尚未提供公开接口时，JEV 才能使用集中在 `loopx_jev._review`
-的七项已登记私有导入。当前 Core 或单体安装的 RECORD 已登记接口但文件缺失时，
-与接口不完整时一样，导入失败。停止支持接口引入前的版本后，
+的七项已登记私有导入。当前 Core 在 `loopx.extensions.PROGRESS_REVIEW_EXPORTS`
+中声明必需的导出项。只要该声明或当前安装的 RECORD 标明应有此接口，
+模块缺失就会导致导入失败。即使删除对应的 RECORD 条目，深度诊断仍会检查
+模块能否加载及必需的导出项是否齐全。停止支持接口引入前的版本后，
 同步移除这些私有导入及其登记。
 
 stdio relay 在父进程 EOF、SIGTERM 或 SIGINT 时取消所持进程组，并等待已有

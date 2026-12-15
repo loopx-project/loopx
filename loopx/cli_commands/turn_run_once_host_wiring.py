@@ -23,6 +23,7 @@ from ..control_plane.quota.settlement import (
     SettlementStepKind,
     read_heartbeat_settlement,
 )
+from ..control_plane.quota.live_decision import read_live_quota_snapshot
 from ..control_plane.quota.spend_sources import quota_spend_source_for_execution_context
 from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.turn_driver import inspect_loopx_turn_journal
@@ -724,8 +725,8 @@ def build_turn_settlement_callbacks(
             if isinstance(payload.get("scheduler_execution_context"), dict)
             else None
         )
-        latest = run_once_module.build_live_quota_should_run_decision(
-            current_status(),
+        decide = partial(
+            run_once_module.build_live_quota_should_run_decision,
             goal_id=args.goal_id,
             agent_id=args.agent_id,
             available_capabilities=args.available_capabilities,
@@ -741,6 +742,7 @@ def build_turn_settlement_callbacks(
             ),
             goal_ref=goal_ref,
         )
+        _, latest = read_live_quota_snapshot(current_status(), decide, current_status)
         hint = (
             latest.get("scheduler_hint")
             if isinstance(latest.get("scheduler_hint"), dict)
@@ -779,9 +781,7 @@ def build_turn_settlement_callbacks(
                 (decision.get("selected_todo") if decision is not None else None)
                 or (selected_todo if selected_todo else None)
             ),
-            replan_obligation_at_admission=(
-                decision.get("autonomous_replan_obligation") if decision is not None else None
-            ),
+            decision_at_admission=decision,
             agent_lane_at_admission=decision.get("agent_lane_next_action") if decision is not None else None,
             host_dispatch_turn_key=host_dispatch_turn_key,
         )

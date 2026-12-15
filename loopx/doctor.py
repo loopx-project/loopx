@@ -1207,7 +1207,10 @@ def collect_doctor(
         })
     if deep_validation:
         checks.extend(deep_validation["checks"])
-    from .release_candidate import collect_companion_distribution_diagnostics
+    from .release_candidate import collect_companion_distribution_diagnostics, progress_review_api_check
+
+    if deep:
+        checks.append(progress_review_api_check())
 
     runtime_identity = release_runtime_identity()
     companions, companion_checks, companion_fix = collect_companion_distribution_diagnostics(
