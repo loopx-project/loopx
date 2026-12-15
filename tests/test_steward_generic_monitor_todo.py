@@ -105,8 +105,9 @@ def _enable_monitor(monitor, binding, enable_plan):
     )
 
 
+@pytest.mark.parametrize("pause_before_delivery", [False, True])
 def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
-    steward, tmp_path, monkeypatch,
+    steward, tmp_path, monkeypatch, pause_before_delivery,
 ) -> None:
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, provider, transport, binding, capture, workspace = steward
@@ -249,6 +250,17 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     }
     _configure_codex_response(runtime, sid, triage_response)
 
+    if pause_before_delivery:
+        from loopx.chat import runtime as chat_runtime
+
+        publish = chat_runtime.apply_context_handoff
+
+        def pause_then_publish(*args, **kwargs):
+            edit_local_watch(runtime, actor, created_todo_id, "--status", "blocked", "--clear-resume-when")
+            return publish(*args, **kwargs)
+
+        monkeypatch.setattr(chat_runtime, "apply_context_handoff", pause_then_publish)
+
     # 2. Next idle pump runs the spawned advancement Todo through StewardTurnHost.
     runtime._steward_monitor_next_check.clear()
     adv_turns = pump_steward_monitors(runtime)
@@ -261,6 +273,11 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
 
     # Verify target Goal received context_handoff in its inbox, and user_action Todo was created.
     peer_inbox = inbox_pending(runtime.coordination_runtime_root, goal_id="peer-project", agent_id="peer-builder")
+    if pause_before_delivery:
+        assert local_watch_row(runtime, actor, created_todo_id)["status"] == "blocked"
+        assert not peer_inbox["items"]
+        assert "context_handoff_receipt" not in adv_done["response"]
+        return
     assert len(peer_inbox["items"]) == 1
     assert "head111" in json.dumps(peer_inbox["items"][0])
 

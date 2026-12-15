@@ -181,13 +181,16 @@ def test_deferred_sibling_uses_first_free_tick_without_repeating_other_lanes(mon
 
 
 @pytest.mark.parametrize("operation", ["advancement.choice.digest", "replan.digest"])
-def test_retry_never_rebinds_original_request_or_bypasses_missing_evidence(monkeypatch, operation, tmp_path):
+@pytest.mark.parametrize("code", ["lock_acquire_timeout", "quota_canonical_source_changed"])
+def test_retry_never_rebinds_original_request_or_bypasses_missing_evidence(monkeypatch, operation, code, tmp_path):
     actor = {"schema_version": "loopx_managed_session_actor_v0",
              "session_id": "original", "agent_id": "worker", "goal_id": "goal"}
     request = {"actor": actor, "turn_instance_id": "managed-session." + operation, "todo_id": None}
     choices = {"todo_a": "first", "todo_b": "second"} if operation.startswith("advancement") else None
-    native = {"ok": False, "error_code": "lock_acquire_timeout"}
-    prior = {"turn_id": "one", "session_id": "original", "origin": "native_loopx",
+    native = {"ok": False, "error_code": code, "effects": {
+        "host_invoked": False, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False,
+    }}
+    prior = {"turn_id": "one", "session_id": "original", "origin": "native_loopx", "_automatic_continuation": True,
              "status": "completed", "client_turn_id": "managed." + operation,
              "loopx_request": {**request, **({"advancement_choices": choices} if choices else {})},
              "response": {"native_loopx": native}, "completed_at": "2020-01-01T00:00:00Z"}
@@ -211,6 +214,21 @@ def test_retry_never_rebinds_original_request_or_bypasses_missing_evidence(monke
     store.recovery_events.return_value = events
     assert not probe(operation, {**prior, "loopx_request": {}})
     assert not probe(operation, {**prior, "completed_at": None})
+    dispatch = {"schema_version": "loopx_turn_start_capability_hook_dispatch_v1", "phase": "turn_start",
+                "invoked_count": 1, "registered_count": 1, "failures": []}
+    observation = {"external_writes_performed": False, "local_private_state_mutated": False}
+    native["turn_start_capability_hook_dispatch"] = dispatch
+    for effect in ({}, {**observation, "external_writes_performed": True},
+                   {**observation, "local_private_state_mutated": True}):
+        dispatch["results"] = [effect]
+        assert not probe(operation, prior)
+    dispatch["results"] = [observation]
+    native["settlement_result"] = {"ok": True}
+    assert not probe(operation, prior)
+    del native["settlement_result"]
+    prior["response"]["steward_owner_report_queued"] = True
+    assert not probe(operation, prior)
+    del prior["response"]["steward_owner_report_queued"]
     service.admit.assert_not_called()
     retry, _ = managed_retry.retry_candidate(store, actor, operation, prior, probe)
     assert retry == operation + ".precommit-retry"
