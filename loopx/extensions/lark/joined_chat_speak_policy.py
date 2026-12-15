@@ -96,8 +96,11 @@ def _validate_message_id(message_id: str | None) -> str:
     return cleaned
 
 
+MAX_PROPOSED_INTENT_CHARS = 400
+
+
 def _normalize_intent(intent: str | None) -> str:
-    return " ".join(str(intent or "").split())[:400]
+    return " ".join(str(intent or "").split())
 
 
 def _request_id(chat_id: str, trigger_kind: str, message_id: str, intent: str) -> str:
@@ -307,7 +310,7 @@ def render_speak_grant_approval_summary(request: Mapping[str, Any]) -> dict[str,
         "status": request.get("status"),
         "decision": request.get("decision"),
         "message_id": request.get("message_id") or None,
-        "proposed_intent": str(request.get("proposed_intent") or "")[:300],
+        "proposed_intent": str(request.get("proposed_intent") or ""),
         "available_decisions": [
             DECISION_APPROVE_ONCE,
             DECISION_GRANT_REPLY_ON_MENTION,
@@ -467,6 +470,10 @@ def request_speak_grant(
         raise ValueError("proactive ambient speak requests are disabled by collector policy")
     mid = _validate_message_id(message_id)
     intent = _normalize_intent(proposed_intent)
+    if len(intent) > MAX_PROPOSED_INTENT_CHARS:
+        raise ValueError(
+            f"proposed_intent must not exceed {MAX_PROPOSED_INTENT_CHARS} characters after whitespace normalization"
+        )
     if trigger_kind == TRIGGER_PROACTIVE_AMBIENT and not intent:
         raise ValueError("proactive_ambient_intervention requires a non-empty proposed_intent")
     preview_text = " ".join(str(message_preview or "").split())[:240]

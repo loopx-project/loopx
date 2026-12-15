@@ -1932,3 +1932,54 @@ def test_proactive_ambient_requests_sharing_120_char_prefix_receive_distinct_req
     )
     assert retry_denied["action"] == "already_decided"
     assert retry_denied["request"]["request_id"] == denied_first_id
+
+
+def test_proactive_ambient_intent_bound_and_full_approval_summary_visibility(
+    tmp_path: Path,
+) -> None:
+    """Accepted intents up to 400 chars stay fully visible in approval summaries; >400 chars are rejected explicitly."""
+    store_path = tmp_path / "joined-chat-speak-policy-bound.json"
+    chat_id = "oc_fixture_intent_bound_1"
+    preamble_309 = "B" * 309
+    intent_one = f"{preamble_309} Report release progress"
+    intent_two = f"{preamble_309} Collect feedback on the training plan"
+    assert 300 < len(intent_one) <= 400 and 300 < len(intent_two) <= 400
+
+    r1 = request_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=None,
+        proposed_intent=intent_one,
+        execute=True,
+    )
+    r2 = request_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=None,
+        proposed_intent=intent_two,
+        execute=True,
+    )
+    assert r1["request"]["request_id"] != r2["request"]["request_id"]
+    status = inspect_joined_chat_speak_status(store_path)
+    pending_intents = {row["request_id"]: row["proposed_intent"] for row in status["pending_requests"]}
+    assert pending_intents == {
+        r1["request"]["request_id"]: intent_one,
+        r2["request"]["request_id"]: intent_two,
+    }
+    assert pending_intents[r1["request"]["request_id"]] != pending_intents[r2["request"]["request_id"]]
+
+    # Intents exceeding 400 normalized characters must be rejected before dedup/storage rather than silently colliding.
+    overlong_one = ("C" * 430) + " Report release progress"
+    overlong_two = ("C" * 430) + " Collect feedback on the training plan"
+    for overlong in (overlong_one, overlong_two):
+        with pytest.raises(ValueError, match="must not exceed 400 characters"):
+            request_speak_grant(
+                store_path,
+                chat_id=chat_id,
+                trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+                message_id=None,
+                proposed_intent=overlong,
+                execute=True,
+            )
