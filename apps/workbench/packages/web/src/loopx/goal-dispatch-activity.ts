@@ -1,5 +1,5 @@
-import { conversationIdOf, projectSubagentTool, type ProjectedSubagentTool } from '../../../daemon/src/subagent-tool';
-import type { StewardTaskRecord, Thread } from '../api';
+import { conversationIdOf, projectSubagentTool, sanitizeSubagentLabel, type ProjectedSubagentTool } from '../../../daemon/src/subagent-tool';
+import type { ObservedHostSubagent, StewardTaskRecord, Thread } from '../api';
 import type { AgentMarkInfo } from '../thread-cache';
 import type { StoredEvent } from '../timeline';
 import type { LoopxGoalDetail } from './goal-detail';
@@ -38,6 +38,15 @@ export interface GoalDispatchedActivitySummary {
   liveCount: number;
   corePartial: boolean;
   workerObservationIssue: 'stale' | 'unreadable' | null;
+}
+
+export interface ObservedThreadSubagents {
+  byThread?: Readonly<Record<string, readonly ObservedHostSubagent[]>>;
+  observedThreadIds?: readonly string[];
+}
+
+export function isAsyncSubagentHost(agent: string): boolean {
+  return agent === 'agy' || agent.startsWith('agy:') || agent === 'codex' || agent.startsWith('codex:');
 }
 
 function safe(value: unknown, limit = 160) {
@@ -88,12 +97,15 @@ export function isDispatchEvent(ev: StoredEvent) {
   }
 }
 
-export function extractHostSubagentsFromEvents(events: readonly StoredEvent[], goalId: string, localThreads: readonly Thread[] = []): DispatchedAgentEntry[] {
+export function extractHostSubagentsFromEvents(events: readonly StoredEvent[], goalId: string, localThreads: readonly Thread[] = [],
+  observedSubagents?: ObservedThreadSubagents, nowMs = Date.now()): DispatchedAgentEntry[] {
   const ended = new Set<string>();
-  const calls = new Map<string, { turn: string; call: ProjectedSubagentTool }>();
+  const calls = new Map<string, { threadId: string; turn: string; call: ProjectedSubagentTool }>();
   // Reconnect snapshots may retain earlier raw events inside a compacted block.
   const relevant: StoredEvent[] = [];
   for (const event of events) {
+    const knownThread = localThreads.find(thread => thread.id === event.threadId);
+    if (knownThread && !threadMatches(knownThread, goalId)) continue;
     if (event.type === 'history.work' && Array.isArray(event.data.liveEvents)) {
       for (const item of event.data.liveEvents) {
         if (item?.data && isDispatchEvent(item) && item.threadId === event.threadId && item.turnId === event.turnId) relevant.push(item);
@@ -113,7 +125,7 @@ export function extractHostSubagentsFromEvents(events: readonly StoredEvent[], g
       const key = turn + ':' + data.id;
       const previous = calls.get(key)?.call;
       const call = projectSubagentTool(type, data, ev.ts, previous);
-      if (call && (!previous || previous.status === 'in_progress')) calls.set(key, { turn, call });
+      if (call && (!previous || previous.status === 'in_progress')) calls.set(key, { threadId: ev.threadId, turn, call });
       continue;
     }
     const projected = type === 'history.work' ? data.subagents : [data.subagent];
@@ -123,22 +135,101 @@ export function extractHostSubagentsFromEvents(events: readonly StoredEvent[], g
           !['in_progress', 'completed', 'failed', 'cancelled'].includes(call.status)) continue;
       const key = turn + ':' + call.callId;
       const previous = calls.get(key)?.call;
-      calls.set(key, { turn, call: { ...previous, ...call, updatedAt: call.updatedAt ?? ev.ts } });
+      calls.set(key, { threadId: ev.threadId, turn, call: { ...previous, ...call, updatedAt: call.updatedAt ?? ev.ts } });
     }
   }
-  return Array.from(calls, ([id, { turn, call }]) => {
-    const state = call.status === 'failed' || call.status === 'cancelled' ? call.status
-      : ended.has(turn) ? 'completed' : call.status === 'completed' ? 'dispatched' : 'running';
-    const role = safe(call.role, 80);
+  const callsByThread = new Map<string, Array<[string, { threadId: string; turn: string; call: ProjectedSubagentTool }]>>();
+  for (const item of calls) {
+    const list = callsByThread.get(item[1].threadId) ?? [];
+    list.push(item);
+    callsByThread.set(item[1].threadId, list);
+  }
+  const matched = new Map<string, ObservedHostSubagent>();
+  const matchedObservationIds = new Map<string, Set<number>>();
+  for (const [threadId, threadCalls] of callsByThread) {
+    const observations = observedSubagents?.byThread?.[threadId] ?? [];
+    const used = new Set<number>();
+    const assign = (key: string, index: number) => { matched.set(key, observations[index]!); used.add(index); };
+    for (const [key, item] of threadCalls) {
+      const conversationId = conversationIdOf(item.call);
+      if (!conversationId) continue;
+      const index = observations.findIndex((row, i) => !used.has(i) && row.conversationId === conversationId);
+      if (index >= 0) assign(key, index);
+    }
+    for (const [key, item] of threadCalls) {
+      if (matched.has(key)) continue;
+      const index = observations.findIndex((row, i) => !used.has(i) && row.callId === item.call.callId);
+      if (index >= 0) assign(key, index);
+    }
+    for (const [key, item] of threadCalls) {
+      if (matched.has(key) || conversationIdOf(item.call)) continue;
+      const role = sanitizeSubagentLabel(item.call.role, 80);
+      if (!role) continue;
+      const typeName = sanitizeSubagentLabel(item.call.typeName, 40);
+      const index = observations.findIndex((row, i) => !used.has(i) && row.role === role &&
+        (!typeName || !row.typeName || typeName === row.typeName));
+      if (index >= 0) assign(key, index);
+    }
+    matchedObservationIds.set(threadId, used);
+  }
+  const observedThreadIds = new Set(observedSubagents?.observedThreadIds ?? []);
+  const makeEntry = (threadId: string, call: Pick<ProjectedSubagentTool, 'callId' | 'conversationId' | 'role' | 'typeName' | 'startedAt' | 'updatedAt'>,
+    state: DispatchedAgentState, id: string): DispatchedAgentEntry => {
+    const role = sanitizeSubagentLabel(call.role, 80) ?? null;
+    const typeName = sanitizeSubagentLabel(call.typeName, 40);
     const conversationId = conversationIdOf(call) ?? null;
     const thread = conversationId && localThreads.find(th => threadMatches(th, goalId) && th.agentSessionId === conversationId);
-    return {
-      id: 'host:' + id, goalId, agentId: call.callId, displayName: role || safe(call.typeName, 40) || 'Subagent',
+    return { id, goalId, agentId: call.callId, displayName: role || typeName || 'Subagent',
       role, conversationId, hostSurface: null, source: 'host_subagent', ...activity(state),
       summary: null, updatedAt: call.updatedAt ?? call.startedAt ?? null, requestId: null,
-      target: thread ? { kind: 'thread', threadId: thread.id } : { kind: 'none' },
-    };
-  });
+      target: thread ? { kind: 'thread', threadId: thread.id } : { kind: 'none' } };
+  };
+  const entries: DispatchedAgentEntry[] = [];
+  for (const [id, { threadId, turn, call }] of calls) {
+    const observation = matched.get(id);
+    let state: DispatchedAgentState;
+    if (observation) state = observation.status;
+    else if (call.status === 'failed' || call.status === 'cancelled') state = call.status;
+    else if (!ended.has(turn)) state = call.status === 'completed' ? 'dispatched' : 'running';
+    else if (call.status === 'in_progress') state = 'completed';
+    else {
+      const thread = localThreads.find(item => item.id === threadId);
+      const activeHost = Boolean(thread && !thread.archivedAt && !thread.doneAt && isAsyncSubagentHost(thread.agent));
+      const at = Date.parse(call.updatedAt ?? call.startedAt ?? '');
+      const fresh = Number.isFinite(at) && nowMs >= at && nowMs - at <= 10 * 60_000;
+      state = activeHost && !observedThreadIds.has(threadId) && fresh ? 'dispatched' : 'completed';
+      if (activeHost && !observedThreadIds.has(threadId) && !fresh) state = 'unknown';
+    }
+    const merged = observation ? {
+      ...call,
+      ...(observation.conversationId ? { conversationId: observation.conversationId } : {}),
+      ...(observation.role ? { role: observation.role } : {}),
+      ...(observation.typeName ? { typeName: observation.typeName } : {}),
+      ...(observation.startedAt ? { startedAt: observation.startedAt } : {}),
+      ...(observation.updatedAt ? { updatedAt: observation.updatedAt } : {}),
+    } : call;
+    entries.push(makeEntry(threadId, merged, state, 'host:' + id));
+  }
+  const goalThreadIds = localThreads.length
+    ? new Set(localThreads.filter(th => threadMatches(th, goalId)).map(th => th.id))
+    : null;
+  const unpaired: Array<{ threadId: string; row: ObservedHostSubagent }> = [];
+  for (const [threadId, rows] of Object.entries(observedSubagents?.byThread ?? {})) {
+    if (goalThreadIds && !goalThreadIds.has(threadId) && !callsByThread.has(threadId)) continue;
+    const used = matchedObservationIds.get(threadId) ?? new Set<number>();
+    rows.forEach((row, index) => { if (!used.has(index)) unpaired.push({ threadId, row }); });
+  }
+  for (const { threadId, row } of unpaired.filter(item => item.row.status === 'running')) {
+    entries.push(makeEntry(threadId, row, row.status, `host:observed:${threadId}:${row.callId}`));
+  }
+  const recentTerminal = unpaired.filter(item => item.row.status !== 'running').filter(({ row }) => {
+    const at = Date.parse(row.updatedAt ?? '');
+    return Number.isFinite(at) && nowMs >= at && nowMs - at <= 30 * 60_000;
+  }).sort((a, b) => (Date.parse(b.row.updatedAt ?? '') || 0) - (Date.parse(a.row.updatedAt ?? '') || 0)).slice(0, 5);
+  for (const { threadId, row } of recentTerminal) {
+    entries.push(makeEntry(threadId, row, row.status, `host:observed:${threadId}:${row.callId}`));
+  }
+  return entries;
 }
 
 type GoalFields = 'goalId' | 'hostTurns' | 'subagentActivity' | 'hostWorkerObservations';
@@ -148,6 +239,8 @@ interface DispatchInputs {
   detail?: Pick<LoopxGoalDetail, GoalFields> | null;
   delegations?: readonly ManagerDelegation[];
   threadEvents?: readonly StoredEvent[];
+  observedSubagents?: ObservedThreadSubagents;
+  nowMs?: number;
   hostSubagents?: readonly DispatchedAgentEntry[];
   localThreads?: readonly Thread[];
   workbenchTasks?: readonly StewardTaskRecord[];
@@ -162,7 +255,7 @@ function summarize(entries: DispatchedAgentEntry[], corePartial: boolean,
 }
 
 export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, delegations = [], threadEvents = [],
-  hostSubagents, localThreads = [], workbenchTasks = [] }: DispatchInputs): GoalDispatchedActivitySummary {
+  hostSubagents, observedSubagents, nowMs, localThreads = [], workbenchTasks = [] }: DispatchInputs): GoalDispatchedActivitySummary {
   const core = detail?.goalId === goalId ? detail : goal?.goalId === goalId ? goal : null;
   const turns = core?.hostTurns;
   const workers = core?.hostWorkerObservations;
@@ -201,11 +294,29 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
       target: threadId ? { kind: 'thread', threadId } : overview });
   }
   if (children?.parentGoalId === goalId) {
+    const coreSubagentsByRunId = new Map<string, DispatchedAgentEntry>();
     for (const [i, row] of children.items.entries()) {
       const role = safe(row.agentRole, 80);
-      entries.push({ ...entry('core_subagent', [row.runId, row.goalId, i].join(':'), role ?? '', runState(row.state)),
-        role, summary: safe(row.handoffSummary) });
+      const coreEntry = { ...entry('core_subagent', [row.runId, row.goalId, i].join(':'), role ?? '', runState(row.state)),
+        role, summary: safe(row.handoffSummary) };
+      entries.push(coreEntry);
+      if (typeof row.runId === 'string' && row.runId.length >= 6 && !coreSubagentsByRunId.has(row.runId)) {
+        coreSubagentsByRunId.set(row.runId, coreEntry);
+      }
     }
+    const hostEntries = hostSubagents?.filter(e => e.goalId === goalId && e.source === 'host_subagent')
+      ?? extractHostSubagentsFromEvents(threadEvents, goalId, localThreads, observedSubagents, nowMs);
+    for (const host of hostEntries) {
+      const matchedId = [host.conversationId, host.agentId].find(id => typeof id === 'string' && id.length >= 6 && coreSubagentsByRunId.has(id));
+      const coreEntry = matchedId ? coreSubagentsByRunId.get(matchedId) : undefined;
+      if (coreEntry) {
+        coreEntry.conversationId = host.conversationId ?? host.agentId;
+        if (host.target.kind === 'thread') coreEntry.target = host.target;
+      } else entries.push(host);
+    }
+  } else {
+    entries.push(...(hostSubagents?.filter(e => e.goalId === goalId && e.source === 'host_subagent')
+      ?? extractHostSubagentsFromEvents(threadEvents, goalId, localThreads, observedSubagents, nowMs)));
   }
   const workerObservationIssue = workers?.goalId === goalId && workers.readStatus !== 'read' ? workers.readStatus : null;
   if (workers?.goalId === goalId && workers.readStatus === 'read') {
@@ -214,8 +325,6 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
         row.status === 'replan_paused' ? 'paused' : 'unknown'), updatedAt: row.observedAt });
     }
   }
-  entries.push(...(hostSubagents?.filter(e => e.goalId === goalId && e.source === 'host_subagent')
-    ?? extractHostSubagentsFromEvents(threadEvents, goalId, localThreads)));
   entries.sort((a, b) => Number(b.active) - Number(a.active) || Number(b.live) - Number(a.live) ||
     (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0) || a.id.localeCompare(b.id));
   const partial = (!core && entries.length > 0) ||

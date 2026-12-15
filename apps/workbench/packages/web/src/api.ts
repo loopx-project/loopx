@@ -8,6 +8,8 @@ import type { LoopDiscoveryStatus } from './loopx/discovery';
 import type { GoalDraftInput, GoalDraftResult } from './loopx/goal-draft';
 import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
 export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit } from '../../daemon/src/git';
+import type { ObservedHostSubagent } from '../../daemon/src/subagent-tool';
+export type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
 export type WorkMode = 'execute' | 'plan';
 export type AutoArchiveDays = 1 | 3 | 7 | 15 | 30 | null;
@@ -375,6 +377,7 @@ export type StewardInlineCard =
       kind: 'review_escalated';
       taskId: string;
       threadId: string | null;
+      turnId?: string | null;
       title: string;
       reworkCount: number;
       maxReworkRounds: number;
@@ -537,6 +540,7 @@ export interface StewardSurfaceItem {
   kind: 'task' | 'thread';
   taskId: string | null;
   threadId: string | null;
+  turnId?: string | null;
   title: string;
   agent: string;
   cwd: string;
@@ -2044,6 +2048,18 @@ export class Api {
     return this.request('GET', `/api/threads${opts.archived ? '?archived=1' : ''}`);
   }
 
+  async threadSubagents(ids?: readonly string[]): Promise<{ byThread: Record<string, ObservedHostSubagent[]>; observedThreadIds: string[] }> {
+    const empty = { byThread: {}, observedThreadIds: [] };
+    if (this.demo || ids && ids.length === 0) return empty;
+    const suffix = ids ? `?ids=${encodeURIComponent(ids.slice(0, 64).join(','))}` : '';
+    try {
+      return await this.request('GET', `/api/threads/subagents${suffix}`);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return empty;
+      throw error;
+    }
+  }
+
   sections(): Promise<Section[]> {
     return this.request('GET', '/api/sections');
   }
@@ -2167,7 +2183,7 @@ export class Api {
   }
   stewardReviewTask(
     taskId: string,
-    body: { action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
+    body: { expectedLastTurnId?: string | null; action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
   ): Promise<StewardTaskReviewResult> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
   }
@@ -2190,9 +2206,11 @@ export class Api {
     taskIds: readonly string[],
     action: StewardBatchReviewAction,
     reason?: string,
+    expectedLastTurnIds?: Record<string, string | null>,
   ): Promise<StewardBatchReviewResult> {
     return this.request('POST', '/api/steward/tasks/review/batch', {
       taskIds: [...taskIds],
+      expectedLastTurnIds,
       action,
       ...(reason ? { reason } : {}),
     });
@@ -2361,19 +2379,28 @@ export class Api {
     return this.request('POST', '/api/loopx/goal-draft', input, { signal });
   }
 
-  goalInlineTurns(goalId: string, signal?: AbortSignal): Promise<GoalInlineTurnsResponse> {
-    return this.request('GET', `/api/loopx/goals/${encodeURIComponent(goalId)}/inline-turns`, undefined, { signal });
+  goalInlineTurns(goalId: string, opts?: AbortSignal | { parentThreadId?: string | null; limit?: number; signal?: AbortSignal }): Promise<GoalInlineTurnsResponse> {
+    const options = opts && 'aborted' in opts ? { signal: opts as AbortSignal } : opts ?? {};
+    const query = new URLSearchParams();
+    if (options.parentThreadId) query.set('parentThreadId', options.parentThreadId);
+    if (options.limit !== undefined) query.set('limit', String(options.limit));
+    const suffix = query.size ? '?' + query.toString() : '';
+    return this.request('GET', `/api/loopx/goals/${encodeURIComponent(goalId)}/inline-turns${suffix}`, undefined, { signal: options.signal });
   }
 
-  setGoalPermission(goalId: string, permission: GoalPermission): Promise<{
-    ok: true; goalId: string; permission: GoalPermission;
+  setGoalPermission(goalId: string, input: { permission: GoalPermission; threadId: string; expectedPermission: GoalPermission; goalInstanceId?: string | null }): Promise<{
+    ok: true; goalId: string; threadId: string; goalInstanceId: string | null; permission: GoalPermission;
   }> {
-    return this.request('POST', '/api/loopx/goals/' + encodeURIComponent(goalId) + '/permission', { permission });
+    return this.request('POST', '/api/loopx/goals/' + encodeURIComponent(goalId) + '/permission', {
+      ...input, goalInstanceId: input.goalInstanceId ?? null,
+    });
   }
 
-  resolveGoalGate(goalId: string, gateId: string, decision: GateDecision, answers?: Record<string, string[]>):
+  resolveGoalGate(goalId: string, gateId: string, decision: GateDecision, answers?: Record<string, string[]>, parentThreadId?: string | null):
     Promise<{ ok: true; gateId: string; decision: GateDecision; outcome?: GateOutcome }> {
-    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/gates/${encodeURIComponent(gateId)}/resolve`, { decision, answers });
+    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/gates/${encodeURIComponent(gateId)}/resolve`, {
+      decision, answers, ...(parentThreadId ? { parentThreadId } : {}),
+    });
   }
 
   // A2UI Goal Surfaces and monitoring loops. The daemon owns the data; a surface is layout that binds to it.
@@ -2399,7 +2426,7 @@ export class Api {
   }
 
   getGoalSurfaceGeneration(goalId: string, stage: GoalSurfaceStage, signal: AbortSignal) {
-    return this.request<Pick<GoalSurfaceEnvelope, 'goalId' | 'stage' | 'generation'>>(
+    return this.request<Pick<GoalSurfaceEnvelope, 'goalId' | 'stage' | 'generation' | 'governance'>>(
       'GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}?stage=${stage}&generation=1`, undefined, { signal });
   }
 
@@ -2841,16 +2868,20 @@ export class Api {
     return this.request('POST', `/api/inputs/${id}`, answer);
   }
 
-  async changeGoalPermission(id: string, expectedPermission: GoalPermission, permission: GoalPermission): Promise<Thread> {
+  async changeGoalPermission(id: string, expectedPermission: GoalPermission, permission: GoalPermission,
+    goalInstanceId: string | null, goalId: string): Promise<Thread> {
     try {
-      await this.request('POST', `/api/loopx/goal/${encodeURIComponent(id)}/permission`, { expectedPermission, permission });
+      await this.request('POST', `/api/loopx/goal/${encodeURIComponent(id)}/permission`, {
+        expectedPermission, permission, goalInstanceId, goalId,
+      });
     } catch (error) {
       if (error instanceof ApiError && error.message === 'goal_permission_changed') throw new Error(t('loopx.goal.permissionUnconfirmed'));
       if (error instanceof ApiError && error.message === 'goal_permission_busy') throw new Error(t('loopx.goal.permissionBusy'));
       throw error;
     }
     const thread = await this.thread(id);
-    if (thread.loopx?.permission !== permission) throw new Error(t('loopx.goal.permissionUnconfirmed'));
+    if (thread.id !== id || thread.loopx?.goalId !== goalId || (thread.loopx.goalInstanceId ?? null) !== goalInstanceId
+      || thread.loopx.permission !== permission) throw new Error(t('loopx.goal.permissionUnconfirmed'));
     return thread;
   }
 

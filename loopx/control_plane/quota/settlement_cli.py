@@ -30,6 +30,8 @@ from .execution_preparation import (
 from .heartbeat_receipt import (
     heartbeat_admission_next_action_details,
     heartbeat_admission_resume_details,
+    heartbeat_interaction_details,
+    heartbeat_plan_identity,
     heartbeat_receipt_view,
     requalify_bound_heartbeat_receipt,
     upgrade_identityless_heartbeat_receipt,
@@ -346,10 +348,7 @@ def quota_rollout_settlement_binding(
         # settlement authority.
         return None, None
 
-    interaction = mapping_or_empty(payload.get("interaction_contract"))
-    cli_channel = mapping_or_empty(interaction.get("cli_channel"))
-    settlement_plan = mapping_or_empty(cli_channel.get("settlement_plan"))
-    identity = mapping_or_empty(settlement_plan.get("identity"))
+    identity = heartbeat_plan_identity(payload)
     planned_todo_id = normalize_todo_id(identity.get("todo_id"))
     planned_replan_obligation_id = normalize_todo_replan_obligation_id(
         identity.get("replan_obligation_id")
@@ -463,8 +462,7 @@ def quota_rollout_details(
     details: dict[str, object] = {
         "command": "quota",
         "quota_command": getattr(args, "quota_command", ""),
-        "ok": bool(payload.get("ok")),
-        "should_run": bool(payload.get("should_run")),
+        **heartbeat_interaction_details(payload),
         "appended": bool(payload.get("appended")),
         "slots": payload.get("slots") or "",
         "source": payload.get("source") or "",
@@ -484,10 +482,6 @@ def quota_rollout_details(
             if isinstance(settlement_identity, Mapping)
             else ""
         ),
-        "interaction_mode": interaction.get("mode") or "",
-        "must_attempt_work": bool(agent_channel.get("must_attempt")),
-        "delivery_allowed": bool(agent_channel.get("delivery_allowed")),
-        "quiet_noop_allowed": bool(agent_channel.get("quiet_noop_allowed")),
         "closeout_required": closeout_required,
     }
     runtime_profile = scheduler_runtime_profile_for_execution_context(scheduler_execution_context)

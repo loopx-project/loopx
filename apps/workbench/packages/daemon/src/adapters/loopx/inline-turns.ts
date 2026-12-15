@@ -27,6 +27,15 @@ export function approvalReason(kind: unknown, fallback: GoalGateReasonCode = 'to
 }
 
 export type GateDecision = 'approve' | 'defer' | 'reject' | 'answer' | 'cancel';
+export interface GoalInlineTurnsCoverage {
+  scope: 'goal' | 'conversation';
+  bounded: boolean;
+  sessionsInspected: number;
+  sessionsTotal: number;
+  turnsReturned: number;
+  truncated: boolean;
+}
+
 export interface GoalInlineTurnGate {
   gateId: string;
   prompt: string;
@@ -43,7 +52,7 @@ export interface GoalInlineTurnItem {
   turnNumber: number;
   source: 'co_create' | 'auto_turn';
   title: string;
-  status: 'running' | 'queued' | 'verified' | 'needs_user' | 'paused' | 'idle' | 'user_intervened' | 'cancelled' | 'failed';
+  status: 'running' | 'queued' | 'completed' | 'verified' | 'needs_user' | 'paused' | 'idle' | 'user_intervened' | 'cancelled' | 'failed';
   startedAt: string;
   updatedAt: string;
   elapsedMs: number | null;
@@ -53,10 +62,13 @@ export interface GoalInlineTurnItem {
   objective?: string | null;
   rationale?: string | null;
   evidenceSummary?: string | null;
+  progressRecovered?: true;
+  progressRecoveryPhase?: 'durable_writeback' | 'quota_spend' | 'scheduler_apply';
   artifacts?: { label: string; href?: string; kind?: 'pr' | 'file' | 'link' | 'test' | 'screenshot' }[];
   verifyNodeLabel?: string | null;
   gate?: GoalInlineTurnGate | null;
   threadId?: string | null;
+  parentThreadId?: string | null;
   runId?: string | null;
 }
 
@@ -115,11 +127,14 @@ export function workbenchTurn(task: StewardTaskRecord, manager: ThreadManager, t
   return {
     id: 'co_create:' + task.id, turnNumber: 0, source: 'co_create', title: task.title,
     status: gate || status === 'awaiting_approval' ? 'needs_user' : status === 'queued_workspace' ? 'queued'
-      : status === 'completed' ? 'verified' : status,
+      : status,
     phase: status, startedAt, updatedAt: task.updatedAt,
     elapsedMs: task.startedAt ? elapsed(startedAt, task.settledAt ?? new Date().toISOString()) : null,
     executorLabel: task.agent, objective: task.objective, evidenceSummary: task.resultSummary ?? task.errorMessage,
-    tokensUsed, threadId: task.threadId, runId: task.lastTurnId, gate,
+    tokensUsed, threadId: task.threadId,
+    parentThreadId: task.returnRoute?.parentThreadId
+      ?? (task.returnRoute?.channel === 'main_conversation' ? task.returnRoute.originId ?? null : null),
+    runId: task.lastTurnId, gate,
   };
 }
 
@@ -145,7 +160,9 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
   const byInstance = new Map<string, string>();
   const sessions = new Map<string, string>();
   const proposalTurns = new Map<string, string>();
-  function add(row: Row, sid?: string) {
+  // A recovery is a current Core history projection, never a terminal receipt or a run.
+  type Recovery = { at: string; summary?: string; phase?: GoalInlineTurnItem['progressRecoveryPhase'] };
+  function add(row: Row, sid?: string, recovery?: Recovery) {
     if (row.goal_id && row.goal_id !== goal.id) return;
     const native = row.response?.native_loopx ?? row.native_loopx ?? {};
     const lineage = native.receipt?.lineage;
@@ -153,26 +170,35 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
     const instance = text(row.turn_instance_id ?? row.loopx_request?.turn_instance_id ?? native.turn_instance_id);
     const turnId = text(row.turn_id) ?? (instance && byInstance.get(instance)) ?? text(row.run_id);
     if (!turnId) return;
+    const previousSession = sessions.get(turnId);
+    const prior = !sid || previousSession === sid ? result.get(turnId) : undefined;
+    const at = time(row.completed_at) ?? time(row.updated_at) ?? time(row.generated_at);
+    if (!sid && prior?.progressRecovered && (row.session_id && row.session_id !== previousSession
+      || !at || Date.parse(at) <= Date.parse(prior.updatedAt))) return;
     if (instance) byInstance.set(instance, turnId);
     if (sid) sessions.set(turnId, sid);
     for (const p of rows(row.response?.proposals)) {
       if (text(p.proposal_id)) proposalTurns.set(p.proposal_id, turnId);
     }
-    const prior = result.get(turnId);
+
     const startedAt = prior?.startedAt ?? time(row.started_at) ?? time(row.created_at) ?? time(row.generated_at);
     if (!startedAt) return;
-    const updatedAt = time(row.completed_at) ?? time(row.updated_at) ?? time(row.generated_at) ?? prior?.updatedAt ?? startedAt;
+    const updatedAt = at ?? prior?.updatedAt ?? startedAt;
     const todo = text(lineage?.todo_id ?? native.todo_completion?.todo_id ?? native.route?.selected_todo_id ?? row.selected_todo_id ?? row.loopx_request?.todo_id ?? row.todo_id);
     const objective = text(todos.find(t => t.todo_id === todo)?.text) ?? text(row.objective) ?? todo;
     const state = native.status ?? row.result_status ?? row.status;
     const phases = native.receipt?.completed_phases;
     const phase = Array.isArray(phases) ? phases.at(-1) : null;
-    const status = ['cancelled', 'interrupted'].includes(row.status) || ['cancelled', 'interrupted'].includes(state)
+    const reported = ['cancelled', 'interrupted'].includes(row.status) || ['cancelled', 'interrupted'].includes(state)
       ? 'cancelled' : native.result_kind === 'user_action_required' || row.operator_gate?.required === true || state === 'needs_user'
       ? 'needs_user' : ['failed', 'error', 'timed_out'].includes(state) ? 'failed'
       : ['committed', 'verified', 'passed'].includes(state) ? 'verified'
       : ['running', 'starting', 'in_progress'].includes(state) ? 'running'
-      : state === 'queued' ? 'queued' : state === 'paused' ? 'paused' : 'idle';
+      : state === 'queued' ? 'queued' : state === 'paused' ? 'paused'
+      : state === 'completed' && native.ok === false ? 'failed' : 'idle';
+    const recovered = recovery && (reported === 'idle' || reported === 'failed')
+      && (row.status === 'idle' || row.status === 'completed' && native.ok === false);
+    const status = recovered ? 'idle' : reported;
     const evidence = text(native.validation?.summary ?? row.evidence_summary ?? row.validation?.summary
       ?? native.host_evidence?.validation_evidence?.[0] ?? row.answer);
     const artifacts = rows(row.artifacts ?? native.artifacts).flatMap(a => {
@@ -189,12 +215,16 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
       id: 'auto_turn:' + turnId, turnNumber: 0, source: 'auto_turn', status,
       title: text(row.title) ?? objective ?? prior?.title ?? text(goal.display_name) ?? goal.id,
       phase: text(row.phase ?? row.lifecycle_phase ?? native.phase ?? phase ?? state) ?? prior?.phase,
-      startedAt, updatedAt, elapsedMs: count(row.elapsed_ms ?? native.elapsed_ms)
+      startedAt, updatedAt: recovered ? recovery.at : updatedAt, elapsedMs: count(row.elapsed_ms ?? native.elapsed_ms)
         ?? elapsed(startedAt, status === 'running' ? new Date().toISOString() : updatedAt),
       tokensUsed: tokens(native) ?? tokens(row) ?? prior?.tokensUsed ?? null,
       executorLabel: text(row.executor_endpoint_id ?? row.agent_id) ?? prior?.executorLabel,
       objective: objective ?? prior?.objective, rationale: text(row.rationale ?? row.recommended_action) ?? prior?.rationale,
-      evidenceSummary: evidence ? boundedVisibleText(evidence, 800) : prior?.evidenceSummary,
+      ...(recovered ? {
+        progressRecovered: true,
+        ...(recovery.phase ? { progressRecoveryPhase: recovery.phase } : {}),
+        evidenceSummary: recovery.summary ? boundedVisibleText(recovery.summary, 800) : undefined,
+      } : { evidenceSummary: evidence ? boundedVisibleText(evidence, 800) : prior?.evidenceSummary }),
       artifacts: artifacts.length ? artifacts : prior?.artifacts,
       verifyNodeLabel: text(row.verify_node_label ?? native.validation?.node_label) ?? prior?.verifyNodeLabel,
       runId: text(row.run_id) ?? prior?.runId ?? turnId,
@@ -202,18 +232,42 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
   }
   for (const { session, messages, active_turn, turns } of snapshots) {
     const grouped = new Map<string, Row>();
+    const recovery = new Map<string, Recovery>();
     for (const msg of rows(messages)) {
-      if (!text(msg.turn_id)) continue;
-      if (msg.origin === 'native_loopx' && msg.role === 'user') grouped.set(msg.turn_id, { ...msg, status: 'idle' });
-      const entry = grouped.get(msg.turn_id);
-      if (entry && msg.role === 'agent') Object.assign(entry, { answer: msg.text, updated_at: msg.created_at });
+      const id = text(msg.turn_id);
+      if (!id || id !== msg.turn_id || (msg.session_id != null && msg.session_id !== session.session_id)) continue;
+      if (msg.origin === 'native_loopx' && msg.role === 'user') {
+        grouped.set(id, { ...msg, status: 'idle' });
+        recovery.delete(id);
+      }
+      const entry = grouped.get(id);
+      if (!entry || msg.role !== 'agent') continue;
+      Object.assign(entry, { answer: msg.text, updated_at: msg.created_at });
+      const at = time(msg.created_at);
+      if (!at || !session.session_id || session.goal_id !== goal.id
+        || (goal.goal_instance_id != null && goal.goal_instance_id !== session.goal_instance_id)
+        || session.active_turn_id === id || active_turn?.turn_id === id) continue;
+      if (msg.progress_recovered === true && msg.message_id === 'managed.' + id + '.completed' && msg.origin == null) {
+        const phase = msg.progress_recovery_phase;
+        recovery.set(id, { at, summary: text(msg.progress_summary) ?? undefined,
+          phase: phase === 'durable_writeback' || phase === 'quota_spend' || phase === 'scheduler_apply' ? phase : undefined });
+      }
+      const saved = recovery.get(id);
+      if (saved && msg.message_id === 'settled.' + id && msg.origin === 'native_loopx'
+          && Date.parse(at) >= Date.parse(saved.at)) {
+        recovery.set(id, { ...saved, at, summary: text(msg.text) ?? undefined });
+      }
     }
     for (const turn of [...rows(turns), ...rows([active_turn])]) {
+      if (turn.session_id != null && turn.session_id !== session.session_id) continue;
       if (turn.origin === 'native_loopx' || turn.loopx_request?.operation === 'native_turn') {
         grouped.set(turn.turn_id, { ...grouped.get(turn.turn_id), ...turn });
       }
     }
-    for (const row of grouped.values()) add({ executor_endpoint_id: session.executor_endpoint_id ?? session.agent_id, ...row }, session.session_id);
+    for (const row of grouped.values()) {
+      add({ executor_endpoint_id: session.executor_endpoint_id ?? session.agent_id, ...row },
+        session.session_id, recovery.get(row.turn_id));
+    }
   }
   for (const run of rows(goal.latest_runs)) {
     if (run.turn_id || run.turn_instance_id || run.source === 'auto_turn') add(run);
@@ -224,6 +278,8 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
     if (!gate || !id) continue;
     const item = result.get(id);
     if (item && (!proposal.context.session_id || sessions.get(id) === proposal.context.session_id)) {
+      delete item.progressRecovered;
+      delete item.progressRecoveryPhase;
       item.gate = gate;
       item.status = 'needs_user';
     }

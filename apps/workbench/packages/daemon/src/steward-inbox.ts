@@ -370,6 +370,7 @@ export type StewardInlineCard = Partial<ReturnType<typeof gateReason>> & (
       kind: 'review_escalated';
       taskId: string;
       threadId: string | null;
+      turnId: string | null;
       title: string;
       reworkCount: number;
       maxReworkRounds: number;
@@ -407,6 +408,7 @@ export interface StewardSurfaceItem {
   kind: 'task' | 'thread';
   taskId: string | null;
   threadId: string | null;
+  turnId?: string | null;
   title: string;
   agent: string;
   cwd: string;
@@ -1242,6 +1244,7 @@ export class StewardInboxService {
           id: esc.id,
           kind: 'review_escalated',
           taskId: esc.taskId,
+          turnId: esc.turnId,
           threadId: esc.threadId,
           title: esc.title,
           reworkCount: esc.reworkCount,
@@ -1301,6 +1304,7 @@ export class StewardInboxService {
         task.promotedGoalId === null &&
         task.doneWhen.length > 0 &&
         !escalatedTaskIds.has(task.id) &&
+        this.deps.dispatch.isCurrentReviewTurn(task, task.lastTurnId) &&
         !(task.threadId && supervisionThreadsInNeedsYou.has(task.threadId))
       ) {
         const thread = task.threadId ? this.deps.store.getThread(task.threadId) : null;
@@ -1312,6 +1316,7 @@ export class StewardInboxService {
           stewardReviewing.push({
             id: `task:${task.id}`,
             kind: 'task',
+            turnId: task.lastTurnId,
             taskId: task.id,
             threadId: task.threadId,
             title: task.title,
@@ -1370,10 +1375,12 @@ export class StewardInboxService {
           updatedAt: thread.updatedAt,
         });
       } else if (thread.report?.stage === 'review' && !thread.doneAt && !thread.archivedAt) {
+        if (linked && !this.deps.dispatch.isCurrentReviewTurn(linked, linked.lastTurnId)) continue;
         const reviewState = linked ? this.deps.supervision?.currentTaskEvidence(linked)?.review : null;
         stewardReviewing.push({
           id: `thread:${thread.id}`,
           kind: 'thread',
+          turnId: linked?.lastTurnId ?? null,
           taskId: linked?.id ?? null,
           threadId: thread.id,
           title: thread.title,
