@@ -9,6 +9,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ...extensions.managed_delivery import authorized_continuation_reply_routes
 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
 from ...control_plane.quota.effective_action import EffectiveAction
 from ...control_plane.runtime.time import timestamp_age_at_least
@@ -882,10 +883,6 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
 
 
 def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> dict[str, Any] | None:
-    from ...extensions.lark.conversation_interaction import (
-        authorized_continuation_reply_routes,
-    )
-
     agent = actor["agent_id"]
     session = actor["session_id"]
     session_row = service.store.load_session(session) or {}
@@ -921,10 +918,10 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
             return None
         if action != "lark_inbox_reply_due" or not effective_reply_routes:
             break
-        from ...extensions.lark.managed_inbox_steering import deliver_idle_mention
+        from ...extensions.managed_delivery import managed_inbox_delivery
 
         for reply_route in effective_reply_routes:
-            delivered = deliver_idle_mention(service, actor, reply_route)
+            delivered = managed_inbox_delivery().deliver_idle_mention(service, actor, reply_route)
             if delivered is not None:
                 return delivered
         # Already delivered via steering or enqueue. Recheck once with reply
