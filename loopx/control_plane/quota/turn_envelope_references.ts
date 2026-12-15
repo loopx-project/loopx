@@ -812,16 +812,19 @@ export function replanGoalContext(payload: JsonObject, reads: JsonObject | null,
   }
   const outcomes = new Map<string, JsonObject>();
   for (const [outcome, ref] of refs) outcomes.set(ref, outcome);
-  function indexedGoal(core: JsonObject, captured: JsonObject[], field = "acceptance_contract"): JsonObject {
+  function indexedGoal(core: JsonObject, captured: JsonObject[], field = "acceptance_contract", source = core): JsonObject {
     if (!captured.length) return core;
     const originalAcceptance = jsonObject(core[field]) ?? {};
-    const acceptance = retain({...originalAcceptance}, originalAcceptance);
+    // The progressive view can be a copy. Bind moved scalar metadata to the
+    // registered capture, just as the staged review reader does.
+    const donor = jsonObject(source[field]) ?? originalAcceptance;
+    const acceptance = retain({...originalAcceptance}, donor);
     const requirements = jsonObject(acceptance.outcome_requirements) ?? {};
     const {outcomes: _outcomes, ...metadata} = requirements;
     delete acceptance.outcome_requirements;
     return retain({...core, [field]: acceptance,
       outcome_requirements_index: retain({...metadata, outcome_refs: captured.map(outcome => refs.get(outcome)!)},
-        requirements)}, core);
+        jsonObject(donor.outcome_requirements) ?? requirements)}, source);
   }
   const core = indexedGoal(resolvedCore, coreOutcomes);
   if (resolvedHorizon) {
@@ -860,7 +863,7 @@ export function replanGoalContext(payload: JsonObject, reads: JsonObject | null,
     const visible = jsonObject(jsonObject(parent[field])?.outcome_requirements);
     if (!Array.isArray(visible?.outcomes) || visible.outcomes.length !== requirements.outcomes.length
         || Object.hasOwn(parent, "outcome_requirements_index") || Object.hasOwn(visible, "outcome_refs")) return parent;
-    const indexed = indexedGoal(parent, requirements.outcomes, field);
+    const indexed = indexedGoal(parent, requirements.outcomes, field, source);
     return Buffer.byteLength(JSON.stringify(indexed)) < Buffer.byteLength(JSON.stringify(parent)) ? indexed : parent;
   }
   return {core, horizon, outcomes, acceptanceIndex, ambiguous, indexInlineAcceptance};
@@ -1320,7 +1323,7 @@ function projectReplanView(
 /** Review carries decision_value_review and writeback carries the authoring
  * fields. Keep planning guidance, followthrough and Explore data inline. */
 export function stagedHostReplanIndex(
-  decision: JsonObject, view: JsonObject, request: JsonObject,
+  decision: JsonObject, view: JsonObject, request: JsonObject, precision?: ReplanReadPrecision,
 ): ((parent: JsonObject, field: string, source: JsonObject) => JsonObject) | null {
   if (decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) return null;
   const header = object(request.complete_host_request);
@@ -1340,7 +1343,7 @@ export function stagedHostReplanIndex(
   // substitute freshly generated text for the recorded decision.
   const stride = jsonObject(object(decision.replan_action_packet).stride_control);
   if (!stride || !isDeepStrictEqual(packet.stride_control, stride)) return null;
-  const identity = contextSourceIdentity(decision, request.source_number_tokens);
+  const identity = precision?.identity ?? contextSourceIdentity(decision, request.source_number_tokens);
   if (identity(stride, ["replan_action_packet", "stride_control"]) !==
       identity(strideControlContract(context, packet.obligation_id), [])) return null;
   // Preserve a shared inline donor if a retained Goal or work source still
@@ -1351,8 +1354,7 @@ export function stagedHostReplanIndex(
   if (bound(object(context.core_goal), "acceptance_contract") ||
       (Array.isArray(sources) && sources.some(row => row?.source === "goal_acceptance"
         && bound(object(row.content), "goal_acceptance_contract")))) return parent => parent;
-  return replanGoalContext(decision, reads, undefined,
-    replanReadPrecision(decision, request.source_number_tokens)).indexInlineAcceptance;
+  return replanGoalContext(decision, reads, undefined, precision).indexInlineAcceptance;
 }
 
 export function replanActionPacket(payload: JsonObject, reads = replanReadCommands(payload)): JsonObject | null {

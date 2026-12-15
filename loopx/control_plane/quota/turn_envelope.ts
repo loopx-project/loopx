@@ -960,7 +960,8 @@ function pickTyped(source: JsonObject, spec: Record<string, "string" | "number" 
  * thin view plus exact RFC 6901 pointers and sha256_16 digests for every
  * offloaded section. When no verified capture reader exists, callers skip this
  * helper and retain the full inline view. */
-function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject, request: JsonObject): {
+function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject, request: JsonObject,
+    precision?: ReplanReadPrecision): {
   view: JsonObject;
   offloaded_pointers: string[];
   section_digests: Record<string, string>;
@@ -982,7 +983,7 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   // 1. Offload heavy work_context.sources (keeping metadata + per-source index/digests).
   // Replan turns retain work_context.sources inline so Explore guidance & material readers remain directly readable.
   const isReplanTurn = decision.replan_action_packet != null || decision.autonomous_replan_obligation != null;
-  const replanIndex = isReplanTurn && stagedHostReplanIndex(decision, view, request);
+  const replanIndex = isReplanTurn && stagedHostReplanIndex(decision, view, request, precision);
   if (replanIndex) {
     const {stride_control, ...packet} = object(view.replan_action_packet);
     recordOffload("/replan_action_packet/stride_control", stride_control);
@@ -991,9 +992,10 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
     const review = object(obligation.replan_context);
     const goal = jsonObject(review.core_goal);
     const source = object(object(decision.autonomous_replan_obligation).replan_context);
-    if (goal && jsonObject(source.core_goal)) {
+    const originalGoal = jsonObject(source.core_goal);
+    if (goal && originalGoal) {
       thin.autonomous_replan_obligation = {...obligation, replan_context: {...review,
-        core_goal: replanIndex(goal, "acceptance_contract", object(source.core_goal))}};
+        core_goal: replanIndex(goal, "acceptance_contract", originalGoal)}};
     }
   }
   const interaction = jsonObject(thin.interaction_contract);
@@ -1002,15 +1004,6 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   const origWork = jsonObject(jsonObject(jsonObject(decision.interaction_contract)?.agent_channel)?.work_context);
   if (interaction && agent && work) {
     const compactWork: JsonObject = {...work};
-    const sources = origWork?.sources;
-    if (replanIndex && Array.isArray(work.sources) && Array.isArray(sources) && sources.length === work.sources.length) {
-      compactWork.sources = work.sources.map((row, i) => {
-        const content = jsonObject(row?.content);
-        if (row?.source !== "goal_acceptance" || sources[i]?.source !== row.source || !content ||
-            (content.status != null && content.status !== "loaded")) return row;
-        return {...row, content: replanIndex(content, "goal_acceptance_contract", object(sources[i].content))};
-      });
-    }
     if (!isReplanTurn && Array.isArray(origWork?.sources) && origWork.sources.length > 0 && Object.hasOwn(compactWork, "sources")) {
       const origSources = origWork.sources;
       const pointer = "/interaction_contract/agent_channel/work_context/sources";
@@ -1033,6 +1026,15 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
       if (origSources.length > THIN_SOURCE_INDEX_LIMIT) {
         compactWork.source_index_omitted_count = origSources.length - THIN_SOURCE_INDEX_LIMIT;
       }
+    }
+    const sources = origWork?.sources;
+    if (replanIndex && Array.isArray(work.sources) && Array.isArray(sources) && sources.length === work.sources.length) {
+      compactWork.sources = work.sources.map((row, i) => {
+        const content = jsonObject(row?.content), original = jsonObject(sources[i]?.content);
+        if (row?.source !== "goal_acceptance" || sources[i]?.source !== row.source || !content || !original ||
+            (content.status != null && content.status !== "loaded")) return row;
+        return {...row, content: replanIndex(content, "goal_acceptance_contract", original)};
+      });
     }
     if (Object.hasOwn(compactWork, "user_todos") && jsonByteLength(compactWork.user_todos) > THIN_INLINE_SECTION_CAP_BYTES) {
       const pointer = "/interaction_contract/agent_channel/work_context/user_todos";
@@ -1236,9 +1238,11 @@ function hostModelContextChanges(
   const ordinary = decision.effective_action === EffectiveAction.NORMAL_RUN && decision.normal_delivery_allowed === true;
   const baseView = ordinary ? omitEmptyTaskTodoLanes(context) : context;
   if (canReadOriginal) {
-    const thin = projectThinCapturedModelContext(decision, baseView, request);
+    const precision = decision.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
+      ? replanReadPrecision(decision, request.source_number_tokens) : undefined;
+    const thin = projectThinCapturedModelContext(decision, baseView, request, precision);
     return {
-      projection: contextProjectionChanges(decision, thin.view),
+      projection: contextProjectionChanges(decision, thin.view, precision?.values),
       offloaded_pointers: thin.offloaded_pointers,
       section_digests: thin.section_digests,
     };
