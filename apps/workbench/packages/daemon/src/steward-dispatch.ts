@@ -1593,8 +1593,19 @@ export class StewardDispatchService {
     const rows = this.deps.store.db.prepare(`SELECT * FROM steward_tasks WHERE parent_goal_id = ?
       AND supervision_fenced = 0 AND promoted_goal_id IS NULL${parent} ORDER BY created_at, rowid`)
       .all(goalId, ...(parent ? [parentThreadId!] : [])) as unknown as StewardTaskRow[];
-    return rows.map(rowToTask).filter((task, index) => task.returnRoute?.goalId === goalId
-      && (task.returnRoute.parentThreadId ?? null) === rows[index].parent_thread_id);
+    // Check the persisted route before consulting live parent and child bindings.
+    return rows.map(rowToTask).filter((task, index) => {
+      if (task.returnRoute?.goalId !== goalId ||
+          (task.returnRoute.parentThreadId ?? null) !== rows[index].parent_thread_id) return false;
+      try {
+        if (task.status === 'awaiting_approval' || task.status === 'running') this.assertHandoffBindings(task);
+        else this.assertMainRouteBinding(task.returnRoute);
+        return true;
+      } catch (err) {
+        if (err instanceof HttpError && err.details?.code === 'parent_goal_mismatch') return false;
+        throw err;
+      }
+    });
   }
 
   taskTokens({ threadId, lastTurnId }: StewardTaskRecord): number | null {
@@ -1694,6 +1705,29 @@ export class StewardDispatchService {
         (live.goalInstanceId ?? null) !== (route.goalInstanceId ?? null)) {
       throw new HttpError(409, 'parent_goal_mismatch', { code: 'parent_goal_mismatch' });
     }
+  }
+
+  private assertMainTargetBinding(route: StewardReturnRoute | null, threadId: string): void {
+    if (route?.channel !== 'main_conversation') return;
+    // Ordinary follow-ups do not replace the last main handoff. A session
+    // sync may also have bound the target while approval or admission waited.
+    const previous = this.deps.store.db.prepare(
+      `SELECT parent_goal_id AS goalId, json_extract(return_route_json, '$.goalInstanceId') AS goalInstanceId
+       FROM steward_tasks WHERE thread_id = ? AND json_extract(return_route_json, '$.channel') = 'main_conversation'
+       ORDER BY ${THREAD_HANDOFF_ORDER} LIMIT 1`,
+    ).get(threadId) as { goalId: string | null; goalInstanceId: string | null } | undefined;
+    const target = this.deps.loopx?.binding(threadId);
+    if (target?.goalMissing || [previous, target].some(source => source && (
+      (source.goalId ?? null) !== (route.goalId ?? null) ||
+      (source.goalInstanceId ?? null) !== (route.goalInstanceId ?? null)
+    ))) {
+      throw new HttpError(409, 'parent_goal_mismatch', { code: 'parent_goal_mismatch' });
+    }
+  }
+
+  private assertHandoffBindings(task: StewardTaskRecord): void {
+    this.assertMainRouteBinding(task.returnRoute);
+    if (task.threadId) this.assertMainTargetBinding(task.returnRoute, task.threadId);
   }
 
   private findTaskByClientRequest(route: StewardReturnRoute | null, clientRequestId: string): StewardTaskRecord | null {
@@ -2137,8 +2171,8 @@ export class StewardDispatchService {
     const now = new Date().toISOString();
     const prevStartedAt = task.startedAt;
     try {
-      // Workspace admission can outlive the parent binding.
-      this.assertMainRouteBinding(task.returnRoute);
+      // Workspace admission can outlive either binding.
+      this.assertHandoffBindings(task);
       const targetThreadId = task.threadId;
       const thread: ThreadView = targetThreadId
         ? this.deps.manager.threadView(targetThreadId)
@@ -2197,7 +2231,7 @@ export class StewardDispatchService {
       }, undefined, false, undefined, {
         beforeStart: (id) => {
           // A busy thread holds the admission hook until the actual Turn.
-          this.assertMainRouteBinding(task.returnRoute);
+          this.assertHandoffBindings(task);
           const at = new Date().toISOString();
           const bound = this.deps.store.db.prepare(
             `UPDATE steward_tasks SET last_turn_id = ?, started_at = ?, updated_at = ?
@@ -2492,7 +2526,7 @@ export class StewardDispatchService {
       });
     }
 
-    for (const task of tasks) this.assertMainRouteBinding(task.returnRoute);
+    for (const task of tasks) this.assertHandoffBindings(task);
     const overrideById = new Map<string, StewardPlanTaskOverride>();
     if (Array.isArray(overrides)) {
       for (const item of overrides) {
@@ -2548,7 +2582,7 @@ export class StewardDispatchService {
     }
 
     // Resolve all overrides before writing any of them. Selection can await I/O.
-    for (const task of prepared) this.assertMainRouteBinding(task.returnRoute);
+    for (const task of prepared) this.assertHandoffBindings(task);
     for (const updated of prepared) {
       if (!overrideById.has(updated.id)) continue;
       this.deps.store.db
@@ -2852,6 +2886,8 @@ export class StewardDispatchService {
           }
         }
       }
+
+      this.assertMainTargetBinding(returnRoute, thread.id);
 
       // Optimistic concurrency fence: fail-closed with 409 user_intervened if newer turn landed.
       const actualLastTurnId = this.deps.store.listTurns(thread.id).at(-1)?.turnId ?? null;
