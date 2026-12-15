@@ -937,6 +937,27 @@ exit and children it had reaped accounted for about 10.01 seconds. Measure
 the entire process group through shutdown in future trials and record
 shared services separately. This check cannot reconstruct historical costs.
 
+**Do the source checks transfer?** In a separate Debian arm64 exercise on
+[the validation revision](https://github.com/loopx-project/loopx/commit/e4c7b9ddb8976645a6ce8508d97a0093a0ed119d),
+a local Qwen2.5 Coder 3B model selected one of four guards for each of four new lease
+contracts, once with Recall and once without. Each arm settled 2/4 tasks and
+passed 44/48 cases. The two arms differed only on decimal keys. Across the four
+tasks, the enabled arm incorrectly allowed 1/40 prohibited inputs and withheld
+3/8 permitted inputs. The control allowed 3/40 and withheld 1/8 respectively.
+The independent validator rejected both decimal guards before settlement.
+
+In a retrospective replay, the source example accepted two equal strings
+(`"a"`, `"a"`). All four receiving contracts reject that pair. The only selected
+guard to reproduce all four source answers was the enabled decimal guard.
+Reuse the probes, but derive expected decisions from the receiving contract.
+This replay leaves the original scores unchanged and cannot establish why the
+model chose a guard.
+
+Counting through shutdown, the four enabled units consumed 60.174 guest CPU
+seconds versus 38.710 for the controls. The source unit used another 4.590.
+Each enabled prompt added 174 input tokens. Host, provisioning and human costs
+are incomplete. These choices within one task family do not establish a net gain.
+
 ### C1 cold full-context comparison on the native Host
 
 On 2026-12-01, the original quota packet and current Complete Turn ran the same
@@ -1588,6 +1609,18 @@ installed-client upgrade/readback remains unqualified. This source checkpoint is
 not model adoption or method benefit. Execution convergence, cross-task adoption,
 prediction calibration and matched-budget outcomes remain open. Formal evaluation
 does not block independent implementation or migration.
+
+**Installed Workbench follow-up.** A local CLI installation from the v2.4.2
+tag received an execution observation but omitted the method from a saved
+revision. Upgrading through the first timeline fix to the
+[review candidate](https://github.com/loopx-project/loopx/pull/11398/commits/26ab731182fb64c64622d369a23ae9a2522c1370)
+restored the same facts in the decision trail and saved revisions. With the
+same six synthetic events on File and SQLite, Chrome retained login across
+restarts. Both 1280 and 390 px views distinguished zero elapsed seconds from an
+unknown limit. A mismatched digest injected into the response hid stale data in
+both views. Retry recovered the original decision. The Explore log and Goal
+document stayed byte-identical. This covers the locally installed Web client
+and managed Core. Native desktop packaging and a published upgrade remain open.
 
 **Source checkpoint: stateless read ownership (2026-11-20).** The stateless capture
 adapter delegates its normal-work initial navigation to the existing TypeScript
