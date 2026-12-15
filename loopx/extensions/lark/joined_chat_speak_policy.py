@@ -859,6 +859,43 @@ def is_dynamic_joined_inbox_outbound_allowed(
     )
 
 
+def consume_dynamic_joined_inbox_one_shot_grant(
+    inbox_config: Mapping[str, Any],
+    *,
+    source_message_id: str | None,
+) -> bool:
+    """Idempotently release one approved one-shot message slot after verified delivery."""
+    mid = str(source_message_id or "").strip()
+    if not mid:
+        return False
+    inbox_path = inbox_config.get("inbox_path")
+    reply_config = inbox_config.get("reply") or {}
+    chat_id = str(reply_config.get("chat_id") or "").strip()
+    if not isinstance(inbox_path, Path) or not LARK_CHAT_ID_PATTERN.fullmatch(chat_id):
+        return False
+    if inbox_path.name != joined_chat_route_key(chat_id):
+        return False
+    policy_store = inbox_path.parent / "joined-chat-speak-policy.json"
+    if not policy_store.is_file():
+        return False
+    with exclusive_file_lock(policy_store, operation="lark_joined_chat_speak_policy"):
+        state = _load_store(policy_store)
+        row = state["chats"].get(chat_id)
+        if not isinstance(row, dict):
+            return False
+        approved = [
+            str(item)
+            for item in (row.get("approved_message_ids") or [])
+            if isinstance(item, str) and item
+        ]
+        if mid not in approved:
+            return False
+        row["approved_message_ids"] = [item for item in approved if item != mid]
+        row["updated_at"] = _utc_now()
+        _save_store(policy_store, state)
+        return True
+
+
 def inspect_joined_chat_speak_status(store_path: Path) -> dict[str, Any]:
     """Return a redacted, public-safe status snapshot of discovered chats and pending grants."""
     state = _load_store(store_path)

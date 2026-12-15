@@ -1024,3 +1024,122 @@ def test_grant_reply_on_mention_at_65_pending_ambient_requests_honors_64_grant_c
             actor_id="ou_owner_cap0001",
             execute=True,
         )
+
+    # Negative check: previews and failed deliveries must NOT release one-shot slots.
+    from loopx.extensions.lark.joined_chat_speak_policy import (
+        consume_dynamic_joined_inbox_one_shot_grant,
+    )
+    from loopx.extensions.lark.event_inbox import load_lark_event_inbox_config
+
+    status_after_preview = inspect_joined_chat_speak_status(store_path)
+    chat_row_before = next(
+        row for row in status_after_preview["chats"] if row["route_key"] == joined_chat_route_key(chat_id)
+    )
+    assert chat_row_before["approved_one_shot_count"] == 64
+
+    auth_ok_stdout = json.dumps({
+        "ok": True,
+        "appId": "cli_syn_cap001",
+        "identities": {
+            "bot": {
+                "available": True,
+                "verified": True,
+                "appName": "SyntheticBot",
+            }
+        },
+    })
+
+    def failing_send_runner(command: list[str], **_kwargs: object) -> dict[str, object]:
+        if "+messages-reply" in command or "+messages-send" in command:
+            return {"returncode": 1, "stdout": "", "stderr": "transient send failure"}
+        if "+chat-members-list" in command:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "data": {"users": [], "bots": [{"member_id": "ou_bot_cap0001", "app_id": "cli_syn_cap001"}]}}),
+                "stderr": "",
+            }
+        return {"returncode": 0, "stdout": auth_ok_stdout, "stderr": ""}
+
+    failed = reply_lark_event_inbox(
+        project=project,
+        config_path=dyn_cfg,
+        message_id="om_capmsg_001",
+        text="Reply 1 failed",
+        execute=True,
+        runner=failing_send_runner,
+    )
+    assert failed["status"] != "sent_verified"
+    status_after_fail = inspect_joined_chat_speak_status(store_path)
+    chat_row_fail = next(
+        row for row in status_after_fail["chats"] if row["route_key"] == joined_chat_route_key(chat_id)
+    )
+    assert chat_row_fail["approved_one_shot_count"] == 64
+
+    # Verified delivery idempotently releases the slot without touching other chats.
+    def verified_runner(command: list[str], **_kwargs: object) -> dict[str, object]:
+        if "--dry-run" in command:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "api": [{"body": {"content": json.dumps({"text": "Reply 1 verified"})}}]}),
+                "stderr": "",
+            }
+        if "+messages-reply" in command or "+messages-send" in command:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "data": {"message_id": "om_sent_cap_001"}}),
+                "stderr": "",
+            }
+        if "+messages-mget" in command or "/open-apis/im/v1/messages/om_sent_cap_001" in " ".join(command):
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({
+                    "ok": True,
+                    "data": {
+                        "items": [{
+                            "message_id": "om_sent_cap_001",
+                            "parent_id": "om_capmsg_001",
+                            "root_id": "om_capmsg_001",
+                            "chat_id": chat_id,
+                            "body": {"content": json.dumps({"text": "Reply 1 verified"})},
+                            "mentions": [],
+                        }]
+                    },
+                }),
+                "stderr": "",
+            }
+        if "+chat-members-list" in command:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "data": {"users": [], "bots": [{"member_id": "ou_bot_cap0001", "app_id": "cli_syn_cap001"}]}}),
+                "stderr": "",
+            }
+        return {"returncode": 0, "stdout": auth_ok_stdout, "stderr": ""}
+
+    delivered = reply_lark_event_inbox(
+        project=project,
+        config_path=dyn_cfg,
+        message_id="om_capmsg_001",
+        text="Reply 1 verified",
+        execute=True,
+        runner=verified_runner,
+    )
+    assert delivered["status"] == "sent_verified", delivered
+    # Idempotent second consume returns False; slot count is now 63.
+    loaded_dyn = load_lark_event_inbox_config(project=project, config_path=dyn_cfg)
+    assert consume_dynamic_joined_inbox_one_shot_grant(loaded_dyn, source_message_id="om_capmsg_001") is False
+    status_after_send = inspect_joined_chat_speak_status(store_path)
+    chat_row_after = next(
+        row for row in status_after_send["chats"] if row["route_key"] == joined_chat_route_key(chat_id)
+    )
+    assert chat_row_after["approved_one_shot_count"] == 63
+
+    # 65th message can now be approved once cleanly!
+    approved_65 = decide_speak_grant(
+        store_path,
+        request_id=pending_by_route[joined_chat_route_key(chat_id)]["request_id"],
+        decision=DECISION_APPROVE_ONCE,
+        actor_id="ou_owner_cap0001",
+        execute=True,
+    )
+    assert approved_65["ok"] is True
+    assert approved_65["replay_message_ids"] == ["om_capmsg_065"]
