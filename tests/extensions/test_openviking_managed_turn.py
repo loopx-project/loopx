@@ -3597,3 +3597,142 @@ def test_retained_periodic_commit_honors_pending_state_on_first_replay_after_200
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_refresh_state_suppress_external_sinks_skips_turn_memory_until_authorized(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    """refresh-state --suppress-external-sinks makes zero OpenViking calls; authorized delivery syncs once & dedupes."""
+    import io
+    from contextlib import redirect_stdout
+    from loopx.cli_runtime import main as loopx_main
+    from tests.control_plane import test_quota_settlement_cli as quota_cli_mod
+
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    requests_seen: list[tuple[str, str]] = []
+
+    class _SinkGuardHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._send(200, {"status": "ok", "version": "0.5.8", "user_id": "owner"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length else b"{}"
+            payload = json.loads(raw.decode("utf-8") or "{}")
+            if self.path.endswith("/sessions"):
+                requests_seen.append(("session", str(payload.get("session_id") or "")))
+                self._send(200, {"status": "ok", "result": {"session_id": payload.get("session_id") or "ov-sink"}})
+                return
+            if self.path.endswith("/messages"):
+                requests_seen.append(("message", str(payload.get("role") or "")))
+                self._send(200, {"status": "ok"})
+                return
+            if self.path.endswith("/commit"):
+                requests_seen.append(("commit", ""))
+                self._send(200, {"status": "ok", "result": {"committed": True}})
+                return
+            self._send(404, {"status": "error"})
+
+    def _run_json(argv: list[str], *, expect_rc: int = 0) -> dict[str, Any]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = loopx_main(argv)
+        assert rc == expect_rc, buf.getvalue()
+        return json.loads(buf.getvalue())
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SinkGuardHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        for suppress_case in (True, False):
+            requests_seen.clear()
+            clear_managed_turn_memory_cache()
+            case_root = tmp_path / f"{provider}-suppress-{suppress_case}"
+            case_root.mkdir()
+            project, runtime, registry = quota_cli_mod._write_fixture(case_root, provider=provider)
+            _write_machine_config(
+                runtime,
+                enabled=True,
+                auto_recall=False,
+                auto_sync=True,
+                commit_on_compaction=False,
+                goal_shared_memory=False,
+                sync_timeout_seconds=10,
+            )
+            _write_credentials(runtime, service_url=f"http://127.0.0.1:{port}")
+            turn_id = f"turn-sink-{provider}-{suppress_case}"
+            decision = _run_json([
+                "--format", "json",
+                "--registry", str(registry),
+                "--runtime-root", str(runtime),
+                "quota", "should-run",
+                "--goal-id", quota_cli_mod.GOAL_ID,
+                "--agent-id", quota_cli_mod.AGENT_ID,
+                "--turn-instance-id", turn_id,
+                "--codex-app",
+                "--context-delivery", "off",
+            ])
+            todo_id = str((decision.get("selected_todo") or {}).get("todo_id") or "")
+            assert todo_id and turn_id, decision
+
+            base_refresh = [
+                "--format", "json",
+                "--registry", str(registry),
+                "--runtime-root", str(runtime),
+                "refresh-state",
+                "--project", str(project),
+                "--goal-id", quota_cli_mod.GOAL_ID,
+                "--agent-id", quota_cli_mod.AGENT_ID,
+                "--todo-id", todo_id,
+                "--turn-instance-id", turn_id,
+                "--classification", "gitless_validated_progress",
+                "--delivery-batch-scale", "implementation",
+                "--delivery-outcome", "outcome_progress",
+                "--recommended-action", "Advance bounded validation",
+                "--no-global-sync",
+            ]
+            if suppress_case:
+                suppressed = _run_json([*base_refresh, "--suppress-external-sinks"])
+                assert suppressed["ok"] is True
+                assert suppressed["external_sink_delivery_authorized"] is False
+                assert "turn_memory_sync" not in suppressed
+                assert requests_seen == []
+                # Unconfirmed retry without --resume-external-sinks is rejected with zero external writes.
+                unconfirmed = _run_json(base_refresh, expect_rc=1)
+                assert unconfirmed.get("error_code") == "external_delivery_resume_required"
+                resume_key = str((unconfirmed.get("external_delivery") or {}).get("resume_key") or "")
+                assert resume_key and requests_seen == []
+                # Explicit resume with --resume-external-sinks <resume_key> delivers once, and replay dedupes.
+                resumed = _run_json([*base_refresh, "--resume-external-sinks", resume_key])
+                assert resumed["ok"] is True
+                assert resumed["external_sink_delivery_authorized"] is True
+                assert (resumed.get("turn_memory_sync") or {}).get("status") == "synced"
+                assert [kind for kind, _ in requests_seen] == ["session", "message", "message"]
+                replayed = _run_json([*base_refresh, "--resume-external-sinks", resume_key])
+                assert replayed["ok"] is True
+                assert (replayed.get("turn_memory_sync") or {}).get("status") == "deduped"
+                assert [kind for kind, _ in requests_seen] == ["session", "message", "message"]
+            else:
+                allowed = _run_json(base_refresh)
+                assert allowed["ok"] is True
+                assert allowed["external_sink_delivery_authorized"] is True
+                assert (allowed.get("turn_memory_sync") or {}).get("status") == "synced"
+                assert [kind for kind, _ in requests_seen] == ["session", "message", "message"]
+    finally:
+        server.shutdown()
+        server.server_close()

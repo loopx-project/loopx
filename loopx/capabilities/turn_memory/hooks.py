@@ -220,9 +220,17 @@ def capture_quota_refresh_memory(
     turn_instance_id: str = "",
     todo_id: str = "",
     provider: TurnMemoryProvider | None = None,
+    external_sink_delivery_authorized: bool | None = None,
 ) -> dict[str, Any] | None:
     """Fail-open automatic capture after `loopx refresh-state` (plugin / `loopx quota` mode)."""
     if not goal_id or not agent_id or runtime_root is None:
+        return None
+    authorized = (
+        external_sink_delivery_authorized
+        if external_sink_delivery_authorized is not None
+        else payload.get("external_sink_delivery_authorized")
+    )
+    if authorized is False:
         return None
     active_provider = (
         provider
