@@ -1151,7 +1151,7 @@ def test_idle_pumps_use_scheduler_deadlines_without_dispatch(
     ]
     monkeypatch.setattr(steward_commands, "list_goal_todos",
                         lambda *, goal_id, **_: {"todos": managed_todos if goal_id == "g-managed" else portfolio_todos})
-    monkeypatch.setattr(ManagedSessionTurn, "admit", lambda *_: {})
+    monkeypatch.setattr(ManagedSessionTurn, "admit", lambda *_, maintain_worktree: {})
 
     def unexpected_submit(*_args, **_kwargs):
         pytest.fail("a future deadline must not dispatch")
@@ -1453,7 +1453,7 @@ def test_steward_pump_monitor_outer_and_managed_session_backoff(
         def _request(self, sid: str, aid: str, _op: str) -> dict[str, object]:
             return {"actor": {"goal_id": "goal-managed-1", "agent_id": aid, "session_id": sid}}
 
-        def admit(self, _req: Mapping[str, object]) -> None:
+        def admit(self, _req: Mapping[str, object], *, maintain_worktree: bool) -> None:
             return None
 
     managed_report_calls: list[float] = []
@@ -1555,7 +1555,7 @@ def test_managed_session_watch_failure_does_not_starve_report_and_witness_recove
         def _request(self, sid: str, aid: str, _op: str) -> dict[str, object]:
             return {"actor": {"goal_id": "goal-managed-watch", "agent_id": aid, "session_id": sid}}
 
-        def admit(self, _req: Mapping[str, object]) -> None:
+        def admit(self, _req: Mapping[str, object], *, maintain_worktree: bool) -> None:
             return None
 
         def submit(self, _sid: str, **_kw: object) -> tuple[dict[str, object], bool]:

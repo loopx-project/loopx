@@ -587,7 +587,7 @@ def next_replan_attempt(
     service: Any, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str, *, now_ms: int,
     evidence: dict[str, str] | None = None,
 ) -> tuple[str | None, int | None]:
-    """Recheck each stop or failed review under one current Quota snapshot."""
+    """Recheck each stop or rejected replan under one current Quota snapshot."""
     base = replan_operation(obligation)
     recover = recovery_probe(service, actor, obligation=obligation, evidence=evidence)
     attempt = 0
@@ -622,7 +622,7 @@ def next_replan_attempt(
             return None, None
         for end, check in zip(ends, checks, strict=True):
             delay = check.get("recheck_after_seconds")
-            if not delay:
+            if type(delay) is not int or delay < 0:
                 return None, None
             due = int((end + delay) * 1000)
             if due > now_ms:
