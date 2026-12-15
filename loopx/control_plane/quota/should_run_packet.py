@@ -1485,6 +1485,7 @@ def _build_quota_should_run_payload(
     *,
     turn_instance_id: str | None = None,
     execution_turn_instance_id: str | None = None,
+    quota_preview: bool = False,
     include_agent_todo_detail: bool = False,
     runtime_root: str | Path | None = None,
     workspace_path: Path | None = None,
@@ -1531,8 +1532,9 @@ def _build_quota_should_run_payload(
         ),
         receipt_bound=prepared.receipt_bound_todo_id is not None,
         unbound_turn_instance_id=lease_turn if unbound else None,
-        turn_driver_preview=(
-            unbound and lease_turn is None and prepared.resolved_scheduler_context.turn_driver_owned
+        unbound_preview=(
+            unbound and lease_turn is None
+            and (quota_preview or prepared.resolved_scheduler_context.turn_driver_owned)
         ),
     )
     _attach_automation_cadence_readback(

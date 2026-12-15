@@ -169,7 +169,7 @@ export function projectExecutionPreparation(value: unknown): JsonObject {
     // A preparatory claim is transferable. A different running Turn retains
     // its execution lease even if both wake-ups have the same Agent identity.
     if (request.unbound_turn_instance_id !== undefined) {
-      // A driver preview has no execution identity to match. Omission still
+      // An unbound preview has no execution identity to match. Omission still
       // preserves ordinary lease inspection and bound recovery.
       const turn = request.unbound_turn_instance_id === null
         ? null : requireNonEmptyString(request.unbound_turn_instance_id, "unbound_turn_instance_id");

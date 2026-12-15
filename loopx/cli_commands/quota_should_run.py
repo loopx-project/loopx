@@ -544,6 +544,7 @@ def execute_quota_should_run(
             action_selection.retained_todo_id_for_decision
         ),
         "turn_instance_id": heartbeat_turn_id,
+        "quota_preview": bool(getattr(args, "dry_run", False)),
         "interaction_projection_hooks": interaction_projection_hooks,
         "turn_start_hook_dispatch": turn_start_hook_dispatch,
         "turn_context_projector": context_projector,
