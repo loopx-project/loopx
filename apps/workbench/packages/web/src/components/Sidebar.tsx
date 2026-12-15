@@ -1068,6 +1068,7 @@ export function Sidebar({
               <span className={`sidebar-ws-dot ${entry.live ? 'is-running' : waiting ? 'is-waiting' : 'is-idle'}`} />
               {icon && <AgentMark path={icon} size={12} />}
               <span className="wb-dispatch-name">{entry.displayName}{entry.role && entry.role !== entry.displayName && ' · ' + entry.role}</span>
+              {entry.source === 'host_subagent' && <span className="wb-dispatch-source">{t('loopx.dispatch.host')}</span>}
               <span className="wb-dispatch-state">{waiting ? t('loopx.dispatch.waiting') : dispatchLabel(state)}</span>
             </button>;
           })}
