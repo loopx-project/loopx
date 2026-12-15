@@ -5119,22 +5119,10 @@ def test_antigravity_default_model_falls_back_to_offered_account_model(tmp_path,
     assert neon_cfg == {"model": "gemini-4-neon-xhigh", "reasoning_effort": "xhigh"}
 
 
-def test_open_manager_session_and_resume_preflight_fallback_on_carbon_only_account(
-    tmp_path, language_server, monkeypatch
-) -> None:
-    from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
-    from loopx.capabilities.steward_executor import allocation as alloc
-    from loopx.chat_agent import CodexChatAgentError
-    from loopx.chat_manager import MANAGER_AGENT_GOAL_ID, MANAGER_AGENT_OBJECTIVE, open_manager_session
+@pytest.fixture
+def fallback_controller(tmp_path, monkeypatch):
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
-
-    argon_row = {"modelId": "gemini-4-argon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}}
-    carbon_row = {"modelId": "gemini-4-carbon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}}
-    neon_xhigh_row = {"label": "Gemini 4 Neon (XHigh)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M535"}}
-
-    # Account offers only Carbon High (no Argon).
-    language_server["model_configs"] = [carbon_row]
 
     store = ChatSessionStore(tmp_path / "runtime")
     registry_path = tmp_path / "registry.json"
@@ -5163,106 +5151,176 @@ def test_open_manager_session_and_resume_preflight_fallback_on_carbon_only_accou
     )
 
     try:
-        # 1. Ordinary Steward open path with Antigravity (no explicit model pin) falls back to Carbon High.
-        session, _ = open_manager_session(
-            controller=controller,
-            goal_id=MANAGER_AGENT_GOAL_ID,
-            work_dir=tmp_path,
-            executor_endpoint_id="antigravity",
-            provider="fixture",
-            audience="owner",
+        yield controller
+    finally:
+        controller.close()
+
+
+def test_open_manager_session_and_resume_preflight_fallback_on_carbon_only_account(
+    tmp_path, language_server, monkeypatch, fallback_controller
+) -> None:
+    from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
+    from loopx.capabilities.steward_executor import allocation as alloc
+    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat_manager import MANAGER_AGENT_GOAL_ID, MANAGER_AGENT_OBJECTIVE, open_manager_session
+
+    argon_row = {"modelId": "gemini-4-argon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}}
+    carbon_row = {"modelId": "gemini-4-carbon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}}
+    neon_xhigh_row = {"label": "Gemini 4 Neon (XHigh)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M535"}}
+
+    # Account offers only Carbon High (no Argon).
+    language_server["model_configs"] = [carbon_row]
+
+    controller = fallback_controller
+    store = controller.store
+    # 1. Ordinary Steward open path with Antigravity (no explicit model pin) falls back to Carbon High.
+    session, _ = open_manager_session(
+        controller=controller,
+        goal_id=MANAGER_AGENT_GOAL_ID,
+        work_dir=tmp_path,
+        executor_endpoint_id="antigravity",
+        provider="fixture",
+        audience="owner",
+    )
+    assert session["agent_model_id"] == "gemini-4-carbon-high"
+    assert session["agent_reasoning_effort"] == "high"
+    assert session["requested_agent_model_id"] is None
+    allocation = session["manager_executor_allocation"]
+    assert allocation["model_source"] == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+    assert alloc.manager_executor_model(allocation)["model_source"] == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+
+    monkeypatch.setattr(controller.project_contexts, "conversation_bindings", SimpleNamespace())
+    external = ChatExternalConversations(controller)
+
+    # 2. Persisted unpinned session prefers its observed Carbon High while Carbon is still offered,
+    #    even if Argon/Neon are also offered by the account.
+    language_server["model_configs"] = [argon_row, carbon_row, neon_xhigh_row]
+    controller.adapters.clear()
+    persisted = store.load_session(session["session_id"])
+    assert persisted is not None and persisted["agent_model_id"] == "gemini-4-carbon-high"
+    assert external._preparation_scope_available(persisted, runtime_preparation=True) is True
+    same_model_adapter = controller._ensure_adapter(
+        persisted, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE
+    )
+    assert same_model_adapter.current_model_id == "gemini-4-carbon-high"
+
+    # 3. Persisted unpinned session (Carbon -> Neon only) passes both resume preflight and actual
+    #    _ensure_adapter restoration, falling back to Neon without turning the observed model into a pin.
+    language_server["model_configs"] = [neon_xhigh_row]
+    controller.adapters.clear()
+    persisted = store.load_session(session["session_id"])
+    assert persisted is not None and persisted["agent_model_id"] == "gemini-4-carbon-high"
+    assert external._preparation_scope_available(persisted, runtime_preparation=True) is True
+    fallback_adapter = controller._ensure_adapter(
+        persisted, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE
+    )
+    assert fallback_adapter.current_model_id == "gemini-4-neon-xhigh"
+    assert fallback_adapter.reasoning_effort == "xhigh"
+    updated = store.load_session(session["session_id"])
+    assert updated is not None
+    assert updated["agent_model_id"] == "gemini-4-neon-xhigh"
+    assert updated["agent_reasoning_effort"] == "xhigh"
+    assert updated["requested_agent_model_id"] is None
+
+    # Once moved to Neon XHigh, re-opening when Carbon also returns preserves Neon XHigh affinity
+    # without colliding with Argon's default "high" reasoning_effort on the allocation.
+    language_server["model_configs"] = [carbon_row, neon_xhigh_row]
+    controller.adapters.clear()
+    retained_neon_adapter = controller._ensure_adapter(
+        updated, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE
+    )
+    assert retained_neon_adapter.current_model_id == "gemini-4-neon-xhigh"
+
+    # 4. Persisted session with an explicit Carbon pin fails closed in both preflight and _ensure_adapter
+    #    once the account stops offering Carbon and offers only Neon.
+    language_server["model_configs"] = [carbon_row]
+    pinned_session, _ = open_manager_session(
+        controller=controller,
+        goal_id=MANAGER_AGENT_GOAL_ID,
+        work_dir=tmp_path,
+        executor_endpoint_id="antigravity",
+        mode="new",
+        agent_model_id="gemini-4-carbon-high",
+        provider="fixture",
+        audience="owner",
+    )
+    assert pinned_session["agent_model_id"] == "gemini-4-carbon-high"
+    assert pinned_session["requested_agent_model_id"] == "gemini-4-carbon-high"
+
+    language_server["model_configs"] = [neon_xhigh_row]
+    controller.adapters.clear()
+    persisted_pinned = store.load_session(pinned_session["session_id"])
+    assert persisted_pinned is not None
+    assert external._preparation_scope_available(persisted_pinned, runtime_preparation=True) is False
+    with pytest.raises(CodexChatAgentError) as resume_exc:
+        controller._ensure_adapter(
+            persisted_pinned, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE
         )
-        assert session["agent_model_id"] == "gemini-4-carbon-high"
-        assert session["agent_reasoning_effort"] == "high"
-        assert session["requested_agent_model_id"] is None
-        allocation = session["manager_executor_allocation"]
-        assert allocation["model_source"] == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
-        assert alloc.manager_executor_model(allocation)["model_source"] == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+    assert resume_exc.value.error_code == "resume_failed"
+    assert isinstance(resume_exc.value.__cause__, CodexChatAgentError)
+    assert resume_exc.value.__cause__.error_code == "unsupported_configuration"
 
-        monkeypatch.setattr(controller.project_contexts, "conversation_bindings", SimpleNamespace())
-        external = ChatExternalConversations(controller)
-
-        # 2. Persisted unpinned session prefers its observed Carbon High while Carbon is still offered,
-        #    even if Argon/Neon are also offered by the account.
-        language_server["model_configs"] = [argon_row, carbon_row, neon_xhigh_row]
-        controller.adapters.clear()
-        persisted = store.load_session(session["session_id"])
-        assert persisted is not None and persisted["agent_model_id"] == "gemini-4-carbon-high"
-        assert external._preparation_scope_available(persisted, runtime_preparation=True) is True
-        same_model_adapter = controller._ensure_adapter(
-            persisted, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE
-        )
-        assert same_model_adapter.current_model_id == "gemini-4-carbon-high"
-
-        # 3. Persisted unpinned session (Carbon -> Neon only) passes both resume preflight and actual
-        #    _ensure_adapter restoration, falling back to Neon without turning the observed model into a pin.
-        language_server["model_configs"] = [neon_xhigh_row]
-        controller.adapters.clear()
-        persisted = store.load_session(session["session_id"])
-        assert persisted is not None and persisted["agent_model_id"] == "gemini-4-carbon-high"
-        assert external._preparation_scope_available(persisted, runtime_preparation=True) is True
-        fallback_adapter = controller._ensure_adapter(
-            persisted, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE
-        )
-        assert fallback_adapter.current_model_id == "gemini-4-neon-xhigh"
-        assert fallback_adapter.reasoning_effort == "xhigh"
-        updated = store.load_session(session["session_id"])
-        assert updated is not None
-        assert updated["agent_model_id"] == "gemini-4-neon-xhigh"
-        assert updated["agent_reasoning_effort"] == "xhigh"
-        assert updated["requested_agent_model_id"] is None
-
-        # Once moved to Neon XHigh, re-opening when Carbon also returns preserves Neon XHigh affinity
-        # without colliding with Argon's default "high" reasoning_effort on the allocation.
-        language_server["model_configs"] = [carbon_row, neon_xhigh_row]
-        controller.adapters.clear()
-        retained_neon_adapter = controller._ensure_adapter(
-            updated, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE
-        )
-        assert retained_neon_adapter.current_model_id == "gemini-4-neon-xhigh"
-
-        # 4. Persisted session with an explicit Carbon pin fails closed in both preflight and _ensure_adapter
-        #    once the account stops offering Carbon and offers only Neon.
-        language_server["model_configs"] = [carbon_row]
-        pinned_session, _ = open_manager_session(
+    # 5. Ordinary Steward open path with explicit Argon pin still fails closed on a Carbon-only account.
+    language_server["model_configs"] = [carbon_row]
+    with pytest.raises(CodexChatAgentError) as exc:
+        open_manager_session(
             controller=controller,
             goal_id=MANAGER_AGENT_GOAL_ID,
             work_dir=tmp_path,
             executor_endpoint_id="antigravity",
             mode="new",
-            agent_model_id="gemini-4-carbon-high",
+            agent_model_id=ANTIGRAVITY_DEFAULT_MODEL,
             provider="fixture",
             audience="owner",
         )
-        assert pinned_session["agent_model_id"] == "gemini-4-carbon-high"
-        assert pinned_session["requested_agent_model_id"] == "gemini-4-carbon-high"
+    assert exc.value.error_code == "unsupported_configuration"
 
-        language_server["model_configs"] = [neon_xhigh_row]
-        controller.adapters.clear()
-        persisted_pinned = store.load_session(pinned_session["session_id"])
-        assert persisted_pinned is not None
-        assert external._preparation_scope_available(persisted_pinned, runtime_preparation=True) is False
-        with pytest.raises(CodexChatAgentError) as resume_exc:
-            controller._ensure_adapter(
-                persisted_pinned, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE
-            )
-        assert resume_exc.value.error_code == "resume_failed"
-        assert isinstance(resume_exc.value.__cause__, CodexChatAgentError)
-        assert resume_exc.value.__cause__.error_code == "unsupported_configuration"
 
-        # 5. Ordinary Steward open path with explicit Argon pin still fails closed on a Carbon-only account.
-        language_server["model_configs"] = [carbon_row]
-        with pytest.raises(CodexChatAgentError) as exc:
-            open_manager_session(
-                controller=controller,
-                goal_id=MANAGER_AGENT_GOAL_ID,
-                work_dir=tmp_path,
-                executor_endpoint_id="antigravity",
-                mode="new",
-                agent_model_id=ANTIGRAVITY_DEFAULT_MODEL,
-                provider="fixture",
-                audience="owner",
-            )
-        assert exc.value.error_code == "unsupported_configuration"
-    finally:
-        controller.close()
+@pytest.mark.parametrize("effort,matching,other", [
+    ("high", "gemini-4-carbon-high", "gemini-4-neon-xhigh"),
+    ("xhigh", "gemini-4-neon-xhigh", "gemini-4-argon-high"),
+])
+def test_steward_effort_without_model_limits_open_and_resume(
+    tmp_path, language_server, monkeypatch, fallback_controller, effort, matching, other
+):
+    from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
+    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat_manager import MANAGER_AGENT_GOAL_ID, MANAGER_AGENT_OBJECTIVE, open_manager_session
+
+    controller = fallback_controller
+    defaults = {"status": "ready", "executor_endpoint": "antigravity", "executor_reasoning_effort": effort}
+    monkeypatch.setattr(controller, "steward_executor_defaults", lambda: defaults)
+    monkeypatch.setattr(controller.project_contexts, "conversation_bindings", SimpleNamespace())
+    external = ChatExternalConversations(controller)
+
+    def open_new():
+        return open_manager_session(
+            controller=controller, goal_id=MANAGER_AGENT_GOAL_ID, work_dir=tmp_path,
+            executor_endpoint_id="antigravity", provider="fixture", audience="owner", mode="new",
+        )[0]
+
+    language_server["model_configs"] = [{"modelId": other}]
+    with pytest.raises(CodexChatAgentError) as rejected:
+        open_new()
+    assert rejected.value.error_code == "unsupported_configuration"
+
+    language_server["model_configs"].append({"modelId": matching})
+    session = open_new()
+    assert session["manager_executor_allocation"]["configured_reasoning_effort"] == effort
+    assert session["agent_model_id"] == matching
+    assert session["agent_reasoning_effort"] == effort
+    controller.adapters.clear()
+    saved = controller.store.load_session(session["session_id"])
+    assert external._preparation_scope_available(saved, runtime_preparation=True)
+    assert controller._ensure_adapter(
+        saved, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE
+    ).current_model_id == matching
+
+    language_server["model_configs"] = [{"modelId": other}]
+    controller.adapters.clear()
+    saved = controller.store.load_session(session["session_id"])
+    assert not external._preparation_scope_available(saved, runtime_preparation=True)
+    with pytest.raises(CodexChatAgentError) as resumed:
+        controller._ensure_adapter(saved, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE)
+    assert resumed.value.error_code == "resume_failed"
+    assert resumed.value.__cause__.error_code == "unsupported_configuration"

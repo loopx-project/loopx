@@ -25,6 +25,7 @@ def native_adapter_configuration(controller: ChatRuntimeController, *, agent_id:
         MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
         is_private_global_manager_scope,
         manager_agent_objective,
+        manager_explicit_effort,
         manager_model_config,
         manager_model_resolution,
     )
@@ -38,12 +39,15 @@ def native_adapter_configuration(controller: ChatRuntimeController, *, agent_id:
                 raw_scope if isinstance(raw_scope, Mapping) else None
             ),
         )
-    if goal_id == MANAGER_AGENT_GOAL_ID and not execution_mode and executor_model is None:
+    if goal_id == MANAGER_AGENT_GOAL_ID and not execution_mode and not executor_model:
         defaults = controller.steward_executor_defaults()
         model: dict[str, Any] = dict(manager_model_config(endpoint=agent_id, machine_defaults=defaults))
         _, model_source = manager_model_resolution(endpoint=agent_id, machine_defaults=defaults)
         if agent_id == "antigravity" and model_source == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT:
             model["model_source"] = model_source
+            effort = manager_explicit_effort(None, agent_id, defaults)
+            if effort:
+                model["configured_reasoning_effort"] = effort
     else:
         model = dict(executor_model or {})
     overrides = {
@@ -51,46 +55,54 @@ def native_adapter_configuration(controller: ChatRuntimeController, *, agent_id:
         if agent_config and agent_config.get(key)
     }
     merged = {**model, **overrides}
-    if overrides.get("model") or overrides.get("reasoning_effort"):
+    if overrides.get("model"):
         merged.pop("model_source", None)
         merged.pop("preferred_model", None)
-    elif (
-        agent_id == "antigravity"
-        and agent_config
-        and agent_config.get("preferred_model")
-        and (
-            merged.get("model_source") == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
-            or (not merged.get("model") and not merged.get("reasoning_effort"))
-        )
+        if agent_id == "antigravity" and model.get("model_source") == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT:
+            if not overrides.get("reasoning_effort") and not model.get("configured_reasoning_effort"):
+                merged.pop("reasoning_effort", None)
+    elif agent_id == "antigravity" and (
+        not merged.get("model") or merged.get("model_source") == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
     ):
-        merged["preferred_model"] = agent_config["preferred_model"]
+        if overrides.get("reasoning_effort"):
+            merged["configured_reasoning_effort"] = overrides["reasoning_effort"]
+        if agent_config and agent_config.get("preferred_model"):
+            merged["preferred_model"] = agent_config["preferred_model"]
     return profile, objective, merged
 
 
 def resolve_antigravity_configured_model(
     model_config: Mapping[str, object] | None,
-    dynamic_configs: Sequence[object],
+    dynamic_configs: Sequence[object] | None,
 ) -> tuple[str, str]:
     """Resolve one configured or vendor-default Antigravity model against live configs."""
+    from ...chat_agent import CodexChatAgentError
+    from ...chat_manager import MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
     from .antigravity_discovery import (
-        resolve_antigravity_default_model,
+        ANTIGRAVITY_MODEL_PLACEHOLDERS,
         resolve_antigravity_model_placeholder,
     )
 
-    requested = dict(model_config or {})
-    req_model = str(requested.get("model") or "").strip() or None
-    req_effort = str(requested.get("reasoning_effort") or "").strip() or None
-    preferred_model = str(requested.get("preferred_model") or "").strip() or None
-    if (req_model is None and req_effort is None) or requested.get("model_source") == "vendor_default":
-        return resolve_antigravity_default_model(
-            dynamic_configs,
-            preferred_model=preferred_model or req_model,
-            preferred_effort=None if preferred_model else req_effort,
-        )
-    return resolve_antigravity_model_placeholder(
-        req_model,
-        req_effort,
-        dynamic_configs=dynamic_configs,
+    requested = model_config or {}
+    model = str(requested.get("model") or "").strip()
+    effort = requested.get("reasoning_effort")
+    if model and requested.get("model_source") != MANAGER_MODEL_SOURCE_VENDOR_DEFAULT:
+        return resolve_antigravity_model_placeholder(model, effort, dynamic_configs=dynamic_configs)
+
+    # The vendor model carries an inferred tier. Only a configured tier binds
+    # every candidate, including the model observed on the previous connection.
+    if model:
+        effort = requested.get("configured_reasoning_effort")
+    preferred = requested.get("preferred_model") or model
+    for candidate in (preferred, *ANTIGRAVITY_MODEL_PLACEHOLDERS):
+        try:
+            return resolve_antigravity_model_placeholder(candidate, effort, dynamic_configs=dynamic_configs)
+        except CodexChatAgentError as exc:
+            if exc.error_code != "unsupported_configuration":
+                raise
+    raise CodexChatAgentError(
+        "The local Antigravity account did not offer a supported model matching the requested effort.",
+        gate=None, error_code="unsupported_configuration",
     )
 
 
