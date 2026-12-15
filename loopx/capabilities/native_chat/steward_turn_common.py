@@ -276,6 +276,7 @@ class StewardTurnHostProtocol(Protocol):
     store: StewardStoreProtocol
     bindings: StewardBindingsProtocol | None
     managed: StewardManagedProtocol
+    handoff_allowed: Callable[[], bool] | None
 
     def _observe(self, actor: Mapping[str, object]) -> dict[str, object] | None: ...
 
