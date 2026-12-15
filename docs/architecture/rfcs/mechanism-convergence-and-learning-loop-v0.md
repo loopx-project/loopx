@@ -366,6 +366,20 @@ Two subsequent checks distinguish the Host task from the Core return.
   append. The Web client read one return through the local proxy and Chat
   HTTP server. An unrelated open Host Turn supplied no request identity.
 
+**Recovery across a pause and a history page.** We combined
+[#11300](https://github.com/loopx-project/loopx/pull/11300) on main at
+`5541212279` with [#11313](https://github.com/loopx-project/loopx/pull/11313)
+at `3227b49666` locally. On File and SQLite, a partial reply followed by
+29 messages left the original card outside the latest page. After cancellation,
+loading earlier messages kept one cancelled card, no active assignment and
+no pending refresh for that delivered reply. The test used Chat HTTP and the
+Workbench proxy. It did not establish a Host-to-Core dispatch binding.
+
+In a separate monitor check on the same backend code, pausing after a refused
+poll prevented a wake. After reactivation only the new deadline opened a new
+Turn. The original record stayed unchanged, with no extra spend or outbound
+message. Recovery on the original deadline instead reused the original Turn.
+
 **Acceptance examples.** Enable supervision with no child tasks, explicitly
 authorize future tasks, close the page, dispatch a task, restart the daemon
 and reopen the page.
@@ -682,6 +696,20 @@ comparison. Billing and study effort remain open.
 [Per-session reconciliation receipt](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750685001) and
 [request reconciliation contract](../../reference/trajectory-assessment.md#reconcile-request-and-compaction-coverage).
 
+**Did both arms see the same tools at the same time?** All 24 sessions
+ended with the same tool list. In 19 sessions one deferred namespace appeared
+between the first and second tool calls. In the other five it was present
+at startup. Three pairs differed, always with later discovery in the planning
+arm. No call named that namespace. All user-role inputs preceded the first
+tool call. This leaves setup, supervision and review effort unmeasured.
+
+Restricting the comparison to pairs with matching discovery timing leaves
+four from-start pairs, both held-out pairs and three selective-planning pairs.
+Planning used 2, 4 and 3 additional model requests respectively. It retained
+one extra committed Turn in the first group. The other two groups tied on
+settlement. This retrospective check retains the original failures and does
+not change the registered scores or isolate the effect of discovery timing.
+
 **Budget and counterevidence (2026-11-30).** Two native Codex Turns began with
 the same synthetic task and accepted incumbent on isolated SQLite. Each Host
 had a 180-second cap. The fixture varied only the remaining evaluator credits.
@@ -766,6 +794,28 @@ native session. Adding it to native elapsed time at each retry submission
 gave mean absolute errors of 6.52 / 4.82 seconds. Using the earlier pooled
 Host mean alone gave 9.07 / 13.14 seconds. Both estimates beat the submitted
 forecasts on these two cases per arm. Neither was selected prospectively.
+
+**Does elapsed time help across task families?** In a second retrospective
+check, both receipt-reader rounds below preceded all notification and retry
+tasks. We kept all eight earlier attempts and all eight later attempts,
+including failures. The native binary, model, reasoning effort, storage and
+150-second cap matched. Source revisions and decision recording differed.
+At the call that wrote the decision, the earlier mean of Host duration minus
+native elapsed time was 54.095 seconds.
+
+| Later Host duration MAE (seconds) | Submitted | Earlier pooled Host mean | Native elapsed plus 54.095 seconds |
+| --- | ---: | ---: | ---: |
+| Notification (4) | 23.42 | 15.86 | 9.02 |
+| Retry (4) | 31.70 | 12.01 | 3.31 |
+| Combined (8) | 27.56 | 13.94 | 6.17 |
+
+The elapsed-time estimate overpredicted six durations. Its combined error
+was 6.65 or 5.75 seconds using each earlier round alone. In one repeat
+control, a single patch contained both the decision and the first reader edit.
+Omitting it from the earlier pool gave 6.30 seconds. On the two notification
+tasks with Recall, submitted estimates were slightly closer (8.12 versus
+8.44 seconds). Retain the elapsed-time comparison for prospective evaluation.
+These observations do not qualify a scheduling rule or a cost saving.
 
 **What changes when both original Turns must settle?** Keep the failed
 control in the registered results above. In the three pairs where both Turns
