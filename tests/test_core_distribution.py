@@ -77,17 +77,11 @@ def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
     compat = _prepare_module().prepare_cli_compat_source(tmp_path / "compat-source")
     assert (compat / "requires-release.txt").read_text(encoding="utf-8").splitlines() == dependencies[:-1]
     assert {p.name for p in (compat / "loopx").iterdir()} == {"cli.py", "canary", "cli_commands", "control_plane"}
-    for name in (
-        "loopx/cli.py",
-        "loopx/canary/planner.py",
-        "loopx/cli_commands/canary.py",
-        "loopx/cli_commands/canary_release_qualification.py",
-        "loopx/cli_commands/goal_channel.py",
-        "loopx/cli_commands/goal_channel_operation.py",
-        "loopx/control_plane/testing/__init__.py",
-        "loopx/control_plane/testing/cli_output_budget.py",
-        "loopx/control_plane/testing/release_commit_qualification.py",
-    ):
+    from loopx.python_install_owner import CLI_COMPAT_RESOURCES
+
+    staged_files = {path.relative_to(compat).as_posix() for path in (compat / "loopx").rglob("*") if path.is_file()}
+    assert staged_files == set(CLI_COMPAT_RESOURCES)
+    for name in staged_files:
         assert (compat / name).read_bytes() == (REPOSITORY / name).read_bytes()
 
 
