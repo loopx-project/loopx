@@ -2361,19 +2361,28 @@ export class Api {
     return this.request('POST', '/api/loopx/goal-draft', input, { signal });
   }
 
-  goalInlineTurns(goalId: string, signal?: AbortSignal): Promise<GoalInlineTurnsResponse> {
-    return this.request('GET', `/api/loopx/goals/${encodeURIComponent(goalId)}/inline-turns`, undefined, { signal });
+  goalInlineTurns(goalId: string, opts?: AbortSignal | { parentThreadId?: string | null; limit?: number; signal?: AbortSignal }): Promise<GoalInlineTurnsResponse> {
+    const options = opts && 'aborted' in opts ? { signal: opts as AbortSignal } : opts ?? {};
+    const query = new URLSearchParams();
+    if (options.parentThreadId) query.set('parentThreadId', options.parentThreadId);
+    if (options.limit !== undefined) query.set('limit', String(options.limit));
+    const suffix = query.size ? '?' + query.toString() : '';
+    return this.request('GET', `/api/loopx/goals/${encodeURIComponent(goalId)}/inline-turns${suffix}`, undefined, { signal: options.signal });
   }
 
-  setGoalPermission(goalId: string, permission: GoalPermission): Promise<{
-    ok: true; goalId: string; permission: GoalPermission;
+  setGoalPermission(goalId: string, input: { permission: GoalPermission; threadId: string; expectedPermission: GoalPermission; goalInstanceId?: string | null }): Promise<{
+    ok: true; goalId: string; threadId: string; goalInstanceId: string | null; permission: GoalPermission;
   }> {
-    return this.request('POST', '/api/loopx/goals/' + encodeURIComponent(goalId) + '/permission', { permission });
+    return this.request('POST', '/api/loopx/goals/' + encodeURIComponent(goalId) + '/permission', {
+      ...input, goalInstanceId: input.goalInstanceId ?? null,
+    });
   }
 
-  resolveGoalGate(goalId: string, gateId: string, decision: GateDecision, answers?: Record<string, string[]>):
+  resolveGoalGate(goalId: string, gateId: string, decision: GateDecision, answers?: Record<string, string[]>, parentThreadId?: string | null):
     Promise<{ ok: true; gateId: string; decision: GateDecision; outcome?: GateOutcome }> {
-    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/gates/${encodeURIComponent(gateId)}/resolve`, { decision, answers });
+    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/gates/${encodeURIComponent(gateId)}/resolve`, {
+      decision, answers, ...(parentThreadId ? { parentThreadId } : {}),
+    });
   }
 
   // A2UI Goal Surfaces and monitoring loops. The daemon owns the data; a surface is layout that binds to it.
@@ -2399,7 +2408,7 @@ export class Api {
   }
 
   getGoalSurfaceGeneration(goalId: string, stage: GoalSurfaceStage, signal: AbortSignal) {
-    return this.request<Pick<GoalSurfaceEnvelope, 'goalId' | 'stage' | 'generation'>>(
+    return this.request<Pick<GoalSurfaceEnvelope, 'goalId' | 'stage' | 'generation' | 'governance'>>(
       'GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}?stage=${stage}&generation=1`, undefined, { signal });
   }
 
@@ -2841,16 +2850,20 @@ export class Api {
     return this.request('POST', `/api/inputs/${id}`, answer);
   }
 
-  async changeGoalPermission(id: string, expectedPermission: GoalPermission, permission: GoalPermission): Promise<Thread> {
+  async changeGoalPermission(id: string, expectedPermission: GoalPermission, permission: GoalPermission,
+    goalInstanceId: string | null, goalId: string): Promise<Thread> {
     try {
-      await this.request('POST', `/api/loopx/goal/${encodeURIComponent(id)}/permission`, { expectedPermission, permission });
+      await this.request('POST', `/api/loopx/goal/${encodeURIComponent(id)}/permission`, {
+        expectedPermission, permission, goalInstanceId, goalId,
+      });
     } catch (error) {
       if (error instanceof ApiError && error.message === 'goal_permission_changed') throw new Error(t('loopx.goal.permissionUnconfirmed'));
       if (error instanceof ApiError && error.message === 'goal_permission_busy') throw new Error(t('loopx.goal.permissionBusy'));
       throw error;
     }
     const thread = await this.thread(id);
-    if (thread.loopx?.permission !== permission) throw new Error(t('loopx.goal.permissionUnconfirmed'));
+    if (thread.id !== id || thread.loopx?.goalId !== goalId || (thread.loopx.goalInstanceId ?? null) !== goalInstanceId
+      || thread.loopx.permission !== permission) throw new Error(t('loopx.goal.permissionUnconfirmed'));
     return thread;
   }
 

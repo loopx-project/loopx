@@ -3699,7 +3699,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         openSignal={permissionSignal} disabled={running || changingGoalPermission} onChange={next => {
           if (next === currentGoal.permission) return;
           setChangingGoalPermission(true);
-          void api.changeGoalPermission(selected.id, currentGoal.permission, next)
+          void api.changeGoalPermission(selected.id, currentGoal.permission, next, currentGoal.goalInstanceId ?? null, currentGoal.goalId)
             .then(updated => setThreads(prev => prev.map(thread => thread.id === updated.id ? updated : thread)))
             .catch(error => { void refreshThreads(); handleError(error); })
             .finally(() => setChangingGoalPermission(false));
@@ -3966,9 +3966,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const showGoalActivity = !selected?.loopx?.nativeHistory && !selected?.loopx?.handoff && !selected?.loopx?.managedLaunch;
   const conversationGoalId = !onPage && isSelectedGoalMain && showGoalActivity && !selected?.archivedAt ? selectedMainGoalId : null;
   const turnGoalId = hostUp && !api.demo ? conversationGoalId ?? readerGoalId ?? activeGoalPanel?.goalId ?? null : null;
+  const turnParentThreadId = conversationGoalId && selected ? selected.id : null;
   const turnGoal = loopxStatus?.goals.find(goal => goal.goalId === turnGoalId);
   const registered = turnGoal?.registeredAgents ?? (currentGoal?.managedAgentId && currentGoal.goalId === turnGoalId ? [currentGoal.managedAgentId] : []);
-  const goalTurns = useGoalTurns(api, turnGoalId, token, registered, turnStream, todosKey);
+  const goalTurns = useGoalTurns(api, turnGoalId, token, registered, turnStream, todosKey, turnParentThreadId);
   const left = conversationGoalId && goalTurns.snapshot?.permissions ? undefined : composerPermission;
   const loopMatterRef = useRef(loopMatter);
   loopMatterRef.current = loopMatter;
@@ -5000,6 +5001,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               loopOverlays={
                 selected && selectedMainGoalId && showGoalActivity && !controllerSuppressed
                   ? {
+                      parentThreadId: selected.id,
                       goalTurns: conversationGoalId && turnGoalId ? {
                         control: goalTurns,
                         onExpand: () => { stickToBottom.current = false; readingPosition.capture(); },

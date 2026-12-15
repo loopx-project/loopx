@@ -727,6 +727,8 @@ export function createHttpServer(deps: HttpDeps): Server {
         allowedWorkdirs, onGoalTitle: deps.loopx?.syncGoalTitle.bind(deps.loopx),
       });
     }
+    if (method === 'POST' && /^\/api\/loopx\/(?:goal\/[^/]+\/permission|goals\/[^/]+\/gates\/[^/]+\/resolve)$/.test(path)
+      && !authCtx.isPermanentToken && !authCtx.isLinkToken) throw new HttpError(401, 'unauthorized');
     const permission = /^\/api\/loopx\/goals\/([^/]+)\/permission$/.exec(path);
     if (permission && method === 'POST') {
       // As for one-shot escalations, a local transport alone cannot grant a wider sandbox.
@@ -736,7 +738,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         const id = decodeURIComponent(permission[1]);
         if (!/^[\w][\w.-]{0,159}$/.test(id)) throw new HttpError(400, 'invalid_goal_id');
         const body = await readJson(req, 1024);
-        return sendJson(res, 200, await deps.loopx.setGoalPermission(id, body?.permission));
+        return sendJson(res, 200, await deps.loopx.setGoalPermission(id, body));
       } catch (err) {
         const status = err instanceof HttpError ? err.status : err instanceof URIError ? 400 : 409;
         const code = status === 400 ? 'invalid_goal_permission_request'
