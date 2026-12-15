@@ -14,11 +14,11 @@ import {
   requireNonEmptyString,
   requireStringLiteral,
 } from "../runtime_decode.ts";
+import {
+  EXECUTION_PREPARATION_FACTS_SCHEMA_VERSION, EXECUTION_PREPARATION_SCHEMA_VERSION,
+} from "./execution_preparation_schema.ts";
 
-export const EXECUTION_PREPARATION_FACTS_SCHEMA_VERSION =
-  "execution_preparation_facts_v0";
-export const EXECUTION_PREPARATION_SCHEMA_VERSION =
-  "execution_preparation_v0";
+export {EXECUTION_PREPARATION_FACTS_SCHEMA_VERSION, EXECUTION_PREPARATION_SCHEMA_VERSION};
 
 const LEASE_STATUSES = ["active", "released", "unknown"] as const;
 
