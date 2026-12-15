@@ -346,7 +346,7 @@ test('a completion marker permits one verbatim replay, never competing or invali
 test('adapter failures keep the cause in the daemon and send only a bounded diagnostic to HTTP, GET and SSE', async t => {
   const { generator, env, events } = harness();
   const log = t.mock.method(console, 'warn', () => {});
-  env.reply = async () => { throw new Error('claude-acp exited code=1 /private/test/script.js C:\\Users\\test\\file token=notpublic'); };
+  env.reply = async () => { throw new Error('claude-acp exited code=1 /private/test/script.js C:\\Users\\test\\file token=dummy-notpublic'); };
   const error = await generator.generate('g', { agent: 'personal' }).catch(cause => cause);
   assert.equal(error.details.code, 'generation_failed');
   const detail = error.details.detail;
@@ -360,7 +360,7 @@ test('adapter failures keep the cause in the daemon and send only a bounded diag
   assert.match(logged, /claude-acp exited code=1/);
   assert.doesNotMatch(logged, /notpublic/);
   for (const path of ['/private/test', 'C:\\Users\\test']) {
-    env.reply = async () => { throw new Error('service failed token=notpublic at ' + path + '\nprivate context'); };
+    env.reply = async () => { throw new Error('service failed token=dummy-notpublic at ' + path + '\nprivate context'); };
     await assert.rejects(generator.generate('g'), { message: 'generation_failed' });
     const failure = generator.statusOf('g', 'explore');
     assert.equal(failure.code, 'generation_failed');
@@ -628,7 +628,7 @@ test('generation alone sees eight indexed, redacted assistant highlights scoped 
   write.run('old', 'old', 'assistant', '99', 'foreign');
   write.run('main', 'user', 'user', '99', 'user-only');
   for (let i = 0; i < 10; i++) write.run('main', String(i), 'assistant', '01',
-    'PR #' + i + ' /data00/example/log，CPU 36% → 0% password=hidden ' + '验证'.repeat(300));
+    'PR #' + i + ' /data00/example/log，CPU 36% → 0% password=dummy-hidden ' + '验证'.repeat(300));
   let prompt = '';
   const generator = new GoalSurfaceGenerator({ loops, manager, ask: async (_, input) => { prompt = String(input); return valid; } });
   const read = async () => {

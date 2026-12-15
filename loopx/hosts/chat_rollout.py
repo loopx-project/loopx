@@ -245,7 +245,7 @@ def serve_supervised(host: str, port: int, *, root: Path = Path(__file__).resolv
         raise ValueError("rolling Chat requires a headless loopback service")
     path = directory(os.environ.pop(BINDING))
     pin = path / "active.json"
-    initial = json.loads(pin.read_text()) if pin.exists() else release_runtime_identity(root)
+    initial = json.loads(pin.read_text(encoding="utf-8")) if pin.exists() else release_runtime_identity(root)
     args = [arg for arg in sys.argv[1:] if arg != "--replace-existing-loopx-chat"]
     address = path / "control"
     with socket.create_server((host, port), backlog=128) as listener, socket.socket(socket.AF_UNIX) as control:
