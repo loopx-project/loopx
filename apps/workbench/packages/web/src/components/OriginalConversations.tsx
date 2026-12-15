@@ -1185,6 +1185,18 @@ function AgentConversations({
       </div>
     )}
     {!initial && controls}
+    {/* Back navigation and the unrestricted-execution notice stay above a long transcript. */}
+    {selected && (!initial || (view.kind === 'history' && observed?.sessionId === selected.sessionId && observed.unrestricted)) &&
+      <div className="original-session-nav">
+        {!initial && <button type="button" className="text-btn original-back-btn" onClick={() => choose(null)}>
+          {t('references.tab.threads')}
+        </button>}
+        {view.kind === 'history' && observed?.sessionId === selected.sessionId && observed.unrestricted &&
+          <span role="status" className="original-permission-badge" data-managed-permission="true">
+            {observed.unrestricted.confirmed && !refreshError
+              ? t('loopx.original.noSandbox') : t('loopx.original.resumeNoSandbox')}
+          </span>}
+      </div>}
     {view.kind === 'history' && selected && canManage && !control && activeStartContinueError && (
       <p role="alert" className="goal-failure" data-managed-start-continue-error="true">{activeStartContinueError}</p>
     )}
@@ -1249,14 +1261,6 @@ function AgentConversations({
       : !liveBubble && <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
     {(!directReader || initial) && liveBubble}
     {selected && <div className="original-selection">
-      {!initial && <button type="button" className="text-btn original-back-btn" onClick={() => choose(null)}>
-        {t('references.tab.threads')}
-      </button>}
-      {view.kind === 'history' && observed?.sessionId === selected.sessionId && observed.unrestricted &&
-        <span role="status" className="original-permission-badge" data-managed-permission="true">
-          {observed.unrestricted.confirmed && !refreshError
-            ? t('loopx.original.noSandbox') : t('loopx.original.resumeNoSandbox')}
-        </span>}
       <details className="original-tech-fold" onToggle={event => setTechOpen(event.currentTarget.open)}>
         <summary>{t('loopx.original.techDetails')}</summary>
         <div className="original-tech-grid">

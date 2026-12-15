@@ -248,7 +248,7 @@ export function OriginalConversationComposer({
         readOnly={Boolean(retry)} disabled={busy || accepted || storageFailed}
         onChange={e => { setDraft(e.target.value); setSteeredNotice(null); }}
       />
-      <button type="submit" className="primary original-composer-submit" disabled={disabled}>
+      <button type="submit" className={`${messageReadOnly ? 'ghost' : 'primary'} original-composer-submit`} disabled={disabled}>
         {busy ? t('composer.sendingEllipsis') : accepted ? t('loopx.goal.refresh') : retry ? t('common.retry') : steeringActive ? t('loopx.original.steer')
           : messageReadOnly ? t('loopx.original.askReadOnly') : t('common.send')}
       </button>

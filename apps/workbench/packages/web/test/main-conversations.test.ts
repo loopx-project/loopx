@@ -1145,6 +1145,10 @@ test('dispatch dock separates host calls from Core, discloses gaps, and opens on
   assert.ok(rows().length > 0, 'Core work and host subagents share the active panel');
   const sources = rows().map(row => row.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join('')).sort();
   assert.ok(sources.includes('Core'));
+  // Each dock item is one horizontal line: no stacked title/status rows.
+  assert.equal(view.root.findAllByProps({ className: 'wb-dock-item-top' }).length, 0);
+  assert.equal(view.root.findAllByProps({ className: 'wb-dock-item-sub' }).length, 0);
+  assert.ok(rows().every(row => row.findAll(node => node.props.className === 'wb-dock-item-main').length === 1));
   const row = (state: string) => rows().find(item => item.props['data-dispatch-state'] === state)!;
   assert.equal(row('read').findAllByProps({ className: 'sidebar-ws-dot is-running is-live' }).length, 0);
   assert.equal(rows().find(item => item.props['data-dispatch-source'] === 'host_subagent' &&
@@ -1331,11 +1335,29 @@ test('Core managed sessions join the In Progress and Completed dock pills and op
 
   await act(async () => { byId('wb-pill-done').props.onClick(); });
   const settledRow = dock.root.findByProps({ 'data-original-session-id': 'settled-session' });
-  assert.equal(settledRow.findByProps({ className: 'wb-dispatch-source' }).children.join(''), t('loopx.original.coreManagedBadge'));
+  // The friendly title already says "managed session", so the row carries no redundant Core tag.
+  assert.equal(settledRow.findAllByProps({ 'data-testid': 'wb-dispatch-source-badge' }).length, 0);
   assert.equal(settledRow.findByProps({ className: 'wb-dispatch-state' }).children[0], t('loopx.handoff.managed'));
   const history = settledRow.findByType('button');
+  assert.equal(history.props['aria-label'], t('loopx.original.viewHistory'));
   await act(async () => { history.props.onClick(); });
   assert.deepEqual(opened, ['active-session', 'settled-session']);
   assert.equal(dock.root.findAllByProps({ 'data-testid': 'wb-sup-done-card' }).length, 0);
+
+  // A failed settled session must surface on the closed pill instead of hiding inside "Completed".
+  const failing = [
+    originals[0],
+    { ...originals[1]!, status: 'failed' },
+  ];
+  await act(async () => { dock.update(createElement(MainConversationDock, { ...props, originals: failing })); });
+  const failPill = byId('wb-pill-done');
+  assert.ok(failPill.props.className.includes('has-failure'));
+  assert.ok(failPill.findByProps({ className: 'wb-sup-fail-dot' }));
+  assert.equal(failPill.findByProps({ className: 'wb-sup-pill-fail' }).children.join(''), t('mainConv.sup.pillFailed', 1));
+  assert.equal(rendererText(failPill), `${t('mainConv.sup.pillDone', 1)}${t('mainConv.sup.pillFailed', 1)}`);
+  await act(async () => { failPill.props.onClick(); });
+  const failedRow = dock.root.findByProps({ 'data-original-session-id': 'settled-session' });
+  assert.equal(failedRow.findByProps({ className: 'wb-dispatch-state is-error' }).children[0], t('mainConv.dock.status.failed'));
+  assert.equal(failedRow.findByProps({ className: 'wb-managed-chip is-error' }).children.join(''), '∞');
   dock.unmount();
 });

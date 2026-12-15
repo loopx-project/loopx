@@ -1189,7 +1189,14 @@
   display: grid; gap: 8px; min-width: 0;
   color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums;
 }
+/* Session navigation and the unrestricted notice sit above the transcript so a long
+   conversation never buries the way back or an active permission disclosure. */
+.original-session-nav {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px;
+  min-width: 0; margin-bottom: 8px; color: var(--muted); font-size: 13px;
+}
 .original-back-btn { justify-self: start; min-height: 28px; padding: 2px 4px; }
+.original-back-btn::before { content: '‹'; margin-inline-end: 4px; font-size: 15px; line-height: 1; }
 .original-permission-badge { justify-self: start; padding: 3px 8px; border-radius: 999px; background: var(--surface-2); }
 .original-tech-fold { min-width: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); overflow: hidden; }
 .original-tech-fold > summary {
@@ -1301,6 +1308,8 @@
 .original-managed-bar .original-continue-toggle { min-height: 32px; gap: 6px; }
 
 .original-managed-bar .personal-switch { flex: none; }
+/* Auto-continue reads as a soft setting here, not a second primary control. */
+.original-managed-bar .personal-switch[aria-checked='true'] { background: var(--positive, #16a34a); }
 
 .original-managed-bar .original-managed-actions {
   display: flex;

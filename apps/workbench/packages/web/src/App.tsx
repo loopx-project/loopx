@@ -4559,7 +4559,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               {!inGoalSteward && (readerGoalBoundThread || joinAgent) && (
                 <button
                   type="button"
-                  className="primary goals-action-btn goal-reader-chat"
+                  // On the compact managed-session view the single primary CTA is "advance a turn" inside the reader.
+                  className={`${compact && goalRequest?.section === 'conversations' ? 'ghost' : 'primary'} goals-action-btn goal-reader-chat`}
                   data-testid="managed-goal-open-main"
                   onClick={() => void openReaderChat()}
                 >

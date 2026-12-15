@@ -1308,6 +1308,15 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
   assert.equal(listButtons.length, 2);
   await act(async () => { listButtons[0]!.props.onClick(); await flush(); await flush(); });
 
+  // Back navigation stays above the transcript; the collapsed technical drawer stays below it.
+  const reader = ui.root.findByProps({ className: 'goal-files-reader' });
+  const childIndex = (className: string) => reader.children
+    .findIndex(child => typeof child !== 'string' && child.props?.className === className);
+  assert.ok(childIndex('original-session-nav') >= 0);
+  assert.ok(childIndex('original-session-nav') < childIndex('original-messages'));
+  assert.ok(childIndex('original-messages') < childIndex('original-selection'));
+  assert.equal(reader.findByProps({ className: 'original-selection' }).findByType('details').props.open, undefined);
+
   // 2. Trigger delayed advance on sess-one -> controls become busy while in-flight.
   await act(async () => {
     ui.root.findByProps({ 'data-managed-advance': 'true' }).props.onClick();
@@ -1317,7 +1326,7 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
   assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props.disabled, true);
 
   // 3. Click Back and switch to sess-two while sess-one's advance is still pending.
-  const backButton = ui.root.findByProps({ className: 'original-selection' }).findByType('button');
+  const backButton = ui.root.findByProps({ className: 'original-session-nav' }).findByType('button');
   await act(async () => { backButton.props.onClick(); await flush(); await flush(); });
   assert.equal(abortedFirstAdvance, true, 'switching back must abort in-flight sess-one request');
 

@@ -31,7 +31,7 @@ import {
   type EscalationApprovalCardData,
   type EscalationResolvedReceipt,
 } from './StewardInlineCards';
-import { AgentMark, IconArrowRight, IconChevron, IconClose } from './icons';
+import { AgentMark, IconChevron, IconClose } from './icons';
 import { clockLabel } from '../timeline';
 import { formatManagedOriginalLabel } from '../loopx/original-conversations';
 import type { SidebarOriginal } from '../loopx/use-managed-sidebar';
@@ -180,6 +180,10 @@ export function MainConversationDock({
     [classifiedTasks],
   );
   const settledCount = doneTasks.length + settledOriginals.length + settledDispatchedEntries.length;
+  // A failure must stay visible on the closed pill instead of hiding inside a reassuring "Completed" count.
+  const failedSettledCount = settledOriginals.filter(row => row.status === 'failed' || row.status === 'error').length
+    + settledDispatchedEntries.filter(entry => entry.state === 'failed').length
+    + doneTasks.filter(item => item.tone === 'error').length;
   const canRevoke = Boolean(state.surface?.loopStandingSupervision);
   const showProgress = activeCount > 0 || canRevoke;
 
@@ -313,24 +317,23 @@ export function MainConversationDock({
     const host = entry.source === 'host_subagent';
     const icon = !host && agents.find(agent => agent.id === entry.agentId)?.icon;
     const note = entry.summary || entry.hostSurface;
+    const failed = entry.state === 'failed';
     return <div key={entry.id} className={`wb-dispatch-row wb-dock-item${entry.active ? '' : ' is-settled'}`} role="listitem"
       data-testid="wb-sup-dispatched-row" data-dispatch-source={entry.source} data-dispatch-state={entry.state}>
-      <div className="wb-dock-item-top">
-        <span className={`wb-managed-chip${host ? ' is-sub' : ''}${entry.live ? ' is-live' : ''}`} aria-hidden="true">
-          {icon ? <AgentMark path={icon} size={12} /> : host ? (entry.active ? '⚡' : '✓') : '∞'}
-        </span>
+      <span className={`wb-managed-chip${host ? ' is-sub' : ''}${entry.live ? ' is-live' : failed ? ' is-error' : ''}`} aria-hidden="true">
+        {icon ? <AgentMark path={icon} size={12} /> : host ? (entry.active ? '⚡' : '✓') : '∞'}
+      </span>
+      <span className="wb-dock-item-main">
         <span className="wb-dispatch-name">{entry.displayName}</span>
-        <span className={`wb-dispatch-source${host ? ' is-sub' : ' is-core'}`} data-testid="wb-dispatch-source-badge">
-          {t(host ? 'loopx.dispatch.host' : 'loopx.dispatch.core')}
-        </span>
-      </div>
-      <div className="wb-dock-item-sub">
-        <span className={`sidebar-ws-dot ${entry.live ? 'is-running is-live' : entry.active ? 'is-waiting' : 'is-idle'}`} aria-hidden="true" />
-        <span className={`wb-dispatch-state${entry.live ? ' is-live' : ''}`}>{dispatchLabel(entry.state)}</span>
-        {note && <span className="wb-dispatch-note">· {note}</span>}
-        {open && <button type="button" className="icon-btn wb-dock-item-action" aria-label={t('loopx.dispatch.open', entry.displayName)}
-          onClick={() => { closeSupPanel(); open(); }}><IconArrowRight size={15} /></button>}
-      </div>
+        {note && <span className="wb-dispatch-note">{note}</span>}
+      </span>
+      <span className={`wb-dispatch-source${failed ? ' is-error' : ''}`} data-testid="wb-dispatch-source-badge">
+        {t(host ? 'loopx.dispatch.host' : 'loopx.dispatch.core')}
+      </span>
+      <span className={`sidebar-ws-dot ${entry.live ? 'is-running is-live' : entry.active ? 'is-waiting' : 'is-idle'}`} aria-hidden="true" />
+      <span className={`wb-dispatch-state${entry.live ? ' is-live' : failed ? ' is-error' : ''}`}>{dispatchLabel(entry.state)}</span>
+      {open && <button type="button" className="wb-dock-item-action" aria-label={t('loopx.dispatch.open', entry.displayName)}
+        onClick={() => { closeSupPanel(); open(); }}><IconChevron size={14} /></button>}
     </div>;
   };
 
@@ -1009,19 +1012,16 @@ export function MainConversationDock({
           {activeCount > 0 && <div className="wb-sup-list" role="list">
             {activeOriginals.map(row => <div key={row.sessionId} role="listitem" className="wb-dispatch-row wb-dock-item wb-sup-original-row"
               data-testid="wb-sup-original-row" data-original-session-id={row.sessionId}>
-              <div className="wb-dock-item-top">
-                <span className="wb-managed-chip is-live" aria-hidden="true">∞</span>
+              <span className="wb-managed-chip is-live" aria-hidden="true">∞</span>
+              <span className="wb-dock-item-main">
                 <span className="wb-dispatch-name">{formatManagedOriginalLabel(row, agents)}</span>
-                <span className="wb-dispatch-source is-core">{t('loopx.original.coreManagedBadge')}</span>
-              </div>
-              <div className="wb-dock-item-sub">
-                <span className="sidebar-ws-dot is-running is-live" aria-hidden="true" />
-                <span className="wb-dispatch-state is-live">{t('status.running')}
-                  {row.updatedAt && clockLabel(row.updatedAt) && ` · ${clockLabel(row.updatedAt)}`}
-                </span>
-                {onOpenOriginal && <button type="button" className="wb-sup-pill-btn is-primary-soft wb-dock-item-action" aria-label={t('loopx.original.viewDetail')}
-                  onClick={() => { closeSupPanel(); onOpenOriginal(row); }}>{t('loopx.original.viewDetail')}</button>}
-              </div>
+              </span>
+              <span className="sidebar-ws-dot is-running is-live" aria-hidden="true" />
+              <span className="wb-dispatch-state is-live">{t('status.running')}
+                {row.updatedAt && clockLabel(row.updatedAt) && ` · ${clockLabel(row.updatedAt)}`}
+              </span>
+              {onOpenOriginal && <button type="button" className="wb-dock-item-action" aria-label={t('loopx.original.viewDetail')}
+                onClick={() => { closeSupPanel(); onOpenOriginal(row); }}><IconChevron size={14} /></button>}
             </div>)}
             {activeDispatchedEntries.map(renderDispatchedRow)}
             {inProgressTasks.length > 0 && (
@@ -1246,21 +1246,16 @@ export function MainConversationDock({
               const time = at && clockLabel(at);
               return <div key={row.sessionId} role="listitem" className="wb-dispatch-row wb-dock-item wb-sup-original-row is-settled"
                 data-testid="wb-sup-original-row" data-original-session-id={row.sessionId}>
-                <div className="wb-dock-item-top">
-                  <span className="wb-managed-chip" aria-hidden="true">∞</span>
+                <span className={`wb-managed-chip${failed ? ' is-error' : ''}`} aria-hidden="true">∞</span>
+                <span className="wb-dock-item-main">
                   <span className="wb-dispatch-name">{formatManagedOriginalLabel(row, agents)}</span>
-                  <span className={failed ? 'wb-dispatch-source is-error' : 'wb-dispatch-source'}>
-                    {t('loopx.original.coreManagedBadge')}
-                  </span>
-                </div>
-                <div className="wb-dock-item-sub">
-                  <span className={`wb-dispatch-state${failed ? ' is-error' : ''}`}>
-                    {failed ? t('mainConv.dock.status.failed') : t('loopx.handoff.managed')}
-                    {time && ` · ${time}`}
-                  </span>
-                  {onOpenOriginal && <button type="button" className="wb-sup-pill-btn wb-dock-item-action" aria-label={t('loopx.original.viewHistory')}
-                    onClick={() => { closeSupPanel(); onOpenOriginal(row); }}>{t('loopx.original.viewHistory')}</button>}
-                </div>
+                </span>
+                <span className={`wb-dispatch-state${failed ? ' is-error' : ''}`}>
+                  {failed ? t('mainConv.dock.status.failed') : t('loopx.handoff.managed')}
+                  {time && ` · ${time}`}
+                </span>
+                {onOpenOriginal && <button type="button" className="wb-dock-item-action" aria-label={t('loopx.original.viewHistory')}
+                  onClick={() => { closeSupPanel(); onOpenOriginal(row); }}><IconChevron size={14} /></button>}
               </div>;
             })}
             {settledDispatchedEntries.map(renderDispatchedRow)}
@@ -1349,11 +1344,13 @@ export function MainConversationDock({
             type="button"
             role="tab"
             aria-selected={activeSupPanel === 'done'}
-            className={`wb-sup-pill is-done${activeSupPanel === 'done' ? ' is-active' : ''}`}
+            className={`wb-sup-pill is-done${failedSettledCount > 0 ? ' has-failure' : ''}${activeSupPanel === 'done' ? ' is-active' : ''}`}
             data-testid="wb-pill-done"
             onClick={() => selectSupPanel('done')}
           >
+            {failedSettledCount > 0 && <span className="wb-sup-fail-dot" aria-hidden="true" />}
             <span>{t('mainConv.sup.pillDone', settledCount)}</span>
+            {failedSettledCount > 0 && <span className="wb-sup-pill-fail">{t('mainConv.sup.pillFailed', failedSettledCount)}</span>}
           </button>
         )}
       </div>

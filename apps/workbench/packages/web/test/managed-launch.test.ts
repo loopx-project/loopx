@@ -254,7 +254,7 @@ test('a failed continuation belongs to the selected session alone', async ctx =>
   await h.click('advance');
   assert.ok(h.turn(1));
   h.refused();
-  await h.change(() => h.ui.root.findByProps({ className: 'original-selection' }).findByType('button').props.onClick());
+  await h.change(() => h.ui.root.findByProps({ className: 'original-session-nav' }).findByType('button').props.onClick());
   assert.equal(h.errors().length, 0);
   const rows = h.ui.root.findAllByProps({ className: 'goal-files-row' });
   assert.equal(rows.length, 2);
@@ -511,8 +511,10 @@ for (const detached of [false, true]) test(
     const h = await launch(ctx, { detached, second: true });
     const notice = h.ui.root.findByProps({ 'data-managed-permission': 'true' });
     assert.equal(text(notice), t(detached ? 'loopx.original.resumeNoSandbox' : 'loopx.original.noSandbox'));
-    assert.equal(notice.parent?.props.className, 'original-selection');
-    await h.change(() => h.ui.root.findByProps({ className: 'original-selection' }).findByType('button').props.onClick());
+    // The notice sits in the navigation strip above the transcript, never inside the collapsed technical drawer.
+    assert.equal(notice.parent?.props.className, 'original-session-nav');
+    assert.equal(h.ui.root.findByProps({ className: 'original-selection' }).findAllByProps({ 'data-managed-permission': 'true' }).length, 0);
+    await h.change(() => h.ui.root.findByProps({ className: 'original-session-nav' }).findByType('button').props.onClick());
     const rows = h.ui.root.findAllByProps({ className: 'goal-files-row' });
     await h.change(() => rows[1].props.onClick());
     assert.equal(h.ui.root.findAllByProps({ 'data-managed-permission': 'true' }).length, 0);
