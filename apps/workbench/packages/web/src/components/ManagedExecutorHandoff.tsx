@@ -11,7 +11,13 @@ import { Dialog } from './Dialog';
 export const ManagedHandoffOwner = createContext(false);
 
 type Destination = NonNullable<Awaited<ReturnType<typeof managedHandoffDestination>>>;
-type Props = { source: OriginalConversation; token: string; blocked: boolean; onRead: (row: OriginalConversation) => void };
+type Props = {
+  source: OriginalConversation;
+  token: string;
+  blocked: boolean;
+  onPending: (active: boolean) => void;
+  onRead: (row: OriginalConversation) => void;
+};
 
 export function ManagedExecutorHandoff(props: Props) {
   const owner = useContext(ManagedHandoffOwner);
@@ -44,12 +50,17 @@ export function ManagedExecutorHandoff(props: Props) {
   </>;
 }
 
-export function ManagedHandoffReview({ source, destination, token, blocked, close, onRead }: Props & { destination: Destination; close: () => void }) {
+export function ManagedHandoffReview({ source, destination, token, blocked, close, onPending, onRead }: Props & { destination: Destination; close: () => void }) {
   const [options, setOptions] = useState<ManagedLaunchOption[]>();
   const [choice, setChoice] = useState<ManagedLaunchOption>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const request = useRef<AbortController>();
+  useLayoutEffect(() => {
+    if (!busy) return;
+    onPending(true);
+    return () => onPending(false);
+  }, [busy, onPending]);
   useLayoutEffect(() => {
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);

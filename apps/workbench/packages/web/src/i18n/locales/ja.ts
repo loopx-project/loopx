@@ -3872,6 +3872,7 @@ export const ja: Messages = {
   'loopx.goal.checkManagedLaunch': '目標を作成しました。会話のスイッチで自動継続を確認してください。',
   'loopx.original.autoContinue': '自動継続',
   'loopx.original.steer': '実行中に指示',
+  'loopx.original.imagesUnavailable': '現在画像を送信できません。画像を削除するとテキストを送信できます。',
   'loopx.original.imageBudget': '1 件のメッセージに添付できる画像は合計 12 MB までです。',
   'loopx.original.addImage': '画像を追加',
   'loopx.original.reselectImages': '同じ画像を元の順序で選択して再試行してください。',

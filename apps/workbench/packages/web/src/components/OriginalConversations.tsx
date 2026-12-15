@@ -436,6 +436,8 @@ function AgentConversations({
 }) {
   const matchedLaunch = initialLaunch && initialLaunch.agentId === agentId ? initialLaunch : null;
   const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
+  const handedOff = useRef<OriginalConversation | null>(null);
+  const [handoffPending, setHandoffPending] = useState(false);
   const [observed, setObserved] = useState<OriginalConversation | null>(null);
   const [view, setView] = useState<View>({ kind: 'loading' });
   useEffect(() => {
@@ -476,7 +478,7 @@ function AgentConversations({
   const actionGenRef = useRef(0);
   const controlBusy = Boolean(selected && controlBusyOp && controlBusyOp.sessionId === selected.sessionId);
   // Older hosts only acknowledge configuration writes. Do not replace their receipt with a stale read.
-  const suspendObservation = controlBusy && !!(initial || control?.canPrepare || control?.continuation);
+  const suspendObservation = handoffPending || (controlBusy && !!(initial || control?.canPrepare || control?.continuation));
   const activeControlError = selected && controlError && controlError.sessionId === selected.sessionId
     ? controlError.message
     : null;
@@ -520,20 +522,32 @@ function AgentConversations({
 
   // Main directory & idle-history polling effect (pauses automatically while SSE streams an active turn).
   useEffect(() => {
+    // Abort the old executor's reads during confirmation. The directory may
+    // reflect the switch before the POST returns its verified replacement.
+    if (handoffPending) {
+      handedOff.current = selected;
+      return;
+    }
     const controller = new AbortController();
     const seededTurn = selected && pendingTurnRef.current?.sessionId === selected.sessionId
       ? pendingTurnRef.current.turn
       : null;
     pendingTurnRef.current = null;
-    setView({ kind: 'loading' });
+    // A verified handoff changes the pinned executor, not the conversation.
+    // Keep its mounted editor and history while reading the new capabilities.
+    const retained = selected !== null && handedOff.current === selected;
+    handedOff.current = null;
+    if (!retained) {
+      setView({ kind: 'loading' });
+      setObserved(null);
+    }
     setRefreshError(false);
-    setObserved(null);
     activeTurnRef.current = seededTurn;
     setActiveTurn(seededTurn);
     setLiveTurn(null);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let lastRevision: string | null = null;
-    let loadedHistory = false;
+    let loadedHistory = retained;
     let consecutiveFailures = 0;
     let inFlight = false;
     let stopped = false;
@@ -660,7 +674,7 @@ function AgentConversations({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance, stoppedDirectory, linked, restoreKey]);
+  }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance, stoppedDirectory, linked, restoreKey, handoffPending]);
 
   // Live SSE streaming effect while an active Core turn is running.
   useEffect(() => {
@@ -1020,7 +1034,14 @@ function AgentConversations({
         {initial && statusNote}
         {runAction}
         {active && token && currentRoute && <ManagedExecutorHandoff key={currentRoute.sessionId}
-          token={token} source={currentRoute} blocked={controlBusy || !!activeTurn || refreshError} onRead={choose} />}
+          token={token} source={currentRoute} onPending={setHandoffPending}
+          blocked={controlBusy || !!activeTurn || refreshError} onRead={row => {
+            handedOff.current = row;
+            setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false } : prev);
+            select(row);
+            setObserved(row);
+            setControl(null);
+          }} />}
         {!initial && continuationSwitch}
         {control.replyRoutes.length > 0 && (
           <span className="original-route-tags" data-managed-routes="true">

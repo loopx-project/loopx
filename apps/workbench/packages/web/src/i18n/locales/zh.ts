@@ -3874,6 +3874,7 @@ export const zh = {
   'loopx.goal.checkManagedLaunch': '目标已创建。请检查会话中的自动续跑开关，启动尚未确认。',
   'loopx.original.autoContinue': '自动续跑',
   'loopx.original.steer': '插入本轮',
+  'loopx.original.imagesUnavailable': '当前无法发送图片。可移除图片后发送文字。',
   'loopx.original.imageBudget': '每条消息的图片总大小不能超过 12 MB。',
   'loopx.original.addImage': '添加图片',
   'loopx.original.reselectImages': '请按原顺序重新选择相同图片后重试。',

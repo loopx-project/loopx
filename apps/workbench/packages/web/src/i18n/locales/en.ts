@@ -3876,6 +3876,7 @@ export const en: Messages = {
   'loopx.goal.checkManagedLaunch': 'Goal created. Check the switch in the conversation to confirm auto-continue.',
   'loopx.original.autoContinue': 'Auto-continue',
   'loopx.original.steer': 'Steer turn',
+  'loopx.original.imagesUnavailable': 'Images are unavailable. Remove them to send text.',
   'loopx.original.imageBudget': 'Attach up to 12 MB of images per message.',
   'loopx.original.addImage': 'Attach an image',
   'loopx.original.reselectImages': 'Select the same images in the same order to retry.',
