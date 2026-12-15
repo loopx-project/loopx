@@ -375,7 +375,11 @@ export function buildSupervisorObservationPacket(
   supervisor: JsonObject,
   statusPayload: JsonObject,
   evidenceLogs: JsonObject,
+  peerOffset = 0,
 ): JsonObject {
+  if (typeof peerOffset !== "number" || !Number.isInteger(peerOffset) || peerOffset < 0) {
+    throw new EffectRuntimeRequestError("peer_offset must be a non-negative integer");
+  }
   const contract = buildPeerSupervisorContract(goalId, supervisor);
   const attention = goalAttentionItem(statusPayload, goalId);
   const members = agentManagementItems(statusPayload);
@@ -505,13 +509,16 @@ export function buildSupervisorObservationPacket(
     warnings.push(`projection_page_truncated:${unloadedPeerCount}:after=${lastLoadedAgentId}`);
   }
 
-  const peersTruncated = rankedPeers.length > MAX_SUPERVISOR_OBSERVATION_PEERS;
-  const selectedRanked = peersTruncated
+  const orderedRanked = rankedPeers.length > MAX_SUPERVISOR_OBSERVATION_PEERS
     ? [...rankedPeers].sort((left, right) => left.tier - right.tier || left.index - right.index)
-      .slice(0, MAX_SUPERVISOR_OBSERVATION_PEERS)
     : rankedPeers;
+  const selectedRanked = orderedRanked.slice(peerOffset, peerOffset + MAX_SUPERVISOR_OBSERVATION_PEERS);
   const peerRows = selectedRanked.map((entry) => entry.row);
-  const omittedPeerCount = Math.max(0, rankedPeers.length - peerRows.length);
+  const omittedPeerCount = Math.max(0, orderedRanked.length - peerRows.length);
+  const nextPeerOffset = peerOffset + peerRows.length < orderedRanked.length
+    ? peerOffset + peerRows.length
+    : null;
+  const hasMorePeers = nextPeerOffset !== null;
   const totalWarningCount = warnings.length;
   const visibleWarnings = warnings.slice(0, MAX_SUPERVISOR_OBSERVATION_WARNINGS);
   const omittedWarningCount = Math.max(0, totalWarningCount - visibleWarnings.length);
@@ -559,9 +566,10 @@ export function buildSupervisorObservationPacket(
     ? intOrZero(userTodos.open)
     : intOrZero(userTodos.open_count);
 
-  const coldPath = unloadedPeerCount > 0 && lastLoadedAgentId !== null
-    ? `agent-directory --goal-id ${goalId} --cursor ${lastLoadedAgentId}`
-    : `agent-directory --goal-id ${goalId}`;
+  const supervisorAgentId = pythonStrOrEmpty(contract.supervisor_agent_id);
+  const coldPath = nextPeerOffset !== null
+    ? `supervisor-observe --goal-id ${goalId} --agent-id ${supervisorAgentId} --peer-offset ${nextPeerOffset}`
+    : `supervisor-observe --goal-id ${goalId} --agent-id ${supervisorAgentId}`;
   return {
     ok: true,
     schema_version: SUPERVISOR_OBSERVATION_SCHEMA_VERSION,
@@ -585,11 +593,14 @@ export function buildSupervisorObservationPacket(
     peer_fleet_summary: peerFleetSummary,
     warnings: visibleWarnings,
     decision_input_complete: totalWarningCount === 0,
-    ...(omittedPeerCount > 0 || omittedWarningCount > 0 || unloadedPeerCount > 0
+    ...(omittedPeerCount > 0 || omittedWarningCount > 0 || unloadedPeerCount > 0 || peerOffset > 0
       ? {
         payload_compaction: {
           schema_version: SUPERVISOR_OBSERVATION_COMPACTION_SCHEMA_VERSION,
           max_visible_peers: MAX_SUPERVISOR_OBSERVATION_PEERS,
+          peer_offset: peerOffset,
+          has_more_peers: hasMorePeers,
+          ...(nextPeerOffset !== null ? {next_peer_offset: nextPeerOffset} : {}),
           omitted_peer_count: omittedPeerCount,
           unloaded_peer_count: unloadedPeerCount,
           max_visible_warnings: MAX_SUPERVISOR_OBSERVATION_WARNINGS,
@@ -930,7 +941,14 @@ export function renderSupervisorObservationMarkdown(payload: JsonObject): string
   const fleet = isPlainObject(payload.peer_fleet_summary) ? payload.peer_fleet_summary : null;
   const omittedPeers = fleet ? intOrZero(fleet.omitted_peer_count) : 0;
   if (omittedPeers > 0) {
-    lines.push(`- ... \`+${omittedPeers}\` additional peer(s) omitted (distressed/active peers prioritized)`);
+    const compaction = isPlainObject(payload.payload_compaction) ? payload.payload_compaction : null;
+    const coldPath = compaction && typeof compaction.full_detail_cold_path === "string"
+      ? compaction.full_detail_cold_path
+      : "";
+    const nextSuffix = compaction?.has_more_peers === true && coldPath
+      ? `; next page: \`${coldPath}\``
+      : "";
+    lines.push(`- ... \`+${omittedPeers}\` additional peer(s) omitted (distressed/active peers prioritized${nextSuffix})`);
   }
   if (warnings.length > 0) {
     lines.push("", "## Warnings", "");
@@ -1002,6 +1020,9 @@ export function evaluateSupervisorPolicy(value: unknown): JsonObject {
           requireJsonObject(request.supervisor, "supervisor"),
           requireJsonObject(request.status_payload, "status_payload"),
           requireJsonObject(request.evidence_logs, "evidence_logs"),
+          request.peer_offset === undefined || request.peer_offset === null
+            ? 0
+            : (request.peer_offset as number),
         ),
       };
     case "project_supervised_peer_alerts":

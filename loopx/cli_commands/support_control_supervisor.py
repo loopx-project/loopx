@@ -164,6 +164,12 @@ def register_supervisor_control_commands(
         required=True,
         help="Registered peer configured as coordination.supervisor.agent_id.",
     )
+    observe_parser.add_argument(
+        "--peer-offset",
+        type=int,
+        default=0,
+        help="Zero-based offset into the ranked supervised peer list for bounded pagination.",
+    )
 
     event_parser = subparsers.add_parser(
         "supervisor-event",
@@ -317,11 +323,15 @@ def handle_supervisor_control_command(
                 )
                 for peer in supervisor.get("supervised_agents") or []
             }
+            peer_offset = int(getattr(args, "peer_offset", 0) or 0)
+            if peer_offset < 0:
+                raise ValueError("peer_offset must be a non-negative integer")
             payload = build_supervisor_observation_packet(
                 goal_id=args.goal_id,
                 supervisor=supervisor,
                 status_payload=status_payload,
                 evidence_logs=evidence_logs,
+                peer_offset=peer_offset,
             )
             renderer = render_supervisor_observation_markdown
         else:
