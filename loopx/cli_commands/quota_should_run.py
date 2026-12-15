@@ -34,7 +34,7 @@ from ..control_plane.quota.semantic_replan_guard_merge import (
     is_malformed_settlement_state_error,
 )
 from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
-from ..control_plane.turn_driver.codex_context import context_delivery_for_arguments
+from ..control_plane.turn_driver.native_context_profile import context_delivery_for_arguments
 from ..file_lock import LockAcquireTimeoutError
 from ..rollout_event_log import (
     RolloutAppendPreconditionChanged,

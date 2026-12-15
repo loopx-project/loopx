@@ -101,6 +101,9 @@ interface Props {
     leave?: () => void;
     open: (goalId: string) => void;
     newChat?: (goalId: string) => void;
+    readOnly?: boolean;
+    capabilitiesPending?: boolean;
+    retryCapabilities?: () => void;
   };
   onOpenSteward?: () => void;
   /** Leaves Steward back to the thread list when the user switches to Chat or loop while Steward is active. */
@@ -173,12 +176,14 @@ function below(e: MouseEvent<HTMLElement>): [number, number] {
 }
 
 /** A small "+" on a group header that starts a thread right in that group. */
-function GroupAdd({ label, onClick, goalId }: { label: string; onClick: () => void; goalId?: string }) {
+function GroupAdd({ label, onClick, goalId, reason }: { label: string; onClick: () => void; goalId?: string; reason?: string }) {
   return (
     <button type="button" className={goalId ? 'group-add loop-goal-add' : 'group-add'}
-      data-testid={goalId ? `loop-goal-new-chat-${goalId}` : undefined} aria-label={label} title={label} onClick={(e) => {
+      data-testid={goalId ? `loop-goal-new-chat-${goalId}` : undefined} aria-label={label} aria-disabled={reason ? true : undefined}
+      aria-description={reason} title={reason ?? label} onClick={(e) => {
       e.stopPropagation();
-      onClick();
+      if (reason) e.currentTarget.focus();
+      else onClick();
     }}>
       <IconPlus size={14} />
     </button>
@@ -993,8 +998,15 @@ export function Sidebar({
     const need = !mergedModel && needsYouGoals.has(group.goalId) && !group.items.every(item => item.thread.loopxInfo?.missing);
     const machine = mergedModel && labelOf.get(group.hostId);
     const title = machine ? group.title + ' · ' + machine : group.title;
-    const canNewChat = group.available && !mergedModel && !down && directory?.newChat
-      && directory.goals.find(goal => goal.goalId === group.goalId)?.activationState === 'active';
+    // A thread can name a Goal before (or without) a matching directory row.
+    // Reserve the controls, but never use the thread or the Goal count as authority.
+    const goal = group.available ? goalsById.get(group.goalId) : undefined;
+    const reason = directory?.readOnly ? t('sidebar.goalReadOnly')
+      : directory?.failure || (directory?.pending ? t('sidebar.goalPending') : !goal ? t('loopx.goal.stateUnavailable') : undefined);
+    const chatReason = reason ?? (goal?.activationState !== 'active' ? t('sidebar.goalInactive')
+      : directory?.capabilitiesPending ? t('sidebar.agentsPending') : directory?.retryCapabilities ? t('sidebar.agentsFailed')
+      : !directory?.newChat ? t('loopx.newChat.noAgent') : undefined);
+    const renameReason = reason ?? (!onRenameGoal ? t('sidebar.goalReadOnly') : undefined);
     return (
       <section key={group.key} className="thread-group loop-goal" aria-label={title} data-loop-goal={group.goalId}>
         <div className="loop-goal-heading">
@@ -1010,16 +1022,22 @@ export function Sidebar({
             {!need && !!running && <span className="sidebar-ws-dot is-running" role="img" aria-label={t('status.running')} />}
             <span className="loop-goal-count">{group.items.length + originals.length}</span>
           </button>
-          {group.available && !group.hostId && !directory?.failure && onRenameGoal && (
+          {directory && !group.hostId && !hostId && (
             <button type="button" className="loop-goal-rename" data-testid={`loop-goal-rename-${group.goalId}`}
-              aria-label={t('loopx.goal.rename')} title={t('loopx.goal.rename')}
-              onClick={() => onRenameGoal(group.goalId, group.editableTitle)}>
+              aria-label={t('loopx.goal.rename')} title={renameReason ?? t('loopx.goal.rename')}
+              aria-disabled={renameReason ? true : undefined} aria-description={renameReason}
+              onClick={event => renameReason ? event.currentTarget.focus() : onRenameGoal?.(group.goalId, group.editableTitle)}>
               <IconEdit size={13} />
             </button>
           )}
-          {canNewChat && <GroupAdd goalId={group.goalId} label={t('sidebar.newInGoal', title)}
-            onClick={() => directory.newChat?.(group.goalId)} />}
+          {directory && <GroupAdd goalId={group.goalId} label={t('sidebar.newInGoal', title)}
+            reason={chatReason} onClick={() => directory.newChat?.(group.goalId)} />}
         </div>
+        {directory && chatReason && <div className="loop-goal-reason">
+          {chatReason}
+          {!reason && goal?.activationState === 'active' && directory.retryCapabilities &&
+            <button type="button" className="ghost" onClick={directory.retryCapabilities}>{t('common.retry')}</button>}
+        </div>}
         {open && <div className="loop-goal-members">
           {originals.map(row => <button type="button" className="loop-goal-dispatch-row" key={row.sessionId}
             aria-current={directory?.selectedOriginal === row.sessionId ? 'page' : undefined}
@@ -1068,6 +1086,7 @@ export function Sidebar({
               <span className={`sidebar-ws-dot ${entry.live ? 'is-running' : waiting ? 'is-waiting' : 'is-idle'}`} />
               {icon && <AgentMark path={icon} size={12} />}
               <span className="wb-dispatch-name">{entry.displayName}{entry.role && entry.role !== entry.displayName && ' · ' + entry.role}</span>
+              {entry.source === 'host_subagent' && <span className="wb-dispatch-source">{t('loopx.dispatch.host')}</span>}
               <span className="wb-dispatch-state">{waiting ? t('loopx.dispatch.waiting') : dispatchLabel(state)}</span>
             </button>;
           })}

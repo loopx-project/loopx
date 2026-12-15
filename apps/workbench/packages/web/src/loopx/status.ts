@@ -535,7 +535,10 @@ async function addGoalActivity(goals: LoopxGoal[], host: string, headers: Record
 }
 
 /** Fetch and classify. 404 means the proxy is not serving the core yet; that is a state, not an error. */
-export async function fetchLoopxStatus(options: { url?: string; token?: string; hostId?: string | null; signal?: AbortSignal } = {}): Promise<LoopxStatus> {
+export async function fetchLoopxStatus(options: {
+  url?: string; token?: string; hostId?: string | null; signal?: AbortSignal;
+  onDirectory?: (status: LoopxStatus) => void;
+} = {}): Promise<LoopxStatus> {
   const headers: Record<string, string> = {};
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
   const activityPath = loopxApiPath('/api/loopx/goal-surfaces', options.hostId);
@@ -555,7 +558,13 @@ export async function fetchLoopxStatus(options: { url?: string; token?: string; 
     options.signal?.throwIfAborted();
     throw new LoopxStatusError('bad-data', error instanceof Error ? error.message : String(error));
   }
-  if (!options.url) {
+  if (!options.url && status.goals.length) {
+    options.signal?.throwIfAborted();
+    if (options.onDirectory) {
+      options.onDirectory(status);
+      // Activity enriches rows in place. Never mutate the snapshot already shown.
+      status = { ...status, goals: status.goals.map(goal => ({ ...goal })) };
+    }
     // Older hubs may not serve local activity. The scoped Core rows remain usable.
     await addGoalActivity(status.goals, activityPath, headers, options.signal).catch(() => {});
     options.signal?.throwIfAborted();

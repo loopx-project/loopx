@@ -238,3 +238,26 @@ test("a managed peer answer needs the supplied result and this work Turn's read 
       .map(change => ({actions: [{...disposition, ...change}]})),
   ]) assert.throws(() => planReceiverActions({...input, ...change}));
 });
+
+test("current work and explicitly named work share one link plan after settlement", () => {
+  const request_id = request.request_id;
+  const row = {request_id, inbox_state: "awaiting_conclusion", recorded_decision: "adopt"};
+  const current = {link_current_todo: true};
+  const named = {related_todo_ids: ["todo_abc"]};
+  const plan = (fields: JsonObject, changes: JsonObject = {}) => planReceiverActions({
+    actions: [{request_id, ...fields}], delivered: [row], committed: true, ...changes,
+  });
+  const expected = {actions: [{request_id, ...named}]};
+  assert.deepEqual(plan(current, {todo_id: "todo_abc"}), expected);
+  assert.deepEqual(plan(named), expected);
+  const full = {related_todo_ids: Array.from({length: 16}, (_, i) => "todo_task" + i)};
+  assert.deepEqual(plan(full), {actions: [{request_id, ...full}]});
+  assert.throws(() => plan(current));
+  assert.throws(() => plan({...current, ...named}, {todo_id: "todo_abc"}));
+  for (const fields of [current, named]) {
+    for (const changes of [
+      {committed: false}, {committed: undefined}, {committed: "true"},
+      {delivered: [{...row, request_revision: 1}]}, {delivered: [{...row, recorded_decision: "defer"}]},
+    ]) assert.throws(() => plan(fields, {todo_id: "todo_abc", ...changes}));
+  }
+});

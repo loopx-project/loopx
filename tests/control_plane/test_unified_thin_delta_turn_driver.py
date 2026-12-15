@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -37,6 +38,90 @@ def _fixture_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native file delivery requires private storage")
+def test_managed_opening_recovers_only_the_index_from_the_current_quota_file(tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
+
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    index = {
+        "source": {"path": "goal.json", "sha256": "a" * 64},
+        "coverage_confirmed": False, "read_before_dependent_work": True,
+        "source_blocks": ["/work/selected"],
+        "pointers": [f"/work/criteria/{item}/review/evidence" for item in range(2400)],
+    }
+    details = {"instruction": "Consult original evidence before dependent work.",
+        **index["source"], "unread_context_index": index}
+    packet = {"turn_key": "example", "detail_ref": {"context_read": "read original"},
+        "task_context": {"goal_boundary": {"requires_parent_approval": ["publish"]},
+            "context_details": details, "selected_todo": {"todo_id": "one", "text": "Stop before publishing."}}}
+    instructions = "Use the selected Todo.\n"
+
+    def deliver(n, *, epoch="start", remote=False):
+        before = copy.deepcopy(packet)
+        render = managed_session_model_delivery(root=tmp_path / "delivery", host="codex",
+            native_session="thread", session_id="agent", identity={"goal_id": "g", "agent_id": "a"},
+            policy={"type": "readOnly"}, capture_id=f"capture-{n}", epoch=epoch, remote_sandbox=remote)
+        full = instructions + "Turn request:\n" + json.dumps(packet, ensure_ascii=False,
+            separators=(",", ":"), sort_keys=True)
+        shown = render(instructions, packet, full)
+        assert packet == before
+        return full, shown
+
+    def check_opening(n, epoch):
+        full, shown = deliver(n, epoch=epoch)
+        assert len(shown.encode()) < len(full.encode()) - 2000
+        assert shown.startswith(instructions + "Turn request:\n")
+        received = json.loads(shown.split("Turn request:\n", 1)[1])
+        presented = received["task_context"]["context_details"]["unread_context_index"]
+        assert "pointers" not in presented
+        command = shlex.split(presented.pop("pointers_command"))
+        selector = "/request/task_context/context_details/unread_context_index/pointers"
+        assert command[command.index("--select") + 1] == selector
+        current = command
+        data = bytearray()
+        pin = command[command.index("--capture-sha256") + 1]
+        for i in range(10):
+            assert current[current.index("--select") + 1] == selector
+            assert current[current.index("--capture-sha256") + 1] == pin
+            page = json.loads(subprocess.check_output(current, text=True))
+            if i == 0:
+                digest = page["selection_sha256"]
+            else:
+                assert current[current.index("--selection-sha256") + 1] == digest
+            assert page["ok"] and page["sha256"] == pin and page["selection_sha256"] == digest
+            assert page["offset"] == len(data)
+            data.extend(page["content"].encode())
+            if page["eof"]:
+                break
+            current = shlex.split(page["next_command"])
+        assert i > 0 and page["eof"] and len(data) == page["total_bytes"]
+        assert hashlib.sha256(data).hexdigest() == digest
+        selected = json.loads(data)["selections"][0]
+        assert selected["pointer"] == selector
+        presented["pointers"] = selected["value"]
+        assert received == packet
+        return command
+
+    first = check_opening(1, "start")
+    _, warm = deliver(2)
+    assert json.loads(warm.split("\n", 1)[1])["mode"] == "delta"
+    index["pointers"][-1] = "/work/criteria/new/review/evidence"
+    reset = check_opening(3, "compacted")
+    assert first != reset
+    for i, unexpected in enumerate([{"future_gate": True}, {"coverage_confirmed": True},
+            {"source": {"path": "other", "sha256": "b" * 64}}, {"pointers": [None]},
+            {"pointers": ["/small"]}]):
+        details["unread_context_index"] = {**index, **unexpected}
+        full, shown = deliver(10 + i, epoch=f"unknown-{i}")
+        assert full == shown
+    details["unread_context_index"] = index
+    full, shown = deliver("remote", remote=True)
+    assert full == shown
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+    full, shown = deliver("off")
+    assert full == shown
 
 
 def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path, monkeypatch):
