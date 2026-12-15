@@ -112,6 +112,49 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
   } finally { if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage'); }
 });
 
+test('Codex Goal subagent appears under its Sidebar Goal group and clears on terminal observation', async () => {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) {
+    return key.endsWith('.kindFilter') ? 'all' : key.endsWith('.activity') ? '1' : null;
+  } } });
+  const goalId = 'g-codex-sidebar';
+  const at = '2026-12-15T02:00:00.000Z';
+  const parent = { id: 'codex-sidebar-parent', title: 'Synthetic Codex Goal thread', agent: 'codex', agentSessionId: 'synthetic-codex-parent-001',
+    cwd: '/synthetic/workspace', cwdReal: '/synthetic/workspace', status: 'idle', queued: [], createdAt: at, updatedAt: at,
+    loopxInfo: { goalId, goalTitle: 'Synthetic Codex Goal', missing: false } } as unknown as Thread;
+  const entry = (state: 'running' | 'completed') => ({ id: 'host:synthetic-codex-child-001', goalId,
+    agentId: 'call_synthetic_codex_child_001', displayName: 'Synthetic Worker', role: 'Synthetic Worker', hostSurface: null,
+    source: 'host_subagent' as const, state, active: state === 'running', live: state === 'running', summary: null, updatedAt: at,
+    conversationId: 'synthetic-codex-child-001', requestId: null, target: { kind: 'none' as const } });
+  const coreDirectory = {
+    pending: false, failure: null, retry() {}, open() {},
+    hostSubagentsByGoal: new Map([[goalId, [entry('running')]]]),
+    goals: [{ goalId, title: 'Synthetic Codex Goal', activationState: 'active', hostTurns: null }],
+  };
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => { renderer = TestRenderer.create(createElement(Sidebar, {
+      threads: [parent], agents: [{ id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z' }], sections: [], selectedId: parent.id,
+      coreDirectory, onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    })); });
+    const group = renderer.root.findByProps({ 'data-loop-goal': goalId });
+    assert.ok(group.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).some(row => row.props['data-dispatch-source'] === 'host_subagent'));
+    const hostRow = group.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).find(row => row.props['data-dispatch-source'] === 'host_subagent')!;
+    assert.equal(hostRow.findByProps({ className: 'wb-dispatch-source' }).children.join(''), '子 Agent');
+    assert.equal(hostRow.findByProps({ className: 'wb-dispatch-state' }).children.join(''), t('status.running'));
+    await act(async () => renderer.update(createElement(Sidebar, {
+      threads: [parent], agents: [{ id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z' }], sections: [], selectedId: parent.id,
+      coreDirectory: { ...coreDirectory, hostSubagentsByGoal: new Map([[goalId, [entry('completed')]]]) },
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    })));
+    assert.equal(group.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
+  } finally {
+    renderer?.unmount();
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
+    else delete (globalThis as any).localStorage;
+  }
+});
+
 test('the workspace strip stays one row: All, a few real projects, one overflow button, and no decorative dots', () => {
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.kindFilter') ? 'ordinary' : key.endsWith('.loopx') || key.endsWith('.activity') ? '1' : null; } } });
@@ -425,6 +468,10 @@ test('three-tab segment (Chat / loop / Steward) stays mutually exclusive, scopes
     // The Goal header stays a single line, even when its live member rows are collapsed.
     const selected: string[] = [];
     const coreDirectory = { pending: false, failure: null, retry() {}, open(id: string) { selected.push(id); },
+      hostSubagentsByGoal: new Map([['g-beta-loop', [{ id: 'host:agy-step', goalId: 'g-beta-loop', agentId: 'agy-step-1-0',
+        displayName: 'P1/P2 Fixer', role: 'P1/P2 Fixer', hostSurface: null, source: 'host_subagent' as const, state: 'running' as const,
+        active: true, live: true, summary: null, updatedAt: '2026-05-01T10:00:00Z', conversationId: '00000000-0000-4000-8000-000000000002',
+        requestId: null, target: { kind: 'none' as const } }]]]),
       goals: [{ goalId: 'g-beta-loop', title: 'Beta', activationState: 'active', hostTurns: {
         observedAt: '2026-05-01T10:00:00Z', complete: true, threads: [
           { agent: 'reviewer', host: 'acp', state: 'turn_open' as const, lastEventAt: null },
@@ -432,13 +479,17 @@ test('three-tab segment (Chat / loop / Steward) stays mutually exclusive, scopes
       } }],
     };
     await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, coreDirectory })));
-    const dispatchRow = renderer.root.findByProps({ 'data-testid': 'sidebar-dispatched-row' });
+    const dispatchedRows = renderer.root.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' });
+    assert.equal(dispatchedRows.length, 2);
+    const dispatchRow = dispatchedRows.find(row => row.props['data-dispatch-source'] === 'core_turn')!;
     assert.equal(dispatchRow.props['data-dispatch-source'], 'core_turn');
     assert.equal(dispatchRow.type, 'summary');
     assert.equal(dispatchRow.props.onClick, undefined, 'an observed turn has no conversation to select');
     assert.equal(dispatchRow.parent?.type, 'details');
     assert.equal(dispatchRow.parent!.findByType('strong').children.join(''), 'acp');
     assert.deepEqual(selected, []);
+    const hostRow = dispatchedRows.find(row => row.props['data-dispatch-source'] === 'host_subagent')!;
+    assert.equal(hostRow.findByProps({ className: 'wb-dispatch-source' }).children.join(''), '子 Agent');
     // Collapse one Goal without hiding other Goals.
     const beta = renderer.root.findByProps({ 'data-loop-goal': 'g-beta-loop' });
     const toggle = beta.findByProps({ className: 'loop-goal-toggle' });
@@ -453,7 +504,7 @@ test('three-tab segment (Chat / loop / Steward) stays mutually exclusive, scopes
     assert.equal(heading.findAllByType('br').length, 0);
     await act(async () => { toggle.props.onClick(); });
     await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, coreDirectory: {
-      ...coreDirectory, goals: [{ ...coreDirectory.goals[0], hostTurns: null }],
+      ...coreDirectory, hostSubagentsByGoal: new Map(), goals: [{ ...coreDirectory.goals[0], hostTurns: null }],
     } })));
     assert.equal(beta.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
     assert.equal(heading.findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 0);
