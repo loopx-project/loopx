@@ -1143,3 +1143,405 @@ def test_grant_reply_on_mention_at_65_pending_ambient_requests_honors_64_grant_c
     )
     assert approved_65["ok"] is True
     assert approved_65["replay_message_ids"] == ["om_capmsg_065"]
+
+
+def test_one_shot_grant_survives_multipart_markdown_reply_and_retires_once_after_full_batch(
+    tmp_path: Path,
+) -> None:
+    """A 3-part markdown reply with approve_once must deliver all parts, stay idempotent on retry, then retire."""
+    from loopx.extensions.lark.event_inbox import load_lark_event_inbox_config
+    from loopx.extensions.lark.inbox_reply import reply_lark_event_inbox
+    from loopx.extensions.lark.joined_chat_speak_policy import (
+        consume_dynamic_joined_inbox_one_shot_grant,
+        joined_chat_route_key,
+    )
+
+    project = _init_git_project(tmp_path)
+    chat_id = "oc_multi_part001"
+    msg_id = "om_mp_msg_001"
+    inbox_root_ref = ".loopx/inbox/joined-mp"
+    cfg_path = _write_collector_fixture(
+        project,
+        joined_chats_policy={
+            "enabled": True,
+            "mode": "observe_all_joined",
+            "owner_open_ids": ["ou_owner_mp0001"],
+            "inbox_root": inbox_root_ref,
+            "allow_proactive_speak_requests": True,
+            "reply_template": {
+                "bot_app_id": "cli_syn_mp001",
+                "bot_open_id": "ou_bot_mp001",
+                "bot_display_name": "SyntheticBot",
+                "sender_profile": "synthetic-bot",
+                "sender_identity": "bot",
+            },
+        },
+    )
+    events = [
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_mp_001",
+            "message_id": msg_id,
+            "create_time": "1734000001000",
+            "chat_id": chat_id,
+            "sender_type": "user",
+            "sender_id": "ou_member_mp001",
+            "content": json.dumps({"text": "please send detailed analysis"}),
+            "mentions": [],
+        }
+    ]
+    fake_cli = tmp_path / "fake_lark_mp.py"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "args = ' '.join(sys.argv[1:])\n"
+        "if 'event' in args and 'consume' in args:\n"
+        f"    for row in {events!r}:\n"
+        "        print(json.dumps(row, ensure_ascii=False), flush=True)\n"
+        "elif 'auth' in args:\n"
+        "    print(json.dumps({'app_id': 'cli_syn_mp001'}))\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+    run_lark_event_collector(
+        project=project,
+        config_path=cfg_path,
+        lark_cli_executable=str(fake_cli),
+    )
+    store_path = joined_chat_policy_store_path(project, inbox_root_ref)
+    dyn_inbox_dir = project / inbox_root_ref / joined_chat_route_key(chat_id)
+    dyn_cfg = dyn_inbox_dir / "inbox.json"
+    req = request_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=msg_id,
+        proposed_intent="long answer",
+        execute=True,
+    )
+    dec = decide_speak_grant(
+        store_path,
+        request_id=req["request"]["request_id"],
+        decision=DECISION_APPROVE_ONCE,
+        actor_id="ou_owner_mp0001",
+        execute=True,
+    )
+    assert dec["ok"] is True
+
+    sent_messages: dict[str, dict[str, Any]] = {}
+    send_count = 0
+    fail_second_mget_once = True
+    auth_ok_stdout = json.dumps(
+        {
+            "ok": True,
+            "appId": "cli_syn_mp001",
+            "identities": {
+                "bot": {"available": True, "verified": True, "appName": "SyntheticBot"}
+            },
+        }
+    )
+
+    def multipart_runner(command: list[str], **_kwargs: object) -> dict[str, object]:
+        nonlocal send_count, fail_second_mget_once
+        if "+messages-reply" in command or "+messages-send" in command:
+            content = json.loads(command[command.index("--content") + 1])
+            body = {
+                "msg_type": "post",
+                "content": json.dumps(content, ensure_ascii=False, separators=(",", ":")),
+                "uuid": command[command.index("--idempotency-key") + 1],
+                "receive_id": chat_id,
+            }
+            if "--dry-run" in command:
+                return {"returncode": 0, "stdout": json.dumps({"ok": True, "api": [{"body": body}]}), "stderr": ""}
+            send_count += 1
+            mid = f"om_sent_mp_{send_count}"
+            sent_messages[mid] = {
+                "message_id": mid,
+                "chat_id": chat_id,
+                "parent_id": msg_id,
+                "root_id": msg_id,
+                "msg_type": "post",
+                "body": {"content": json.dumps(content, ensure_ascii=False, separators=(",", ":"))},
+                "mentions": [],
+            }
+            return {"returncode": 0, "stdout": json.dumps({"ok": True, "data": {"message_id": mid}}), "stderr": ""}
+        if "+messages-mget" in command or "/open-apis/im/v1/messages/" in " ".join(command):
+            joined_cmd = " ".join(command)
+            if "om_sent_mp_2" in joined_cmd and fail_second_mget_once:
+                fail_second_mget_once = False
+                return {"returncode": 1, "stdout": "", "stderr": "transient part-2 readback error"}
+            matched = [item for mid, item in sent_messages.items() if mid in joined_cmd]
+            return {"returncode": 0, "stdout": json.dumps({"ok": True, "data": {"items": matched}}), "stderr": ""}
+        if "+chat-members-list" in command:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "data": {"users": [], "bots": [{"member_id": "ou_bot_mp001", "app_id": "cli_syn_mp001"}]}}),
+                "stderr": "",
+            }
+        return {"returncode": 0, "stdout": auth_ok_stdout, "stderr": ""}
+
+    long_markdown = "测" * 20000
+    preview = reply_lark_event_inbox(
+        project=project,
+        config_path=dyn_cfg,
+        message_id=msg_id,
+        text=long_markdown,
+        content_format="markdown",
+        provider_preflight=True,
+        execute=False,
+        runner=multipart_runner,
+    )
+    assert preview["status"] == "preview_ready"
+    assert preview["delivery_part_count"] == 3
+
+    # First execution: part 1 verifies, part 2 hits transient error (and stall notice sends);
+    # the one-shot grant MUST NOT be consumed yet!
+    first_try = reply_lark_event_inbox(
+        project=project,
+        config_path=dyn_cfg,
+        message_id=msg_id,
+        text=long_markdown,
+        content_format="markdown",
+        execute=True,
+        finalize_reactions=False,
+        runner=multipart_runner,
+    )
+    assert first_try["status"] != "sent_verified"
+    status_mid = inspect_joined_chat_speak_status(store_path)
+    row_mid = next(row for row in status_mid["chats"] if row["route_key"] == joined_chat_route_key(chat_id))
+    assert row_mid["approved_one_shot_count"] == 1
+    sends_before_retry = send_count
+
+    # Retry reconciles part 2 without re-sending parts 1/2, delivers part 3, then retires the grant!
+    retried = reply_lark_event_inbox(
+        project=project,
+        config_path=dyn_cfg,
+        message_id=msg_id,
+        text=long_markdown,
+        content_format="markdown",
+        execute=True,
+        finalize_reactions=False,
+        runner=multipart_runner,
+    )
+    assert retried["status"] == "sent_verified", retried
+    assert retried["reply_verified"] is True
+    assert send_count == sends_before_retry + 1
+
+    status_done = inspect_joined_chat_speak_status(store_path)
+    row_done = next(row for row in status_done["chats"] if row["route_key"] == joined_chat_route_key(chat_id))
+    assert row_done["approved_one_shot_count"] == 0
+
+    # Subsequent fresh reply on the same message must fail closed!
+    second_reply = reply_lark_event_inbox(
+        project=project,
+        config_path=dyn_cfg,
+        message_id=msg_id,
+        text="second unauthorized reply",
+        execute=True,
+        finalize_reactions=False,
+        runner=multipart_runner,
+    )
+    assert second_reply["status"] == "gate_required"
+    assert second_reply["blocker"] == "lark_inbox_reply_speak_grant_required"
+    loaded = load_lark_event_inbox_config(project=project, config_path=dyn_cfg)
+    assert consume_dynamic_joined_inbox_one_shot_grant(loaded, source_message_id=msg_id) is False
+
+
+def test_deferred_verify_lark_inbox_reply_retires_one_shot_grant_and_frees_capacity(
+    tmp_path: Path,
+) -> None:
+    """When initial mget fails and verify_lark_inbox_reply later confirms delivery, the one-shot slot must retire."""
+    from loopx.extensions.lark.inbox_reply import reply_lark_event_inbox, verify_lark_inbox_reply
+    from loopx.extensions.lark.joined_chat_speak_policy import joined_chat_route_key
+
+    project = _init_git_project(tmp_path)
+    chat_id = "oc_defer_cap001"
+    inbox_root_ref = ".loopx/inbox/joined-def"
+    cfg_path = _write_collector_fixture(
+        project,
+        joined_chats_policy={
+            "enabled": True,
+            "mode": "observe_all_joined",
+            "owner_open_ids": ["ou_owner_def0001"],
+            "inbox_root": inbox_root_ref,
+            "allow_proactive_speak_requests": True,
+            "reply_template": {
+                "bot_app_id": "cli_syn_def001",
+                "bot_open_id": "ou_bot_def0001",
+                "bot_display_name": "SyntheticBot",
+                "sender_profile": "synthetic-bot",
+                "sender_identity": "bot",
+            },
+        },
+    )
+    events = [
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": f"evt_def_{idx:03d}",
+            "message_id": f"om_defmsg_{idx:03d}",
+            "create_time": str(1734000000000 + idx * 1000),
+            "chat_id": chat_id,
+            "sender_type": "user",
+            "sender_id": "ou_member_def001",
+            "content": json.dumps({"text": f"message {idx}"}),
+            "mentions": [],
+        }
+        for idx in range(1, 66)
+    ]
+    fake_cli = tmp_path / "fake_lark_def.py"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "args = ' '.join(sys.argv[1:])\n"
+        "if 'event' in args and 'consume' in args:\n"
+        f"    for row in {events!r}:\n"
+        "        print(json.dumps(row, ensure_ascii=False), flush=True)\n"
+        "elif 'auth' in args:\n"
+        "    print(json.dumps({'app_id': 'cli_syn_def001'}))\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+    run_lark_event_collector(
+        project=project,
+        config_path=cfg_path,
+        lark_cli_executable=str(fake_cli),
+    )
+    store_path = joined_chat_policy_store_path(project, inbox_root_ref)
+    dyn_inbox_dir = project / inbox_root_ref / joined_chat_route_key(chat_id)
+    dyn_cfg = dyn_inbox_dir / "inbox.json"
+
+    req_65_id = ""
+    for idx in range(1, 66):
+        mid = f"om_defmsg_{idx:03d}"
+        ev = request_speak_grant(
+            store_path,
+            chat_id=chat_id,
+            trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+            message_id=mid,
+            proposed_intent=f"reason {idx}",
+            execute=True,
+        )
+        rid = ev["request"]["request_id"]
+        if idx <= 64:
+            dec = decide_speak_grant(
+                store_path,
+                request_id=rid,
+                decision=DECISION_APPROVE_ONCE,
+                actor_id="ou_owner_def0001",
+                execute=True,
+            )
+            assert dec["ok"] is True
+        else:
+            req_65_id = rid
+
+    # 65th approval blocked at cap=64.
+    with pytest.raises(ValueError, match="capacity"):
+        decide_speak_grant(
+            store_path,
+            request_id=req_65_id,
+            decision=DECISION_APPROVE_ONCE,
+            actor_id="ou_owner_def0001",
+            execute=True,
+        )
+
+    recorded_attempts: list[dict[str, Any]] = []
+    mget_fail = True
+    auth_ok_stdout = json.dumps(
+        {
+            "ok": True,
+            "appId": "cli_syn_def001",
+            "identities": {
+                "bot": {"available": True, "verified": True, "appName": "SyntheticBot"}
+            },
+        }
+    )
+
+    def deferred_runner(command: list[str], **_kwargs: object) -> dict[str, object]:
+        if "--dry-run" in command:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "api": [{"body": {"content": json.dumps({"text": "Deferred reply"})}}]}),
+                "stderr": "",
+            }
+        if "+messages-reply" in command or "+messages-send" in command:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "data": {"message_id": "om_sent_def_001"}}),
+                "stderr": "",
+            }
+        if "+messages-mget" in command or "/open-apis/im/v1/messages/om_sent_def_001" in " ".join(command):
+            if mget_fail:
+                return {"returncode": 1, "stdout": "", "stderr": "transient readback unavailable"}
+            return {
+                "returncode": 0,
+                "stdout": json.dumps(
+                    {
+                        "ok": True,
+                        "data": {
+                            "items": [
+                                {
+                                    "message_id": "om_sent_def_001",
+                                    "parent_id": "om_defmsg_001",
+                                    "root_id": "om_defmsg_001",
+                                    "chat_id": chat_id,
+                                    "body": {"content": json.dumps({"text": "Deferred reply"})},
+                                    "mentions": [],
+                                }
+                            ]
+                        },
+                    }
+                ),
+                "stderr": "",
+            }
+        if "+chat-members-list" in command:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "data": {"users": [], "bots": [{"member_id": "ou_bot_def0001", "app_id": "cli_syn_def001"}]}}),
+                "stderr": "",
+            }
+        return {"returncode": 0, "stdout": auth_ok_stdout, "stderr": ""}
+
+    initial = reply_lark_event_inbox(
+        project=project,
+        config_path=dyn_cfg,
+        message_id="om_defmsg_001",
+        text="Deferred reply",
+        execute=True,
+        finalize_reactions=False,
+        delivery_attempt_recorder=lambda payload: recorded_attempts.append(dict(payload)),
+        runner=deferred_runner,
+    )
+    assert initial["status"] == "sent_unverified", initial
+    assert recorded_attempts
+    # Still at capacity 64 while unverified.
+    status_unverified = inspect_joined_chat_speak_status(store_path)
+    row_unv = next(row for row in status_unverified["chats"] if row["route_key"] == joined_chat_route_key(chat_id))
+    assert row_unv["approved_one_shot_count"] == 64
+
+    # Deferred verification succeeds and retires the slot (64 -> 63)!
+    mget_fail = False
+    verified = verify_lark_inbox_reply(
+        project=project,
+        config_path=dyn_cfg,
+        message_id="om_defmsg_001",
+        text="Deferred reply",
+        attempt=recorded_attempts[-1],
+        finalize_reactions=False,
+        runner=deferred_runner,
+    )
+    assert verified["ok"] is True
+    assert verified["reply_verified"] is True
+    status_after = inspect_joined_chat_speak_status(store_path)
+    row_after = next(row for row in status_after["chats"] if row["route_key"] == joined_chat_route_key(chat_id))
+    assert row_after["approved_one_shot_count"] == 63
+
+    # 65th approve_once now succeeds cleanly!
+    approved_65 = decide_speak_grant(
+        store_path,
+        request_id=req_65_id,
+        decision=DECISION_APPROVE_ONCE,
+        actor_id="ou_owner_def0001",
+        execute=True,
+    )
+    assert approved_65["ok"] is True
+    assert approved_65["replay_message_ids"] == ["om_defmsg_065"]

@@ -1217,7 +1217,7 @@ def _deliver_lark_inbox_outbound(
         except (OSError, ValueError) as exc:
             receipt_persisted = False
             receipt_persist_error = str(exc) or exc.__class__.__name__
-    if verified and receipt_persisted is not False and source_message_id:
+    if verified and record_event_receipt and receipt_persisted is not False and source_message_id:
         consume_dynamic_joined_inbox_one_shot_grant(
             config,
             source_message_id=source_message_id,
@@ -1597,7 +1597,8 @@ def _verified_reply_result(*, project: str | Path, config_path: str | Path,
                            source_event: Mapping[str, Any] | None = None,
                            provider_receipt: str | None = None,
                            reply_message_id: str | None = None,
-                           record_event_receipt: bool = False) -> dict[str, Any]:
+                           record_event_receipt: bool = False,
+                           consume_one_shot_grant: bool | None = None) -> dict[str, Any]:
     """Completion still waits for the existing reaction-cleanup owner."""
     receipt_persisted: bool | None = None
     if (
@@ -1619,6 +1620,17 @@ def _verified_reply_result(*, project: str | Path, config_path: str | Path,
             receipt_persisted = True
         except (OSError, ValueError):
             receipt_persisted = False
+    should_consume = record_event_receipt if consume_one_shot_grant is None else consume_one_shot_grant
+    if should_consume and receipt_persisted is not False and message_id:
+        resolved_config = (
+            config
+            if config is not None
+            else load_lark_event_inbox_config(project=project, config_path=config_path)
+        )
+        consume_dynamic_joined_inbox_one_shot_grant(
+            resolved_config,
+            source_message_id=message_id,
+        )
     cleanup = complete_lark_event_inbox_reactions(
         project=project,
         config_path=config_path,
