@@ -3021,6 +3021,7 @@ export class StewardSupervisionService {
       (task.threadId && this.opts.dispatch.isThreadFenced(task.threadId))) throw new HttpError(409, 'task_supervision_fenced');
     if (this.getTaskSup(taskId)?.review_status === 'dismissed_by_owner') throw new HttpError(409, 'task_review_dismissed');
     if (this.isTaskReviewInactive(taskId)) throw new HttpError(409, 'task_review_inactive');
+    this.opts.dispatch.assertMainRouteBinding(task.returnRoute);
   }
 
   /** Check the displayed report before any owner action, including rework budget changes. */
