@@ -461,8 +461,9 @@ export class AgyAdapter extends AcpAdapter {
     return getAgySession(agyStoreDirs(this.env, process.cwd()), agentSessionId);
   }
 
-  observeSubagents(agentSessionId: string, cwd: string) {
-    return observeAgySubagents(agyStoreDirs(this.env, cwd), agentSessionId);
+  async observeSubagents(agentSessionId: string, cwd: string) {
+    const rows = await observeAgySubagents(agyStoreDirs(this.env, cwd), agentSessionId);
+    return { rows, complete: true };
   }
 
   override async loadHistory(agentSessionId: string, cwd: string): Promise<HistoryTurn[]> {
