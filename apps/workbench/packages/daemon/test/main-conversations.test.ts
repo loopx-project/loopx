@@ -478,6 +478,18 @@ test('inline turns and approval gates are strictly scoped to the requesting pare
 
     const gateA = tasksA[0].gate.gateId;
     const gateB = tasksB[0].gate.gateId;
+    // The same parent and Goal name can now refer to a different Goal instance.
+    h.loopx.bindings.update(a.id, { goalInstanceId: 'instance-replacement' });
+    for (const view of [routeA, 'inline-turns']) {
+      assert.equal((await h.call(view)).turns.some((t: any) => t.gate?.gateId === gateA), false);
+    }
+    assert.ok((await h.call(routeB)).turns.some((t: any) => t.gate?.gateId === gateB));
+    for (const decision of ['defer', 'approve']) {
+      await h.call('gates/' + encodeURIComponent(gateA) + '/resolve', { decision, parentThreadId: a.id }, 409);
+    }
+    assert.equal(h.ledger.dispatch.getTask(planA.tasks[0].id)?.status, 'awaiting_approval');
+    assert.ok(!h.ledger.dispatch.getTask(planA.tasks[0].id)?.approvalDeferred);
+    h.loopx.bindings.update(a.id, { goalInstanceId: null });
     await h.call('gates/' + encodeURIComponent(gateB) + '/resolve', { decision: 'approve' }, 409);
     await h.call('gates/' + encodeURIComponent(gateB) + '/resolve', { decision: 'approve', parentThreadId: a.id }, 409);
     assert.equal(h.ledger.dispatch.getTask(planB.tasks[0].id)?.status, 'awaiting_approval');
