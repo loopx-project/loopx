@@ -6,10 +6,14 @@ import { hasLinkedReceiver } from './loopx/launch';
 import type { OriginalConversation } from './loopx/original-conversations';
 
 // The open Goal reader can change sessions without changing its route.
-export const VisibleOriginal = createContext<MutableRefObject<OriginalConversation | null> | null>(null);
+export const VisibleOriginal = createContext<{
+  visible: MutableRefObject<OriginalConversation | null>;
+  restore?: UpdateLocation;
+  pending: MutableRefObject<boolean>;
+} | null>(null);
 
 export function originalLocation(row: OriginalConversation): UpdateLocation {
-  return { goalId: row.goalId, key: JSON.stringify([row.instance, row.agentId, row.sessionId]) };
+  return { goalId: row.goalId, agentId: row.agentId, key: JSON.stringify([row.instance, row.agentId, row.sessionId]) };
 }
 
 /** Compare a hint with the newly observed binding. Never reconstruct a thread,

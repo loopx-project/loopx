@@ -78,6 +78,7 @@ export function useAppHistory(back: MutableRefObject<() => boolean>, appHref: Mu
 export interface UpdateLocation {
   threadId?: string;
   goalId?: string;
+  agentId?: string;
   key: string;
   source?: boolean;
 }
@@ -103,9 +104,9 @@ export function takeUpdateLocation(): UpdateLocation | undefined {
     if (typeof saved.threadId === 'string' && saved.threadId && !location.hash) {
       return { threadId: saved.threadId, key: saved.key, source: saved.source === true };
     }
-    if (typeof saved.goalId === 'string' && saved.goalId &&
+    if (typeof saved.goalId === 'string' && saved.goalId && typeof saved.agentId === 'string' && saved.agentId &&
         location.hash === goalReaderHash(saved.goalId, 'conversations')) {
-      return { goalId: saved.goalId, key: saved.key };
+      return { goalId: saved.goalId, agentId: saved.agentId, key: saved.key };
     }
   } catch { /* A broken history entry cannot prevent startup. */ }
 }

@@ -1613,16 +1613,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   useEffect(() => { setLocalRecord(id => id === selectedId ? id : null); }, [selectedId, api]);
   useEffect(() => {
     if (!startupPending.current) return;
+    if (update?.goalId) return;
     if (update && token === loadToken()) {
       if (authKindRead.loading || !observedAt) return;
-      if (update.goalId) {
-        if (!ownerView || goalRequest?.section !== 'conversations' || goalRequest.goalId !== update.goalId) return;
-        const original = originals?.get(update.goalId)?.find(row => originalLocation(row).key === update.key);
-        if (!original) return;
-        startupPending.current = false;
-        setGoalRequest({ ...goalRequest, original });
-        return;
-      }
       const row = topLevelThreads.find(thread => thread.id === update.threadId);
       if (row && threadLocation(row, hostId, authKind, update.source)?.key === update.key) {
         startupPending.current = false;
@@ -1639,9 +1632,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         .reduce<Thread | null>((latest, thread) => !latest || thread.updatedAt > latest.updatedAt ? thread : latest, null);
       if (recent) { setDraftMain(false); setSelectedIdState(recent.id); setDrawer(false); }
     }
-  }, [startupSettings, observedAt, topLevelThreads, token, update, authKindRead.loading, authKind, hostId, ownerView, goalRequest, originals]);
+  }, [startupSettings, observedAt, topLevelThreads, token, update, authKindRead.loading, authKind, hostId]);
 
   const visibleOriginal = useRef<NonNullable<GoalRequest['original']> | null>(null);
+  // A Goal member can already have a local thread. Only the Goal reader has
+  // the complete directory, including rows intentionally omitted by the sidebar.
+  const restoreOriginal = startupPending.current && ownerView && view === 'goals' && readerGoalId
+    && update?.goalId === readerGoalId && goalRequest?.section === 'conversations' && !goalRequest.original
+    && location.hash === goalReaderHash(readerGoalId, 'conversations') && token === loadToken() ? update : undefined;
   const refreshVersion = () => {
     const row = visibleOriginal.current;
     const target = view === 'thread' && selected && !onPage && !localRecord
@@ -4973,7 +4971,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           </div>
         ) : readerGoalId ? (
           <div key={readerGoalId} className="scroller">
-            <VisibleOriginal.Provider value={visibleOriginal}>
+            <VisibleOriginal.Provider value={{ visible: visibleOriginal, restore: restoreOriginal, pending: startupPending }}>
             <article className="managed-goal-page">
               {!readerGoal && !openingOriginal && (dispatchEventsByGoal.has(readerGoalId) || hostSubagentsByGoal.has(readerGoalId)) && <GoalDispatchOverview goalId={readerGoalId}
                 threads={threadsByGoal.get(readerGoalId)} agents={agents} threadEvents={dispatchEventsByGoal.get(readerGoalId)}
@@ -4982,6 +4980,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               {openingOriginal ? <OriginalConversations original={openingOriginal} agents={[openingOriginal.agentId]}
                 token={token} goalId={readerGoalId} goalStopped />
                 : loopxRead.failure ? null
+                : update?.goalId && startupPending.current && authKindRead.loading ? <p role="status">{t('common.loading')}</p>
                 : !readerGoal ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
                 : <GoalDetails machineAvailable={hostUp && (!hostId || hostsLoaded)} token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
                     delegations={delegationsByGoal?.get(readerGoalId)} threadEvents={dispatchEventsByGoal.get(readerGoalId)}
