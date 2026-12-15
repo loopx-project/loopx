@@ -5,9 +5,9 @@ import queue
 
 import pytest
 
-from loopx import chat_agent
+from loopx.chat import agent as chat_agent
 from loopx.chat import acp as chat_acp
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.cli import build_parser
 from loopx.cli_commands.support_control_chat import chat_server_options
 
@@ -64,7 +64,7 @@ def test_queued_input_survives_long_wait_and_keeps_exact_identity(tmp_path, monk
         upstream_thread_id="original", upstream_mode="chat")["session_id"]
     turn, created = store.create_queued_turn(sid, client_turn_id="original", message="do not drop accepted input")
     assert created and turn["expires_at"] is None
-    from loopx import chat_store
+    from loopx.chat import store as chat_store
     class Future(datetime):
         @classmethod
         def now(cls, tz=None):

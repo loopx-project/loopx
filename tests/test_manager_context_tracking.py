@@ -1151,7 +1151,7 @@ def test_query_bounds_registry_loads_and_lifecycle_rpcs_across_many_entries(tmp_
 
 
 def _revise_handoff(root, registry):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane.collaboration.request_control_source import execute_request_control
 
     store = ChatSessionStore(root)

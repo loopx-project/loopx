@@ -9,9 +9,9 @@ import threading
 
 import pytest
 
-from loopx.chat_agent import CodexChatAgentError
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.agent import CodexChatAgentError
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 
 
 class Adapter:
@@ -50,7 +50,7 @@ def legacy(runtime):
 def test_chat_lists_and_resumes_sessions_by_scoped_update_time(tmp_path, monkeypatch, older_stamp):
     from urllib.parse import urlencode
 
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     runtime = controller(tmp_path, monkeypatch)
     store = runtime.store
@@ -58,7 +58,7 @@ def test_chat_lists_and_resumes_sessions_by_scoped_update_time(tmp_path, monkeyp
 
     def add(session_id, stamp, **scope_override):
         with monkeypatch.context() as clock:
-            clock.setattr("loopx.chat_store.utc_now", lambda: stamp)
+            clock.setattr("loopx.chat.store.utc_now", lambda: stamp)
             return store.create_session(
                 **{**scope, **scope_override}, session_id=session_id,
                 upstream_thread_id="fixture-thread", adapter_kind="codex_app_server",
@@ -70,7 +70,7 @@ def test_chat_lists_and_resumes_sessions_by_scoped_update_time(tmp_path, monkeyp
     later = add("session-later", "2026-02-03T10:00:00.000001Z")
     closed = add("session-closed", "2026-02-03T13:00:00Z")
     with monkeypatch.context() as clock:
-        clock.setattr("loopx.chat_store.utc_now", lambda: "2026-02-03T13:00:00Z")
+        clock.setattr("loopx.chat.store.utc_now", lambda: "2026-02-03T13:00:00Z")
         store.update_session(closed["session_id"], status="closed")
     add("other-goal", "2026-02-03T23:00:00Z", goal_id="other")
     add("other-agent", "2026-02-03T23:00:00Z", agent_id="other")
@@ -322,7 +322,7 @@ def test_legacy_explicit_profile_is_bound_after_resume_to_the_selected_home(tmp_
 
 @pytest.mark.parametrize("available", [True, False])
 def test_http_resume_keeps_the_exact_original_session_and_actionable_failure(tmp_path, monkeypatch, available):
-    import loopx.chat_server as chat_server
+    import loopx.chat.server as chat_server
     runtime = controller(tmp_path, monkeypatch)
     original = native_home(tmp_path / ".codex-original")
     monkeypatch.setenv("LOOPX_CODEX_HOMES", str(original) if available else "")

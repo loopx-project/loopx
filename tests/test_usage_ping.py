@@ -619,7 +619,7 @@ def test_real_chat_settings_share_cli_choice_and_reject_cross_origin(isolated, u
         usage_ping.state_path().write_text(json.dumps(prior))
         before = usage_ping.state_path().read_bytes()
     import http.client
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     server = ChatHTTPServer(('127.0.0.1', 0), ChatRequestHandler)
     server.verbose = False
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -673,7 +673,7 @@ def test_real_chat_settings_share_cli_choice_and_reject_cross_origin(isolated, u
 
 def test_context_setting_real_cli_and_http_share_state_without_enabling(isolated, capsys):
     import http.client
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     assert main(['usage-ping', 'context', '--context', 'maintainer', '--format', 'json']) == 0
     initial = json.loads(capsys.readouterr().out)
     assert initial['stored_context'] == 'maintainer' and not initial['sending']

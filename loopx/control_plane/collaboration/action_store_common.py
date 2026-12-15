@@ -266,8 +266,8 @@ def parse_utc_timestamp(value: object, *, error: str) -> datetime:
 
 
 def current_utc_now() -> str:
-    """Read `_utc_now` through `loopx.chat_action_store` so monkeypatches apply."""
-    from ... import chat_action_store as facade
+    """Read `_utc_now` through `loopx.control_plane.collaboration.action_store` so monkeypatches apply."""
+    from . import action_store as facade
 
     return facade._utc_now()
 
@@ -279,8 +279,8 @@ def store_lock(
     operation: str,
     agent_id: str | None = "loopx-chat",
 ) -> Iterator[Path]:
-    """Acquire `exclusive_file_lock` through `loopx.chat_action_store`."""
-    from ... import chat_action_store as facade
+    """Acquire `exclusive_file_lock` through `loopx.control_plane.collaboration.action_store`."""
+    from . import action_store as facade
 
     if agent_id is None:
         with facade.exclusive_file_lock(path, operation=operation) as locked:

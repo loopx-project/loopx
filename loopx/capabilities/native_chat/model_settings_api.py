@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from ...chat_agent import CodexChatAgentError
+from ...hosts.errors import CodexChatAgentError
 from .model_settings import normalize_agent_model_id
 
 
 class ChatModelSettingsRequestMixin:
     def _agent_model_options(self) -> None:
-        from ...chat_server import _compact_text, _goal_public_context
+        from ...chat.server import _compact_text, _goal_public_context
         try:
             body = self._read_json()
             if "agent_id" not in body or set(body) - {"agent_id", "goal_id", "project_ref", "agent_model_id"}:

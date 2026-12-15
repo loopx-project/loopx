@@ -12,11 +12,11 @@ import sys
 import pytest
 
 from test_lark_private_conversations import connect
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService, ProtectedActionGate
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService, ProtectedActionGate
 from loopx.chat.manager_context import collect_manager_turn_context, manager_turn_context
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.extensions.lark.conversation_identity import identity_ref
 
@@ -226,7 +226,7 @@ def test_existing_scanner_automatically_continues_legacy_failure_and_returns_ori
     steward, monkeypatch, fault, message_type,
 ):
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
-    from loopx.chat_manager import MANAGER_CONTEXT_VERSION
+    from loopx.chat.manager import MANAGER_CONTEXT_VERSION
 
     store, runtime, provider, transport, binding, capture, _ = steward
     fake = Path(runtime.codex_bin)
@@ -361,7 +361,7 @@ def test_existing_scanner_automatically_continues_legacy_failure_and_returns_ori
 @pytest.mark.parametrize("fault", [None, "native-effect", "policy", "failure-again"])
 def test_current_context_host_failure_gets_one_proven_continuation(steward, monkeypatch, fault):
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
-    from loopx.chat_manager import MANAGER_CONTEXT_VERSION
+    from loopx.chat.manager import MANAGER_CONTEXT_VERSION
 
     store, runtime, provider, transport, binding, capture, _ = steward
     fake = Path(runtime.codex_bin)
@@ -858,8 +858,8 @@ def test_confirmed_commission_runs_native_goal_returns_result_and_extends_same_s
     requests = [json.loads(line) for line in capture.read_text().splitlines()]
     assert len([r for r in requests if r.get("method") == "thread/start"]) == 4
     assert any(r.get("method") == "thread/goal/set" for r in requests)
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
     runtime.close()
     restarted = ChatRuntimeController(store=ChatSessionStore(store.root.parent), registry_path=runtime.registry_path,
         project_contexts=runtime.project_contexts, codex_bin=runtime.codex_bin,

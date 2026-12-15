@@ -2652,7 +2652,7 @@ def _manager_mention(*, message_id):
 def test_manager_waits_for_actual_turn_in_its_own_audience_session(
     tmp_path: Path,
 ) -> None:
-    from loopx.chat_manager import manager_channel
+    from loopx.chat.manager import manager_channel
     from loopx.extensions.lark.goal_topic_runtime import answer_lark_goal_topic
 
     kwargs, state, bindings = _manager_fixture(tmp_path)
@@ -2698,7 +2698,7 @@ def test_manager_waits_for_actual_turn_in_its_own_audience_session(
     )
     assert response == "Current work summarized"
     assert calls[0]["session_id"] == "manager-session"
-    from loopx.chat_manager import MANAGER_AGENT_OBJECTIVE
+    from loopx.chat.manager import MANAGER_AGENT_OBJECTIVE
     assert calls[0]["objective"] == MANAGER_AGENT_OBJECTIVE
     context_prefix = "- [context-only] "
     context_line = next(

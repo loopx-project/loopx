@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..chat import redact_local_paths
-from ..chat_action_store import ChatActionStore
+from ..control_plane.collaboration.action_store import ChatActionStore
 from ..control_plane.goals.configure_goal_service import (
     _locked_goal_projection,
     _resolve_authoritative_source_registry,
@@ -21,7 +21,7 @@ from ..registry import find_registry_goal
 
 
 def _basis(source: Path, digest: str, goal: dict[str, Any], title: str) -> dict[str, str]:
-    from ..chat_actions import _digest
+    from .actions import _digest
 
     return {
         "goal_id": goal["id"],
@@ -49,7 +49,7 @@ class ChatGoalTitleActionMixin:
     def _apply_goal_title(
         self, proposal_id: str, proposal: dict[str, Any], parameters: dict[str, Any],
     ) -> dict[str, Any]:
-        from ..chat_actions import _digest, _receipt_id
+        from .actions import _digest, _receipt_id
 
         goal_id, title = parameters["goal_id"], parameters["title"]
 

@@ -260,7 +260,7 @@ def test_retry_never_rebinds_original_request_or_bypasses_missing_evidence(monke
 
 @pytest.mark.parametrize("damage", ["truncated", "missing", "phase", "activity", "sequence", "trailing", "torn_tail"])
 def test_retention_cannot_repair_a_malformed_selection(tmp_path, damage):
-    from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
+    from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
 
     failure = {"ok": False, "resume_turn_key": "original"}
     turn = {"schema_version": CHAT_TURN_SCHEMA_VERSION, "session_id": "s", "turn_id": "t", "status": "completed",
@@ -367,7 +367,7 @@ def test_only_matching_failed_preparations_can_yield_to_later_settled_work(tmp_p
 
 
 def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_path, monkeypatch):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "goal",
              "agent_id": "worker", "session_id": "original", "goal_instance_id": "first"}

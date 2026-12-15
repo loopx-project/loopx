@@ -194,7 +194,7 @@ def test_agy_native_input_accepts_ls_url_and_rejects_malformed_replies(
 
 def test_agy_native_input_returns_no_anchor_when_rpc_fails(monkeypatch) -> None:
     from loopx.hosts.agy import host_runtime as mod
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:4321")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok")

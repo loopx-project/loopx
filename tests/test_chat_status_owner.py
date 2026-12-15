@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
 
 def test_status_owner_imports_canonically_and_has_no_legacy_module():
@@ -20,7 +20,7 @@ def test_status_owner_imports_canonically_and_has_no_legacy_module():
 import importlib.util
 from loopx.chat.status_api import ChatStatusRequestMixin, goal_read_runtime_root
 from loopx.chat.todo_source import goal_read_runtime_root as todo_runtime_root
-from loopx.chat_server import ChatRequestHandler
+from loopx.chat.server import ChatRequestHandler
 
 assert issubclass(ChatRequestHandler, ChatStatusRequestMixin)
 assert ChatStatusRequestMixin.__module__ == 'loopx.chat.status_api'

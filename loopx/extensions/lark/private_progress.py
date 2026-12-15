@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any
 
-from ...chat_store import TERMINAL_TURN_STATES, _atomic_write_json
+from ...chat.store import TERMINAL_TURN_STATES, _atomic_write_json
 from ...file_lock import exclusive_file_lock
 from .inbox_reply import update_lark_inbox_reply, verify_lark_inbox_reply
 from .outbound import present_lark_conversation_text as _presentation_text

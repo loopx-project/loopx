@@ -900,7 +900,7 @@ assert (chat.host, chat.port) == ("127.0.0.1", 8767)
 assert (dashboard.host, dashboard.port) == (chat.host, chat.port)
 assert release.canary_command == "release-qualification"
 assert release.manifest_json.name == "receipt.json"
-assert "loopx.chat_server" not in sys.modules
+assert "loopx.chat.server" not in sys.modules
 assert "loopx.control_plane.testing.release_commit_qualification" not in sys.modules
 """
     )
@@ -970,7 +970,7 @@ def test_selected_routes_defer_heavy_subsystems(tmp_path: Path) -> None:
         ],
         forbidden_modules=(
             "loopx.cli",
-            "loopx.chat_server",
+            "loopx.chat.server",
             "loopx.dashboard_launcher",
             "loopx.cli_commands.benchmark_dispatch",
             "loopx.capabilities.issue_fix.workflow_plan",
@@ -1078,9 +1078,9 @@ def test_heartbeat_chain_routes_leave_unselected_capabilities_unloaded(
         cases,
         forbidden_modules=(
             "loopx.cli",
-            "loopx.chat_manager",
-            "loopx.chat_agent",
-            "loopx.chat_store",
+            "loopx.chat.manager",
+            "loopx.chat.agent",
+            "loopx.chat.store",
             "loopx.capabilities.issue_fix.pr_wait_reconcile",
             "loopx.capabilities.explore.result_log",
             "loopx.capabilities.progress_review.receipt",

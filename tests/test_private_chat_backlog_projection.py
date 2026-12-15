@@ -6,7 +6,7 @@ import json
 import pytest
 
 from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
-from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore, _atomic_write_json
+from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore, _atomic_write_json
 from loopx.control_plane import effect_runtime
 from loopx.extensions.lark.private_conversations import LarkPrivateConversations
 

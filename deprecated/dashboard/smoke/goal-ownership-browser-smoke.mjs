@@ -16,7 +16,7 @@ await mkdir(out,{recursive:true});
 const root=await mkdtemp(resolve(tmpdir(),'loopx-ownership-browser-'));
 const child=spawn(resolveTestPython(),['-u','-c',String.raw`import json, sys, tempfile, signal
 from pathlib import Path
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority

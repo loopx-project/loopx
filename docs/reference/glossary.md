@@ -207,7 +207,7 @@ Typed SSH readiness failure reason required on degraded or disconnected L0 SSH h
 Explicit, non-implicitly-switchable execution ownership mode of a LoopX agent session binding.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`CHAT_SESSION_MODES`](../../loopx/chat_store.py).
+- python: [`CHAT_SESSION_MODES`](../../loopx/chat/store.py).
 - typescript: [`SESSION_MODES`](../../loopx/control_plane/collaboration/session_quota_fabric_contract.ts).
 - Values / 值: `managed_runtime`, `attached_host`.
 
