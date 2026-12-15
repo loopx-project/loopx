@@ -48,8 +48,8 @@ from .semantic_replan_guard_merge import (
 from .settlement import (
     QuotaSettlementReadback,
     attach_settlement_progress,
+    attach_settlement_receipt,
     read_heartbeat_settlement,
-    settlement_result_payload,
 )
 from .settlement_workspace_causality import (
     build_delivery_workspace_causality,
@@ -609,12 +609,9 @@ def attach_spend_settlement_result(
         goal_ref=goal_ref,
     )
     settlement_result = readback.identity if readback.identity.value is None else readback.settlement
-    payload["settlement_result"] = settlement_result_payload(settlement_result)
-    if settlement_result.failure is not None:
-        payload["ok"] = False
-        payload["receipt_repair_required"] = True
-        payload["reason"] = settlement_result.failure.reason
-    elif payload.get("receipt_repair_required"):
-        payload["receipt_repair_required"] = False
-        payload["receipt_repaired"] = True
+    attach_settlement_receipt(
+        payload, settlement_result,
+        repair_requested=bool(payload.get("receipt_repair_required")),
+        failure_field="reason",
+    )
     return readback
