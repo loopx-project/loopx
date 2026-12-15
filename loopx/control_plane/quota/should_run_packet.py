@@ -1527,6 +1527,9 @@ def _build_quota_should_run_payload(
             else None
         ),
         receipt_bound=prepared.receipt_bound_todo_id is not None,
+        unbound_turn_instance_id=turn_instance_id if not (
+            prepared.receipt_bound_todo_id or prepared.requested_action_todo_id
+        ) else None,
     )
     _attach_automation_cadence_readback(
         payload,
