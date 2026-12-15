@@ -45,7 +45,7 @@ def prepare_session_file_context(
         goal_id=identity["goal_id"], agent_id=identity["agent_id"], surface=surface,
         capture_id=capture_id, captured_file_session=native_session, continuity_generation=continuity_generation,
         progressive_enabled=progressive_enabled and surface != "managed_model_input",
-        include_initial_read_plan=False, max_page_output_bytes=max_page_output_bytes)
+        include_initial_read_plan=surface == "managed_model_input", max_page_output_bytes=max_page_output_bytes)
     return prepared, offer
 
 
@@ -125,6 +125,27 @@ def managed_session_inbox_delivery(
         return None
 
 
+def _managed_opening(prepared: NativeContextPreparation, instructions: str,
+                     packet: Mapping[str, Any], full: str) -> str:
+    """Use Quota's opening plan against this invocation's committed recovery."""
+    plan = prepared.initial_read_plan or {}
+    selector = plan.get("supporting_pointer_list")
+    recovery = prepared.delivery.get("recovery") or {}
+    if (not selector or not prepared.published_natively or not recovery.get("command")
+            or plan.get("capture") != {k: recovery.get(k) for k in ("path", "sha256")}):
+        return full
+    task = packet["task_context"]
+    details = task["context_details"]
+    index = dict(details["unread_context_index"])
+    index.pop("pointers")
+    index["pointers_command"] = recovery["command"] + " --select " + selector
+    opening = {**packet, "task_context": {**task, "context_details": {
+        **details, "unread_context_index": index}}}
+    shown = instructions + "Turn request:\n" + json.dumps(
+        opening, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return shown if len(shown.encode()) < len(full.encode()) else full
+
+
 def managed_session_model_delivery(
     *, root: Path, host: str, native_session: str, session_id: str, identity: Mapping[str, Any],
     policy: Mapping[str, Any], capture_id: str, epoch: str,
@@ -157,7 +178,7 @@ def managed_session_model_delivery(
                 prune_root=prune_root)
             delta = prepared.delivery
             if delta.get("mode") != "delta" or delta.get("continuity_basis") != "captured_file":
-                return full
+                return full if remote_sandbox else _managed_opening(prepared, instructions, packet, full)
             wire = _file_delta_wire(delta, remote_sandbox=remote_sandbox)
             if remote_sandbox:
                 warm_header = (

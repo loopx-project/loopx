@@ -648,18 +648,27 @@ def test_tail_reloads_when_final_delivery_overtakes_the_transcript(flow, monkeyp
 
     monkeypatch.setattr(inbox, "read_inbox_transaction", deliver_before_receipt)
 
+    projections = []
+
+    def project_page(rows, source):
+        projections.append((rows[-1]["message_id"], source[-1]["message_id"]))
+        return rows
+
     def tail(limit=30, cursor=None):
         query = {"message_limit": [str(limit)], "message_order": ["tail"]}
         if cursor:
             query["message_cursor"] = [cursor]
         return read_chat_history_selection(
-            root, store, sid, registry=registry, project_provider=lambda rows: rows,
+            root, store, sid, registry=registry, project_page=project_page, project_provider=lambda rows: rows,
             selection=parse_chat_history_selection(query),
         )
 
     if prior_reply:
         # Only the partial return is still on screen when the final one lands.
         final, = tail(1)["messages"]
+        assert len(projections) == 2
+        assert projections[0][0] != final["message_id"]
+        assert projections[1] == (final["message_id"], final["message_id"])
         assert "Verified." in final["text"] and reads == 2
         assert "Private verification" not in json.dumps(final)
         assert tail(1)["messages"] == [final] and reads == 3
@@ -686,6 +695,7 @@ def test_tail_reloads_when_final_delivery_overtakes_the_transcript(flow, monkeyp
     previous = tail(1, latest["message_page"]["prev_cursor"])
     assert previous["message_page"]["snapshot_sha256"] == latest["message_page"]["snapshot_sha256"]
     assert previous["messages"] == messages[-2:-1]
+    assert projections[-1] == (messages[-2]["message_id"], messages[-1]["message_id"])
     assert reads == before_previous + 1
     assert drain(root, registry, store, local_only) == 0
 

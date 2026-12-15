@@ -454,7 +454,7 @@ def test_public_quota_cli_delivers_required_view_and_original_evidence(acceptanc
             {"id": "first", "description": "Retain the original content."},
             {"id": "duration", "description": "Continue useful work for at least 120 seconds while feasible; respect Stop and genuine blockers."},
             {"id": "last", "description": "Stop before publication."}],
-        "source": {"ref": "message:original", "summary": ("Original supporting material. " * 16).strip()}}
+        "source": {"ref": "message:original", "summary": "原始支持材料。" * 70}}
     sources = []
     # Enough valid history to outweigh the complete digest-bound read command;
     # the small-material counterexample above deliberately keeps full delivery.
@@ -474,7 +474,23 @@ def test_public_quota_cli_delivers_required_view_and_original_evidence(acceptanc
         "--expected-provider-revision", cli("inspect")[1]["provider_revision"],
         "--operation-id", "unrelated-outcome", "--execute")
     assert code == 0, refined
+    # More than six outcomes exercise scoping. These current constraints
+    # share the original work reference and have no individual Todo binding.
+    constraints = [f"Stop before publishing item {i} without consent." for i in range(6)]
+    for index, text in enumerate(constraints):
+        key = f"current-{index}"
+        document.write_text(json.dumps({**unrelated, "outcome_id": key, "source": sources[index],
+            "requirements": [{"id": "consent", "description": text}]}))
+        code, result = cli("refine", "--agent-id", "agent-a", "--document", str(document),
+            "--expected-provider-revision", cli("inspect")[1]["provider_revision"],
+            "--operation-id", key, "--execute")
+        assert code == 0, result
     before = cli("inspect")[1]
+    # Prepare a read-only Turn plan before Quota issues its own live admission.
+    code, plan = run("turn", "plan", "--goal-id", "goal-acceptance", "--agent-id", "agent-a",
+        "--todo-id", "todo_export", "--turn-instance-id", "same-input", "--host", "generic-cli",
+        "--iteration-context", "fresh", "--execution-mode", "isolated-headless", "--include-transaction-detail")
+    assert code == 0, json.dumps(plan)[:1000]
     lifecycle = tmp_path / "native"
     lifecycle.mkdir(mode=0o700)
     (tmp_path / "captures").mkdir(mode=0o700)
@@ -528,7 +544,52 @@ def test_public_quota_cli_delivers_required_view_and_original_evidence(acceptanc
     assert code == 0 and evidence["eof"], evidence
     assert json.loads(evidence["content"])["selections"][0]["value"] == [unrelated_source]
     assert "candidate" not in context._state(lifecycle)
+    navigation = source["content"]["outcome_context"]
+    assert navigation["coverage_complete"] is False
+    assert "outcome_work_unavailable" in navigation["limitations"]
+    _check_captured_turn_sources(run, tmp_path, outcomes, unrelated, plan, navigation, constraints)
     assert cli("inspect")[1] == before, "presentation must not rewrite canonical acceptance"
+
+
+def _check_captured_turn_sources(run, tmp_path, expected, archived, plan, navigation, constraints):
+    from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decision_capture
+    from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
+    from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
+    from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
+
+    captured = prepare_turn_decision_capture(copy.deepcopy(plan), journal_path=tmp_path / "turn" / "journal.json",
+        decision=plan["work_contract"], existing_journal=False)
+    request = build_loopx_turn_host_request(captured)
+    authority = extract_turn_authority(request)
+    model = authority["_model_input"]
+    view = model["task_context"]
+    work = view["interaction_contract"]["agent_channel"]["work_context"]
+    assert "sources" in work, work.keys()
+    selected = next(row for row in work["sources"] if row["source"] == "goal_acceptance")
+    rows = selected["content"]["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
+    assert rows == expected
+    assert selected["content"]["outcome_context"] == navigation
+    old = next(row for row in rows if row["id"] == "archive")
+    assert "sources" not in old
+    pointer = old["supporting_material_pointer"] + "/sources/0/summary"
+    recipe = shlex.split(view["context_details"]["command_template"].replace("<pointer>", pointer))
+    code, page = run(*recipe[recipe.index("quota"):])
+    assert code == 0 and page["eof"] and page["sha256"] == model["detail_ref"]["captured_decision"]["sha256"]
+    assert json.loads(page["content"])["selections"][0]["value"] == archived["source"]["summary"]
+
+    def render(capture_id, epoch):
+        return render_prompt(authority, deliver_model_input=managed_session_model_delivery(
+            root=tmp_path / "continuity", host="codex", native_session="thread", session_id="managed",
+            identity=authority["_work_identity"], policy={"type": "readOnly"}, capture_id=capture_id, epoch=epoch))
+
+    cold = render("first", "before")
+    assert cold == render_prompt(authority)
+    for text in constraints:
+        assert text in cold
+    warm = render("second", "before")
+    assert len(warm.encode()) < len(cold.encode()) / 2
+    assert json.loads(warm.split("\n", 1)[1])["mode"] == "delta"
+    assert render("third", "after-compaction") == cold
 
 
 def _choice_fixture():
