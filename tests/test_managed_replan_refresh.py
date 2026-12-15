@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation, steward_turn_execution
+from loopx.capabilities.native_chat import managed_retry
 from loopx.capabilities.native_chat.managed_retry import _journal_observation, next_replan_attempt
 from loopx.capabilities.native_chat.steward_turn_context import _review_deferred
 from loopx.control_plane.turn_driver.loop_controller import ScheduledTurnCheck, scheduled_turn_followups
 from loopx.configure_goal import configure_goal
+from loopx.hosts.errors import CodexChatAgentError
 from loopx.control_plane.runtime.time import parse_timestamp
 from test_native_steward_private import finish, steward as steward_fixture
 from test_native_steward_turn_host import cli, managed_fixture
@@ -114,11 +117,25 @@ def _assert_review_boundaries(runtime, actor, done, previous, current):
         change(inspection={**proof["inspection"], "journal_consistent": False}),
         change(inspection={**proof["inspection"], "recorded_effects": {
             **proof["inspection"]["recorded_effects"], "state_written": True}}),
-        change(validation={**failed["validation"], "recovery_kind": "repair_required"}),
+        change(delivered_obligation="other"), change(context="invented"),
         original._replace(execution={**failed, "quota_slot_spend_count": 1}),
         original._replace(execution={**failed, "effects": {**failed["effects"], "quota_spent": True}}),
         original._replace(execution={**failed, "replayed": True}),
     ]
+    if failed["validation_stage"] == "host_result_contract":
+        refused.extend([
+            change(has_result=True), change(has_attempted_effect=True), change(completed_phases=[]),
+            change(attempt=2), change(admission={"different": True}), change(validation={}),
+            change(recovery={**proof["recovery"], "reinvoke_host": False}),
+            change(task_validation={}), change(host_failure={}), change(host={}), change(settlement_matches=True),
+            change(inspection={**proof["inspection"], "recorded_effects": {
+                **proof["inspection"]["recorded_effects"], "host_invoked": None}}),
+            original._replace(execution={**failed, "validation_stage": "task_postcondition"}),
+            original._replace(execution={**failed, "validation": {}}),
+        ])
+        assert follow(current, refused) == [{}] * len(refused)
+        return
+    refused.append(change(validation={**failed["validation"], "recovery_kind": "repair_required"}))
     for change_to_validation in ({"status": "unavailable"}, {"recovery_kind": "repair_required"}, {"ok": True}):
         invalid = {**failed["validation"], **change_to_validation}
         refused.append(change(validation=invalid)._replace(execution={**failed, "validation": invalid}))
@@ -126,8 +143,13 @@ def _assert_review_boundaries(runtime, actor, done, previous, current):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("auth", [False, True])
-def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, monkeypatch, provider, auth):
+@pytest.mark.parametrize("auth,contract,first_refusal", [
+    (False, False, None), (True, False, None), (False, True, None),
+    (False, True, "auth"), (False, False, "auth"), (False, True, "stale"),
+])
+def test_automatic_review_refreshes_changed_evidence_once(
+    steward, tmp_path, monkeypatch, provider, auth, contract, first_refusal,
+):
     service, row, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     sid, agent = row["session_id"], owner["agent_id"]
@@ -179,16 +201,61 @@ def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, mon
         calls.append(context)
         response = _decision(context)
         if len(calls) == 1:
+            if contract:
+                # Reject before a typed host result exists. The admitted plan
+                # remains the only evidence of which Quota basis was delivered.
+                vision = json.loads(response["agent_vision_json"])
+                vision["path_delta"]["outcome"] = "continue"
+                response["agent_vision_json"] = json.dumps(vision)
             add("Recheck an overdue dependency.", "--status", "deferred", "--resume-when", "resume_at:2000-01-01T00:00:00Z")
         return finalize(host, **{**kwargs, "response": {"message": json.dumps(response)}})
 
     monkeypatch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", answer)
+
+    def refuse_auth():
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "_ensure_adapter_locked", Mock(side_effect=CodexChatAgentError(
+                "Account owner starting", error_code="model_auth_unavailable", gate=None)))
+            with pytest.raises(CodexChatAgentError):
+                continuation.advance_idle_session(service, actor)
+
+    base = "managed." + managed_retry.replan_operation(previous["obligation_id"])
+    suffix = ""
+    if first_refusal:
+        # The first actual review runs on the one allowed startup retry.
+        if first_refusal == "stale":
+            from loopx.cli_commands import turn as turn_cli
+            from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+            def stale(*args, print_payload, **kwargs):
+                print_payload({
+                    "schema_version": "loopx_turn_execution_v0", "mode": "run_once", "ok": False,
+                    "error_code": StaleCanonicalQuotaSourceError.code, "effects_scope": "current_invocation",
+                    "effects": {"host_invoked": False, "state_written": False, "quota_spent": False,
+                                "scheduler_acknowledged": False},
+                })
+                return 1
+
+            with monkeypatch.context() as patch:
+                patch.setattr(turn_cli, "handle_turn_command", stale)
+                refused = finish(runtime, continuation.advance_idle_session(service, actor))
+            assert refused["response"]["native_loopx"]["error_code"] == StaleCanonicalQuotaSourceError.code
+            suffix = ".precommit-retry"
+        else:
+            refuse_auth()
+            suffix = ".admission-retry"
+        assert continuation.advance_idle_session(service, actor) is None
+        assert not calls
+        monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **kw: True)
     pending = continuation.advance_idle_session(service, actor)
-    assert pending and pending["client_turn_id"].startswith("managed.replan.")
+    assert pending and pending["client_turn_id"] == base + suffix
     done = finish(runtime, pending)
     failure = done["response"]["native_loopx"]
     assert failure["result_kind"] == "validation_failed" and failure["quota_slot_spend_count"] == 0
-    assert failure["validation"]["recovery_kind"] == "replan_required"
+    if contract:
+        assert failure["validation_stage"] == "host_result_contract" and failure.get("validation") is None
+    else:
+        assert failure["validation"]["recovery_kind"] == "replan_required"
     before = capture.stat().st_size
     snapshot = current()
     fresh = snapshot["replan_action_packet"]
@@ -202,17 +269,9 @@ def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, mon
     assert capture.stat().st_size == before
     assert continuation.continuation_status(runtime, store.load_session(sid))["next_eligible_at_ms"] == end + 60_000
     now_ms += 1
-    expected_attempt = pending["client_turn_id"] + ".review.1"
+    expected_attempt = base + ".review.1"
     if auth:
-        from unittest.mock import Mock
-        from loopx.capabilities.native_chat import managed_retry
-        from loopx.hosts.errors import CodexChatAgentError
-
-        with monkeypatch.context() as patch:
-            patch.setattr(runtime, "_ensure_adapter_locked", Mock(side_effect=CodexChatAgentError(
-                "Account owner starting", error_code="model_auth_unavailable", gate=None)))
-            with pytest.raises(CodexChatAgentError):
-                continuation.advance_idle_session(service, actor)
+        refuse_auth()
         refused = store.turn_for_client(sid, expected_attempt)
         assert refused["status"] == "failed" and refused["started_at"] is None
         assert refused["response"] is None and capture.stat().st_size == before
