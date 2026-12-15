@@ -627,10 +627,20 @@ leave calibration stability, transfer improvement and policy benefit open.
 [Recompute the timing, forecast exclusions and frozen evaluator scores](https://github.com/loopx-project/loopx/pull/9668#issuecomment-7287223827).
 
 For the all-pass forecasts, the current method's mean Brier score over both
-tasks is 0.4148. Planning's one recorded forecast scores 0.0324. If the missing
+tasks is 0.4148. Planning's one eligible forecast scores 0.0324. If the missing
 forecast can take any probability from 0 to 1, planning's mean over both tasks
 ranges from 0.0162 to 0.5162. This range includes the current-method score,
 leaving the calibration ranking unresolved.
+
+**Checking the excluded forecast.** In all four native sessions the forecast
+file was written once, before the first visible check and implementation
+edit. Three files matched the saved forecast digests. The fourth, for
+planning on the resume task, had a 383-character method description against
+a 290-character limit. It predicted an 86% chance of passing all checks.
+The original 46/48 result gives a squared error of 0.7396. Including this
+value only for sensitivity analysis gives planning a mean of 0.3860 across
+both tasks. Each arm predicted one task more accurately. Two tasks cannot
+establish a calibration advantage. The registered exclusion stands.
 
 For the next local comparison, keep the current method as the control. Declare
 the forecast limits and exact input vocabulary in the shared task. Freeze a
