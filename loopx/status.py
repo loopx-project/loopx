@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 from .control_plane.work_items.replan_history_codec import (
     REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS as _REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS,
@@ -1225,7 +1225,7 @@ def build_status_runtime_summaries(
     recent_run_limit: int | None = None,
     include_goal_subagent_configuration: bool = False,
     events_for_goal: EventsForGoal | None = None,
-    global_readiness: dict[str, Any] | None = None,
+    global_readiness: dict[str, object] | None = None,
 ) -> dict[str, object]:
     return _build_status_runtime_summaries_read_model(
         history=history,
