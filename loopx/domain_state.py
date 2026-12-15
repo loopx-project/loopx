@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
-from .file_lock import exclusive_file_lock
+from .file_lock import exclusive_file_lock, write_bytes_atomic
 from .public_safe_text import (
     LETTER_LED_COMPACT_TOKEN_PATTERN as _DOMAIN_STATE_TOKEN_RE,
 )
@@ -45,21 +47,33 @@ def default_domain_state_file_path(
     )
 
 
-def _replace_domain_state_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
-    """Replace a ledger while its existing domain-state lock is held."""
-    with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", dir=path.parent,
-        prefix=f"{path.name}.", suffix=".tmp", delete=False,
-    ) as tmp_file:
-        tmp_name = tmp_file.name
-        tmp_file.write("".join(
-            json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n"
-            for row in rows
-        ))
-    try:
-        os.replace(tmp_name, path)
-    finally:
-        Path(tmp_name).unlink(missing_ok=True)
+@contextmanager
+def locked_domain_state_jsonl(
+    path: Path, *, agent_id: str | None = None, operation: str | None = None,
+) -> Iterator[Callable[[list[dict[str, Any]]], None]]:
+    """Hold a ledger for read, replacement and readback in the calling thread.
+
+    Callers combining ledgers acquire locks in their established order and
+    recheck the input snapshot before replacing the complete set of rows.
+    """
+    path = path.expanduser().absolute()
+    with exclusive_file_lock(path, agent_id=agent_id, operation=operation):
+        owner = threading.get_ident()
+        active = True
+
+        def replace(rows: list[dict[str, Any]]) -> None:
+            if not active or threading.get_ident() != owner:
+                raise RuntimeError("domain-state replacement requires its active lock")
+            payload = "".join(
+                json.dumps(row, sort_keys=True, ensure_ascii=False) + os.linesep
+                for row in rows
+            )
+            write_bytes_atomic(path, payload.encode("utf-8"))
+
+        try:
+            yield replace
+        finally:
+            active = False
 
 
 def upsert_domain_state_jsonl(
@@ -80,7 +94,7 @@ def upsert_domain_state_jsonl(
         raise ValueError("domain-state upsert key must be a non-empty dict")
     path = Path(ledger_path).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with exclusive_file_lock(path):
+    with locked_domain_state_jsonl(path) as replace:
         rows: list[dict[str, Any]] = []
         updated = False
         unchanged = False
@@ -119,7 +133,7 @@ def upsert_domain_state_jsonl(
             rows.append(candidate)
 
         if not unchanged:
-            _replace_domain_state_jsonl(path, rows)
+            replace(rows)
     return {
         "status": "unchanged" if unchanged else "updated" if updated else "inserted",
         "write_performed": not unchanged,

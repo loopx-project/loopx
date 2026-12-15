@@ -3,7 +3,14 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import json
 
-from loopx.domain_state import default_domain_state_file_path, upsert_domain_state_jsonl
+import pytest
+
+from loopx.domain_state import (
+    default_domain_state_file_path,
+    locked_domain_state_jsonl,
+    upsert_domain_state_jsonl,
+)
+from loopx.file_lock import try_exclusive_file_lock
 from loopx.domain_packs.ml_experiment import (
     VOLC_MLP_RESULT_LEDGER_SCHEMA_VERSION,
     VOLC_MLP_TASK_PACKET_SCHEMA_VERSION,
@@ -255,6 +262,27 @@ def test_generic_domain_state_path_groups_packs_by_goal(tmp_path) -> None:
     rows = [json.loads(line) for line in ml_path.read_text(encoding="utf-8").splitlines()]
     assert result["status"] == "inserted"
     assert rows[0]["domain_state_key"]["row_id"] == "row-1"
+
+
+def test_domain_state_replacement_is_bound_to_its_lock(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    with locked_domain_state_jsonl(path) as replace:
+        with try_exclusive_file_lock(path) as attempt:
+            assert attempt is None
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with pytest.raises(RuntimeError, match="lock"):
+                pool.submit(replace, []).result()
+        replace([{"label": "测试", "id": 1}])
+    assert path.read_text(encoding="utf-8") == '{"id": 1, "label": "测试"}\n'
+    before = path.read_bytes()
+    with locked_domain_state_jsonl(path):
+        with pytest.raises(RuntimeError, match="lock"):
+            replace([])
+    files = set(tmp_path.iterdir())
+    with pytest.raises(TypeError):
+        upsert_domain_state_jsonl(path, {"bad": object()}, key={"id": 2})
+    assert path.read_bytes() == before
+    assert set(tmp_path.iterdir()) == files
 
 
 def test_volc_mlp_ledger_jsonl_allows_concurrent_task_writes(tmp_path) -> None:
