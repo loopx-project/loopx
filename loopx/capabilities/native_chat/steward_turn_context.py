@@ -590,6 +590,20 @@ def finalize_steward_execution_response(
             for item in handoffs if isinstance(handoffs, list) else [handoffs]:
                 if not as_mapping(item).get("followup_key"):
                     raise ValueError("delegation follow-through cannot dispatch a fresh request")
+        if handoffs:
+            # Chat publishes after settlement, possibly to multiple recipients.
+            # Keep the original source on this execution only, outside the response.
+            controller = host.controller
+            target = source.get("target_key")
+
+            def handoff_allowed() -> bool:
+                try:
+                    live = require_followup_source(native_agent_todos(controller, actor), monitor_id, actor["agent_id"])
+                except (OSError, ValueError, KeyError, TypeError):
+                    return False
+                return live.get("target_key") == target
+
+            host.handoff_allowed = handoff_allowed
     raw_user_actions = steward_actions_state.get("user_actions")
     typed_user_actions: list[dict[str, str]] = (
         [
