@@ -18,6 +18,7 @@ import pytest
 from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings
 from loopx.capabilities.native_chat.external_conversations import STEWARD_BINDING_ADOPTION_PENDING
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
+from loopx.chat import store as chat_store
 from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore, _atomic_write_json
 from loopx.extensions.lark import identity_shapes
 from loopx.extensions.lark import private_conversations as head_mod
@@ -48,7 +49,10 @@ def _load_baseline_module(ref: str = BASELINE_COMMIT) -> ModuleType:
     mod.__package__ = "loopx.extensions.lark"
     sys.modules[module_name] = mod
     try:
-        exec(compile(proc.stdout, f"{ref}:loopx/extensions/lark/private_conversations.py", "exec"), mod.__dict__)
+        # The pinned source predates the store move. Resolve its import only during loading.
+        with pytest.MonkeyPatch.context() as imports:
+            imports.setitem(sys.modules, "loopx.chat_store", chat_store)
+            exec(compile(proc.stdout, f"{ref}:loopx/extensions/lark/private_conversations.py", "exec"), mod.__dict__)
     except Exception as exc:
         sys.modules.pop(module_name, None)
         raise RuntimeError(f"paired equivalence baseline {ref} failed to load: {exc}") from exc
