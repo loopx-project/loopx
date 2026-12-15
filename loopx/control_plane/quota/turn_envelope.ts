@@ -940,7 +940,7 @@ const THIN_INLINE_SECTION_CAP_BYTES = 1024;
 const THIN_SOURCE_INDEX_LIMIT = 16;
 // Only spend prompt space on the already-selected Quota view when it replaces
 // substantially more mandatory source reads. Larger views keep the original reader.
-const PROJECTED_SOURCE_BUDGET_BYTES = 128_000;
+const PROJECTED_SOURCE_BUDGET_BYTES = 256_000;
 
 function sectionDigest16(value: unknown): string {
   return canonicalHash(value).slice(7, 23);
@@ -954,7 +954,7 @@ function keepProjectedSources(original: unknown[], sources: unknown, projected: 
   if (!projected || !Array.isArray(sources) || original === sources || sources.length !== original.length)
     return false;
   const bytes = jsonByteLength(sources);
-  return bytes <= PROJECTED_SOURCE_BUDGET_BYTES && 2 * bytes <= jsonByteLength(original);
+  return bytes <= PROJECTED_SOURCE_BUDGET_BYTES && 3 * bytes <= 2 * jsonByteLength(original);
 }
 
 function pickTyped(source: JsonObject, spec: Record<string, "string" | "number" | "boolean">): JsonObject {

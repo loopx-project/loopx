@@ -923,8 +923,10 @@ export function progressiveContextPlan(request: JsonObject,
         && (content?.status === undefined || content.status === "loaded")
         && (source.reason === undefined || typeof source.reason === "string" && source.reason.includes(FULL_OUTCOME_READ_GUIDANCE))) {
       const outcomeCtx = jsonObject(content?.outcome_context);
-      const suggested = Array.isArray(outcomeCtx?.suggested_outcome_ids)
-        ? new Set(outcomeCtx.suggested_outcome_ids.filter((id): id is string => typeof id === "string" && id.length > 0))
+      const ids = outcomeCtx?.suggested_outcome_ids;
+      const suggested = outcomeCtx?.coverage_complete === true && Array.isArray(ids)
+        && ids.every((id): id is string => typeof id === "string" && id.length > 0)
+        ? new Set(ids)
         : undefined;
       carriers.push({path: [...sourcePath, i, "content", "goal_acceptance_contract"], suggestedIds: suggested});
     }
@@ -979,6 +981,9 @@ export function progressiveContextPlan(request: JsonObject,
       && payload.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED;
     const deferLargeHistoricalOutcomes = !includeGoalAcceptanceDetail
       && !isReplanObligationCarrier
+      // Only the provider knows the transitive work and evidence relationships.
+      // A missing or incomplete map cannot narrow the required source.
+      && (carrier[0] !== "interaction_contract" || suggestedIds !== undefined)
       && declaration.outcomes.length > SCOPED_OUTCOME_THRESHOLD
       && declaration.projection_mode !== SCOPED_OUTCOME_PROJECTION_MODE;
     declaration.outcomes.forEach((value, i) => {
@@ -1010,9 +1015,12 @@ export function progressiveContextPlan(request: JsonObject,
       }
       const parent = [...path, "outcomes", i];
       const index_key = "supporting_material_pointer";
-      const isActiveOutcome = suggestedIds?.has(row.id) === true
-        || gapOutcomeIds.has(row.id)
-        || (Array.isArray(row.todo_ids) && row.todo_ids.some(id => typeof id === "string" && relevantTodoIds.has(id)));
+      // An outcome without a verified work link may still constrain this
+      // task. Missing links do not establish that its criteria are historical.
+      const isActiveOutcome = !Array.isArray(row.todo_ids) || row.todo_ids.length === 0
+        || row.todo_ids.some(id => typeof id !== "string" || !id.trim() || relevantTodoIds.has(id))
+        || suggestedIds?.has(row.id) === true
+        || gapOutcomeIds.has(row.id);
       if (deferLargeHistoricalOutcomes && !isActiveOutcome) {
         if (row.sources.length) deferred.push({path: [...parent, "sources"], parent, index_key});
         if (row.requirements.length) {
