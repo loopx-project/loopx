@@ -1527,3 +1527,220 @@ def test_queued_prompt_one_shot_reply_execute_allows_subsequent_ack_and_rejects_
     )
     rc_revoked_ack2, out_revoked_ack2 = _run_cli(ack2_argv)
     assert rc_revoked_ack2 == 1 and out_revoked_ack2["ok"] is False
+
+
+def test_owner_mention_fast_track_after_member_mention_produces_zero_stale_speak_cards_after_reply_and_ack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Member @Bot followed by Owner @Bot must settle the mention request so speak-cards emits 0 stale cards."""
+    import io
+    import shlex
+    from contextlib import redirect_stdout
+    from types import SimpleNamespace
+    from loopx.cli_runtime import main as loopx_main
+    from loopx.extensions import runtime as ext_runtime
+    from loopx.extensions.lark import inbox_reply, managed_inbox_steering as steering
+    from loopx.extensions.lark.event_inbox import is_lark_event_inbox_processed
+    from loopx.extensions.lark.joined_chat_speak_policy import joined_chat_route_key
+
+    project = _init_project(tmp_path)
+    cfg = _write_collector(project)
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    registry_path = tmp_path / "registry.json"
+    goal_id = "g-owner-ft-cards"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "runtime_root": str(runtime_root),
+                "goals": [
+                    {
+                        "id": goal_id,
+                        "name": "Owner Fast Track Speak Cards Test",
+                        "repo": str(project),
+                        "status": "active",
+                        "control_plane": {
+                            "lark_event_inbox": {
+                                "enabled": True,
+                                "config_path": str(cfg.relative_to(project)),
+                            },
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    chat_id = "oc_ftcards000001"
+    member_msg_id = "om_ftcard_mem001"
+    owner_msg_id = "om_ftcard_own002"
+    bot_mention = [{"id": {"open_id": "ou_bot0000000002"}, "name": "SyntheticBot"}]
+    _run_collector_events(
+        tmp_path,
+        project,
+        cfg,
+        [
+            {
+                "event_id": "evt_ftc_1",
+                "chat_id": chat_id,
+                "message_id": member_msg_id,
+                "sender_id": "ou_member_ftc001",
+                "sender_type": "user",
+                "content": "@SyntheticBot please check status",
+                "mentions": bot_mention,
+                "create_time": "1734000031000",
+            },
+            {
+                "event_id": "evt_ftc_2",
+                "chat_id": chat_id,
+                "message_id": owner_msg_id,
+                "sender_id": "ou_owner_hot0001",
+                "sender_type": "user",
+                "content": "@SyntheticBot go ahead in this group",
+                "mentions": bot_mention,
+                "create_time": "1734000032000",
+            },
+        ],
+    )
+
+    sid = "e" * 32
+    actor = {"session_id": sid, "goal_id": goal_id, "agent_id": "worker-ftc", "workspace_path": str(project)}
+    session_row = {
+        "session_id": sid,
+        "goal_id": goal_id,
+        "managed_agent_id": "worker-ftc",
+        "continue_goal": True,
+        "continuation_reply_routes": [JOINED_CHAT_WILDCARD_ROUTE],
+        "active_turn_id": None,
+    }
+    submitted: list[dict[str, Any]] = []
+
+    class _StubStore:
+        root = runtime_root / "chat"
+        def load_session(self, session_id: str) -> dict[str, Any]: return dict(session_row)
+        def queued_turns(self, session_id: str) -> list[Any]: return []
+        def turn_for_client(self, session_id: str, client_turn_id: str) -> Any: return None
+        def steering_receipt(self, session_id: str, ingress_id: str) -> Any: return None
+
+    class _StubController:
+        def __init__(self) -> None:
+            self.store = _StubStore()
+            self.coordination_runtime_root = runtime_root
+        def enqueue_turn(self, *, session_id: str, message: str, **kwargs: Any) -> tuple[dict[str, Any], bool]:
+            submitted.append({"prompt": message})
+            return {"turn_id": "turn-ftc-1"}, True
+
+    class _StubService:
+        def __init__(self) -> None:
+            self.controller = _StubController()
+            self.store = self.controller.store
+        def _request(self, session_id: str, agent_id: str, op: str) -> dict[str, Any]:
+            return {"session_id": session_id, "agent_id": agent_id, "op": op}
+        def admit(self, req: Any, **kwargs: Any) -> None: return None
+
+    monkeypatch.setattr(steering, "native_goal_source", lambda _c, _g: (registry_path, runtime_root))
+    monkeypatch.setattr(
+        steering,
+        "resolve_goal_project_route",
+        lambda **_kw: ({"id": goal_id, "lark_inbox_config": str(cfg.relative_to(project))}, project, str(cfg.relative_to(project))),
+    )
+    monkeypatch.setattr(steering, "goal_inbox_config", lambda _g, agent_id=None: str(cfg.relative_to(project)))
+    monkeypatch.setattr(steering, "_resolve_lark_activation", lambda *_a, **_kw: {"enabled": True})
+    monkeypatch.setattr(steering, "emit_received_feedback", lambda **_kw: {"ok": True})
+    monkeypatch.setattr(steering, "emit_processing_feedback", lambda **_kw: {"ok": True})
+
+    delivered = steering.deliver_idle_mention(_StubService(), actor, JOINED_CHAT_WILDCARD_ROUTE)
+    assert delivered is not None and len(submitted) == 1
+    prompt_text = submitted[0]["prompt"]
+
+    reply_exec_argv: list[str] | None = None
+    ack_exec_argv: list[str] | None = None
+    for line in prompt_text.splitlines():
+        if "lark-inbox reply " in line:
+            cmd_str = line[line.index("loopx "):].split("`", 1)[0].strip()
+            reply_exec_argv = shlex.split(cmd_str)[1:]
+        elif "lark-inbox ack " in line:
+            cmd_str = line[line.index("loopx "):].split("`", 1)[0].strip()
+            ack_exec_argv = shlex.split(cmd_str)[1:]
+    assert reply_exec_argv is not None and ack_exec_argv is not None
+    reply_text = reply_exec_argv[reply_exec_argv.index("--text") + 1]
+
+    monkeypatch.setattr(ext_runtime, "resolve_extension_activation", lambda *_a, **_kw: {"enabled": True})
+    monkeypatch.setenv("HOME", str(tmp_path / "isolated-home-ftc"))
+    (tmp_path / "isolated-home-ftc").mkdir()
+
+    send_calls = 0
+    auth_stdout = json.dumps(
+        {
+            "ok": True,
+            "appId": "cli_testbot002",
+            "identities": {"bot": {"available": True, "verified": True, "appName": "SyntheticBot"}},
+        }
+    )
+
+    def fake_subprocess_run(args: list[str], **_kwargs: object) -> SimpleNamespace:
+        nonlocal send_calls
+        cmd = list(args)
+        if "--dry-run" in cmd:
+            out = json.dumps({"ok": True, "api": [{"body": {"content": json.dumps({"text": reply_text})}}]})
+        elif "+messages-reply" in cmd or "+messages-send" in cmd:
+            send_calls += 1
+            out = json.dumps({"ok": True, "data": {"message_id": "om_sent_ftc_001"}})
+        elif "+messages-mget" in cmd or "/open-apis/im/v1/messages/om_sent_ftc_001" in " ".join(cmd):
+            out = json.dumps(
+                {
+                    "ok": True,
+                    "data": {
+                        "items": [
+                            {
+                                "message_id": "om_sent_ftc_001",
+                                "parent_id": member_msg_id,
+                                "root_id": member_msg_id,
+                                "chat_id": chat_id,
+                                "body": {"content": json.dumps({"text": reply_text})},
+                                "mentions": [],
+                            }
+                        ]
+                    },
+                }
+            )
+        elif "+chat-members-list" in cmd:
+            out = json.dumps({"ok": True, "data": {"users": [], "bots": [{"member_id": "ou_bot0000000002", "app_id": "cli_testbot002"}]}})
+        else:
+            out = auth_stdout
+        return SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+    monkeypatch.setattr(inbox_reply.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(inbox_reply, "complete_lark_event_inbox_reactions", lambda **_kw: {"ok": True})
+
+    def _run_cli(argv: list[str]) -> tuple[int, dict[str, Any]]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = loopx_main(["--format", "json", *argv])
+        return code, json.loads(buf.getvalue())
+
+    rc_re, out_re = _run_cli(reply_exec_argv)
+    assert rc_re == 0 and out_re["status"] == "sent_verified" and out_re["reply_verified"] is True, out_re
+    assert send_calls == 1
+    rc_ae, out_ae = _run_cli(ack_exec_argv)
+    assert rc_ae == 0 and out_ae["ok"] is True, out_ae
+
+    dyn_cfg_path = project / ".loopx/inbox/joined-chats" / joined_chat_route_key(chat_id) / "inbox.json"
+    assert is_lark_event_inbox_processed(project=project, config_path=dyn_cfg_path, message_id=member_msg_id) is True
+
+    rc_cards, out_cards = _run_cli(
+        [
+            "lark-inbox",
+            "speak-cards",
+            "--project",
+            str(project),
+            "--config",
+            str(cfg.relative_to(project)),
+            "--only-unnotified",
+        ]
+    )
+    assert rc_cards == 0 and out_cards["ok"] is True, out_cards
+    assert out_cards["card_count"] == 0, out_cards
+    assert out_cards["cards"] == [], out_cards
