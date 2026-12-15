@@ -543,7 +543,8 @@ function AgentConversations({
     let consecutiveFailures = 0;
     let inFlight = false;
     let stopped = false;
-    let paged = false;
+    // Switching the executor can retain the verified conversation and its page.
+    let paged = view.kind === 'history' && !!view.historyPage;
     let pendingRefresh = false;
     let pendingCursor: string | undefined;
     setLoadingEarlier(false);

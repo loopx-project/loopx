@@ -330,8 +330,12 @@ export async function readOriginalHistory(
   }
   // Legacy directories that ignore the inline preference keep their original full read.
   const query = page && !opening ? `?${managerHistoryQuery(page)}` : '';
+  const detail = `${base}/${encodeURIComponent(target.sessionId)}`;
+  // Only a rejected tail preference can fall back to the same verified session.
+  // A bad cursor must never substitute a full transcript for an earlier page.
+  const legacy = query && !page?.cursor ? detail : undefined;
   const snapshot = opening && history !== undefined
-    ? history : await get(`${base}/${encodeURIComponent(target.sessionId)}${query}`, token, signal, undefined, 'high');
+    ? history : await get(detail + query, token, signal, getLoopxHostId(), 'high', legacy);
   if (!object(snapshot) || snapshot.ok !== true || snapshot.schema_version !== 'loopx_chat_store_v1' || !matches(snapshot.session, target.goalId, target.agentId, target.instance)
     || snapshot.session.session_id !== target.sessionId || !Array.isArray(snapshot.messages)) throw new OriginalSessionUnavailableError('Unverified conversation history');
   const snapshotRevision = parseTranscriptRevision(snapshot.session.transcript_revision);
