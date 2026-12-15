@@ -3,6 +3,7 @@ import type { ImageInput } from '../attachments.js';
 import type { EmittedEvent } from '../events.js';
 import type { GoalControl, GoalSnapshot } from './native-goal.js';
 import type { VoiceContext, VoiceTransport } from '../voice-sessions.js';
+import type { ObservedHostSubagent } from '../subagent-tool.js';
 
 /** What the user sent in one turn. `text` may be empty when there are images. */
 export interface TurnInput {
@@ -551,6 +552,8 @@ export interface AgentAdapter {
   getSession?(agentSessionId: string): Promise<AgentSessionSummary | null>;
   /** The past turns of a conversation. Reading must not change the conversation. With capabilities.history. */
   loadHistory?(agentSessionId: string, cwd: string): Promise<HistoryTurn[]>;
+  /** Read a native host's subagent lifecycle without starting or changing its session. */
+  observeSubagents?(agentSessionId: string, cwd: string): Promise<ObservedHostSubagent[]>;
   /**
    * Folders outside the thread's directory where the agent keeps files it made for this session.
    * Images in them may be shown in the thread, like images in the thread's own directory.
