@@ -1151,7 +1151,7 @@ def test_idle_pumps_use_scheduler_deadlines_without_dispatch(
     ]
     monkeypatch.setattr(steward_commands, "list_goal_todos",
                         lambda *, goal_id, **_: {"todos": managed_todos if goal_id == "g-managed" else portfolio_todos})
-    monkeypatch.setattr(ManagedSessionTurn, "admit", lambda *_: {})
+    monkeypatch.setattr(ManagedSessionTurn, "admit", lambda *_, maintain_worktree: {})
 
     def unexpected_submit(*_args, **_kwargs):
         pytest.fail("a future deadline must not dispatch")
@@ -1167,26 +1167,24 @@ def test_idle_pumps_use_scheduler_deadlines_without_dispatch(
     }
 
 
-@pytest.mark.parametrize("status,kind,replayed,capped,wake", [
+@pytest.mark.parametrize("status,kind,replayed,later_step,wake", [
     ("committed", "validated_progress", False, False, True),
     ("committed", "replan_required", False, False, True),
     ("committed", "wait", False, False, False),
     ("failed", "validated_progress", False, False, False),
     ("committed", "validated_progress", True, False, False),
-    # The last automatic slot checks for a review without admitting additional work.
+    # Later progress still requests a fresh Quota check.
     ("committed", "validated_progress", False, True, True),
 ])
 def test_managed_wake_retains_other_sessions_and_failure_deadlines(
-    tmp_path: Path, status: str, kind: str, replayed: bool, capped: bool, wake: bool,
+    tmp_path: Path, status: str, kind: str, replayed: bool, later_step: bool, wake: bool,
 ) -> None:
-    from loopx.control_plane.turn_driver.loop_controller import DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
-
     ctrl = _StubController(tmp_path)
     cache = {"session.original": 1060.0, "session.other": 1050.0, "failure.continuation.session.original": 1120.0}
     setattr(ctrl, "_steward_monitor_next_check", cache)
     client = "managed.advancement.example"
-    if capped:
-        client += f".progress.{DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1}"
+    if later_step:
+        client += ".progress.10"
     steward_monitor_pump.wake_managed_continuation(_as_controller(ctrl), "original", {
         "status": "completed", "client_turn_id": client, "_automatic_continuation": True,
         "response": {"native_loopx": {"status": status, "result_kind": kind, "replayed": replayed}},
@@ -1455,7 +1453,7 @@ def test_steward_pump_monitor_outer_and_managed_session_backoff(
         def _request(self, sid: str, aid: str, _op: str) -> dict[str, object]:
             return {"actor": {"goal_id": "goal-managed-1", "agent_id": aid, "session_id": sid}}
 
-        def admit(self, _req: Mapping[str, object]) -> None:
+        def admit(self, _req: Mapping[str, object], *, maintain_worktree: bool) -> None:
             return None
 
     managed_report_calls: list[float] = []
@@ -1557,7 +1555,7 @@ def test_managed_session_watch_failure_does_not_starve_report_and_witness_recove
         def _request(self, sid: str, aid: str, _op: str) -> dict[str, object]:
             return {"actor": {"goal_id": "goal-managed-watch", "agent_id": aid, "session_id": sid}}
 
-        def admit(self, _req: Mapping[str, object]) -> None:
+        def admit(self, _req: Mapping[str, object], *, maintain_worktree: bool) -> None:
             return None
 
         def submit(self, _sid: str, **_kw: object) -> tuple[dict[str, object], bool]:

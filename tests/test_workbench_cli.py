@@ -216,6 +216,12 @@ def test_upgraded_workbench_service_creates_one_session_on_the_shared_core(workb
         assert not (state / "wrong-account-host").exists()
     finally:
         OarSessionClient(runtime_dir=host_dir).shutdown()
+        # Shutdown is acknowledged before the shared host finishes flushing.
+        # Wait for this fixture's locator to retire before removing its directory.
+        deadline = time.monotonic() + 10
+        while list(host_dir.glob("oar-host-*.json")):
+            assert time.monotonic() < deadline, "Workbench fixture host did not stop"
+            time.sleep(0.05)
 
 
 @pytest.mark.skipif(not (APP / "packages/daemon/dist/workbench-lifecycle.js").exists(), reason="Build Workbench before the real CLI integration check")

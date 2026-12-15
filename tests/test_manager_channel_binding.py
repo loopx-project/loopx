@@ -663,6 +663,7 @@ def test_chat_entry_point_never_lets_a_client_default_pick_the_steward_executor(
     server.selected_goal_id = ""
     server.chat_store = store
     server.runtime_controller = Controller()
+    server.runtime_controller.store = store
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
     origin = f"http://127.0.0.1:{server.server_port}"

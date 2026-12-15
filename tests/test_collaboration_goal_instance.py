@@ -635,17 +635,23 @@ def test_historical_request_does_not_borrow_work_from_recreated_goal(tmp_path, m
     from loopx.control_plane.collaboration import links
 
     registry = _create_source_registry(tmp_path)
+    with source_session_registry_transaction(registry, operation="test_bind_runtime") as transaction:
+        payload = transaction.payload_copy()
+        payload["common_runtime_root"] = str(tmp_path)
+        transaction.commit(payload)
     _, _, receipt = _manager_request(tmp_path, registry)
     reads = []
 
     def current_work(**kwargs):
-        reads.append(kwargs["goal_id"])
-        return {"ok": True, "todos": [{"todo_id": "todo_reused_work",
-            "claimed_by": "builder", "status": "done", "text": "Work from the new Goal"}]}
+        reads.append(kwargs["goal_ref"])
+        return {"todos": [{"todo_id": "todo_reused_work", "claimed_by": "builder",
+                           "status": "done", "text": "Work for the current Goal"}]}
 
-    monkeypatch.setattr(links, "list_goal_todos", current_work)
+    monkeypatch.setattr("loopx.control_plane.coordination.local_authority.read_canonical_todos_if_promoted",
+                        current_work)
     links.link(tmp_path, registry, "delivery", "builder", receipt["request_id"],
                ["todo_reused_work"], [])
+    assert reads == [receipt["goal_ref"]]
     _recreate(registry)
     reads.clear()
     row = query(tmp_path, registry, goal_ids=["delivery"], owner_scope=True,

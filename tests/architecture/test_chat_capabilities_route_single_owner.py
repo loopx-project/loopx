@@ -47,8 +47,8 @@ DECLARED_WEB_CLIENT_RESTATEMENTS = {
         if (REPO_ROOT / _LEGACY_DASHBOARD_CHAT_TS).is_file()
         else {}
     ),
-    "apps/workbench/packages/web/src/loopx/executor-model.ts": 1,
     "apps/workbench/packages/web/src/loopx/lark-bridge.ts": 1,
+    "apps/workbench/packages/web/src/loopx/executor-model.ts": 1,
     "apps/workbench/packages/daemon/src/adapters/loopx/managed-sessions.ts": 1,
 }
 

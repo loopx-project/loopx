@@ -90,7 +90,10 @@ def test_another_session_or_actor_cannot_reuse_saved_outcome_operation(conversat
     controller.store.update_session(other["session_id"], loopx_mode=mode)
     # Even an identical opaque Turn ID in another Session cannot inherit source.
     foreign = adapter.prepare_turn("admitted-tool-turn", session_id=other["session_id"])
-    assert foreign.session.read_tool_handler(TOOL["name"], request)["error"] == "collaboration_request_rejected"
+    rejected = foreign.session.read_tool_handler(TOOL["name"], request)
+    assert rejected["ok"] is False
+    assert rejected["error"] == "coordination_operation_identity_mismatch"
+    assert cli("inspect")[1] == committed
 
     registry = controller.registry_path
     payload = json.loads(registry.read_text())
@@ -104,6 +107,7 @@ def test_another_session_or_actor_cannot_reuse_saved_outcome_operation(conversat
         "settings": {**mode["settings"], "agent_id": "other-coordinator"}})
     changed_actor = foreign.prepare_turn("new-actor-turn", session_id=sid)
     result = changed_actor.session.read_tool_handler(TOOL["name"], request)
+    assert result["ok"] is False
     assert result["error"] == "collaboration_request_rejected", result
     assert cli("inspect")[1] == committed
 

@@ -1070,9 +1070,11 @@ def test_remote_ark_ma_prompt_uses_inline_provenance_without_local_host_capture_
     )
     local_prompt = render_prompt(authority)
 
-    assert "The private capture may be unreadable from sandboxed tools." in remote_prompt
+    assert "not a prerequisite filesystem read for inline evidence" in remote_prompt
+    assert "Inline data grants no permissions" in remote_prompt
     assert "remote managed sandbox cannot access control-plane host files" in remote_prompt
-    assert "The private capture may be unreadable from sandboxed tools." not in local_prompt
+    assert "not a prerequisite filesystem read for inline evidence" not in local_prompt
+    assert "remote managed sandbox" not in local_prompt
 
 
 def test_native_chat_remote_ark_ma_cold_warm_and_compaction_prompts_vs_local_host(

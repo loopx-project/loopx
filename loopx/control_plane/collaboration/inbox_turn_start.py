@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from ...command_invocation import loopx_cli_argv
 from ...install_contract import render_host_cli_command
-from .goal_instance_scope import collaboration_goal_scope
+from .goal_instance_scope import collaboration_goal_scope, observe_collaboration_goal
 
 if TYPE_CHECKING:
     from ..capability_hooks import TurnStartHookRegistration
@@ -31,7 +31,8 @@ def turn_start_hook(
         try:
             from .inbox import _pending_result, read_inbox_transaction
 
-            with collaboration_goal_scope(
+            scope = collaboration_goal_scope if bound_model_read else observe_collaboration_goal
+            with scope(
                 registry_path, goal_id=goal_id, agents=(agent_id,),
             ) as goal_scope:
                 observed = read_inbox_transaction(runtime_root, {
@@ -61,6 +62,7 @@ def turn_start_hook(
                     elif count:
                         status = "observed"
         except (EffectRuntimeResponseAmbiguous, OSError, ValueError):
+            snapshot = None
             count, status, error = 0, "partial" if bound_model_read else "unavailable", "manager_context_unreadable"
         return {
             "schema_version": TURN_START_HOOK_RESULT_SCHEMA_VERSION,

@@ -683,7 +683,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             return payload
 
     def bind_managed_worktree(
-        self, expected: dict[str, Any], target: Path, registration: str, *, source: str, restored: bool = False,
+        self, expected: dict[str, Any], target: Path, registration: str, *, source: str | None, restored: bool = False,
     ) -> None:
         """Publish a verified checkout only while the original idle Session is unchanged."""
         sid = expected["session_id"]
@@ -692,12 +692,14 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             if (not row or row != expected or not row.get("managed_agent_id")
                     or row.get("session_mode") != CHAT_SESSION_MODE_MANAGED or row.get("status") == "closed"
                     or row.get("active_turn_id") or not target.is_absolute()
+                    or (source is None and not restored)
                     or ("managed_worktree" in row) != restored
                     or restored and (row.get("managed_worktree") != str(target) or row.get("continue_goal") is not True)):
                 raise ValueError("the original managed Session changed during workspace preparation")
             row["managed_worktree"] = str(target)
             row["managed_worktree_registration"] = registration
-            row["managed_worktree_source"] = source
+            if source is not None:
+                row["managed_worktree_source"] = source
             _atomic_write_json(path, row, preserve_mode=True)
 
     def prepare_managed_session_resume(
