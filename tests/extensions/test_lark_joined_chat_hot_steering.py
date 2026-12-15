@@ -1412,13 +1412,68 @@ def test_queued_prompt_one_shot_reply_execute_allows_subsequent_ack_and_rejects_
     assert send_calls == 1
 
     # 4. Queued prompt ACK preview & execute STILL resolve and settle the original inbox message!
+    #    Serialize concurrent cross-chat speak-grant requests on the same policy lock during ACK cleanup.
+    import threading
+    from loopx.extensions.lark import joined_chat_speak_policy as policy_mod
+
     rc_ap2, out_ap2 = _run_cli(ack_preview_argv)
     assert rc_ap2 == 0 and out_ap2["ok"] is True, out_ap2
-    rc_ae, out_ae = _run_cli(ack_exec_argv)
+
+    concurrent_chat_id = "oc_ackrace_other1"
+    real_save_store = policy_mod._save_store
+    ack_paused = threading.Event()
+    release_ack = threading.Event()
+    paused_flag = {"done": False}
+
+    def _pausing_save_store(path: Path, state: dict[str, Any]) -> None:
+        if path == store_path and not paused_flag["done"] and threading.current_thread() is threading.main_thread():
+            paused_flag["done"] = True
+            ack_paused.set()
+            release_ack.wait(timeout=1.5)
+        real_save_store(path, state)
+
+    concurrent_result: dict[str, Any] = {}
+
+    def _concurrent_other_chat_request() -> None:
+        assert ack_paused.wait(timeout=2.0)
+        concurrent_result["res"] = request_speak_grant(
+            store_path,
+            chat_id=concurrent_chat_id,
+            trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+            message_id="om_ackrace_b1",
+            proposed_intent="Concurrent proactive request in chat B",
+            execute=True,
+        )
+        release_ack.set()
+
+    monkeypatch.setattr(policy_mod, "_save_store", _pausing_save_store)
+    other_thread = threading.Thread(target=_concurrent_other_chat_request, daemon=True)
+    other_thread.start()
+    try:
+        rc_ae, out_ae = _run_cli(ack_exec_argv)
+    finally:
+        release_ack.set()
+        other_thread.join(timeout=5.0)
+        monkeypatch.setattr(policy_mod, "_save_store", real_save_store)
+    assert not other_thread.is_alive()
     assert rc_ae == 0 and out_ae["ok"] is True, out_ae
+    assert send_calls == 1
 
     dyn_cfg_path = project / ".loopx/inbox/joined-chats" / joined_chat_route_key(chat_id) / "inbox.json"
     assert is_lark_event_inbox_processed(project=project, config_path=dyn_cfg_path, message_id=msg_id) is True
+
+    # Concurrent chat B request survived ACK cleanup and remains approvable!
+    other_req_id = concurrent_result["res"]["request"]["request_id"]
+    status_after_ack = inspect_joined_chat_speak_status(store_path)
+    assert other_req_id in {row["request_id"] for row in status_after_ack["pending_requests"]}
+    approved_other = decide_speak_grant(
+        store_path,
+        request_id=other_req_id,
+        decision=DECISION_APPROVE_ONCE,
+        actor_id="ou_owner_hot0001",
+        execute=True,
+    )
+    assert approved_other["ok"] is True
 
     # 5. Once ACK executes, the temporary ACK binding is cleared; further ACK on a revoked/unapproved chat fails closed.
     rc_ae_after, out_ae_after = _run_cli(ack_preview_argv)

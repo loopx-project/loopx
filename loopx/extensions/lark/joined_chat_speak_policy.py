@@ -1187,7 +1187,7 @@ def consume_dynamic_joined_inbox_ack_pending(
     policy_store = inbox_path.parent / "joined-chat-speak-policy.json"
     if not policy_store.is_file():
         return 0
-    with exclusive_file_lock(policy_store, operation="lark_joined_chat_speak_policy"):
+    with exclusive_file_lock(_policy_lock_path(policy_store), operation="lark_joined_chat_policy"):
         state = _load_store(policy_store)
         row = state["chats"].get(chat_id)
         if not isinstance(row, dict):
