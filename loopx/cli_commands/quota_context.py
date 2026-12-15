@@ -4,6 +4,7 @@ import argparse
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, TypedDict
 
 from ..control_plane.coordination.local_authority import (
     read_canonical_todos_if_promoted,
@@ -37,6 +38,14 @@ from .quota_request import (
     validate_quota_command_request,
 )
 
+if TYPE_CHECKING:
+    from ..control_plane.capability_hooks import InteractionProjectionHookRegistration
+    from ..control_plane.quota.live_decision_contracts import (
+        BoundedResearchFrontierProjector,
+        ProgressReviewContextReader,
+    )
+
+
 QUOTA_SCHEDULER_COMMANDS = frozenset(
     {
         "should-run",
@@ -63,6 +72,42 @@ class QuotaCommandContext:
     operator_inbox_urgency_projector: Callable[..., dict[str, object]]
     detail_sections: frozenset[str]
     heartbeat_turn_id: str | None
+
+
+class LiveAdmissionInputs(TypedDict):
+    registry_path: Path
+    runtime_root: Path
+    goal_id: str
+    agent_id: str | None
+    bounded_research_frontier_projector: BoundedResearchFrontierProjector
+    progress_review_context_reader: ProgressReviewContextReader
+    interaction_projection_hooks: tuple[InteractionProjectionHookRegistration, ...]
+
+
+def live_admission_inputs(
+    *, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str | None,
+    prefix_hooks: tuple[InteractionProjectionHookRegistration, ...] = (),
+) -> LiveAdmissionInputs:
+    """Bind the scope and its read-only providers once for Quota and Turn admission.
+
+    Pass readers, never their results. Each decision still sees fresh evidence.
+    Ingress, workspace, ownership and settlement stay with the calling route.
+    """
+    from ..capabilities.progress_review.context import external_progress_review_context
+    from .quota import _export
+
+    report = _export("periodic_report_pending_intent_interaction_hook")(
+        registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
+    )
+    return {
+        "registry_path": registry_path,
+        "runtime_root": runtime_root,
+        "goal_id": goal_id,
+        "agent_id": agent_id,
+        "bounded_research_frontier_projector": _export("project_live_explore_composition_frontier"),
+        "progress_review_context_reader": external_progress_review_context,
+        "interaction_projection_hooks": (*prefix_hooks, report),
+    }
 
 
 def scheduler_execution_context_from_args(
