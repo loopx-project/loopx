@@ -542,7 +542,8 @@ def _pending_replan(
     if candidate:
         return candidate
     record_check(service.controller, actor["session_id"], "scheduled" if due else "blocked",
-                 action=EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value, next_eligible_at_ms=due)
+                 action=EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value, next_eligible_at_ms=due,
+                 **_inbox_binding_drift_facts(guard))
     return None
 
 
@@ -855,7 +856,7 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
         if repair:
             from .managed_worktree import prepare_worktree
 
-            record_check(controller, sid, "workspace_required")
+            record_check(controller, sid, "workspace_required", **drift_facts)
             if attempt or repair.get("workspace_repair_allowed") is not True:
                 raise ValueError("the registered project still requires an independent worktree")
             actor = prepare_worktree(service, actor, dict(repair), enrolling=enrolling)
@@ -868,9 +869,9 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
             if enrolling:
                 obligation = _replan_obligation(guard)
                 if not obligation:
-                    record_check(controller, sid, "blocked", action=known)
+                    record_check(controller, sid, "blocked", action=known, **drift_facts)
                 elif _pending_replan(service, actor, guard, obligation):
-                    record_check(controller, sid, "eligible", action=known)
+                    record_check(controller, sid, "eligible", action=known, **drift_facts)
             return actor, guard
         supported = action in (EffectiveAction.NORMAL_RUN.value, EffectiveAction.LARK_INBOX_REPLY_DUE.value)
         record_check(controller, sid, "eligible" if guard.get("should_run") is True and supported
@@ -906,7 +907,13 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         if (guard.get("should_run") is True or action in _IDLE_MATERIAL_REVIEW_ACTIONS) and cold_writer_busy(
             service.controller, session_row,
         ):
-            record_check(service.controller, session, "waiting", reason="session_busy")
+            record_check(
+                service.controller,
+                session,
+                "waiting",
+                reason="session_busy",
+                **_inbox_binding_drift_facts(guard),
+            )
             return None
         if guard.get("should_run") is not True:
             if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
@@ -926,7 +933,13 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     if action == "autonomous_replan_required":
         obligation = _replan_obligation(guard)
         if not obligation:
-            record_check(service.controller, session, "blocked", action=action)
+            record_check(
+                service.controller,
+                session,
+                "blocked",
+                action=action,
+                **_inbox_binding_drift_facts(guard),
+            )
             return None
         operation = _pending_replan(service, actor, guard, obligation)
         if not operation:
@@ -971,9 +984,20 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         operation, due = observation_window(service, actor, source, guard)
         if not operation:
             if due:
-                record_check(service.controller, session, "scheduled", next_eligible_at_ms=int(due.timestamp() * 1000))
+                record_check(
+                    service.controller,
+                    session,
+                    "scheduled",
+                    next_eligible_at_ms=int(due.timestamp() * 1000),
+                    **_inbox_binding_drift_facts(guard),
+                )
             else:
-                record_check(service.controller, session, "admission_failed")
+                record_check(
+                    service.controller,
+                    session,
+                    "admission_failed",
+                    **_inbox_binding_drift_facts(guard),
+                )
             return None
         accepted, created = service.submit(
             session, agent_id=agent, operation_id=operation, todo_id=selected_todo_id,
