@@ -557,6 +557,7 @@ def _next_advancement(
     on_limit: Callable[[int], None] | None = None,
     recover: Recover | None = None,
     max_turns: int | None = None,
+    drift_facts: Mapping[str, Any] | None = None,
 ) -> str | None:
     """One bounded attempt chain per revision. A suggestion is never an execution receipt."""
     # Keep the first admission and the final attempt paired, even on a retry.
@@ -640,7 +641,7 @@ def _next_advancement(
             # A missing earlier selection in an already advanced sequence
             # is an admission failure, not the wait of an excluded sibling.
             if choices and controller is not None and following is not None:
-                record_check(controller, actor["session_id"], "admission_failed")
+                record_check(controller, actor["session_id"], "admission_failed", **(drift_facts or {}))
             return None
         receipt = result.get("receipt")
         lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else None
@@ -926,6 +927,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
                 return delivered
         # Already delivered via steering or enqueue. Recheck once with reply
         # preemption cleared, keeping the same execution context for binding.
+    drift_facts = _inbox_binding_drift_facts(guard)
     operation: str | None
     if action == "autonomous_replan_required":
         obligation = _replan_obligation(guard)
@@ -935,7 +937,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
                 session,
                 "blocked",
                 action=action,
-                **_inbox_binding_drift_facts(guard),
+                **drift_facts,
             )
             return None
         operation = _pending_replan(service, actor, guard, obligation)
@@ -986,14 +988,14 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
                     session,
                     "scheduled",
                     next_eligible_at_ms=int(due.timestamp() * 1000),
-                    **_inbox_binding_drift_facts(guard),
+                    **drift_facts,
                 )
             else:
                 record_check(
                     service.controller,
                     session,
                     "admission_failed",
-                    **_inbox_binding_drift_facts(guard),
+                    **drift_facts,
                 )
             return None
         accepted, created = service.submit(
@@ -1019,7 +1021,13 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     def retained_wait(read_only: bool) -> None:
         nonlocal has_wait
         has_wait = True
-        record_check(service.controller, session, "retained_wait", **({"task_read_only": True} if read_only else {}))
+        record_check(
+            service.controller,
+            session,
+            "retained_wait",
+            **({"task_read_only": True} if read_only else {}),
+            **drift_facts,
+        )
 
     def decision_for(todo_id: str, turn_id: str) -> Mapping[str, Any] | None:
         return _bound_continuation_decision(
@@ -1047,10 +1055,10 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     index = managed_history(service.store, session, revisions)
     revisions = persisted_revisions(service.store, service.controller, actor, revisions, index=index)
     if len(rows) != len(revisions):
-        record_check(service.controller, session, "admission_failed")
+        record_check(service.controller, session, "admission_failed", **drift_facts)
         rows = [row for row in rows if row["todo_id"] in revisions]
     if settle_displaced_progress(service, actor, revisions, history):
-        record_check(service.controller, session, "checking")
+        record_check(service.controller, session, "checking", **drift_facts)
         return None
     # A previous choice stays stopped even when the remaining portfolio
     # no longer requires an explicit selection.
@@ -1066,7 +1074,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     if execution_holds:
         rows = [row for row in rows if row["todo_id"] not in execution_holds]
         if not rows:
-            record_check(service.controller, session, "waiting")
+            record_check(service.controller, session, "waiting", **drift_facts)
             return None
     if len(rows) > 1 and action_portfolio_requires_explicit_selection(guard):
         # Existing retained attempts stay retained. With a single remaining
@@ -1090,6 +1098,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
                 decision_for=decision_for, on_wait=retained_wait,
                 recover=recovery_probe(service, actor, choices=revisions),
                 on_retained=retain, controller=service.controller, choices=revisions, index=index,
+                drift_facts=drift_facts,
             )
             if operation is None:
                 retained = followup.get("exclude_todo_id")

@@ -525,3 +525,106 @@ def test_prepare_continuation_preserves_inbox_warning_during_autonomous_replan(
     assert "inbox_binding_drifted" not in replan_clean
     assert "inbox_binding_status" not in replan_clean
     assert "inbox_binding_blocker" not in replan_clean
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_advance_idle_session_retained_wait_preserves_and_clears_inbox_drift_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Idle retained_wait readback keeps inbox drift flags without launching extra turns and clears on restore."""
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from tests import test_native_steward_turn_host as host_mod
+
+    steward = request.getfixturevalue("steward")
+    wait_candidate = {
+        "result_kind": "wait",
+        "classification": "observation",
+        "summary": "Waiting on external evidence before completing.",
+        "next_action": "Wait for the next external update.",
+    }
+    service, session, actor, _todo_id, _observation, capture = host_mod.managed_fixture(
+        steward,
+        tmp_path,
+        monkeypatch,
+        provider,
+        validator=False,
+        candidate=wait_candidate,
+    )
+    store, runtime, *_ = steward
+    sid = session["session_id"]
+    goal_id = actor["goal_id"]
+    agent_id = actor["agent_id"]
+
+    reg = json.loads(runtime.registry_path.read_text(encoding="utf-8"))
+    goal_repo = next(Path(g["repo"]) for g in reg["goals"] if g["id"] == goal_id)
+    inbox_cfg = _write_valid_inbox_config(
+        goal_repo / ".loopx" / "config" / f"inbox-retained-{provider}.json"
+    )
+    original_cfg_text = inbox_cfg.read_text(encoding="utf-8")
+    configured = host_mod.cli(
+        runtime,
+        "configure-goal",
+        "--goal-id",
+        goal_id,
+        "--lark-event-inbox-config",
+        str(inbox_cfg.relative_to(goal_repo)),
+        "--lark-event-inbox-agent-id",
+        agent_id,
+        "--execute",
+    )
+    assert configured.get("ok") is True, configured
+
+    service.configure_continuation(sid, agent_id=agent_id, continue_goal=True)
+    first_turn = continuation.advance_idle_session(service, actor)
+    assert first_turn is not None
+    completed = host_mod.finish(runtime, first_turn)
+    assert completed["response"]["native_loopx"]["status"] == "committed", completed
+    capture_after_wait = capture.stat().st_size
+
+    # 1. Clean config: preview + idle check -> retained_wait, task_read_only=True, no drift flags.
+    clean_preview = service.prepare_continuation(sid, agent_id=agent_id)["continuation"]
+    assert "inbox_binding_drifted" not in clean_preview
+    assert continuation.advance_idle_session(service, actor) is None
+    assert capture.stat().st_size == capture_after_wait
+    clean_inspect = service.inspect(sid, agent_id=agent_id)["continuation"]
+    clean_status = continuation.continuation_status(runtime, store.load_session(sid))
+    for observed in (clean_inspect, clean_status):
+        assert observed["state"] == "retained_wait", observed
+        assert observed.get("task_read_only") is True, observed
+        assert "inbox_binding_drifted" not in observed
+        assert "inbox_binding_status" not in observed
+        assert "inbox_binding_blocker" not in observed
+
+    # 2. Mutated config (trailing space): preview + idle check -> retained_wait keeps drift flags, no new turn.
+    inbox_cfg.write_text(original_cfg_text + " ", encoding="utf-8")
+    drifted_preview = service.prepare_continuation(sid, agent_id=agent_id)["continuation"]
+    assert drifted_preview["inbox_binding_drifted"] is True, drifted_preview
+    assert drifted_preview["inbox_binding_status"] == "drifted", drifted_preview
+    assert continuation.advance_idle_session(service, actor) is None
+    assert capture.stat().st_size == capture_after_wait
+    drifted_inspect = service.inspect(sid, agent_id=agent_id)["continuation"]
+    drifted_status = continuation.continuation_status(runtime, store.load_session(sid))
+    for observed in (drifted_inspect, drifted_status):
+        assert observed["state"] == "retained_wait", observed
+        assert observed.get("task_read_only") is True, observed
+        assert observed["inbox_binding_drifted"] is True, observed
+        assert observed["inbox_binding_status"] == "drifted", observed
+        assert observed["inbox_binding_blocker"] == "agent_lark_inbox_config_binding_drift", observed
+
+    # 3. Restored config: preview + idle check -> retained_wait clears drift flags, no new turn.
+    inbox_cfg.write_text(original_cfg_text, encoding="utf-8")
+    restored_preview = service.prepare_continuation(sid, agent_id=agent_id)["continuation"]
+    assert "inbox_binding_drifted" not in restored_preview
+    assert continuation.advance_idle_session(service, actor) is None
+    assert capture.stat().st_size == capture_after_wait
+    restored_inspect = service.inspect(sid, agent_id=agent_id)["continuation"]
+    restored_status = continuation.continuation_status(runtime, store.load_session(sid))
+    for observed in (restored_inspect, restored_status):
+        assert observed["state"] == "retained_wait", observed
+        assert observed.get("task_read_only") is True, observed
+        assert "inbox_binding_drifted" not in observed
+        assert "inbox_binding_status" not in observed
+        assert "inbox_binding_blocker" not in observed
