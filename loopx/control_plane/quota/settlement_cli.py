@@ -103,8 +103,7 @@ def reconcile_existing_heartbeat_receipt(
         rollout_todo_id = existing_todo_id
         rollout_replan_obligation_id = existing_replan_obligation_id
     else:
-        rollout_todo_id = quota_rollout_todo_id(payload, args)
-        rollout_replan_obligation_id = quota_rollout_replan_obligation_id(
+        rollout_todo_id, rollout_replan_obligation_id = quota_rollout_settlement_binding(
             payload, args
         )
     if rollout_todo_id or rollout_replan_obligation_id:
@@ -293,14 +292,6 @@ def render_existing_heartbeat_receipt_payload(
     }
 
 
-def quota_rollout_todo_id(
-    payload: Mapping[str, object],
-    args: argparse.Namespace,
-) -> str | None:
-    todo_id, _ = quota_rollout_settlement_binding(payload, args)
-    return todo_id
-
-
 def quota_rollout_settlement_binding(
     payload: Mapping[str, object],
     args: argparse.Namespace,
@@ -369,14 +360,6 @@ def quota_rollout_settlement_binding(
 
     replan_packet = mapping_or_empty(payload.get("replan_action_packet"))
     return None, normalize_todo_replan_obligation_id(replan_packet.get("obligation_id"))
-
-
-def quota_rollout_replan_obligation_id(
-    payload: Mapping[str, object],
-    args: argparse.Namespace,
-) -> str | None:
-    _, replan_obligation_id = quota_rollout_settlement_binding(payload, args)
-    return replan_obligation_id
 
 
 def _cli_rollout_details(

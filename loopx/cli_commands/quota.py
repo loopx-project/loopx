@@ -59,8 +59,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "loopx.control_plane.quota.settlement_cli": (
             "attach_spend_settlement_result",
             "quota_rollout_details",
-            "quota_rollout_replan_obligation_id",
-            "quota_rollout_todo_id",
+            "quota_rollout_settlement_binding",
             "reconcile_existing_heartbeat_receipt_for_turn",
             "render_existing_heartbeat_receipt_payload",
         ),
@@ -758,10 +757,9 @@ def _execute_quota_command(
             payload,
             heartbeat_turn_id=heartbeat_turn_id,
         )
-        rollout_todo_id = _export("quota_rollout_todo_id")(payload, args)
-        rollout_replan_obligation_id = _export("quota_rollout_replan_obligation_id")(
-            payload, args
-        )
+        rollout_todo_id, rollout_replan_obligation_id = _export(
+            "quota_rollout_settlement_binding"
+        )(payload, args)
         rollout_details = _export("quota_rollout_details")(
             payload,
             args,
