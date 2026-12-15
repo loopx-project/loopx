@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, cast
 
 from .decision_summary import compact_quota_decision
@@ -557,3 +558,28 @@ def compact_quota_plan_cli_payload(
     return _reference_context(payload, task_title=False, explore_guidance=False, diagnostics={
         "agent_detail": "agent-todos" in detail_sections,
         "user_detail": "user-todos" in detail_sections})
+
+
+def extract_inbox_binding_drift_facts(quota_guard: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract public-safe Lark inbox binding drift/unavailability facts from a Quota decision."""
+    boundary = quota_guard.get("goal_boundary")
+    caps = boundary.get("capabilities") if isinstance(boundary, Mapping) else None
+    inbox = caps.get("lark_event_inbox") if isinstance(caps, Mapping) else None
+    if not isinstance(inbox, Mapping):
+        return {}
+    binding = inbox.get("binding") if isinstance(inbox.get("binding"), Mapping) else {}
+    urgency = inbox.get("urgency") if isinstance(inbox.get("urgency"), Mapping) else {}
+    blocker = str(urgency.get("blocker") or "").strip()
+    if binding.get("attention_required") is True or blocker == "agent_lark_inbox_config_binding_drift":
+        return {
+            "inbox_binding_drifted": True,
+            "inbox_binding_status": str(binding.get("status") or "drifted"),
+            "inbox_binding_blocker": blocker or "agent_lark_inbox_config_binding_drift",
+        }
+    if binding.get("config_available") is False:
+        return {
+            "inbox_binding_drifted": True,
+            "inbox_binding_status": "unavailable",
+            "inbox_binding_blocker": blocker or "lark_inbox_config_unavailable",
+        }
+    return {}

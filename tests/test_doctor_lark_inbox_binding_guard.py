@@ -284,10 +284,53 @@ def test_continuation_status_and_supervisor_drift_inspection_surface_inbox_bindi
         "goal_boundary": {
             "capabilities": {
                 "lark_event_inbox": {
-                    "binding": {"status": "verified", "attention_required": False},
+                    "binding": {"status": "verified", "config_available": True, "attention_required": False},
                     "urgency": {"reply_due": False},
                 }
             }
         }
     }
     assert continuation._inbox_binding_drift_facts(clean_guard) == {}
+
+    # Goal-level config without a pinned digest: missing file reports unavailable, restored file clears alert.
+    missing_goal_cfg_guard = {
+        "goal_boundary": {
+            "capabilities": {
+                "lark_event_inbox": {
+                    "binding": {
+                        "status": "unbound",
+                        "config_available": False,
+                        "attention_required": False,
+                    },
+                    "urgency": {"projection_status": "unavailable"},
+                }
+            }
+        }
+    }
+    unavailable_facts = continuation._inbox_binding_drift_facts(missing_goal_cfg_guard)
+    assert unavailable_facts == {
+        "inbox_binding_drifted": True,
+        "inbox_binding_status": "unavailable",
+        "inbox_binding_blocker": "lark_inbox_config_unavailable",
+    }
+    continuation.record_check(ctrl, "sess-2", "eligible", action="normal_run", **unavailable_facts)
+    missing_status = continuation.continuation_status(ctrl, {"session_id": "sess-2"})
+    assert missing_status["state"] == "eligible"
+    assert missing_status["inbox_binding_drifted"] is True
+    assert missing_status["inbox_binding_status"] == "unavailable"
+
+    restored_goal_cfg_guard = {
+        "goal_boundary": {
+            "capabilities": {
+                "lark_event_inbox": {
+                    "binding": {
+                        "status": "unbound",
+                        "config_available": True,
+                        "attention_required": False,
+                    },
+                    "urgency": {"reply_due": False},
+                }
+            }
+        }
+    }
+    assert continuation._inbox_binding_drift_facts(restored_goal_cfg_guard) == {}

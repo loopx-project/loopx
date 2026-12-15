@@ -677,21 +677,9 @@ def record_check(controller: Any, session_id: str, state: str, **facts: Any) -> 
 
 
 def _inbox_binding_drift_facts(guard: Mapping[str, Any]) -> dict[str, Any]:
-    boundary = guard.get("goal_boundary")
-    caps = boundary.get("capabilities") if isinstance(boundary, Mapping) else None
-    inbox = caps.get("lark_event_inbox") if isinstance(caps, Mapping) else None
-    if not isinstance(inbox, Mapping):
-        return {}
-    binding = inbox.get("binding") if isinstance(inbox.get("binding"), Mapping) else {}
-    urgency = inbox.get("urgency") if isinstance(inbox.get("urgency"), Mapping) else {}
-    blocker = str(urgency.get("blocker") or "").strip()
-    if binding.get("attention_required") is True or blocker == "agent_lark_inbox_config_binding_drift":
-        return {
-            "inbox_binding_drifted": True,
-            "inbox_binding_status": str(binding.get("status") or "drifted"),
-            "inbox_binding_blocker": blocker or "agent_lark_inbox_config_binding_drift",
-        }
-    return {}
+    from ...control_plane.quota.cli_projection import extract_inbox_binding_drift_facts
+
+    return extract_inbox_binding_drift_facts(guard)
 
 
 def record_deferred_check(controller: Any, session_id: str) -> None:
