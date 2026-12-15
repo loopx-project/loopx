@@ -3,11 +3,11 @@ import type { Thread } from '../api';
 import { localeTag, t } from '../i18n';
 import { applyAgentHandoff, LoopxError, previewAgentHandoff, type AgentHandoff, type AgentHandoffPreview, type HandoffCadence } from '../loopx/launch';
 import { Dialog } from './Dialog';
-import { Popover } from './Popover';
-import { IconCheck, IconChevron } from './icons';
+import { HandoffChoice, HandoffPicker, type HandoffSelection } from './HandoffPicker';
 
 function failure(err: unknown) {
   switch (err instanceof LoopxError ? err.code : '') {
+    case 'handoff_destination': return t('loopx.switch.modelChanged');
     case 'handoff_owner': case 'handoff_local_only': return t('loopx.handoff.owner');
     case 'handoff_subscription': return t('loopx.handoff.subscriptionError');
     case 'handoff_busy': return t('loopx.handoff.busy');
@@ -40,21 +40,6 @@ export function cadenceLabel(cadence: HandoffCadence, { showNext = true } = {}) 
   return t('loopx.handoff.minimum', duration) + (next ? ' · ' + t('loopx.handoff.earliest', next) : '');
 }
 
-export function HandoffChoice({ label, items, value, onChange, locked, placeholder }: {
-  label: string; items: Array<{ id: string; label: string }>; value: string; onChange: (id: string) => void; locked: boolean; placeholder?: string;
-}) {
-  const current = items.find(item => item.id === value)?.label ?? placeholder ?? value;
-  return <div className="agent-handoff-row"><span>{label}</span>
-    <Popover label={label} triggerLabel={`${label} · ${current}`} align="end" placement="below" disabled={locked}
-      triggerClassName="ghost" trigger={<>{current}{!locked && <IconChevron open size={14} />}</>}>
-      {close => items.map(item => <button type="button" key={item.id} className="pop-item compact"
-        onClick={() => { onChange(item.id); close(); }} aria-pressed={item.id === value}>
-        <span className="pop-item-label">{item.label}</span>{item.id === value && <IconCheck size={15} />}
-      </button>)}
-    </Popover>
-  </div>;
-}
-
 export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
   thread: Thread; token: string; onClose: () => void; onOpen: (result: AgentHandoff) => void;
 }) {
@@ -62,6 +47,7 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState('');
   const [subscription, setSubscription] = useState('');
+  const [selection, setSelection] = useState<HandoffSelection>({ id: '' });
   const [autoContinue, setAutoContinue] = useState(true);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
@@ -79,6 +65,7 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
       if (controller.signal.aborted) return;
       if (value.handoff?.phase === 'completed') return current.current(value.handoff);
       const first = value.models[0];
+      setSelection({ id: value.handoff?.destination?.executor ?? value.destinations?.[0]?.from ?? '' });
       setModel(value.handoff?.model ?? first.id);
       setSubscription(value.handoff?.subscriptionSlot ?? '');
       setEffort(value.handoff?.effort ?? (first.efforts.includes('high') ? 'high' : first.efforts[0]));
@@ -93,13 +80,18 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
     wake.autoHandover && t('loopx.handoff.autoHandover'), wake.schedules > 0 && t('loopx.handoff.schedules', wake.schedules)]
     .filter(Boolean).join(' · ');
   const options = preview?.models.find(item => item.id === model)?.efforts ?? [];
+  const reader = preview?.destinations?.[0]?.from;
+  const external = !!preview?.handoff?.destination || (!!reader && selection.id !== reader);
+  const destination = preview?.handoff?.destination ?? (external && selection.choice ? {
+    executor: selection.id, model: selection.choice.value, effort: selection.choice.effort ?? null, confirmUnrestricted: true,
+  } : undefined);
   const submit = async () => {
     if (error) { setAttempt(n => n + 1); return; }
-    if (!preview || running) return;
+    if (!preview || running || (external && !destination)) return;
     setRunning(true);
     try {
       const result = await applyAgentHandoff(token, thread.id, {
-        model, effort, revision: preview.revision, autoContinue, ...(subscription ? { subscriptionSlot: subscription } : {}),
+        model, effort, destination, revision: preview.revision, autoContinue, ...(subscription ? { subscriptionSlot: subscription } : {}),
       });
       if (visible.current) current.current(result.handoff);
     } catch (err) {
@@ -109,9 +101,9 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
     }
   };
   const locked = running || Boolean(preview?.handoff) || Boolean(error);
-  return <Dialog className="agent-handoff" title={t('loopx.handoff.title')}
-    confirmLabel={error ? t('common.retry') : running ? t('loopx.handoff.progress') : t(preview?.handoff ? 'loopx.handoff.resume' : 'loopx.handoff.confirm')}
-    confirmDisabled={!error && (!preview || running || !options.includes(effort))}
+  return <Dialog className="agent-handoff" danger={external} title={t('loopx.handoff.title')}
+    confirmLabel={error ? t('common.retry') : running ? t('loopx.handoff.progress') : t(external ? 'loopx.switch.confirm' : preview?.handoff ? 'loopx.handoff.resume' : 'loopx.handoff.confirm')}
+    confirmDisabled={!error && (!preview || running || !options.includes(effort) || (external && !destination))}
     hideCancel={running} onCancel={onClose} onConfirm={() => void submit()}>
     <p className="dialog-message">{thread.title}</p>
     <div className="agent-handoff-content" aria-busy={!preview && !error}>
@@ -120,6 +112,14 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
         {preview.updatedAt && <div className="agent-handoff-row"><span>{t('loopx.handoff.updated')}</span>
           <time dateTime={preview.updatedAt}>{new Date(preview.updatedAt).toLocaleString(localeTag(), { dateStyle: 'medium', timeStyle: 'short' })}</time></div>}
         {stopping && <div className="agent-handoff-row"><span>{t('loopx.handoff.stopping')}</span><strong>{stopping}</strong></div>}
+        {preview.handoff?.destination ? <>
+          <div className="agent-handoff-row"><span>{t('loopx.switch.target')}</span>
+            <strong>{[destination?.executor, destination?.model, destination?.effort].filter(Boolean).join(' · ')}</strong></div>
+          <p className="agent-handoff-note">{t('loopx.switch.permission', selection.id)}</p>
+        </> : !preview.handoff && !!preview.destinations?.length && <HandoffPicker token={token}
+          reader={reader} goalId={preview.goalId} destinations={preview.destinations} locked={locked}
+          selection={selection} change={setSelection} />}
+        {external && <p className="agent-handoff-note">{t('loopx.switch.reader')}</p>}
         {(subscription || !!preview.subscriptionSlots?.length) && <HandoffChoice label={t('loopx.handoff.subscription')}
           items={[{ id: '', label: t('loopx.handoff.accountDefault') },
             ...(preview.subscriptionSlots ?? []).map(id => ({ id, label: id }))]}
