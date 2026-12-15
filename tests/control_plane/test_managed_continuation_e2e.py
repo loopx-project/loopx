@@ -684,12 +684,13 @@ def _check_final_recovery(controller, failed, recovered, choices, monkeypatch):
     original = failed["response"]["native_loopx"]
     chosen = choices[0]
     assert recovered["replayed"] is True
-    with monkeypatch.context() as patch:
-        patch.setattr(managed_retry, "DEFAULT_BOUNDED_PROGRESS_MAX_TURNS", 1)
-        assert managed_retry.held_choice_ids(store, row, actor, guard, revisions) == {chosen}
-        changed = {**revisions, chosen: "advancement." + "e" * 40}
-        assert not managed_retry.held_choice_ids(store, row, actor, guard, changed)
+    # Recovery has already settled this progress. It is not a retained
+    # stop, even when this is the sole completed step in the conversation.
+    assert not managed_retry.held_choice_ids(store, row, actor, guard, revisions)
+    changed = {**revisions, chosen: "advancement." + "e" * 40}
+    assert not managed_retry.held_choice_ids(store, row, actor, guard, changed)
 
+    # Explicit finite budgets still require the original matching proof.
     check = ScheduledTurnCheck(original, exhausted=True, recovered_progress=recovered)
     invalid = [
         check._replace(exhausted=False), check._replace(recovered_progress=None),

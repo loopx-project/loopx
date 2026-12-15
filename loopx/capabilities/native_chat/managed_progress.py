@@ -372,9 +372,7 @@ def settle_displaced_progress(
     service: Any, actor: dict[str, Any], revisions: Mapping[str, str], history: list[dict[str, Any]],
 ) -> bool:
     """Only consider interrupted automatic steps on this runnable revision, newest first."""
-    from ...control_plane.turn_driver.loop_controller import DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
-    from .managed_retry import ADVANCEMENT_PROGRESS_STEP_PREFIX
-    from .steward_monitor_turns import ADVANCEMENT_ATTEMPT_SUFFIXES
+    from .managed_retry import advancement_operation
     from .steward_followup_reconcile import has_steward_delivery_output
 
     pending = dict(revisions)
@@ -388,9 +386,7 @@ def settle_displaced_progress(
         base = pending.pop(todo, None) if isinstance(todo, str) else None
         if not i or not base or not _failure(turn):
             continue
-        base = "managed." + base
-        if any(turn.get("client_turn_id") == base + (f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}" if step else "") + suffix
-               for step in range(DEFAULT_BOUNDED_PROGRESS_MAX_TURNS) for suffix in ADVANCEMENT_ATTEMPT_SUFFIXES):
+        if advancement_operation(turn.get("client_turn_id"), base):
             if _settle(service, actor, turn, history[:i]):
                 return True
     return False

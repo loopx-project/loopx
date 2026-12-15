@@ -1167,26 +1167,24 @@ def test_idle_pumps_use_scheduler_deadlines_without_dispatch(
     }
 
 
-@pytest.mark.parametrize("status,kind,replayed,capped,wake", [
+@pytest.mark.parametrize("status,kind,replayed,later_step,wake", [
     ("committed", "validated_progress", False, False, True),
     ("committed", "replan_required", False, False, True),
     ("committed", "wait", False, False, False),
     ("failed", "validated_progress", False, False, False),
     ("committed", "validated_progress", True, False, False),
-    # The last automatic slot checks for a review without admitting additional work.
+    # Later progress still requests a fresh Quota check.
     ("committed", "validated_progress", False, True, True),
 ])
 def test_managed_wake_retains_other_sessions_and_failure_deadlines(
-    tmp_path: Path, status: str, kind: str, replayed: bool, capped: bool, wake: bool,
+    tmp_path: Path, status: str, kind: str, replayed: bool, later_step: bool, wake: bool,
 ) -> None:
-    from loopx.control_plane.turn_driver.loop_controller import DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
-
     ctrl = _StubController(tmp_path)
     cache = {"session.original": 1060.0, "session.other": 1050.0, "failure.continuation.session.original": 1120.0}
     setattr(ctrl, "_steward_monitor_next_check", cache)
     client = "managed.advancement.example"
-    if capped:
-        client += f".progress.{DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1}"
+    if later_step:
+        client += ".progress.10"
     steward_monitor_pump.wake_managed_continuation(_as_controller(ctrl), "original", {
         "status": "completed", "client_turn_id": client, "_automatic_continuation": True,
         "response": {"native_loopx": {"status": status, "result_kind": kind, "replayed": replayed}},

@@ -117,12 +117,26 @@ automatic execution.
 写回沿原结算计划收尾，仍支持符合条件的免扣额收尾。扣额责任方因窗口已满拒绝扣额时，
 等额度恢复后重试同一笔结算。Owner Stop 和零算力暂停自动执行。
 
-The product and benchmark runners default to review after **6 settled effective
+The product and benchmark runners default to autonomous replanning after **6 settled effective
 work Turns** in both standard and fine-grained modes. This changes the previous
-product threshold of five Turns and benchmark threshold of three Turns. Review
+product threshold of five Turns and benchmark threshold of three Turns. Replanning
 can occur while a long Todo remains open; it does not count completed Todos.
 TurnEnvelope is not required. These are deterministic thresholds, not random
 averages or counts of model messages, tool calls, or heartbeat wakeups.
+
+When a replan retains an open Todo, managed sessions continue on its existing
+revision. The eighth Turn has no special meaning. Quota sets the cadence and
+admits each new Turn. The Turn controller qualifies execution and settlement
+evidence. The managed host wakes the session and dispatches one admitted step.
+Explicit budgets, stops, leases and retry limits still apply. Persisted
+`periodic_review_due` and `.review.N` identifiers remain readable. Here they
+refer to autonomous replanning, separate from PR and inbox material reviews.
+
+自主重规划保留当前 Todo 时，托管会话沿用原修订继续推进。第八轮没有额外的
+等待或重规划。Quota 决定周期与每轮准入，Turn Controller 核验执行和结算证据，
+托管宿主唤醒会话并调度获准的一步。显式预算、停止、租约和重试限制仍然有效。
+历史标识 `periodic_review_due` 和 `.review.N` 保持可读，此处指自主重规划，
+与 PR 评审、收件箱材料审阅相互独立。
 
 The shared TypeScript history owner counts distinct, settled work Turns for the
 same Agent after its latest accepted replan acknowledgement. An accepted negative
