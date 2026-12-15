@@ -410,7 +410,9 @@ def attach_auxiliary_monitor_settlement_resume(
         result, readback, registry_path=registry_path, runtime_root=runtime_root, goal_ref=goal_ref,
     )
     identity, progress = readback.identity.value, readback.progress
-    prefix = "loopx" + (f" --registry {shlex.quote(str(registry_path))}" if registry_path is not None else "")
+    prefix = shlex.join(loopx_cli_argv())
+    if registry_path is not None:
+        prefix += f" --registry {shlex.quote(str(registry_path))}"
     prefix += f" --runtime-root {shlex.quote(str(runtime_root))}"
     plan = build_receipt_bound_cli_settlement_plan(
         readback, runtime_root=runtime_root, command_prefix=prefix, goal_ref=goal_ref,
