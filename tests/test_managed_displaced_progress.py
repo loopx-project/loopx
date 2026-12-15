@@ -215,3 +215,62 @@ def test_recovered_sibling_preserves_the_selection_that_displaced_progress(stewa
     charges = [row["effect_ref"] for line in index.read_text().splitlines()
                if (row := json.loads(line))["classification"] == "quota_slot_spent"]
     assert charges == [value["receipt"]["settlement_effect_id"] + "#quota_spend" for value in (confirmed, result)]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_automatic_choice_keeps_leased_sibling_out_until_release(steward, tmp_path, monkeypatch, provider):
+    from test_native_steward_turn_host import managed_fixture
+
+    service, session, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    sid, agent = session["session_id"], owner["agent_id"]
+    cli(runtime, "handoff-mode", "set", "--goal-id", owner["goal_id"], "--mode", "hard_lease")
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+    sibling = _add_sibling(runtime, actor)
+    guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+    assert continuation.action_portfolio_requires_explicit_selection(guard)
+    available = guard["selected_todo"]["todo_id"]
+    (held,) = {task, sibling} - {available}
+    target = ["--goal-id", owner["goal_id"], "--todo-id", held]
+    lease = cli(runtime, "task-lease", "acquire", *target, "--owner", agent,
+                "--idempotency-key", "managed-session.earlier")["lease"]
+    before = capture.read_bytes()
+    offered = []
+
+    def observe(*args, **kwargs):
+        offered.append(kwargs)
+        return {}, False
+
+    # Observe the actual handoff before any choice prompt can consume an attempt.
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "submit", observe)
+        for _ in range(2):
+            assert continuation.advance_idle_session(service, actor) is None
+        assert [row.get("todo_id") for row in offered] == [available, available]
+        assert offered[0]["operation_id"] == offered[1]["operation_id"]
+        assert all("_advancement_choices" not in row for row in offered)
+        assert cli(runtime, "task-lease", "inspect", *target)["lease"] == lease
+        released = cli(runtime, "task-lease", "release", *target, "--owner", agent,
+            "--expected-version", str(lease["version"]), "--idempotency-key", lease["idempotency_key"])
+        assert continuation.advance_idle_session(service, actor) is None
+        choices = offered[-1]["_advancement_choices"]
+        assert set(choices) == {task, sibling}
+        assert continuation.current_advancement_choice(store, runtime, actor, choices, held, guard)
+        # Recheck the offered revision when a different Turn takes it
+        # between opening the choice and binding the selected work.
+        cli(runtime, "task-lease", "acquire", *target, "--owner", agent,
+            "--idempotency-key", "managed-session.later", "--expected-version", str(released["lease"]["version"]))
+        assert not continuation.current_advancement_choice(store, runtime, actor, choices, held, guard)
+        assert continuation.current_advancement_choice(store, runtime, actor, choices, available, guard)
+    assert capture.read_bytes() == before
+
+    # A real preparatory claim on the free sibling is still transferable.
+    cli(runtime, "todo", "claim", "--goal-id", owner["goal_id"], "--todo-id", available,
+        "--agent-id", agent, "--claimed-by", agent)
+    turn = continuation.advance_idle_session(service, actor)
+    assert turn and turn["loopx_request"]["todo_id"] == available
+    done = runtime.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=45)
+    result = done["response"]["native_loopx"]
+    assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+    assert cli(runtime, "task-lease", "inspect", *target)["lease"]["idempotency_key"] == "managed-session.later"

@@ -15,6 +15,7 @@ import {sealProjectionEnvelope, PROJECTION_ENVELOPE_SEAL_REQUEST} from "../proje
 import {canonicalAuthoritySha256, canonicalAuthorityJson, requireAuthorityStoreId} from "../coordination/authority_store_codec.ts";
 import {decodeTodoReadSource} from "./read_codec.ts";
 import {projectTodoQuotaPlanning} from "./quota_selection.ts";
+import {executionHolds} from "../work_items/execution_preparation.ts";
 import {matchesObservedLeaseWorkspace, observeLeaseWorktree} from "../work_items/task_lease_workspace.ts";
 import {authorityStoreSourceAuthority as sourceAuthorityFor, readAuthoritySnapshot} from "../coordination/authority_store.ts";
 import {canonicalAuthorityRouteFailure, requireCanonicalAuthority} from "../coordination/local_authority_write.ts";
@@ -38,7 +39,8 @@ export async function readCanonicalTodoProjection(input: JsonObject, dependencie
     !Array.isArray(contractFields) || !contractFields.length || new Set(contractFields).size !== contractFields.length ||
     contractFields.some(key => typeof key !== "string" || !/^[a-z][a-z0-9_]*$/.test(key))
   )) throw new EffectRuntimeRequestError("Todo contract fields require a read-only canonical summary");
-  const canonical = await collectCanonicalTodoSource(source, dependencies);
+  const observeHolds = input.kind === "query" && input.include_execution_holds === true;
+  const canonical = await collectCanonicalTodoSource(observeHolds ? {...source, include_leases: true} : source, dependencies);
   if (canonical.status !== "loaded") return {schema_version: TODO_READ_RESULT, canonical};
   const todos = canonical.todos;
   const guards = canonical.goal_acceptance_work_guards ?? {};
@@ -115,7 +117,12 @@ export async function readCanonicalTodoProjection(input: JsonObject, dependencie
         ...replay, field_digests: Object.fromEntries(Object.entries(requireJsonObject(projected.fields, "Todo fields"))
           .map(([key, field]) => [key, canonicalAuthoritySha256(field)]))}} : {})};
   }
-  return todoListPayload(input, originalRecords(canonical.todos), projected, canonical);
+  const result = await todoListPayload(input, originalRecords(canonical.todos), projected, canonical);
+  if (!observeHolds || !result.payload) return result;
+  const offered = originalRecords(requireJsonObject(result.payload, "Todo list").todos);
+  const agent = requireNonEmptyString(query.agent_id, "agent_id");
+  const at = new Date(requireNonEmptyString(input.read_observed_at, "read_observed_at"));
+  return {...result, execution_holds: executionHolds({...canonical, goal_id: source.goal_id}, offered, agent, at)};
 }
 
 function validateCanonicalSource(canonical: JsonObject, expected: JsonObject): void {
