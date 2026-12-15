@@ -198,7 +198,7 @@ export class AgentHandoff {
         requireHandoff(sameIntent, 'selection');
         checkpoint = { ...current, transferFrom: undefined };
       }
-      const [{ models, destinations }] = await Promise.all([this.core.options(origin.goalId), this.core.cadence(origin)]);
+      const [{ models, destinations, guardReading }] = await Promise.all([this.core.options(origin.goalId), this.core.cadence(origin)]);
       requireHandoff(models.some(m => m.id === model && m.efforts.includes(effort)), 'selection');
       requireHandoff(checkpoint?.phase !== 'creating', 'conflict');
       if (subscriptionSlot) requireHandoff((await this.core.subscriptions()).includes(subscriptionSlot), 'subscription');
@@ -245,20 +245,25 @@ export class AgentHandoff {
         if (!checkpoint.turnId) {
           requireHandoff(!view.active_turn && !view.session.active_turn_id || view.messages.some(m => m.role === 'user' && m.text === command), 'busy');
           const firstAttempt = checkpoint.promptDigest === undefined;
+          const stamp = view.session.updated_at;
+          requireHandoff(!guardReading || stamp?.trim(), 'receiver');
+          const previousStamp = checkpoint.receiverUpdatedAt;
           // Only a fresh proof on the unchanged receiver may replace the previous proof's timestamp.
-          const renew = firstAttempt && checkpoint.receiverUpdatedAt && checkpoint.receiverUpdatedAt === view.session.updated_at;
+          const renew = firstAttempt && previousStamp && previousStamp === stamp;
+          requireHandoff(!destination || !firstAttempt || !previousStamp || renew, 'receiver');
           checkpoint = save({ ...checkpoint, promptDigest: promptDigest(command),
             ...(renew && { receiverUpdatedAt: undefined }) });
           let turnId: string;
           try {
-            turnId = await this.core.submit(checkpoint, command);
+            turnId = await this.core.submit(checkpoint, command, guardReading ? stamp : undefined);
           } catch (err) {
             // A retry refusal cannot disprove a previous delivery with the same client ID.
             const body = err instanceof CoreError ? err.body : null;
             if (firstAttempt && body && typeof body === 'object'
               && 'turn_replay_safe' in body && body.turn_replay_safe === true
               && 'delivery_state' in body && body.delivery_state === 'not_delivered') {
-              save({ ...checkpoint, promptDigest: undefined });
+              save({ ...checkpoint, promptDigest: undefined, receiverUpdatedAt: previousStamp });
+              requireHandoff(!guardReading || !(err instanceof CoreError) || err.status !== 409, 'changed');
             }
             throw err;
           }

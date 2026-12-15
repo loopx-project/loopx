@@ -23,6 +23,11 @@ function nativeDestination(row: Row) {
     && modelValue(row.agent_id) && row.oar_runtime_id === (row.agent_id === 'agy-cli' ? 'antigravity' : row.agent_id);
 }
 
+export function supportsTurnPrecondition(adapters?: Row[]): boolean {
+  const readers = adapters?.filter(row => row.agent_id === 'codex');
+  return readers?.length === 1 && nativeDestination(readers[0]) && readers[0].supports_turn_precondition === true;
+}
+
 /** A registered endpoint must never inherit the authority of a similarly named built-in. */
 export function handoffDestinations(from: string, adapters: unknown): HandoffDestination[] {
   if (!Array.isArray(adapters)) return [];

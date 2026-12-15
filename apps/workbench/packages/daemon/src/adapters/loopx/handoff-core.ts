@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 import { HttpError } from '../../errors.js';
 import type { LoopxCli } from './status.js';
 import { CoreError } from './core.js';
-import { handoffDestinations, transferRequest, type TransferSelection } from './handoff-destination.js';
+import { handoffDestinations, supportsTurnPrecondition, transferRequest, type TransferSelection } from './handoff-destination.js';
 import { ManagedSessions, type ManagedSession } from './managed-sessions.js';
 import type { SessionOrigin } from './session-reader.js';
 
@@ -77,7 +77,8 @@ export class HandoffCore extends ManagedSessions {
       return typeof o.value === 'string' && o.value.trim() && efforts.length ? [{ id: o.value, label: o.label || o.value, efforts }] : [];
     });
     requireHandoff(options.length, 'executor');
-    return { models: options, destinations: handoffDestinations('codex', adapters) };
+    return { models: options, destinations: handoffDestinations('codex', adapters),
+      guardReading: supportsTurnPrecondition(adapters) };
   }
 
   async observe(goalId: string, host: SessionOrigin['host'], sessionId: string, previous?: HandoffCheckpoint, detached = false, pi?: SessionOrigin['pi']) {
@@ -190,9 +191,9 @@ export class HandoffCore extends ManagedSessions {
     return hooks !== 'absent' || watchdog && job.exists === true;
   }
 
-  async submit({ sessionId, clientTurnId }: HandoffCheckpoint, message: string) {
+  async submit({ sessionId, clientTurnId }: HandoffCheckpoint, message: string, updatedAt?: string) {
     const sent = await this.request<{ session_id: string; turn_id: string }>(`/api/chat/sessions/${sessionId}/turns`,
-      { message, client_turn_id: clientTurnId });
+      { message, client_turn_id: clientTurnId, ...(updatedAt !== undefined && { if_session_updated_at: updatedAt }) });
     requireHandoff(sent.session_id === sessionId && /^[a-f0-9]{32}$/.test(sent.turn_id), 'receiver');
     return sent.turn_id;
   }
