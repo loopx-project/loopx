@@ -469,13 +469,14 @@ export async function resolveQuotaDecisionEnvelope(payload, binding) {
   }
   if (["context_capture_navigation_v1", "context_capture_read_reference_v1", "context_delivery_v1"]
       .includes(decision.schema_version)) throw new Error("unresolved quota context")
-  // The extension probes readiness only. A work receipt cannot trigger a
-  // second Turn, even if a file reader was pointed at an admitted decision.
-  const agent = decision.agent_identity?.agent_id ?? decision.agent_id
-  if (binding && decision.should_run === true &&
-      (decision.heartbeat_receipt ||
-       ((wrapped || decision.goal_id !== undefined) && decision.goal_id !== binding.goalId) ||
-       (binding.agentId && (wrapped || agent !== undefined) && agent !== binding.agentId))) {
+  if (!binding) return decision
+  // Pauses and terminal decisions also write the binding. Only legacy direct
+  // replies may omit identity. Check both agent fields when both are present.
+  const agents = [decision.agent_identity?.agent_id, decision.agent_id].filter(id => id !== undefined)
+  const wrongGoal = (wrapped || decision.goal_id !== undefined) && decision.goal_id !== binding.goalId
+  const wrongAgent = binding.agentId && ((wrapped && agents.length === 0) || agents.some(id => id !== binding.agentId))
+  // A work receipt cannot trigger a second Turn from a readiness probe.
+  if (wrongGoal || wrongAgent || (decision.should_run === true && decision.heartbeat_receipt)) {
     throw new Error("quota decision does not match the Pi probe")
   }
   return decision

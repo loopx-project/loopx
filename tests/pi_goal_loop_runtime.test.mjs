@@ -2707,6 +2707,20 @@ test("missing bindings and rejected resume writes never obtain admission", async
   assert.equal(f.calls.send, 0)
 })
 
+test("Pi accepts legacy direct stops but rejects conflicting probe identities", async () => {
+  const binding = {goalId: "goal-a", agentId: "agent-a"}
+  for (const stop of [terminalDecision(), {scheduler_hint: {action: "stop_until_explicit_resume"}}]) {
+    assert.deepEqual(await resolveQuotaDecisionEnvelope(stop, binding), stop)
+    const matched = {...stop, goal_id: "goal-a", agent_identity: {agent_id: "agent-a"}}
+    assert.deepEqual(await resolveQuotaDecisionEnvelope(matched, binding), matched)
+    for (const conflict of [{agent_id: "agent-b"}, {agent_identity: {agent_id: "agent-b"}}, {goal_id: "goal-b"}]) {
+      await assert.rejects(resolveQuotaDecisionEnvelope({...matched, ...conflict}, binding), /Pi probe/)
+    }
+  }
+  const paused = {should_run: false, heartbeat_receipt: {}, scheduler_hint: {action: "stop_until_explicit_resume"}}
+  assert.deepEqual(await resolveQuotaDecisionEnvelope(paused, binding), paused)
+})
+
 test("resolveQuotaDecisionEnvelope unwraps context_capture_navigation_v1 fail-closed", async () => {
   const direct = { ok: true, should_run: true }
   assert.deepEqual(await resolveQuotaDecisionEnvelope(direct), direct)
@@ -2744,6 +2758,8 @@ test("resolveQuotaDecisionEnvelope unwraps context_capture_navigation_v1 fail-cl
 
     const nav = {ok: true, schema_version: "context_capture_navigation_v1", reference_file: readerPath}
     const ref = {schema_version: "context_capture_read_reference_v1", path: payloadPath, sha256}
+    await assert.rejects(resolveQuotaDecisionEnvelope(nav, binding), /Pi probe/)
+    await assert.rejects(resolveQuotaDecisionEnvelope(ref, binding), /Pi probe/)
     for (const malformed of [
       {...ref, sha256: undefined}, {...ref, sha256: ""}, {...ref, schema_version: "unexpected"},
       {...ref, selection: {}}, {...direct},
