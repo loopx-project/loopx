@@ -12,6 +12,7 @@ export interface GoalDispatchProps {
   agents?: readonly AgentMarkInfo[] | null;
   delegations?: readonly ManagerDelegation[];
   threadEvents?: readonly StoredEvent[];
+  hostSubagents?: readonly DispatchedAgentEntry[];
   onOpenThread?: (threadId: string) => void;
   onOpenSteward?: () => void;
   onOpenConversation?: () => void;
@@ -83,6 +84,6 @@ export function GoalDispatchOverview({ goalId, goal, detail, threads, ...props }
   goalId: string; goal?: LoopxGoal; detail?: LoopxGoalDetail | null; threads?: readonly Thread[];
 }) {
   const summary = deriveGoalDispatchedAgents({ goalId, goal, detail, localThreads: threads, agents: props.agents,
-    delegations: props.delegations, threadEvents: props.threadEvents });
+    delegations: props.delegations, threadEvents: props.threadEvents, hostSubagents: props.hostSubagents });
   return <GoalDispatchedAgentsStrip {...props} summary={summary} />;
 }

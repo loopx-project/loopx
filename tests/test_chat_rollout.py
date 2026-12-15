@@ -57,6 +57,19 @@ def run_roll(ordinary, tmp_path, late_failure):
         targets[name] = release_runtime_identity(version)
         adapter = version / "codex"
         source = script.replace(str(capture), str(version / "calls"))
+        # Codex keeps one native writer per thread until the adapter exits.
+        # Distinct processes sharing the same durable thread must contend.
+        source = source.replace('"durable-thread"', 'thread_id').replace(
+            '    elif method in {"thread/start", "thread/resume"}:',
+            '''    elif method in {"thread/start", "thread/resume"}:
+        import fcntl, uuid
+        thread_id = request["params"].get("threadId") or str(uuid.uuid4())
+        writer = open(%r + "/" + thread_id, "a")
+        try:
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(json.dumps({"id": request_id, "error": {"code": -32000, "message": "already owned"}}), flush=True)
+            continue''' % str(tmp_path))
         adapter.write_text(source)
         adapter.chmod(0o700)
         if name != "broken":
@@ -169,11 +182,14 @@ else:
             until(lambda: store.load_session(victim)["active_turn_id"] is None)
             assert store.load_turn(victim, lost)["status"] == "failed"
         assert store.load_turn(a, later)["status"] == "queued"
-        request(f"sessions/{other}/turns/{stop}/interrupt", {})
-        assert store.load_turn(other, stop)["status"] == "interrupted"
         request(f"sessions/{a}/turns/{first}/steer", {"message": "Continue", "client_ingress_id": "adjust-one"})
         completed(a, first)
         completed(a, later)
+        # The second thread is still running on the predecessor. Its writer
+        # cannot hold this session's next Turn hostage or lose interruption.
+        assert store.load_session(other)["active_turn_id"] == stop
+        request(f"sessions/{other}/turns/{stop}/interrupt", {})
+        assert store.load_turn(other, stop)["status"] == "interrupted"
         verify_connections(selected)
 
         def count(name):

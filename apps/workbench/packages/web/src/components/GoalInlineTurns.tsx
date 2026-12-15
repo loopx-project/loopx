@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore, type MutableRefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject } from 'react';
 import { DiscussItem, GoalArtifact } from './GoalItemActions';
 import { localeTag, t } from '../i18n';
 import { recordLoopTaskSeen, type ClassifiedLoopTask } from '../loopx/supervision';
@@ -108,6 +108,12 @@ function TurnProgress({ phase }: { phase?: string | null }) {
 function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnActions; task?: ClassifiedLoopTask }) {
   const { control, onOpenChildThread, onOpenTask, onOpenFile } = actions;
   const auto = item.source === 'auto_turn';
+  const recovered = auto && item.status === 'idle' && item.progressRecovered === true;
+  const restoredWrite = recovered && item.progressRecoveryPhase === 'durable_writeback';
+  const recovery = recovered && (restoredWrite ? t('turns.progressRecovered')
+    : item.progressRecoveryPhase === 'scheduler_apply' ? t('turns.scheduleRecovered')
+    : item.progressRecoveryPhase === 'quota_spend' ? t('turns.spendRecovered') : t('turns.recovered'));
+  const checkedFailure = useRef<string>();
   const finished = item.status === 'verified' || item.status === 'completed';
   const running = item.status === 'running';
   const [expanded, setExpanded] = useState(false);
@@ -116,7 +122,8 @@ function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnAct
   const phase = item.phase;
   const step = phase && steps[phases[phase]];
   const evidence = expanded && <>
-    {item.evidenceSummary && <div><dt>{t('turns.evidenceSummary')}</dt><dd>{item.evidenceSummary}</dd></div>}
+    {(restoredWrite || item.evidenceSummary) && <div><dt>{t('turns.evidenceSummary')}</dt>
+      <dd>{restoredWrite && <div>{t('turns.initialWriteback')}</div>}{item.evidenceSummary}</dd></div>}
     {item.verifyNodeLabel && <div><dt>{t('turns.verifyNodeLabel')}</dt><dd>{item.verifyNodeLabel}</dd></div>}
     {!!item.artifacts?.length && <div><dt>{t('turns.outputs')}</dt><dd className="goal-artifacts">
       {item.artifacts.map((artifact, i) => <GoalArtifact key={i} item={artifact} onOpenFile={onOpenFile} />)}
@@ -125,7 +132,15 @@ function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnAct
   return <article className="inline-turn" data-source={item.source} data-status={item.status} data-turn-id={item.id}>
     <div className="turn-frame">
       <button type="button" className="turn-summary" aria-expanded={expanded} onClick={() => {
-        if (!expanded) actions.onExpand?.();
+        if (!expanded) {
+          actions.onExpand?.();
+          // A later settlement can be recorded without a new message or update event.
+          const revision = item.id + '\0' + item.updatedAt;
+          if (auto && item.status === 'failed' && checkedFailure.current !== revision) {
+            checkedFailure.current = revision;
+            void control.feed.refresh();
+          }
+        }
         setExpanded(!expanded);
       }}>
         <span className="turn-mark">{auto ? <IconRefresh size={18} /> : <IconAgents size={18} />}</span>
@@ -134,7 +149,7 @@ function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnAct
             {number > 0 && <span>#{number}</span>}<strong>{item.title}</strong>
             <span className="turn-status">
               {item.status === 'verified' && <IconCheckCircle size={13} />}
-              {item.status === 'needs_user' && <IconAlertTriangle size={13} />}{t(item.status === 'idle'
+              {item.status === 'needs_user' && <IconAlertTriangle size={13} />}{recovery || t(item.status === 'idle'
                 ? 'view.childTaskReportStatus.idle' : item.status === 'user_intervened'
                   ? 'mainConv.dock.status.user_intervened' : `turns.${item.status}`)}
             </span>

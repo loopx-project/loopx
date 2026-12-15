@@ -128,6 +128,124 @@ def test_queued_work_survives_lost_wakeup_and_receiver_replacement(tmp_path):
     assert calls == ["pending"]
 
 
+@pytest.mark.parametrize("reserved", [False, True])
+def test_successor_preserves_unstarted_input_until_old_native_writer_releases(tmp_path, monkeypatch, reserved):
+    from uuid import uuid4
+    from loopx.capabilities.native_chat import codex_context
+
+    fcntl = pytest.importorskip("fcntl")
+    calls, checked = [], threading.Event()
+    thread = str(uuid4())
+    home = tmp_path.resolve() / "host"
+    locks = home / "thread-writer-locks"
+    locks.mkdir(parents=True)
+    original = codex_context._writer_locked
+
+    def check(root, tid):
+        busy = original(root, tid)
+        if busy:
+            checked.set()
+        return busy
+
+    monkeypatch.setattr(codex_context, "_writer_locked", check)
+    with closing(_worker(tmp_path)) as new:
+        sid = new.store.create_session(goal_id="fixture", agent_id="codex", adapter_kind="codex_app_server",
+            upstream_thread_id=thread, upstream_mode="chat", codex_home=str(home))["session_id"]
+        later = _queue(new.store, sid, "later")
+        if reserved:
+            assert new.store.claim_next_queued_turn(sid)["turn_id"] == later
+        monkeypatch.setattr(new, "_ensure_adapter", lambda *a, **k: Adapter(calls.append))
+        with (locks / (thread + ".lock")).open("xb") as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _wake(new, sid)
+            assert checked.wait(5)
+            assert new.store.load_turn(sid, later)["status"] == "queued"
+            assert new.store.load_session(sid)["active_turn_id"] == (later if reserved else None)
+            assert not calls
+        _complete(new, sid, later)
+        assert calls == ["later"]
+
+
+def test_successor_does_not_claim_input_arriving_after_an_empty_writer_check(tmp_path, monkeypatch):
+    from loopx.capabilities.native_chat import codex_context
+
+    empty, enqueued, waiting, released = (threading.Event() for _ in range(4))
+    calls = []
+    with closing(_worker(tmp_path)) as worker:
+        sid = worker.store.create_session(goal_id="fixture", agent_id="codex", adapter_kind="fake",
+            upstream_thread_id="thread", upstream_mode="chat")["session_id"]
+        read = worker.store.queued_turns
+
+        def observe(*args, **kwargs):
+            snapshot = read(*args, **kwargs)
+            if threading.current_thread() is worker.session_queue_threads.get(sid):
+                if not snapshot and not empty.is_set():
+                    empty.set()
+                    assert enqueued.wait(5)
+            return snapshot
+
+        def check(*args):
+            if enqueued.is_set():
+                waiting.set()
+            return not released.is_set()
+
+        monkeypatch.setattr(codex_context, "cold_writer_busy", check)
+        monkeypatch.setattr(worker, "_ensure_adapter", lambda *a, **k: Adapter(calls.append))
+        monkeypatch.setattr(worker.store, "queued_turns", observe)
+        _wake(worker, sid)
+        try:
+            assert empty.wait(5)
+            turn, _ = worker.enqueue_turn(session_id=sid, client_turn_id="new", message="later",
+                work_dir=tmp_path, objective="fixture", origin="web")
+            enqueued.set()
+            assert waiting.wait(5)
+            assert worker.store.load_session(sid)["active_turn_id"] is None
+            assert worker.store.load_turn(sid, turn["turn_id"])["status"] == "queued"
+            assert not calls
+        finally:
+            enqueued.set()
+            released.set()
+        _complete(worker, sid, turn["turn_id"])
+        assert len(calls) == 1 and calls[0].splitlines()[-1] == "later"
+
+
+def test_retiring_idle_transport_keeps_only_its_session_fenced_until_close(tmp_path):
+    closing_writer, release = threading.Event(), threading.Event()
+    calls = []
+
+    class Writer(Adapter):
+        def close_session(self):
+            calls.append("close")
+            closing_writer.set()
+            assert release.wait(10)
+
+    with closing(_worker(tmp_path)) as old, closing(_worker(tmp_path)) as new:
+        idle, peer = _session(old.store), _session(old.store)
+        old.adapters[idle] = Writer(lambda _: pytest.fail("retired adapter ran new work"))
+        for sid in (idle, peer):
+            new.adapters[sid] = Adapter(calls.append)
+        try:
+            hints = old.retire_session_queues()
+            assert closing_writer.wait(5)
+            assert old.retire_session_queues() is hints
+            assert old.queue_claims.draining
+            with new.queue_claims.session(new.store.root, idle) as acquired:
+                assert not acquired
+            later = _queue(new.store, idle, "later")
+            _wake(new, idle)
+            other = _queue(new.store, peer, "peer")
+            _wake(new, peer)
+            _complete(new, peer, other)
+            assert new.store.load_turn(idle, later)["status"] == "queued"
+            assert calls == ["close", "peer"]
+        finally:
+            release.set()
+        _complete(new, idle, later)
+        assert calls == ["close", "peer", "later"]
+        assert old.store.load_session(idle)["status"] == "ready"
+        assert not old.queue_claims.draining
+
+
 def test_claim_already_underway_is_drained_before_retirement_returns(tmp_path, monkeypatch):
     claiming, allow_claim, executing, finish = [threading.Event() for _ in range(4)]
     with closing(_worker(tmp_path)) as old, ThreadPoolExecutor(1) as pool:

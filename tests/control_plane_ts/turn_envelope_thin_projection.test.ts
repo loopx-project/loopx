@@ -159,6 +159,61 @@ function makeHeavyDecision(sourcePayload: string, todoNote: string, extraSources
   }) as Record<string, unknown>;
 }
 
+test("a captured Turn reuses Quota's current requirements and keeps history selectable without bulk reads", () => {
+  const outcomes = Array.from({length: 32}, (_, index) => ({
+    id: "outcome-" + index, owner_agent_id: "worker-a", objective: "Verify result " + index,
+    todo_ids: [index ? "historic-" + index : "todo_primary_01"],
+    ...(index % 2 ? {owner_registration_missing: true} : {}),
+    sources: [{ref: "fixture-" + index, summary: "A long supporting note. ".repeat(480)}],
+    requirements: [{id: "check", description: "Current criterion " + index, status: "unverified", planning_satisfied: false}],
+  }));
+  const source = {source: "goal_acceptance", content: {status: "loaded",
+    outcome_context: {coverage_complete: true, suggested_outcome_ids: ["outcome-0"]},
+    goal_acceptance_contract: {outcome_requirements: {schema_version: "loopx_goal_outcomes_v0", outcomes}}}};
+  const project = (other: string, readable = true) => {
+    const decision = makeHeavyDecision(other, "scope", [source]);
+    const digest = (decision.contract_binding as Record<string, string>).content_hash;
+    const before = structuredClone(decision);
+    const header = {schema_version: "loopx_turn_host_request_v1", turn_key: "sha256:" + "2".repeat(64),
+      source_decision_hash: digest, detail_ref: {captured_decision: {
+        path: "fixture.json", sha256: "d".repeat(64), turn_key: "sha256:" + "2".repeat(64),
+        source_hash_ref: "$.source_decision_hash", goal_id: decision.goal_id, agent_id: "worker-a"}}};
+    const result = evaluateTurnEnvelope({operation: "host_context", payload: decision, complete_host_request: header,
+      original_context_readable: readable, model_context_read_command: "read --select '<pointer>'", include_model_context: true});
+    assert.deepEqual(decision, before);
+    const view = applyChanges(decision, result.model_context_changes as Record<string, unknown>);
+    const {work_context: work} = (view.interaction_contract as {
+      agent_channel: {work_context: {sources?: unknown[]; sources_offloaded?: boolean}}
+    }).agent_channel;
+    return {view, work, result};
+  };
+  const {view, work, result} = project("Current goal");
+  const base = "/interaction_contract/agent_channel/work_context/sources";
+  assert.ok(Array.isArray(work.sources), "the progressive view was replaced by a raw-only reader");
+  assert.equal(work.sources_offloaded, undefined);
+  assert.ok(!(result.model_context_offloaded_pointers as string[]).includes(base));
+  assert.equal((result.model_context_section_digests as Record<string, string>)[base], undefined);
+  const loaded = (work.sources[3] as typeof source).content.goal_acceptance_contract.outcome_requirements.outcomes;
+  assert.deepEqual(loaded[0].requirements, outcomes[0].requirements);
+  assert.equal(loaded[1].owner_registration_missing, true);
+  assert.equal(loaded[1].requirements, undefined);
+  const address = base + "/3/content/goal_acceptance_contract/outcome_requirements/outcomes/1";
+  assert.equal(Reflect.get(loaded[1], "supporting_material_pointer"), address);
+  assert.equal((view.context_details as Record<string, string>).sha256, "d".repeat(64));
+  assert.ok(JSON.stringify(view).length < 90_000);
+  assert.ok(project("Conservative coverage. ".repeat(8100)).work.sources);
+  assert.equal(project("oversize ".repeat(31000)).work.sources_offloaded, true);
+  assert.deepEqual(project("Current goal", false).work.sources?.[3], source);
+  // A partial or absent navigation map cannot prove the other criteria irrelevant.
+  for (const coverage of [false, undefined]) {
+    if (coverage === undefined) Reflect.deleteProperty(source.content, "outcome_context");
+    else source.content.outcome_context.coverage_complete = coverage;
+    const required = (project("Check all").work.sources?.[3] as typeof source)
+      .content.goal_acceptance_contract.outcome_requirements.outcomes;
+    assert.deepEqual(required.map(row => row.requirements), outcomes.map(row => row.requirements));
+  }
+});
+
 test("thin captured projection compacts >250KB decision to <=8KB with stable section digests and inline fallback", () => {
   const heavyText = "Goal narrative evidence line.\n".repeat(8000); // ~240 KB
   const decision1 = makeHeavyDecision(heavyText, "note-v1");

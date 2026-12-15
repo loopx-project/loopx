@@ -1738,7 +1738,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward review unavailable');
       const body = await readJson(req);
       return sendJson(res, 200, await deps.stewardLedger.supervision.reviewTasksBatch({
-        taskIds: body.taskIds, action: body.action, reason: body.reason,
+        taskIds: body.taskIds, action: body.action, reason: body.reason, expectedLastTurnIds: body.expectedLastTurnIds,
       }));
     }
 
@@ -1753,6 +1753,9 @@ export function createHttpServer(deps: HttpDeps): Server {
       }
       if (method === 'POST' && stewardTaskReviewMatch[2] === 'review') {
         const body = await readJson(req);
+        if (body.expectedLastTurnId !== undefined) {
+          deps.stewardLedger.supervision.assertReviewTurn(taskId, body.expectedLastTurnId);
+        }
         if (body.action === 'accept' || body.action === 'rework') {
           return sendJson(
             res,
@@ -1837,6 +1840,11 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
 
     // GET /api/threads, POST /api/threads
+    if (method === 'GET' && path === '/api/threads/subagents') {
+      const rawIds = url.searchParams.get('ids');
+      const ids = rawIds === null ? undefined : rawIds.split(',').map(id => id.trim()).filter(Boolean).slice(0, 64);
+      return sendJson(res, 200, await manager.listThreadSubagents(ids));
+    }
     if (path === '/api/threads') {
       if (method === 'GET') {
         return sendJson(res, 200, manager.listThreads({ archived: url.searchParams.get('archived') === '1' }));
@@ -2061,6 +2069,10 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (parts[0] === 'api' && parts[1] === 'threads' && parts[2]) {
       const threadId = parts[2];
       const sub = parts[3];
+
+      if (method === 'GET' && sub === 'subagents' && parts.length === 4) {
+        return sendJson(res, 200, { threadId, subagents: await manager.threadSubagents(threadId) });
+      }
 
       if (sub === 'preview-notes') {
         if (!parts[4] && method === 'GET') return sendJson(res, 200, manager.previewNotes.list(threadId, url.searchParams.get('page')));

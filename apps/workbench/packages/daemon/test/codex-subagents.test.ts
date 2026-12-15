@@ -1,0 +1,413 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import { CodexAppServerAdapter, mapCodexItemEnd, mapCodexItemStart, turnsFromCodexHistory } from '../src/adapters/codex.js';
+import {
+  clearCodexSubagentObserverCache, codexSubagentObserverCacheStats, CodexLiveSubagentStore,
+  mapCodexSubagentStatus, mergeObservedCodexSubagents, normalizeCodexCollabItem, observeCodexSubagentsFromDisk,
+} from '../src/adapters/codex-subagents.js';
+import { conversationIdOf, isSubagentRefreshTool, isSubagentSpawnTool, projectSubagentTool } from '../src/subagent-tool.js';
+import { AttachmentStore } from '../src/attachments.js';
+import { createHttpServer } from '../src/http.js';
+import { LinkTokens } from '../src/link-tokens.js';
+import { Store } from '../src/store.js';
+import { ThreadManager } from '../src/threads.js';
+import { Workdirs } from '../src/workdirs.js';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const parentId = 'synthetic-parent-session-001';
+const childId = 'synthetic-child-session-001';
+const childId2 = 'synthetic-child-session-002';
+const childId3 = 'synthetic-child-session-003';
+const stamp = (second: number) => new Date(Date.parse('2026-12-15T00:00:00.000Z') + second * 1000).toISOString();
+
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), 'codex-observer-synthetic-'));
+  const configDir = join(root, 'codex-home');
+  const workdir = join(root, 'synthetic-project');
+  mkdirSync(workdir, { recursive: true });
+  return { root, configDir, workdir, close: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+function rolloutFile(configDir: string, sessionId = parentId) {
+  const dir = join(configDir, 'sessions', '2026', '12', '15');
+  mkdirSync(dir, { recursive: true });
+  return join(dir, `rollout-synthetic-${sessionId}.jsonl`);
+}
+
+function writeRollout(path: string, records: unknown[]) {
+  writeFileSync(path, records.map(record => JSON.stringify(record)).join('\n') + '\n');
+}
+
+function collab(type: 'collabAgentToolCall' | 'collab_tool_call', tool = 'spawnAgent', extra: Record<string, unknown> = {}) {
+  return { type, callId: `call_${type}_synthetic_001`, tool, senderThreadId: parentId,
+    prompt: 'SYNTHETIC_PROMPT_SECRET', message: 'SYNTHETIC_MESSAGE_SECRET', role: 'Synthetic Researcher',
+    agentType: 'synthetic', receiverThreadIds: [childId], ...extra };
+}
+
+test('Codex collab event and history projections support both wire names with prompt and path redaction', () => {
+  for (const tool of ['invoke_subagent', 'spawn_agent', 'spawnAgent']) assert.equal(isSubagentSpawnTool(tool), true);
+  for (const tool of ['collabAgentToolCall', 'collab_tool_call', 'send_input', 'sendInput', 'resume_agent', 'resumeAgent',
+    'wait', 'wait_agent', 'waitAgent', 'close_agent', 'closeAgent', 'send_message', 'sendMessage', 'followup_task',
+    'followupTask', 'interrupt_agent', 'interruptAgent', 'list_agents', 'listAgents']) assert.equal(isSubagentRefreshTool(tool), true, tool);
+  assert.equal(isSubagentSpawnTool('wait'), false);
+  assert.equal(isSubagentRefreshTool('shell'), false);
+  assert.equal(projectSubagentTool('tool.start', { id: 'call_non_spawn_001', tool: 'wait', status: 'in_progress' }, stamp(0)), undefined);
+  assert.equal(projectSubagentTool('tool.start', { id: 'call_non_spawn_002', tool: 'close_agent', status: 'in_progress' }, stamp(0)), undefined);
+  const sharedProjection = projectSubagentTool('tool.start', { id: 'call_shared_spawn_001', tool: 'spawnAgent', status: 'in_progress',
+    input: { role: 'Synthetic Reviewer', agent_type: 'synthetic', prompt: 'SYNTHETIC_PROMPT_SECRET' }, output: { agentId: childId } }, stamp(0));
+  assert.deepEqual([sharedProjection?.role, sharedProjection?.typeName, sharedProjection?.conversationId],
+    ['Synthetic Reviewer', 'synthetic', childId]);
+  for (const type of ['collabAgentToolCall', 'collab_tool_call'] as const) {
+    const item = collab(type, 'spawnAgent', { role: '/synthetic/private/role', agentType: 'C:\\synthetic\\private' });
+    const start = mapCodexItemStart(item)!;
+    const end = mapCodexItemEnd(item)!;
+    assert.equal(start.type, 'tool.start');
+    assert.equal(start.data.tool, 'spawn_agent');
+    assert.deepEqual(start.data.input, undefined, 'path-like labels are discarded');
+    assert.equal(end.type, 'tool.end');
+    assert.equal(end.data.tool, 'spawn_agent');
+    assert.equal(end.data.status, 'completed');
+    assert.deepEqual(end.data.output, { receiverThreadIds: [childId] });
+    const history = turnsFromCodexHistory([{ id: 'synthetic-turn-001', items: [item] }]);
+    assert.deepEqual(history[0]?.events.map(event => event.type), ['tool.start', 'tool.end']);
+    assert.equal(history[0]?.events[0]?.data.tool, 'spawn_agent');
+    assert.doesNotMatch(JSON.stringify({ start, end, history }), /SYNTHETIC_.*SECRET|synthetic\/private|C:\\\\synthetic/);
+  }
+  const snake = mapCodexItemStart(collab('collab_tool_call', 'spawn_agent', { role: 'Synthetic Builder', agentType: undefined, agent_type: 'synthetic-test' }))!;
+  assert.deepEqual(snake.data.input, { Role: 'Synthetic Builder', TypeName: 'synthetic-test' });
+  assert.equal(conversationIdOf('I saw conversationId: invalid-01'), undefined);
+  assert.equal(conversationIdOf({ conversationId: '/synthetic/path' }), undefined);
+  assert.equal(conversationIdOf({ conversation_id: 'tiny' }), undefined);
+  assert.equal(conversationIdOf({ agentId: childId }), childId);
+  assert.equal(conversationIdOf({ threadId: childId }), undefined);
+  assert.equal(conversationIdOf({ receiver_thread_ids: ['short', childId] }), childId);
+  const parsed = normalizeCodexCollabItem(collab('collabAgentToolCall', 'sendInput', {
+    senderThreadId: parentId, role: 'Synthetic role', agentType: '/synthetic/private/type',
+  }));
+  assert.equal(parsed?.action, 'followup');
+  assert.equal(parsed?.tool, 'send_input');
+  assert.equal(parsed?.role, 'Synthetic role');
+  assert.equal(parsed?.typeName, undefined);
+  assert.doesNotMatch(JSON.stringify(parsed), /SYNTHETIC_.*SECRET|synthetic\/private/);
+  const aliases: Array<[string, string, string]> = [
+    ['spawn_agent', 'spawn', 'spawn_agent'], ['spawnAgent', 'spawn', 'spawn_agent'],
+    ['send_input', 'followup', 'send_input'], ['sendInput', 'followup', 'send_input'],
+    ['resume_agent', 'followup', 'resume_agent'], ['resumeAgent', 'followup', 'resume_agent'],
+    ['send_message', 'followup', 'send_message'], ['sendMessage', 'followup', 'send_message'],
+    ['followup_task', 'followup', 'followup_task'], ['followupTask', 'followup', 'followup_task'],
+    ['wait', 'wait', 'wait'], ['wait_agent', 'wait', 'wait'], ['waitAgent', 'wait', 'wait'],
+    ['close_agent', 'close', 'close_agent'], ['closeAgent', 'close', 'close_agent'],
+    ['interrupt_agent', 'close', 'interrupt_agent'], ['interruptAgent', 'close', 'interrupt_agent'],
+    ['list_agents', 'list', 'list_agents'], ['listAgents', 'list', 'list_agents'],
+  ];
+  for (const [tool, action, canonical] of aliases) {
+    const value = normalizeCodexCollabItem({ type: 'collab_tool_call', tool, call_id: 'call_alias_synthetic_001' });
+    assert.deepEqual([value?.action, value?.tool], [action, canonical], tool);
+  }
+});
+
+test('Codex status normalization accepts app-server and externally tagged lifecycle states', () => {
+  const cases: Array<[unknown, string]> = [
+    ['completed', 'completed'], ['ERRORED', 'failed'], ['failed', 'failed'], ['shutdown', 'cancelled'],
+    ['not_found', 'cancelled'], ['notFound', 'cancelled'], ['interrupted', 'cancelled'], ['canceled', 'cancelled'],
+    ['pendingInit', 'running'], ['pending_init', 'running'], ['inProgress', 'running'],
+    [{ status: 'running' }, 'running'], [{ completed: 'synthetic result' }, 'completed'],
+    [{ errored: 'synthetic error' }, 'failed'], [{ closed: null }, 'cancelled'], [{ notFound: null }, 'cancelled'],
+  ];
+  for (const [raw, expected] of cases) assert.equal(mapCodexSubagentStatus(raw), expected, String(raw));
+  assert.equal(mapCodexSubagentStatus('unknown'), null);
+});
+
+test('live Codex stdio notifications preserve child state across parent turns and reject foreign senders', async t => {
+  const f = fixture();
+  const adapter = new CodexAppServerAdapter([process.execPath, join(here, 'fixtures/fake-codex-collab.mjs')], { CODEX_HOME: f.configDir });
+  const session = await adapter.start({ cwd: f.workdir });
+  t.after(async () => { await session.close(); f.close(); });
+  const allEvents: Array<{ type: string; data: Record<string, any> }> = [];
+  const run = async (scenario: string) => {
+    const events: Array<{ type: string; data: Record<string, any> }> = [];
+    const result = await session.prompt({ text: `scenario:${scenario}`, images: [] }, {
+      emit: event => { events.push(event as typeof events[number]); allEvents.push(event as typeof events[number]); },
+      requestApproval: async () => ({ cancelled: true }),
+    });
+    assert.equal(result.stopReason, 'end_turn');
+    return events;
+  };
+
+  const spawnEvents = await run('spawn');
+  assert.ok(spawnEvents.some(event => event.type === 'tool.start' && event.data.tool === 'spawn_agent'));
+  assert.ok(spawnEvents.some(event => event.type === 'tool.end' && event.data.tool === 'spawn_agent' &&
+    Array.isArray(event.data.output?.receiverThreadIds) && event.data.output.receiverThreadIds[0] === childId));
+  // Write a stale on-disk rollout showing the child as running earlier; live wait/close must supersede it.
+  writeRollout(rolloutFile(f.configDir, parentId), [
+    { type: 'session_meta', payload: { id: parentId } },
+    { timestamp: new Date(Date.now() - 60_000).toISOString(), type: 'response_item', payload: { type: 'collab_tool_call', phase: 'completed', ...collab('collab_tool_call', 'spawn_agent', { callId: 'call_synthetic_spawn_001' }) } },
+  ]);
+  const afterSpawn = await adapter.observeSubagents(parentId, f.workdir);
+  assert.equal(afterSpawn.length, 1);
+  assert.equal(afterSpawn[0]?.conversationId, childId);
+  assert.equal(afterSpawn[0]?.status, 'running');
+  assert.ok(typeof afterSpawn[0]?.updatedAt === 'string' && afterSpawn[0].updatedAt.length > 0);
+  const wrongEvents = await run('wrong-sender');
+  assert.ok(!wrongEvents.some(event => event.data.id === 'call_wrong_sender_001'));
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir)).length, 1);
+
+  await run('wait-completed');
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir))[0]?.status, 'completed');
+  await run('send-input');
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir))[0]?.status, 'running');
+  await run('resume-agent');
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir))[0]?.status, 'running');
+  await run('wait-errored');
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir))[0]?.status, 'failed');
+  await run('close-shutdown');
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir))[0]?.status, 'cancelled');
+  await run('failed-spawn');
+  assert.ok((await adapter.observeSubagents(parentId, f.workdir)).some(row => row.callId === 'call_synthetic_failed_spawn_001' && row.status === 'failed'));
+  assert.doesNotMatch(JSON.stringify({ allEvents, rows: await adapter.observeSubagents(parentId, f.workdir) }), /SYNTHETIC_.*SECRET/);
+});
+
+test('Codex rollout observer merges collab items, tool call pairs, wait states, and known child notices', async () => {
+  const f = fixture();
+  clearCodexSubagentObserverCache();
+  try {
+    const path = rolloutFile(f.configDir);
+    const records = [
+      { type: 'session_meta', payload: { id: parentId } },
+      { timestamp: stamp(1), type: 'response_item', payload: { type: 'collab_tool_call', phase: 'started', ...collab('collab_tool_call') } },
+      { timestamp: stamp(2), type: 'event_msg', payload: { type: 'collab_tool_call', phase: 'completed', ...collab('collab_tool_call', 'spawn_agent', { role: '/synthetic/private/role' }) } },
+      { timestamp: stamp(3), type: 'response_item', payload: { type: 'function_call', name: 'functions.spawn_agent', call_id: 'call_spawn_rollout_002', arguments: JSON.stringify({ task: 'SYNTHETIC_TASK_SECRET', nickname: 'Synthetic Analyst' }) } },
+      { timestamp: stamp(4), type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_spawn_rollout_002', output: JSON.stringify({ agent_id: childId2, status: { running: null }, nickname: 'Synthetic Analyst' }) } },
+      { timestamp: stamp(4.5), type: 'response_item', payload: { type: 'custom_tool_call', name: 'list_agents', call_id: 'call_list_rollout_001', arguments: '{}' } },
+      { timestamp: stamp(4.6), type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'call_list_rollout_001',
+        output: JSON.stringify({ agents_states: { [childId2]: { status: 'running', message: 'SYNTHETIC_LIST_SECRET' } } }) } },
+      { timestamp: stamp(5), type: 'response_item', payload: { type: 'function_call', name: 'wait', call_id: 'call_wait_rollout_001', arguments: JSON.stringify({ ids: [childId2] }) } },
+      { timestamp: stamp(6), type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_wait_rollout_001', output: JSON.stringify({ status: { [childId2]: { completed: 'SYNTHETIC_RESULT_SECRET' } }, timed_out: false }) } },
+      { timestamp: stamp(6.5), type: 'response_item', payload: { type: 'function_call', name: 'wait', call_id: 'call_wait_tagged_001', arguments: JSON.stringify({ receiver_thread_ids: [childId2] }) } },
+      { timestamp: stamp(6.6), type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_wait_tagged_001', output: JSON.stringify({ completed: 'SYNTHETIC_TAGGED_RESULT_SECRET' }) } },
+      { timestamp: stamp(7), type: 'response_item', payload: { type: 'function_call', name: 'send_input', call_id: 'call_followup_rollout_001', arguments: JSON.stringify({ id: childId2, message: 'SYNTHETIC_FOLLOWUP_SECRET' }) } },
+      { timestamp: stamp(8), type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_followup_rollout_001', output: 'accepted' } },
+      { timestamp: stamp(9), type: 'response_item', payload: { type: 'function_call', name: 'resume_agent', call_id: 'call_resume_rollout_001', arguments: JSON.stringify({ id: childId2 }) } },
+      { timestamp: stamp(10), type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_resume_rollout_001', output: 'accepted' } },
+      { timestamp: stamp(11), type: 'response_item', payload: { type: 'function_call', name: 'wait_agent', call_id: 'call_wait_rollout_002', arguments: JSON.stringify({ ids: [childId2] }) } },
+      { timestamp: stamp(12), type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_wait_rollout_002', output: JSON.stringify({ status: { [childId2]: { errored: 'SYNTHETIC_ERROR_SECRET' } }, timed_out: false }) } },
+      { timestamp: stamp(13), type: 'response_item', payload: { type: 'function_call', name: 'close_agent', call_id: 'call_close_rollout_001', arguments: JSON.stringify({ id: childId2 }) } },
+      { timestamp: stamp(14), type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_close_rollout_001', output: JSON.stringify({ status: { shutdown: 'synthetic' } }) } },
+      { timestamp: stamp(14.5), type: 'response_item', payload: { type: 'function_call', name: 'spawn_agent', call_id: 'call_failed_spawn_rollout_001',
+        arguments: JSON.stringify({ task: 'SYNTHETIC_FAILED_TASK_SECRET', role: '/synthetic/private/failed-role' }) } },
+      { timestamp: stamp(14.6), type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_failed_spawn_rollout_001',
+        output: JSON.stringify({ status: 'failed', error: 'SYNTHETIC_FAILED_SPAWN_SECRET' }) } },
+      { timestamp: stamp(15), type: 'event_msg', payload: { type: 'collab_agent_spawn_begin', sender_thread_id: parentId,
+        call_id: 'call_native_spawn_001', agent_nickname: 'Synthetic Event Worker' } },
+      { timestamp: stamp(16), type: 'event_msg', payload: { type: 'collab_agent_spawn_end', sender_thread_id: parentId,
+        call_id: 'call_native_spawn_001', new_thread_id: childId3, agent_nickname: 'Synthetic Event Worker' } },
+      { timestamp: stamp(17), type: 'event_msg', payload: { type: 'collab_agent_interaction_begin', sender_thread_id: parentId,
+        call_id: 'call_native_interaction_001', receiver_thread_id: childId3, message: 'SYNTHETIC_INTERACTION_SECRET' } },
+      { timestamp: stamp(18), type: 'event_msg', payload: { type: 'collab_agent_interaction_end', sender_thread_id: parentId,
+        call_id: 'call_native_interaction_001', receiver_thread_id: childId3 } },
+      { timestamp: stamp(19), type: 'event_msg', payload: { type: 'collab_waiting_begin', sender_thread_id: parentId,
+        call_id: 'call_native_wait_001', agents_states: { [childId3]: { status: 'completed', message: 'SYNTHETIC_WAIT_SECRET' } } } },
+      { timestamp: stamp(20), type: 'event_msg', payload: { type: 'collab_waiting_end', sender_thread_id: parentId,
+        call_id: 'call_native_wait_001', agents_states: { [childId3]: { status: 'completed' } } } },
+      { timestamp: stamp(21), type: 'event_msg', payload: { type: 'collab_close_begin', sender_thread_id: parentId,
+        call_id: 'call_native_close_001', receiver_thread_id: childId3 } },
+      { timestamp: stamp(22), type: 'event_msg', payload: { type: 'collab_close_end', sender_thread_id: parentId,
+        call_id: 'call_native_close_001', receiver_thread_id: childId3, agents_states: { [childId3]: { shutdown: 'synthetic' } } } },
+      { timestamp: stamp(23), type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text',
+        text: `<subagent_notification>{"agent_id":"${childId}","status":{"completed":"SYNTHETIC_NOTICE_SECRET"}}</subagent_notification> <subagent_notification>{"agent_id":"synthetic-unknown-child-001","status":"failed","message":"SYNTHETIC_UNKNOWN_SECRET"}</subagent_notification>` }] } },
+    ];
+    for (const [endIndex, expected] of [
+      [4, 'running'],     // after spawn_agent output
+      [8, 'completed'],   // after wait output with { status: { [childId2]: { completed } } }
+      [12, 'running'],    // after send_input { id }
+      [14, 'running'],    // after resume_agent { id }
+      [16, 'failed'],     // after wait_agent output with { status: { [childId2]: { errored } } }
+      [18, 'cancelled'],  // after close_agent { id }
+    ] as const) {
+      clearCodexSubagentObserverCache();
+      writeRollout(path, records.slice(0, endIndex + 1));
+      const snap = await observeCodexSubagentsFromDisk(f.configDir, parentId);
+      assert.equal(snap.find(row => row.conversationId === childId2)?.status, expected, `rollout step ${endIndex}`);
+    }
+    clearCodexSubagentObserverCache();
+    writeRollout(path, records);
+    const rows = await observeCodexSubagentsFromDisk(f.configDir, parentId);
+    assert.deepEqual(rows.map(row => [row.conversationId ?? row.callId, row.status]).sort(),
+      [[childId, 'completed'], [childId2, 'cancelled'], [childId3, 'cancelled'], ['call_failed_spawn_rollout_001', 'failed']].sort());
+    assert.equal(rows.find(row => row.conversationId === childId2)?.role, 'Synthetic Analyst');
+    assert.doesNotMatch(JSON.stringify(rows), /SYNTHETIC_.*SECRET|synthetic\/private|private\/role/);
+    assert.equal(codexSubagentObserverCacheStats().parses, 1);
+    await observeCodexSubagentsFromDisk(f.configDir, parentId);
+    assert.equal(codexSubagentObserverCacheStats().parses, 1);
+    appendFileSync(path, '{synthetic malformed line}\n');
+    await observeCodexSubagentsFromDisk(f.configDir, parentId);
+    assert.equal(codexSubagentObserverCacheStats().parses, 2);
+  } finally { f.close(); }
+});
+
+test('Codex rollout observer rejects traversal, symlinks, wrong sessions, and foreign senders', async () => {
+  const f = fixture();
+  clearCodexSubagentObserverCache();
+  try {
+    for (const id of ['../escape', '.', '..', 'nested/id', 'nested\\id']) {
+      assert.deepEqual(await observeCodexSubagentsFromDisk(f.configDir, id), []);
+    }
+    const wrongSession = rolloutFile(f.configDir, 'synthetic-wrong-session-001');
+    writeRollout(wrongSession, [
+      { type: 'session_meta', payload: { id: 'synthetic-other-session-001' } },
+      { type: 'response_item', payload: { type: 'collab_tool_call', phase: 'started', ...collab('collab_tool_call') } },
+    ]);
+    assert.deepEqual(await observeCodexSubagentsFromDisk(f.configDir, 'synthetic-wrong-session-001'), []);
+
+    const parentDir = join(f.configDir, 'sessions', '2026', '12', '15');
+    const symlinkId = 'synthetic-symlink-session-001';
+    const target = join(parentDir, 'rollout-target.jsonl');
+    writeRollout(target, [{ type: 'session_meta', payload: { id: symlinkId } }]);
+    symlinkSync(target, join(parentDir, `rollout-link-${symlinkId}.jsonl`));
+    assert.deepEqual(await observeCodexSubagentsFromDisk(f.configDir, symlinkId), []);
+
+    const archivedId = 'synthetic-archived-session-001';
+    const archivedDir = join(f.configDir, 'archived_sessions', '2026', '12', '15');
+    mkdirSync(archivedDir, { recursive: true });
+    writeRollout(join(archivedDir, `rollout-synthetic-${archivedId}.jsonl`), [
+      { type: 'session_meta', payload: { id: archivedId } },
+      { timestamp: stamp(1), type: 'response_item', payload: { type: 'collab_tool_call', phase: 'started',
+        ...collab('collab_tool_call', 'spawn_agent', { senderThreadId: archivedId }) } },
+    ]);
+    assert.equal((await observeCodexSubagentsFromDisk(f.configDir, archivedId))[0]?.status, 'running');
+
+    const foreignId = 'synthetic-foreign-session-001';
+    const foreignFile = rolloutFile(f.configDir, foreignId);
+    writeRollout(foreignFile, [
+      { timestamp: stamp(1), type: 'event_msg', payload: { type: 'collab_agent_spawn_begin', sender_thread_id: 'synthetic-other-session-001', call_id: 'call_foreign_001', receiver_thread_ids: [childId] } },
+    ]);
+    assert.deepEqual(await observeCodexSubagentsFromDisk(f.configDir, foreignId), []);
+  } finally { f.close(); }
+});
+
+test('live store promotes pending calls, enforces sender scope, and merge favors newer live status', () => {
+  const store = new CodexLiveSubagentStore();
+  const pending = collab('collabAgentToolCall', 'spawnAgent', { receiverThreadIds: [], callId: 'call_promote_synthetic_001' });
+  store.recordItem(parentId, pending, 'started', stamp(1));
+  assert.equal(store.snapshot(parentId)[0]?.conversationId, undefined, 'call IDs stay pending until a child receiver appears');
+  store.recordItem(parentId, collab('collabAgentToolCall', 'spawnAgent', { callId: 'call_promote_synthetic_001' }), 'completed', stamp(2));
+  store.recordItem(parentId, collab('collabAgentToolCall', 'spawnAgent', { senderThreadId: 'synthetic-foreign-parent-001' }), 'started', stamp(3));
+  const rows = store.snapshot(parentId);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]?.conversationId, childId);
+  assert.equal(rows[0]?.callId, 'call_promote_synthetic_001');
+  const merged = mergeObservedCodexSubagents([{ callId: 'call_merge_001', status: 'running', role: 'Worker', updatedAt: stamp(1) }],
+    [{ callId: 'call_merge_001', conversationId: childId, status: 'completed', updatedAt: stamp(2), role: 'Synthetic Worker' }]);
+  assert.equal(merged.length, 1, 'promoting a pending disk callId onto a live conversationId never leaves a duplicate row');
+  assert.equal(merged[0]?.status, 'completed');
+  assert.equal(merged[0]?.role, 'Synthetic Worker');
+  assert.equal(merged[0]?.conversationId, childId);
+  assert.deepEqual(Object.keys(merged[0]!).sort(), ['callId', 'conversationId', 'role', 'status', 'updatedAt'].sort());
+});
+
+test('live Codex observer bounds both session and per-session row caches', () => {
+  const store = new CodexLiveSubagentStore();
+  for (let index = 0; index < 129; index++) {
+    const sessionId = `synthetic-session-${String(index).padStart(3, '0')}`;
+    store.recordItem(sessionId, { type: 'collab_tool_call', tool: 'spawn_agent', call_id: `call_session_${index}`,
+      receiver_thread_ids: [`synthetic-child-${String(index).padStart(3, '0')}`] }, 'started');
+  }
+  assert.deepEqual(store.snapshot('synthetic-session-000'), []);
+  assert.equal(store.snapshot('synthetic-session-128').length, 1);
+  for (let index = 0; index < 130; index++) {
+    store.recordItem('synthetic-row-session-001', { type: 'collab_tool_call', tool: 'spawn_agent',
+      call_id: `call_row_${String(index).padStart(3, '0')}`,
+      receiver_thread_ids: [`synthetic-child-row-${String(index).padStart(3, '0')}`] }, 'started');
+  }
+  assert.equal(store.snapshot('synthetic-row-session-001').length, 128);
+});
+
+test('Codex history projection retains spawn metadata through compaction but excludes wait and close calls', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-history-synthetic-'));
+  const store = new Store(dir);
+  try {
+    store.createThread({ id: 'synthetic-history-thread-001', agent: 'codex', cwd: dir, title: 'Synthetic history',
+      agentSessionId: parentId, permissionMode: 'default', model: null, effort: null });
+    const threadId = 'synthetic-history-thread-001';
+    store.appendEvent(threadId, 'synthetic-history-turn-001', 'turn.started', { text: 'Synthetic question' });
+    store.appendEvent(threadId, 'synthetic-history-turn-001', 'tool.start', { id: 'call_history_spawn_001', tool: 'spawn_agent', status: 'in_progress',
+      input: { Role: 'Synthetic Worker', Prompt: 'SYNTHETIC_PROMPT_SECRET', workspace: '/synthetic/private/path' } });
+    store.appendEvent(threadId, 'synthetic-history-turn-001', 'tool.end', { id: 'call_history_spawn_001', tool: 'spawn_agent', status: 'completed',
+      output: { agentId: childId, message: 'SYNTHETIC_MESSAGE_SECRET', uri: 'file:///synthetic/private' } });
+    store.appendEvent(threadId, 'synthetic-history-turn-001', 'tool.start', { id: 'call_history_wait_001', tool: 'wait', status: 'in_progress' });
+    store.appendEvent(threadId, 'synthetic-history-turn-001', 'tool.end', { id: 'call_history_wait_001', tool: 'wait', status: 'completed' });
+    store.appendEvent(threadId, 'synthetic-history-turn-001', 'tool.start', { id: 'call_history_close_001', tool: 'close_agent', status: 'in_progress' });
+    store.appendEvent(threadId, 'synthetic-history-turn-001', 'tool.end', { id: 'call_history_close_001', tool: 'close_agent', status: 'completed' });
+    store.appendEvent(threadId, 'synthetic-history-turn-001', 'turn.done', {});
+    const page = await store.history.page(threadId);
+    const work = page.events.find(event => event.type === 'history.work');
+    assert.ok(work);
+    const calls = work.data.subagents as Array<Record<string, unknown>>;
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.conversationId, childId);
+    assert.equal(calls[0]?.role, 'Synthetic Worker');
+    assert.doesNotMatch(JSON.stringify(page), /SYNTHETIC_.*SECRET|synthetic\/private|file:\/\//);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Codex subagent HTTP endpoints accept hub and read-link tokens and exclude archived threads', async t => {
+  const f = fixture();
+  const dataDir = join(f.root, 'daemon-data');
+  mkdirSync(dataDir, { recursive: true });
+  const threadId = 'synthetic-codex-thread-001';
+  const archivedThreadId = 'synthetic-codex-archived-001';
+  const token = 'synthetic-codex-hub-token-001';
+  const rollout = rolloutFile(f.configDir, parentId);
+  writeRollout(rollout, [
+    { type: 'session_meta', payload: { id: parentId } },
+    { timestamp: stamp(1), type: 'response_item', payload: { type: 'collab_tool_call', phase: 'completed', ...collab('collab_tool_call') } },
+  ]);
+  const store = new Store(dataDir);
+  const adapter = new CodexAppServerAdapter(['never-launch-synthetic-codex'], { CODEX_HOME: f.configDir });
+  const manager = new ThreadManager(store, new Map([['codex', adapter]]),
+    new Workdirs([f.workdir], join(dataDir, 'workdirs.json'), join(dataDir, 'scratch')), new AttachmentStore(dataDir));
+  const linkTokens = new LinkTokens(dataDir);
+  let server: Server | undefined;
+  try {
+    store.createThread({ id: threadId, agent: 'codex', cwd: f.workdir, title: 'Synthetic Codex', permissionMode: 'full_access', model: null, effort: null });
+    store.updateThread(threadId, { agentSessionId: parentId });
+    store.createThread({ id: archivedThreadId, agent: 'codex', cwd: f.workdir, title: 'Synthetic archived', permissionMode: 'full_access', model: null, effort: null });
+    store.updateThread(archivedThreadId, { agentSessionId: parentId, archivedAt: stamp(20) });
+    const link = await linkTokens.issue(7, 'read');
+    server = createHttpServer({ manager, linkTokens, token, webDir: null, version: 'test' });
+    const get = (path: string, bearer: string) => new Promise<{ status: number; json: () => any }>(resolve => {
+      let status = 0;
+      const req = { url: path, method: 'GET', headers: { authorization: `Bearer ${bearer}` } } as unknown as IncomingMessage;
+      const res = {
+        req,
+        writeHead(code: number) { status = code; return this; },
+        end(body?: Buffer | string) { resolve({ status, json: () => JSON.parse(String(body ?? '')) }); return this; },
+      } as unknown as ServerResponse;
+      server!.emit('request', req, res);
+    });
+    for (const bearer of [token, link.token]) {
+      for (const path of ['/api/threads/subagents', `/api/threads/subagents?ids=${threadId},${archivedThreadId}`]) {
+        const response = await get(path, bearer);
+        assert.equal(response.status, 200);
+        assert.deepEqual(response.json().observedThreadIds, [threadId]);
+        const row = response.json().byThread[threadId][0];
+        assert.equal(row.conversationId, childId);
+        assert.doesNotMatch(JSON.stringify(response.json()), /SYNTHETIC_.*SECRET|synthetic\/private|file:\/\//);
+      }
+      const direct = await get(`/api/threads/${threadId}/subagents`, bearer);
+      assert.equal(direct.status, 200);
+      assert.equal(direct.json().subagents[0].status, 'running');
+    }
+  } finally {
+    if (server?.listening) await new Promise<void>(resolve => server!.close(() => resolve()));
+    await manager.shutdown();
+    await linkTokens.flush();
+    store.close();
+    f.close();
+  }
+});

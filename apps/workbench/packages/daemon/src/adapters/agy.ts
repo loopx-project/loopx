@@ -27,6 +27,7 @@ import {
   stageAgySessionToCli,
 } from './agy-history.js';
 import { agyLiveUsage } from './session-usage.js';
+import { observeAgySubagents } from './agy-subagents.js';
 import { agyImageTool } from './agy-image.js';
 import { agyBrowserTool, agySearchTool } from './agy-web.js';
 import { commandExists } from '../util.js';
@@ -458,6 +459,10 @@ export class AgyAdapter extends AcpAdapter {
 
   getSession(agentSessionId: string): Promise<AgentSessionSummary | null> {
     return getAgySession(agyStoreDirs(this.env, process.cwd()), agentSessionId);
+  }
+
+  observeSubagents(agentSessionId: string, cwd: string) {
+    return observeAgySubagents(agyStoreDirs(this.env, cwd), agentSessionId);
   }
 
   override async loadHistory(agentSessionId: string, cwd: string): Promise<HistoryTurn[]> {
