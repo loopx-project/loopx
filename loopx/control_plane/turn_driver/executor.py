@@ -1748,7 +1748,8 @@ def run_loopx_turn_once(
             if recorded_plan is not None:
                 # Recovery uses the recorded source through Host dispatch,
                 # cached-result validation and settlement.
-                plan, request = recorded_plan, request_builder.recorded(recorded_plan, stopped=journal.get("status") == "stopped")
+                plan = recorded_plan
+                request = request_builder.recorded(recorded_plan, journal_status=journal.get("status"))
             elif request is None:
                 request = build_loopx_turn_host_request(plan)
             agent_id = effective_turn_agent_id(plan, settlement_lineage)
