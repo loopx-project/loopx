@@ -1032,12 +1032,12 @@ export function Sidebar({
           )}
           {directory && <GroupAdd goalId={group.goalId} label={t('sidebar.newInGoal', title)}
             reason={chatReason} onClick={() => directory.newChat?.(group.goalId)} />}
-          {directory && chatReason && <span className="loop-goal-reason">
-            {chatReason}
-            {!reason && goal?.activationState === 'active' && directory.retryCapabilities &&
-              <button type="button" className="ghost" onClick={directory.retryCapabilities}>{t('common.retry')}</button>}
-          </span>}
         </div>
+        {directory && chatReason && <div className="loop-goal-reason">
+          {chatReason}
+          {!reason && goal?.activationState === 'active' && directory.retryCapabilities &&
+            <button type="button" className="ghost" onClick={directory.retryCapabilities}>{t('common.retry')}</button>}
+        </div>}
         {open && <div className="loop-goal-members">
           {originals.map(row => <button type="button" className="loop-goal-dispatch-row" key={row.sessionId}
             aria-current={directory?.selectedOriginal === row.sessionId ? 'page' : undefined}

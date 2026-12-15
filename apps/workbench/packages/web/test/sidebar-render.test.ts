@@ -899,7 +899,19 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
       waiting.props.onClick({ stopPropagation() {}, currentTarget: { focus() {} } });
     }
     assert.deepEqual(created, []);
+    let directoryRetries = 0, capabilityRetries = 0;
+    await renderDirectory({ goals: [], failure: 'Unavailable', retry: () => directoryRetries++ });
+    const failedGroup = renderer.root.findByProps({ 'data-loop-goal': 'g-managed' });
+    const inlineReason = failedGroup.findByProps({ className: 'loop-goal-reason' });
+    assert.ok(inlineReason.parent === failedGroup, 'the explanation has its own row outside the action bar');
+    assert.equal(inlineReason.children[0], 'Unavailable');
+    assert.equal(failedGroup.findAllByProps({ className: 'thread-item' }).length, 1);
+    renderer.root.findByProps({ className: 'group-empty external-error' }).findByType('button').props.onClick();
+    await renderDirectory({ retryCapabilities: () => capabilityRetries++ });
+    failedGroup.findByProps({ className: 'loop-goal-reason' }).findByType('button').props.onClick();
+    assert.deepEqual([directoryRetries, capabilityRetries], [1, 1]);
     await renderDirectory({});
+    assert.equal(failedGroup.findAllByProps({ className: 'loop-goal-reason' }).length, 0);
     assert.equal(renderer.root.findByProps(add), waiting);
     assert.equal(waiting.props['aria-disabled'], undefined);
     assert.equal(renderer.root.findByProps({ 'data-testid': 'loop-goal-new-chat-g-paused' }).props['aria-disabled'], true);
