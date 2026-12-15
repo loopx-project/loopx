@@ -85,7 +85,7 @@ import {
 import {
   WORK_CONTEXT_GOAL_ACCEPTANCE_REF_PATTERN, WORK_CONTEXT_OUTCOME_REQUIREMENTS_REF_PATTERN,
   type ReplanReadPrecision, bindReplanSuccessorContract, deferredReplanWriteback, inlineOutcomeRequirements,
-  hasStagedHostReplan, nativeReplanPresentation, referenceCurrentTaskTitle, referenceExploreGuidance, referenceGoalAcceptance,
+  stagedHostReplanIndex, nativeReplanPresentation, referenceCurrentTaskTitle, referenceExploreGuidance, referenceGoalAcceptance,
   expandCliVisionAuditForRead, referenceReplanAuthoring, referenceVisionContinuation, replanActionPacket, replanAuthoringContract,
   replanCliView, replanGoalContext, replanReadCommands, replanReadPrecision, replanView, replanWorkContext,
   requiredReads, requireCompleteDecisionSource, requireCompleteTurnDecision,
@@ -982,10 +982,19 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   // 1. Offload heavy work_context.sources (keeping metadata + per-source index/digests).
   // Replan turns retain work_context.sources inline so Explore guidance & material readers remain directly readable.
   const isReplanTurn = decision.replan_action_packet != null || decision.autonomous_replan_obligation != null;
-  if (isReplanTurn && hasStagedHostReplan(decision, view, request)) {
+  const replanIndex = isReplanTurn && stagedHostReplanIndex(decision, view, request);
+  if (replanIndex) {
     const {stride_control, ...packet} = object(view.replan_action_packet);
     recordOffload("/replan_action_packet/stride_control", stride_control);
     thin.replan_action_packet = packet;
+    const obligation = object(view.autonomous_replan_obligation);
+    const review = object(obligation.replan_context);
+    const goal = jsonObject(review.core_goal);
+    const source = object(object(decision.autonomous_replan_obligation).replan_context);
+    if (goal && jsonObject(source.core_goal)) {
+      thin.autonomous_replan_obligation = {...obligation, replan_context: {...review,
+        core_goal: replanIndex(goal, "acceptance_contract", object(source.core_goal))}};
+    }
   }
   const interaction = jsonObject(thin.interaction_contract);
   const agent = jsonObject(interaction?.agent_channel);
@@ -993,6 +1002,15 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   const origWork = jsonObject(jsonObject(jsonObject(decision.interaction_contract)?.agent_channel)?.work_context);
   if (interaction && agent && work) {
     const compactWork: JsonObject = {...work};
+    const sources = origWork?.sources;
+    if (replanIndex && Array.isArray(work.sources) && Array.isArray(sources) && sources.length === work.sources.length) {
+      compactWork.sources = work.sources.map((row, i) => {
+        const content = jsonObject(row?.content);
+        if (row?.source !== "goal_acceptance" || sources[i]?.source !== row.source || !content ||
+            (content.status != null && content.status !== "loaded")) return row;
+        return {...row, content: replanIndex(content, "goal_acceptance_contract", object(sources[i].content))};
+      });
+    }
     if (!isReplanTurn && Array.isArray(origWork?.sources) && origWork.sources.length > 0 && Object.hasOwn(compactWork, "sources")) {
       const origSources = origWork.sources;
       const pointer = "/interaction_contract/agent_channel/work_context/sources";

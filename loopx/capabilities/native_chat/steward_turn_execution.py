@@ -824,7 +824,7 @@ def execute_steward_turn(
                 epoch=adapter.context_generation,
                 prune_root=maybe_prune_for_capture_location,
             )
-            if managed_policy is not None and compare:
+            if compare:
                 deliver_model_input = managed_session_model_delivery(**delivery_scope, remote_sandbox=remote_only_ma)
             if local_inbox and not remote_only_ma and (progressive or compare):
                 prepare_inbox = partial(managed_session_inbox_delivery, **delivery_scope,
