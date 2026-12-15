@@ -350,6 +350,19 @@ def register_lark_inbox_commands(
     collector_route.add_argument("--chat-id", required=True)
     collector_route.add_argument("--event-inbox-config", required=True)
     collector_route.add_argument("--execute", action="store_true")
+    collector_route.add_argument(
+        "--sync-registry-binding",
+        action="store_true",
+        help=(
+            "Atomically refresh matching previously-verified lark_event_inboxes "
+            "config_digest entries in --registry after updating the collector config."
+        ),
+    )
+    collector_route.add_argument(
+        "--goal-id",
+        default=None,
+        help="Optional Goal id to narrow --sync-registry-binding.",
+    )
     collector_status = sub.add_parser(
         "collector-status",
         help="Inspect collector installation, supervisor state, and event evidence.",
@@ -1073,13 +1086,21 @@ def handle_lark_inbox_command(
                 execute=args.execute,
             )
         elif args.lark_inbox_command == "collector-route-reconcile":
+            sync_binding = bool(getattr(args, "sync_registry_binding", False))
+            reconcile_kwargs: dict[str, object] = {
+                "project": args.project,
+                "config_path": args.config,
+                "route_key": args.route_key,
+                "chat_id": args.chat_id,
+                "event_inbox_config": args.event_inbox_config,
+                "execute": args.execute,
+            }
+            if sync_binding:
+                reconcile_kwargs["registry_path"] = registry_path
+                reconcile_kwargs["sync_registry_binding"] = True
+                reconcile_kwargs["goal_id"] = getattr(args, "goal_id", None)
             payload = _host_export("reconcile_lark_event_collector_route")(
-                project=args.project,
-                config_path=args.config,
-                route_key=args.route_key,
-                chat_id=args.chat_id,
-                event_inbox_config=args.event_inbox_config,
-                execute=args.execute,
+                **reconcile_kwargs
             )
         elif args.lark_inbox_command == "collector-run":
             payload = _host_export("run_lark_event_collector")(

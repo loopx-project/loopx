@@ -1543,3 +1543,324 @@ def test_routed_material_lookup_verifies_candidate_events_before_reporting_ambig
     # Restoring both valid captures brings back ambiguous_route.
     beta_file.write_bytes(beta_valid)
     assert lookup("om_dup_invalid_check")["status"] == "ambiguous_route"
+
+
+def _write_bound_registry(
+    tmp_path: Path,
+    *,
+    project: Path,
+    collector_rel: str,
+    digest: str | None,
+    goal_id: str = "goal-sync-fixture",
+    agent_id: str = "worker-alpha",
+) -> Path:
+    inbox_entry: dict[str, Any] = {
+        "enabled": True,
+        "config_path": collector_rel,
+    }
+    if digest is not None:
+        inbox_entry["config_digest"] = digest
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "goals": [
+                    {
+                        "id": goal_id,
+                        "name": "Sync Fixture",
+                        "repo": str(project),
+                        "status": "active",
+                        "registered_agents": [agent_id],
+                        "control_plane": {
+                            "lark_event_inboxes": {
+                                agent_id: inbox_entry,
+                            }
+                        },
+                    }
+                ],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return registry_path
+
+
+def test_collector_route_reconcile_syncs_verified_registry_binding_and_redacts_receipt(
+    tmp_path: Path,
+) -> None:
+    from loopx.control_plane.operator_inbox_binding import (
+        local_private_config_digest,
+        operator_inbox_binding,
+    )
+
+    project, collector, _, _ = _two_route_config(tmp_path)
+    collector_rel = str(collector.relative_to(project))
+    initial_digest = local_private_config_digest(project=project, config_path=collector_rel)
+    assert initial_digest is not None
+    registry_path = _write_bound_registry(
+        tmp_path,
+        project=project,
+        collector_rel=collector_rel,
+        digest=initial_digest,
+    )
+    third_chat = "oc_public_fixture_sync_gamma"
+    third_inbox = _write_inbox(project, name="requirements-sync-gamma", chat_id=third_chat)
+
+    preview = reconcile_lark_event_collector_route(
+        project=project,
+        config_path=collector,
+        route_key="requirements-sync-gamma",
+        chat_id=third_chat,
+        event_inbox_config=third_inbox,
+        execute=False,
+        registry_path=registry_path,
+        sync_registry_binding=True,
+        goal_id="goal-sync-fixture",
+    )
+    assert preview["status"] == "preview_ready"
+    assert preview["registry_binding_sync"] == {
+        "requested": True,
+        "status": "preview_ready",
+        "matched_binding_count": 1,
+        "updated_binding_count": 0,
+        "verified": False,
+    }
+
+    applied = reconcile_lark_event_collector_route(
+        project=project,
+        config_path=collector,
+        route_key="requirements-sync-gamma",
+        chat_id=third_chat,
+        event_inbox_config=third_inbox,
+        execute=True,
+        registry_path=registry_path,
+        sync_registry_binding=True,
+        goal_id="goal-sync-fixture",
+    )
+    assert applied["status"] == "applied"
+    assert applied["registry_binding_sync"] == {
+        "requested": True,
+        "status": "synced",
+        "matched_binding_count": 1,
+        "updated_binding_count": 1,
+        "verified": True,
+    }
+    updated_registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    new_digest = updated_registry["goals"][0]["control_plane"]["lark_event_inboxes"]["worker-alpha"][
+        "config_digest"
+    ]
+    assert new_digest != initial_digest
+    binding_status = operator_inbox_binding(
+        project=project,
+        config_path=collector_rel,
+        expected_digest=new_digest,
+    )
+    assert binding_status["status"] == "verified"
+    assert binding_status["binding_verified"] is True
+
+    # Idempotent replay stays verified without extra writes.
+    replayed = reconcile_lark_event_collector_route(
+        project=project,
+        config_path=collector,
+        route_key="requirements-sync-gamma",
+        chat_id=third_chat,
+        event_inbox_config=third_inbox,
+        execute=True,
+        registry_path=registry_path,
+        sync_registry_binding=True,
+        goal_id="goal-sync-fixture",
+    )
+    assert replayed["status"] == "already_applied"
+    assert replayed["registry_binding_sync"] == {
+        "requested": True,
+        "status": "unchanged",
+        "matched_binding_count": 1,
+        "updated_binding_count": 0,
+        "verified": True,
+    }
+
+    serialized = json.dumps(applied)
+    assert third_chat not in serialized
+    assert third_inbox not in serialized
+    assert str(project) not in serialized
+    assert str(registry_path) not in serialized
+    assert new_digest not in serialized
+    assert "goal-sync-fixture" not in serialized
+    assert "worker-alpha" not in serialized
+
+
+def test_collector_route_reconcile_refuses_to_launder_preexisting_registry_drift(
+    tmp_path: Path,
+) -> None:
+    project, collector, _, _ = _two_route_config(tmp_path)
+    collector_rel = str(collector.relative_to(project))
+    registry_path = _write_bound_registry(
+        tmp_path,
+        project=project,
+        collector_rel=collector_rel,
+        digest="sha256:" + "0" * 64,
+    )
+    before_collector = collector.read_bytes()
+    before_registry = registry_path.read_bytes()
+    third_chat = "oc_public_fixture_drifted"
+    third_inbox = _write_inbox(project, name="requirements-drifted", chat_id=third_chat)
+
+    with pytest.raises(ValueError, match="already drifted"):
+        reconcile_lark_event_collector_route(
+            project=project,
+            config_path=collector,
+            route_key="requirements-drifted",
+            chat_id=third_chat,
+            event_inbox_config=third_inbox,
+            execute=True,
+            registry_path=registry_path,
+            sync_registry_binding=True,
+        )
+
+    assert collector.read_bytes() == before_collector
+    assert registry_path.read_bytes() == before_registry
+
+
+def test_collector_route_reconcile_rolls_back_collector_bytes_when_registry_commit_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.operator_inbox_binding import (
+        local_private_config_digest,
+        operator_inbox_binding,
+    )
+
+    project, collector, _, _ = _two_route_config(tmp_path)
+    # Use non-canonical indentation to prove rollback is bit-for-bit exact.
+    non_canonical = json.dumps(
+        json.loads(collector.read_text(encoding="utf-8")),
+        indent=4,
+        sort_keys=False,
+    ).encode("utf-8")
+    collector.write_bytes(non_canonical)
+    collector_rel = str(collector.relative_to(project))
+    initial_digest = local_private_config_digest(project=project, config_path=collector_rel)
+    assert initial_digest is not None
+    registry_path = _write_bound_registry(
+        tmp_path,
+        project=project,
+        collector_rel=collector_rel,
+        digest=initial_digest,
+    )
+    third_chat = "oc_public_fixture_sync_rollback"
+    third_inbox = _write_inbox(project, name="requirements-sync-rollback", chat_id=third_chat)
+
+    original_tx = event_collector_routes.project_registry_transaction
+
+    class _FailingTxProxy:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def payload_copy(self) -> dict[str, Any]:
+            return self._inner.payload_copy()
+
+        def commit(self, payload: Mapping[str, Any]) -> None:
+            raise OSError("synthetic registry commit failure")
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _failing_tx(*args: Any, **kwargs: Any):
+        with original_tx(*args, **kwargs) as tx:
+            yield _FailingTxProxy(tx)
+
+    monkeypatch.setattr(event_collector_routes, "project_registry_transaction", _failing_tx)
+
+    with pytest.raises(ValueError, match="rolled back"):
+        reconcile_lark_event_collector_route(
+            project=project,
+            config_path=collector,
+            route_key="requirements-sync-rollback",
+            chat_id=third_chat,
+            event_inbox_config=third_inbox,
+            execute=True,
+            registry_path=registry_path,
+            sync_registry_binding=True,
+        )
+
+    assert collector.read_bytes() == non_canonical
+    status = operator_inbox_binding(
+        project=project,
+        config_path=collector_rel,
+        expected_digest=initial_digest,
+    )
+    assert status["binding_verified"] is True
+
+
+def test_cli_collector_route_reconcile_sync_registry_binding_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.operator_inbox_binding import (
+        local_private_config_digest,
+        operator_inbox_binding,
+    )
+
+    project, collector, _, _ = _two_route_config(tmp_path)
+    collector_rel = str(collector.relative_to(project))
+    initial_digest = local_private_config_digest(project=project, config_path=collector_rel)
+    assert initial_digest is not None
+    registry_path = _write_bound_registry(
+        tmp_path,
+        project=project,
+        collector_rel=collector_rel,
+        digest=initial_digest,
+    )
+    third_chat = "oc_public_fixture_cli_sync"
+    third_inbox = _write_inbox(project, name="requirements-cli-sync", chat_id=third_chat)
+    monkeypatch.setattr(
+        lark_inbox,
+        "_resolve_lark_activation",
+        lambda *_args, **_kwargs: {"enabled": True},
+    )
+    rendered: list[dict[str, object]] = []
+    args = argparse.Namespace(
+        command="lark-inbox",
+        lark_inbox_command="collector-route-reconcile",
+        project=str(project),
+        config=str(collector),
+        route_key="requirements-cli-sync",
+        chat_id=third_chat,
+        event_inbox_config=third_inbox,
+        execute=True,
+        sync_registry_binding=True,
+        goal_id="goal-sync-fixture",
+    )
+
+    code = lark_inbox.handle_lark_inbox_command(
+        args,
+        registry_path=registry_path,
+        runtime_root_arg=None,
+        output_format=lambda _args: "json",
+        print_payload=lambda payload, *_args: rendered.append(payload),
+    )
+
+    assert code == 0
+    assert rendered[0]["status"] == "applied"
+    assert rendered[0]["registry_binding_sync"] == {
+        "requested": True,
+        "status": "synced",
+        "matched_binding_count": 1,
+        "updated_binding_count": 1,
+        "verified": True,
+    }
+    updated_registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    new_digest = updated_registry["goals"][0]["control_plane"]["lark_event_inboxes"]["worker-alpha"][
+        "config_digest"
+    ]
+    assert (
+        operator_inbox_binding(
+            project=project,
+            config_path=collector_rel,
+            expected_digest=new_digest,
+        )["binding_verified"]
+        is True
+    )
