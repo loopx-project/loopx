@@ -615,6 +615,8 @@ def run_preflight(
     runtime_stopper: Any,
     keep_failed_namespaces: bool = True,
 ) -> dict[str, Any]:
+    summary = output_dir / "preflight-summary.json"
+    summary.unlink(missing_ok=True)
     published = output_dir / "preflight.xml"
     published.unlink(missing_ok=True)
     changed = git_changed_paths_since(repo_root, git_ref)
@@ -627,9 +629,7 @@ def run_preflight(
         "wall_seconds": 0.0,
     }
     if not selected:
-        (output_dir / "preflight-summary.json").write_text(
-            json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
-        )
+        summary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         return receipt
     with _PytestNamespace("lxq-preflight-", keep_failed=keep_failed_namespaces) as attempt:
         root = attempt.root
@@ -644,14 +644,17 @@ def run_preflight(
                 )
         finally:
             attempt.shutdown(runtime_stopper)
-        if result.returncode == 0:
+        report = _junit_report(root / "report.xml", publish_to=published)
+        exit_code = result.returncode
+        if exit_code == 0 and (report is None or report[1]["failed_count"]):
+            reason = "is missing or invalid" if report is None else "contains failures or errors"
+            print(f"Release preflight JUnit report {reason}. See preflight.log.", file=sys.stderr)
+            exit_code = 1
+        if exit_code == 0:
             attempt.remove = True
-        _junit_report(root / "report.xml", publish_to=published)
         receipt["wall_seconds"] = time.perf_counter() - start
-        receipt["exit_code"] = result.returncode
-    (output_dir / "preflight-summary.json").write_text(
-        json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
-    )
+        receipt["exit_code"] = exit_code
+    summary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return receipt
 
 
