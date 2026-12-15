@@ -1803,3 +1803,211 @@ def test_ark_ma_reattach_descending_page_anchor_at_index_zero_waits_for_new_answ
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("entry_mode", ["start_turn", "reattach_turn"])
+@pytest.mark.parametrize("control_mode", ["normal", "explicit_stop", "core_shutdown"])
+def test_ark_ma_tool_boundary_distinguishes_core_shutdown_detach_from_explicit_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_mode: str,
+    control_mode: str,
+) -> None:
+    """Core shutdown during local tool execution must detach without sending user.interrupt or user.tool_result."""
+    from collections.abc import Mapping
+    from loopx.chat import ark_ma_chat_adapter as adapter_mod
+    from loopx.chat.ark_ma_chat_adapter import ArkMaChatAdapter, ArkMaShutdownDetachedError
+    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat_store import ChatSessionStore
+    from loopx.control_plane.turn_driver.ark_ma_http_transport import ArkMaHttpClient
+    from loopx.control_plane.turn_driver.ark_ma_self_hosted_tools import (
+        build_workspace_self_hosted_tool_executor,
+    )
+
+    work_dir = tmp_path / "workspace"
+    work_dir.mkdir()
+    (work_dir / "note.txt").write_text("hello from workspace\n", encoding="utf-8")
+
+    upstream_sid = f"sid-tool-boundary-{entry_mode}-{control_mode}"
+    posted_events: list[dict[str, Any]] = []
+    events_store: list[dict[str, Any]] = [
+        {"id": "evt-u-1", "type": "user.message", "content": [{"type": "text", "text": "read note.txt"}]},
+        {
+            "id": "call-read-1",
+            "type": "agent.tool_use",
+            "name": "read",
+            "evaluated_permission": "allow",
+            "input": {"file_path": "note.txt"},
+        },
+        {
+            "id": "evt-ra-1",
+            "type": "session.status_idle",
+            "stop_reason": {"type": "requires_action", "event_ids": ["call-read-1"]},
+        },
+    ]
+    if entry_mode == "start_turn":
+        events_store.clear()
+
+    class _ToolBoundaryHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path.endswith("/events"):
+                self._send(200, {"data": list(events_store), "has_more": False})
+                return
+            status = "idle" if any(
+                str(ev.get("type")) == "session.status_idle" for ev in events_store[-1:]
+            ) else "running"
+            self._send(200, {"id": upstream_sid, "status": status})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            path = self.path.split("?", 1)[0]
+            if path.endswith("/sessions"):
+                self._send(200, {"id": upstream_sid, "status": "idle"})
+                return
+            for ev in body.get("events") or []:
+                posted_events.append(ev)
+                ev_type = str(ev.get("type") or "")
+                if ev_type == "user.message":
+                    events_store.extend(
+                        [
+                            {"id": "evt-u-1", "type": "user.message", "content": ev.get("content", [])},
+                            {
+                                "id": "call-read-1",
+                                "type": "agent.tool_use",
+                                "name": "read",
+                                "evaluated_permission": "allow",
+                                "input": {"file_path": "note.txt"},
+                            },
+                            {
+                                "id": "evt-ra-1",
+                                "type": "session.status_idle",
+                                "stop_reason": {"type": "requires_action", "event_ids": ["call-read-1"]},
+                            },
+                        ]
+                    )
+                    self._send(200, {"data": [{"id": "evt-u-1", "type": "user.message"}]})
+                    return
+                if ev_type == "user.tool_result":
+                    events_store.extend(
+                        [
+                            {"id": "evt-tr-1", "type": "user.tool_result", "tool_use_id": ev.get("tool_use_id")},
+                            {"id": "evt-msg-1", "type": "agent.message", "content": [{"type": "text", "text": "DONE_READ"}]},
+                            {"id": "evt-done-1", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                        ]
+                    )
+                    self._send(200, {"data": [{"id": "evt-tr-1", "type": "user.tool_result"}]})
+                    return
+                if ev_type == "user.interrupt":
+                    events_store.extend(
+                        [
+                            {"id": "evt-int-1", "type": "user.interrupt"},
+                            {"id": "evt-int-idle", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                        ]
+                    )
+                    self._send(200, {"data": [{"id": "evt-int-1", "type": "user.interrupt"}]})
+                    return
+            self._send(200, {"data": []})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ToolBoundaryHandler)
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    host, port = server.server_address
+    monkeypatch.setenv("ARK_API_KEY", "plat-key-tool-boundary-test")
+
+    tool_entered = threading.Event()
+    allow_tool_return = threading.Event()
+    real_builder = build_workspace_self_hosted_tool_executor
+
+    def paused_builder(*args: Any, **kwargs: Any) -> Any:
+        base_exec = real_builder(*args, **kwargs)
+
+        def _wrapped(ev: Mapping[str, Any], rem: float | None) -> tuple[str, bool]:
+            out = base_exec(ev, rem)
+            tool_entered.set()
+            assert allow_tool_return.wait(timeout=5.0)
+            return out
+
+        return _wrapped
+
+    monkeypatch.setattr(adapter_mod, "build_workspace_self_hosted_tool_executor", paused_builder)
+
+    client = ArkMaHttpClient(
+        base_url=f"http://{host}:{port}",
+        api_key_env="ARK_API_KEY",
+        poll_interval_seconds=0.02,
+        environ={"ARK_API_KEY": "plat-key-tool-boundary-test"},
+    )
+    adapter = ArkMaChatAdapter(
+        work_dir=work_dir,
+        ark_agent_id="agent-tool-boundary",
+        session_id=upstream_sid if entry_mode == "reattach_turn" else "",
+        environment_id="env-tool-boundary",
+        timeout_sec=10.0,
+        client=client,
+        self_hosted_tools=True,
+    )
+
+    outcome: dict[str, Any] = {}
+
+    def _run_adapter() -> None:
+        try:
+            if entry_mode == "start_turn":
+                outcome["result"] = adapter.start_turn(
+                    "read note.txt",
+                    event_sink=lambda *_args: None,
+                )
+            else:
+                outcome["result"] = adapter.reattach_turn(
+                    anchor_event_id="evt-u-1",
+                    event_sink=lambda *_args: None,
+                )
+        except BaseException as exc:  # noqa: BLE001
+            outcome["exc"] = exc
+
+    worker = threading.Thread(target=_run_adapter, daemon=True)
+    worker.start()
+    try:
+        assert tool_entered.wait(timeout=1.5), f"tool_executor did not start: outcome={outcome!r} posted={posted_events!r}"
+        if control_mode == "normal":
+            allow_tool_return.set()
+            worker.join(timeout=5.0)
+            assert not worker.is_alive()
+            assert "exc" not in outcome, outcome
+            assert outcome["result"]["message"] == "DONE_READ"
+            assert sum(1 for ev in posted_events if ev.get("type") == "user.tool_result") == 1
+            assert sum(1 for ev in posted_events if ev.get("type") == "user.interrupt") == 0
+        elif control_mode == "explicit_stop":
+            adapter.interrupt_turn()
+            allow_tool_return.set()
+            worker.join(timeout=5.0)
+            assert not worker.is_alive()
+            assert "exc" not in outcome, outcome
+            assert sum(1 for ev in posted_events if ev.get("type") == "user.tool_result") == 0
+            assert sum(1 for ev in posted_events if ev.get("type") == "user.interrupt") == 1
+        else:
+            controller = ChatRuntimeController(store=ChatSessionStore(tmp_path / "chat-store"), codex_bin="codex")
+            controller.adapters = {"s-tool-boundary": adapter}
+            controller.close()
+            allow_tool_return.set()
+            worker.join(timeout=5.0)
+            assert not worker.is_alive()
+            assert isinstance(outcome.get("exc"), ArkMaShutdownDetachedError), outcome
+            assert sum(1 for ev in posted_events if ev.get("type") == "user.tool_result") == 0
+            assert sum(1 for ev in posted_events if ev.get("type") == "user.interrupt") == 0
+    finally:
+        allow_tool_return.set()
+        server.shutdown()
+        server.server_close()

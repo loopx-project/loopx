@@ -769,6 +769,26 @@ class ArkMaHttpClient:
             deadline=deadline,
         )
 
+    def _should_stop_for_cancel_or_detach(
+        self,
+        *,
+        session_id: str,
+        session_thread_id: str | None,
+        cancel_event: threading.Event | None,
+        detach_event: threading.Event | None,
+        deadline: float | None,
+        send_interrupt_on_cancel: bool,
+    ) -> bool:
+        if detach_event is not None and detach_event.is_set():
+            return True
+        if cancel_event is not None and cancel_event.is_set():
+            if send_interrupt_on_cancel:
+                self._interrupt_within_deadline(
+                    session_id, session_thread_id=session_thread_id, deadline=deadline
+                )
+            return True
+        return False
+
     def _execute_requires_action_round(
         self,
         *,
@@ -782,6 +802,7 @@ class ArkMaHttpClient:
         seen_ids: set[str],
         tool_executor: Callable[[Mapping[str, Any], float | None], tuple[str, bool]],
         cancel_event: threading.Event | None,
+        detach_event: threading.Event | None,
         deadline: float | None,
         remaining_fn: Callable[[], float | None],
     ) -> tuple[bool, str | None]:
@@ -799,18 +820,26 @@ class ArkMaHttpClient:
         tool_results: list[dict[str, Any]] = []
         pending_ids: list[str] = []
         for ev in pending_uses:
-            if cancel_event is not None and cancel_event.is_set():
-                self._interrupt_within_deadline(
-                    session_id, session_thread_id=session_thread_id, deadline=deadline
-                )
+            if self._should_stop_for_cancel_or_detach(
+                session_id=session_id,
+                session_thread_id=session_thread_id,
+                cancel_event=cancel_event,
+                detach_event=detach_event,
+                deadline=deadline,
+                send_interrupt_on_cancel=True,
+            ):
                 return False, None
             rem_for_tool = remaining_fn()
             tid = str(ev["id"])
             out_text, is_error = tool_executor(ev, rem_for_tool)
-            if cancel_event is not None and cancel_event.is_set():
-                self._interrupt_within_deadline(
-                    session_id, session_thread_id=session_thread_id, deadline=deadline
-                )
+            if self._should_stop_for_cancel_or_detach(
+                session_id=session_id,
+                session_thread_id=session_thread_id,
+                cancel_event=cancel_event,
+                detach_event=detach_event,
+                deadline=deadline,
+                send_interrupt_on_cancel=True,
+            ):
                 return False, None
             result_ev: dict[str, Any] = {
                 "type": "user.tool_result",
@@ -823,10 +852,14 @@ class ArkMaHttpClient:
             tool_results.append(result_ev)
             pending_ids.append(tid)
 
-        if cancel_event is not None and cancel_event.is_set():
-            self._interrupt_within_deadline(
-                session_id, session_thread_id=session_thread_id, deadline=deadline
-            )
+        if self._should_stop_for_cancel_or_detach(
+            session_id=session_id,
+            session_thread_id=session_thread_id,
+            cancel_event=cancel_event,
+            detach_event=detach_event,
+            deadline=deadline,
+            send_interrupt_on_cancel=True,
+        ):
             return False, None
         remaining_fn()
         for prev_ev in collected:
@@ -1069,6 +1102,7 @@ class ArkMaHttpClient:
         seen_ids: set[str],
         tool_executor: Callable[[Mapping[str, Any], float | None], tuple[str, bool]],
         cancel_event: threading.Event | None,
+        detach_event: threading.Event | None,
         deadline: float | None,
         remaining_fn: Callable[[], float | None],
         tool_rounds: int,
@@ -1091,6 +1125,7 @@ class ArkMaHttpClient:
             seen_ids=seen_ids,
             tool_executor=tool_executor,
             cancel_event=cancel_event,
+            detach_event=detach_event,
             deadline=deadline,
             remaining_fn=remaining_fn,
         )
@@ -1164,13 +1199,14 @@ class ArkMaHttpClient:
         poll_step = max(0.05, self.poll_interval_seconds)
 
         while True:
-            if detach_event is not None and detach_event.is_set():
-                return collected
-            if cancel_event is not None and cancel_event.is_set():
-                if tool_executor is not None:
-                    self._interrupt_within_deadline(
-                        session_id, session_thread_id=session_thread_id, deadline=deadline
-                    )
+            if self._should_stop_for_cancel_or_detach(
+                session_id=session_id,
+                session_thread_id=session_thread_id,
+                cancel_event=cancel_event,
+                detach_event=detach_event,
+                deadline=deadline,
+                send_interrupt_on_cancel=tool_executor is not None,
+            ):
                 return collected
             try:
                 recent_events = self._list_session_events(
@@ -1216,6 +1252,7 @@ class ArkMaHttpClient:
                     seen_ids=seen_ids,
                     tool_executor=tool_executor,
                     cancel_event=cancel_event,
+                    detach_event=detach_event,
                     deadline=deadline,
                     remaining_fn=remaining,
                     tool_rounds=tool_rounds,
@@ -1291,6 +1328,7 @@ class ArkMaHttpClient:
                         seen_ids=seen_ids,
                         tool_executor=tool_executor,
                         cancel_event=cancel_event,
+                        detach_event=detach_event,
                         deadline=deadline,
                         remaining_fn=remaining,
                         tool_rounds=tool_rounds,
@@ -1322,12 +1360,14 @@ class ArkMaHttpClient:
             wait_for = min(poll_step, rem) if rem is not None else poll_step
             if cancel_event is not None:
                 if cancel_event.wait(timeout=wait_for):
-                    if detach_event is not None and detach_event.is_set():
-                        return collected
-                    if tool_executor is not None:
-                        self._interrupt_within_deadline(
-                            session_id, session_thread_id=session_thread_id, deadline=deadline
-                        )
+                    self._should_stop_for_cancel_or_detach(
+                        session_id=session_id,
+                        session_thread_id=session_thread_id,
+                        cancel_event=cancel_event,
+                        detach_event=detach_event,
+                        deadline=deadline,
+                        send_interrupt_on_cancel=tool_executor is not None,
+                    )
                     return collected
             else:
                 time.sleep(wait_for)
