@@ -76,14 +76,25 @@ def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
 
     compat = _prepare_module().prepare_cli_compat_source(tmp_path / "compat-source")
     assert (compat / "requires-release.txt").read_text(encoding="utf-8").splitlines() == dependencies[:-1]
-    assert {p.name for p in (compat / "loopx").iterdir()} == {"cli.py", "canary"}
-    for name in ("loopx/cli.py", "loopx/canary/planner.py"):
+    assert {p.name for p in (compat / "loopx").iterdir()} == {"cli.py", "canary", "cli_commands", "control_plane"}
+    for name in (
+        "loopx/cli.py",
+        "loopx/canary/planner.py",
+        "loopx/cli_commands/canary.py",
+        "loopx/cli_commands/canary_release_qualification.py",
+        "loopx/control_plane/testing/__init__.py",
+        "loopx/control_plane/testing/cli_output_budget.py",
+        "loopx/control_plane/testing/release_commit_qualification.py",
+    ):
         assert (compat / name).read_bytes() == (REPOSITORY / name).read_bytes()
 
 
 def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     staged = _prepare_module().prepare_core_source(tmp_path / "source")
-    for name in ("chat", "web", "canary", "cli.py", "chat.py"):
+    for name in (
+        "chat", "web", "canary", "cli.py", "chat.py", "cli_commands/canary.py",
+        "cli_commands/canary_release_qualification.py", "control_plane/testing",
+    ):
         assert not (staged / "loopx" / name).exists()
     # Chat UI/store modules are excluded; the typed action authority is Core-owned.
     assert {path.name for path in (staged / "loopx").glob("chat_*.py")} == {"chat_action_store.py"}
@@ -522,7 +533,9 @@ def test_installed_core_identity_help_and_unavailable_workspace(core_python, tmp
     script = '''import importlib.util as u,json,loopx
 from pathlib import Path
 for name in ('loopx.cli','loopx.chat','loopx.web','loopx.canary'):assert u.find_spec(name) is None,name
-for name in ('loopx.capabilities.benchmark_toolkit.native_codex_goal',
+for name in ('loopx.cli_commands.canary',
+             'loopx.cli_commands.canary_release_qualification', 'loopx.control_plane.testing',
+             'loopx.capabilities.benchmark_toolkit.native_codex_goal',
              'loopx.capabilities.benchmark_toolkit.experiment_board',
              'loopx.capabilities.benchmark_toolkit.trajectory_assessment_store',
              'loopx.cli_commands.benchmark_dispatch','loopx.presentation.research_analysis_api',
@@ -552,7 +565,10 @@ print(json.dumps({'package':str(Path(loopx.__file__).resolve())}))
     _run(core_python, ["--format", "json", "--version"], tmp_path)
     invalid = _run(core_python, ["--format", "invalid", "--version"], tmp_path, expected=2)
     assert "invalid choice" in invalid.stderr
-    for blocked in (["dashboard"], ["explore", "--help"], ["explore", "worker-branch-plan", "--help"]):
+    for blocked in (
+        ["dashboard"], ["explore", "--help"], ["explore", "worker-branch-plan", "--help"],
+        ["canary", "release-qualification", "--help"],
+    ):
         refusal = _run(core_python, blocked, tmp_path, expected=2)
         assert "unavailable in the standalone core" in refusal.stderr
     reader_help = _run(core_python, ["explore", "turn-context", "--help"], tmp_path)

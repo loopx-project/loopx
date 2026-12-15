@@ -247,7 +247,7 @@ Runtime composition audit on `9cae3b28939f72fa4aadab5cfe49e19bcbdab372`:
 | `loopx-capability-<name>` (in `packages/`) | one capability's contract, providers, CLI subcommands, docs | Capability owner from CODEOWNERS | `loopx-core`; optionally other capability packages |
 | `loopx` (meta) | no code | Release owner | all of the above, pinned to one release train |
 
-The split metapackage also pins `loopx-cli-compat` on the same release train. This transitional distribution carries the existing full parser and its canary modules. Core retains the console entrypoint and checks the installed assembly before using the fallback. Standalone Core and independently installed companions keep their existing installation and activation boundaries.
+The split metapackage also pins `loopx-cli-compat` on the same release train. This transitional distribution carries the full parser, canary commands, and the public `loopx.control_plane.testing` helpers. Full installations preserve those import paths and the `canary release-qualification` command. Core retains the console entrypoint and checks the installed assembly before using the fallback. Standalone Core and independently installed companions keep their existing installation and activation boundaries.
 
 This is an installation layout. CLI handlers and host facilities inside
 `loopx-core` are not thereby part of every startup dependency closure. Optional

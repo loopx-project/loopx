@@ -48,7 +48,12 @@ def inspect_cli_compatibility_distribution(
         CLI_COMPAT_DISTRIBUTION,
         ("loopx.cli", "loopx.canary"),
         builtin_cli_present=builtin_cli_present,
-        resources=("loopx/cli.py", "loopx/canary/planner.py", "loopx/canary/premerge.py", "loopx/canary/runner.py"),
+        resources=(
+            "loopx/cli.py", "loopx/canary/planner.py", "loopx/canary/premerge.py", "loopx/canary/runner.py",
+            "loopx/cli_commands/canary.py", "loopx/cli_commands/canary_release_qualification.py",
+            "loopx/control_plane/testing/__init__.py", "loopx/control_plane/testing/cli_output_budget.py",
+            "loopx/control_plane/testing/release_commit_qualification.py",
+        ),
     )
     if not state["ready"] or state["core_version"] is None:
         return state

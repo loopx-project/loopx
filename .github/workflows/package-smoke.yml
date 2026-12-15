@@ -254,7 +254,9 @@ jobs:
           )
           "$install_root/bin/python" -I - "$version" "$RUNNER_TEMP/split-meta-doctor.json" "$RUNNER_TEMP/split-meta-presets.json" <<'PY'
           import json
+          import subprocess
           import sys
+          from importlib.metadata import files
           from pathlib import Path
 
           version, receipt_path, preset_path = sys.argv[1:]
@@ -277,6 +279,25 @@ jobs:
           presets = json.loads(Path(preset_path).read_text(encoding="utf-8"))
           assert presets["ok"] is True and presets["schema_version"] == "loopx_beginner_preset_picker_v0", presets
           assert presets["presets"], presets
+          core_files = {path.as_posix() for path in files("loopx-core")}
+          compat_files = {path.as_posix() for path in files("loopx-cli-compat")}
+          canary_files = {
+              "loopx/cli_commands/canary.py",
+              "loopx/cli_commands/canary_release_qualification.py",
+              "loopx/control_plane/testing/cli_output_budget.py",
+              "loopx/control_plane/testing/release_commit_qualification.py",
+          }
+          assert canary_files <= compat_files and not (canary_files & core_files)
+          temp_dir = Path(receipt_path).parent
+          qualification = subprocess.run(
+              [Path(sys.executable).with_name("loopx"), "--format", "json", "canary", "release-qualification",
+               "--manifest-json", temp_dir / "missing-release-qualification.json"],
+              cwd=temp_dir, capture_output=True, text=True,
+          )
+          assert qualification.returncode == 1, (qualification.stdout, qualification.stderr)
+          rejected = json.loads(qualification.stdout)
+          assert rejected["error"] == "manifest_unreadable", rejected
+          assert not rejected["read_boundary"]["release_mutation_invoked"], rejected
           PY
 
   codex-provider-routing:
