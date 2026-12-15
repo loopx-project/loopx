@@ -355,6 +355,90 @@ test('Codex history projection retains spawn metadata through compaction but exc
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('a growing Codex rollout reads only new complete records and retains pending calls', async t => {
+  const f = fixture();
+  t.after(() => { clearCodexSubagentObserverCache(); f.close(); });
+  clearCodexSubagentObserverCache();
+  const path = rolloutFile(f.configDir);
+  const session = { type: 'session_meta', payload: { id: parentId } };
+  const pending = { timestamp: stamp(1), type: 'response_item', payload: {
+    type: 'function_call', name: 'functions.spawn_agent', call_id: 'call_fixture_pending',
+    arguments: JSON.stringify({ nickname: 'Analyst', task: 'SYNTHETIC_PROMPT_SECRET' }),
+  } };
+  writeRollout(path, [session, { type: 'padding', value: 'x'.repeat(120_000) }, pending]);
+  const read = () => observeCodexSubagentsFromDisk(f.configDir, parentId);
+  await read();
+  const before = codexSubagentObserverCacheStats();
+  const output = JSON.stringify({ timestamp: stamp(2), type: 'response_item', payload: {
+    type: 'function_call_output', call_id: 'call_fixture_pending', output: JSON.stringify({ agent_id: childId }),
+  } }) + '\n';
+  appendFileSync(path, output);
+  const [one, two] = await Promise.all([read(), read()]);
+  assert.equal(codexSubagentObserverCacheStats().bytes - before.bytes, Buffer.byteLength(output));
+  assert.deepEqual(one, two);
+  assert.equal(one.find(row => row.conversationId === childId)?.role, 'Analyst');
+  assert.doesNotMatch(JSON.stringify(one), /SYNTHETIC_PROMPT_SECRET/);
+  const end = JSON.stringify({ timestamp: stamp(3), type: 'event_msg', payload: {
+    type: 'agent_message', message: `<subagent_notification>{"agent_id":"${childId}","status":"completed"}</subagent_notification>`,
+  } });
+  appendFileSync(path, end.slice(0, 25));
+  await read();
+  appendFileSync(path, end.slice(25) + '\n');
+  const completed = await read();
+  assert.equal(completed.find(row => row.conversationId === childId)?.status, 'completed');
+  clearCodexSubagentObserverCache();
+  assert.deepEqual(await read(), completed);
+  // Truncate and regrow on the same inode. The previous child must not survive.
+  writeRollout(path, [session, { type: 'padding', value: 'y'.repeat(150_000) }]);
+  assert.deepEqual(await read(), []);
+  writeRollout(path, [session]);
+  assert.deepEqual(await read(), []);
+  writeRollout(path, [{ type: 'session_meta', payload: { id: childId } }, pending]);
+  assert.deepEqual(await read(), []);
+});
+
+test('slow observations share a scan across reordered batches without inventing completion', async t => {
+  const f = fixture();
+  const dir = join(f.root, 'data');
+  mkdirSync(dir);
+  const store = new Store(dir);
+  const adapter = new CodexAppServerAdapter(['never-launched'], { CODEX_HOME: f.configDir });
+  const manager = new ThreadManager(store, new Map([['codex', adapter]]),
+    new Workdirs([f.workdir], join(dir, 'workdirs.json'), join(dir, 'scratch')), new AttachmentStore(dir));
+  t.after(async () => { await manager.shutdown(); store.close(); f.close(); });
+  for (const id of ['slow', 'empty', 'error', 'rebound', 'archived']) {
+    store.createThread({ id, agent: 'codex', cwd: f.workdir, title: id, permissionMode: 'full_access', model: null, effort: null });
+    store.updateThread(id, { agentSessionId: 'session-' + id });
+  }
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  let slowReads = 0;
+  adapter.observeSubagents = async sid => {
+    if (sid === 'session-error') throw new Error('unavailable');
+    if (sid === 'session-empty') return [];
+    if (sid === 'session-slow') slowReads++;
+    if (sid !== 'replacement') await gate;
+    return [{ callId: sid, status: 'running' }];
+  };
+  const first = manager.listThreadSubagents(['slow', 'empty', 'error', 'rebound', 'archived']);
+  const second = manager.listThreadSubagents(['empty', 'slow']);
+  store.updateThread('rebound', { agentSessionId: 'replacement' });
+  store.updateThread('archived', { archivedAt: stamp(5) });
+  const partial = { byThread: { empty: [] }, observedThreadIds: ['empty'] };
+  assert.deepEqual(await first, partial);
+  assert.deepEqual(await second, partial);
+  assert.equal(slowReads, 1);
+  finish();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const observed = await manager.listThreadSubagents(['rebound', 'archived', 'slow']);
+  assert.deepEqual(observed.observedThreadIds, ['rebound', 'slow']);
+  assert.equal(observed.byThread.rebound[0]?.callId, 'replacement');
+  assert.equal(observed.byThread.slow[0]?.callId, 'session-slow');
+  assert.equal(slowReads, 1);
+  await manager.listThreadSubagents(['slow']);
+  assert.equal(slowReads, 2);
+});
+
 test('Codex subagent HTTP endpoints accept hub and read-link tokens and exclude archived threads', async t => {
   const f = fixture();
   const dataDir = join(f.root, 'daemon-data');
