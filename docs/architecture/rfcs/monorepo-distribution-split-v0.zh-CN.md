@@ -254,6 +254,13 @@ Benchmark Toolkit 和原生检查点读取方共同使用
 通信和进程清理，不授予 Goal 或 Turn 权限。原生对照组只需装配传输实现，
 无需携带控制面。原 Turn 驱动路径继续导出同一组对象，保持兼容。
 
+需要保留原始决策时，`loopx.extensions.turn_decision.read_private_turn_decision`
+复用 Turn 读取逻辑，核验文件身份、权限、大小、摘要和 JSON 结构后，返回私有
+`decision.json` 的原始字节。调用方只能收紧传输预算，读取不授予执行权限。
+采集卡片证据时，`loopx.extensions.chat_receipts.read_card_decisions` 按单个
+Goal 和时间窗口读取已有 Chat 快照，不创建或修改存储。核对投递与确认身份后只返回
+决策事实。人员标识、回调载荷和消息内容留在 Chat，注意力指标和引用仍由 Toolkit 负责。
+
 独立安装的 Codex provider-routing host 通过
 `loopx.extensions.chat_service_guard` 接入其已有、已获授权的托管 Chat consumer
 重启。facade 只转出现有 runtime activation owner 的

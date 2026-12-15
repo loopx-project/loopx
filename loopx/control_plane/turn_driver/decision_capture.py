@@ -14,6 +14,7 @@ from typing import Any
 
 from ...hosts.capabilities import host_supports_capability
 from ..content_digest import BARE_SHA256_PATTERN
+from ..runtime.file_paths import open_regular_capture
 from ..quota.error_codes import QuotaCommandValidationError
 from ..quota.turn_envelope import COMPLETE_TURN_DECISION_VERSION, bind_turn_decision_capture
 from .native_context_profile import (
@@ -142,28 +143,6 @@ def write_decision_capture(
         return digest
     finally:
         Path(temporary).unlink(missing_ok=True)
-
-
-def open_regular_capture(path: Path) -> int:
-    """Bind a regular file to its directory entry before reading.
-
-    Nonblocking open avoids waiting on FIFOs under the journal lock. Checking
-    descriptor identity also rejects substituted entries on hosts without
-    O_NOFOLLOW. Callers retain their own size and privacy checks.
-    """
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    try:
-        opened, entry = os.fstat(descriptor), os.lstat(path)
-        if not stat.S_ISREG(opened.st_mode):
-            raise ValueError("capture must be a regular file")
-        if stat.S_ISLNK(entry.st_mode):
-            raise ValueError("capture must not be a symlink")
-        if (entry.st_dev, entry.st_ino) != (opened.st_dev, opened.st_ino):
-            raise ValueError("capture changed while it was opened")
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor
 
 
 def read_turn_observation_text(path: Path) -> str:
@@ -533,17 +512,26 @@ def read_context_read_reference(value: str) -> tuple[Path, Payload]:
 
 def read_context_capture_file(
     value: str, digest: str, *, private: bool = False, allow_oversized: bool = False,
+    byte_budget: int | None = None,
 ) -> tuple[Path, bytes, Payload]:
     """One bounded physical-file/hash check for readers and native observations."""
     from ..effect_runtime import MAX_REQUEST_BYTES
 
     if not isinstance(digest, str) or BARE_SHA256_PATTERN.fullmatch(digest) is None or not value:
         raise ValueError("context-read requires the original capture file and its exact SHA-256")
+    limit = None if allow_oversized else MAX_REQUEST_BYTES
+    size_error = "capture must be a regular JSON file within the existing transport size limit"
+    if byte_budget is not None:
+        if type(byte_budget) is not int or byte_budget <= 0:
+            raise ValueError("capture byte budget must be a positive integer")
+        if limit is None or byte_budget < limit:
+            limit = byte_budget
+            size_error = f"decision capture exceeds the {limit}-byte retained input budget"
     path, raw = _read_physical_bytes(
-        value, max_bytes=None if allow_oversized else MAX_REQUEST_BYTES,
+        value, max_bytes=limit,
         private_uid=private_capture_uid() if private else None,
         symlink_error="context-read requires the physical original capture path, not a symlink",
-        size_error="capture must be a regular JSON file within the existing transport size limit",
+        size_error=size_error,
         private_error="native context requires a private capture owned by this user",
         exact_size=True,
         length_mismatch_error="capture digest mismatch; restore the original capture, do not rerun admission")

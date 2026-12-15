@@ -363,6 +363,16 @@ app-server I/O and process cleanup. It grants no Goal or Turn authority.
 Native controls stage the transport without the control plane. The previous
 Turn driver import re-exports the same objects for compatibility.
 
+For retained decisions, `loopx.extensions.turn_decision.read_private_turn_decision`
+returns the exact bytes of a private original `decision.json` after the Turn
+reader checks file identity, permissions, size, digest and JSON shape. The
+caller can only narrow the transport budget. This read does not grant execution.
+For card evidence, `loopx.extensions.chat_receipts.read_card_decisions`
+reads an existing Chat snapshot for one Goal and time window without creating
+or changing the store. It checks delivery and confirmation identities before
+returning decision facts. Principals, callback payloads and message contents
+stay with Chat. The Toolkit still owns attention metrics and citations.
+
 The independently installed Codex provider-routing host uses
 `loopx.extensions.chat_service_guard` for its existing authorized restart of
 managed Chat consumers. The facade exports only `managed_chat_activation_guard`
