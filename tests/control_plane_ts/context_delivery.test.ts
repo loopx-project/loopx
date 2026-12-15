@@ -1223,6 +1223,7 @@ test("the managed first read keeps the attached Quota obligations and an exact s
 test("managed file delta restores exactly and keeps unchanged execution controls literal", () => {
   const surface = "managed_model_input";
   const first = {instructions: "Original instruction. ".repeat(500), request: {turn_key: "first",
+    detail_ref: {context_read: "read-current", replan_action_packet: {review: "review-current", writeback: "write-current"}},
     task_context: {normal_delivery_allowed: true,
       execution_obligation: {kind: "normal_run", must_attempt_work: true},
       goal_boundary: {write_scope: ["stage/file"], requires_parent_approval: ["publish"], guards: ["no-secrets"]},
@@ -1239,6 +1240,9 @@ test("managed file delta restores exactly and keeps unchanged execution controls
   assert.match(JSON.stringify(delta.changes), /no-secrets/);
   assert.match(JSON.stringify(delta.changes), /must_attempt_work/);
   assert.match(JSON.stringify(delta.changes), /normal_delivery_allowed/);
+  for (const value of Object.values(first.request.detail_ref.replan_action_packet)) {
+    assert.ok(JSON.stringify(delta.changes).includes(value));
+  }
   assert.doesNotMatch(JSON.stringify(delta.changes), /Original instruction/);
   assert.deepEqual(restoreContextDelivery({delivery: delta, baseline, current: full}).context, current);
   const forged = {...delta, changes: {}};
