@@ -222,6 +222,8 @@ const SAVE_DELAY_MS = 400;
 
 interface Props {
   referenceSource?: ReferenceSource;
+  /** Goal loops use explicit context attachment and keep inline @ text literal. */
+  referenceOnMention?: boolean;
   reference?: ReferenceAction | null;
   onReferenceConsumed?: (id?: string) => void;
   /**
@@ -282,17 +284,11 @@ interface Props {
    */
   takeover?: { from: string; current: string; go: (agent: string, note: string, references: string[]) => Promise<void> };
   /** Controls at the left of the bottom bar, after the add menu. */
-  left: ReactNode;
+  left: ReactNode | ((text: string, hasMedia: boolean, busy: boolean) => ReactNode);
   /** Controls at the right of the bottom bar, before the send button. */
   right: ReactNode;
   /** Host-owned extension actions stay reachable when the phone composer is collapsed. */
   composerActions?: ReactNode;
-  /** Manual dispatch entry housed inside the bottom-left '+' popover menu. */
-  onManualDispatch?: (draftText: string) => void;
-  /** Default dispatch preset settings entry housed inside the bottom-left '+' popover menu. */
-  onOpenDispatchPresets?: () => void;
-  /** Compact subtitle summarizing the active default dispatch preset inside the '+' menu. */
-  dispatchPresetHint?: string | null;
   voiceControls?: ReactNode;
   /** The agent's own slash commands. */
   commands: SlashCommand[];
@@ -323,6 +319,7 @@ interface Props {
   /** Interrupt the running turn and send this waiting message next. */
   onSendQueuedNow: (id: string) => void;
   /** Text to put back in the box, such as messages that were waiting when the user pressed stop. */
+  discussion?: { prefix: string; consumed: () => void };
   restore: { text: string; nonce: number; mentions?: AgentMention[] } | null;
   /** A passage noted out of a message, to go along with what is typed. Each one adds to the list. */
   note: (DraftNote & { nonce: number }) | null;
@@ -386,9 +383,6 @@ export function Composer({
   left,
   right,
   composerActions,
-  onManualDispatch,
-  onOpenDispatchPresets,
-  dispatchPresetHint,
   voiceControls,
   commands,
   goal,
@@ -407,6 +401,7 @@ export function Composer({
   onEditQueued,
   onSendQueuedNow,
   restore,
+  discussion,
   note,
   onNoteConsumed,
   onNotesChange,
@@ -421,6 +416,7 @@ export function Composer({
   mentionIcon,
   mentionExtra,
   referenceSource,
+  referenceOnMention = true,
   reference,
   onReferenceConsumed,
 }: Props) {
@@ -582,13 +578,13 @@ export function Composer({
   useEffect(() => {
     const previous = referenceMention.current;
     if (previous && (previous.scope !== scope || !text.startsWith(previous.prefix))) referenceMention.current = null;
-    if (!referenceSource || !mentionMatch || addOpen || text !== draftRef.current.text) return;
+    if (!referenceOnMention || !referenceSource || !mentionMatch || addOpen || text !== draftRef.current.text) return;
     const prefix = text.slice(0, mentionMatch.start + 1);
     // Closing a picker dismisses this @ even if focus/caret events or a parent refresh arrive later.
     if (referenceMention.current?.prefix === prefix) return;
     referenceMention.current = { scope, prefix };
     openReferences(mentionMatch.query);
-  }, [referenceSource, text, scope, mentionMatch?.start, mentionMatch?.query, addOpen]);
+  }, [referenceSource, referenceOnMention, text, scope, mentionMatch?.start, mentionMatch?.query, addOpen]);
   const pickerPending = useRef(false);
   const [pickingReference, setPickingReference] = useState(false);
   const setPickerPending = (value: boolean) => { pickerPending.current = value; setPickingReference(value); };
@@ -753,6 +749,25 @@ export function Composer({
       keepDraft(draftKey, draft);
     };
   }, [draftKey, draftGeneration]);
+
+  // Apply only after restoring this thread's draft. Keep its attachments and mentions intact.
+  const focusEnd = useRef(false);
+  useEffect(() => {
+    if (!discussion) return;
+    const { prefix } = discussion;
+    const current = draftRef.current.text;
+    const line = prefix + '\n';
+    focusEnd.current = true;
+    updateDraft({ text: current.startsWith(line) ? current : line + current });
+    discussion.consumed();
+  }, [discussion]);
+  useLayoutEffect(() => {
+    const input = ref.current;
+    if (!input || !focusEnd.current) return;
+    focusEnd.current = false;
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  });
 
   const takeDraft = (): string => {
     if (sendingRef.current) return '';
@@ -1501,8 +1516,8 @@ export function Composer({
                     {!!q.files && <span className="muted"> · {t('composer.files', q.files!)}</span>}
                   </span>
                   {!!q.targets?.length && <span className="queue-targets" title={t('composer.queueTargets', q.targets.join(', '))} aria-label={t('composer.queueTargets', q.targets.join(', '))}><span className="queue-target-names">@{q.targets.join(', ')}</span><span className="queue-target-count">{t('composer.queueTargetCount', q.targets.length)}</span></span>}
-                  <button type="button" className="queue-now" title={t(q.error ? 'common.retry' : 'composer.sendNowHint')} onClick={() => onSendQueuedNow(q.id)}>
-                    {t(q.error ? 'common.retry' : 'composer.sendNow')}
+                  <button type="button" className="queue-now" title={t(q.error ? 'common.retry' : q.prioritize ? 'composer.prioritizeHint' : 'composer.sendNowHint')} onClick={() => onSendQueuedNow(q.id)}>
+                    {t(q.error ? 'common.retry' : q.prioritize ? 'composer.prioritize' : 'composer.sendNow')}
                   </button>
                   <button type="button" className="queue-remove" aria-label={t('composer.editQueued')} title={t('composer.edit')} onClick={() => void editQueued(q.id)}>
                     <IconEdit size={13} />
@@ -1687,19 +1702,16 @@ export function Composer({
                 collaboration={collaboration ? { active: !!collaborationActive, open: () => setCollaborationSignal(value => value + 1) } : undefined}
                 attachDisabled={Boolean(attachmentsBlocked)}
                 attachTitle={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('composer.attachHint')}
-                onManualDispatch={onManualDispatch ? () => onManualDispatch(draftRef.current.text.trim()) : undefined}
-                onOpenDispatchPresets={onOpenDispatchPresets}
-                dispatchPresetHint={dispatchPresetHint}
                 onReference={referenceSource ? () => openReferences() : undefined}
                 onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} onBrowse={browse} />}
             </Popover>}
-            {referenceSource && !surfaceClean && <Popover key={scope} label={t('references.add')} triggerLabel={t('references.add')} triggerClassName="tool-btn icon-only"
+            {referenceSource && <Popover key={scope} anchorRef={surfaceClean ? addRef : undefined} label={t('references.add')} triggerLabel={t('references.add')} triggerClassName="tool-btn icon-only"
               trigger={<span aria-hidden="true">@</span>} openSignal={referenceSignal} panelClassName="context-picker-panel" disabled={disabled || busy}>
               {close => <ReferencePicker source={referenceSource} scope={scope} initialQuery={referenceQuery} agents={mentionOptions.filter(m => !mentions.some(v => v.id === m.id && v.kind === m.kind))}
                 onPending={value => { if (scopeRef.current === scope) setPickerPending(value); }}
                 onAgent={agent => { close(); chooseMention(agent); }} onPick={reference => { if (scopeRef.current !== scope) return; close(); chooseReference(reference); }} />}
             </Popover>}
-            {!collapsed && left}
+            {!collapsed && (typeof left === 'function' ? left(text, !!(images.length || videos.length), busy) : left)}
             {/* Only active modes take space; their compact marks can turn them off. */}
             {planMode?.active && (
               <button

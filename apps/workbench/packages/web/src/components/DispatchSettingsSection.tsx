@@ -10,7 +10,7 @@ import { t } from '../i18n';
 import { SettingsSection, usePageDraft } from './PageNavigation';
 import { effortsForModel, ModelPicker } from './Pickers';
 import { Popover } from './Popover';
-import { formatPresetChipLabel } from './TimelineLoopCards';
+import { EFFORT_LABELS } from '../permissions';
 import {
   AgentMark,
   IconAgent,
@@ -21,6 +21,21 @@ import {
   IconShield,
   IconShieldAlert,
 } from './icons';
+
+function formatPresetChipLabel(
+  item: { agent: string; model?: string | null; effort?: string | null },
+  agents: readonly AgentInfo[],
+  modelsByAgent: Record<string, ModelOption[]>,
+): string {
+  const agentInfo = agents.find((a) => a.id === item.agent);
+  const agentLabel = agentInfo?.label ?? item.agent;
+  const modelLabel =
+    (modelsByAgent[item.agent] ?? []).find((m) => m.id === item.model)?.label ??
+    item.model ??
+    t('dispatchPreset.primaryModel');
+  const effortLabel = item.effort ? (EFFORT_LABELS[item.effort] ?? item.effort) : null;
+  return [agentLabel, modelLabel, effortLabel].filter(Boolean).join(' · ');
+}
 
 const GLOBAL_DISPATCH_DEFAULT_ID = 'global_dispatch_default';
 
@@ -249,16 +264,16 @@ export function DispatchSettingsSection({
       ) : (
         <div className="dispatch-settings-block" data-testid="dispatch-settings-section">
           <div className="dispatch-settings-field">
-            <span className="plan-edit-label">
+            <span className="dispatch-settings-label">
               {t('planCard.agentLabel')} · {t('planCard.modelLabel')}
             </span>
-            <div className="plan-edit-composer-bar" data-testid="dispatch-settings-composer-bar">
+            <div className="dispatch-settings-composer-bar" data-testid="dispatch-settings-composer-bar">
               <Popover
                 label={t('planCard.agentLabel')}
                 align="start"
                 placement="below"
-                panelClassName="plan-edit-pop-panel"
-                triggerClassName="context-btn agent-btn plan-edit-agent-trigger"
+                panelClassName="dispatch-settings-pop-panel"
+                triggerClassName="context-btn agent-btn dispatch-settings-agent-trigger"
                 triggerTestId="dispatch-settings-agent"
                 disabled={saving}
                 trigger={
@@ -310,7 +325,7 @@ export function DispatchSettingsSection({
                 )}
               </Popover>
 
-              <div className="plan-edit-model-slot" data-testid="dispatch-settings-model-picker">
+              <div className="dispatch-settings-model-slot" data-testid="dispatch-settings-model-picker">
                 <ModelPicker
                   catalog={activeAgentInfo?.capabilities?.modelCatalog}
                   models={activeModels}
@@ -334,7 +349,7 @@ export function DispatchSettingsSection({
               placement="below"
               align="end"
               triggerClassName="context-btn general-select"
-              panelClassName="plan-edit-pop-panel"
+              panelClassName="dispatch-settings-pop-panel"
               triggerTestId="dispatch-settings-permission"
               disabled={saving}
               trigger={

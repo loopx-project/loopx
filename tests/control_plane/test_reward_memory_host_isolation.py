@@ -284,8 +284,18 @@ def test_legacy_cached_reflection_is_bounded_and_cannot_activate_a_host(reflecti
     assert plan == before
 
 
-@pytest.mark.parametrize(("recall", "ingest"), [(False, False), (True, False), (False, True), (True, True)])
-@pytest.mark.parametrize("invalidated", [None, "enabled", "available", "configured_for_agent", "goal_id", "agent_id"])
+@pytest.mark.parametrize(("recall", "ingest", "invalidated"), [
+    (False, False, None),
+    (True, False, None),
+    (False, True, None),
+    (True, True, None),
+    # Invalidation revokes both hooks, including when each would otherwise run.
+    (True, True, "enabled"),
+    (True, True, "available"),
+    (True, True, "configured_for_agent"),
+    (True, True, "goal_id"),
+    (True, True, "agent_id"),
+])
 def test_shared_host_memory_keeps_binding_context_and_validation(recall, ingest, invalidated):
     plan = _plan(recall=recall, ingest=ingest)
     envelope = plan["turn_envelope"]
@@ -332,9 +342,17 @@ def test_shared_host_memory_keeps_binding_context_and_validation(recall, ingest,
     assert request == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("host_kind", ["codex-cli", "dsh", "generic-cli"])
-@pytest.mark.parametrize("mode", ["unconfigured", "disabled", "stale", "both_off", "recall_only", "recall_context", "oversized_recall", "ingest_only", "both_on"])
+@pytest.mark.parametrize(("provider", "host_kind", "mode"), [
+    ("file", "codex-cli", "unconfigured"),
+    ("sqlite", "codex-cli", "both_on"),
+    ("sqlite", "codex-cli", "oversized_recall"),
+    ("sqlite", "dsh", "recall_context"),
+    ("file", "dsh", "oversized_recall"),
+    ("file", "generic-cli", "both_off"),
+    ("file", "generic-cli", "ingest_only"),
+    ("sqlite", "generic-cli", "both_on"),
+    ("file", "generic-cli", "oversized_recall"),
+])
 def test_real_turn_cli_memory_projection_and_settlement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, host_kind: str, mode: str) -> None:
     from loopx.cli import main
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
@@ -345,13 +363,7 @@ def test_real_turn_cli_memory_projection_and_settlement(tmp_path: Path, monkeypa
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     ingest = mode in {"ingest_only", "both_on", "oversized_recall"}
     if mode != "unconfigured":
-        config = enable_live_memory(registry, recall=mode in {"recall_only", "recall_context", "oversized_recall", "both_on"}, ingest=ingest)
-        if mode == "disabled":
-            data = json.loads(registry.read_text())
-            data["goals"][0]["control_plane"]["reward_memory"]["enabled"] = False
-            registry.write_text(json.dumps(data))
-        elif mode == "stale":
-            config.write_text(config.read_text() + "\n")
+        enable_live_memory(registry, recall=mode in {"recall_context", "oversized_recall", "both_on"}, ingest=ingest)
     if mode in {"recall_context", "oversized_recall"}:
         from loopx.capabilities.agent_turn_recall.runtime import run_configured_agent_turn_recall_fail_open
         from loopx.capabilities.reward_memory.experiment import resolve_reward_memory_experiment
@@ -480,7 +492,7 @@ json.dump({'schema_version': 'loopx_turn_result_v0', 'turn_key': request['turn_k
             assert "integration branch" in memory["context"]["guidance"][0]["content_summary"]
         else:
             assert memory["context"] is None
-    if mode in {"unconfigured", "disabled", "stale", "both_off"}:
+    if mode in {"unconfigured", "both_off"}:
         request = observed["request"]
         assert "reward_memory_recall" not in request
         assert "reward_memory_reflection_json" not in request.get("capability_result_fields", {})

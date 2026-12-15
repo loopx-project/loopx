@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 from typing import BinaryIO
 
 
@@ -21,7 +22,7 @@ def windows_extended_path(path: Path) -> Path:
 
 def open_binary_read_sharing_delete(path: Path) -> BinaryIO:
     """Open a read-only handle that permits concurrent replacement or rotation."""
-    if os.name != "nt":
+    if sys.platform != "win32":
         return path.open("rb")
 
     import ctypes

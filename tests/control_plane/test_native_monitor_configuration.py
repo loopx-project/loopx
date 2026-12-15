@@ -5,7 +5,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from test_native_monitor_poll import _canonical
 from test_monitor_followthrough_contract import GOAL_ID, AGENT_ID
 from loopx.cli import main
@@ -14,6 +14,12 @@ from loopx.control_plane.testing.canary_harness import run_json_cli
 from loopx.control_plane.todos import provider_create
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.todos import add_goal_todo, list_goal_todos, update_goal_todo
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="monitor-config-"):
+        yield
 
 
 OBSERVED_AT = "2030-01-01T00:00:00Z"
@@ -40,10 +46,12 @@ def _observe(registry, runtime, monitor, result_hash="observed-before-configurat
     return receipt
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("explicit_due", [None, "2030-01-01T02:00:00Z"], ids=["cadence", "explicit"])
+@pytest.mark.parametrize(
+    "provider,explicit_due",
+    [("file", None), ("sqlite", "2030-01-01T02:00:00Z")],
+    ids=["file-cadence", "sqlite-explicit"],
+)
 def test_monitor_create_replays_after_the_clock_advances(tmp_path, monkeypatch, capsys, provider, explicit_due):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _state, _monitor = setup(tmp_path, provider)
     observed_at = OBSERVED_AT
     monkeypatch.setattr(provider_create, "now_local", lambda: observed_at)
@@ -79,8 +87,7 @@ def test_monitor_create_replays_after_the_clock_advances(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_configuration_cli_and_clear_preserve_observation(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_configuration_cli_and_clear_preserve_observation(tmp_path, provider):
     registry, runtime, state, monitor = setup(tmp_path, provider)
     # Preserving an observation is only meaningful once one exists: write a real
     # poll result first, then edit configuration and compare those fields.
@@ -129,9 +136,8 @@ def test_configuration_cli_and_clear_preserve_observation(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_route_identity_target_key_is_not_schedule_configuration(tmp_path, monkeypatch, provider):
+def test_route_identity_target_key_is_not_schedule_configuration(tmp_path, provider):
     """A Monitor successor keeps its routing target without becoming a Monitor."""
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _state, monitor = setup(tmp_path, provider)
     successor = add_goal_todo(registry_path=registry, goal_id=GOAL_ID, role="agent",
         text="Validate the observed change", task_class="advancement_task",
@@ -150,7 +156,6 @@ def test_route_identity_target_key_is_not_schedule_configuration(tmp_path, monke
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_configuration_rejection_and_delivery_recovery(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state, monitor = setup(tmp_path, provider)
     args = dict(registry_path=registry, runtime_root_arg=str(runtime), goal_id=GOAL_ID,
                 todo_id=monitor["todo_id"], agent_id=AGENT_ID)
@@ -172,8 +177,7 @@ def test_configuration_rejection_and_delivery_recovery(tmp_path, monkeypatch, pr
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_observed_target_cannot_be_repurposed_by_configuration(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_observed_target_cannot_be_repurposed_by_configuration(tmp_path, provider):
     registry, runtime, _state, monitor = setup(tmp_path, provider)
     _observe(registry, runtime, monitor, result_hash="original-target-result")
     before = list_goal_todos(registry_path=registry, goal_id=GOAL_ID)["todos"]

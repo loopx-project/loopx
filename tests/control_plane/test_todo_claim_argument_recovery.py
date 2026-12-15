@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
 from loopx.cli import main as loopx_cli_main
 from loopx.cli_commands import todo as todo_command
 from loopx.control_plane.coordination.local_authority import (
@@ -85,11 +85,18 @@ def _teardown_sqlite_runtime() -> None:
     close_stale_cleanup_sweeps()
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="todo-claim-recovery-"):
+        try:
+            yield
+        finally:
+            _teardown_sqlite_runtime()
+
+
 @pytest.fixture(params=["file", "sqlite"])
-def claim_cli(tmp_path, monkeypatch, request):
+def claim_cli(tmp_path, request):
     provider = request.param
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project = tmp_path / "project with spaces"
     project.mkdir()
     state, runtime, registry = project / "state.md", tmp_path / "runtime", tmp_path / "registry.json"
@@ -137,8 +144,7 @@ def claim_cli(tmp_path, monkeypatch, request):
     try:
         yield provider, run, snapshot, prefix, claim, lease, project, state
     finally:
-        if provider == "sqlite":
-            _teardown_sqlite_runtime()
+        pass
 
 
 @pytest.mark.parametrize("thin", [False, True])
@@ -632,35 +638,29 @@ def test_one_command_recovery_never_replaces_explicit_stale_proof(claim_cli):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_one_command_completion_replays_the_original_admitted_turn(tmp_path, monkeypatch, provider):
+def test_one_command_completion_replays_the_original_admitted_turn(tmp_path, provider):
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _initialize_fixture_authority, _run_cli, _write_fixture,
     )
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-    try:
-        project, runtime, registry = _write_fixture(tmp_path, claimed=False)
-        _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
-        turn = "turn-original-recovered-completion"
-        code, guard = _run_cli(registry, runtime, "quota", "should-run", "--goal-id", GOAL_ID,
-            "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
-            "--turn-instance-id", turn, "--runtime-profile", "generic_cli")
-        assert code == 0 and guard["should_run"], guard.get("state")
-        command = ("todo", "complete", "--goal-id", GOAL_ID, "--todo-id", TODO_ID,
-            "--agent-id", AGENT_ID, "--turn-instance-id", turn,
-            "--recover-execution", "--evidence", "evidence:original-completion")
-        code, first = _run_cli(registry, runtime, *command)
-        assert code == 0, json.dumps(first)
-        after = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID)
-        code, second = _run_cli(registry, runtime, *command)
-        assert code == 0 and second["ok"] and second["changed"] is False, json.dumps(second)
-        assert second["execution_recovery"]["claim_operation_id"] == first["execution_recovery"]["claim_operation_id"]
-        assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID) == after
-    finally:
-        if provider == "sqlite":
-            _teardown_sqlite_runtime()
+    project, runtime, registry = _write_fixture(tmp_path, claimed=False)
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+    turn = "turn-original-recovered-completion"
+    code, guard = _run_cli(registry, runtime, "quota", "should-run", "--goal-id", GOAL_ID,
+        "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
+        "--turn-instance-id", turn, "--runtime-profile", "generic_cli")
+    assert code == 0 and guard["should_run"], guard.get("state")
+    command = ("todo", "complete", "--goal-id", GOAL_ID, "--todo-id", TODO_ID,
+        "--agent-id", AGENT_ID, "--turn-instance-id", turn,
+        "--recover-execution", "--evidence", "evidence:original-completion")
+    code, first = _run_cli(registry, runtime, *command)
+    assert code == 0, json.dumps(first)
+    after = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID)
+    code, second = _run_cli(registry, runtime, *command)
+    assert code == 0 and second["ok"] and second["changed"] is False, json.dumps(second)
+    assert second["execution_recovery"]["claim_operation_id"] == first["execution_recovery"]["claim_operation_id"]
+    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID) == after
 
 
 def test_one_command_recovery_does_not_take_foreign_owner(claim_cli):
@@ -681,10 +681,8 @@ def test_one_command_recovery_does_not_take_foreign_owner(claim_cli):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_one_command_recovery_preserves_missing_dependency(
-    tmp_path, monkeypatch, provider,
+    tmp_path, provider,
 ):
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     try:
         project = tmp_path / "dependency-project"
         project.mkdir()

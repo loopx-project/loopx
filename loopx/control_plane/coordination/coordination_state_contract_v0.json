@@ -249,5 +249,33 @@
   },
   "source_transfer_limits": {
     "max_bytes": 16777216
+  },
+  "legacy_writer_fence_storage": {
+    "authority_transition_dir": "authority-transition",
+    "file_store_dir": "file-v0",
+    "goal_digest_hex_length": 16,
+    "fence_file_prefix": "legacy-writer-fence",
+    "todo_lock_key": "legacy-todo-writer",
+    "lease_lock_key": "legacy-task-lease-writer",
+    "fenced_remediation_template": "legacy coordination writer is fenced; use the promoted canonical authority ({authority_mode}) for goal {goal_id}; fence {fence_id}; the primary record was not changed"
+  },
+  "todo_resume_grammar": {
+    "kinds": [
+      "todo_done",
+      "pr_merged",
+      "capacity_available",
+      "monitor_changed",
+      "resume_at"
+    ],
+    "pr_merged_event_kinds": [
+      "pr_merge",
+      "pr_merged",
+      "pull_request_merge",
+      "pull_request_merged"
+    ],
+    "todo_id_pattern": "^todo_[a-z0-9_-]{3,64}$",
+    "capability_pattern": "^[a-z][a-z0-9_:-]{0,63}$",
+    "resume_when_pattern": "^[a-z][a-z0-9_-]{0,31}(?::[a-z0-9_.:@#/-]{1,181})?$",
+    "pr_merged_pattern": "^pr_merged:(?:[a-z0-9_.-]{1,80}/[a-z0-9_.-]{1,100})?#[1-9][0-9]{0,8}$"
   }
 }

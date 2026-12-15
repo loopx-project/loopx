@@ -92,35 +92,76 @@ export function mergeExploreHistoryEvents(unique: Map<string, ExploreHistoryEven
   }
 }
 
+/** Canonical supersession over append-ordered Explore records: same `result_id`
+ * revisions and explicit `supersedes` targeting either `event_id` or `result_id`. */
+export function resolveExploreSupersession<T extends {event_id: string; result_id: string; supersedes: string}>(
+  records: readonly T[],
+): {supersededBy: Map<T, T>; supersededEventIds: Set<string>} {
+  const byEventId = new Map<string, T>();
+  const lastByResultId = new Map<string, T>();
+  const supersededBy = new Map<T, T>();
+  const reaches = (start: T, target: T): boolean => {
+    let cur: T | undefined = start;
+    const seen = new Set<T>();
+    while (cur && !seen.has(cur)) {
+      if (cur === target) return true;
+      seen.add(cur);
+      cur = supersededBy.get(cur);
+    }
+    return false;
+  };
+  for (const record of records) {
+    byEventId.set(record.event_id, record);
+    if (record.result_id) {
+      const prevSame = lastByResultId.get(record.result_id);
+      if (prevSame && prevSame !== record && !reaches(record, prevSame)) supersededBy.set(prevSame, record);
+      lastByResultId.set(record.result_id, record);
+    }
+  }
+  for (const record of records) {
+    if (!record.supersedes) continue;
+    const prev = byEventId.get(record.supersedes) ?? lastByResultId.get(record.supersedes);
+    if (!prev || prev === record) continue;
+    if (reaches(record, prev)) {
+      if (supersededBy.get(record) === prev) supersededBy.delete(record);
+      else continue;
+    }
+    supersededBy.set(prev, record);
+  }
+  return {supersededBy, supersededEventIds: new Set([...supersededBy.keys()].map(item => item.event_id))};
+}
+
 export function projectExploreHistory(events: readonly ExploreHistoryEvent[], goalId: string) {
   const unique = new Map<string, ExploreHistoryEvent>();
   mergeExploreHistoryEvents(unique, events, goalId);
   const nodes = new Map<string, ExploreHistoryNode>();
   const edges = new Map<string, ExploreHistoryEvent>();
-  const findings = new Map<string, ExploreHistoryEvent>();
+  const allFindings: ExploreHistoryEvent[] = [];
   for (const event of unique.values()) {
     if (event.event_kind === "node") {
       const node = nodes.get(event.result_id);
       if (node) {node.latest = event; node.updates.push(event);}
       else nodes.set(event.result_id, {id: event.result_id, latest: event, updates: [event], findings: [], revisions: []});
     } else if (event.event_kind === "edge") edges.set(event.result_id, event);
-    else if (event.event_kind === "finding") findings.set(event.result_id, event);
+    else if (event.event_kind === "finding") allFindings.push(event);
   }
-  for (const finding of findings.values()) nodes.get(finding.node_id)?.findings.push(finding);
-  // A selected node keeps superseded finding versions inline too. They must
-  // not disappear behind a latest-only finding or become current verification.
+  const {supersededEventIds} = resolveExploreSupersession(allFindings);
+  const activeFindings = allFindings.filter(finding => !supersededEventIds.has(finding.event_id));
+  for (const finding of activeFindings) nodes.get(finding.node_id)?.findings.push(finding);
+  // A selected node keeps superseded finding versions inline too (including
+  // cross-result_id explicit `supersedes`). They must not disappear or stay current.
   for (const event of unique.values()) {
     if (event.event_kind === "node") nodes.get(event.result_id)?.revisions.push(event);
-    else if (event.event_kind === "finding" && findings.get(event.result_id)?.event_id !== event.event_id) nodes.get(event.node_id)?.revisions.push(event);
+    else if (event.event_kind === "finding" && supersededEventIds.has(event.event_id)) nodes.get(event.node_id)?.revisions.push(event);
   }
   const times = [...unique.values()].map(event => Date.parse(event.recorded_at)).filter(Number.isFinite);
   const links = [...edges.values()];
   const recordedOrder = new Map([...unique.keys()].map((id, index) => [id, index]));
-  const measurementFeedback = projectExploreMeasurementFeedback([...findings.values()].map(event => ({
+  const measurementFeedback = projectExploreMeasurementFeedback(activeFindings.map(event => ({
     ...event, finding_id: event.result_id, recorded_order: recordedOrder.get(event.event_id),
   })), undefined, {includeCandidateLeaders: true});
   return {
-    events: [...unique.values()], nodes: [...nodes.values()], edges: links, findings: [...findings.values()],
+    events: [...unique.values()], nodes: [...nodes.values()], edges: links, findings: activeFindings,
     ...(measurementFeedback.length ? {measurementFeedback} : {}),
     startAt: times.length ? new Date(Math.min(...times)).toISOString() : null,
     endAt: times.length ? new Date(Math.max(...times)).toISOString() : null,

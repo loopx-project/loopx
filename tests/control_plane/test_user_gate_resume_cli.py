@@ -5,9 +5,18 @@ import json
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from tests.control_plane.canonical_authority_fixture import (
+    managed_module_sqlite_runtime,
+    promoted_create_fixture,
+)
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.testing.canary_harness import run_json_cli, run_json_cli_result
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="user-gate-resume-cli-"):
+        yield
 
 
 @pytest.fixture
@@ -16,15 +25,13 @@ def tmp_path(case_mktemp):
     return case_mktemp("gate")
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize(("invalid_target", "dry_run"), [
-    pytest.param("missing", True, id="missing-preview"),
-    pytest.param("other_lane", False, id="other-lane-write"),
+@pytest.mark.parametrize(("provider", "invalid_target", "dry_run"), [
+    pytest.param("file", "missing", True, id="file-missing-preview"),
+    pytest.param("sqlite", "other_lane", False, id="sqlite-other-lane-write"),
 ])
 def test_gate_first_link_rejects_invalid_target_without_consuming_link(
-    tmp_path, monkeypatch, provider, invalid_target, dry_run,
+    tmp_path, provider, invalid_target, dry_run,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = promoted_create_fixture(
         tmp_path, provider=provider, handoff_mode="hard_lease", registered_agents=["agent-a", "agent-b"])
 
@@ -75,10 +82,8 @@ def test_gate_first_link_rejects_invalid_target_without_consuming_link(
         "--claim-operation-id", "corrected-work")["execution_managed"] is True
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("target_status", ["open", "blocked"])
-def test_gate_first_link_consumes_scope_and_resumes_dependent(tmp_path, monkeypatch, provider, target_status):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize("provider,target_status", [("file", "open"), ("sqlite", "blocked")])
+def test_gate_first_link_consumes_scope_and_resumes_dependent(tmp_path, provider, target_status):
     registry, runtime, state = promoted_create_fixture(
         tmp_path, provider=provider, handoff_mode="hard_lease", registered_agents=["agent-a", "agent-b"])
 

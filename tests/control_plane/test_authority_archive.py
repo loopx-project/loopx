@@ -9,14 +9,22 @@ import sys
 from pathlib import Path
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="authority-archive-"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_archive_cli_complete_isolated_recovery(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_archive_cli_complete_isolated_recovery(tmp_path, provider):
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     goal = "archive-goal"
     state.write_text("# Synthetic canonical projection\n")
@@ -133,8 +141,7 @@ def test_archive_cli_complete_isolated_recovery(tmp_path, monkeypatch, provider)
                        cwd=REPO, capture_output=True, text=True, timeout=30, check=True)
 
 
-def test_upgrade_cli_requires_migration_and_keeps_verified_backup(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_upgrade_cli_requires_migration_and_keeps_verified_backup(tmp_path):
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     state.write_text("# Synthetic state\n")
     goal = "upgrade-cli-goal"
@@ -237,8 +244,7 @@ def test_all_known_upgrade_roots_are_registry_owned_and_do_not_create_stores(tmp
     ]
 
 
-def test_all_known_upgrade_preserves_unique_default_runtime_under_explicit_override(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_all_known_upgrade_preserves_unique_default_runtime_under_explicit_override(tmp_path):
     home = tmp_path / "home"
     default_root = home / ".loopx"
     default_root.mkdir(parents=True)

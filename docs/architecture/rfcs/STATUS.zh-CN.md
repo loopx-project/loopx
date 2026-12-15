@@ -15,7 +15,7 @@
 
 [English](STATUS.md) 与本文互为语义镜像。
 
-## 已接受 (59)
+## 已接受 (61)
 
 | RFC | 头部状态 | 替代 / 关闭 | Ledger |
 | --- | --- | --- | --- |
@@ -60,6 +60,7 @@
 | [RFC：机制收敛与经验复用闭环（v0）](mechanism-convergence-and-learning-loop-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Monorepo 发行拆分与小内核运行时装配（v0）](monorepo-distribution-split-v0.zh-CN.md) | 已接受 | 无 | [1 条](ledger/monorepo-distribution-split-v0/) |
 | [RFC：Obelisk Session Evidence Provider v0](obelisk-session-evidence-provider-v0.zh-CN.md) | 已接受 | 无 | — |
+| [RFC：Open Stitch Loop × A2UI Goal 展示面 v0](open-stitch-loop-a2ui-goal-surfaces-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Agent 判断与可选独立评估——以 Jev 为候选方案（v0）](optional-semantic-assistance-jev-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：结果后记忆效用归因 v0](post-outcome-memory-utility-attribution-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Provider 在效果接受点执行授权（v0）](provider-effect-acceptance-v0.zh-CN.md) | 已接受 | 无 | — |
@@ -78,6 +79,7 @@
 | [RFC：LoopX 控制面 TypeScript 渐进迁移方向 v0](typescript-control-plane-migration-v0.zh-CN.md) | 已接受 | 无 | [27 条](ledger/typescript-control-plane-migration-v0/) |
 | [RFC：面向独立验证的 Hook 协同契约（v0）](verifier-hook-co-design-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Verify Tree：面向语义状态机与系统演化的分层验证（v0）](verify-tree-v0.zh-CN.md) | 已接受 | 无 | [4 条](ledger/verify-tree-v0/) |
+| [RFC：Provider-Neutral 的 Worker Session 检索能力（v0）](worker-session-retrieval-v0.zh-CN.md) | 已接受 | none | — |
 
 ## 已被替代 (2)
 

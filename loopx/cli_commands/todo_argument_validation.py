@@ -46,6 +46,8 @@ TODO_OPTION_FIELDS = (
     ("--claimed-by", "claimed_by"),
     ("--task-lease-idempotency-key", "task_lease_idempotency_key"),
     ("--task-lease-expected-version", "task_lease_expected_version"),
+    ("--require-lease-idempotency-key", "require_lease_idempotency_key"),
+    ("--require-lease-expected-version", "require_lease_expected_version"),
     ("--ttl-seconds", "ttl_seconds"),
     ("--bound-agent", "bound_agent"),
     ("--goal-bound", "goal_bound"),
@@ -171,7 +173,8 @@ TODO_ACTION_FIELDS = {
     "project-markdown": frozenset({"state_file", "execute", "provider_revision", "project"}),
     "claim": frozenset({"role", "todo_id", "claimed_by", "agent_id", "state_file",
                         "claim_operation_id", "ttl_seconds", "task_lease_idempotency_key",
-                        "task_lease_expected_version", "project", "dry_run", "todo_thin"}),
+                        "task_lease_expected_version", "require_lease_idempotency_key",
+                        "require_lease_expected_version", "project", "dry_run", "todo_thin"}),
     "add": _TODO_LIFECYCLE_PATH_FIELDS | frozenset({
         "text", "priority", "operation_id", "replan_obligation_id",
         "turn_instance_id", "goal_instance_id", "status", "note",
@@ -514,6 +517,24 @@ def validate_todo_claim_options(args: argparse.Namespace) -> None:
         raise TodoClaimArgumentError(
             "--task-lease-expected-version requires --task-lease-idempotency-key"
         )
+    if args.require_lease_expected_version is not None and not args.require_lease_idempotency_key:
+        raise TodoClaimArgumentError(
+            "--require-lease-expected-version requires --require-lease-idempotency-key"
+        )
+    if args.require_lease_idempotency_key is not None:
+        if args.task_lease_idempotency_key is not None or args.task_lease_expected_version is not None:
+            raise TodoClaimArgumentError(
+                "a bound recovery claim verifies the observed lease and cannot "
+                "combine --require-lease-* with --task-lease-* acquire flags"
+            )
+        if args.ttl_seconds is not None:
+            raise TodoClaimArgumentError(
+                "a bound recovery claim allocates no lease and does not accept --ttl-seconds"
+            )
+        if args.agent_id is None or args.agent_id != args.claimed_by:
+            raise TodoClaimArgumentError(
+                "a bound recovery claim requires --agent-id matching --claimed-by"
+            )
     if args.ttl_seconds is not None:
         if args.ttl_seconds <= 0 or args.ttl_seconds > 86400:
             raise ValueError("ttl seconds must be between 1 and 86400")

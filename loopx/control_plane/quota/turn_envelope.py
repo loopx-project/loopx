@@ -292,6 +292,7 @@ def complete_turn_host_source(
     include_model_context: bool = False,
     recorded_capability_result: bool = False,
     required_write_scope: str | None = None,
+    allow_local_capture_reader: bool = True,
 ) -> dict[str, Any] | None:
     if "schema_version" in request:
         assert_turn_host_request_version(request)
@@ -301,7 +302,7 @@ def complete_turn_host_source(
         return None
     wire = turn_host_source_check_wire(request, operation=operation)
     reader = (original_host_context_reader(request)
-              if include_model_context and "complete_host_request" in wire else None)
+              if allow_local_capture_reader and include_model_context and "complete_host_request" in wire else None)
     if reader is not None:
         from ...command_invocation import current_loopx_cli_argv
 
@@ -608,8 +609,8 @@ def prepare_context_delivery(
         continuity=dict(continuity) if continuity is not None else None)
     if native_projection is not None:
         source["native_projection"] = dict(native_projection)
-        if include_initial_read_plan:
-            source["include_initial_read_plan"] = True
+    if include_initial_read_plan:
+        source["include_initial_read_plan"] = True
     if include_vision_detail:
         source["include_vision_detail"] = True
     if include_goal_acceptance_detail:
@@ -630,8 +631,23 @@ def prepare_context_delivery(
     return transaction
 
 
+def selection_inbox(decision: Mapping[str, Any], agent_id: str) -> dict[str, Any]:
+    """Send only the Quota hook inputs needed for the private, read-only selector."""
+    channel = _wire_mapping(_wire_mapping(decision.get("interaction_contract")).get("agent_channel"))
+    sources = _wire_mapping(channel.get("work_context")).get("sources")
+    if (decision.get("ok") is not True or channel.get("must_attempt") is not True
+            or _wire_mapping(decision.get("agent_identity")).get("agent_id") != agent_id
+            or not isinstance(sources, list)):
+        return {}
+    inbox = [source for source in sources if _wire_mapping(source).get("kind") == "operator_inbox"]
+    if not inbox:
+        return {}
+    return _turn_envelope_result("selection_inbox", agent_id=agent_id, sources=inbox,
+                                 required_reads=channel.get("required_reads"))
+
+
 def prepare_progressive_context(context: Mapping[str, Any], *, source_reference: Mapping[str, Any],
-                                surface: str = "quota_packet",
+                                surface: str = "quota_packet", scope: Mapping[str, Any] | None = None,
                                 include_initial_read_plan: bool = False,
                                 initial_read: bool = False,
                                 include_vision_detail: bool = False,
@@ -640,6 +656,7 @@ def prepare_progressive_context(context: Mapping[str, Any], *, source_reference:
     """Stateless IO adapter to the same typed presentation owner; no Delta identity."""
     source: dict[str, Any] = dict(
         context=dict(context), native_projection=dict(source_reference), surface=surface,
+        **({"scope": dict(scope)} if scope is not None else {}),
         **({"include_initial_read_plan": True} if include_initial_read_plan else {}),
         **({"initial_read": True} if initial_read else {}),
         **({"include_vision_detail": True} if include_vision_detail else {}),

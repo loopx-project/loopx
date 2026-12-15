@@ -413,6 +413,7 @@ export function decisionObject(value: unknown): MonitorDecision {
 }
 
 export interface MonitorLaneFacts {
+  has_work_lane: boolean;
   must_attempt_work: boolean;
   obligation: string | null;
   monitor_policy: string;
@@ -430,6 +431,7 @@ export function monitorLaneFacts(decision: MonitorDecision): MonitorLaneFacts {
       : [],
   );
   return {
+    has_work_lane: Object.keys(lane).length > 0,
     must_attempt_work: lane.must_attempt_work === true,
     obligation: typeof lane.obligation === "string" ? lane.obligation : null,
     monitor_policy: String(lane.monitor_policy ?? ""),

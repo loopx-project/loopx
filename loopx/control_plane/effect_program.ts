@@ -36,6 +36,8 @@ export const SETTLEMENT_RECEIPT_SCHEMA_VERSION =
   "quota_settlement_receipt_v1";
 
 export type {JsonObject} from "./runtime_decode.ts";
+/** Values crossing the typed effect boundary are validated by their owning codec. */
+export type JsonValue = unknown;
 
 export interface EffectRequest<Context> {
   kind: string;

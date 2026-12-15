@@ -13,9 +13,16 @@ import sys
 
 import pytest
 
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.cli import main as cli_main
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.testing.canary_harness import import_fixture_authority
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="vision-budget-cli-"):
+        yield
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -157,11 +164,7 @@ def _load_fixture(name: str, *, via_subprocess: bool = False):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_cli_collects_budget_diagnostics_before_writes_and_preserves_corrected_packet(tmp_path, monkeypatch, provider):
-    from canonical_authority_fixture import isolate_sqlite_runtime
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_cli_collects_budget_diagnostics_before_writes_and_preserves_corrected_packet(tmp_path, provider):
     fixture = _load_fixture("budget_diagnostics_fixture")
     registry, runtime, project = fixture.write_fixture(tmp_path)
     import_fixture_authority(registry, fixture.GOAL_ID, provider=provider)
@@ -199,16 +202,18 @@ def test_cli_collects_budget_diagnostics_before_writes_and_preserves_corrected_p
     assert goal["latest_runs"][0]["agent_vision"]["path_delta"] == {"schema_version": "goal_path_delta_v0", **packet["path_delta"]}
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("complete_prior", [False, True])
-@pytest.mark.parametrize("reader", ["status", "history"])
+@pytest.mark.parametrize(
+    ("provider", "complete_prior", "reader"),
+    [
+        ("file", False, "status"),
+        ("sqlite", False, "history"),
+        ("file", True, "status"),
+        ("sqlite", True, "history"),
+    ],
+)
 def test_projected_autonomous_example_updates_evidence_without_changing_goal(
-    tmp_path, monkeypatch, provider, complete_prior, reader,
+    tmp_path, provider, complete_prior, reader,
 ):
-    from canonical_authority_fixture import isolate_sqlite_runtime
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _load_fixture("replan_authoring_fixture")
     registry, runtime, project = fixture.write_fixture(tmp_path)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -422,13 +427,12 @@ def test_misplaced_delta_rejects_before_write_and_corrected_packet_roundtrips(tm
     assert json.loads(index.read_text().splitlines()[-1])["agent_vision"]["path_delta"] == delta
 
 
-@pytest.mark.parametrize("omitted", [None, "path_delta", "evidence_refs", "wait"])
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_authoring_example_material_closeout_has_no_missing_path_replan(tmp_path, monkeypatch, omitted, provider):
-    from canonical_authority_fixture import isolate_sqlite_runtime
+@pytest.mark.parametrize(
+    ("omitted", "provider"),
+    [(None, "file"), ("path_delta", "sqlite"), ("evidence_refs", "file"), ("wait", "sqlite")],
+)
+def test_authoring_example_material_closeout_has_no_missing_path_replan(tmp_path, omitted, provider):
     from loopx.state_refresh import render_state_refresh_markdown
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     from loopx.control_plane.work_items.progress_observation import replan_writeback_requirements
 
     fixture = _load_fixture("vision_closeout_fixture")

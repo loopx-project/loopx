@@ -307,19 +307,18 @@ def test_completed_lease_takeover_ignores_foreign_goal_instance_accounting(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_unprepared_turn_cannot_bypass_admission_via_completed_lease_takeover(
-    tmp_path, monkeypatch, capsys, provider,
+@pytest.mark.parametrize("replaced", [False, True])
+def test_claim_required_reentry_cannot_upgrade_a_replaced_lease_via_completed_takeover(
+    tmp_path, monkeypatch, capsys, provider, replaced,
 ):
-    """A Turn that never obtained prepared_lease stays refused after completion."""
+    """Reentering the guard preserves the admitted claim epoch, even after completion."""
     context = _fixture(
-        tmp_path, monkeypatch, capsys, provider, prepared=False, replace=False, source_profile=False,
+        tmp_path, monkeypatch, capsys, provider, prepared=False, replace=replaced, source_profile=False,
     )
     cli = context["cli"]
-    code, claimed = cli(
-        "todo", "claim", "--goal-id", context["goal_id"],
-        "--todo-id", context["todo"], "--agent-id", OWNER, "--claimed-by", OWNER,
-    )
-    assert code == 0 and claimed["ok"], claimed
+    claimed = context["current_claim"]
+    admitted_epoch = context["original_lease"]["lease_epoch"]
+    assert (context["current_lease"]["lease_epoch"] != admitted_epoch) is replaced
     code, completed = cli(
         "todo", "complete", "--goal-id", context["goal_id"],
         "--agent-id", OWNER, "--todo-id", context["todo"], "--turn-instance-id", TURN,
@@ -334,14 +333,23 @@ def test_unprepared_turn_cannot_bypass_admission_via_completed_lease_takeover(
     assert _receipt_lines(context) == before_lines
     readback = _readback(context)
     assert readback is not None and readback.prepared_lease is None
+    assert readback.claim_lease_epoch == admitted_epoch
 
-    code, denied = cli(
+    closeout = (
         "refresh-state", "--goal-id", context["goal_id"], "--agent-id", OWNER,
         "--todo-id", context["todo"], "--turn-instance-id", TURN,
         "--classification", "unprepared_completion", "--delivery-batch-scale", "implementation",
         "--delivery-outcome", "outcome_progress", "--settle-turn", "--settlement-receipt",
         "--no-global-sync", "--suppress-external-sinks",
     )
-    assert code == 1 and denied["appended"] is False, denied
-    assert denied["error_code"] == "refresh_task_lease_unavailable", denied
+    code, result = cli(*closeout)
+    if not replaced:
+        assert code == 0 and result["appended"] is True, result
+        assert _spend_run_count(context["runtime"]) == 1
+        code, replay = cli(*closeout)
+        assert code == 0 and replay["appended"] is False, replay
+        assert _spend_run_count(context["runtime"]) == 1
+        return
+    assert code == 1 and result["appended"] is False, result
+    assert result["error_code"] == "refresh_task_lease_unavailable", result
     assert _spend_run_count(context["runtime"]) == 0

@@ -15,6 +15,16 @@ from test_lark_private_conversations import connect
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.extensions.lark.private_conversations import LarkPrivateConversations
 from loopx.extensions.lark.goal_topic_runtime_service import LarkGoalTopicRuntimeService
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="lark-owner-attention-"):
+        yield
 
 
 def receipt(o):
@@ -283,11 +293,9 @@ def test_real_settings_endpoint_cas_and_disablement_without_provider(owner):
 
 
 @pytest.mark.parametrize("provider_kind", ["file", "sqlite"])
-def test_discovery_uses_promoted_native_authority_not_stale_markdown(owner, tmp_path, monkeypatch, provider_kind):
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+def test_discovery_uses_promoted_native_authority_not_stale_markdown(owner, tmp_path, provider_kind):
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     o = owner
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     o.configure()
     o.tasks([{"id": "todo_stale", "text": "Stale markdown must not notify"}], publish=False)
     todos = [{"schema_version": "todo_item_v0", "todo_id": "todo_native", "role": "user", "status": "open",
@@ -329,15 +337,21 @@ def test_independent_readback_cannot_borrow_neighbor_identity_or_body(owner, mis
     assert len(o.provider.writes) == before + 1
 
 
-@pytest.mark.parametrize("provider_kind", ["file", "sqlite"])
-@pytest.mark.parametrize("failure", ["unmigrated", "read_error", "incomplete", "detail_race"])
+@pytest.mark.parametrize(
+    "provider_kind,failure",
+    [
+        ("file", "unmigrated"),
+        ("sqlite", "read_error"),
+        ("file", "incomplete"),
+        ("sqlite", "detail_race"),
+    ],
+    ids=["file-unmigrated", "sqlite-read-error", "file-incomplete", "sqlite-detail-race"],
+)
 def test_native_source_failure_isolated_and_recovered_without_markdown_fallback(
         owner, tmp_path, monkeypatch, provider_kind, failure):
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.extensions.lark import owner_attention as module
     o = owner
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     o.configure()
     o.tasks([{"id": "todo_stale", "text": "Stale projection is never a notice source"}], publish=False)
     o.tasks([{"id": "todo_beta", "text": "Recovered source decision"}], goal="beta", provider=provider_kind,

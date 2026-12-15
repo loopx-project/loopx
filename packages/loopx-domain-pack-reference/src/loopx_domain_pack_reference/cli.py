@@ -14,18 +14,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-import loopx
-from loopx.control_plane.runtime.byoc_zero_egress import inspect_byoc_zero_egress
-from loopx.control_plane.runtime.node_probe import node_typescript_flags, probe_node
-from loopx.entrypoint import pin_utf8_stdio
-
 PACKAGE = Path(__file__).resolve().parent
-CORE = Path(loopx.__file__).resolve().parent
 CASES = PACKAGE / "cases.json"
 SAMPLE_PATH = Path("examples/control_plane/domain-pack-local-worktree-smoke.py")
 SAMPLE = PACKAGE / SAMPLE_PATH
 SOURCE_INFO = PACKAGE / "sample-source.json"
-RUNNER = CORE / "control_plane/verify_tree/domain_pack_validation.ts"
 REQUEST_SCHEMA = "loopx_domain_pack_reference_request_v0"
 RESPONSE_SCHEMA = "loopx_domain_pack_reference_response_v0"
 
@@ -52,22 +45,34 @@ def _environment() -> dict[str, str]:
     return env
 
 
-def _prerequisites() -> str:
+def _operator_runtime():
+    try:
+        import loopx.domain_packs.operator_runtime as runtime
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"loopx.domain_packs", "loopx.domain_packs.operator_runtime"}:
+            raise
+        raise ReferenceError("reference_core_runner_missing") from exc
+    return runtime
+
+
+def _prerequisites() -> tuple[tuple[str, ...], str]:
     if not SAMPLE.is_file() or not SOURCE_INFO.is_file():
         raise ReferenceError("reference_source_missing")
-    if not RUNNER.is_file():
+    runtime = _operator_runtime()
+    module_uri = runtime.operator_module_uri()
+    if module_uri is None:
         raise ReferenceError("reference_core_runner_missing")
     if shutil.which("git") is None:
         raise ReferenceError("reference_git_unavailable")
-    node = probe_node(timeout=3)
-    if not node.ready or node.executable is None:
+    node = runtime.operator_node_command(timeout=3)
+    if not node:
         raise ReferenceError("reference_node_unavailable")
-    return node.executable
+    return node, module_uri
 
 
 def _sample_request() -> str:
     try:
-        request = json.load(sys.stdin)
+        request = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     except (ValueError, UnicodeError) as exc:
         raise ReferenceError("invalid_reference_request") from exc
     if (
@@ -96,7 +101,7 @@ def _pin_sample(repository: Path, env: dict[str, str]) -> str:
 
 
 def _run(sample: str) -> dict[str, Any]:
-    guard = inspect_byoc_zero_egress()
+    guard = _operator_runtime().inspect_byoc_zero_egress()
     if guard is None:
         raise ReferenceError("byoc_zero_egress_env_required")
     if not guard["ready"]:
@@ -104,7 +109,7 @@ def _run(sample: str) -> dict[str, Any]:
     if any(not os.statvfs(path).f_flag & os.ST_RDONLY for path in (PACKAGE, CASES)):
         raise ReferenceError("reference_oracle_mount_writable")
 
-    node = _prerequisites()
+    node, module_uri = _prerequisites()
     source = json.loads(SOURCE_INFO.read_text(encoding="utf-8"))
     if hashlib.sha256(SAMPLE.read_bytes()).hexdigest() != source["sha256"]:
         raise ReferenceError("reference_sample_digest_mismatch")
@@ -116,9 +121,9 @@ def _run(sample: str) -> dict[str, Any]:
         repository = Path(folder)
         commit = _pin_sample(repository, env)
         result = subprocess.run(
-            [node, "--no-warnings", *node_typescript_flags(), str(PACKAGE / "run.mjs")],
+            [*node, str(PACKAGE / "run.mjs")],
             input=json.dumps({
-                "runtime": str(CORE),
+                "operatorModule": module_uri,
                 "python": sys.executable,
                 "repository": str(repository),
                 "commit": commit,
@@ -148,7 +153,9 @@ def _run(sample: str) -> dict[str, Any]:
 
 
 def main() -> int:
-    pin_utf8_stdio()
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--doctor", action="store_true")
     try:

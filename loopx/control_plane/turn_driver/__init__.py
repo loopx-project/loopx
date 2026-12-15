@@ -41,6 +41,8 @@ _EXPORTS = {
     "LoopDisposition": "loop_controller",
     "ValidatedTurnReceipt": "loop_controller",
     "decide_loop_disposition": "loop_controller",
+    "DEFAULT_BOUNDED_PROGRESS_MAX_TURNS": "loop_controller",
+    "resolve_validated_progress_continuation_step": "loop_controller",
     "LOOPX_TURN_EXECUTION_SCHEMA_VERSION": "transaction",
     "LOOPX_TURN_RESULT_SCHEMA_VERSION": "transaction",
     "LoopXTurnResultKind": "transaction",

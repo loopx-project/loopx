@@ -289,6 +289,41 @@ def admit_cadence_window(
             can_replace_exhausted_failed_window=can_replace_exhausted_failed_window)
 
 
+def _replace_failed_window_locked(
+    *,
+    path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    previous: dict[str, Any],
+    old: dict[str, Any],
+    proposed: dict[str, Any],
+    now: datetime,
+    checker: Callable[[dict[str, Any]], bool],
+    pending: dict[str, Any],
+) -> dict[str, Any]:
+    from .pending_intent import _attempt_dir
+
+    folder = _attempt_dir(runtime_root, goal_id, cadence_intent(old))
+    if folder.is_symlink():
+        return pending
+    if folder.is_dir():
+        # Archive and replace under the same lock as generation.
+        with try_exclusive_file_lock(
+            folder / "generation.lock",
+            operation="replace_failed_report_window",
+        ) as ownership:
+            if ownership is None or not checker(old):
+                return pending
+            return _reserve_window(path, proposed, now, _archive_predecessor(path, previous))
+    if folder.exists():
+        return pending
+    # No attempt directory exists yet (for example a pre-dispatch crash before
+    # prepare()). The outer cadence lock serializes prepare() from creating it.
+    if not checker(old):
+        return pending
+    return _reserve_window(path, proposed, now, _archive_predecessor(path, previous))
+
+
 def _admit_cadence_window_locked(
     *, runtime_root: Path, goal_id: str, agent_id: str,
     subscription: Mapping[str, Any], now: datetime, path: Path,
@@ -360,15 +395,17 @@ def _admit_cadence_window_locked(
                         return pending
                     if checker is None:
                         return pending
-                    folder = _attempt_dir(runtime_root, goal_id, cadence_intent(old))
-                    if not folder.is_dir() or folder.is_symlink():
-                        return pending
-                    # Archive and replace under the same lock as generation.
-                    with try_exclusive_file_lock(folder / "generation.lock",
-                            operation="replace_failed_report_window") as ownership:
-                        if ownership is None or not checker(old):
-                            return pending
-                        return _reserve_window(path, proposed, now, _archive_predecessor(path, previous))
+                    return _replace_failed_window_locked(
+                        path=path,
+                        runtime_root=runtime_root,
+                        goal_id=goal_id,
+                        previous=previous,
+                        old=old,
+                        proposed=proposed,
+                        now=now,
+                        checker=checker,
+                        pending=pending,
+                    )
                 # Admission and consumption share this lock. Once any
                 # editorial/generation artifact exists, preserve the old
                 # window rather than silently replacing its authority.

@@ -744,3 +744,54 @@ export const IconFilter = (p: { size?: number }) => (
     <path d="M4 6h16M7 12h10M10 18h4" />
   </Svg>
 );
+
+/** A pull request: a branch leaving the trunk and coming back with changes. */
+export const IconPullRequest = (p: { size?: number }) => (
+  <Svg {...p}>
+    <circle cx="6" cy="6" r="2.5" />
+    <circle cx="6" cy="18" r="2.5" />
+    <circle cx="18" cy="18" r="2.5" />
+    <path d="M6 8.5v7M18 15.5v-6A3.5 3.5 0 0014.5 6H12" />
+    <path d="M14.5 3.5L12 6l2.5 2.5" />
+  </Svg>
+);
+
+/** A flask: a hypothesis under test. */
+export const IconFlask = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M9.5 3h5M10.5 3v5.5L5 18a2 2 0 001.8 3h10.4A2 2 0 0019 18L13.5 8.5V3" />
+    <path d="M7.5 14.5h9" />
+  </Svg>
+);
+
+/** A triangle with an exclamation mark: something needs attention. */
+export const IconAlertTriangle = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M10.3 4.2l-8 13.8A2 2 0 004 21h16a2 2 0 001.7-3l-8-13.8a2 2 0 00-3.4 0z" />
+    <path d="M12 9.5v4M12 16.8v.01" />
+  </Svg>
+);
+
+/** A check inside a circle: passed, verified, on target. */
+export const IconCheckCircle = (p: { size?: number }) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="8.5" />
+    <path d="M8 12.2l2.7 2.8L16 9.5" />
+  </Svg>
+);
+
+/** A cross inside a circle: failed, refused or missing. */
+export const IconXCircle = (p: { size?: number }) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="8.5" />
+    <path d="M9.2 9.2l5.6 5.6M14.8 9.2l-5.6 5.6" />
+  </Svg>
+);
+
+/** A page with a side panel: the Goal surface and the inspector beside it. */
+export const IconSurface = (p: { size?: number }) => (
+  <Svg {...p}>
+    <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+    <path d="M14.5 4.5v15" />
+  </Svg>
+);

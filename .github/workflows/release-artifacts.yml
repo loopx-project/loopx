@@ -428,7 +428,8 @@ jobs:
   browser:
     if: github.repository == 'loopx-project/loopx' && inputs.validated_run_id == ''
     needs: prepare
-    runs-on: ubuntu-latest
+    # Pin to Ubuntu 24.04 until Playwright supports Ubuntu 26.04 (resolute) apt font packages.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false

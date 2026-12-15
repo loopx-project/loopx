@@ -51,6 +51,7 @@ Environment overrides:
   LOOPX_CHAT_CODEX_HOME  Explicit managed Codex home (upgrades preserve the existing binding)
   LOOPX_CHAT_CODEX_MODEL_PROVIDER  Optional native provider for ordinary Chat (preserved on upgrade)
   LOOPX_CHAT_SCAN_PATHS_JSON  JSON array of absolute workspace directories (preserved on upgrade)
+  LOOPX_CHAT_SCAN_ROOTS_FILE  Optional Workbench workdirs.json path for dynamic project discovery (preserved on upgrade)
   LOOPX_CHAT_RUNTIME_ROOT    Explicit Chat data directory (preserved on upgrade)
   LOOPX_CHAT_IDLE_TIMEOUT_SECONDS  Explicit idle timeout (preserved on upgrade)
   LOOPX_CHAT_HARD_TIMEOUT_SECONDS  Explicit turn timeout (preserved on upgrade)
@@ -413,6 +414,33 @@ if raw_lanes:
     if not raw_lanes.isdigit() or not (1 <= int(raw_lanes) <= 32):
         raise SystemExit(f"{variable} must be an integer between 1 and 32")
 options[variable] = raw_lanes
+variable = "LOOPX_CHAT_SCAN_ROOTS_FILE"
+# Explicit empty clears an installed dynamic roots file; absence preserves it.
+if variable in os.environ:
+    raw_scan_roots_file = os.environ[variable]
+else:
+    raw_scan_roots_file = installed.get(variable)
+    if not raw_scan_roots_file:
+        for index, word in enumerate(words):
+            if word == "--scan-roots-file":
+                if index + 1 == len(words):
+                    raise SystemExit(f"{variable} has a missing installed argument")
+                raw_scan_roots_file = words[index + 1]
+            elif word.startswith("--scan-roots-file="):
+                raw_scan_roots_file = word[len("--scan-roots-file="):]
+                if not raw_scan_roots_file:
+                    raise SystemExit(f"{variable} has an empty installed argument")
+if raw_scan_roots_file is None:
+    raw_scan_roots_file = ""
+if not isinstance(raw_scan_roots_file, str) or len(raw_scan_roots_file) > 4096 or any(ord(c) < 32 for c in raw_scan_roots_file):
+    raise SystemExit(f"{variable} must be a bounded string without control characters")
+raw_scan_roots_file = raw_scan_roots_file.strip()
+if raw_scan_roots_file:
+    scan_roots_path = Path(raw_scan_roots_file).expanduser()
+    if not scan_roots_path.is_absolute() or (scan_roots_path.exists() and scan_roots_path.is_dir()):
+        raise SystemExit(f"{variable} must be an absolute file path")
+    raw_scan_roots_file = str(scan_roots_path.resolve())
+options[variable] = raw_scan_roots_file
 print(json.dumps(options))
 PY
   )
@@ -421,7 +449,7 @@ PY
 write_plists() {
   local status_command python_command codex_command claude_command lark_cli_command registry
   local path_prefix command_path command_dir status_shell chat_shell control_plane_write_arg lark_cli_arg codex_home_export chat_codex_home execution_codex_home chat_scan_paths chat_scan_args
-  local chat_options chat_runtime_root chat_idle_timeout chat_hard_timeout chat_runtime_arg chat_timeout_args chat_model_provider steward_max_lanes steward_lanes_export
+  local chat_options chat_runtime_root chat_idle_timeout chat_hard_timeout chat_runtime_arg chat_timeout_args chat_model_provider steward_max_lanes steward_lanes_export chat_scan_roots_file chat_scan_roots_arg
   status_command="$(resolve_status_command)"
   python_command="$(resolve_loopx_python "$status_command")"
   registry="$(resolve_global_registry "$python_command")"
@@ -458,9 +486,12 @@ write_plists() {
   chat_runtime_root="$("$python_command" -c 'import json,sys; print(json.load(sys.stdin)["LOOPX_CHAT_RUNTIME_ROOT"])' <<<"$chat_options")"
   chat_idle_timeout="$("$python_command" -c 'import json,sys; print(json.load(sys.stdin)["LOOPX_CHAT_IDLE_TIMEOUT_SECONDS"])' <<<"$chat_options")"
   chat_hard_timeout="$("$python_command" -c 'import json,sys; print(json.load(sys.stdin)["LOOPX_CHAT_HARD_TIMEOUT_SECONDS"])' <<<"$chat_options")"
+  chat_scan_roots_file="$("$python_command" -c 'import json,sys; print(json.load(sys.stdin)["LOOPX_CHAT_SCAN_ROOTS_FILE"])' <<<"$chat_options")"
   chat_runtime_arg=""
+  chat_scan_roots_arg=""
   chat_timeout_args=""
   [[ -z "$chat_runtime_root" ]] || chat_runtime_arg=" --runtime-root $(shell_quote "$chat_runtime_root")"
+  [[ -z "$chat_scan_roots_file" ]] || chat_scan_roots_arg=" --scan-roots-file $(shell_quote "$chat_scan_roots_file")"
   [[ -z "$chat_idle_timeout" ]] || chat_timeout_args+=" --idle-timeout-seconds $(shell_quote "$chat_idle_timeout")"
   [[ -z "$chat_hard_timeout" ]] || chat_timeout_args+=" --hard-timeout-seconds $(shell_quote "$chat_hard_timeout")"
   expected_chat_runtime_identity >/dev/null || {
@@ -472,7 +503,7 @@ write_plists() {
   # Registry has already been resolved explicitly. --global-registry would
   # replace it with <common_runtime_root>/registry.json and lose custom routes.
   status_shell="$(log_rotation_prelude status) export LOOPX_PYTHON=$(shell_quote "$python_command"); export PATH=$(shell_quote "$path_prefix"):\$PATH; exec $(shell_quote "$status_command") --registry $(shell_quote "$registry") serve-status --host $(shell_quote "$host") --port $(shell_quote "$status_port") --limit $(shell_quote "$status_limit")$chat_scan_args$control_plane_write_arg"
-  chat_shell="$(log_rotation_prelude chat) export LOOPX_PYTHON=$(shell_quote "$python_command");$codex_home_export$steward_lanes_export export PATH=$(shell_quote "$path_prefix"):\$PATH; exec $(shell_quote "$status_command") --registry $(shell_quote "$registry")$chat_runtime_arg chat --host $(shell_quote "$host") --port $(shell_quote "$chat_port") --codex-bin $(shell_quote "$codex_command") --claude-bin $(shell_quote "$claude_command")$lark_cli_arg$chat_scan_args$chat_timeout_args --replace-existing-loopx-chat --no-open"
+  chat_shell="$(log_rotation_prelude chat) export LOOPX_PYTHON=$(shell_quote "$python_command");$codex_home_export$steward_lanes_export export PATH=$(shell_quote "$path_prefix"):\$PATH; exec $(shell_quote "$status_command") --registry $(shell_quote "$registry")$chat_runtime_arg chat --host $(shell_quote "$host") --port $(shell_quote "$chat_port") --codex-bin $(shell_quote "$codex_command") --claude-bin $(shell_quote "$claude_command")$lark_cli_arg$chat_scan_args$chat_scan_roots_arg$chat_timeout_args --replace-existing-loopx-chat --no-open"
 
   mkdir -p "$launch_agents_dir" "$logs_dir"
 
@@ -528,6 +559,8 @@ EOF
     <string>$(xml_escape "$registry")</string>
     <key>LOOPX_CHAT_SCAN_PATHS_JSON</key>
     <string>$(xml_escape "$chat_scan_paths")</string>
+    <key>LOOPX_CHAT_SCAN_ROOTS_FILE</key>
+    <string>$(xml_escape "$chat_scan_roots_file")</string>
     <key>LOOPX_CHAT_RUNTIME_ROOT</key>
     <string>$(xml_escape "$chat_runtime_root")</string>
     <key>LOOPX_CHAT_IDLE_TIMEOUT_SECONDS</key>

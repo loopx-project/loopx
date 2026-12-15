@@ -43,6 +43,7 @@ class RefreshPlanningSource:
     events: list[dict[str, object]]
     todo_fields: dict[str, object]
     canonical_snapshot: dict[str, object]
+    staged_successor_id: str | None = None
 
 
 class LaneRecommendationContext(TypedDict, total=False):
@@ -66,6 +67,7 @@ def load_recommendation_source_goal(
     goal_id: str,
     *,
     registry: Mapping[str, object] | None = None,
+    runtime_root: Path | None = None,
 ) -> tuple[Path, dict[str, object] | None]:
     invoked_registry = registry_path.expanduser().resolve()
     invoked_payload: dict[str, object] = (
@@ -75,6 +77,7 @@ def load_recommendation_source_goal(
         registry_path=invoked_registry,
         goal_id=goal_id,
         registry=invoked_payload,
+        undeclared_runtime_root=runtime_root,
     )
     source_registry = Path(str(route["source_registry"])).resolve()
     if source_registry == invoked_registry:

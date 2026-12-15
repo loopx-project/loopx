@@ -61,7 +61,7 @@ SHARED_COMMANDS = (
 
 SHARED_BOUNDARY_MARKERS = (
     "Python 3.11+",
-    "Node.js 22.22.3+",
+    "Node.js 24.21.0+",
     ".loopx/",
     ".loopx/goals/",
     ".local/",

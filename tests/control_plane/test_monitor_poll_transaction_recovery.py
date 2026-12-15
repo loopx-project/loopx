@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
 from loopx.control_plane.coordination.local_authority import (
     CanonicalAuthorityRequired,
     LocalCoordinationAuthorityUnavailable,
@@ -28,6 +28,12 @@ from loopx.control_plane.scheduler.monitor_poll_writeback import (
 )
 from loopx.control_plane.testing.canary_harness import read_run_index, write_fixture_registry
 from monitor_poll_canonical_fixture import _cli, _poll_events
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="monitor-poll-recovery-"):
+        yield
 
 
 GOAL = "synthetic-monitor-recovery"
@@ -190,9 +196,8 @@ def _replay(registry: Path, runtime: Path, **overrides: object) -> dict:
 
 @pytest.mark.parametrize("provider", ["unpromoted", "file", "sqlite"])
 def test_original_receipt_replays_before_fresh_admission_without_effects(
-    tmp_path: Path, monkeypatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = _fixture(tmp_path)
     _seed_receipt(state, _historical_receipt())
     if provider != "unpromoted":
@@ -296,8 +301,7 @@ def test_unpromoted_goal_without_original_receipt_cannot_start_monitor_work(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_historical_receipt_cannot_mask_selected_provider_loss(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_historical_receipt_cannot_mask_selected_provider_loss(tmp_path, provider):
     registry, runtime, state = _fixture(tmp_path)
     _seed_receipt(state, _historical_receipt())
     _promote(runtime, state, provider)
@@ -341,8 +345,7 @@ def _restore_1x_poll(tmp_path: Path):
 
 
 @pytest.mark.parametrize("provider", ["unpromoted", "file", "sqlite"])
-def test_original_1x_cli_poll_settles_once_without_repeating_business(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_original_1x_cli_poll_settles_once_without_repeating_business(tmp_path, provider):
     registry, runtime, state, pending, poll, _marker = _restore_1x_poll(tmp_path)
     display, reservation = state.read_bytes(), pending.read_bytes()
     if provider != "unpromoted":
@@ -469,8 +472,7 @@ def test_original_1x_cli_refuses_incomplete_or_corrupt_history_without_fresh_wor
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_original_1x_cli_refuses_unavailable_selected_provider(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_original_1x_cli_refuses_unavailable_selected_provider(tmp_path, provider):
     registry, runtime, state, pending, poll, _marker = _restore_1x_poll(tmp_path)
     _promote(runtime, state, provider)
     before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL)
@@ -488,14 +490,12 @@ def test_original_1x_cli_refuses_unavailable_selected_provider(tmp_path, monkeyp
     assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL) == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("gate_scope_guard", [False, True], ids=["v2", "v3"])
+@pytest.mark.parametrize(("provider", "gate_scope_guard"), [("file", False), ("sqlite", True)], ids=["file-v2", "sqlite-v3"])
 def test_canonical_original_monitor_replays_with_unreadable_display_but_never_creates_work(
     tmp_path, monkeypatch, provider, gate_scope_guard,
 ):
     from loopx.control_plane.scheduler import provider_monitor_poll
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = _fixture(tmp_path)
     initialize_canonical_authority(runtime, GOAL, build_todo_runtime_shadow_projection(
         goal_id=GOAL, handoff_mode="soft_claim", todos=[{

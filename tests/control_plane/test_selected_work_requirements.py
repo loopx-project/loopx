@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.testing.canary_harness import run_json_cli_result, write_fixture_registry
 from loopx.control_plane.effect_runtime import effect_runtime_result
@@ -23,6 +23,12 @@ from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_reque
 from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="selected-work-"):
+        yield
 
 
 def test_selected_todo_refuses_unmigrated_source(tmp_path: Path) -> None:
@@ -47,8 +53,6 @@ def test_selected_todo_refuses_unmigrated_source(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("provider", ["legacy", "file", "sqlite"])
 def test_inline_user_context_preserves_full_scoped_gates_without_granting_delivery(tmp_path, monkeypatch, provider):
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     gate_text = "Review the publication evidence. " * 35 + "Approval is required before publication."
     state_text = (
@@ -163,10 +167,8 @@ def test_inline_user_context_preserves_full_scoped_gates_without_granting_delive
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_current_work_requirements_reach_real_guard_and_host_without_display_loss(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state's requirements.md"
     work = ("Repair the cursor boundary. " + "Preserve the existing query contract. " * 24 +
             "Acceptance: no missing or repeated boundary records; retain cancellation and add regression coverage.")
@@ -344,8 +346,6 @@ def test_selected_todo_body_change_between_selection_and_readback_blocks_deliver
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """The exact selected-Todo read must reject a body changed after selection."""
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     original_text = "[P1] Preserve the selected query contract and its cancellation behavior."
     changed_text = original_text + " Do not run the stale selection."
@@ -426,10 +426,8 @@ def test_selected_todo_body_change_between_selection_and_readback_blocks_deliver
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_short_selected_todo_deduplicates_body_but_keeps_canonical_note(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     text = "Keep the release note aligned with the verified behavior."
     note = "Stop before publication until the evidence is approved."

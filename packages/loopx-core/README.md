@@ -64,7 +64,10 @@ The `--guided` route remains available for an existing project or an interactive
 host.
 
 Python 3.11+ is required. Import and help work before Node is installed.
-A fresh `status` read and governed tasks use the TypeScript runtime. The first
+Without Node or a running Effect daemon, `loopx status --format json` in a
+fresh project or with a valid empty registry reports zero Goals and
+`node_unavailable`. Registered Goal status, projection-cache operations and
+governed tasks require the TypeScript runtime. The first
 task checks the caller's Node before creating Goal state, including when the
 Effect daemon is already running. If it reports `node_unavailable`, install or
 activate Node.js 24.21.0+ on PATH, run `loopx doctor --deep`, and repeat the
@@ -209,14 +212,8 @@ companion pinned by the installed split `loopx` metapackage. It reports missing
 pins and the matching versions to install. Standalone Core checks companions
 when they are installed.
 
-This is the first independently installable core-artifact slice of R1/M3 in the
-[small-kernel RFC](../../docs/architecture/rfcs/monorepo-distribution-split-v0.md).
-It still retains other built-in capability implementations, policy helpers and several
-host/CLI dependencies because the current imports are coupled. This makes it a
-workspace-free installation prerequisite, not a qualified minimal mechanism
-closure. Those dependencies are migration debt, not evidence that every
-capability belongs in the kernel. Public split-package releases,
-full workspace/meta-package splitting, independent capability packaging,
-native/IM adoption and the
-complexity/coverage hypothesis remain separate work. Smaller installation or a
-passing process fixture alone does not establish model effectiveness.
+Core, Workspace, the capability wheels and the split metapackage can be built
+from the same checkout. Core still carries built-in capability, host and CLI
+dependencies. The [small-kernel RFC](../../docs/architecture/rfcs/monorepo-distribution-split-v0.md)
+tracks the remaining dependency reductions, public release qualification,
+native and IM adoption, and measured complexity and coverage.

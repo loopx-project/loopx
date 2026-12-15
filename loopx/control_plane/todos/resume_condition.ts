@@ -20,6 +20,7 @@ import {
 
 import type { JsonObject } from "../effect_program.ts";
 import {
+  COORDINATION_STATE_CONTRACT,
   TODO_RESUME_EVALUATION_REQUEST_SCHEMA,
   TODO_RESUME_EVALUATION_RESULT_SCHEMA,
   TODO_RESUME_EXTERNAL_WAIT_REQUEST_SCHEMA,
@@ -38,13 +39,9 @@ export const TODO_EXTERNAL_WAIT_REQUEST_SCHEMA_VERSION =
 export const TODO_EXTERNAL_WAIT_TRANSITION_SCHEMA_VERSION =
   TODO_RESUME_EXTERNAL_WAIT_RESULT_SCHEMA;
 
-export const TODO_RESUME_KINDS = [
-  "todo_done",
-  "pr_merged",
-  "capacity_available",
-  "monitor_changed",
-  "resume_at",
-] as const;
+const RESUME_GRAMMAR = COORDINATION_STATE_CONTRACT.todo_resume_grammar;
+
+export const TODO_RESUME_KINDS = RESUME_GRAMMAR.kinds;
 
 export const UNSUPPORTED_TODO_RESUME_CONDITION_MESSAGE =
   "unsupported Todo resume condition; supported conditions are: " +
@@ -54,23 +51,17 @@ export const UNSUPPORTED_TODO_RESUME_CONDITION_MESSAGE =
 
 type TodoResumeKind = typeof TODO_RESUME_KINDS[number];
 
-const TODO_ID_PATTERN = /^todo_[a-z\d_-]{3,64}$/;
-const CAPABILITY_PATTERN = /^[a-z][a-z\d_:-]{0,63}$/;
-const RESUME_PATTERN = /^[a-z][a-z\d_-]{0,31}(?::[a-z\d_.:@#/-]{1,181})?$/;
-const PR_RESUME_PATTERN =
-  /^pr_merged:(?:[a-z\d_.-]{1,80}\/[a-z\d_.-]{1,100})?#[1-9]\d{0,8}$/;
+const TODO_ID_PATTERN = new RegExp(RESUME_GRAMMAR.todo_id_pattern);
+const CAPABILITY_PATTERN = new RegExp(RESUME_GRAMMAR.capability_pattern);
+const RESUME_PATTERN = new RegExp(RESUME_GRAMMAR.resume_when_pattern);
+const PR_RESUME_PATTERN = new RegExp(RESUME_GRAMMAR.pr_merged_pattern);
 const RESUME_AT_PATTERN =
   /^resume_at:(?<timestamp>[1-9]\d{3}-(?<month>\d{2})-(?<day>\d{2})[tT](?<hour>\d{2}):(?<minute>\d{2}):(?<second>\d{2})(?:\.(?<fraction>\d{1,6}))?(?<timezone>[zZ]|(?<sign>[+-])(?<offsetHour>\d{2}):(?<offsetMinute>\d{2})))$/;
 const GITHUB_PULL_URL_PATTERN =
   /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)(?:\b|\/|#|\?)/i;
 const PR_REF_PATTERN =
   /^(?:([a-z\d_.-]+\/[a-z\d_.-]+)#|#|pr[-_\s]*)(\d+)$/i;
-const PR_MERGED_EVENT_KINDS = new Set([
-  "pr_merge",
-  "pr_merged",
-  "pull_request_merge",
-  "pull_request_merged",
-]);
+const PR_MERGED_EVENT_KINDS = new Set<string>(RESUME_GRAMMAR.pr_merged_event_kinds);
 
 interface ResumeSpec {
   kind: TodoResumeKind;

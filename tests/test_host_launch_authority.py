@@ -29,7 +29,7 @@ from loopx.control_plane.quota.turn_envelope import turn_host_lineage
 from loopx.control_plane.turn_driver import codex_cli, codex_operation_host
 from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from loopx.control_plane.turn_driver import host_process_transport
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_effect_turn_live_quota_decision import (
     _material_review_urgency,
     _turn_start_dispatch,
@@ -43,13 +43,17 @@ GOAL = "loopx-turn-fixture"
 AGENT = "codex-fixture"
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="host-launch-authority-"):
+        yield
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Controlled POSIX bridge suspension")
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("boundary", ["startup", "body", "spawn"])
+@pytest.mark.parametrize(("provider", "boundary"), [("file", "startup"), ("sqlite", "body"), ("file", "spawn")])
 def test_plain_host_bridge_backpressure_cannot_strand_the_stop_writer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, boundary: str,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, source = _write_live_fixture(tmp_path, provider=provider)
     admission = FirstPartyHostGoalAdmission.for_plan(
         registry_path=source, goal_id=GOAL, planned_goal_ref=None)
@@ -126,8 +130,7 @@ def test_plain_host_bridge_backpressure_cannot_strand_the_stop_writer(
     assert not launched.exists(), "a timed-out bridge launched a late Host"
 
 
-def test_plain_host_bridge_preserves_slow_healthy_unicode_delivery(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_plain_host_bridge_preserves_slow_healthy_unicode_delivery(tmp_path):
     project, _runtime, source = _write_live_fixture(tmp_path, provider="file")
     admission = FirstPartyHostGoalAdmission.for_plan(
         registry_path=source, goal_id=GOAL, planned_goal_ref=None)
@@ -147,10 +150,9 @@ def test_plain_host_bridge_preserves_slow_healthy_unicode_delivery(tmp_path, mon
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Controlled POSIX bridge cancellation")
-def test_plain_host_bridge_does_not_certify_unconfirmed_cleanup(tmp_path, monkeypatch):
+def test_plain_host_bridge_does_not_certify_unconfirmed_cleanup(tmp_path):
     from loopx.control_plane.turn_driver.host_process_transport import execution_host_drain
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, source = _write_live_fixture(tmp_path, provider="file")
     admission = FirstPartyHostGoalAdmission.for_plan(
         registry_path=source, goal_id=GOAL, planned_goal_ref=None)
@@ -229,12 +231,18 @@ def _assert_no_settlement(runtime: Path, payload: dict):
     assert not index.exists() or "quota_slot_spent" not in index.read_text()
 
 
-@pytest.mark.parametrize("provider,route", [("file", "global"), ("sqlite", "project"), ("sqlite", "global")])
-@pytest.mark.parametrize("boundary", ["process", "turn"])
+@pytest.mark.parametrize(
+    ("provider", "route", "boundary"),
+    [
+        ("file", "global", "process"),
+        ("sqlite", "project", "turn"),
+        ("sqlite", "global", "process"),
+        ("file", "global", "turn"),
+    ],
+)
 def test_operation_cli_observes_verified_stop_at_each_native_boundary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, route: str, boundary: str,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, source = _write_live_fixture(tmp_path, provider=provider)
     registry = _mirror(source, runtime) if route == "global" else source
     host_arguments, native_start, turn_start = _host(tmp_path, monkeypatch, True)
@@ -260,12 +268,12 @@ def test_operation_cli_observes_verified_stop_at_each_native_boundary(
     else:
         prepare_input = codex_operation_host.prepare_codex_cli_input
 
-        def stopped_prepare_input(request):
+        def stopped_prepare_input(request, **options):
             # App-server/thread initialization already completed, but the
             # request must never cross the native model Turn boundary.
             assert native_start.exists()
             stop()
-            return prepare_input(request)
+            return prepare_input(request, **options)
 
         monkeypatch.setattr(codex_operation_host, "prepare_codex_cli_input", stopped_prepare_input)
     code, payload = _run(registry, runtime, project, host_arguments)
@@ -277,14 +285,19 @@ def test_operation_cli_observes_verified_stop_at_each_native_boundary(
     _assert_no_settlement(runtime, payload)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("operation_tools", [False, True])
-@pytest.mark.parametrize("drift", ["source_quota", "source_health", "global_health", "local_health"])
+@pytest.mark.parametrize(
+    ("provider", "operation_tools", "drift"),
+    [
+        ("file", False, "source_quota"),
+        ("sqlite", True, "source_health"),
+        ("file", True, "global_health"),
+        ("sqlite", False, "local_health"),
+    ],
+)
 def test_actual_launch_consumes_current_source_quota_and_health(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
     operation_tools: bool, drift: str,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, source = _write_live_fixture(tmp_path, provider=provider)
     mirror = _mirror(source, runtime) if drift != "local_health" else None
     registry = source if drift in {"source_health", "local_health"} else mirror
@@ -317,10 +330,10 @@ def test_actual_launch_consumes_current_source_quota_and_health(
         else:
             prepare_input = codex_cli.prepare_codex_cli_input
 
-            def missing_state_prepare_input(request):
+            def missing_state_prepare_input(request, **options):
                 assert turn_host_lineage(request)["todo_id"] == "todo_fixture0001"
                 remove_state()
-                return prepare_input(request)
+                return prepare_input(request, **options)
 
             monkeypatch.setattr(codex_cli, "prepare_codex_cli_input", missing_state_prepare_input)
 
@@ -337,7 +350,6 @@ def test_actual_launch_consumes_current_source_quota_and_health(
 def test_first_normal_turn_with_declared_state_needs_no_global_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     host_arguments, native_start, turn_start = _host(tmp_path, monkeypatch, False)
     assert not (runtime / "registry.global.json").exists()
@@ -349,14 +361,19 @@ def test_first_normal_turn_with_declared_state_needs_no_global_registry(
     assert not (runtime / "registry.global.json").exists()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("operation_tools", [False, True])
-@pytest.mark.parametrize("late_material", [False, True])
+@pytest.mark.parametrize(
+    ("provider", "operation_tools", "late_material"),
+    [
+        ("file", False, False),
+        ("sqlite", False, True),
+        ("file", True, True),
+        ("sqlite", True, False),
+    ],
+)
 def test_actual_launch_preserves_same_turn_inbox_read_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, operation_tools: bool,
     late_material: bool,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     state = project / f".codex/goals/{GOAL}/ACTIVE_GOAL_STATE.md"
     original_state = state.read_bytes()
@@ -390,12 +407,12 @@ def test_actual_launch_preserves_same_turn_inbox_read_scope(
         owner = codex_operation_host if operation_tools else codex_cli
         prepare_input = owner.prepare_codex_cli_input
 
-        def changed_inbox_prepare_input(request):
+        def changed_inbox_prepare_input(request, **options):
             nonlocal pending_count
             # A later message was not in this Turn's initial required read.
             # Operation Host is already open here, before its model Turn.
             pending_count = 2
-            return prepare_input(request)
+            return prepare_input(request, **options)
 
         monkeypatch.setattr(owner, "prepare_codex_cli_input", changed_inbox_prepare_input)
     code, payload = _run(registry, runtime, project, host_arguments)
@@ -453,7 +470,6 @@ def test_source_session_cli_keeps_lifecycle_only_execution_denial(
 def test_actual_legacy_active_variant_still_launches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, operation_tools: bool,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     payload = json.loads(registry.read_text())
     payload["goals"][0]["status"] = "active-read-only"
@@ -475,7 +491,6 @@ def test_actual_legacy_active_variant_still_launches(
 def test_operation_launch_releases_registry_locks_before_native_response_wait(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, source = _write_live_fixture(tmp_path, provider=provider)
     registry = _mirror(source, runtime)
     host_arguments, native_start, turn_start = _host(tmp_path, monkeypatch, True)

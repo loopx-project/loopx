@@ -1,4 +1,5 @@
 import { useEffect, type MutableRefObject } from 'react';
+import { goalReaderHash } from './loopx/goals-page';
 
 /**
  * The hub's own part of the browser history is always two entries: a floor, and the entry the app
@@ -70,4 +71,42 @@ export function useAppHistory(back: MutableRefObject<() => boolean>, appHref: Mu
     // The refs are stable.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+}
+
+/** A version refresh is the only reload that should resume a selection. Keep
+ * this on the current history entry, never in the address or a tab preference. */
+export interface UpdateLocation {
+  threadId?: string;
+  goalId?: string;
+  agentId?: string;
+  key: string;
+  source?: boolean;
+}
+
+export function reloadForUpdate(target?: UpdateLocation) {
+  if (target) {
+    try {
+      history.replaceState({ ...history.state, loopxUpdate: { ...target, at: Date.now() } }, '');
+    } catch { /* History can be unavailable. The update still works. */ }
+  }
+  location.reload();
+}
+
+/** Consume once before React mounts (including Strict Mode's second render). */
+export function takeUpdateLocation(): UpdateLocation | undefined {
+  try {
+    const { loopxUpdate: saved, ...rest } = history.state ?? {};
+    if (!saved) return;
+    history.replaceState(rest, '');
+    const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    if (navigation?.type !== 'reload' || !Number.isFinite(saved.at) ||
+        saved.at > Date.now() || Date.now() - saved.at > 60_000 || typeof saved.key !== 'string') return;
+    if (typeof saved.threadId === 'string' && saved.threadId && !location.hash) {
+      return { threadId: saved.threadId, key: saved.key, source: saved.source === true };
+    }
+    if (typeof saved.goalId === 'string' && saved.goalId && typeof saved.agentId === 'string' && saved.agentId &&
+        location.hash === goalReaderHash(saved.goalId, 'conversations')) {
+      return { goalId: saved.goalId, agentId: saved.agentId, key: saved.key };
+    }
+  } catch { /* A broken history entry cannot prevent startup. */ }
 }

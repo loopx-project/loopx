@@ -1,3 +1,5 @@
+import { compactGoalText, GOAL_SUMMARY_PREFIX } from '../../../daemon/src/adapters/loopx/goal-title';
+import type { GoalSurfaceProgress } from '../../../daemon/src/adapters/loopx/goal-progress';
 import { t } from '../i18n';
 import { statusWord, type GoalState } from './launch';
 import { countHostTurnStates, type LoopxAttention, type LoopxGoal } from './status';
@@ -17,8 +19,23 @@ export interface GoalTodoProgress {
   percent: number;
 }
 
-/** Matches boilerplate Goal-advancement prefixes emitted by Core todos when repeating the Goal title. */
-const GOAL_SUMMARY_PREFIX = /^(?:(?:推进|执行|完成|处理|继续|跟进)?(?:当前)?(?:目标|任务|goal)|(?:advance|continue|work\s+on|complete|execute|pursue)\s+(?:(?:this|the)\s+)?goal|goal)\s*[:：\-–—]\s*/i;
+export { compactGoalText };
+
+export function goalDisplayTitle(raw: string, objective?: string | null): string {
+  const title = compactGoalText(raw.trim().replace(/\s+/g, ' '));
+  if (objective && /(?:…|\.\.\.)$/.test(title)) {
+    const full = goalDisplayTitle(objective);
+    if (full.startsWith(title.replace(/(?:…|\.\.\.)$/, '').trimEnd())) return full;
+  }
+  return title;
+}
+
+/** The daemon's goalCreateRequest persists the first task in the creation language. */
+const GOAL_COMPLETION_PREFIXES = ['[P1] 推进目标直到满足：', '[P1] Advance the goal until it is met: '];
+
+export function repeatsCompletion(text: string, completion: string | undefined): boolean {
+  return !!completion && GOAL_COMPLETION_PREFIXES.some(prefix => text === prefix + completion);
+}
 
 /** System-generated bootstrap / domain-adapter boilerplate that adds zero real Goal context. */
 const PLACEHOLDER_GOAL_TEXT = [
@@ -67,7 +84,9 @@ export function isRedundantGoalSummary(title: string | null | undefined, candida
   if (normCandidate === normTitle) return true;
   // Treat truncated prefixes of the title (or tiny punctuation/suffix echoes) as redundant.
   if (normCandidate.length >= 8 && normTitle.startsWith(normCandidate)) return true;
-  if (normTitle.length >= 8 && normCandidate.startsWith(normTitle) && normCandidate.length <= normTitle.length + 4) return true;
+  if (normTitle.length >= 8 && normCandidate.startsWith(normTitle)) {
+    return normCandidate.length <= normTitle.length + 4 || /(?:…|\.\.\.)$/.test(title?.trim() ?? '');
+  }
   return false;
 }
 
@@ -78,9 +97,39 @@ export function selectGoalSummary(
 ): string | null {
   for (const raw of candidates) {
     const trimmed = typeof raw === 'string' ? raw.trim() : '';
-    if (trimmed && !isRedundantGoalSummary(title, trimmed)) return trimmed;
+    if (trimmed && !isRedundantGoalSummary(title, trimmed)) {
+      // Only drop the launcher's fixed completion lead-in for display. Keep the Todo untouched.
+      const prefix = GOAL_SUMMARY_PREFIX.exec(trimmed);
+      return prefix?.[1] ? trimmed.slice(prefix[0].length) : trimmed;
+    }
   }
   return null;
+}
+
+export function executionNext(tasks: GoalSurfaceProgress['executionTasks']) {
+  const item = tasks?.focus ?? tasks?.items.find(row => row.status === 'failed')
+    ?? tasks?.items.find(row => row.awaitingReview)
+    ?? tasks?.items.find(row => row.status === 'running');
+  if (!item) return null;
+  const action = item.status === 'failed' ? 'fix' : item.awaitingReview ? 'verify' : 'follow';
+  return { item, title: t(`loopx.delivery.${action}`, item.title) };
+}
+
+export function progressSegments(done: number, total: number, limit: number) {
+  const count = Math.min(total, limit);
+  return Array.from({ length: count }, (_, i) => (i + 1) * total <= done * count);
+}
+
+export function executionSummary(tasks: LoopxGoal['executionTasks'], withRatio = false) {
+  if (!tasks?.total) return null;
+  const other = tasks.total - tasks.running - tasks.completed - tasks.awaitingReview - tasks.failed;
+  return [
+    tasks.failed && t('loopx.delivery.failed', tasks.failed),
+    tasks.awaitingReview && t('loopx.delivery.review', tasks.awaitingReview),
+    tasks.running && t('loopx.delivery.running', tasks.running),
+    (!withRatio || tasks.completed === tasks.total) && tasks.completed && t('loopx.delivery.done', tasks.completed),
+    other > 0 && t('loopx.delivery.other', other),
+  ].filter(Boolean).join(' · ');
 }
 
 /** Resolve truthful status label, semantic tone, and observed-liveness cue for a Goal. */

@@ -132,7 +132,13 @@ def verified_context_selection(
     # The empty map still marks this as a selected page for range tracking.
     sections = {}
     inherited = {}
-    if not defer_section_digests or _terminal_range_seen(state, view_digest, total):
+    if current.get("selection_preview") is True:
+        # Only the verified required view can use its precomputed literal
+        # proofs. Never send the large candidate through a second projection.
+        if source_digest != state["recovery"]["sha256"] or observation is not None:
+            return None
+        pointers = [pointer for pointer in pointers if pointer not in presentation_pointers]
+    elif not defer_section_digests or _terminal_range_seen(state, view_digest, total):
         # A display edit is not an observation of its literal source text.
         literal_pointers = [pointer for pointer in pointers if pointer not in presentation_pointers]
         if literal_pointers:

@@ -129,22 +129,25 @@ def test_native_preflight_carries_monitor_evidence_through_python_adapter(tmp_pa
         ) is None
 
 
-def test_a_runtime_timeout_names_the_method_and_the_budget():
+def test_a_runtime_timeout_names_the_method_and_the_budget(monkeypatch):
     """A caller cannot repair "request failed"; it can repair a budget."""
 
+    # This stub simulates a TCP connect timeout before any request bytes are sent.
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
     with (
         patch.object(effect_runtime, "_read_info", lambda path, fingerprint: {"host": "127.0.0.1", "port": 1, "token": "x"}),
         patch.object(
             effect_runtime,
             "_request_with_info",
             side_effect=TimeoutError("timed out"),
-        ),
+        ) as connect,
     ):
         with pytest.raises(EffectRuntimeStartupError) as raised:
             effect_runtime.effect_runtime_request(
                 "quota.fixture.method", {}, timeout=7.5
             )
 
+    connect.assert_called_once()
     assert raised.value.diagnostic_code == "runtime_request_timeout"
     assert "quota.fixture.method" in str(raised.value)
     assert "7.5" in str(raised.value)

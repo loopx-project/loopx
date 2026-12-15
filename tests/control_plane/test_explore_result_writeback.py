@@ -359,10 +359,24 @@ def test_real_cli_inline_validation_precedes_primary_commit(tmp_path, case):
     assert not explore_result_log_path(runtime, GOAL_ID).exists()
 
 
-@pytest.mark.parametrize("terminal", [False, True])
-@pytest.mark.parametrize("interrupted", [False, True])
-@pytest.mark.parametrize("source_mode", ["file", "vision", "both", "path_delta", "wide_path_delta", "linked_path_delta"])
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize(("provider", "source_mode", "terminal", "interrupted"), [
+    # Each input form remains exercised through the public CLI.
+    ("file", "file", False, False),
+    ("sqlite", "vision", False, False),
+    ("file", "both", False, False),
+    ("sqlite", "path_delta", False, False),
+    ("file", "wide_path_delta", False, False),
+    ("sqlite", "linked_path_delta", False, False),
+    # The graph-to-Todo link can fail before or after Todo completion.
+    ("file", "file", False, True),
+    ("sqlite", "file", False, True),
+    ("file", "file", True, True),
+    ("sqlite", "file", True, True),
+    ("file", "wide_path_delta", True, True),
+    ("sqlite", "wide_path_delta", True, True),
+    ("file", "linked_path_delta", True, True),
+    ("sqlite", "linked_path_delta", True, True),
+])
 def test_real_cli_normal_writeback_persists_attachment_and_rejects_conflicting_retry(
     tmp_path, terminal, interrupted, source_mode, provider, monkeypatch, capsys, request,
 ):

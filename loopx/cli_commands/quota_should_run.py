@@ -5,16 +5,20 @@ from __future__ import annotations
 import argparse
 import inspect
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..agent_registry import load_goal_from_registry
-from ..capabilities.progress_review.context import external_progress_review_context
-from ..control_plane.effect_runtime import EffectRuntimeRejected
+from ..control_plane.quota.live_decision import read_live_quota_snapshot
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.effect_program import SettlementIdentity
 from ..control_plane.quota.error_codes import HeartbeatReceiptIdentityConflictError
+from ..control_plane.quota.execution_preparation import (
+    RefreshTaskLeaseUnavailable,
+    guard_prepared_heartbeat_lease,
+)
 from ..control_plane.quota.heartbeat_receipt import (
     attach_uncommitted_heartbeat_receipt,
     fail_heartbeat_receipt,
@@ -28,8 +32,7 @@ from ..control_plane.quota.semantic_replan_guard_merge import (
     has_orphaned_identity_upgrade_replan_guard,
     is_malformed_settlement_state_error,
 )
-from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
-from ..control_plane.turn_driver.codex_context import context_delivery_for_arguments
+from ..control_plane.turn_driver.native_context_profile import context_delivery_for_arguments
 from ..file_lock import LockAcquireTimeoutError
 from ..rollout_event_log import (
     RolloutAppendPreconditionChanged,
@@ -73,6 +76,7 @@ def dispatch_quota_turn_start_hooks(
     if args.quota_command != "should-run":
         return None, False
     preview = bool(getattr(args, "dry_run", False))
+    scheduler_observation = bool(getattr(args, "scheduler_observation", False))
     if preview and not args.agent_id:
         return None, False
     from ..control_plane.capability_hooks import (
@@ -84,14 +88,15 @@ def dispatch_quota_turn_start_hooks(
     reconciled_ids: list[str] = []
     should_reconcile = (
         not preview
-        and not getattr(args, "scheduler_observation", False)
+        and not scheduler_observation
         and bool(getattr(args, "goal_id", None))
     )
     with capability_hook_request_scope():
         # An unregistered Goal owns no turn-start hooks; let should-run report goal_not_found.
         if not args.goal_id or load_goal_from_registry(registry_path, args.goal_id) is None:
             return None, False
-        if not preview and lark_turn_start_hook_dispatcher is not None:
+        # The admitted Turn owns provider synchronization, including cursor writes.
+        if not preview and not scheduler_observation and lark_turn_start_hook_dispatcher is not None:
             dispatch = lark_turn_start_hook_dispatcher(
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
@@ -137,7 +142,7 @@ def dispatch_quota_turn_start_hooks(
                 )
             # A preview still needs the current local Inbox and preferences. These
             # hooks observe existing context without recording reads or delivery.
-            model_read = not getattr(args, "scheduler_observation", False)
+            model_read = not scheduler_observation
             native_inbox_read = (
                 not preview and model_read
                 and context_delivery_for_arguments(args)["scenario"] == "codex_app_heartbeat"
@@ -304,16 +309,34 @@ def _append_quota_heartbeat_receipt(
         )
 
     try:
-        with recovery_admission_append_precondition(
-            payload,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-            turn_instance_id=turn_instance_id,
-            goal_ref=goal_ref,
-        ) as recovery_precondition:
-            precondition = check_baseline_commit if baseline_admission else recovery_precondition
+        with ExitStack() as guards:
+            lease_precondition = guards.enter_context(guard_prepared_heartbeat_lease(
+                runtime_root=runtime_root, goal_id=args.goal_id, todo_id=rollout_todo_id,
+                agent_id=args.agent_id, receipt_details=rollout_details,
+            ))
+            recovery_precondition = guards.enter_context(recovery_admission_append_precondition(
+                payload,
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                goal_id=args.goal_id,
+                agent_id=args.agent_id,
+                turn_instance_id=turn_instance_id,
+                goal_ref=goal_ref,
+            ))
+            base_precondition = check_baseline_commit if baseline_admission else recovery_precondition
+            precondition: Callable[[], None] | None
+            if lease_precondition is not None:
+                def check_prepared_lease_commit() -> None:
+                    try:
+                        lease_precondition()
+                    except RefreshTaskLeaseUnavailable as exc:
+                        raise RolloutAppendPreconditionChanged(str(exc)) from exc
+                    if base_precondition is not None:
+                        base_precondition()
+
+                precondition = check_prepared_lease_commit
+            else:
+                precondition = base_precondition
             append_cli_rollout_event(
                 payload,
                 registry_path=registry_path,
@@ -350,6 +373,8 @@ def _append_quota_heartbeat_receipt(
             turn_instance_id=turn_instance_id,
             goal_ref=goal_ref,
         )
+    except RefreshTaskLeaseUnavailable as exc:
+        raise RolloutAppendPreconditionChanged(str(exc)) from exc
     except LockAcquireTimeoutError as exc:
         failure = quota_module._export("quota_failure_payload")(
             args,
@@ -361,7 +386,7 @@ def _append_quota_heartbeat_receipt(
             failure,
             turn_instance_id=turn_instance_id,
             stall_observation=stall_observation,
-            reason="recovery receipt append could not acquire the quota authority lock",
+            reason="heartbeat receipt append could not acquire the authority lock",
         )
         return failure
     if receipt is None:
@@ -418,9 +443,11 @@ def execute_quota_should_run(
     goal_ref: dict[str, str] | None,
     turn_start_hook_dispatch: dict[str, object] | None,
     retained_action_selection_todo_id: str | None,
+    guard_workspace: Path | None = None,
     state: ShouldRunExecutionState | None = None,
 ) -> ShouldRunExecutionState:
     from ..capabilities.explore.turn_context import turn_context_projector
+    from .quota_context import live_admission_inputs
 
     export = quota_module._export
     runtime_root = context.runtime_root
@@ -435,14 +462,9 @@ def execute_quota_should_run(
         cache_metadata=cache_metadata,
     )
 
-    interaction_projection_hooks = (
-        export("repository_delivery_interaction_hook")(repo_path=Path.cwd()),
-        export("periodic_report_pending_intent_interaction_hook")(
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-        ),
+    admission_inputs = live_admission_inputs(
+        registry_path=registry_path, runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
+        prefix_hooks=(export("repository_delivery_interaction_hook")(repo_path=Path.cwd()),),
     )
     action_selection = export("load_requested_quota_action_selection")(
         args,
@@ -490,22 +512,16 @@ def execute_quota_should_run(
     outcome_navigation = complete_context and context_delivery_for_arguments(args)["progressive_enabled"]
     decision_builder = export("build_live_quota_should_run_decision")
     decision_kwargs = {
-        "goal_id": args.goal_id,
-        "agent_id": args.agent_id,
+        **({"workspace_path": guard_workspace} if guard_workspace is not None else {}),
         "inline_goal_source": complete_context,
         "available_capabilities": args.available_capabilities,
         "include_scheduler_detail": "scheduler" in detail_sections,
         "include_agent_todo_detail": "agent-todos" in detail_sections,
         "codex_app_current_rrule": args.app_automation_current_rrule,
-        "registry_path": registry_path,
-        "runtime_root": runtime_root,
         "host_observation_resolver": export("resolve_codex_app_automation_rrule"),
         "scheduler_execution_context": scheduler_context,
         "operator_inbox_urgency_projector": operator_inbox_urgency_projector,
-        "bounded_research_frontier_projector": export(
-            "project_live_explore_composition_frontier"
-        ),
-        "progress_review_context_reader": external_progress_review_context,
+        **admission_inputs,
         "receipt_bound_todo_id": action_selection.receipt_bound_todo_id,
         "requested_action_todo_id": action_selection.requested_todo_id_for_decision,
         "receipt_bound_replan_obligation_id": (
@@ -515,7 +531,6 @@ def execute_quota_should_run(
             action_selection.retained_todo_id_for_decision
         ),
         "turn_instance_id": heartbeat_turn_id,
-        "interaction_projection_hooks": interaction_projection_hooks,
         "turn_start_hook_dispatch": turn_start_hook_dispatch,
         "turn_context_projector": context_projector,
         "context_navigation": outcome_navigation,
@@ -529,32 +544,26 @@ def execute_quota_should_run(
     )
     if fresh_status and accepts_reuse:
         decision_kwargs["reuse_fresh_canonical_snapshot"] = True
-    try:
-        payload = decision_builder(status_payload, **decision_kwargs)
-    except (ValueError, EffectRuntimeRejected) as exc:
-        if not isinstance(exc, StaleCanonicalQuotaSourceError):
-            if not mutable_should_run or not is_malformed_settlement_state_error(exc):
-                raise
-            # Another guard can repair the receipt before this guard takes the lock.
-            repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent(
-                runtime_root,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-                goal_ref=goal_ref,
-            )
-        # A repair changes the canonical source. Check that source once with the same Turn.
-        status_payload = export("collect_status")(
-            registry_path=registry_path,
-            runtime_root_override=runtime_root_arg,
-            limit=context.status_limit,
-            goal_id=context.status_goal_id,
-            available_capabilities=args.available_capabilities,
-            agent_lane_id=args.agent_id,
-            include_presentation_projections=False,
+
+    def repair(exc: Exception) -> bool:
+        if not mutable_should_run or not is_malformed_settlement_state_error(exc):
+            return False
+        # Another guard can repair the receipt before this guard takes the lock.
+        repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent(
+            runtime_root, goal_id=args.goal_id, agent_id=args.agent_id, goal_ref=goal_ref,
         )
-        execution.status_payload = status_payload
-        decision_kwargs.pop("reuse_fresh_canonical_snapshot", None)
-        payload = decision_builder(status_payload, **decision_kwargs)
+        return True
+
+    def decide(status: dict[str, object]) -> dict[str, object]:
+        execution.status_payload = status
+        try:
+            return decision_builder(status, **decision_kwargs)
+        finally:
+            decision_kwargs.pop("reuse_fresh_canonical_snapshot", None)
+
+    status_payload, payload = read_live_quota_snapshot(
+        status_payload, decide, context.reload_status, repair=repair,
+    )
     execution.payload = payload
     action_selection_preflight = export("reconcile_requested_quota_action_selection")(
         payload,
@@ -635,7 +644,7 @@ def execute_quota_should_run(
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
                 context=context,
-                interaction_projection_hooks=interaction_projection_hooks,
+                admission_inputs=admission_inputs,
                 turn_start_hook_dispatch=turn_start_hook_dispatch,
                 turn_context_projector=context_projector,
                 action_selection=action_selection,

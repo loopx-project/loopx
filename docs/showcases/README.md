@@ -128,7 +128,7 @@ The dashboard frontstage now has a separate public-safe share-bundle path for
 showing a live-looking control-plane board without exposing local state:
 
 ```bash
-cd apps/presentation/dashboard
+cd deprecated/dashboard
 npm run export:frontstage-share
 ```
 
@@ -194,7 +194,7 @@ and evidence before granting more control.
 
 ```bash
 loopx serve-status --global-registry --port 8766 --limit 80
-cd apps/presentation/dashboard && npm run dev
+cd deprecated/dashboard && npm run dev
 ```
 
 CLI state remains the source of truth, browser writes require explicit local

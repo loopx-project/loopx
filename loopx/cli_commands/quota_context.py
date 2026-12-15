@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING, TypedDict
 
 from ..control_plane.coordination.local_authority import (
     read_canonical_todos_if_promoted,
@@ -37,6 +39,14 @@ from .quota_request import (
     validate_quota_command_request,
 )
 
+if TYPE_CHECKING:
+    from ..control_plane.capability_hooks import InteractionProjectionHookRegistration
+    from ..control_plane.quota.live_decision_contracts import (
+        BoundedResearchFrontierProjector,
+        ProgressReviewContextReader,
+    )
+
+
 QUOTA_SCHEDULER_COMMANDS = frozenset(
     {
         "should-run",
@@ -63,6 +73,43 @@ class QuotaCommandContext:
     operator_inbox_urgency_projector: Callable[..., dict[str, object]]
     detail_sections: frozenset[str]
     heartbeat_turn_id: str | None
+    reload_status: Callable[[], dict[str, object]] | None = field(default=None, compare=False, repr=False)
+
+
+class LiveAdmissionInputs(TypedDict):
+    registry_path: Path
+    runtime_root: Path
+    goal_id: str
+    agent_id: str | None
+    bounded_research_frontier_projector: BoundedResearchFrontierProjector
+    progress_review_context_reader: ProgressReviewContextReader
+    interaction_projection_hooks: tuple[InteractionProjectionHookRegistration, ...]
+
+
+def live_admission_inputs(
+    *, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str | None,
+    prefix_hooks: tuple[InteractionProjectionHookRegistration, ...] = (),
+) -> LiveAdmissionInputs:
+    """Bind the scope and its read-only providers once for Quota and Turn admission.
+
+    Pass readers, never their results. Each decision still sees fresh evidence.
+    Ingress, workspace, ownership and settlement stay with the calling route.
+    """
+    from ..capabilities.progress_review.context import external_progress_review_context
+    from .quota import _export
+
+    report = _export("periodic_report_pending_intent_interaction_hook")(
+        registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
+    )
+    return {
+        "registry_path": registry_path,
+        "runtime_root": runtime_root,
+        "goal_id": goal_id,
+        "agent_id": agent_id,
+        "bounded_research_frontier_projector": _export("project_live_explore_composition_frontier"),
+        "progress_review_context_reader": external_progress_review_context,
+        "interaction_projection_hooks": (*prefix_hooks, report),
+    }
 
 
 def scheduler_execution_context_from_args(
@@ -104,6 +151,16 @@ def scheduler_execution_context_from_args(
         if antigravity_app
         else runtime_profile
     )
+    # Only an in-process Turn driver owns an app-server context. A CLI field
+    # or a deserialized scheduler projection must not acquire that authority.
+    turn_context = getattr(args, "_turn_scheduler_context", None)
+    if turn_context is not None:
+        if (not isinstance(turn_context, SchedulerExecutionContextResolution)
+                or not turn_context.turn_driver_owned or not turn_context.ok
+                or effective_runtime_profile or any(explicit_scheduler_fields)
+                or args.quota_command != "should-run" or not args.dry_run):
+            raise QuotaCommandValidationError("invalid managed Turn scheduler context")
+        return turn_context
     if effective_runtime_profile:
         return scheduler_execution_context_for_runtime_profile(
             effective_runtime_profile
@@ -139,6 +196,18 @@ def validate_quota_command_context_request(
     """Validate the request before any provider read or local projection write."""
 
     command = args.quota_command
+    if getattr(args, "heartbeat_guidance", None) is not None:
+        from ..control_plane.heartbeat.agent import parse_heartbeat_guidance
+
+        if command != "should-run":
+            raise QuotaCommandValidationError("--heartbeat-guidance requires quota should-run")
+        try:
+            guidance = parse_heartbeat_guidance(args.heartbeat_guidance)
+        except ValueError as exc:
+            raise QuotaCommandValidationError(str(exc)) from exc
+        if guidance.get("agent_scopes") and not args.agent_id:
+            raise QuotaCommandValidationError("Heartbeat agent scopes require --agent-id")
+        args.caller_guidance = guidance
     requested_details = set(getattr(args, "include_details", None) or ())
     if requested_details and command not in QUOTA_COMMAND_DETAIL_SECTIONS:
         raise QuotaCommandValidationError(
@@ -372,23 +441,21 @@ def prepare_quota_command_context(
                 status_payload = None
                 cache_metadata["hit"] = False
                 cache_metadata["miss_reason"] = cache_miss_reason
+    # Bind the same lane and history policy for the initial read and any
+    # fresh read, including a rejected cache hit. Only ACKs tolerate damaged history.
+    reload_status = partial(
+        status_collector or collect_status,
+        registry_path=registry_path,
+        runtime_root_override=runtime_root_arg,
+        limit=status_limit,
+        goal_id=status_goal_id,
+        available_capabilities=args.available_capabilities,
+        agent_lane_id=args.agent_id,
+        include_presentation_projections=False,
+        tolerate_malformed_settlement_history=command in QUOTA_SCHEDULER_FOLLOWUP_COMMANDS,
+    )
     if status_payload is None:
-        collector = status_collector or collect_status
-        status_payload = collector(
-            registry_path=registry_path,
-            runtime_root_override=runtime_root_arg,
-            limit=status_limit,
-            goal_id=status_goal_id,
-            available_capabilities=args.available_capabilities,
-            agent_lane_id=args.agent_id,
-            include_presentation_projections=False,
-            # A scheduler ACK/failure return writes cadence, not settlement
-            # facts. One damaged audit row must not fail the whole status read
-            # before the tolerant native fence can answer it.
-            tolerate_malformed_settlement_history=(
-                command in QUOTA_SCHEDULER_FOLLOWUP_COMMANDS
-            ),
-        )
+        status_payload = reload_status()
         preview = command == "should-run" and getattr(args, "dry_run", False)
         if not preview and bool(getattr(args, "write_projection_cache", False)):
             if command in QUOTA_SCHEDULER_FOLLOWUP_COMMANDS:
@@ -429,6 +496,7 @@ def prepare_quota_command_context(
         cache_metadata = dict(status_payload["projection_cache"])
 
     return QuotaCommandContext(
+        reload_status=reload_status,
         runtime_root=runtime_root,
         status_limit=status_limit,
         status_goal_id=status_goal_id,

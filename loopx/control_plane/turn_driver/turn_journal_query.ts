@@ -83,14 +83,7 @@ function observedCapabilities(envelope: JsonObject): string[] {
 // for the original journal. Settlement and capability reads remain fully bound.
 type JournalAddress = Pick<BoundSettlementIdentity, "goal_id" | "agent_id" | "turn_instance_id">;
 
-function evidenceForJournal(
-  value: unknown,
-  turnKey: string,
-  expected: JournalAddress | BoundSettlementIdentity,
-  expectedGoalRef: ExactGoalRef | null,
-  numbers: SourceNumbers,
-  checkLegacyBinding = false,
-): JournalEvidence | null {
+function addressedJournal(value: unknown, expected: JournalAddress | BoundSettlementIdentity) {
   const journal = jsonObject(value);
   const plan = jsonObject(journal?.plan);
   const transaction = jsonObject(plan?.transaction);
@@ -102,8 +95,22 @@ function evidenceForJournal(
     journalConflict("Turn journal history has no recovery address; reconcile it before retrying");
   }
   const settlement = "effect_id" in expected ? expected : null;
-  if (!addresses.includes(expected.turn_instance_id) &&
-      (settlement === null || rawIdentity?.effect_id !== settlement.effect_id)) return null;
+  return addresses.includes(expected.turn_instance_id) ||
+    (settlement !== null && rawIdentity?.effect_id === settlement.effect_id)
+    ? { journal, plan, transaction, settlement } : null;
+}
+
+function evidenceForJournal(
+  value: unknown,
+  turnKey: string,
+  expected: JournalAddress | BoundSettlementIdentity,
+  expectedGoalRef: ExactGoalRef | null,
+  numbers: SourceNumbers,
+  checkLegacyBinding = false,
+): JournalEvidence | null {
+  const addressed = addressedJournal(value, expected);
+  if (addressed === null) return null;
+  const { journal, plan, transaction, settlement } = addressed;
   if (journal?.schema_version !== "loopx_turn_journal_v0" || !transaction) {
     journalConflict("Turn journal history has an unsupported snapshot; reconcile it before retrying");
   }
@@ -112,12 +119,6 @@ function evidenceForJournal(
     journalConflict(`Turn journal settlement identity is invalid: ${parsed.failure.reason}`);
   }
   const actual = parsed.value;
-  // effect_id alone is insufficient: legacy delimiter-based identities can
-  // have the same rendered id while binding different structured fields.
-  if (actual.goal_id !== expected.goal_id || actual.agent_id !== expected.agent_id ||
-      actual.turn_instance_id !== expected.turn_instance_id) return null;
-  if (settlement !== null && (actual.binding_kind !== settlement.binding_kind ||
-      actual.binding_id !== settlement.binding_id || actual.effect_id !== settlement.effect_id)) return null;
   const goalBinding = parseTurnJournalGoalBinding(journal);
   if (goalBinding.kind === "invalid") {
     journalConflict(`Turn journal GoalRef binding is invalid: ${goalBinding.violation}`);
@@ -132,12 +133,18 @@ function evidenceForJournal(
   } else if (checkLegacyBinding && goalBinding.kind !== "legacy") return null;
   const inspection = interpretTurnJournal({
     schema_version: "loopx_turn_journal_interpretation_request_v0",
-    journal, goal_id: expected.goal_id, agent_id: expected.agent_id, turn_key: turnKey,
+    journal, goal_id: actual.goal_id, agent_id: actual.agent_id, turn_key: turnKey,
     source_number_tokens: parsedSourceNumberTokens(journal, numbers),
   });
   if (!inspection.journal_consistent) {
     journalConflict(`Turn journal history is inconsistent: ${inspection.violations.join(", ")}`);
   }
+  // Interpret against the recorded owner first. Contradictory owner or
+  // instance fields must not turn an addressed snapshot into absence.
+  if (actual.goal_id !== expected.goal_id || actual.agent_id !== expected.agent_id ||
+      actual.turn_instance_id !== expected.turn_instance_id) return null;
+  if (settlement !== null && (actual.binding_kind !== settlement.binding_kind ||
+      actual.binding_id !== settlement.binding_id || actual.effect_id !== settlement.effect_id)) return null;
   return {
     turn_key: turnKey,
     stopped: inspection.replay_legal && inspection.journal_status === "stopped" &&
@@ -173,11 +180,16 @@ export function readDispatchJournalEvidence(
   }
 }
 
-async function queryTurnJournal(
+async function queryTurnJournals(
   runtimeRootValue: unknown,
-  identity: JournalAddress | BoundSettlementIdentity,
+  identities: (JournalAddress | BoundSettlementIdentity)[],
   goalRef: ExactGoalRef | null,
-): Promise<JournalEvidence | null> {
+): Promise<(JournalEvidence | null)[]> {
+  const identity = identities[0];
+  if (!identity || identities.some(item => item.goal_id !== identity.goal_id)) {
+    throw new EffectRuntimeRequestError("Turn journal query requires one Goal");
+  }
+  const matches: (JournalEvidence | null)[] = identities.map(() => null);
   const runtimeRoot = requireNonEmptyString(runtimeRootValue, "runtime_root");
   if (!isAbsolute(runtimeRoot) || runtimeRoot.includes("\0")) {
     throw new EffectRuntimeRequestError("Turn journal runtime_root must be an absolute path");
@@ -190,10 +202,9 @@ async function queryTurnJournal(
   try {
     entries = await readdir(directory, { withFileTypes: true });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return matches;
     throw error;
   }
-  let matched: JournalEvidence | null = null;
   for (const entry of entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
     if (!/^[a-f0-9]{64}\.json$/u.test(entry.name)) continue;
     if (!entry.isFile()) journalConflict("Turn journal history contains a non-regular snapshot; reconcile it before retrying");
@@ -205,7 +216,13 @@ async function queryTurnJournal(
     try {
       if (!(await handle.stat()).isFile()) journalConflict("Turn journal snapshot is not a regular file");
       try {
-        parsed = parseJsonSource(new TextDecoder("utf-8", { fatal: true }).decode(await handle.readFile()));
+        const source = new TextDecoder("utf-8", { fatal: true }).decode(await handle.readFile());
+        // Only string addresses decide relevance. Skip the per-value number
+        // reviver for other Turns, but always validate candidates from the
+        // same bytes with the original numeric spellings intact.
+        const snapshot: unknown = JSON.parse(source);
+        if (!identities.some(item => addressedJournal(snapshot, item) !== null)) continue;
+        parsed = parseJsonSource(source);
       } catch (error) {
         if (error instanceof SyntaxError || error instanceof TypeError) journalConflict("Turn journal history is unreadable; reconcile it before retrying");
         throw error;
@@ -213,18 +230,41 @@ async function queryTurnJournal(
     } finally {
       await handle.close();
     }
-    const evidence = evidenceForJournal(
-      parsed.value,
-      `sha256:${entry.name.slice(0, -5)}`,
-      identity,
-      goalRef,
-      parsed.numbers,
-    );
-    if (evidence === null) continue;
-    if (matched !== null) journalConflict("LoopX Turn settlement identity matched multiple journals");
-    matched = evidence;
+    const key = `sha256:${entry.name.slice(0, -5)}`;
+    for (const [index, item] of identities.entries()) {
+      const evidence = evidenceForJournal(parsed.value, key, item, goalRef, parsed.numbers);
+      if (evidence === null) continue;
+      if (matches[index] !== null) journalConflict("LoopX Turn settlement identity matched multiple journals");
+      matches[index] = evidence;
+    }
   }
-  return matched;
+  return matches;
+}
+
+/** Locate the attempted and retained wake and their replans in one scan.
+ * Ambiguity or unreadable history invalidates the entire observation. */
+export async function findTurnJournalsByInstance(params: JsonObject): Promise<{
+  instances: { turn_instance_id: string; turn_key: string | null }[];
+}> {
+  if ("receipt_todo_id" in params || "receipt_goal_ref" in params || "turn_instance_id" in params) {
+    throw new EffectRuntimeRequestError("Receipt and individual lookups require the single Turn query");
+  }
+  const ids = params.turn_instance_ids;
+  if (!Array.isArray(ids) || ids.length < 1 || ids.length > 4) {
+    throw new EffectRuntimeRequestError("Expected one to four Turn instances");
+  }
+  const goal_id = requireNonEmptyString(params.goal_id, "goal_id");
+  const agent_id = requireNonEmptyString(params.agent_id, "agent_id");
+  const addresses = ids.map(id => ({
+    goal_id, agent_id, turn_instance_id: requireNonEmptyString(id, "turn_instance_id"),
+  }));
+  if (new Set(addresses.map(item => item.turn_instance_id)).size !== addresses.length) {
+    throw new EffectRuntimeRequestError("Turn instances must be distinct");
+  }
+  const matches = await queryTurnJournals(params.runtime_root, addresses, null);
+  return { instances: addresses.map(({ turn_instance_id }, i) => ({
+    turn_instance_id, turn_key: matches[i]?.turn_key ?? null,
+  })) };
 }
 
 export async function findTurnJournalBySettlement(params: JsonObject): Promise<{ turn_key: string | null }> {
@@ -238,7 +278,7 @@ export async function findTurnJournalBySettlement(params: JsonObject): Promise<{
       : requireNonEmptyString(params.work_lane_obligation_id, "work_lane_obligation_id"),
     turn_instance_id: requireNonEmptyString(params.turn_instance_id, "turn_instance_id"),
   }));
-  const evidence = await queryTurnJournal(params.runtime_root, identity, null);
+  const [evidence] = await queryTurnJournals(params.runtime_root, [identity], null);
   return { turn_key: evidence?.turn_key ?? null };
 }
 
@@ -249,7 +289,7 @@ export async function findTurnJournalByInstance(params: JsonObject): Promise<{ t
     turn_instance_id: requireNonEmptyString(params.turn_instance_id, "turn_instance_id"),
   };
   const runtimeRoot = requireNonEmptyString(params.runtime_root, "runtime_root");
-  const evidence = await queryTurnJournal(runtimeRoot, address, null);
+  const [evidence] = await queryTurnJournals(runtimeRoot, [address], null);
   if (evidence && params.receipt_todo_id !== undefined) {
     // Keep the same uniqueness rule as --resume-turn-instance-id, then
     // confirm the one surviving journal against the receipt's full binding.
@@ -272,10 +312,6 @@ export async function readTurnJournalCapabilities(params: JsonObject): Promise<{
       "Turn journal query GoalRef conflicts with its settlement identity",
     );
   }
-  const evidence = await queryTurnJournal(
-    params.runtime_root,
-    identity,
-    goalRef,
-  );
+  const [evidence] = await queryTurnJournals(params.runtime_root, [identity], goalRef);
   return { observed_capabilities: evidence?.observed_capabilities ?? null };
 }

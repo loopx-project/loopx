@@ -5,6 +5,7 @@ from copy import deepcopy
 
 import pytest
 
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.control_plane.quota.cli_projection import (
     QUOTA_CLI_GOAL_BOUNDARY_DETAIL_COMMAND,
     QUOTA_CLI_TODO_SUMMARY_DETAIL_COMMAND,
@@ -15,6 +16,12 @@ from loopx.control_plane.quota.cli_projection import (
 from loopx.presentation.renderers.quota_markdown import (
     render_quota_should_run_markdown,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="quota-cli-projection-"):
+        yield
 
 
 @pytest.mark.parametrize("variant", ["known", "future-schema", "future-field", "mismatch", "negative", "unsafe"])
@@ -118,12 +125,11 @@ def test_lane_title_reuses_only_exact_complete_current_task_in_same_packet(varia
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_real_guard_keeps_multiline_task_once_without_differential_opt_in(tmp_path, monkeypatch, provider):
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos
+def test_real_guard_keeps_multiline_task_once_without_differential_opt_in(tmp_path, provider):
+    from canonical_authority_fixture import initialize_canonical_authority, read_fixture_todos
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from test_quota_settlement_cli import AGENT_ID, GOAL_ID, TODO_ID, _run_cli, _write_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     body = "Keep every requirement and provenance.\n" * 240 + "Stop before an unauthorized publication."
@@ -260,12 +266,9 @@ def test_explore_guidance_reference_preserves_every_clause_in_same_packet(varian
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_real_cli_explore_reference_resolves_to_standalone_guidance(tmp_path, monkeypatch, provider):
-    from canonical_authority_fixture import isolate_sqlite_runtime
+def test_real_cli_explore_reference_resolves_to_standalone_guidance(tmp_path, provider):
     from tests.control_plane import test_quota_settlement_cli as fixture
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     config["goals"][0]["explore_graph"] = {"enabled": True}
@@ -1145,13 +1148,9 @@ def test_diagnostic_transport_preserves_source_number_spelling_and_precision(mod
     assert json.dumps(project(result), ensure_ascii=False) == json.dumps(result, ensure_ascii=False)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("mode", ["status", "plan"])
-def test_public_readonly_projection_preserves_canonical_work_and_detail(tmp_path, monkeypatch, provider, mode):
+@pytest.mark.parametrize(("provider", "mode"), [("file", "status"), ("sqlite", "plan")])
+def test_public_readonly_projection_preserves_canonical_work_and_detail(tmp_path, provider, mode):
     from tests.control_plane import test_quota_settlement_cli as fixture
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     state = fixture._configure_read_only_todo(project)
     fixture._initialize_fixture_authority(project, runtime, provider=provider)

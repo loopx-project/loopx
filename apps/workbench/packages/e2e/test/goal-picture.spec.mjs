@@ -37,7 +37,7 @@ test('a Goal started with a picture and a file is created at once: the picture r
         if (mobile) await page.locator('.menu-btn').click();
         await page.locator('.sidebar').getByRole('button', { name: '新建', exact: true }).click();
         await page.getByRole('menuitem', { name: '新 loop', exact: true }).click();
-        await page.locator('.wb-composer-foot').waitFor();
+        await page.locator('.composer-context').waitFor();
         const answer = () => page.locator('.row.assistant').last();
         const picker = page.locator('.composer input[type=file]');
         await picker.setInputFiles(picture);

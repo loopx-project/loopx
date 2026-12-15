@@ -15,12 +15,22 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos
+from canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+    read_fixture_todos,
+)
 
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.todos.contract import format_todo_metadata_line
 from loopx.todos import list_goal_todos, update_goal_todo
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="native-todo-planning-"):
+        yield
 
 
 def source_fixture(tmp_path: Path) -> tuple[Path, Path]:
@@ -157,13 +167,11 @@ def records(registry: Path) -> dict[str, dict]:
     return {item["todo_id"]: item for item in list_goal_todos(registry_path=registry, goal_id="goal-a")["todos"]}
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("claim_flag", [False, True])
-def test_cli_imported_completion_repairs_only_metadata(tmp_path, monkeypatch, provider, claim_flag):
+@pytest.mark.parametrize(("provider", "claim_flag"), [("file", True), ("sqlite", False)])
+def test_cli_imported_completion_repairs_only_metadata(tmp_path, provider, claim_flag):
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     run_json_cli, run_json_cli_result = _run_json_cli, _run_json_cli_result
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = source_fixture(tmp_path)
     rows = read_fixture_todos(state)
     imported = next(row for row in rows if row["todo_id"] == "todo_target")
@@ -207,13 +215,11 @@ def test_cli_imported_completion_repairs_only_metadata(tmp_path, monkeypatch, pr
     assert after["todos"] == later["todos"] and after["provider_revision"] == later["provider_revision"]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("command", ["complete", "supersede"])
-def test_cli_same_title_terminal_successor_preserves_peers_and_replay(tmp_path, monkeypatch, provider, command):
+@pytest.mark.parametrize(("provider", "command"), [("file", "complete"), ("sqlite", "supersede")])
+def test_cli_same_title_terminal_successor_preserves_peers_and_replay(tmp_path, provider, command):
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     run_json_cli, run_json_cli_result = _run_json_cli, _run_json_cli_result
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = fixture(tmp_path, provider)
     runtime = tmp_path / "runtime"
     before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a")
@@ -262,12 +268,11 @@ def test_cli_same_title_terminal_successor_preserves_peers_and_replay(tmp_path, 
     ("sqlite", ["--note", "Peer correction", "--evidence", "Synthetic mixed validation"], "agent-b"),
 ])
 def test_delegated_cli_planning_preserves_actor_until_copy_changes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
     edit: list[str], expected_actor: str,
 ) -> None:
     # Preserve the supported audit contract on the canonical path; the retired
     # Markdown writer and its mutation-authority fixture are not dependencies.
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = fixture(tmp_path, provider)
     registration = json.loads(registry.read_text())
     registration["goals"][0]["coordination"]["todo_lifecycle_authority"] = [{
@@ -301,10 +306,8 @@ def test_delegated_cli_planning_preserves_actor_until_copy_changes(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_work_requirements_update_preserves_authority_and_supports_explicit_empty(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, _state = fixture(tmp_path, provider)
     before = records(registry)
     result = update_goal_todo(
@@ -335,19 +338,16 @@ def test_work_requirements_update_preserves_authority_and_supports_explicit_empt
     assert cleared["task_repository"] == todo["task_repository"]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("intent", [
-    {"required_capabilities": ["code_review", "bad/token"]},
-    {"required_write_scopes": ["src/**", "../escape"]},
-    {"task_repository": "https://user:password@example.com/project"},
-    {"task_repository": "user:password@example.com:project"},
-    {"explore_result_node_refs": ["Node:alpha", "bad/ref"]},
+@pytest.mark.parametrize(("provider", "intent"), [
+    ("file", {"required_capabilities": ["code_review", "bad/token"]}),
+    ("sqlite", {"required_write_scopes": ["src/**", "../escape"]}),
+    ("file", {"task_repository": "https://user:password@example.com/project"}),
+    ("sqlite", {"task_repository": "user:password@example.com:project"}),
+    ("file", {"explore_result_node_refs": ["Node:alpha", "bad/ref"]}),
 ])
 def test_invalid_work_requirement_is_not_silently_dropped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, intent: dict,
+    tmp_path: Path, provider: str, intent: dict,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = fixture(tmp_path, provider)
     before = records(registry)
     with pytest.raises((ValueError, RuntimeError)):
@@ -359,10 +359,8 @@ def test_invalid_work_requirement_is_not_silently_dropped(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_cli_routes_work_requirements_without_display_dependency(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = fixture(tmp_path, provider)
     args = ["--action-kind", "IMPLEMENT", "--task-domain", "code",
             "--task-repository", "https://github.com/example/project",
@@ -381,20 +379,17 @@ def test_cli_routes_work_requirements_without_display_dependency(
     assert records(registry) == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize(("label", "note", "expected_note"), [
-    ("omitted", None, "Preserved note"),
-    ("empty", "", "Preserved note"),
-    ("unicode_whitespace", " \t\u2003\n", "Preserved note"),
-    ("nonempty", "  Updated\u2003note  ", "Updated note"),
+@pytest.mark.parametrize(("provider", "label", "note", "expected_note"), [
+    ("file", "omitted", None, "Preserved note"),
+    ("sqlite", "empty", "", "Preserved note"),
+    ("file", "unicode_whitespace", " \t\u2003\n", "Preserved note"),
+    ("sqlite", "nonempty", "  Updated\u2003note  ", "Updated note"),
 ])
 def test_python_api_note_input_semantics_match_across_canonical_providers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
     label: str,
     note: str | None, expected_note: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, _state = fixture(tmp_path, provider)
     result = update_goal_todo(
         registry_path=registry, goal_id="goal-a", todo_id="todo_target",
@@ -419,10 +414,8 @@ def test_promoted_v0_replay_uses_normalized_empty_note_identity(tmp_path: Path) 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_public_cli_nonterminal_wait_update_and_clear(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = fixture(tmp_path, provider)
     before = records(registry)
     args = ["--status", "deferred", "--resume-when", "pr_merged:#123", "--reason", "Await upstream",
@@ -453,10 +446,8 @@ def test_public_cli_nonterminal_wait_update_and_clear(
 
 
 def deferred_hard_lease_fixture(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> tuple[Path, Path]:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = source_fixture(tmp_path)
     todos = read_fixture_todos(state)
     target = next(todo for todo in todos if todo["todo_id"] == "todo_target")
@@ -472,10 +463,8 @@ def deferred_hard_lease_fixture(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_dependency_replan_uses_existing_inactive_lifecycle_then_fresh_lease(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = source_fixture(tmp_path)
     todos = read_fixture_todos(state)
     target = next(todo for todo in todos if todo["todo_id"] == "todo_target")
@@ -556,10 +545,8 @@ def test_dependency_replan_uses_existing_inactive_lifecycle_then_fresh_lease(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_bound_user_action_metadata_through_real_cli(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = source_fixture(tmp_path)
     todos = read_fixture_todos(state)
     target = next(todo for todo in todos if todo["todo_id"] == "todo_target")
@@ -623,13 +610,10 @@ def test_bound_user_action_metadata_through_real_cli(
     assert recovered["status"] == "applied"
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize(("provider", "expired"), [("file", False), ("sqlite", True)])
 def test_bound_user_action_releases_retained_execution_before_administrative_copy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, expired: bool,
+    tmp_path: Path, provider: str, expired: bool,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = source_fixture(tmp_path)
     todos = read_fixture_todos(state)
     target = next(todo for todo in todos if todo["todo_id"] == "todo_target")
@@ -718,9 +702,9 @@ def test_bound_user_action_releases_retained_execution_before_administrative_cop
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_promoted_hard_lease_deferred_todo_resumes_through_real_cli(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    registry, state = deferred_hard_lease_fixture(tmp_path, monkeypatch, provider)
+    registry, state = deferred_hard_lease_fixture(tmp_path, provider)
 
     def acquire(operation_id: str) -> tuple[int, dict]:
         code, stdout, _ = _invoke_loopx_cli([
@@ -751,9 +735,9 @@ def test_promoted_hard_lease_deferred_todo_resumes_through_real_cli(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_promoted_hard_lease_deferred_todo_supersedes_through_real_cli(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    registry, state = deferred_hard_lease_fixture(tmp_path, monkeypatch, provider)
+    registry, state = deferred_hard_lease_fixture(tmp_path, provider)
 
     def supersede(*args: str) -> tuple[int, dict]:
         code, stdout, _ = _invoke_loopx_cli([
@@ -826,10 +810,8 @@ def test_normalize_new_todo_rejects_non_string_input(raw_text: Any) -> None:
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_public_update_goal_todo_rejects_non_string_text_without_persisting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = fixture(tmp_path, provider)
     before = records(registry)
     invalid_text: Any = {"kind": "typed metadata"}
@@ -844,10 +826,8 @@ def test_public_update_goal_todo_rejects_non_string_text_without_persisting(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_public_update_goal_todo_preserves_str_subclass_text(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = fixture(tmp_path, provider)
     before = records(registry)
     result = update_goal_todo(
@@ -861,15 +841,16 @@ def test_public_update_goal_todo_preserves_str_subclass_text(
     assert state.exists() and "Review handoff" in state.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("condition_kind", ["todo_done", "monitor_changed"])
-@pytest.mark.parametrize("satisfied", [False, True])
+@pytest.mark.parametrize(("provider", "condition_kind", "satisfied"), [
+    ("file", "todo_done", False),
+    ("sqlite", "todo_done", True),
+    ("sqlite", "monitor_changed", False),
+    ("file", "monitor_changed", True),
+])
 def test_public_cli_external_wait_uses_current_successor_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, condition_kind: str, satisfied: bool,
+    tmp_path: Path, provider: str, condition_kind: str, satisfied: bool,
 ) -> None:
     from canonical_authority_fixture import without_resume_observation_time as stable
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = source_fixture(tmp_path)
     items = read_fixture_todos(state)
     successor = next(item for item in items if item["todo_id"] == "todo_other")

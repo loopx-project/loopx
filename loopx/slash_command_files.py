@@ -145,6 +145,13 @@ def retire_managed_file(path: Path, *, execute: bool) -> str | None:
         return "skipped_user_file"
     if execute:
         path.unlink()
+        if (
+            path.name == "SKILL.md"
+            and path.parent.is_dir()
+            and not path.parent.is_symlink()
+            and not any(path.parent.iterdir())
+        ):
+            path.parent.rmdir()
     return "retired_managed_file" if execute else "would_retire_managed_file"
 
 

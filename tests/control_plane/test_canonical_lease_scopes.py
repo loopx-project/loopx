@@ -8,7 +8,10 @@ import sys
 from pathlib import Path
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 
 from loopx.cli import main as cli_main
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
@@ -18,9 +21,14 @@ REPO = Path(__file__).resolve().parents[2]
 ALIASES = ["src//main.ts", "src/./main.ts"]
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-lease-scopes-"):
+        yield
+
+
 @pytest.fixture(params=["file", "sqlite"])
-def scope_goal(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def scope_goal(tmp_path, request):
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     goal = "scope-contract"
     state.write_text("# Synthetic scope contract\n")
@@ -126,11 +134,13 @@ def test_case_aliases_admit_separate_todo_leases(scope_goal):
     assert admitted["acquired"] and admitted["lease"]["write_scopes"] == ["src/main.ts"]
 
 
-@pytest.mark.parametrize(("first_scope", "second_scope"), [
-    pytest.param("src/", "src/components/*.ts", id="directory-and-glob"),
-    pytest.param("src/cafe\u0301.ts", "src/caf\u00e9.ts", id="unicode-spellings"),
-])
-@pytest.mark.parametrize("entrypoint", ["acquire", "claim"])
+@pytest.mark.parametrize(
+    ("first_scope", "second_scope", "entrypoint"),
+    [
+        pytest.param("src/", "src/components/*.ts", "acquire", id="directory-and-glob-acquire"),
+        pytest.param("src/cafe\u0301.ts", "src/caf\u00e9.ts", "claim", id="unicode-spellings-claim"),
+    ],
+)
 def test_scope_metadata_is_preserved_at_lease_entrypoints(scope_goal, first_scope, second_scope, entrypoint):
     cli, current = scope_goal
 

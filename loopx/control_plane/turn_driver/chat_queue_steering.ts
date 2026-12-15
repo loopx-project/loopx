@@ -1,3 +1,4 @@
+import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 
@@ -134,18 +135,41 @@ export function planQueuedChatSteering(input: JsonObject): QueueSteeringPlan {
       error_code: "live_steering_turn_mismatch", reservation: {...held, status: "failed"}};
     return reject("live_steering_turn_mismatch");
   }
-  // Native live steering currently accepts text only. Retain attachments and
-  // the pending Turn instead of silently dropping them during conversion.
-  if (turn.attachment_count !== 0) return reject("queue_steering_attachments_unavailable");
+  // All attachments must be validated local images from the original web input.
+  if (turn.attachment_count !== 0 && (turn.origin !== "web" || session.web_origin_only === true ||
+      !Number.isSafeInteger(turn.attachment_count) || Number(turn.attachment_count) < 1 ||
+      turn.attachment_count !== turn.validated_web_images)) {
+    return reject("queue_steering_attachments_unavailable");
+  }
   return {action: "dispatch", reservation: {
     schema_version: QUEUE_STEERING_SCHEMA, client_ingress_id: id,
     target_turn_id: target, operation_id: requireNonEmptyString(request.operation_id, "operation_id"), status: "pending",
   }};
 }
 
+function sameSteeringInput(message: string, images: unknown[], content: unknown[]): boolean {
+  const text = message.trim();
+  const firstImage = text ? 1 : 0;
+  if (content.length !== firstImage + images.length) return false;
+  if (text) {
+    const part = requireJsonObject(content[0], "native user text");
+    if (part.type !== "text" || part.text !== text) return false;
+  }
+  return images.every((value, index) => {
+    const expected = requireJsonObject(value, "steering image");
+    const part = requireJsonObject(content[firstImage + index], "native user image");
+    return part.type === "image" && typeof expected.sha256 === "string" &&
+      BARE_SHA256_PATTERN.test(expected.sha256) && part.sha256 === expected.sha256;
+  });
+}
+
 /** Positive native evidence can settle an uncertain send, never authorize a retry. */
 export function planChatSteeringReadback(input: JsonObject): JsonObject {
   const receipt = requireJsonObject(input.receipt, "steering receipt");
+  const images = receipt.image_fingerprints === undefined ? [] : receipt.image_fingerprints;
+  if (!Array.isArray(images) || (images.length && input.session_adapter_kind !== "codex_app_server")) {
+    return {action: "unresolved"};
+  }
   const capture = receipt.native_steering;
   if (capture == null) return {action: "unresolved"};
   const native = requireJsonObject(capture, "native steering capture");
@@ -154,7 +178,7 @@ export function planChatSteeringReadback(input: JsonObject): JsonObject {
     .every(value => typeof value === "string" && value.length > 0);
   if (!validIds || receipt.mode !== "live_steering" ||
       !["pending", "failed"].includes(String(receipt.status)) ||
-      typeof receipt.message !== "string" || !receipt.message.trim() ||
+      typeof receipt.message !== "string" || (!receipt.message.trim() && !images.length) ||
       turn.turn_id !== native.local_turn_id || turn.upstream_turn_id !== native.turn_id ||
       (receipt.expected_turn_id != null && receipt.expected_turn_id !== native.local_turn_id) ||
       input.session_thread_id !== native.thread_id || input.adapter_thread_id !== native.thread_id) {
@@ -192,11 +216,9 @@ export function planChatSteeringReadback(input: JsonObject): JsonObject {
   if (items.some(entry => entry.turnId !== native.turn_id)) return {action: "unresolved"};
   const matches = items.map(entry => requireJsonObject(entry.item, "native Turn item"))
     .filter(item => item.type === "userMessage" && item.clientId === native.client_message_id);
-  if (matches.length !== 1 || !Array.isArray(matches[0].content) || matches[0].content.length !== 1) {
-    return {action: "unresolved"};
-  }
-  const text = requireJsonObject(matches[0].content[0], "native user text");
-  return {action: text.type === "text" && text.text === receipt.message.trim() ? "confirmed" : "unresolved"};
+  const content = matches.length === 1 ? matches[0].content : null;
+  return {action: Array.isArray(content) && sameSteeringInput(receipt.message, images, content)
+    ? "confirmed" : "unresolved"};
 }
 
 /** Pending input changes share the queue consumer's Session/Turn fence.

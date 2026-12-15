@@ -3,14 +3,12 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { buildTimeline, groupByTurn, type StoredEvent } from '../src/timeline.js';
-import { classifyPatrolEvent, interleaveTimelineOverlays } from '../src/loopx/timeline-stream.js';
+import { interleaveTimelineOverlays } from '../src/loopx/timeline-stream.js';
+import type { DisplayTurn } from '../src/loopx/goal-loop-turn.js';
 import {
   TimelineDispatchCard,
-  TimelinePatrolCard,
-  TimelinePatrolRoutineRow,
 } from '../src/components/TimelineLoopCards.js';
-import { buildEntityLinkIndex } from '../src/markdown-links.js';
-import type { AgentInfo, StewardSupervisionEventRecord, StewardTaskRecord } from '../src/api.js';
+import type { AgentInfo, StewardTaskRecord } from '../src/api.js';
 import type { ClassifiedLoopTask } from '../src/loopx/supervision.js';
 
 function makeTask(overrides: Partial<StewardTaskRecord> & { id: string; title: string; createdAt: string }): ClassifiedLoopTask {
@@ -41,7 +39,7 @@ function makeTask(overrides: Partial<StewardTaskRecord> & { id: string; title: s
     threadId: overrides.threadId !== undefined ? overrides.threadId : `th-${overrides.id}`,
     status,
     lastTurnId: null,
-    returnRoute: { channel: 'main_conversation', goalId: 'g1', parentThreadId: 'main-1' },
+    returnRoute: overrides.returnRoute ?? { channel: 'main_conversation', goalId: 'g1', parentThreadId: 'main-1' },
     resultSummary: overrides.resultSummary ?? null,
     queueSeq: null,
     errorMessage: overrides.errorMessage ?? null,
@@ -76,24 +74,10 @@ function makeTask(overrides: Partial<StewardTaskRecord> & { id: string; title: s
     tone,
     isWaiting: stateKey === 'waiting',
     isReviewing: false,
-    activeGrant: null,
-    supervisable: stateKey === 'running',
   };
 }
 
-function makePatrol(overrides: Partial<StewardSupervisionEventRecord> & { id: number; kind: string; detail: string; createdAt: string }): StewardSupervisionEventRecord {
-  return {
-    id: overrides.id,
-    kind: overrides.kind,
-    taskId: overrides.taskId ?? 'task_1',
-    threadId: overrides.threadId ?? 'th-task_1',
-    turnId: overrides.turnId ?? null,
-    detail: overrides.detail,
-    createdAt: overrides.createdAt,
-  };
-}
-
-test('interleaveTimelineOverlays anchors dispatches and patrol events at their chronological turn positions', () => {
+test('interleaveTimelineOverlays anchors dispatches at their chronological turn positions', () => {
   const events: StoredEvent[] = [
     { threadId: 'main-1', seq: 1, turnId: 't1', type: 'turn.started', ts: '2026-12-06T10:00:00Z', data: { text: 'Start work' } },
     { threadId: 'main-1', seq: 2, turnId: 't1', type: 'message.delta', ts: '2026-12-06T10:00:08Z', data: { text: 'Dispatched two workers.' } },
@@ -112,39 +96,34 @@ test('interleaveTimelineOverlays anchors dispatches and patrol events at their c
     makeTask({ id: 'task_b', title: 'Add web tests', createdAt: '2026-12-06T10:00:06Z' }),
     makeTask({ id: 'task_hist', title: 'Earlier pre-turn task', createdAt: '2026-12-06T09:50:00Z' }),
   ];
-  const patrols = [
-    makePatrol({ id: 1, kind: 'supervision_grant_created', detail: 'Granted supervision', createdAt: '2026-12-06T10:01:00Z' }),
-    makePatrol({ id: 2, kind: 'closeout_parsed', detail: 'Parsed closeout', createdAt: '2026-12-06T10:02:00Z' }),
-    makePatrol({ id: 3, kind: 'review_escalated', detail: 'Escalated Fix API timeout for owner check', createdAt: '2026-12-06T10:06:00Z' }),
-  ];
-
-  const plan = interleaveTimelineOverlays(groups, tasks, patrols);
+  const plan = interleaveTimelineOverlays(groups, tasks);
   // Historical task predates Turn 1
   assert.equal(plan.beforeFirst.length, 1);
   assert.equal(plan.beforeFirst[0]!.kind, 'dispatch');
-  // Turn 1 gets both dispatches + coalesced routine patrol group, NOT dragged to Turn 3!
-  const afterTurn1 = plan.afterGroup.get(0) ?? [];
-  assert.deepEqual(
-    afterTurn1.map((e) => e.kind),
-    ['dispatch', 'dispatch', 'patrol_routine_group'],
-  );
-  if (afterTurn1[2]?.kind === 'patrol_routine_group') {
-    assert.equal(afterTurn1[2].events.length, 2);
-  }
-  // Turn 2 gets the substantive patrol escalation
-  const afterTurn2 = plan.afterGroup.get(1) ?? [];
-  assert.deepEqual(afterTurn2.map((e) => e.kind), ['patrol_substantive']);
+  assert.equal(plan.beforeFirst[0]!.item.task.id, 'task_hist');
+  assert.deepEqual(plan.afterGroup.get(0)?.map((e) => e.key), ['dispatch:task_a', 'dispatch:task_b']);
+  assert.equal(plan.afterGroup.get(1), undefined);
   // Turn 3 stays quiet
   assert.equal(plan.afterGroup.get(2), undefined);
 });
 
-test('classifyPatrolEvent distinguishes routine background checks from substantive interventions', () => {
-  assert.equal(classifyPatrolEvent({ kind: 'supervision_grant_created' }), 'routine');
-  assert.equal(classifyPatrolEvent({ kind: 'closeout_parsed' }), 'routine');
-  assert.equal(classifyPatrolEvent({ kind: 'memory_recorded' }), 'routine');
-  assert.equal(classifyPatrolEvent({ kind: 'review_escalated' }), 'substantive');
-  assert.equal(classifyPatrolEvent({ kind: 'no_progress_detected' }), 'substantive');
-  assert.equal(classifyPatrolEvent({ kind: 'transient_retry_exhausted' }), 'substantive');
+test('conversation overlays exclude sibling plans and legacy approval turns without a scoped task', () => {
+  const taskA = makeTask({ id: 'plan-a', title: 'Plan A', createdAt: '2026-12-06T10:00:00Z',
+    returnRoute: { channel: 'main_conversation', goalId: 'g1', parentThreadId: 'parent-A' } });
+  const taskB = makeTask({ id: 'plan-b', title: 'Plan B', createdAt: '2026-12-06T10:00:01Z',
+    returnRoute: { channel: 'main_conversation', goalId: 'g1', parentThreadId: 'parent-B' } });
+  const turn = (id: string, patch: Partial<DisplayTurn>): DisplayTurn => ({ id, source: 'co_create', status: 'needs_user',
+    title: id, turnNumber: 1, startedAt: '2026-12-06T10:00:00Z', updatedAt: '2026-12-06T10:00:00Z',
+    elapsedMs: null, tokensUsed: null, ...patch });
+  const turns = [
+    turn('co_create:plan-a', { phase: 'awaiting_approval', gate: { gateId: 'task:plan-a', kind: 'task_plan', prompt: 'Approve A' } }),
+    turn('co_create:plan-b', { parentThreadId: 'parent-B', phase: 'awaiting_approval',
+      gate: { gateId: 'task:plan-b', kind: 'plan_approval', prompt: 'Approve B' } }),
+    turn('co_create:legacy', { phase: 'awaiting_approval', gate: { gateId: 'task:legacy', kind: 'task', prompt: 'Legacy approval' } }),
+  ];
+  const plan = interleaveTimelineOverlays([], [taskA, taskB], turns, 'parent-A');
+  assert.deepEqual(plan.beforeFirst.map(row => row.key), ['goal-turn:co_create:plan-a']);
+  assert.equal(plan.beforeFirst.some(row => row.key.includes('plan-b') || row.key.includes('legacy')), false);
 });
 
 test('TimelineDispatchCard renders inline failure reason, opens child thread, and opens detail drawer', async () => {
@@ -186,58 +165,4 @@ test('TimelineDispatchCard renders inline failure reason, opens child thread, an
   });
   assert.equal(inspectedTask, 'task_fail');
   renderer.unmount();
-});
-
-test('TimelinePatrolCard expands and renders entity blue links; TimelinePatrolRoutineRow folds background checks', async () => {
-  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-  const entityIndex = buildEntityLinkIndex([
-    { kind: 'task', id: 'task_patrol_1', title: 'Rebuild search index' },
-  ]);
-  const openedEntities: string[] = [];
-
-  let patrolRenderer!: ReactTestRenderer;
-  await act(async () => {
-    patrolRenderer = create(
-      createElement(TimelinePatrolCard, {
-        event: makePatrol({
-          id: 11,
-          kind: 'review_escalated',
-          detail: '已完成巡检，请复核 Rebuild search index 的验收证据。',
-          createdAt: '2026-12-06T10:05:00Z',
-        }),
-        entityIndex,
-        onOpenEntity: (target) => openedEntities.push(`${target.kind}:${target.id}`),
-      }),
-    );
-  });
-
-  const toggle = patrolRenderer.root.findByProps({ 'data-testid': 'wb-patrol-toggle' });
-  assert.equal(toggle.props['aria-expanded'], false);
-  await act(async () => { toggle.props.onClick(); });
-  assert.equal(patrolRenderer.root.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props['aria-expanded'], true);
-
-  const entityLink = patrolRenderer.root.findByProps({ 'data-entity-id': 'task_patrol_1' });
-  await act(async () => {
-    entityLink.props.onClick({ preventDefault() {}, currentTarget: { focus() {} } });
-  });
-  assert.deepEqual(openedEntities, ['task:task_patrol_1']);
-  patrolRenderer.unmount();
-
-  let routineRenderer!: ReactTestRenderer;
-  await act(async () => {
-    routineRenderer = create(
-      createElement(TimelinePatrolRoutineRow, {
-        events: [
-          makePatrol({ id: 21, kind: 'closeout_parsed', detail: 'Parsed closeout for Rebuild search index', createdAt: '2026-12-06T10:01:00Z' }),
-        ],
-        entityIndex,
-      }),
-    );
-  });
-  assert.equal(routineRenderer.root.findAllByProps({ 'data-testid': 'wb-patrol-routine-list' }).length, 0);
-  await act(async () => {
-    routineRenderer.root.findByProps({ 'data-testid': 'wb-patrol-routine-toggle' }).props.onClick();
-  });
-  assert.equal(routineRenderer.root.findAllByProps({ 'data-testid': 'wb-patrol-routine-list' }).length, 1);
-  routineRenderer.unmount();
 });

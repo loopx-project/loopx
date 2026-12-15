@@ -14,7 +14,24 @@ from loopx.command_invocation import (
 )
 
 
-def test_loopx_route_is_one_argument_and_does_not_leak_on_failure():
+def test_recovery_route_preserves_the_verb_and_quoted_arguments() -> None:
+    import shlex
+
+    from loopx.command_invocation import route_next_action_command
+
+    route = ["alternate cli", "--registry", "synthetic registry"]
+    for action in ["loopx todo list --todo-id a", "loopx task-lease inspect --todo-id 'a b'"]:
+        payload: dict[str, object] = {"next_action_command": action}
+        route_next_action_command(payload, route)
+        assert isinstance(payload["next_action_command"], str)
+        assert shlex.split(payload["next_action_command"]) == [*route, *shlex.split(action)[1:]]
+    for raw in ("loopx '", "unknown todo list", "", None):
+        other: dict[str, object] = {"next_action_command": raw}
+        route_next_action_command(other, route)
+        assert other == {"next_action_command": raw}
+
+
+def test_loopx_route_is_one_argument_and_does_not_leak_on_failure() -> None:
     from loopx.command_invocation import loopx_cli_argv, loopx_cli_route
 
     assert loopx_cli_argv() == ["loopx"]
@@ -27,7 +44,7 @@ def test_loopx_route_is_one_argument_and_does_not_leak_on_failure():
     assert loopx_cli_argv() == ["loopx"]
 
 
-def test_current_cli_uses_exact_active_release_launcher(monkeypatch):
+def test_current_cli_uses_exact_active_release_launcher(monkeypatch: pytest.MonkeyPatch) -> None:
     import loopx.command_invocation as invocation
 
     release_root = Path(invocation.__file__).resolve().parents[1]
@@ -39,7 +56,7 @@ def test_current_cli_uses_exact_active_release_launcher(monkeypatch):
     ]
 
 
-def test_current_cli_ignores_foreign_release_root(tmp_path, monkeypatch):
+def test_current_cli_ignores_foreign_release_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     launcher = tmp_path / "scripts" / ("loopx.ps1" if os.name == "nt" else "loopx")
     launcher.parent.mkdir()
     launcher.write_text("foreign release")
@@ -51,7 +68,7 @@ def test_current_cli_ignores_foreign_release_root(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("value", ["", " ", "-invalid", "name\nnext", "name\x00next"])
-def test_invalid_cli_route_is_rejected_before_dispatch(value):
+def test_invalid_cli_route_is_rejected_before_dispatch(value: str) -> None:
     from loopx.cli_runtime import build_cli_parser
 
     parser, sub = build_cli_parser()
@@ -62,14 +79,16 @@ def test_invalid_cli_route_is_rejected_before_dispatch(value):
 
 
 @pytest.mark.parametrize("module_name", ["loopx.cli", "loopx.cli_runtime"])
-def test_full_and_selected_dispatch_reset_their_program_route(tmp_path, monkeypatch, module_name):
+def test_full_and_selected_dispatch_reset_their_program_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, module_name: str,
+) -> None:
     import importlib
     from loopx import cli, cli_runtime
     from loopx.command_invocation import loopx_cli_argv
 
-    observed = []
+    observed: list[list[str]] = []
 
-    def dispatch(_args, **_kwargs):
+    def dispatch(_args: object, **_kwargs: object) -> int:
         observed.append(loopx_cli_argv())
         return 0
 

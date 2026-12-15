@@ -43,6 +43,8 @@ def retirement_wheel():
     ids=lambda arm: "installed-wheel" if arm == "wheel" else "source",
 )
 def isolated_todo_distribution(tmp_path, monkeypatch, request):
+    # Importing modules delete different files from the distribution. Keep both
+    # the package and its runtime private to this test, including wheel cases.
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     package_root = tmp_path / "package"
     package = package_root / "loopx"

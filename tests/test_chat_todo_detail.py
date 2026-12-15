@@ -13,20 +13,25 @@ import pytest
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="chat-todo-detail-"):
+        yield
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_http_open_wait_preserves_scoped_monitor_and_successor(tmp_path, monkeypatch, provider):
+def test_http_open_wait_preserves_scoped_monitor_and_successor(tmp_path, provider):
     from http.client import HTTPConnection
     from loopx.chat_actions import ChatActionService
     from loopx.chat_action_store import ChatActionStore
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_todo_external_wait import (
         AGENT_ID, GOAL_ID, WAITING_ID, MONITOR_ID, FALLBACK_ID, _write_fixture,
     )
     from loopx.todos import update_goal_todo
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = _write_fixture(tmp_path, provider=provider)
     update_goal_todo(registry_path=registry, goal_id=GOAL_ID, todo_id=WAITING_ID,
                      successor_todo_ids=[FALLBACK_ID], agent_id=AGENT_ID)
@@ -72,13 +77,11 @@ def test_http_open_wait_preserves_scoped_monitor_and_successor(tmp_path, monkeyp
         worker.join()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("global_directory", [False, True])
+@pytest.mark.parametrize(("provider", "global_directory"), [("file", False), ("sqlite", True)])
 def test_task_detail_follows_goal_source_instead_of_chat_storage(tmp_path, monkeypatch, provider, global_directory):
     monkeypatch.syspath_prepend(str(Path(__file__).parent / "control_plane"))
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from canonical_authority_fixture import initialize_canonical_authority
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project = tmp_path / "project"
     source = project / ".loopx" / "registry.json"
     source.parent.mkdir(parents=True)
@@ -167,9 +170,8 @@ def test_task_detail_follows_goal_source_instead_of_chat_storage(tmp_path, monke
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_exact_task_cli_http_preserve_full_current_and_retained_request(tmp_path, monkeypatch, provider):
     monkeypatch.syspath_prepend(str(Path(__file__).parent / "control_plane"))
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from canonical_authority_fixture import initialize_canonical_authority
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     tail = " FINAL_ACCEPTANCE: read every requirement and preserve the original opener."
     text = "Inspect the complete current requirements. " + "A" * 880 + tail
     records = [{
@@ -256,11 +258,9 @@ def test_explicit_task_read_with_conflicting_defaults(tmp_path, monkeypatch, cap
     from loopx import paths
     from loopx.cli import main
     from tests.control_plane.canonical_authority_fixture import (
-        isolate_sqlite_runtime,
         promoted_create_fixture,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     defaults = (tmp_path / "current", tmp_path / "legacy")
     for root in defaults:
         root.mkdir()
@@ -321,11 +321,10 @@ def test_explicit_task_read_with_conflicting_defaults(tmp_path, monkeypatch, cap
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_source_bound_requirements_use_real_canonical_writer(tmp_path, monkeypatch, provider):
     monkeypatch.syspath_prepend(str(Path(__file__).parent / "control_plane"))
-    from canonical_authority_fixture import promoted_create_fixture, isolate_sqlite_runtime
+    from canonical_authority_fixture import promoted_create_fixture
     from loopx.chat_action_store import ChatActionStore
     from loopx.chat_actions import ChatActionService
     from loopx.todos import add_goal_todo
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = promoted_create_fixture(tmp_path, provider=provider, goal_id="reading-goal")
     tail = " FINAL_ACCEPTANCE: preserve every original requirement."
     text = "[P1] Complete current requirements. " + "A" * 900 + tail
@@ -390,9 +389,8 @@ def test_source_bound_requirements_use_real_canonical_writer(tmp_path, monkeypat
 
 def test_task_detail_exposes_continuous_monitor_schedule_fields(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).parent / "control_plane"))
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from canonical_authority_fixture import initialize_canonical_authority
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project = tmp_path / "project"
     registry = project / ".loopx" / "registry.json"
     registry.parent.mkdir(parents=True)

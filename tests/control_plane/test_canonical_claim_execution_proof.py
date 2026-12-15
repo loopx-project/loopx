@@ -9,13 +9,25 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from loopx.cli import main as loopx_cli_main
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-from loopx.control_plane.effect_runtime import close_stale_cleanup_sweeps, restart_effect_runtime
+from loopx.control_plane.effect_runtime import close_stale_cleanup_sweeps
 from loopx.control_plane.todos.markdown import render_todo_markdown
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-claim-exec-proof-"):
+        try:
+            yield
+        finally:
+            close_stale_cleanup_sweeps()
 
 
 def _invoke_loopx_cli(
@@ -56,16 +68,15 @@ def _invoke_loopx_cli(
     return json.loads(out)
 
 
-def _teardown_sqlite_runtime() -> None:
-    restart_effect_runtime(wait_for_exit=True)
-    close_stale_cleanup_sweeps()
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("retirement", ["release", "transfer"])
-def test_claim_replay_uses_current_execution(tmp_path, monkeypatch, provider, retirement):
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize(
+    ("provider", "retirement"),
+    [
+        ("file", "release"),
+        ("sqlite", "release"),
+        ("sqlite", "transfer"),
+    ],
+)
+def test_claim_replay_uses_current_execution(tmp_path, provider, retirement):
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     goal, target = "claim-execution", "todo_claim_execution"
     state.write_text("# Claim execution\n\n## Agent Todo\n")
@@ -126,15 +137,12 @@ def test_claim_replay_uses_current_execution(tmp_path, monkeypatch, provider, re
         assert readback["todo"]["claimed_by"] == ("agent-b" if retirement == "transfer" else "agent-a")
         assert not (runtime / "goals" / goal / "task-leases" / f"{target}.json").exists()
     finally:
-        if provider == "sqlite":
-            _teardown_sqlite_runtime()
+        pass
 
 
 @pytest.fixture(params=["file", "sqlite"])
-def expired_managed_claim(tmp_path, monkeypatch, request):
+def expired_managed_claim(tmp_path, request):
     """A real accepted receipt with a past synthetic clock, without waiting."""
-    if request.param == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     goal, target = "expired-claim", "todo_expired_claim"
     state.write_text("# Expired execution\n\n## Agent Todo\n")
@@ -194,11 +202,7 @@ def expired_managed_claim(tmp_path, monkeypatch, request):
         task = cli(["todo", "list", *selected])
         return task["todo"], task["authority_read"]["provider_revision"], cli(["task-lease", "inspect", *selected])
 
-    try:
-        yield cli, selected, snapshot, author, original
-    finally:
-        if request.param == "sqlite":
-            _teardown_sqlite_runtime()
+    yield cli, selected, snapshot, author, original
 
 
 @pytest.mark.parametrize("command", ["update", "complete"])

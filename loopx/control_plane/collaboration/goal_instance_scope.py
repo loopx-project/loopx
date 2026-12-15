@@ -1,20 +1,25 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from ...agent_registry import registered_agent_ids_for_goal
 from ...file_lock import exclusive_cross_runtime_file_lock
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..goals.activation import goal_is_stopped
 from ..goals.source_session_registry_state import exact_goal_ref, guard_path
 from ..projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
     load_project_registry,
 )
+from .peer_mailbox import retry_busy
 
 # On a busy team the general 50 ms polling interval can outlast several
 # mailbox commits. Keep the lifetime fence and its deadline while retrying sooner.
@@ -164,6 +169,35 @@ def collaboration_goal_scope(
             ),
             current_goal_ref=current,
         )
+
+
+_Result = TypeVar("_Result")
+
+
+@effect_runtime_request_scope()
+def retry_mailbox_operation(
+    operation: Callable[[CollaborationGoalScope], _Result],
+    registry_path: Path,
+    *,
+    goal_id: str,
+    agents: tuple[str, ...],
+    caller_goal_ref: dict[str, str] | None,
+) -> _Result:
+    """Reuse the runtime revision across this operation while retrying outside its lifetime guard."""
+    original_scope: tuple[str | None, dict[str, str] | None] | None = None
+
+    def attempt() -> _Result:
+        nonlocal original_scope
+        with collaboration_goal_scope(
+            registry_path, goal_id=goal_id, agents=agents, caller_goal_ref=caller_goal_ref,
+        ) as scope:
+            identity = (scope.profile_id, scope.current_goal_ref)
+            if original_scope is not None and identity != original_scope:
+                raise ValueError("collaboration Goal changed before the mailbox operation could commit")
+            original_scope = identity
+            return operation(scope)
+
+    return retry_busy(attempt)
 
 
 def capture_collaboration_goal_ref(

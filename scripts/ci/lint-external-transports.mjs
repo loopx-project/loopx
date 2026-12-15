@@ -10,7 +10,7 @@ const owners = new Map([
   ["loopx/control_plane/oar/loopback_http.ts", "fetch"],
   ["loopx/control_plane/runtime/usage_statistics.ts", "fetch"],
   ["loopx/control_plane/runtime/workbench.ts", "http"],
-  ["loopx/zcode_goal_mode/cli.ts", "http"],
+  ["loopx/hosts/zcode_goal_mode/cli.ts", "http"],
 ]);
 const httpModules = new Set(["http", "https", "http2", "axios", "undici", "node-fetch", "got"]);
 const globalObjects = new Set(["globalThis", "global", "window", "self"]);

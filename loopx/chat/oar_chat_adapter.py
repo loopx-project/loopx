@@ -20,16 +20,16 @@ import uuid
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
 from ..chat_agent import CodexChatAgentError, CodexChatTimeoutError, _host_tool_gate
 from ..hosts.oar_client import (
+    DEFAULT_RPC_TIMEOUT_SECONDS,
     OAR_TERMINAL_SESSION_REJECTIONS,
     OarHostError,
     OarSessionClient,
     _bound_live_status,
     default_oar_client,
     is_oar_root_event,
-    oar_session_is_live,
 )
 
-from .oar_turn import OarChatTurn, OarChatTurns
+from .oar_turn import OarChatTurn, OarChatTurns, oar_session_is_live
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
@@ -244,7 +244,12 @@ class OarChatAdapter:
             raise ValueError(
                 "OAR native Task transport requires an explicitly authorized unrestricted_explicit session"
             )
-        if not (self.runtime_id == "antigravity" or (self.runtime_id == "scripted" and self.oar_client is not None)):
+        from .endpoint_catalog import OAR_MANAGED_UNRESTRICTED_RUNTIME_IDS
+
+        if not (
+            self.runtime_id in OAR_MANAGED_UNRESTRICTED_RUNTIME_IDS
+            or (self.runtime_id == "scripted" and self.oar_client is not None)
+        ):
             raise ValueError(
                 f"OAR runtime '{self.runtime_id}' is not authorized for managed native Task execution"
             )
@@ -329,11 +334,10 @@ class OarChatAdapter:
         selected = str(expected_turn_id or "").strip()
         if not text or not selected:
             raise ValueError("steering requires a message and expected active turn id")
-        current = self._turns.current_id()
-        if not current or current != selected:
+        if not self._turns.wait_for_prompt(selected, DEFAULT_RPC_TIMEOUT_SECONDS):
             raise _oar_chat_error(
                 self.display_name,
-                f"{self.display_name} steering target turn is no longer active.",
+                f"{self.display_name} steering target is not an active prompt.",
                 error_code="steer_turn_mismatch",
                 action="Send a new message or retry against the active turn.",
             )
@@ -412,7 +416,9 @@ class OarChatAdapter:
         def on_stream_event(event: dict[str, object]) -> None:
             nonlocal visible_delta_count
             kind = str(event.get("kind") or "")
-            if kind == "tool_call_started":
+            if kind == "turn_started" and is_oar_root_event(event, self.session_id):
+                turn.prompt_started()
+            elif kind == "tool_call_started":
                 emit("agent.phase", {"label": f"{self.display_name} 正在调用工具"})
             elif kind == "reasoning":
                 emit("agent.phase", {"label": f"{self.display_name} 正在思考"})
@@ -445,7 +451,12 @@ class OarChatAdapter:
             prompt_result = turn.prompt(
                 client,
                 session_key,
-                lambda: {"sessionKey": session_key, "input": prompt},
+                lambda: {
+                    "sessionKey": session_key, "input": prompt,
+                    **({"expectedModel": self.requested_model} if raw_prompt and self.requested_model else {}),
+                    **({"expectedEffort": self.requested_reasoning_effort}
+                       if raw_prompt and self.requested_reasoning_effort else {}),
+                },
                 on_event=on_stream_event,
                 timeout=self.hard_timeout_sec,
                 idle_timeout=self.idle_timeout_sec,
@@ -600,14 +611,21 @@ class OarChatAdapter:
                     self._unhealthy = False
 
     def close_session(self) -> None:
+        self.close_session_confirmed()
+
+    def close_session_confirmed(self) -> bool:
+        """Only a matching Hub disposal receipt can release an unpublished checkout."""
         with self.lock:
             session_key = self._oar_session_key
             self._oar_session_key = None
-        if session_key is not None:
-            try:
-                (self.oar_client or default_oar_client()).close_session(session_key, existing_host_only=True)
-            except Exception:
-                pass
+        if not session_key:
+            return False
+        try:
+            receipt = (self.oar_client or default_oar_client()).close_session(session_key, existing_host_only=True)
+        except Exception:
+            return False
+        return (isinstance(receipt, Mapping) and receipt.get("schema_version") == "loopx_oar_session_closed_v0"
+                and receipt.get("session_key") == session_key and receipt.get("closed") is True)
 
     def healthcheck(self) -> bool:
         with self.lock:
@@ -615,6 +633,11 @@ class OarChatAdapter:
             if self._unhealthy or session_key is None:
                 return False
             client = self.oar_client or default_oar_client()
-        live = oar_session_is_live(client, session_key)
+        managed = self.permission_mode == "unrestricted_explicit"
+        live = oar_session_is_live(
+            client, session_key,
+            expected_model=self.requested_model if managed else None,
+            expected_effort=self.requested_reasoning_effort if managed else None,
+        )
         with self.lock:
             return live and not self._unhealthy and self._oar_session_key == session_key

@@ -83,7 +83,9 @@ def active_state_todo_fields(
     admission_goal: dict[str, Any] | None = goal
     if registry_path is not None and goal_id:
         try:
-            source_registry, source_goal = load_recommendation_source_goal(registry_path, goal_id)
+            source_registry, source_goal = load_recommendation_source_goal(
+                registry_path, goal_id, runtime_root=runtime_root,
+            )
         except (OSError, ValueError):
             # Status remains a read model when its source is unavailable. It
             # must not mint a write basis from a stale shared roster.

@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { HttpError } from './errors.js';
 import { replaceMessageTail, toolText, type StoredEvent } from './events.js';
 import type { Store } from './store.js';
+import type { MainWakeSignal } from './steward-main-wake.js';
 import type { StewardDispatchService, StewardTaskRecord } from './steward-dispatch.js';
 import type { GeneralSettings, ThreadManager, ThreadView } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
@@ -61,7 +62,7 @@ export interface WorkerCloseout {
 }
 
 export interface TurnErrorClassification {
-  kind: 'transient' | 'usage_limit' | 'permanent';
+  kind: 'transient' | 'usage_limit' | 'auth_expired' | 'permanent';
   throttled: boolean;
   reason: string;
 }
@@ -93,6 +94,17 @@ export interface StewardReviewFinding {
   detail: string;
 }
 
+interface TaskReviewOptions {
+  verdict?: 'accepted' | 'rework';
+  summary?: string;
+  findings?: StewardReviewFinding[];
+  forceEscalate?: boolean;
+  recordMemory?: boolean;
+  automatic?: boolean;
+  ownerBatch?: boolean;
+  ownerRework?: boolean;
+}
+
 export interface StewardTaskReviewRecord {
   id: string;
   taskId: string;
@@ -111,7 +123,7 @@ export interface StewardTaskReviewRecord {
 
 export interface StewardSupervisionAlert {
   id: string;
-  alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+  alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit' | 'auth_expired';
   threadId: string;
   threadTitle: string;
   turnId: string | null;
@@ -119,6 +131,25 @@ export interface StewardSupervisionAlert {
   detail: string | null;
   retryCount: number;
   detectedAt: string;
+  agentId?: string | null;
+  agentLabel?: string | null;
+  reloginMode?: 'wizard' | 'terminal' | null;
+}
+
+export interface StewardLoopStandingSupervision {
+  armedAt: string;
+  source: 'top_bar' | 'chat_input';
+}
+
+export interface StewardLoopSupervisionPolicy {
+  scopeKey: string;
+  enabled: boolean;
+  pausedReason: string | null;
+  standingIntent: StewardLoopStandingSupervision | null;
+  updatedAt: string | null;
+  grantedTaskIds?: string[];
+  revokedTaskIds?: string[];
+  skippedTasks?: Array<{ taskId: string; reason: string }>;
 }
 
 export interface StewardFreeTextQuestionCard {
@@ -137,6 +168,7 @@ export interface StewardReviewEscalationCard {
   id: string;
   taskId: string;
   threadId: string | null;
+  turnId: string | null;
   title: string;
   reworkCount: number;
   maxReworkRounds: number;
@@ -173,7 +205,6 @@ export interface StewardSupervisionTickResult {
   reviewsRun: number;
   reworksSent: number;
   escalations: number;
-  patrolSummariesSent?: number;
 }
 
 export const STEWARD_SUPERVISION_ACTIONS = [
@@ -257,11 +288,9 @@ export interface StewardSupervisionOptions {
   dispatch: StewardDispatchService;
   dataDir: string;
   intervalMs?: number;
-  /** Minimum interval between periodic main-conversation patrol summaries per loop (defaults to 5 minutes). */
-  periodicSummaryIntervalMs?: number;
   /**
    * Optional static override for automatic supervision:
-   * - `undefined` (production default): reads `generalSettings().supervisionEnabled` (defaults to `true`).
+   * - `undefined` (production default): reads `generalSettings().supervisionEnabled` (defaults to `false`).
    * - `false`: hard-disabled; neither periodic ticks nor explicit HTTP ticks may execute automatic effects.
    * - `true`: enabled by default unless `generalSettings().supervisionEnabled` is explicitly set to `false`.
    */
@@ -450,8 +479,11 @@ export function stripCloseoutFromText(text: string): string {
     .trim();
 }
 
+const AUTH_EXPIRED_RE =
+  /oauth.{0,32}(?:expired|revoked|invalid|required|re-?login|re-?auth)|(?:expired|revoked|invalid).{0,24}(?:oauth|refresh[_ -]?token|session|credentials?)|token.{0,24}(?:expired|revoked)|invalid_grant|auth[_ -]?expired|login[_ -]?required|not logged in|please run \/login|failed to authenticate|re-?(?:login|authenticate|authorize)|7[- ]?day.{0,24}(?:oauth|auth|token|login)/i;
+
 const PERMANENT_ERROR_RE =
-  /failed to authenticate|oauth token|invalid api key|not logged in|please run \/login|\bunauthorized\b|invalid_request_error|context_window_exceeded|prompt is too long|context length|model_not_found|selected model unavailable|request was aborted|compaction_sealed|\b(?:400|401|403|413)\b/i;
+  /invalid api key|\bunauthorized\b|invalid_request_error|context_window_exceeded|prompt is too long|context length|model_not_found|selected model unavailable|request was aborted|compaction_sealed|\b(?:400|401|403|413)\b/i;
 
 const USAGE_LIMIT_RE = /usage_limit|usage limit|plan_exhausted|quota exceeded|weekly limit|daily limit/i;
 
@@ -460,11 +492,15 @@ const TRANSIENT_ERROR_RE =
 
 /**
  * Rule-first turn error classification mirroring Persona Core:
- * permanent/auth errors always win over transient words; usage_limit never enters short backoff retry.
+ * OAuth/login expiry and permanent errors always win over transient words;
+ * auth_expired and usage_limit never enter short backoff retry.
  */
 export function classifyTurnError(errorText: string): TurnErrorClassification {
   const clean = (errorText ?? '').trim();
   if (!clean) return { kind: 'permanent', throttled: false, reason: 'empty_error' };
+  if (AUTH_EXPIRED_RE.test(clean)) {
+    return { kind: 'auth_expired', throttled: false, reason: clip(clean, 160) };
+  }
   if (PERMANENT_ERROR_RE.test(clean)) {
     return { kind: 'permanent', throttled: false, reason: clip(clean, 160) };
   }
@@ -982,22 +1018,30 @@ export class StewardSupervisionService {
   readonly memory: StewardProjectMemoryStore;
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly intervalMs: number;
-  private readonly periodicSummaryIntervalMs: number;
   private readonly explicitEnabled: boolean | undefined;
   private readonly startTimer: boolean;
   private readonly autoReviewOnIdle: boolean;
   private readonly noProgressThreshold: number;
   private readonly now: () => number;
   private ticking = false;
+  private reconcileGrants = false;
+  private lastEnabled: boolean | null = null;
+  // Dispatch restores explicitly deferred child transitions. Retry deadlines remain in SQLite.
+  private readonly pendingRecovery = new Map<string, string>();
+  // Coalesce only concurrent evidence requests. An explicit owner verdict must remain independent.
+  private readonly runningReviews = new Map<string, {
+    result: Promise<StewardTaskReviewRecord>;
+    forceEscalate: boolean;
+    recordMemory: boolean;
+    grant: string | null;
+  }>();
+  // An explicit rework can race a review that has finished collecting evidence.
+  private readonly sendingRework = new Set<string>();
   private disposed = false;
 
   constructor(private readonly opts: StewardSupervisionOptions) {
     this.memory = new StewardProjectMemoryStore(opts.dataDir);
     this.intervalMs = Math.max(1_000, Math.trunc(opts.intervalMs ?? DEFAULT_SUPERVISION_INTERVAL_MS));
-    this.periodicSummaryIntervalMs = Math.max(
-      1_000,
-      Math.trunc(opts.periodicSummaryIntervalMs ?? 5 * 60_000),
-    );
     this.explicitEnabled = opts.enabled;
     this.startTimer = opts.startTimer !== false;
     this.autoReviewOnIdle = opts.autoReviewOnIdle !== false;
@@ -1008,7 +1052,7 @@ export class StewardSupervisionService {
   }
 
   /**
-   * Effective supervision switch, wired to Workbench's `general.settings` owner (default ON).
+   * Effective supervision switch, wired to Workbench's `general.settings` owner (opt-in).
    * Explicit constructor `enabled: false` hard-disables supervision for isolated tests.
    * Re-evaluated live before every automatic effect and on status readback.
    */
@@ -1019,12 +1063,22 @@ export class StewardSupervisionService {
     if (stored && typeof stored.supervisionEnabled === 'boolean') {
       return stored.supervisionEnabled;
     }
-    return true;
+    return this.explicitEnabled === true;
   }
 
   /** Synchronize the periodic timer with the current live `isEnabled()` setting. */
   syncTimer(): void {
-    const shouldRun = !this.disposed && this.startTimer && this.isEnabled();
+    const enabled = this.isEnabled();
+    if (this.lastEnabled === enabled) return;
+    this.lastEnabled = enabled;
+    this.reconcileGrants = enabled;
+    if (!enabled && !this.disposed) {
+      this.opts.store.db.prepare(
+        'UPDATE steward_supervision_state SET next_retry_at = NULL WHERE next_retry_at IS NOT NULL',
+      ).run();
+      for (const [taskId, turnId] of this.pendingRecovery) this.releaseRecovery(taskId, turnId);
+    }
+    const shouldRun = !this.disposed && this.startTimer && enabled;
     if (shouldRun && !this.timer) {
       this.timer = setInterval(() => {
         void this.tick().catch(() => undefined);
@@ -1121,13 +1175,9 @@ export class StewardSupervisionService {
         scope_key TEXT PRIMARY KEY,
         auto_grant INTEGER NOT NULL DEFAULT 1,
         paused_reason TEXT,
+        standing_armed_at TEXT,
+        standing_source TEXT,
         updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS steward_loop_patrol_digest (
-        parent_thread_id TEXT PRIMARY KEY,
-        last_fingerprint TEXT NOT NULL,
-        last_reported_at TEXT NOT NULL
       );
     `);
     const columns = new Set(
@@ -1135,6 +1185,14 @@ export class StewardSupervisionService {
     );
     for (const column of ['dismissed_at', 'dismiss_reason']) {
       if (!columns.has(column)) this.opts.store.db.exec(`ALTER TABLE steward_task_supervision ADD COLUMN ${column} TEXT`);
+    }
+    const policyColumns = new Set(
+      (this.opts.store.db.prepare('PRAGMA table_info(steward_loop_supervision_policy)').all() as Array<{ name: string }>).map(c => c.name),
+    );
+    for (const column of ['standing_armed_at', 'standing_source']) {
+      if (!policyColumns.has(column)) {
+        this.opts.store.db.exec(`ALTER TABLE steward_loop_supervision_policy ADD COLUMN ${column} TEXT`);
+      }
     }
   }
 
@@ -1365,7 +1423,21 @@ export class StewardSupervisionService {
     ) {
       throw new HttpError(409, `task_not_supervisable:${task.status}`);
     }
-    const actions = normalizeSupervisionActions(opts.actions);
+    this.opts.dispatch.assertMainRouteBinding(task.returnRoute);
+    const actions = normalizeSupervisionActions(opts.actions ?? (task.readonly ? ['retry', 'continue'] : undefined));
+    if (task.readonly && actions.some(action => action !== 'retry' && action !== 'continue')) {
+      throw new HttpError(409, 'readonly_task');
+    }
+    if (this.isTaskReviewInactive(taskId)) throw new HttpError(409, 'task_review_inactive');
+    if (task.threadId && this.opts.store.getThread(task.threadId)) {
+      if (this.opts.dispatch.latestTaskForThread(task.threadId)?.id !== task.id) {
+        throw new HttpError(409, 'task_supervision_fenced');
+      }
+      const thread = this.opts.manager.threadView(task.threadId);
+      if (this.isGoalManagedThread(thread) || thread.archivedAt || thread.doneAt) {
+        throw new HttpError(409, 'task_supervision_fenced');
+      }
+    }
     const scopeCwd = canonicalDir(opts.scopeCwd?.trim() || task.resolvedCwd);
     if (!isWithinWorkdirs(scopeCwd, this.opts.manager.allowedWorkdirs)) {
       throw new HttpError(400, `supervision_scope_outside_workdirs:${scopeCwd}`);
@@ -1399,39 +1471,82 @@ export class StewardSupervisionService {
     return this.getTaskGrant(task.id)!;
   }
 
-  private loopPolicyKey(scope: { goalId?: string | null; parentThreadId?: string | null }): string | null {
-    const goalId = scope.goalId?.trim();
-    if (goalId) return `goal:${goalId}`;
-    const parentThreadId = scope.parentThreadId?.trim();
-    if (parentThreadId) {
-      try {
-        const resolved = this.opts.dispatch.resolveMainScope({ parentThreadId });
-        if (resolved.goalId) return `goal:${resolved.goalId}`;
-      } catch {
-        // Fallback to thread-scoped key if thread/binding lookup is unavailable.
-      }
-      return `thread:${parentThreadId}`;
-    }
-    return null;
+  private loopPolicyKey(scope: ReturnType<StewardDispatchService['resolveMainScope']>): string | null {
+    const { goalId, parentThreadId, goalInstanceId } = scope;
+    if (!parentThreadId) return goalId ? 'goal:' + goalId : null;
+    // Keep the original key only for parents without an instance. Never infer the
+    // lifetime of an older standing authorization from the current Goal name.
+    return 'loop:' + JSON.stringify(goalInstanceId ? [goalId, parentThreadId, goalInstanceId] : [goalId, parentThreadId]);
   }
 
-  /** True when the owner explicitly paused/revoked automatic supervision for this loop. */
-  isLoopAutoSupervisionPaused(scope: { goalId?: string | null; parentThreadId?: string | null }): boolean {
+  /** Only the live server binding can identify a parent's standing authorization. */
+  getLoopSupervisionPolicy(scope: { goalId?: string | null; parentThreadId?: string | null }): StewardLoopSupervisionPolicy | null {
+    return this.readLoopPolicy(this.opts.dispatch.resolveMainScope(scope));
+  }
+
+  private readLoopPolicy(scope: ReturnType<StewardDispatchService['resolveMainScope']>): StewardLoopSupervisionPolicy | null {
     const key = this.loopPolicyKey(scope);
-    if (!key) return false;
+    if (!key) return null;
+    // A legacy parent or Goal-wide pause still fences existing work. A
+    // name-only grant cannot authorize children of a versioned parent.
+    const legacy = scope.goalInstanceId ? this.loopPolicyKey({ ...scope, goalInstanceId: null }) : key;
     const row = this.opts.store.db
-      .prepare(`SELECT auto_grant FROM steward_loop_supervision_policy WHERE scope_key = ?`)
-      .get(key) as { auto_grant: number } | undefined;
-    return row?.auto_grant === 0;
+      .prepare(
+        `SELECT scope_key, auto_grant, paused_reason, standing_armed_at, standing_source, updated_at
+         FROM steward_loop_supervision_policy
+         WHERE scope_key = ? OR (scope_key IN (?, ?) AND (auto_grant = 0 OR ? = 1))
+         ORDER BY scope_key = ? DESC, scope_key = ? DESC LIMIT 1`,
+      )
+      .get(key, legacy, scope.goalId ? 'goal:' + scope.goalId : key, scope.goalInstanceId ? 0 : 1, key, legacy) as
+      | {
+          scope_key: string;
+          auto_grant: number;
+          paused_reason: string | null;
+          standing_armed_at: string | null;
+          standing_source: string | null;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row) {
+      return {
+        scopeKey: key,
+        enabled: false,
+        pausedReason: null,
+        standingIntent: null,
+        updatedAt: null,
+      };
+    }
+    const inherited = scope.goalInstanceId && row.scope_key !== key;
+    const standingIntent: StewardLoopStandingSupervision | null = !inherited && row.standing_armed_at
+      ? {
+          armedAt: row.standing_armed_at,
+          source: row.standing_source === 'chat_input' ? 'chat_input' : 'top_bar',
+        }
+      : null;
+    return {
+      scopeKey: row.scope_key,
+      enabled: row.auto_grant !== 0,
+      pausedReason: row.auto_grant === 0 ? (row.paused_reason ?? 'paused_by_owner') : null,
+      standingIntent,
+      updatedAt: row.updated_at,
+    };
   }
 
-  /** Persist per-loop opt-out (`enabled: false`) or resume (`enabled: true`) for automatic dispatch grants. */
+  /** True when the owner or an auth/quota fence paused automatic supervision for this loop. */
+  isLoopAutoSupervisionPaused(scope: { goalId?: string | null; parentThreadId?: string | null }): boolean {
+    const policy = this.getLoopSupervisionPolicy(scope);
+    return Boolean(policy?.pausedReason);
+  }
+
+  /** Persist per-loop opt-out (`enabled: false`) or armed standing supervision (`enabled: true`). */
   setLoopAutoSupervision(opts: {
     goalId?: string | null;
     parentThreadId?: string | null;
     enabled: boolean;
     reason?: string;
-  }): { scopeKey: string; enabled: boolean; pausedReason: string | null; updatedAt: string } {
+    source?: 'top_bar' | 'chat_input';
+    preserveStandingIntent?: boolean;
+  }): StewardLoopSupervisionPolicy {
     const resolved = this.opts.dispatch.resolveMainScope({
       goalId: opts.goalId,
       parentThreadId: opts.parentThreadId,
@@ -1440,16 +1555,29 @@ export class StewardSupervisionService {
     if (!scopeKey) throw new HttpError(400, 'loop_scope_required');
     const nowIso = new Date(this.now()).toISOString();
     const pausedReason = opts.enabled ? null : (opts.reason?.trim() || 'paused_by_owner');
+    if (opts.enabled && !this.isEnabled()) throw new HttpError(409, 'supervision_disabled');
+    const existing = this.readLoopPolicy(resolved);
+    let standingArmedAt: string | null = null;
+    let standingSource: 'top_bar' | 'chat_input' | null = null;
+    if (opts.enabled) {
+      standingArmedAt = existing?.enabled ? (existing.standingIntent?.armedAt ?? nowIso) : nowIso;
+      standingSource = opts.source === 'chat_input' ? 'chat_input' : 'top_bar';
+    } else if (opts.preserveStandingIntent && existing?.standingIntent) {
+      standingArmedAt = existing.standingIntent.armedAt;
+      standingSource = existing.standingIntent.source;
+    }
     this.opts.store.db
       .prepare(
-        `INSERT INTO steward_loop_supervision_policy (scope_key, auto_grant, paused_reason, updated_at)
-         VALUES (?, ?, ?, ?)
+        `INSERT INTO steward_loop_supervision_policy (scope_key, auto_grant, paused_reason, standing_armed_at, standing_source, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(scope_key) DO UPDATE SET
            auto_grant = excluded.auto_grant,
            paused_reason = excluded.paused_reason,
+           standing_armed_at = excluded.standing_armed_at,
+           standing_source = excluded.standing_source,
            updated_at = excluded.updated_at`,
       )
-      .run(scopeKey, opts.enabled ? 1 : 0, pausedReason, nowIso);
+      .run(scopeKey, opts.enabled ? 1 : 0, pausedReason, standingArmedAt, standingSource, nowIso);
     this.logEvent(
       opts.enabled ? 'loop_supervision_resumed' : 'loop_supervision_paused',
       opts.enabled
@@ -1457,34 +1585,108 @@ export class StewardSupervisionService {
         : `Paused automatic loop supervision (${scopeKey}, ${pausedReason})`,
       { threadId: resolved.parentThreadId },
     );
-    return { scopeKey, enabled: opts.enabled, pausedReason, updatedAt: nowIso };
+    const grantedTaskIds: string[] = [];
+    const revokedTaskIds: string[] = [];
+    const skippedTasks: Array<{ taskId: string; reason: string }> = [];
+    for (const taskId of this.opts.dispatch.scopeChildren(resolved).taskIds) {
+      const task = this.opts.dispatch.getTask(taskId);
+      if (!task || task.returnRoute?.channel !== 'main_conversation') continue;
+      if (opts.enabled) {
+        const skipped = this.applyStandingGrant(task, scopeKey);
+        if (skipped) skippedTasks.push({ taskId, reason: skipped });
+        else grantedTaskIds.push(taskId);
+      } else if (!opts.preserveStandingIntent && this.getTaskGrant(taskId)?.revokedAt === null) {
+        this.revokeGrant(taskId, 'loop_disabled');
+        revokedTaskIds.push(taskId);
+      } else {
+        this.clearTaskRecovery(task);
+      }
+    }
+    return {
+      scopeKey,
+      grantedTaskIds,
+      revokedTaskIds,
+      skippedTasks,
+      enabled: opts.enabled,
+      pausedReason,
+      standingIntent: standingArmedAt
+        ? { armedAt: standingArmedAt, source: standingSource ?? 'top_bar' }
+        : null,
+      updatedAt: nowIso,
+    };
   }
 
-  /**
-   * Automatically grant safe supervision actions for a newly dispatched `loop` (`main_conversation`)
-   * child task when global supervision is enabled and the owner has not paused/revoked this loop.
-   * Respects readonly boundaries and never auto-grants approval-gated (`awaiting_approval`) tasks.
-   */
-  autoGrantLoopTaskIfEligible(task: StewardTaskRecord): StewardSupervisionGrant | null {
-    if (task.returnRoute?.channel !== 'main_conversation') return null;
-    if (!this.isEnabled()) return null;
-    if (task.supervisionFenced || task.promotedGoalId !== null) return null;
-    if (task.status !== 'running' && task.status !== 'queued_workspace') return null;
-    const scope = {
-      goalId: task.returnRoute.goalId ?? null,
-      parentThreadId: task.returnRoute.parentThreadId ?? task.returnRoute.originId ?? null,
-    };
-    if (this.isLoopAutoSupervisionPaused(scope)) return null;
-    if (this.getTaskGrant(task.id)) return null;
-    const scopeCwd = canonicalDir(task.resolvedCwd);
-    if (!isWithinWorkdirs(scopeCwd, this.opts.manager.allowedWorkdirs)) return null;
-    const actions: StewardSupervisionAction[] = task.readonly
-      ? ['retry', 'continue']
-      : [...DEFAULT_SUPERVISION_GRANT_ACTIONS];
+  /** Clear pending scheduled retries on sibling threads using the same agent when auth or quota fails. */
+  private clearPendingRetriesForAgent(agentId: string, exceptThreadId: string, checkedAt: string): number {
+    if (!agentId) return 0;
+    const rows = this.opts.store.db
+      .prepare(`SELECT * FROM steward_supervision_state WHERE next_retry_at IS NOT NULL`)
+      .all() as unknown as SupervisionStateRow[];
+    let cleared = 0;
+    for (const row of rows) {
+      if (row.thread_id === exceptThreadId) continue;
+      const thread = this.opts.store.getThread(row.thread_id);
+      if (!thread || thread.agent !== agentId) continue;
+      row.next_retry_at = null;
+      row.updated_at = checkedAt;
+      this.upsertState(row);
+      cleared += 1;
+    }
+    return cleared;
+  }
+
+  private clearTaskRecovery(task: StewardTaskRecord): void {
+    if (!task.lastTurnId) return;
+    // A continued thread can have older grants. Only its current task owns the retry timer.
+    if (task.threadId && this.opts.dispatch.latestTaskForThread(task.threadId)?.id === task.id) {
+      this.opts.store.db.prepare(
+        `UPDATE steward_supervision_state SET next_retry_at = NULL, updated_at = ?
+         WHERE thread_id = ? AND last_turn_id = ? AND next_retry_at IS NOT NULL`,
+      ).run(new Date(this.now()).toISOString(), task.threadId, task.lastTurnId);
+    }
+    this.releaseRecovery(task.id, task.lastTurnId);
+  }
+
+  /** One rule for a scope change, child dispatch and recovery after restart. */
+  private applyStandingGrant(task: StewardTaskRecord, expectedScope?: string): string | null {
+    if (!this.isEnabled() || task.returnRoute?.channel !== 'main_conversation') return 'supervision_disabled';
+    const route = task.returnRoute;
     try {
-      return this.grantTaskSupervision(task.id, { actions, scopeCwd });
-    } catch {
+      const scope = this.opts.dispatch.resolveMainScope({
+        goalId: route.goalId, parentThreadId: route.parentThreadId ?? route.originId,
+      });
+      const policy = this.readLoopPolicy(scope);
+      if (!policy?.enabled || !policy.standingIntent || (expectedScope && expectedScope !== policy.scopeKey)) {
+        return 'scope_not_armed';
+      }
+      const grant = this.getTaskGrant(task.id);
+      if (grant?.revokedAt === null) return 'already_granted';
+      if (grant && grant.revokedReason !== 'loop_disabled') return 'revoked_by_owner';
+      this.grantTaskSupervision(task.id);
       return null;
+    } catch (error) {
+      return error instanceof HttpError && error.status === 409 ? error.message : 'task_unavailable';
+    }
+  }
+
+  onTaskDispatched(task: StewardTaskRecord): void {
+    this.applyStandingGrant(task);
+  }
+
+  private reconcileStandingLoopSupervision(): void {
+    if (!this.reconcileGrants) return;
+    this.reconcileGrants = false;
+    const rows = this.opts.store.db.prepare(
+      `SELECT t.id FROM steward_tasks t
+       LEFT JOIN steward_supervision_grants g ON g.task_id = t.id
+       WHERE (g.task_id IS NULL OR g.revoked_reason = 'loop_disabled')
+       AND t.status IN ('running', 'queued_workspace', 'idle', 'failed')
+       AND (t.parent_thread_id IS NOT NULL OR t.parent_goal_id IS NOT NULL)
+       AND EXISTS (SELECT 1 FROM steward_loop_supervision_policy WHERE auto_grant = 1 AND standing_armed_at IS NOT NULL)`,
+    ).all() as Array<{ id: string }>;
+    for (const { id } of rows) {
+      const task = this.opts.dispatch.getTask(id);
+      if (task) this.applyStandingGrant(task);
     }
   }
 
@@ -1493,6 +1695,10 @@ export class StewardSupervisionService {
    * scheduled retry so no further automated turn can fire for this task.
    */
   revokeTaskSupervision(taskIdRaw: string, reason?: string): StewardSupervisionGrant {
+    return this.revokeGrant(taskIdRaw, reason?.trim() === 'loop_disabled' ? 'revoked_by_owner' : reason);
+  }
+
+  private revokeGrant(taskIdRaw: string, reason?: string): StewardSupervisionGrant {
     const taskId = (taskIdRaw ?? '').trim();
     if (!taskId) throw new HttpError(400, 'missing_task_id');
     const existing = this.getTaskGrant(taskId);
@@ -1502,51 +1708,16 @@ export class StewardSupervisionService {
     this.opts.store.db
       .prepare(
         `UPDATE steward_supervision_grants
-         SET revoked_at = COALESCE(revoked_at, ?), revoked_reason = COALESCE(revoked_reason, ?), updated_at = ?
+         SET revoked_at = COALESCE(revoked_at, ?), revoked_reason = ?, updated_at = ?
          WHERE task_id = ?`,
       )
       .run(nowIso, revokedReason, nowIso, taskId);
     const task = this.opts.dispatch.getTask(taskId);
-    if (revokedReason === 'owner_revoked_in_loop' && task?.returnRoute?.channel === 'main_conversation') {
-      const scopeKey = this.loopPolicyKey({
-        goalId: task.returnRoute.goalId ?? null,
-        parentThreadId: task.returnRoute.parentThreadId ?? task.returnRoute.originId ?? null,
-      });
-      if (scopeKey) {
-        this.opts.store.db
-          .prepare(
-            `INSERT INTO steward_loop_supervision_policy (scope_key, auto_grant, paused_reason, updated_at)
-             VALUES (?, 0, ?, ?)
-             ON CONFLICT(scope_key) DO UPDATE SET
-               auto_grant = 0,
-               paused_reason = excluded.paused_reason,
-               updated_at = excluded.updated_at`,
-          )
-          .run(scopeKey, revokedReason, nowIso);
-      }
-    }
-    const threadIds = new Set<string>();
-    if (existing.threadId) threadIds.add(existing.threadId);
-    if (task?.threadId) threadIds.add(task.threadId);
-    for (const threadId of threadIds) {
-      const state = this.getState(threadId);
-      if (state && state.next_retry_at !== null) {
-        state.next_retry_at = null;
-        state.updated_at = nowIso;
-        this.upsertState(state);
-      }
-    }
     this.logEvent('supervision_grant_revoked', `已撤回任务监督授权（${revokedReason}）`, {
       taskId,
       threadId: task?.threadId ?? existing.threadId,
     });
-    if (task && !task.supervisionFenced && task.promotedGoalId === null) {
-      if (task.status === 'idle') {
-        this.opts.dispatch.notifyMainWake(task.id, { reason: 'idle', turnId: task.lastTurnId });
-      } else if (task.status === 'failed') {
-        this.opts.dispatch.notifyMainWake(task.id, { reason: 'failed', turnId: task.lastTurnId });
-      }
-    }
+    if (task) this.clearTaskRecovery(task);
     return this.getTaskGrant(taskId)!;
   }
 
@@ -1557,7 +1728,17 @@ export class StewardSupervisionService {
     return row ? rowToGrant(row) : null;
   }
 
-  listTaskGrants(opts: { activeOnly?: boolean } = {}): StewardSupervisionGrant[] {
+  hasActiveGrant(taskIds: ReadonlySet<string>): boolean {
+    return taskIds.size > 0 && Boolean(this.opts.store.db.prepare(
+      'SELECT 1 FROM steward_supervision_grants WHERE revoked_at IS NULL AND task_id IN (SELECT value FROM json_each(?)) LIMIT 1',
+    ).get(JSON.stringify([...taskIds])));
+  }
+
+  listTaskGrants(opts: { activeOnly?: boolean; taskId?: string } = {}): StewardSupervisionGrant[] {
+    if (opts.taskId !== undefined) {
+      const grant = this.getTaskGrant(opts.taskId);
+      return grant && !(opts.activeOnly && grant.revokedAt) ? [grant] : [];
+    }
     const sql = opts.activeOnly
       ? `SELECT * FROM steward_supervision_grants WHERE revoked_at IS NULL ORDER BY updated_at DESC`
       : `SELECT * FROM steward_supervision_grants ORDER BY updated_at DESC`;
@@ -1595,15 +1776,34 @@ export class StewardSupervisionService {
    * 3. Active non-terminal bound Steward task.
    * 4. Active, non-revoked per-task SupervisionGrant covering the exact action and scope.
    */
+  private isGoalManagedThread(thread: ThreadView): boolean {
+    return Boolean(thread.loopx?.goalId || thread.loopxInfo?.goalId);
+  }
+
   private checkAutomaticEffectAdmission(
     thread: ThreadView,
     action: StewardSupervisionAction,
   ): { task: StewardTaskRecord; grant: StewardSupervisionGrant } | null {
     if (!this.isEnabled()) return null;
     if (thread.doneAt || thread.archivedAt) return null;
+    // LoopX Goal-bound threads are driven exclusively by LoopX Goal / managed loopx turn
+    // schedulers, never by outer Steward LLM retry/continuation loops.
+    if (this.isGoalManagedThread(thread)) return null;
     if (!isWithinWorkdirs(thread.cwd, this.opts.manager.allowedWorkdirs)) return null;
     const task = this.authorizedStewardTask(thread.id);
     if (!task) return null;
+    const route = task.returnRoute;
+    if (route?.channel === 'main_conversation') {
+      try {
+        this.opts.dispatch.assertMainRouteBinding(route);
+        const scope = this.opts.dispatch.resolveMainScope({
+          goalId: route.goalId, parentThreadId: route.parentThreadId ?? route.originId,
+        });
+        if (!scope.scoped || this.isLoopAutoSupervisionPaused(scope)) return null;
+      } catch {
+        return null;
+      }
+    }
     const grant = this.getTaskGrant(task.id);
     if (!grant || grant.revokedAt !== null) return null;
     if (!grant.actions.includes(action)) return null;
@@ -1614,46 +1814,38 @@ export class StewardSupervisionService {
     return { task, grant };
   }
 
-  /**
-   * True when automatic supervision will evaluate this settled `idle` task (auto-review / bounded rework),
-   * so raw `turn.done` events should defer waking the Main Conversation until supervision decides.
-   */
-  willAutoReviewIdleTask(task: StewardTaskRecord): boolean {
-    if (!this.isEnabled() || !this.autoReviewOnIdle) return false;
-    if (!task.threadId) return false;
-    if (task.readonly || task.doneWhen.length === 0) return false;
-    if (task.supervisionFenced || task.promotedGoalId !== null) return false;
-    if (task.status !== 'idle') return false;
-    const thread = this.opts.store.getThread(task.threadId) ? this.opts.manager.threadView(task.threadId) : null;
-    if (!thread || thread.doneAt || thread.archivedAt || thread.waiting || this.hasNativePendingInteraction(thread.id)) {
-      return false;
-    }
-    const admitted = this.checkAutomaticEffectAdmission(thread, 'review');
-    if (!admitted || admitted.task.id !== task.id) return false;
-    const latestTurnId = this.opts.store.latestStartedTurn(thread.id)?.turnId ?? task.lastTurnId;
-    if (this.hasActiveFreeTextQuestion(thread.id, latestTurnId)) return false;
-    const taskSup = this.getTaskSup(task.id);
-    if (taskSup?.last_reviewed_turn_id === latestTurnId) return false;
-    if (taskSup?.review_status === 'accepted' || taskSup?.review_status === 'escalated') return false;
-    return true;
+  /** Admit a settled turn once. No polling or text classification in the parent relay. */
+  queueRecovery(task: StewardTaskRecord): void {
+    if (!this.isEnabled() || !task.threadId || !task.lastTurnId || task.returnRoute?.channel !== 'main_conversation') return;
+    if (task.status !== 'idle' && task.status !== 'failed') return;
+    if (task.status === 'idle' && (!this.autoReviewOnIdle || task.readonly || !task.doneWhen.length)) return;
+    const thread = this.opts.manager.threadView(task.threadId);
+    if (thread.waiting || this.hasNativePendingInteraction(thread.id)) return;
+    const admission = this.checkAutomaticEffectAdmission(thread, task.status === 'idle' ? 'review' : 'retry');
+    if (admission?.task.id !== task.id || this.opts.store.latestStartedTurn(thread.id)?.turnId !== task.lastTurnId) return;
+    if (task.status === 'failed') {
+      if (!task.errorMessage || classifyTurnError(task.errorMessage).kind !== 'transient') return;
+      if ((this.getState(thread.id)?.retry_count ?? 0) >= MAX_TRANSIENT_RETRIES) return;
+    } else if (this.getTaskSup(task.id)?.last_reviewed_turn_id === task.lastTurnId) return;
+    this.pendingRecovery.set(task.id, task.lastTurnId);
   }
 
-  /**
-   * True when automatic supervision will automatically retry this failed task (transient error within budget),
-   * so raw `turn.error` events should defer waking the Main Conversation until retries recover or exhaust.
-   */
-  willAutoRetryFailedTask(task: StewardTaskRecord, errorMessage: string | null): boolean {
-    if (!this.isEnabled()) return false;
-    if (!task.threadId || !errorMessage) return false;
-    if (task.supervisionFenced || task.promotedGoalId !== null) return false;
-    const thread = this.opts.store.getThread(task.threadId) ? this.opts.manager.threadView(task.threadId) : null;
-    if (!thread || thread.doneAt || thread.archivedAt) return false;
-    const admitted = this.checkAutomaticEffectAdmission(thread, 'retry');
-    if (!admitted || admitted.task.id !== task.id) return false;
-    const cls = classifyTurnError(errorMessage);
-    if (cls.kind !== 'transient') return false;
-    const state = this.getState(thread.id);
-    return (state?.retry_count ?? 0) < MAX_TRANSIENT_RETRIES;
+  hasPendingRecovery(task: StewardTaskRecord): boolean {
+    return Boolean(task.lastTurnId && this.pendingRecovery.get(task.id) === task.lastTurnId);
+  }
+
+  private notifyParent(taskId: string, signal: MainWakeSignal): void {
+    if (this.pendingRecovery.get(taskId) === signal.turnId) this.pendingRecovery.delete(taskId);
+    this.opts.dispatch.notifyMainWake(taskId, signal);
+  }
+
+  private releaseRecovery(taskId: string, turnId: string): void {
+    if (this.pendingRecovery.get(taskId) !== turnId) return;
+    this.pendingRecovery.delete(taskId);
+    const task = this.opts.dispatch.getTask(taskId);
+    if (task?.lastTurnId === turnId && (task.status === 'failed' || task.status === 'idle')) {
+      this.opts.dispatch.notifyMainWake(taskId, { reason: task.status, turnId });
+    }
   }
 
   hasActiveNoProgressAlert(threadId: string, turnId: string | null): boolean {
@@ -1730,15 +1922,58 @@ export class StewardSupervisionService {
       reviewsRun: 0,
       reworksSent: 0,
       escalations: 0,
-      patrolSummariesSent: 0,
     };
     if (this.disposed || this.ticking || !this.isEnabled()) return result;
     this.ticking = true;
+    const batch = new Map(this.pendingRecovery);
     try {
       const threads = this.opts.manager
         .listThreads({ archived: false })
-        .filter((t) => !this.isInternalThread(t));
+        .filter((t) => !this.isInternalThread(t) && !this.isGoalManagedThread(t));
       const threadMap = new Map(threads.map((t) => [t.id, t]));
+
+      // 0. Reconcile server-persisted standing loop supervision intents before firing retries/scans.
+      this.reconcileStandingLoopSupervision();
+
+      // Track agents currently fenced by an active auth_expired or usage_limit alert so sibling
+      // threads on the same agent never fire or re-schedule retries while auth/quota is broken.
+      const fencedAgents = new Set<string>();
+      for (const activeAlert of this.getActiveAlerts()) {
+        if (
+          (activeAlert.alertKind === 'auth_expired' || activeAlert.alertKind === 'usage_limit') &&
+          activeAlert.agentId
+        ) {
+          fencedAgents.add(activeAlert.agentId);
+        }
+      }
+      // Reuse immutable, settled error facts in the second pass. Running turns can still change.
+      const failures = new Map<string, ReturnType<typeof this.inspectTurn>>();
+      // Pre-scan newly failed turns on this tick BEFORE dispatching any due sibling retry so a
+      // sibling thread on the same agent never fires a retry ahead of persisting an auth/quota fence.
+      for (const thread of threads) {
+        if (thread.doneAt || thread.archivedAt || thread.status !== 'error') continue;
+        if (fencedAgents.has(thread.agent)) continue;
+        if (this.opts.dispatch.isThreadFenced(thread.id)) continue;
+        if (!this.checkAutomaticEffectAdmission(thread, 'retry')) continue;
+        const latestTurn = this.opts.store.latestStartedTurn(thread.id);
+        if (!latestTurn?.turnId) continue;
+        const state = this.getState(thread.id);
+        if (state?.alert_dismissed_turn_id === latestTurn.turnId) continue;
+        const turnInfo = this.inspectTurn(thread.id, latestTurn.turnId, latestTurn.seq);
+        if (turnInfo.ended) failures.set(latestTurn.turnId, turnInfo);
+        if (
+          !turnInfo.ended ||
+          !turnInfo.errorMessage ||
+          turnInfo.doneStopReason === 'cancelled' ||
+          turnInfo.errorCode === 'interrupted'
+        ) {
+          continue;
+        }
+        const cls = classifyTurnError(turnInfo.errorMessage);
+        if (cls.kind === 'auth_expired' || cls.kind === 'usage_limit') {
+          fencedAgents.add(thread.agent);
+        }
+      }
 
       // 1. Fire any due transient continuations ONLY when global switch and per-task grant still admit `retry`.
       const retriedThreadIds = new Set<string>();
@@ -1748,7 +1983,7 @@ export class StewardSupervisionService {
       for (const row of dueRows) {
         const thread = threadMap.get(row.thread_id);
         const admitted = thread ? this.checkAutomaticEffectAdmission(thread, 'retry') : null;
-        if (!thread || !admitted) {
+        if (!thread || !admitted || fencedAgents.has(thread.agent)) {
           row.next_retry_at = null;
           row.updated_at = checkedAt;
           this.upsertState(row);
@@ -1784,6 +2019,12 @@ export class StewardSupervisionService {
             threadId: thread.id,
             message: '继续',
             expectedLastTurnId: row.last_turn_id,
+          }, () => {
+            const live = this.checkAutomaticEffectAdmission(this.opts.manager.threadView(thread.id), 'retry');
+            if (live?.task.id !== authorizedTask.id || live.task.lastTurnId !== row.last_turn_id ||
+              this.grantFingerprint(live.grant) !== this.grantFingerprint(admitted.grant)) {
+              throw new HttpError(403, 'supervision_not_authorized');
+            }
           });
           this.opts.dispatch.markTaskReworkRunning(authorizedTask.id, sent.turnId ?? row.last_turn_id);
           retriedThreadIds.add(thread.id);
@@ -1822,7 +2063,7 @@ export class StewardSupervisionService {
         const latestTurnId = latestTurn.turnId;
 
         const state = this.getState(thread.id) ?? this.emptyState(thread.id, checkedAt);
-        const turnInfo = this.inspectTurn(thread.id, latestTurnId, latestTurn.seq);
+        const turnInfo = failures.get(latestTurnId) ?? this.inspectTurn(thread.id, latestTurnId, latestTurn.seq);
 
         // 2a. Clear stale question/alert from older turns once a newer turn has landed.
         if (state.question_turn_id && state.question_turn_id !== latestTurnId) {
@@ -1891,8 +2132,16 @@ export class StewardSupervisionService {
           state.last_error = cls.reason;
 
           if (cls.kind === 'transient') {
+            if (fencedAgents.has(thread.agent)) {
+              if (state.next_retry_at !== null) {
+                state.next_retry_at = null;
+                state.updated_at = checkedAt;
+                this.upsertState(state);
+              }
+              continue;
+            }
             if (state.retry_count < MAX_TRANSIENT_RETRIES) {
-              if (!state.next_retry_at && (!sameFailedTurn || state.alert_kind === null)) {
+              if (!state.next_retry_at && !sameFailedTurn) {
                 const delayMs = computeTransientRetryDelayMs(state.retry_count, cls.throttled);
                 state.next_retry_at = new Date(nowMs + delayMs).toISOString();
                 state.alert_kind = null;
@@ -1923,7 +2172,7 @@ export class StewardSupervisionService {
               const haltedSiblings = admitted.task.planId
                 ? this.opts.dispatch.tripPlanStopLoss(admitted.task.planId, admitted.task.id, cls.reason)
                 : [];
-              this.opts.dispatch.notifyMainWake(admitted.task.id, {
+              this.notifyParent(admitted.task.id, {
                 reason: 'failed',
                 turnId: latestTurnId,
                 detail: state.alert_summary,
@@ -1933,24 +2182,61 @@ export class StewardSupervisionService {
               });
             }
           } else {
-            const alertKind = cls.kind === 'usage_limit' ? 'usage_limit' : 'permanent_error';
+            const alertKind =
+              cls.kind === 'auth_expired'
+                ? 'auth_expired'
+                : cls.kind === 'usage_limit'
+                  ? 'usage_limit'
+                  : 'permanent_error';
             state.next_retry_at = null;
+            if (alertKind === 'auth_expired' || alertKind === 'usage_limit') {
+              fencedAgents.add(thread.agent);
+              this.clearPendingRetriesForAgent(thread.agent, thread.id, checkedAt);
+            }
             if (state.alert_dismissed_turn_id !== latestTurnId && state.alert_kind !== alertKind) {
               state.alert_kind = alertKind;
               state.alert_turn_id = latestTurnId;
               state.alert_summary =
-                alertKind === 'usage_limit'
-                  ? '模型订阅额度已触顶，暂停自动续跑，等待额度重置或切换模型'
-                  : `模型/认证错误无法自动续跑：${cls.reason}`;
+                alertKind === 'auth_expired'
+                  ? '登录已失效，请重新登录后恢复任务。'
+                  : alertKind === 'usage_limit'
+                    ? '模型额度已用完，请等待额度重置或切换模型。'
+                    : `模型/认证错误无法自动续跑：${cls.reason}`;
               state.alert_detail = cls.reason;
               state.updated_at = checkedAt;
               this.upsertState(state);
-              this.logEvent(alertKind, state.alert_summary, { threadId: thread.id, turnId: latestTurnId });
+              this.logEvent(alertKind, state.alert_summary, {
+                taskId: admitted.task.id,
+                threadId: thread.id,
+                turnId: latestTurnId,
+              });
+              if (
+                (alertKind === 'auth_expired' || alertKind === 'usage_limit') &&
+                admitted.task.returnRoute?.channel === 'main_conversation'
+              ) {
+                const loopScope = {
+                  goalId: admitted.task.returnRoute.goalId ?? null,
+                  parentThreadId: admitted.task.returnRoute.parentThreadId ?? admitted.task.returnRoute.originId ?? null,
+                };
+                const existingPolicy = this.getLoopSupervisionPolicy(loopScope);
+                if (!existingPolicy?.pausedReason) {
+                  try {
+                    this.setLoopAutoSupervision({
+                      ...loopScope,
+                      enabled: false,
+                      reason: alertKind,
+                      preserveStandingIntent: true,
+                    });
+                  } catch {
+                    // Best-effort loop pause fence when scope cannot be resolved.
+                  }
+                }
+              }
               const haltedSiblings =
                 alertKind === 'permanent_error' && admitted.task.planId
                   ? this.opts.dispatch.tripPlanStopLoss(admitted.task.planId, admitted.task.id, cls.reason)
                   : [];
-              this.opts.dispatch.notifyMainWake(admitted.task.id, {
+              this.notifyParent(admitted.task.id, {
                 reason: 'failed',
                 turnId: latestTurnId,
                 detail: state.alert_summary,
@@ -1981,9 +2267,9 @@ export class StewardSupervisionService {
         }
 
         let closeout: WorkerCloseout | null = null;
-        if (state.closeout_turn_id === latestTurnId && state.closeout_json) {
+        if (state.closeout_turn_id === latestTurnId) {
           try {
-            closeout = JSON.parse(state.closeout_json) as WorkerCloseout;
+            closeout = state.closeout_json ? JSON.parse(state.closeout_json) as WorkerCloseout : null;
           } catch {
             closeout = null;
           }
@@ -2033,7 +2319,7 @@ export class StewardSupervisionService {
         if (detectedQuestion) {
           const idleTask = this.opts.dispatch.latestTaskForThread(thread.id);
           if (idleTask && idleTask.status === 'idle') {
-            this.opts.dispatch.notifyMainWake(idleTask.id, {
+            this.notifyParent(idleTask.id, {
               reason: 'needs_user_question',
               turnId: latestTurnId,
               question: detectedQuestion.question,
@@ -2060,6 +2346,12 @@ export class StewardSupervisionService {
             const alreadySettled =
               taskSup?.review_status === 'accepted' || taskSup?.review_status === 'escalated';
             if (!alreadyReviewedTurn && !alreadySettled) {
+              // A review already requested by the owner must not count as another automatic action.
+              if (this.runningReviews.has(this.reviewKey(task, latestTurnId, (taskSup?.rework_count ?? 0) + 1))) {
+                // Let its verdict notify the parent. On failure the next tick can retry.
+                batch.delete(task.id);
+                continue;
+              }
               const review = await this.reviewTask(task.id, { automatic: true });
               result.reviewsRun += 1;
               if (review.verdict === 'rework') result.reworksSent += 1;
@@ -2069,138 +2361,19 @@ export class StewardSupervisionService {
         }
       }
 
-      // 3. Periodic patrol digest back to idle main conversations when newly settled or blocked tasks exist.
-      result.patrolSummariesSent = this.emitPeriodicLoopPatrolSummaries(nowMs, checkedAt, threadMap);
-
       return result;
     } finally {
       this.ticking = false;
-    }
-  }
-
-  /**
-   * Emits at most one concise Chinese periodic patrol summary per idle main conversation when there
-   * are newly settled tasks awaiting review or blocked/escalated tasks. Deduplicates identical state
-   * fingerprints across ticks and restarts, respects `periodicSummaryIntervalMs`, and stays completely
-   * silent when nothing needs attention.
-   */
-  private emitPeriodicLoopPatrolSummaries(
-    nowMs: number,
-    checkedAt: string,
-    threadMap: ReadonlyMap<string, ThreadView>,
-  ): number {
-    const allTasks = this.opts.dispatch.listTasks({ limit: 200 });
-    const byParent = new Map<string, { goalId: string | null; tasks: StewardTaskRecord[] }>();
-    for (const task of allTasks) {
-      if (task.supervisionFenced || task.promotedGoalId !== null) continue;
-      if (task.returnRoute?.channel !== 'main_conversation') continue;
-      const parentThreadId = task.returnRoute.parentThreadId?.trim() || task.returnRoute.originId?.trim() || null;
-      if (!parentThreadId) continue;
-      const group = byParent.get(parentThreadId);
-      if (group) {
-        group.tasks.push(task);
-        if (!group.goalId && task.returnRoute.goalId) group.goalId = task.returnRoute.goalId;
-      } else {
-        byParent.set(parentThreadId, { goalId: task.returnRoute.goalId ?? null, tasks: [task] });
+      // Settled during an await belongs to the next tick. A cancelled or skipped action
+      // still owes the original parent its result unless a richer outcome already took over.
+      for (const [taskId, turnId] of batch) {
+        if (this.pendingRecovery.get(taskId) !== turnId) continue;
+        const task = this.opts.dispatch.getTask(taskId);
+        const state = task?.threadId && task.status === 'failed' ? this.getState(task.threadId) : null;
+        if (state?.last_turn_id === turnId && state.next_retry_at) continue;
+        this.releaseRecovery(taskId, turnId);
       }
     }
-
-    let sent = 0;
-    for (const [parentThreadId, group] of byParent.entries()) {
-      const parentThread = threadMap.get(parentThreadId);
-      if (!parentThread || parentThread.doneAt || parentThread.archivedAt) continue;
-      // Only report back while the main conversation is idle and not blocked on an interaction.
-      if (
-        parentThread.status === 'running' ||
-        parentThread.waiting ||
-        this.hasNativePendingInteraction(parentThread.id)
-      ) {
-        continue;
-      }
-      if (this.isLoopAutoSupervisionPaused({ goalId: group.goalId, parentThreadId })) continue;
-
-      const blocked: Array<{ task: StewardTaskRecord; sig: string }> = [];
-      const pendingReview: Array<{ task: StewardTaskRecord; sig: string }> = [];
-
-      for (const task of group.tasks) {
-        if (task.status === 'completed' || task.status === 'cancelled' || task.status === 'user_intervened') {
-          continue;
-        }
-        const taskSup = this.getTaskSup(task.id);
-        const childThread = task.threadId ? threadMap.get(task.threadId) : undefined;
-        const threadState = task.threadId ? this.getState(task.threadId) : null;
-        const hasActiveAlert = Boolean(
-          threadState?.alert_kind && threadState.alert_dismissed_turn_id !== threadState.alert_turn_id,
-        );
-        const hasActiveQuestion = task.threadId ? this.hasActiveFreeTextQuestion(task.threadId, task.lastTurnId) : false;
-        const isBlocked =
-          task.status === 'failed' ||
-          taskSup?.review_status === 'escalated' ||
-          hasActiveAlert ||
-          hasActiveQuestion ||
-          Boolean(childThread?.waiting);
-
-        if (isBlocked) {
-          blocked.push({
-            task,
-            sig: `blocked:${task.id}:${task.status}:${task.lastTurnId ?? ''}:${taskSup?.review_status ?? ''}:${threadState?.alert_kind ?? ''}:${threadState?.question_turn_id ?? ''}:${childThread?.waiting ? 'w' : ''}`,
-          });
-          continue;
-        }
-
-        if (task.status === 'idle' && !this.isTaskReviewInactive(task.id)) {
-          pendingReview.push({
-            task,
-            sig: `review:${task.id}:${task.lastTurnId ?? ''}:${task.settledAt ?? task.updatedAt}:${taskSup?.review_status ?? ''}`,
-          });
-        }
-      }
-
-      // Quiet when there is nothing settled-for-review or blocked.
-      if (blocked.length === 0 && pendingReview.length === 0) continue;
-
-      const fingerprint = [...blocked.map((x) => x.sig), ...pendingReview.map((x) => x.sig)]
-        .sort()
-        .join('|');
-
-      const existing = this.opts.store.db
-        .prepare(`SELECT last_fingerprint, last_reported_at FROM steward_loop_patrol_digest WHERE parent_thread_id = ?`)
-        .get(parentThreadId) as { last_fingerprint: string; last_reported_at: string } | undefined;
-
-      if (existing) {
-        if (existing.last_fingerprint === fingerprint) continue;
-        const elapsed = nowMs - Date.parse(existing.last_reported_at);
-        if (Number.isFinite(elapsed) && elapsed < this.periodicSummaryIntervalMs) continue;
-      }
-
-      const formatTitles = (list: Array<{ task: StewardTaskRecord }>) => {
-        const shown = list.slice(0, 3).map((x) => clip(x.task.title, 28));
-        return list.length > 3 ? `${shown.join('、')} 等 ${list.length} 项` : shown.join('、');
-      };
-
-      const parts: string[] = [];
-      if (pendingReview.length > 0) {
-        parts.push(`${pendingReview.length} 项已完成待验收（${formatTitles(pendingReview)}）`);
-      }
-      if (blocked.length > 0) {
-        parts.push(`${blocked.length} 项遇到阻塞需处理（${formatTitles(blocked)}）`);
-      }
-      const summary = `定时巡检汇总：${parts.join('；')}。`;
-
-      this.opts.store.db
-        .prepare(
-          `INSERT INTO steward_loop_patrol_digest (parent_thread_id, last_fingerprint, last_reported_at)
-           VALUES (?, ?, ?)
-           ON CONFLICT(parent_thread_id) DO UPDATE SET
-             last_fingerprint = excluded.last_fingerprint,
-             last_reported_at = excluded.last_reported_at`,
-        )
-        .run(parentThreadId, fingerprint, checkedAt);
-
-      this.logEvent('periodic_patrol_summary', summary, { threadId: parentThreadId });
-      sent += 1;
-    }
-    return sent;
   }
 
   /**
@@ -2210,15 +2383,7 @@ export class StewardSupervisionService {
    */
   async reviewTask(
     taskIdRaw: string,
-    opts: {
-      verdict?: 'accepted' | 'rework';
-      summary?: string;
-      findings?: StewardReviewFinding[];
-      forceEscalate?: boolean;
-      recordMemory?: boolean;
-      automatic?: boolean;
-      ownerBatch?: boolean;
-    } = {},
+    opts: TaskReviewOptions = {},
   ): Promise<StewardTaskReviewRecord> {
     const taskId = (taskIdRaw ?? '').trim();
     if (!taskId) throw new HttpError(400, 'missing_task_id');
@@ -2228,19 +2393,79 @@ export class StewardSupervisionService {
     if (opts.automatic === true) {
       const targetThread = task.threadId ? this.opts.manager.threadView(task.threadId) : null;
       const initialAdmission = targetThread ? this.checkAutomaticEffectAdmission(targetThread, 'review') : null;
-      if (!targetThread || !initialAdmission) {
+      if (!targetThread || initialAdmission?.task.id !== task.id) {
         throw new HttpError(403, 'supervision_not_authorized');
       }
       initialGrantFingerprint = this.grantFingerprint(initialAdmission.grant);
     }
 
-    const nowIso = new Date(this.now()).toISOString();
+    this.assertTaskReviewActive(taskId);
     const threadId = task.threadId;
     const latestTurnId = threadId ? (this.opts.store.latestStartedTurn(threadId)?.turnId ?? task.lastTurnId) : task.lastTurnId;
-    const turnInfo = threadId && latestTurnId ? this.inspectTurn(threadId, latestTurnId) : null;
-    const replyText = turnInfo?.replyText ?? '';
-    const closeout = replyText ? parseWorkerCloseout(replyText) : null;
-    const existingSup = this.getTaskSup(task.id);
+    const existingSup = this.getTaskSup(taskId);
+    // The owner may repeat the final round. Keep the original count for concurrency checks.
+    const next = (existingSup?.rework_count ?? 0) + 1;
+    const round = opts.ownerRework && !opts.automatic ? Math.min(next, MAX_REVIEW_REWORK_ROUNDS) : next;
+    const run = () => this.runTaskReview(task, latestTurnId, round, existingSup, initialGrantFingerprint, opts);
+    if (opts.verdict || opts.ownerBatch) return run();
+
+    const key = this.reviewKey(task, latestTurnId, round);
+    const forceEscalate = opts.forceEscalate === true;
+    const recordMemory = opts.recordMemory !== false;
+    const pending = this.runningReviews.get(key);
+    if (pending) {
+      // A reader cannot change the first caller's authority or requested effects.
+      if (pending.forceEscalate !== forceEscalate || pending.recordMemory !== recordMemory ||
+          (initialGrantFingerprint && pending.grant && pending.grant !== initialGrantFingerprint)) {
+        throw new HttpError(409, 'task_review_inactive');
+      }
+      return pending.result;
+    }
+    const result = run();
+    this.runningReviews.set(key, { result, forceEscalate, recordMemory, grant: initialGrantFingerprint });
+    try {
+      return await result;
+    } finally {
+      this.runningReviews.delete(key);
+    }
+  }
+
+  private reviewKey(task: StewardTaskRecord, turnId: string | null, round: number): string {
+    return JSON.stringify([task.id, task.threadId, turnId, round]);
+  }
+
+  private async assessWorkerReport(
+    task: StewardTaskRecord, latestTurnId: string | null, round: number,
+    replyText: string, closeout: WorkerCloseout | null, gitEvidence: string | null,
+  ) {
+    const threadId = task.threadId;
+    const review = threadId && await this.opts.independentReviewer?.({
+      task, threadId, turnId: latestTurnId, replyText, closeout, gitEvidence, round,
+    });
+    if (!review) return { ...this.ruleReviewTask(replyText, closeout), reviewerThreadId: null };
+
+    const findings = [...(review.findings ?? [])];
+    const tag = review.rawReviewText ? parseReviewFindingsTag(review.rawReviewText) : null;
+    if (tag && tag.blocking > 0 && !findings.some(f => f.severity === 'blocking')) {
+      findings.push({
+        severity: 'blocking',
+        criterion: 'independent_review',
+        detail: `独立 Reviewer 报告 ${tag.blocking} 项阻塞问题（共 ${tag.count} 项）`,
+      });
+    }
+    const verdict: IndependentReviewResponse['verdict'] =
+      review.verdict === 'rework' || (tag !== null && tag.blocking > 0) ? 'rework' : 'accepted';
+    const summary = review.summary.trim() || (verdict === 'accepted' ? '独立评审通过' : '独立评审打回');
+    return { verdict, findings, summary, reviewerThreadId: review.reviewerThreadId ?? null };
+  }
+
+  private async runTaskReview(
+    task: StewardTaskRecord, latestTurnId: string | null, round: number,
+    existingSup: TaskSupervisionRow | null, initialGrantFingerprint: string | null, opts: TaskReviewOptions,
+  ): Promise<StewardTaskReviewRecord> {
+    const taskId = task.id;
+    const threadId = task.threadId;
+    const nowIso = new Date(this.now()).toISOString();
     const initialSupReviewStatus = existingSup?.review_status ?? null;
     const initialSupReviewedTurnId = existingSup?.last_reviewed_turn_id ?? null;
     const initialSupUpdatedAt = existingSup?.updated_at ?? null;
@@ -2255,56 +2480,20 @@ export class StewardSupervisionService {
       updated_at: nowIso,
     };
 
-    this.assertTaskReviewActive(task.id);
+    const turnInfo = threadId && latestTurnId ? this.inspectTurn(threadId, latestTurnId) : null;
+    const replyText = turnInfo?.replyText ?? '';
+    const closeout = replyText ? parseWorkerCloseout(replyText) : null;
     // Batch owner acceptance has no independent git verifier: retain closeout as agent_reported.
     const gitEvidence = opts.ownerBatch ? null : await this.collectReadonlyGitEvidence(task.resolvedCwd);
-    const round = sup.rework_count + 1;
-    let verdict: 'accepted' | 'rework' | 'escalated' | 'pending_verification' = 'pending_verification';
-    let findings: StewardReviewFinding[] = [];
-    let summary = '';
-    let reviewerThreadId: string | null = null;
-
-    if (opts.verdict) {
-      verdict = opts.verdict;
-      findings = opts.findings ?? [];
-      summary = opts.summary?.trim() || (verdict === 'accepted' ? '验收通过' : '评审发现未满足项，需返工');
-    } else if (this.opts.independentReviewer && threadId) {
-      const reviewerRes = await this.opts.independentReviewer({
-        task,
-        threadId,
-        turnId: latestTurnId,
-        replyText,
-        closeout,
-        gitEvidence,
-        round,
-      });
-      if (reviewerRes) {
-        reviewerThreadId = reviewerRes.reviewerThreadId ?? null;
-        findings = [...(reviewerRes.findings ?? [])];
-        const tag = reviewerRes.rawReviewText ? parseReviewFindingsTag(reviewerRes.rawReviewText) : null;
-        if (tag && tag.blocking > 0 && findings.filter((f) => f.severity === 'blocking').length === 0) {
-          findings.push({
-            severity: 'blocking',
-            criterion: 'independent_review',
-            detail: `独立 Reviewer 报告 ${tag.blocking} 项阻塞问题（共 ${tag.count} 项）`,
-          });
-        }
-        verdict =
-          reviewerRes.verdict === 'rework' || (tag !== null && tag.blocking > 0) ? 'rework' : 'accepted';
-        summary = reviewerRes.summary.trim() || (verdict === 'accepted' ? '独立评审通过' : '独立评审打回');
-      } else {
-        const ruleRes = this.ruleReviewTask(task, replyText, closeout);
-        verdict = ruleRes.verdict;
-        findings = ruleRes.findings;
-        summary = ruleRes.summary;
-      }
-    } else {
-      const ruleRes = this.ruleReviewTask(task, replyText, closeout);
-      verdict = ruleRes.verdict;
-      findings = ruleRes.findings;
-      summary = ruleRes.summary;
-    }
-
+    const evidence = opts.verdict ? {
+      verdict: opts.verdict,
+      findings: [...(opts.findings ?? [])],
+      summary: opts.summary?.trim() || (opts.verdict === 'accepted' ? '验收通过' : '评审发现未满足项，需返工'),
+      reviewerThreadId: null,
+    } : await this.assessWorkerReport(task, latestTurnId, round, replyText, closeout, gitEvidence);
+    const { findings, reviewerThreadId } = evidence;
+    let verdict: StewardTaskReviewRecord['verdict'] = evidence.verdict;
+    let summary = evidence.summary;
     const blockingFindings = findings.filter((f) => f.severity === 'blocking');
     if (verdict === 'rework' && blockingFindings.length === 0) {
       findings.push({
@@ -2391,10 +2580,20 @@ export class StewardSupervisionService {
     }
 
     this.assertTaskReviewActive(task.id);
+    // Explicit owner verdicts also await Git evidence and can outlive the reviewed Turn.
+    if (threadId && !opts.automatic) {
+      const live = this.opts.dispatch.getTask(taskId);
+      const currentTurn = this.opts.store.latestStartedTurn(threadId)?.turnId ?? live?.lastTurnId;
+      if (live?.threadId !== threadId || currentTurn !== latestTurnId ||
+          (this.getTaskSup(taskId)?.rework_count ?? 0) !== sup.rework_count) {
+        throw new HttpError(409, 'task_review_inactive');
+      }
+    }
 
     let commitOwnerAcceptance: (() => void) | null = null;
     if (verdict === 'rework') {
-      if (opts.forceEscalate || sup.rework_count >= MAX_REVIEW_REWORK_ROUNDS || !threadId) {
+      if (task.readonly) throw new HttpError(409, 'readonly_task');
+      if (opts.forceEscalate || round > MAX_REVIEW_REWORK_ROUNDS || !threadId) {
         verdict = 'escalated';
         sup.review_status = 'escalated';
         sup.escalated_at = nowIso;
@@ -2408,17 +2607,17 @@ export class StewardSupervisionService {
           threadId,
           turnId: latestTurnId,
         });
-        this.opts.dispatch.notifyMainWake(task.id, {
+        this.notifyParent(task.id, {
           reason: 'needs_user_escalated',
           turnId: latestTurnId,
           reviewSummary: sup.last_summary,
           findings,
         });
       } else {
-        const nextRound = sup.rework_count + 1;
-        const reworkPrompt = this.buildReworkMessage(task, nextRound, findings, summary);
+        const reworkPrompt = this.buildReworkMessage(task, round, findings, summary);
         const reworkThread = this.opts.manager.threadView(threadId);
-        const reworkAdmitted = reworkThread ? this.checkAutomaticEffectAdmission(reworkThread, 'rework') : null;
+        if (this.isGoalManagedThread(reworkThread)) throw new HttpError(409, 'task_supervision_fenced');
+        const reworkAdmitted = this.checkAutomaticEffectAdmission(reworkThread, 'rework');
         if (
           opts.automatic === true &&
           (!reworkAdmitted ||
@@ -2427,7 +2626,7 @@ export class StewardSupervisionService {
           verdict = 'pending_verification';
           sup.review_status = 'pending_verification';
           sup.last_reviewed_turn_id = latestTurnId;
-          sup.last_summary = '自动返工跳过（supervision_not_authorized）';
+          sup.last_summary = summary = '自动返工跳过（supervision_not_authorized）';
           sup.last_findings_json = JSON.stringify(findings);
           sup.updated_at = nowIso;
           this.upsertTaskSup(sup);
@@ -2436,7 +2635,7 @@ export class StewardSupervisionService {
             threadId,
             turnId: latestTurnId,
           });
-          this.opts.dispatch.notifyMainWake(task.id, {
+          this.notifyParent(task.id, {
             reason: 'idle',
             turnId: latestTurnId,
             reviewSummary: sup.last_summary,
@@ -2454,6 +2653,12 @@ export class StewardSupervisionService {
               }
             }
           };
+          const live = this.opts.dispatch.getTask(taskId);
+          if (!latestTurnId || live?.lastTurnId !== latestTurnId || live.status !== 'idle' ||
+              this.sendingRework.has(taskId) || (this.getTaskSup(taskId)?.rework_count ?? 0) !== sup.rework_count) {
+            throw new HttpError(409, 'task_review_inactive');
+          }
+          this.sendingRework.add(taskId);
           try {
             const sent = await this.opts.dispatch.agentSend({
               threadId,
@@ -2462,10 +2667,11 @@ export class StewardSupervisionService {
             }, assertReworkActive);
             assertReworkActive();
             this.opts.dispatch.markTaskReworkRunning(task.id, sent.turnId ?? latestTurnId);
-            sup.rework_count = nextRound;
+            sup.rework_count = round;
+            sup.escalated_at = null;
             sup.review_status = 'rework_requested';
             sup.last_reviewed_turn_id = latestTurnId;
-            sup.last_summary = `第 ${nextRound}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
+            sup.last_summary = `第 ${round}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
             sup.last_findings_json = JSON.stringify(findings);
             sup.updated_at = nowIso;
             this.upsertTaskSup(sup);
@@ -2478,8 +2684,11 @@ export class StewardSupervisionService {
             assertReworkActive();
             // 409 user_intervened: owner already replied; do not overwrite or escalate silently.
             const errMsg = err instanceof Error ? err.message : String(err);
+            verdict = 'pending_verification';
+            sup.review_status = 'pending_verification';
             sup.last_reviewed_turn_id = latestTurnId;
-            sup.last_summary = `自动打回跳过（${errMsg}）`;
+            sup.last_summary = summary = `返工未发出（${errMsg}）`;
+            sup.last_findings_json = JSON.stringify(findings);
             sup.updated_at = nowIso;
             this.upsertTaskSup(sup);
             this.logEvent('review_rework_skipped', sup.last_summary, {
@@ -2487,6 +2696,8 @@ export class StewardSupervisionService {
               threadId,
               turnId: latestTurnId,
             });
+          } finally {
+            this.sendingRework.delete(taskId);
           }
         }
       }
@@ -2505,7 +2716,7 @@ export class StewardSupervisionService {
         threadId,
         turnId: latestTurnId,
       });
-      this.opts.dispatch.notifyMainWake(task.id, {
+      this.notifyParent(task.id, {
         reason: 'idle',
         turnId: latestTurnId,
         reviewSummary: sup.last_summary,
@@ -2591,7 +2802,6 @@ export class StewardSupervisionService {
   }
 
   private ruleReviewTask(
-    task: StewardTaskRecord,
     replyText: string,
     closeout: WorkerCloseout | null,
   ): { verdict: 'pending_verification' | 'rework'; findings: StewardReviewFinding[]; summary: string } {
@@ -2623,16 +2833,6 @@ export class StewardSupervisionService {
           severity: 'blocking',
           criterion: 'closeout.verified',
           detail: '缺少可复核的验证证据（verified 为空或 untested）',
-        });
-      }
-    } else if (task.doneWhen.length > 0) {
-      const hasEvidenceSignal =
-        /(?:pass(?:ed)?|tests?\s+ok|exit\s+code\s+0|verified|通过|验证通过|构建成功|typecheck)/i.test(replyText);
-      if (!hasEvidenceSignal) {
-        findings.push({
-          severity: 'blocking',
-          criterion: 'done_when_evidence',
-          detail: `缺少结构化结项自述与验证证据，无法确认 ${task.doneWhen.length} 条验收标准已满足`,
         });
       }
     }
@@ -2752,10 +2952,14 @@ export class StewardSupervisionService {
     return { threadId, dismissed: true };
   }
 
-  dismissAlert(threadIdRaw: string): { threadId: string; dismissed: boolean } {
+  dismissAlert(
+    threadIdRaw: string,
+    opts: { resumeAuthFence?: boolean } = {},
+  ): { threadId: string; dismissed: boolean; resumedLoopScopeKey?: string | null } {
     const threadId = (threadIdRaw ?? '').trim();
     const state = this.getState(threadId);
     if (!state || !state.alert_kind) throw new HttpError(404, 'supervision_alert_not_found');
+    const previousKind = state.alert_kind;
     state.alert_dismissed_turn_id = state.alert_turn_id ?? state.last_turn_id;
     state.alert_kind = null;
     state.alert_turn_id = null;
@@ -2763,7 +2967,43 @@ export class StewardSupervisionService {
     state.alert_detail = null;
     state.updated_at = new Date(this.now()).toISOString();
     this.upsertState(state);
-    return { threadId, dismissed: true };
+
+    let resumedLoopScopeKey: string | null = null;
+    if (opts.resumeAuthFence && (previousKind === 'auth_expired' || previousKind === 'usage_limit')) {
+      const task = this.opts.dispatch.latestTaskForThread(threadId);
+      if (task?.returnRoute?.channel === 'main_conversation') {
+        try {
+          this.opts.dispatch.assertMainRouteBinding(task.returnRoute);
+        } catch {
+          return { threadId, dismissed: true, resumedLoopScopeKey: null };
+        }
+        const loopScope = {
+          goalId: task.returnRoute.goalId ?? null,
+          parentThreadId: task.returnRoute.parentThreadId ?? task.returnRoute.originId ?? null,
+        };
+        const scope = this.opts.dispatch.resolveMainScope(loopScope);
+        const policy = this.readLoopPolicy(scope);
+        // Only lift a fence automatically created by the matching auth/quota error; never override an owner revoke.
+        if (policy && !policy.enabled && policy.pausedReason === previousKind &&
+            (!scope.goalInstanceId || policy.scopeKey === this.loopPolicyKey(scope))) {
+          const nowIso = new Date(this.now()).toISOString();
+          this.opts.store.db
+            .prepare(
+              `UPDATE steward_loop_supervision_policy
+               SET auto_grant = 1, paused_reason = NULL, updated_at = ?
+               WHERE scope_key = ?`,
+            )
+            .run(nowIso, policy.scopeKey);
+          this.logEvent(
+            'loop_supervision_resumed',
+            `账号恢复后已解除 ${previousKind} 暂停围栏（${policy.scopeKey}）`,
+            { taskId: task.id, threadId },
+          );
+          resumedLoopScopeKey = policy.scopeKey;
+        }
+      }
+    }
+    return { threadId, dismissed: true, ...(resumedLoopScopeKey ? { resumedLoopScopeKey } : {}) };
   }
 
   /** Shared read/automatic-effect exit rule; dismissal never means acceptance. */
@@ -2783,8 +3023,17 @@ export class StewardSupervisionService {
     if (this.isTaskReviewInactive(taskId)) throw new HttpError(409, 'task_review_inactive');
   }
 
+  /** Check the displayed report before any owner action, including rework budget changes. */
+  assertReviewTurn(taskId: string, expected: unknown): void {
+    const task = this.opts.dispatch.getTask(taskId);
+    if (!task) throw new HttpError(404, 'task_not_found');
+    if (!this.opts.dispatch.isCurrentReviewTurn(task, expected)) {
+      throw new HttpError(409, 'task_review_inactive');
+    }
+  }
+
   /** Owner-only bulk decisions, isolated per item and never inferred from Worker closeout prose. */
-  async reviewTasksBatch(input: { taskIds: unknown; action: unknown; reason?: unknown }): Promise<StewardBatchReviewResult> {
+  async reviewTasksBatch(input: { expectedLastTurnIds?: unknown; taskIds: unknown; action: unknown; reason?: unknown }): Promise<StewardBatchReviewResult> {
     if (input.action !== 'accept' && input.action !== 'dismiss') throw new HttpError(400, 'invalid_review_action');
     if (!Array.isArray(input.taskIds) || input.taskIds.length === 0 ||
       input.taskIds.some(id => typeof id !== 'string' || !id.trim())) {
@@ -2801,6 +3050,13 @@ export class StewardSupervisionService {
         const task = this.opts.dispatch.getTask(taskId);
         if (!task) throw new HttpError(404, 'task_not_found');
         this.assertTaskReviewActive(taskId);
+        const expected = input.expectedLastTurnIds;
+        if (expected !== undefined) {
+          if (!expected || typeof expected !== 'object' || Array.isArray(expected) || !Object.hasOwn(expected, taskId)) {
+            throw new HttpError(409, 'task_review_inactive');
+          }
+          this.assertReviewTurn(taskId, (expected as Record<string, unknown>)[taskId]);
+        }
         if (task.status !== 'idle' || task.readonly || task.doneWhen.length === 0) {
           throw new HttpError(409, `task_not_reviewable:${task.status}`);
         }
@@ -2857,17 +3113,9 @@ export class StewardSupervisionService {
       });
     }
 
-    // Owner explicitly requests one additional rework round past the automatic cap.
-    const sup = this.getTaskSup(taskId);
-    if (sup && sup.rework_count >= MAX_REVIEW_REWORK_ROUNDS) {
-      sup.rework_count = MAX_REVIEW_REWORK_ROUNDS - 1;
-      sup.review_status = 'pending';
-      sup.escalated_at = null;
-      sup.updated_at = new Date(this.now()).toISOString();
-      this.upsertTaskSup(sup);
-    }
     return this.reviewTask(taskId, {
       verdict: 'rework',
+      ownerRework: true,
       summary: feedback?.trim() || '老板要求继续返工修正',
       findings: [
         {
@@ -2914,6 +3162,10 @@ export class StewardSupervisionService {
       if (this.opts.dispatch.isThreadFenced(row.thread_id)) continue;
       const thread = this.opts.store.getThread(row.thread_id);
       if (!thread || thread.doneAt || thread.archivedAt) continue;
+      const loginInfo =
+        typeof this.opts.manager.agentLoginInfo === 'function'
+          ? this.opts.manager.agentLoginInfo(thread.agent)
+          : null;
       out.push({
         id: `alert:${row.thread_id}:${row.alert_turn_id ?? 'cur'}`,
         alertKind: row.alert_kind as StewardSupervisionAlert['alertKind'],
@@ -2924,6 +3176,9 @@ export class StewardSupervisionService {
         detail: row.alert_detail,
         retryCount: row.retry_count,
         detectedAt: row.updated_at,
+        agentId: thread.agent,
+        agentLabel: loginInfo?.label ?? thread.agent,
+        reloginMode: loginInfo?.login ?? null,
       });
     }
     return out;
@@ -2962,7 +3217,9 @@ export class StewardSupervisionService {
       const task = this.opts.dispatch.getTask(row.task_id);
       if (!task || task.status === 'completed' || task.status === 'cancelled' || task.supervisionFenced || task.promotedGoalId !== null ||
         this.isTaskReviewInactive(task.id) || (task.threadId && this.opts.dispatch.isThreadFenced(task.threadId))) continue;
+      if (task.threadId && !this.opts.dispatch.isCurrentReviewTurn(task, row.last_reviewed_turn_id)) continue;
       out.push({
+        turnId: row.last_reviewed_turn_id,
         id: `review_escalated:${task.id}`,
         taskId: task.id,
         threadId: task.threadId,
@@ -2978,14 +3235,23 @@ export class StewardSupervisionService {
     return out;
   }
 
-  getCloseoutForThread(threadId: string): WorkerCloseout | null {
-    const row = this.getState(threadId);
-    if (!row?.closeout_json) return null;
-    try {
-      return JSON.parse(row.closeout_json) as WorkerCloseout;
-    } catch {
-      return null;
+  /** Only the current task turn may supply a self-report, verdict or scheduled retry. */
+  currentTaskEvidence(task: StewardTaskRecord) {
+    const { threadId, lastTurnId } = task;
+    if (!threadId || !lastTurnId || this.opts.store.latestStartedTurn(threadId)?.turnId !== lastTurnId) return null;
+    const state = this.getState(threadId);
+    const review = this.getTaskReviewState(task.id);
+    let closeout: WorkerCloseout | null = null;
+    if (state?.closeout_json && state.closeout_turn_id === lastTurnId) {
+      try {
+        closeout = JSON.parse(state.closeout_json) as WorkerCloseout;
+      } catch { /* Missing historical evidence stays unknown. */ }
     }
+    return {
+      closeout,
+      review: review?.lastReviewedTurnId === lastTurnId ? review : null,
+      nextRetryAt: state?.last_turn_id === lastTurnId && !task.supervisionFenced ? state.next_retry_at : null,
+    };
   }
 
   getTaskReviewState(taskId: string): {
@@ -3008,10 +3274,23 @@ export class StewardSupervisionService {
     };
   }
 
-  status(): StewardSupervisionStatus {
+  listScheduledRetries(): StewardSupervisionStatus['scheduledRetries'] {
     const retryRows = this.opts.store.db
       .prepare(`SELECT * FROM steward_supervision_state WHERE next_retry_at IS NOT NULL ORDER BY next_retry_at ASC`)
       .all() as unknown as SupervisionStateRow[];
+    return retryRows
+        .filter((r) => !this.opts.dispatch.isThreadFenced(r.thread_id))
+        .map((r) => ({
+          threadId: r.thread_id,
+          threadTitle: this.opts.store.getThread(r.thread_id)?.title ?? r.thread_id,
+          turnId: r.last_turn_id,
+          retryCount: r.retry_count,
+          nextRetryAt: r.next_retry_at!,
+          lastError: r.last_error,
+        }));
+  }
+
+  status(): StewardSupervisionStatus {
     const eventRows = this.opts.store.db
       .prepare(`SELECT * FROM steward_supervision_events ORDER BY id DESC LIMIT 30`)
       .all() as unknown as SupervisionEventRow[];
@@ -3025,16 +3304,7 @@ export class StewardSupervisionService {
       activeAlerts: this.getActiveAlerts(),
       pendingQuestions: this.getPendingFreeTextQuestions(),
       escalatedReviews: this.getEscalatedReviews(),
-      scheduledRetries: retryRows
-        .filter((r) => !this.opts.dispatch.isThreadFenced(r.thread_id))
-        .map((r) => ({
-          threadId: r.thread_id,
-          threadTitle: this.opts.store.getThread(r.thread_id)?.title ?? r.thread_id,
-          turnId: r.last_turn_id,
-          retryCount: r.retry_count,
-          nextRetryAt: r.next_retry_at!,
-          lastError: r.last_error,
-        })),
+      scheduledRetries: this.listScheduledRetries(),
       recentEvents: eventRows.map((e) => ({
         id: e.id,
         kind: e.kind,

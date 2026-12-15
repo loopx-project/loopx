@@ -14,6 +14,7 @@ import {
   MAX_TODO_FOLD_OPEN_OBLIGATIONS,
   SEMANTIC_UNIT_ANCHOR_SCHEMA_VERSION,
   SEMANTIC_UNIT_FOLD_SWAP_SCHEMA_VERSION,
+  codexRevertBounds,
   evaluateHostHistoryErasureSafety,
   evaluateObsNextCommand,
   exceedsSemanticUnitFactBudget,
@@ -1289,12 +1290,15 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
     has_open_obligations: receiptOpenObligations.length > 0,
   });
 
+  const nativeBounds = hostId === "codex-app-server" ? codexRevertBounds(rawAnchor?.native_revert) : null;
   let fallbackReason: string | null = null;
   if (!quiescentBoundary) fallbackReason = "non_quiescent_boundary";
   else if (erasureSafety !== null && !erasureSafety.erasesNativeHistory) {
     fallbackReason = erasureSafety.fallbackReason ?? "native_resume_retains_history";
   }
   else if (anchorValidError !== null || anchor === null) fallbackReason = anchorValidError ?? "missing_anchor";
+  else if (hostId === "codex-app-server" && erasureSafety?.executionMode === "in_session_surface_replace"
+    && !nativeBounds) fallbackReason = "missing_revert_anchor";
   else if (prefixDigestInvalid || prefixDigest === null) fallbackReason = "invalid_prefix_digest";
   else if (anchor.todo_id !== todo_id) fallbackReason = "todo_id_mismatch";
   else if (anchor.turn_instance_id !== turn_instance_id) fallbackReason = "turn_instance_mismatch";
@@ -1338,6 +1342,7 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
         end_step: nowStepIndex,
         start_surface_seq: anchorSurfaceSeq,
         end_surface_seq: nowSurfaceSeq,
+        ...nativeBounds,
       }
     : null;
 
@@ -1429,7 +1434,13 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
     amortized_net_savings_tokens: tokenGate.amortized_net_savings_tokens,
     min_net_savings_tokens: tokenGate.min_net_savings_tokens,
     tokenizer: tokenGate.tokenizer,
-    ...(erasureSafety !== null ? {history_erasure_mode: erasureSafety.executionMode} : {}),
+    ...(erasureSafety !== null
+      ? {
+          history_erasure_mode: hostId === "codex-app-server" && fallbackReason !== null
+            ? "retain_native_keep_raw" : erasureSafety.executionMode,
+          host_capabilities: [...erasureSafety.hostCapabilities],
+        }
+      : {}),
   };
 
   if (fallbackReason !== null) {

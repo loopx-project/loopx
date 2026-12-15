@@ -124,6 +124,8 @@ export interface SendPromptParams {
   readonly inputId?: string;
   readonly turnId?: string;
   readonly codexChatAnswer?: boolean;
+  readonly expectedModel?: string;
+  readonly expectedEffort?: string;
   readonly images?: readonly InputImage[];
   readonly timeoutMs?: number;
   readonly grant?: TurnCapabilityGrantInput;
@@ -143,6 +145,7 @@ export interface SteerOrQueueParams {
   readonly inputId?: string;
   readonly expectedTurnId?: string;
   readonly requireSteer?: boolean;
+  readonly images?: readonly InputImage[];
 }
 
 export interface ReadRecordsParams {
@@ -193,6 +196,7 @@ interface ManagedSessionEntry {
   activeTurnAbort: AbortController | null;
   activeTurnAbortOutcome: Promise<ActiveTurnAbortOutcome> | null;
   activeTurnId: string | null;
+  activeCodexPrompt?: ReturnType<Session["prompt"]>;
   readonly expectedMaxTokens?: number;
   turnBudgetError: EffectRuntimeRequestError | null;
   readonly cleanupOverlay?: (() => void) | null;
@@ -572,17 +576,7 @@ function decodeTurnGrantInput(raw: unknown): TurnCapabilityGrantInput {
   };
 }
 
-export function decodeSendPromptParams(raw: Record<string, unknown>): SendPromptParams {
-  const sessionKey = requireNonEmptyString(
-    raw.session_key !== undefined ? raw.session_key : raw.sessionKey,
-    "session_key",
-  );
-  const inputId = optionalStringField(raw, "input_id", "inputId");
-  const turnId = optionalStringField(raw, "turn_id", "turnId");
-  const timeoutMs = optionalNumberField(raw, "timeout_ms", "timeoutMs");
-  if (timeoutMs !== undefined && timeoutMs <= 0) {
-    throw new EffectRuntimeRequestError("timeout_ms must be a positive number", "invalid_request");
-  }
+function decodePromptInput(raw: Record<string, unknown>) {
   let images: InputImage[] | undefined;
   const rawImages = raw.images;
   if (rawImages !== undefined && rawImages !== null) {
@@ -603,6 +597,49 @@ export function decodeSendPromptParams(raw: Record<string, unknown>): SendPrompt
     }
   }
   const input = images?.length && typeof raw.input === "string" ? raw.input : requireNonEmptyString(raw.input, "input");
+  return { input, images };
+}
+
+// The hub reserves the Turn before the native prompt RPC returns. Wait only
+// for that RPC, never a later Turn or a model answer.
+async function codexSteeringTarget(prompt: ReturnType<Session["prompt"]>): Promise<string> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([prompt, new Promise<null>(resolve => {
+      timer = setTimeout(() => resolve(null), 5_000);
+    })]);
+    const ack = result?.response.body;
+    const turn = ack?.kind === "accepted" && isPlainRecord(ack.native) ? ack.native.turn : null;
+    if (!isPlainRecord(turn) || typeof turn.id !== "string" || !turn.id) {
+      throw new EffectRuntimeRequestError("Codex has no confirmed prompt", "oar_steer_unavailable");
+    }
+    return turn.id;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function decodeSteeringInput(value: unknown): Pick<SteerOrQueueParams, "input" | "images"> {
+  if (!isPlainRecord(value)) return { input: requireNonEmptyString(value, "input") };
+  const { input, images } = decodePromptInput(value);
+  if (!images?.length) throw new EffectRuntimeRequestError("Missing steering images", "invalid_request");
+  return { input, images };
+}
+
+export function decodeSendPromptParams(raw: Record<string, unknown>): SendPromptParams {
+  const sessionKey = requireNonEmptyString(
+    raw.session_key !== undefined ? raw.session_key : raw.sessionKey,
+    "session_key",
+  );
+  const inputId = optionalStringField(raw, "input_id", "inputId");
+  const turnId = optionalStringField(raw, "turn_id", "turnId");
+  const timeoutMs = optionalNumberField(raw, "timeout_ms", "timeoutMs");
+  if (timeoutMs !== undefined && timeoutMs <= 0) {
+    throw new EffectRuntimeRequestError("timeout_ms must be a positive number", "invalid_request");
+  }
+  const { input, images } = decodePromptInput(raw);
+  const expectedModel = optionalStringField(raw, "expected_model", "expectedModel");
+  const expectedEffort = optionalStringField(raw, "expected_effort", "expectedEffort");
   const grant = raw.grant !== undefined && raw.grant !== null ? decodeTurnGrantInput(raw.grant) : undefined;
   return {
     sessionKey,
@@ -610,6 +647,8 @@ export function decodeSendPromptParams(raw: Record<string, unknown>): SendPrompt
     ...(inputId !== undefined ? { inputId } : {}),
     ...(turnId !== undefined ? { turnId } : {}),
     ...(optionalBooleanField(raw, "codex_chat_answer", "codexChatAnswer") ? { codexChatAnswer: true } : {}),
+    ...(expectedModel !== undefined ? { expectedModel } : {}),
+    ...(expectedEffort !== undefined ? { expectedEffort } : {}),
     ...(images !== undefined && images.length > 0 ? { images } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(grant !== undefined ? { grant } : {}),
@@ -722,15 +761,6 @@ function extractAcpHandshakeMetadata(records: readonly RawEvent[]): {
   return { configOptions, models, agentCapabilities };
 }
 
-/**
- * Upstream-pending shim: verify native sandbox readback on Codex resume/fork.
- *
- * Removal trigger: for ordinary `read_only` / `workspace_write` sessions, once
- * `@botiverse/oar` publishes `#1337` (per-session `options.env.OAR_CODEX_SANDBOX`)
- * to npm and `session_policy.ts` stops using `nativePermissions: "inherit"`,
- * OAR forwards `sandbox` directly on `thread/resume` and `thread/fork`; retain
- * readback confirmation only for `writeDirectory` custom profiles.
- */
 function canonicalizeBoundaryPath(baseDir: string, target: string): string {
   let cursor = path.resolve(baseDir, target);
   const tail: string[] = [];
@@ -759,8 +789,7 @@ function assertCodexResumePermissions(params: OpenOarSessionParams, session: Ses
   if (params.resume === undefined
     || params.permissionMode === "inherit"
     || params.permissionMode === "unrestricted_explicit") return;
-  // OAR preserves native rollout permissions on resume/fork ahead of CLI -c
-  // overrides. Admit only a native readback within the requested boundary.
+  // Check the effective sandbox before sending input, including after a read-only choice.
   const frames = session.records();
   let sandbox: Record<string, unknown> | null = null;
   for (const record of frames) {
@@ -774,7 +803,7 @@ function assertCodexResumePermissions(params: OpenOarSessionParams, session: Ses
       "oar_unsupported_session_option",
     );
   }
-  if (sandbox?.type === "readOnly") return;
+  if (sandbox?.type === "readOnly" && (params.permissionMode === "read_only" || params.writeDirectory)) return;
   if (params.permissionMode !== "read_only" && !params.writeDirectory && sandbox?.type === "workspaceWrite") {
     const allowed = [params.cwd, ...(params.additionalDirectories ?? [])].map((dir) =>
       canonicalizeBoundaryPath(params.cwd, dir),
@@ -1408,6 +1437,15 @@ export class OarSessionHub {
         "oar_session_busy",
       );
     }
+    // A provider can push a configuration update after the caller's status
+    // check. Compare again before claiming a Turn or issuing its tool grant.
+    if ((params.expectedModel !== undefined && entry.session.model().value !== params.expectedModel)
+        || (params.expectedEffort !== undefined && entry.session.effort().value !== params.expectedEffort)) {
+      throw new EffectRuntimeRequestError(
+        "OAR could not confirm the requested model or reasoning effort before dispatch",
+        "oar_model_confirmation_failed",
+      );
+    }
     entry.lastActivityMs = Date.now();
     const turnAbort = new AbortController();
     const turnId = (params.turnId ?? `oar-turn-${randomUUID().replaceAll("-", "").slice(0, 12)}`).trim();
@@ -1477,6 +1515,13 @@ export class OarSessionHub {
       : null;
     const promptSession = new Proxy(entry.session, {
       get(target, prop) {
+        if (prop === "prompt" && entry.runtimeId === "codex") {
+          return (...args: Parameters<Session["prompt"]>) => {
+            const started = target.prompt(...args);
+            entry.activeCodexPrompt = started;
+            return started;
+          };
+        }
         if (prop === "abort") {
           return async (): Promise<ControlOutcome> => {
             try {
@@ -1584,6 +1629,7 @@ export class OarSessionHub {
         entry.activeTurnAbort = null;
         entry.activeTurnAbortOutcome = null;
         entry.activeTurnId = null;
+        entry.activeCodexPrompt = undefined;
         entry.activeTurnPersistence = null;
       }
       entry.lastActivityMs = Date.now();
@@ -1630,6 +1676,10 @@ export class OarSessionHub {
         );
       }
     }
+    // Temporary local files must be consumed by the named active Turn, never queued.
+    if (params.images?.length && (!params.requireSteer || !params.expectedTurnId || entry.runtimeId !== "codex")) {
+      throw new EffectRuntimeRequestError("Images require live Codex steering", "invalid_request");
+    }
     let result: Awaited<ReturnType<Session["steerOrQueue"]>>;
     try {
       if (params.requireSteer === true) {
@@ -1639,9 +1689,18 @@ export class OarSessionHub {
             "oar_steer_unavailable",
           );
         }
+        const prompt = entry.activeCodexPrompt;
+        const codexTarget = prompt ? await codexSteeringTarget(prompt) : undefined;
+        if (prompt && (entry.activeCodexPrompt !== prompt || entry.activeTurnId !== activeTurnId ||
+                       this.sessions.get(params.sessionKey) !== entry)) {
+          throw new EffectRuntimeRequestError("Codex prompt ended before steering", "oar_turn_mismatch");
+        }
         const outcome = await entry.session.steer(
           params.input,
-          normalizedInputId !== undefined ? { inputId: normalizedInputId } : undefined,
+          normalizedInputId !== undefined || params.images?.length ? {
+            ...(normalizedInputId !== undefined ? { inputId: normalizedInputId } : {}),
+            ...(params.images?.length ? { images: params.images } : {}),
+          } : undefined,
         );
         if (outcome.kind !== "accepted") {
           throw new EffectRuntimeRequestError(
@@ -1649,7 +1708,14 @@ export class OarSessionHub {
             "oar_steer_not_accepted",
           );
         }
-        if (params.expectedTurnId !== undefined && entry.activeTurnId !== params.expectedTurnId) {
+        // Codex can emit turn/completed in the same read as the steering reply.
+        // Only the captured root native ID can settle that raced completion.
+        const ack = outcome.response.body;
+        const nativeId = ack.kind === "accepted" && isPlainRecord(ack.native) ? ack.native.turnId : undefined;
+        const matchedCompletion = entry.activeTurnId === null && this.sessions.get(params.sessionKey) === entry &&
+          codexTarget && nativeId === codexTarget;
+        if ((codexTarget && nativeId !== codexTarget) ||
+            (params.expectedTurnId !== undefined && entry.activeTurnId !== params.expectedTurnId && !matchedCompletion)) {
           throw new EffectRuntimeRequestError(
             `Active turn changed while steering '${params.expectedTurnId}'`,
             "oar_turn_mismatch",

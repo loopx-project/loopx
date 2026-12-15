@@ -1340,6 +1340,9 @@ def test_restart_wake_reserves_peer_mail_arriving_during_admission(tmp_path, mon
             assert all(end - start <= 128 for start, end in page_requests)
             if total_steps > 140:
                 assert [start for start, _ in page_requests if start <= receipt_step] == [0, 64, 128, 192, 256]
+            if total_steps == 1:
+                # Model a completed planner response before the next wake arrives.
+                visible.append(idle_step(len(visible)))
 
             request(runtime, registry, goal, sender, receiver, "after-recovery", brief)
             clock[0] += host_runtime.MIN_INBOX_WAKE_COOLDOWN_SECONDS + 1
@@ -1871,3 +1874,92 @@ print(json.dumps(host_runtime.heartbeat_tick(Namespace(**packet['args']))))
     )
     ack_payload = json.loads(ack_proc.stdout)
     assert ack_payload["ok"] is True
+
+
+def test_probe_pending_inbox_attention_paginates_beyond_twenty_returns_with_read_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """probe_pending_inbox_attention must see all peer_returns beyond page 1 without shifting-window drift."""
+    from loopx.capabilities.manager_context.roundtrip import report
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration.peers import read_inbox, request
+
+    _isolate_env(tmp_path, monkeypatch)
+    registry = tmp_path / "registry.json"
+    runtime = tmp_path / "runtime"
+    goal, requester, peer = "maint", "builder", "reviewer"
+    registry.write_text(
+        json.dumps(
+            {
+                "goals": [
+                    {
+                        "id": goal,
+                        "repo": str(tmp_path),
+                        "status": "active",
+                        "coordination": {"registered_agents": [requester, peer]},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    brief = {
+        "schema_version": "collaboration_brief_v0",
+        "purpose": "Review slice",
+        "context": "Check pagination parity",
+        "constraints": [],
+        "inputs": [],
+        "acceptance": ["Return verdict"],
+        "return_requirement": "Report conclusion",
+    }
+
+    # Seed 25 unconsumed peer returns (> 20-item page size) plus 1 incoming unassessed request.
+    created_return_ids: set[str] = set()
+    for index in range(25):
+        req = request(runtime, registry, goal, requester, peer, f"op-ret-{index:02d}", brief)
+        acknowledge(runtime, goal, peer, req["request_id"], "adopt", "Reviewing", registry=registry)
+        report(runtime, goal, peer, req["request_id"], "conclusion", f"Verdict {index}", registry=registry)
+        created_return_ids.add(req["request_id"])
+    incoming = request(runtime, registry, goal, peer, requester, "op-in-01", brief)
+
+    # Read-only paginated manager-inbox read --attention-only must see the exact same 25 returns + 1 incoming.
+    seen_returns: set[str] = set()
+    cursor = None
+    pages = 0
+    while True:
+        page = read_inbox(
+            runtime, registry, goal, requester, workspace=tmp_path, cursor=cursor, attention_only=True
+        )
+        pages += 1
+        pr = page.get("peer_returns") or {}
+        for item in pr.get("items", []):
+            seen_returns.add(item["request_id"])
+            assert "read_token" not in item
+        cursor = pr.get("next_cursor")
+        if not cursor or pages >= 10:
+            break
+    assert pages == 2
+    assert seen_returns == created_return_ids
+
+    probe_25 = probe_pending_inbox_attention(
+        runtime_root=runtime, registry_path=registry, goal_id=goal, agent_id=requester
+    )
+    assert probe_25.status == "pending"
+    assert probe_25.digest is not None
+    # 25 peer returns + 1 unassessed incoming request = 26 unique signals (no 20-item truncation!).
+    assert len(probe_25.signal_keys) == 26
+
+    # Adding a 26th peer return must preserve all 26 prior signal_keys and add exactly 1 new key.
+    extra = request(runtime, registry, goal, requester, peer, "op-ret-25", brief)
+    acknowledge(runtime, goal, peer, extra["request_id"], "adopt", "Reviewing", registry=registry)
+    report(runtime, goal, peer, extra["request_id"], "conclusion", "Verdict 25", registry=registry)
+    probe_26 = probe_pending_inbox_attention(
+        runtime_root=runtime, registry_path=registry, goal_id=goal, agent_id=requester
+    )
+    assert probe_26.status == "pending"
+    assert len(probe_26.signal_keys) == 27
+    assert set(probe_25.signal_keys).issubset(set(probe_26.signal_keys))
+    assert probe_26.digest != probe_25.digest
+
+    # Verify probe_pending_inbox_attention stayed read-only (did not record model_turn on deliveries).
+    assert incoming["request_id"] not in seen_returns

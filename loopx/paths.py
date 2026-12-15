@@ -166,6 +166,22 @@ def _is_redirected_path(path: Path) -> bool:
     return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
 
+_WORKBENCH_SIBLING_DIRS = frozenset({"workbench", "loochat"})
+
+
+def _is_default_root_sibling_workspace(root: Path, path: Path) -> bool:
+    """LoopX Workbench keeps standalone workspace state under ~/.loopx/workbench
+    (and legacy ~/.loopx/loochat) independently of Core's Goal runtime route.
+    Only real, unlinked directories directly under DEFAULT_RUNTIME_ROOT qualify.
+    """
+    return (
+        root == DEFAULT_RUNTIME_ROOT
+        and path.name in _WORKBENCH_SIBLING_DIRS
+        and not _is_redirected_path(path)
+        and path.is_dir()
+    )
+
+
 def _runtime_root_has_machine_state(root: Path) -> bool:
     """Separate a HOME project's declared files from machine-owned state."""
 
@@ -201,7 +217,9 @@ def _runtime_root_has_machine_state(root: Path) -> bool:
         ):
             project_owned.add(goal_root.name)
     return any(
-        child.name not in project_owned and not _is_route_observation(child)
+        child.name not in project_owned
+        and not _is_route_observation(child)
+        and not _is_default_root_sibling_workspace(root, child)
         for child in root.iterdir()
     )
 

@@ -1,7 +1,8 @@
 """Tests for Slice 2a + 2b: Core managed turns and steering on OAR Antigravity (agy-cli)."""
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -54,6 +55,7 @@ class _FakeOarClient:
         self.closed: list[str] = []
         self.live_sessions: set[str] = set()
         self._native_ids: dict[str, str] = {}
+        self.selections: dict[str, dict[str, object]] = {}
 
     def open_session(self, params: dict[str, object], **_kwargs: object) -> dict[str, object]:
         self.opens.append(dict(params))
@@ -61,12 +63,11 @@ class _FakeOarClient:
         native_id = str(params.get("resume") or f"native-agy-{len(self.opens)}")
         self.live_sessions.add(key)
         self._native_ids[key] = native_id
-        return {
-            "session_key": key,
-            "native_session_id": native_id,
+        self.selections[key] = {
             "model": params.get("model") or "gemini-4-argon",
             "effort": params.get("effort") or "high",
         }
+        return {"session_key": key, "native_session_id": native_id, **self.selections[key]}
 
     def prompt_stream(
         self,
@@ -82,12 +83,13 @@ class _FakeOarClient:
         else:
             resolved = params() if callable(params) else dict(params)
         self.prompts.append(dict(resolved))
+        session_key = str(resolved.get("sessionKey") or resolved.get("session_key") or "")
+        native_id = self._native_ids.get(session_key, "native-agy-1")
+        on_event({"kind": "turn_started", "sessionId": native_id, "agentPath": []})
         if self.prompt_started is not None:
             self.prompt_started.set()
         if self.block_prompt_until is not None:
             assert self.block_prompt_until.wait(timeout=10.0)
-        session_key = str(resolved.get("sessionKey") or resolved.get("session_key") or "")
-        native_id = self._native_ids.get(session_key, "native-agy-1")
         text = self.responses.pop(0) if self.responses else "Done."
         on_event({"kind": "text_delta", "sessionId": native_id, "agentPath": [], "text": text})
         return {
@@ -135,6 +137,7 @@ class _FakeOarClient:
             "session_key": session_key,
             "status": {"kind": "idle" if live else "exited"},
             "exited": not live,
+            **self.selections.get(session_key, {}),
         }
 
     def close_session(self, session_key: str, **_kwargs: object) -> None:
@@ -147,6 +150,265 @@ def _install_fake_cli(tmp_path: Path, name: str, monkeypatch: pytest.MonkeyPatch
     binary.touch(mode=0o700)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", ""))
     return binary
+
+
+def test_managed_oar_requires_the_selected_model_and_effort_on_open_and_restore(
+    steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_cli(tmp_path, "agy", monkeypatch)
+    original_id, managed = original(steward)
+    store, runtime, _, _, binding, *_ = steward
+    plan = managed.prepare(binding["binding_id"], session_id=original_id)["plan"]
+    actor = managed.prepare(
+        binding["binding_id"], session_id=original_id, expected_plan_id=plan["plan_id"], execute=True,
+    )["actor"]
+    workspace = Path(load_goal_from_registry(runtime.registry_path, actor["goal_id"])["repo"])
+    client = _FakeOarClient()
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: client)
+    handshake = client.open_session
+    selection = {"model": "gemini-4-carbon", "effort": "high"}
+    observed = dict(selection)
+
+    def open_session(params):
+        return {**handshake(params), **observed}
+
+    monkeypatch.setattr(client, "open_session", open_session)
+
+    def create():
+        return runtime.open_session(
+            goal_id=actor["goal_id"], agent_id="agy-cli", work_dir=workspace,
+            objective="Check the selected model", managed_agent_id=actor["agent_id"], mode="new",
+            agent_model_id=selection["model"], agent_reasoning_effort=selection["effort"],
+        )
+
+    before = store.list_sessions(goal_id=actor["goal_id"])
+    mismatches = ({"model": "gemini-4-neon"}, {"model": None}, {"effort": "low"}, {"effort": None})
+    for mismatch in mismatches:
+        observed = {**selection, **mismatch}
+        with pytest.raises(CodexChatAgentError) as exc:
+            create()
+        assert exc.value.error_code == "unsupported_configuration"
+        assert store.list_sessions(goal_id=actor["goal_id"]) == before
+        assert not client.live_sessions and not client.prompts
+
+    observed = dict(selection)
+    session, resumed = create()
+    assert not resumed
+    sid = session["session_id"]
+    original_thread = session["upstream_thread_id"]
+    history = store.messages(sid)
+    runtime.adapters.pop(sid).close_session()
+
+    def restore():
+        return runtime._ensure_adapter(store.load_session(sid), work_dir=workspace, objective="Resume")
+
+    for mismatch in mismatches:
+        observed = {**selection, **mismatch}
+        with pytest.raises(CodexChatAgentError) as exc:
+            restore()
+        assert exc.value.error_code == "resume_failed"
+        saved = store.load_session(sid)
+        assert saved["status"] == "resume_failed" and saved["upstream_thread_id"] == original_thread
+        assert saved["agent_model_id"] == saved["requested_agent_model_id"] == selection["model"]
+        assert saved["agent_reasoning_effort"] == saved["requested_agent_reasoning_effort"] == selection["effort"]
+        assert sid not in runtime.adapters and not client.live_sessions and not client.prompts
+        assert store.messages(sid) == history
+
+    # Idle ACP sessions can change their selection without changing thread or key.
+    observed = dict(selection)
+    for mismatch in mismatches:
+        current = restore()
+        assert restore() is current
+        key, = client.live_sessions
+        client.selections[key].update(mismatch)
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "session_telemetry", lambda key, **_: {
+                "session_key": key, "status": {"kind": "running"}, **client.selections[key],
+            })
+            assert current.healthcheck()  # A running handle still owns the active Turn.
+        replacement = restore()
+        assert replacement is not current and key in client.closed
+        assert replacement.upstream_thread_id == original_thread
+        assert len(client.live_sessions) == 1 and not client.prompts and store.messages(sid) == history
+    key, = client.live_sessions
+    client.selections[key]["model"] = "gemini-4-neon"
+    observed = {**selection, "model": "gemini-4-neon"}
+    with pytest.raises(CodexChatAgentError) as exc:
+        restore()
+    assert exc.value.error_code == "resume_failed"
+    assert not client.live_sessions and not client.prompts and store.messages(sid) == history
+
+    # Older sessions can retain a provider fallback alongside the user's pin.
+    store.update_session(sid, agent_model_id="gemini-4-neon", agent_reasoning_effort="low")
+    observed = dict(selection)
+    adapter = restore()
+    assert adapter.upstream_thread_id == original_thread and store.load_session(sid)["status"] == "ready"
+    restored = store.load_session(sid)
+    assert restored["agent_model_id"] == selection["model"] and restored["agent_reasoning_effort"] == selection["effort"]
+    assert all(p["resume"] == original_thread for p in client.opens[len(mismatches) + 1:])
+    assert all(p["model"] == selection["model"] and p["effort"] == selection["effort"] for p in client.opens)
+    assert len(client.live_sessions) == 1 and not client.prompts and store.messages(sid) == history
+
+
+@pytest.mark.parametrize(("provider", "case"), [
+    ("file", "peer"), ("sqlite", "peer"), ("file", "non_git"), ("sqlite", "mismatch"), ("file", "mismatch"),
+    ("file", "lost_close"), ("sqlite", "wrong_key"), ("file", "changed"), ("file", "ignored"),
+    ("sqlite", "partial"), ("file", "locked"), ("sqlite", "advanced"), ("file", "hidden"),
+])
+def test_first_agy_thread_starts_in_the_admitted_peer_checkout(
+    steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, case: str,
+) -> None:
+    from loopx.capabilities.native_chat.managed_worktree import observed_worktree
+    from loopx.chat.oar_observation import managed_oar_permission
+    from tests.capabilities.test_managed_delivery_worktree import prepare_peer_repository
+    from tests.capabilities.test_managed_launch_readback import native_post
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    _install_fake_cli(tmp_path, "agy", monkeypatch)
+    original_id, managed = original(steward)
+    store, runtime, _, _, binding, *_ = steward
+    storage(runtime, provider)
+    plan = managed.prepare(binding["binding_id"], session_id=original_id)["plan"]
+    actor = managed.prepare(
+        binding["binding_id"], session_id=original_id, expected_plan_id=plan["plan_id"], execute=True,
+    )["actor"]
+    goal_id, member = actor["goal_id"], actor["agent_id"]
+    goal = load_goal_from_registry(runtime.registry_path, goal_id)
+    workspace = Path(goal["repo"]).resolve()
+    source = workspace / "managed-source.txt"
+    source.write_text("ready")
+    if case == "non_git":
+        registry = json.loads(runtime.registry_path.read_text())
+        entry = next(g for g in registry["goals"] if g["id"] == goal_id)
+        entry["coordination"]["registered_agents"].append("peer")
+        runtime.registry_path.write_text(json.dumps(registry))
+    else:
+        prepare_peer_repository(runtime, goal_id, source)
+    cli(runtime, "todo", "add", "--goal-id", goal_id, "--role", "agent",
+        "--claimed-by", member, "--priority", "P0", "--task-class", "advancement_task",
+        "--action-kind", "validate", "--text", "Check the readiness signal.", "--execute")
+    client = _FakeOarClient()
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: client)
+
+    def create():
+        return runtime.open_session(
+            goal_id=goal_id, agent_id="agy-cli", work_dir=workspace, objective="Check readiness",
+            mode="new", managed_agent_id=member, agent_model_id="gemini-4-carbon",
+            if_no_managed_session={"goal_instance_id": goal.get("goal_instance_id"), "subscription_slot": None},
+        )
+
+    if case not in {"peer", "non_git"}:
+        from tests.capabilities.test_managed_delivery_worktree import git
+
+        handshake, close = client.open_session, client.close_session
+        monkeypatch.setattr(client, "open_session", lambda params: {**handshake(params), "model": "gemini-4-neon"})
+
+        def finish_open(key, **kwargs):
+            close(key, **kwargs)
+            target = Path(client.opens[0]["cwd"])
+            if case == "lost_close":
+                raise OSError("lost acknowledgement")
+            if case == "wrong_key":
+                key = "other"
+            if case == "partial":
+                (store.sessions_root / target.parent.name.removeprefix("loopx-")).mkdir()
+            if case == "ignored":
+                exclude = workspace / ".git" / "info" / "exclude"
+                exclude.write_text("keep.local\n")
+                (target / "keep.local").write_text("private")
+            if case == "locked":
+                git(workspace, "worktree", "lock", str(target))
+            if case in {"changed", "advanced", "hidden"}:
+                if case == "hidden":
+                    git(target, "update-index", "--assume-unchanged", source.name)
+                (target / source.name).write_text("keep")
+                if case == "advanced":
+                    git(target, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                        "-c", "commit.gpgSign=false", "commit", "-am", "keep")
+            return {"schema_version": "loopx_oar_session_closed_v0", "session_key": key, "closed": True}
+
+        monkeypatch.setattr(client, "close_session", finish_open)
+        before = store.list_sessions(goal_id=goal_id)
+        with pytest.raises(CodexChatAgentError) as exc:
+            create()
+        assert exc.value.error_code == "unsupported_configuration"
+        assert store.list_sessions(goal_id=goal_id) == before and not client.live_sessions and not client.prompts
+        assert len(client.closed) == 1 and source.read_text() == "local edit"
+        target = Path(client.opens[0]["cwd"])
+        assert target != workspace
+        entries = git(workspace, "worktree", "list", "--porcelain").splitlines()
+        if case == "mismatch":
+            assert not target.exists() and f"worktree {target}" not in entries
+        else:
+            assert target.is_dir() and f"worktree {target}" in entries
+            if case == "ignored":
+                assert (target / "keep.local").read_text() == "private"
+            if case in {"changed", "advanced", "hidden"}:
+                assert (target / source.name).read_text() == "keep"
+        return
+
+    session, resumed = create()
+    if case == "non_git":
+        assert not resumed and not session.get("managed_worktree") and not client.prompts
+        assert client.opens[0]["cwd"] == str(workspace) and not (workspace / ".git").exists()
+        return
+    sid = session["session_id"]
+    assert not resumed and not session.get("continue_goal")
+    assert session["managed_workspace_path"] == str(workspace)
+    checkout = observed_worktree(store, session)
+    assert checkout and checkout != workspace and (checkout / source.name).read_text() == "ready"
+    assert source.read_text() == "local edit"
+    opened, = client.opens
+    assert opened["cwd"] == str(checkout) and not opened.get("resume")
+    assert managed_oar_permission(runtime, session)["adapter_mode"] == "unrestricted_explicit"
+    # A transient discovery error cannot prove that the member has no receiver.
+    from loopx import chat_store
+    from loopx.chat.session_open import ManagedSessionConflict
+
+    read = chat_store._read_json
+    failures = []
+
+    def fail_once(path):
+        if path == store.sessions_root / sid / "session.json" and not failures:
+            failures.append(path)
+            raise OSError("unavailable receiver")
+        return read(path)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(chat_store, "_read_json", fail_once)
+        with pytest.raises(ManagedSessionConflict):
+            create()
+    assert failures == [store.sessions_root / sid / "session.json"]
+    scan = os.scandir
+    failures.clear()
+
+    def fail_scan_once(path):
+        if str(path) == str(store.sessions_root) and not failures:
+            failures.append(path)
+            raise OSError("unavailable session directory")
+        return scan(path)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "scandir", fail_scan_once)
+        with pytest.raises(ManagedSessionConflict):
+            create()
+    assert len(failures) == 1
+    with pytest.raises(ManagedSessionConflict):
+        create()
+    assert len(client.opens) == 1 and not client.prompts
+    assert store.load_session(sid) == session
+    post = native_post(runtime, sid, member)
+    assert post(prepare_continuation=True)[0] == 200
+    assert post(continue_goal=True, if_session_updated_at=session["updated_at"])[0] == 200
+    assert post(continue_goal=False)[0] == 200
+    assert len(client.opens) == 1 and not client.prompts
+    runtime.adapters.pop(sid).close_session()
+    current = store.load_session(sid)
+    restored = runtime._ensure_adapter(current, work_dir=workspace, objective="Restore")
+    assert restored.work_dir == checkout and client.opens[1]["cwd"] == str(checkout)
+    assert client.opens[1]["resume"] == session["upstream_thread_id"]
+    assert not client.prompts and not store.load_session(sid)["continue_goal"]
 
 
 def test_agy_cli_stays_fail_closed_for_ordinary_chat_but_allows_explicit_managed_unrestricted_session(
@@ -184,7 +446,7 @@ def test_agy_cli_stays_fail_closed_for_ordinary_chat_but_allows_explicit_managed
     assert exc.value.error_code == "agent_endpoint_unavailable"
 
     # Unsupported OAR runtime (kimi) stays rejected for managed sessions too.
-    with pytest.raises(ValueError, match="supported local Goal managed host"):
+    with pytest.raises(ValueError, match="supported (?:local )?Goal managed host"):
         runtime.open_session(
             goal_id=actor["goal_id"], agent_id="kimi", work_dir=workspace,
             objective="Managed session", mode="new", managed_agent_id=actor["agent_id"],
@@ -205,13 +467,165 @@ def test_agy_cli_stays_fail_closed_for_ordinary_chat_but_allows_explicit_managed
     assert fake_client.opens[0]["runtimeId"] == "antigravity"
     assert fake_client.opens[0]["permissionMode"] == "unrestricted_explicit"
 
+    # The same session is still unrestricted on resume, but a detached
+    # adapter cannot confirm the current permission mode.
+    from types import SimpleNamespace
+    from urllib.parse import urlencode
+
+    from loopx.chat_server import ChatRequestHandler
+
+    def permission():
+        replies = []
+        query = urlencode({"goal_id": actor["goal_id"], "managed_agent_id": actor["agent_id"],
+                           "session_id": session["session_id"]})
+        handler = SimpleNamespace(
+            path="/api/chat/sessions?" + query,
+            server=SimpleNamespace(registry_path=runtime.registry_path, runtime_controller=runtime,
+                                   chat_store=runtime.store),
+            _send_json=replies.append,
+        )
+        ChatRequestHandler._list_sessions(handler)
+        row, = replies[0]["sessions"]
+        assert row["session_id"] == session["session_id"]
+        return row.get("managed_permission")
+
+    confirmed = {"required_mode": "unrestricted_explicit", "adapter_mode": "unrestricted_explicit"}
+    detached = {"required_mode": "unrestricted_explicit", "adapter_mode": None}
+    assert permission() == confirmed
     # Re-opening / resuming the persisted managed session preserves unrestricted_explicit.
     runtime.adapters.pop(session["session_id"]).close_session()
+    assert permission() == detached
+    assert len(fake_client.opens) == 1 and not fake_client.prompts
     adapter = runtime._ensure_adapter(session, work_dir=workspace, objective="Resume managed agy-cli")
     assert isinstance(adapter, OarChatAdapter)
     assert adapter.permission_mode == "unrestricted_explicit"
     assert fake_client.opens[1]["permissionMode"] == "unrestricted_explicit"
     assert fake_client.opens[1]["resume"] == session["upstream_thread_id"]
+    # A provider default used as a resume hint must not become a user pin.
+    assert fake_client.opens[1]["model"] == session["agent_model_id"]
+    key, = fake_client.live_sessions
+    with monkeypatch.context() as patch:
+        patch.setitem(fake_client.selections[key], "model", "new-provider-default")
+        assert adapter.healthcheck()
+    assert permission() == confirmed
+    for field, value in (("runtime_id", "pi"), ("session_id", "different-thread"),
+                         ("permission_mode", "read_only"), ("_unhealthy", True),
+                         ("work_dir", tmp_path), ("resolved_model", "different-model"),
+                         ("resolved_reasoning_effort", "low"), ("service_tier", "different-tier")):
+        with monkeypatch.context() as patch:
+            patch.setattr(adapter, field, value)
+            assert permission() == detached, field
+    assert len(fake_client.opens) == 2 and not fake_client.prompts
+
+    # Publishing a private checkout must invalidate the original adapter's
+    # confirmation even if the native thread and permission have not changed.
+    from tests.capabilities.test_managed_delivery_worktree import git, prepare_peer_repository
+    from tests.capabilities.test_managed_launch_readback import native_post
+
+    source = workspace / "managed-source.txt"
+    source.write_text("ready")
+    prepare_peer_repository(runtime, actor["goal_id"], source)
+    sid = session["session_id"]
+    post = native_post(runtime, sid, actor["agent_id"])
+    stamp = runtime.store.load_session(sid)["updated_at"]
+    cli(runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
+        "--claimed-by", actor["agent_id"], "--priority", "P0", "--task-class", "advancement_task",
+        "--action-kind", "validate", "--text", "Check the readiness signal.", "--execute")
+    assert post(prepare_continuation=True)[0] == 200
+    bound = runtime.store.load_session(sid)
+    checkout = Path(bound["managed_worktree"])
+    assert checkout != workspace and (checkout / source.name).read_text() == "ready"
+    assert permission() == detached
+    assert bound["updated_at"] == stamp
+    # A delayed first wake or manual launch carries a still-valid timestamp.
+    history = runtime.store.messages(sid)
+    assert post(continue_goal=True, if_session_updated_at=stamp)[0] == 409
+    assert post(operation_id="manual-first", if_session_updated_at=stamp)[0] == 409
+    assert runtime.store.load_session(sid) == bound and runtime.store.messages(sid) == history
+    assert runtime.store.turn_for_client(sid, "managed.manual-first") is None
+    assert runtime.adapters[sid] is adapter and not fake_client.prompts and len(fake_client.opens) == 2
+    # Only a transport that supports resuming in the new directory can confirm it.
+    adapter = runtime._ensure_adapter(bound, work_dir=workspace, objective="Resume managed agy-cli")
+    assert adapter.work_dir == checkout and permission() == confirmed
+    bound = runtime.store.load_session(sid)
+    git(checkout, "switch", "-c", "unrelated")
+    assert permission() == detached
+    assert runtime.store.load_session(sid) == bound
+    adapter.close_session()
+    assert permission() == detached
+    assert len(fake_client.opens) == 3 and not fake_client.prompts
+
+
+@pytest.mark.parametrize(
+    ("agent_id", "executable", "runtime_id"),
+    [("pi", "pi", "pi"), ("opencode", "opencode", "opencode")],
+)
+def test_pi_and_opencode_stay_fail_closed_for_ordinary_chat_but_admit_managed_unrestricted_sessions(
+    steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_id: str, executable: str, runtime_id: str,
+) -> None:
+    _install_fake_cli(tmp_path, executable, monkeypatch)
+    rows = {row["agent_id"]: row for row in oar_chat_endpoints(include_unavailable=True)}
+    assert rows[agent_id]["available"] is False
+    assert rows[agent_id]["unavailable_reason"] == "oar_read_only_unavailable"
+    assert rows[agent_id]["executable_installed"] is True
+    assert rows[agent_id]["managed_unrestricted_available"] is True
+    assert rows[agent_id]["read_only_enforced"] is False
+
+    sid, managed = original(steward)
+    binding = steward[4]
+    plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
+    actor = managed.prepare(
+        binding["binding_id"], session_id=sid, expected_plan_id=plan["plan_id"], execute=True,
+    )["actor"]
+    _, runtime, *_ = steward
+    goal = load_goal_from_registry(runtime.registry_path, actor["goal_id"])
+    workspace = Path(goal["repo"])
+
+    # Ordinary read-only chat remains fail-closed.
+    with pytest.raises(CodexChatAgentError, match="oar_read_only_unavailable") as exc:
+        runtime.open_session(
+            goal_id=actor["goal_id"], agent_id=agent_id, work_dir=workspace,
+            objective=f"Ordinary read-only {agent_id} chat", mode="new",
+        )
+    assert exc.value.error_code == "agent_endpoint_unavailable"
+
+    fake_client = _FakeOarClient(responses=['{"result_kind": "wait", "summary": "Observed."}'])
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: fake_client)
+    session, resumed = runtime.open_session(
+        goal_id=actor["goal_id"], agent_id=agent_id, work_dir=workspace,
+        objective=f"Managed {agent_id} session", channel_id=f"goal.{actor['goal_id']}",
+        mode="new", managed_agent_id=actor["agent_id"],
+    )
+    assert not resumed
+    assert session["agent_id"] == agent_id
+    assert session["executor_endpoint_id"] == agent_id
+    assert session["adapter_kind"] == "oar_runtime"
+    assert fake_client.opens[0]["runtimeId"] == runtime_id
+    assert fake_client.opens[0]["permissionMode"] == "unrestricted_explicit"
+
+    # Native Task turn disclosure validates the exact runtime_id and rejects mismatched runtimes.
+    adapter = runtime.adapters[session["session_id"]]
+    assert isinstance(adapter, OarChatAdapter)
+
+    @contextmanager
+    def _guard():
+        yield
+
+    adapter._launch_guard = _guard
+    valid_policy = {
+        "type": "unrestricted_explicit",
+        "permissionMode": "unrestricted_explicit",
+        "oarRuntimeId": runtime_id,
+        "sandboxEnforced": False,
+        "readOnlyEnforced": False,
+        "workspacePath": str(workspace.resolve()),
+        "admittedWriteScope": "workspace_write",
+    }
+    with pytest.raises(ValueError, match="does not match"):
+        adapter.start_native_task_turn("Run task.", None, {**valid_policy, "oarRuntimeId": "antigravity"})
+    result = adapter.start_native_task_turn("Run task.", None, valid_policy)
+    assert result["message"] == '{"result_kind": "wait", "summary": "Observed."}'
+    assert fake_client.prompts[-1]["input"] == "Run task."
 
 
 def test_oar_chat_adapter_native_task_turn_enforces_guard_and_honest_unrestricted_disclosure(
@@ -222,6 +636,8 @@ def test_oar_chat_adapter_native_task_turn_enforces_guard_and_honest_unrestricte
         runtime_id="antigravity",
         display_name="Antigravity CLI",
         work_dir=tmp_path,
+        model="gemini-4-carbon",
+        reasoning_effort="high",
         permission_mode="unrestricted_explicit",
         oar_client=client,
     )
@@ -285,6 +701,8 @@ def test_oar_chat_adapter_native_task_turn_enforces_guard_and_honest_unrestricte
         assert guard_events == ["enter", "exit"]
         assert len(client.prompts) == 1
         assert client.prompts[0]["input"] == "RAW_NATIVE_PROMPT"
+        assert client.prompts[0]["expectedModel"] == "gemini-4-carbon"
+        assert client.prompts[0]["expectedEffort"] == "high"
         assert reply["message"] == '{"result_kind": "wait", "summary": "Observed."}'
         started = next(payload for kind, payload in events if kind == "turn.started")
         assert started["sandbox_policy"]["type"] == "unrestricted_explicit"
@@ -396,6 +814,62 @@ def test_oar_chat_adapter_and_runtime_steer_active_turn_surfaces_steered_vs_queu
         assert completed["status"] == "completed"
 
 
+@pytest.mark.parametrize("accept", [True, False])
+def test_early_steering_waits_for_the_same_root_prompt(tmp_path: Path, accept: bool) -> None:
+    """A local turn ID is interruptible before the daemon has a prompt to steer."""
+    waiting, proceed, finish_prompt = threading.Event(), threading.Event(), threading.Event()
+
+    class ConnectingClient(_FakeOarClient):
+        def prompt_stream(self, params: Any, *, on_event: Any, timeout: float | None = None) -> dict[str, object]:
+            resolved = params()
+            root = self._native_ids[resolved["sessionKey"]]
+            on_event({"kind": "turn_started", "sessionId": root, "agentPath": ["child"]})
+            on_event({"kind": "turn_started", "sessionId": "other", "agentPath": []})
+            waiting.set()
+            assert proceed.wait(5)
+            if not accept:
+                raise FirstPartyHostRuntimeRejected("stale_goal_authority")
+            return super().prompt_stream(resolved, on_event=on_event, timeout=timeout)
+
+    client = ConnectingClient(responses=["Original finished."], block_prompt_until=finish_prompt)
+    adapter = OarChatAdapter.start(
+        runtime_id="antigravity", display_name="Antigravity CLI", work_dir=tmp_path,
+        permission_mode="unrestricted_explicit", oar_client=client,
+    )
+    started: list[str] = []
+
+    def observe(kind: str, payload: dict[str, Any]) -> None:
+        if kind == "turn.started":
+            started.append(payload["upstream_turn_id"])
+
+    with ExitStack() as scope, ThreadPoolExecutor(max_workers=2) as workers:
+        scope.callback(adapter.close_session)
+        task = workers.submit(adapter.start_turn, "Start.", observe)
+        try:
+            assert waiting.wait(5)
+            target, = started
+            steering = workers.submit(adapter.steer_turn, "Adjust.", target, "early")
+            with pytest.raises(TimeoutError):
+                steering.result(timeout=0.1)
+            assert not client.steers
+            proceed.set()
+            if accept:
+                assert steering.result(timeout=5)["landed"] == "steered"
+                assert [call["expected_turn_id"] for call in client.steers] == [target]
+            else:
+                with pytest.raises(CodexChatAgentError):
+                    steering.result(timeout=5)
+                assert not client.steers
+        finally:
+            proceed.set()
+            finish_prompt.set()
+        if accept:
+            assert task.result(timeout=5)["message"] == "Original finished."
+        else:
+            with pytest.raises(FirstPartyHostRuntimeRejected):
+                task.result(timeout=5)
+
+
 def test_oar_chat_adapter_steer_turn_surfaces_rejection_fail_closed(tmp_path: Path) -> None:
     prompt_started = threading.Event()
     release_prompt = threading.Event()
@@ -436,14 +910,19 @@ def test_oar_chat_adapter_steer_turn_surfaces_rejection_fail_closed(tmp_path: Pa
         adapter.close_session()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_managed_session_turn_executes_and_commits_on_oar_agy_cli(
-    steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+@pytest.mark.parametrize("provider,endpoint,runtime_id", [
+    ("file", "agy-cli", "antigravity"), ("sqlite", "agy-cli", "antigravity"),
+    ("sqlite", "pi", "pi"), ("sqlite", "opencode", "opencode"),
+])
+def test_managed_session_turn_executes_and_commits_on_oar(
+    steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, endpoint: str, runtime_id: str,
 ) -> None:
+    from loopx.configure_goal import configure_goal
+    from loopx.cli_commands import turn as turn_command
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
-    _install_fake_cli(tmp_path, "agy", monkeypatch)
+    _install_fake_cli(tmp_path, "agy" if endpoint == "agy-cli" else endpoint, monkeypatch)
     sid, managed = original(steward)
     storage(steward[1], provider)
     binding = steward[4]
@@ -471,20 +950,20 @@ def test_managed_session_turn_executes_and_commits_on_oar_agy_cli(
         "summary": "Observed the source.", "next_action": "Validate it.",
     }
     fake_client = _FakeOarClient(responses=[
-        "Initial chat ok.", json.dumps(observation_result), json.dumps(candidate),
+        "Initial chat ok.", json.dumps(observation_result), json.dumps(candidate), json.dumps(observation_result),
     ])
     monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: fake_client)
 
     session, _ = runtime.open_session(
         goal_id=actor["goal_id"],
-        agent_id="agy-cli",
+        agent_id=endpoint,
         work_dir=workspace,
         objective="Execute Goal work via OAR Antigravity",
         channel_id=f"goal.{actor['goal_id']}",
         mode="new",
         managed_agent_id=actor["agent_id"],
     )
-    assert session["agent_id"] == "agy-cli"
+    assert session["agent_id"] == endpoint
     assert session["adapter_kind"] == "oar_runtime"
 
     # Initial interactive turn works on the same managed OAR session.
@@ -552,6 +1031,7 @@ def test_managed_session_turn_executes_and_commits_on_oar_agy_cli(
     assert started_events
     disclosed = started_events[-1]["payload"]["sandbox_policy"]
     assert disclosed["type"] == "unrestricted_explicit"
+    assert disclosed["oarRuntimeId"] == runtime_id
     assert disclosed["sandboxEnforced"] is False
     assert disclosed["readOnlyEnforced"] is False
 
@@ -566,6 +1046,24 @@ def test_managed_session_turn_executes_and_commits_on_oar_agy_cli(
     )
     assert replay_created is False
     assert len(fake_client.prompts) == prompt_count_before + 2
+
+    # The next admission is governance-only and must retain the same OAR runtime.
+    assert configure_goal(registry_path=runtime.registry_path, goal_id=actor["goal_id"],
+                          execution_replan_after_turns=1, execute=True)["ok"]
+    cli(runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
+        "--text", "Check another source.", "--action-kind", "validate", "--claimed-by", actor["agent_id"], "--execute")
+    handle = turn_command.handle_turn_command
+    routes = []
+    def record_route(args, **kwargs):
+        routes.append((args.host, args.oar_runtime))
+        return handle(args, **kwargs)
+    monkeypatch.setattr(turn_command, "handle_turn_command", record_route)
+    review, _ = service.submit(session["session_id"], agent_id=actor["agent_id"], operation_id="oar-review")
+    done = finish(runtime, review)
+    assert done["status"] == "completed", done.get("error")
+    assert done["response"]["native_loopx"]["result_kind"] == "wait"
+    assert "Steward governance replan context" in fake_client.prompts[-1]["input"]
+    assert routes == [("oar", runtime_id)]
 
 
 @pytest.mark.parametrize(

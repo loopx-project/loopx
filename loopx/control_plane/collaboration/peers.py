@@ -41,6 +41,7 @@ from .goal_instance_scope import (
     collaboration_goal_scope,
     decide_collaboration_lifecycle,
     goal_accepts_collaboration,
+    retry_mailbox_operation,
 )
 from ...agent_registry import registered_agent_ids_for_goal
 from ...thread_agent_binding import resolve_thread_agent_binding
@@ -414,11 +415,11 @@ def read_turn_peer_returns(root, registry, goal_id, agent_id, *,
 
     _runtime_fingerprint_for_request()
     try:
-        with collaboration_goal_scope(
+        return retry_mailbox_operation(
+            lambda scope: returns(root, goal_id, agent_id, mark_read=True, scope=scope,
+                                  turn_instance_id=turn_instance_id, cursor=cursor),
             registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref,
-        ) as scope:
-            return returns(root, goal_id, agent_id, mark_read=True, scope=scope,
-                           turn_instance_id=turn_instance_id, cursor=cursor)
+        )
     except EffectRuntimeResponseAmbiguous as exc:
         raise ValueError(
             "Peer result delivery is uncertain. Repeat the same peer result read in this work Turn "
@@ -547,13 +548,8 @@ def consume_return(
 
     turn_instance_id = normalize_turn_instance_id(turn_instance_id)
     if scope is None and registry is not None:
-        with collaboration_goal_scope(
-            registry,
-            goal_id=goal_id,
-            agents=(agent_id,),
-            caller_goal_ref=caller_goal_ref,
-        ) as goal_scope:
-            return consume_return(
+        return retry_mailbox_operation(
+            lambda goal_scope: consume_return(
                 root,
                 goal_id,
                 agent_id,
@@ -563,7 +559,12 @@ def consume_return(
                 turn_instance_id=turn_instance_id,
                 disposition=disposition,
                 read_token=read_token,
-            )
+            ),
+            registry,
+            goal_id=goal_id,
+            agents=(agent_id,),
+            caller_goal_ref=caller_goal_ref,
+        )
     if not turn_instance_id:
         raise ValueError("peer result acknowledgement requires the current Turn identity")
     if disposition not in {"accepted", "deferred", "rejected"}:
@@ -758,6 +759,9 @@ def read_inbox(
     turn_instance_id=None,
     attention_only=False,
     summarize_assessed_requests=False,
+    include_remaining_briefs=False,
+    private_work_answer=False,
+    defer_request_receipts=False,
 ):
     """Read the Inbox. Only the host's invocation-bound reader supplies a Turn ID."""
     from .inbox import _pending_result
@@ -773,16 +777,22 @@ def read_inbox(
     read_command = delegation_read_command(root, registry, goal_id, agent_id)
     read_arguments = {"cursor": cursor, "operation_cursor": operation_cursor, "request_id": request_id,
         **({"turn_instance_id": turn_instance_id} if turn_instance_id else {})}
+    if private_work_answer:
+        if not turn_instance_id or not attention_only or request_id is not None:
+            raise ValueError("a private work answer requires a bound attention read")
+        read_arguments["private_work_answer"] = True
+    if defer_request_receipts:
+        read_arguments["defer_request_receipts"] = True
     if attention_only:
         read_arguments["attention_only"] = True
         if summarize_assessed_requests:
             read_arguments["summarize_assessed_requests"] = True
+        if include_remaining_briefs:
+            read_arguments["include_remaining_briefs"] = True
     # Resolve the observation and receipt runtime revision before taking the
     # Goal lock. Authority is still loaded and checked at each read stage.
     _runtime_fingerprint_for_request()
-    with collaboration_goal_scope(
-        registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref,
-    ) as goal_scope:
+    def observe(goal_scope):
         read_scope = {"goal_id": goal_id, "agent_id": agent_id,
             "goal_ref": dict(goal_scope.caller_goal_ref or {}) if goal_scope.exact else None}
         try:
@@ -797,8 +807,13 @@ def read_inbox(
                 read_arguments=read_arguments) from exc
         snapshot.update(goal_id=goal_id, agent_id=agent_id)
         result = _pending_result(root, snapshot, goal_scope, operation_cursor)
-        observed_goal = dict(goal_scope.goal)
-        observed_goal_ref = dict(goal_scope.caller_goal_ref or {}) if goal_scope.exact else None
+        return snapshot, result, read_scope, goal_scope
+
+    snapshot, result, read_scope, observed_scope = retry_mailbox_operation(
+        observe, registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref,
+    )
+    observed_goal = dict(observed_scope.goal)
+    observed_goal_ref = read_scope["goal_ref"]
 
     include_context = request_id is None and not any(snapshot.get(route) is True for route in (
         "native_child_continuation", "outgoing_continuation",
@@ -821,22 +836,26 @@ def read_inbox(
             if item.get("brief"):
                 item["input_readiness"] = _input_readiness_for_goal(observed_goal, item["brief"], workspace=workspace)
         work = receiver_work_observations(root, registry, result["items"])
-        with collaboration_goal_scope(
-            registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=observed_goal_ref,
-        ) as goal_scope:
+        def record(goal_scope):
             try:
-                final = read_inbox_transaction(root, {
+                return read_inbox_transaction(root, {
                     "operation": "record_read", "goal_id": goal_id, "agent_id": agent_id,
                     "items": result["items"],
                     "deliveries": snapshot["deliveries"], "work_observations": work,
+                    **({"defer_request_receipts": True} if defer_request_receipts else {}),
                     "native_child_result_ids": snapshot.get("native_child_result_ids", []),
                     **({"turn_instance_id": turn_instance_id} if turn_instance_id else {}),
+                    **({"private_work_answer": True} if private_work_answer else {}),
                     "include_context": include_context, "read_command": read_command,
                 }, scope=goal_scope, protect_receipt_write=True)
             except EffectRuntimeResponseAmbiguous as exc:
                 raise InboxReadResponseAmbiguous(exc, stage="record_read", scope=read_scope,
                     read_arguments=read_arguments, items=result["items"], deliveries=snapshot["deliveries"],
                     native_child_result_ids=snapshot.get("native_child_result_ids", [])) from exc
+
+        final = retry_mailbox_operation(
+            record, registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=observed_goal_ref,
+        )
         if unavailable := final.get("unavailable_peer_reads"):
             addresses = set(unavailable["addresses"])
             returns = result["peer_returns"]
@@ -860,6 +879,11 @@ def read_inbox(
     if turn_instance_id:
         read_tokens = final.get("peer_read_tokens", {})
         for peer_result in result.get("peer_returns", {}).get("items", []):
+            read_token = read_tokens.get(f"{peer_result['request_id']}:{peer_result.get('result_key', 'conclusion')}")
+            if read_token is not None:
+                peer_result["read_token"] = read_token
+            if private_work_answer:
+                continue
             command = [*loopx_cli_argv(), "--registry", str(registry), "--runtime-root", str(root),
                 "--format", "json", "manager-inbox", "acknowledge-return", "--goal-id", goal_id,
                 "--agent-id", agent_id, "--request-id", peer_result["request_id"],
@@ -867,9 +891,7 @@ def read_inbox(
                 "--disposition", "<accepted|deferred|rejected>"]
             if peer_result.get("result_key"):
                 command.extend(["--result-key", peer_result["result_key"]])
-            read_token = read_tokens.get(f"{peer_result['request_id']}:{peer_result.get('result_key', 'conclusion')}")
             if read_token is not None:
-                peer_result["read_token"] = read_token
                 command.extend(["--read-token", read_token])
             peer_result["acknowledge_command"] = render_host_cli_command(command)
     if include_context:
@@ -889,7 +911,9 @@ def read_inbox(
     if snapshot.get("peer_return_continuation"):
         result["followthrough"] = "Review these peer results against the original work and actual evidence."
     if result.get("peer_returns", {}).get("items"):
-        if turn_instance_id:
+        if private_work_answer:
+            result["followthrough"] += " Evaluate each peer result before proposing its disposition in the private work answer."
+        elif turn_instance_id:
             result["followthrough"] += (
                 " Use the supplied acknowledgement command to record accepted, rejected or deferred. "
                 "Deferral keeps the same result visible on the next Turn."

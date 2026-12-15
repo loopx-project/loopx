@@ -857,3 +857,12 @@ def test_quality_skill_uses_managed_project_delivery(tmp_path: Path) -> None:
     )
     assert readback["status"] == "current"
     assert readback["managed"] is True
+
+
+def test_receipt_exports_preserve_their_implementation() -> None:
+    from loopx.capabilities import change_quality
+    from loopx.capabilities.change_quality import receipt
+
+    for name in ("build_change_quality_prepare_packet", "record_change_quality_receipt", "verify_change_quality_receipt"):
+        assert name in dir(change_quality)
+        assert getattr(change_quality, name) is getattr(receipt, name)

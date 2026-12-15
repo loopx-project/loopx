@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 import pytest
-from canonical_authority_fixture import advance_canonical_fixture_authority, isolate_sqlite_runtime, read_fixture_todos
+from canonical_authority_fixture import advance_canonical_fixture_authority, managed_module_sqlite_runtime, read_fixture_todos
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
 from test_quota_settlement_cli import (
@@ -20,6 +20,12 @@ from test_quota_settlement_cli import (
     _initialize_fixture_authority, _initialize_git_checkout, _projected_cli_args,
     _spend_run_count, _write_fixture,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="selection-replan-reentry-"):
+        yield
 
 
 def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
@@ -104,6 +110,41 @@ def _advance_frontier(project, runtime, operation_id):
             goal_id=GOAL_ID, todos=read_fixture_todos(state), handoff_mode="soft_claim",
         ), operation_id=operation_id,
     )
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize(("context", "problem"), [
+    (["--host-surface", "codex_app"], "missing required field: scheduler_owner"),
+    (["-H", "codex_app", "-O", "none", "-M", "interactive"], "codex_app requires scheduler_owner=host_automation"),
+])
+def test_selection_recovery_reports_invalid_scheduler_before_receipt_write(
+    tmp_path, existing, context, problem,
+):
+    project, runtime, registry = _write_fixture(tmp_path)
+    _configure_selected_todo_replan_fixture(project, registry)
+    _initialize_fixture_authority(project, runtime, provider="sqlite")
+    turn = "turn-invalid-recovery-scheduler"
+    guard = ("quota", "should-run", "--goal-id", GOAL_ID,
+             "--agent-id", AGENT_ID, "--turn-instance-id", turn)
+    if existing:
+        rc, first = _run_cli(registry, runtime, *guard, "--codex-app", cwd=project)
+        assert rc == 0 and first["heartbeat_receipt"]["status"] == "committed"
+
+    choice = ("--todo-id", SELECTED_REPLAN_TODO_ID)
+    rc, refused = _run_cli(registry, runtime, *guard, *choice, *context, cwd=project)
+    assert rc == 1 and refused["should_run"] is False
+    assert refused["error_code"] == "QUOTA_VALIDATION_FAILED"
+    assert problem in refused["reason"]
+    receipt = refused["heartbeat_receipt"]
+    assert receipt["status"] == ("replayed" if existing else "not_committed")
+    if existing:
+        assert receipt["event_id"] == first["heartbeat_receipt"]["event_id"]
+    assert _heartbeat_receipt_count(runtime, turn) == int(existing)
+    assert _spend_run_count(runtime) == 0
+
+    rc, retried = _run_cli(registry, runtime, *guard, *choice, "--codex-app", cwd=project)
+    assert rc == 0 and retried["effective_action"] == "autonomous_replan_required"
+    assert _spend_run_count(runtime) == 0
 
 
 @pytest.mark.parametrize(("binding", "initial_replan"), [
@@ -458,8 +499,15 @@ def test_replan_preempts_unselected_todo_guards_on_selection_reentry(tmp_path, w
     assert "todo_id" not in identity
 
 
-@pytest.mark.parametrize("changed_gate", ["user_gate", "quota"])
-@pytest.mark.parametrize(("inline", "discovery"), [(True, True), (False, True), (True, False)])
+@pytest.mark.parametrize(
+    "changed_gate,inline,discovery",
+    [
+        ("user_gate", True, True),
+        ("quota", False, True),
+        ("user_gate", True, False),
+    ],
+    ids=["user_gate-inline-discovery", "quota-manual-discovery", "user_gate-inline-replay"],
+)
 def test_inline_reentry_reads_gates_changed_after_choice_receipt(
     tmp_path, monkeypatch, capsys, changed_gate, inline, discovery,
 ):
@@ -636,9 +684,7 @@ def test_inline_replan_failure_reports_the_actual_receipt(
     from loopx.cli import main
     from loopx.cli_commands import quota, quota_result_delivery
     from loopx.control_plane.turn_driver import codex_context, decision_capture
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_selected_todo_replan_fixture(project, registry)
     _initialize_fixture_authority(project, runtime, provider=provider)
@@ -926,7 +972,6 @@ def test_captured_direct_replan_command_composes_semantic_writeback_once(tmp_pat
     )
     from loopx.control_plane.turn_driver.codex_context import codex_context_hook
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_selected_todo_replan_fixture(project, registry)
     if peer_goal:

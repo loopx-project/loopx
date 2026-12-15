@@ -304,7 +304,7 @@ export const navigationSortingScenario = {
       await readContextHelp(remote, remote.locator(".goal-overview"), "来源读取范围", "此来源仅提供同步的状态与验收观察，交付链需要实时本机来源。");
       if (await remote.locator(".delivery-review").count()) throw new Error("Remote Overview queried the local delivery source");
       await remote.getByRole("button", { name: "任务", exact: true }).click();
-      await remote.locator(".personal-object-list", { hasText: "进行中" }).locator("button").first().click();
+      await remote.locator(".personal-object-list", { hasText: /进行中|未完成任务/ }).locator("button").first().click();
       await remote.getByRole("dialog", { name: "Todo 详情" }).waitFor({ state: "visible" });
       const remoteTodoDrawer = remote.getByRole("dialog", { name: "Todo 详情" });
       for (const label of ["标记完成", "管理任务"]) {

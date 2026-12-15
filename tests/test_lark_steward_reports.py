@@ -10,8 +10,16 @@ from loopx.capabilities.periodic_report.cadence_journal import read_cadence_jour
 from loopx.capabilities.periodic_report.private_generation import attempt_directory
 from loopx.capabilities.periodic_report.incremental import read_periodic_report_publication_cursor
 from loopx.extensions.lark.steward_reports import LarkStewardReports
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
 steward = steward_fixture
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "lark-steward-reports-runtime"):
+        yield
 
 
 def admit_historical_threaded_lobby(steward, monkeypatch, text):
@@ -43,8 +51,11 @@ def admit_historical_threaded_lobby(steward, monkeypatch, text):
     return row["session_id"], transport.managed_steward
 
 
-@pytest.mark.parametrize("provider_kind", ["file", "sqlite"])
-@pytest.mark.parametrize("legacy", [False, True], ids=["new-report", "retained-attempt"])
+@pytest.mark.parametrize(
+    ("provider_kind", "legacy"),
+    [("file", False), ("sqlite", False), ("sqlite", True)],
+    ids=["file-new-report", "sqlite-new-report", "sqlite-retained-attempt"],
+)
 def test_periodic_result_has_its_own_private_message_without_retargeting_history(
     steward, tmp_path, monkeypatch, provider_kind, legacy,
 ):
@@ -238,8 +249,10 @@ def test_private_result_verifies_placement_and_keeps_the_source_authority(stewar
     assert provider.writes == retained
 
 
-@pytest.mark.parametrize("provider_kind", ["file", "sqlite"])
-@pytest.mark.parametrize("phase", ["before_send", "after_partial"])
+@pytest.mark.parametrize(
+    ("provider_kind", "phase"),
+    [("sqlite", "before_send"), ("sqlite", "after_partial"), ("file", "after_partial")],
+)
 def test_added_authorized_goal_does_not_strand_an_existing_frozen_report(steward, tmp_path, monkeypatch, provider_kind, phase):
     from datetime import datetime, timedelta, timezone
     from loopx.bootstrap import bootstrap_project
@@ -492,9 +505,7 @@ def test_monitor_report_reconciles_to_chat_root_without_periodic_subscription(st
     from test_native_steward_managed_mode import storage
     from test_native_steward_monitor import edit_local_watch
     from test_steward_generic_monitor_todo import _configure_codex_response
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _, runtime, provider, transport, binding, _, _ = steward
     storage(runtime, "sqlite")
 

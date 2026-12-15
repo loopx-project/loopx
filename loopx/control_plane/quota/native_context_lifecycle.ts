@@ -333,8 +333,21 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
       const ranges = mergedRanges(previous?.ranges, Number(offset), Number(end));
       reads[page.sha256] = {ranges};
       if (ranges.length === 1 && ranges[0][0] === 0 && ranges[0][1] === total) {
-        state.consumed_pointers = {...jsonObject(state.consumed_pointers), ...selected};
-        state.confirmed_read_sections = Object.keys(state.consumed_pointers as JsonObject);
+        if (jsonObject(state.source_recovery)?.selection_preview === true) {
+          // Only a complete, verified preview selection may accompany the
+          // next binding. Invalidation or a new capture retires pending.
+          const literal = page.selected_pointers;
+          const eligible = jsonObject(pending?.full_read_sections);
+          if (pending && eligible && Array.isArray(literal)) {
+            const covered = Object.entries(eligible).filter(([address]) =>
+              literal.some(parent => typeof parent === "string" && (address === parent || address.startsWith(parent + "/"))));
+            if (covered.length)
+              pending.preview_sections = {...jsonObject(pending.preview_sections), ...Object.fromEntries(covered)};
+          }
+        } else {
+          state.consumed_pointers = {...jsonObject(state.consumed_pointers), ...selected};
+          state.confirmed_read_sections = Object.keys(state.consumed_pointers as JsonObject);
+        }
         delete reads[page.sha256];
       }
       state.section_reads = reads;

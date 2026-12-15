@@ -18,6 +18,7 @@ from threading import Thread
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from ..capabilities.explore.result_log import explore_history_rows
+from ..control_plane.runtime.file_paths import windows_extended_path
 from ..control_plane.status.goal_source import GoalSource, GoalSourceReader, SourceScopeError
 from ..status_server import cors_response_headers, is_loopback_host, is_loopback_origin, parse_strict_json_object
 from .chat_bundle import runtime_source_root, validate_bundle
@@ -35,8 +36,15 @@ class RuntimeWorkspaceServer(ThreadingHTTPServer):
         self.catalog = []
         # A local analysis store never becomes the remote Goal's authority.
         # Physical source identity isolates even identically named Goals.
-        self.analysis_runtime_root = (Path(analysis_runtime_root).expanduser().resolve()
-                                      / "goal-sources" / source.namespace) if analysis_runtime_root is not None else None
+        self.analysis_runtime_root = (
+            windows_extended_path(
+                windows_extended_path(Path(analysis_runtime_root).expanduser()).resolve()
+                / "goal-sources"
+                / source.namespace
+            )
+            if analysis_runtime_root is not None
+            else None
+        )
         self.analysis_source_namespace = source.namespace
         self.analysis_execution_enabled = self.analysis_runtime_root is not None
 

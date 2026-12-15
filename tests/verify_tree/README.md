@@ -8,7 +8,7 @@
    - `test_nextgen_portable_contract_tree.py` — rewrite-portable CLI black-box contracts
    - `test_nextgen_cli_entrypoint_tree.py` — CLI entrypoint, routing, and exit contracts
    - `test_nextgen_quota_settlement_tree.py` — quota reservation, spend, and idempotent settlement
-   - `test_nextgen_turn_driver_executor_tree.py` — turn driver and executor boundary invariants
+   - `test_nextgen_turn_driver_executor_tree.py` — turn admission, managed worktree scope, wait and revision handling across Quota and Turn, command validation, completion and replay via CLI and HTTP
    - `test_nextgen_context_delivery_tree.py` — context delivery and source-binding contracts
    - `test_nextgen_coordination_hooks_tree.py` — coordination hook contracts
    - `test_nextgen_projection_output_budget_tree.py` — projection output budget invariants
@@ -19,6 +19,40 @@
 3. **L3 Held-Out Evaluation (`L3_private_eval`):**
    - Hosted in `loopx-project/loopx-verify-trees` and referenced in public reviews only via public-safe attestation summaries.
 
+## Steward report delivery after a partial read
+
+[The public fixture](steward_report_grants.json) starts with two authorized
+Goals. Only one yields readable evidence. Freeze the report and the identities
+of both Goals. In the replacement case, also authorize a third Goal after
+generation. Check delivery eligibility before the change, then remove the
+unread Goal or replace it with a different instance under the same name.
+Neither change permits a send. Restore the original grant and verify one
+publication to the original audience and no additional publication on replay.
+Count complete reports across all message parts.
+
+The native adapter uses SQLite and synthetic model and message transports.
+Run it with `uv run --extra test python -m pytest tests/test_native_steward_reports.py -k partial_read_coverage`.
+
+## Steward report recovery
+
+[The four recovery cases](steward_report_recovery.json) use a daily schedule
+and a synthetic host. Keep the original request and report window fixed across
+recovery. An idle poll after recovery must produce no further calls or sends.
+
+- For `quota`, refuse the first local report before any work takes effect.
+  Keep the allowance unavailable for one poll, then restore it and accept or
+  refuse the retry. Count both attempts on the same thread. After success,
+  the next day starts a fresh report without a recovery request.
+- For `replan`, deliver the first day's report, then defer the next report
+  before model execution. Count model calls from that refusal onward.
+  A supported plan commits once and allows one report to reach the original
+  audience. With evidence references removed, validation must fail before
+  writing state or spending quota. Keep the Todo open and the first report
+  intact. Publications count whole reports across all message parts.
+
+Run the SQLite adapter with
+`uv run --extra test python -m pytest tests/test_native_steward_reports.py -k 'report_quota_failure or report_pump_replans'`.
+
 ## Running as an Ordinary External Contributor
 
 No private repository access is required to run the public VerifyTree suite:
@@ -28,6 +62,30 @@ pytest -q tests/verify_tree/
 ```
 
 When `LOOPX_PRIVATE_VERIFY_TREES_DIR` is unset or empty, `tests/control_plane/test_external_verify_tree_pack_mount_contract.py` resolves `external_pack_bindings.json` cleanly and records the typed unmounted status `skipped_unmounted_public_contributor`—it neither fails nor fakes a `passed` result for the unmounted private pack.
+
+## Interrupted Steward reports (SYS-3, J10)
+
+[steward_publication.json](steward_publication.json) gives the expected
+effects for one due report. The reviewed route uses File and SQLite.
+The direct route keeps the SQLite case where the first attempt writes
+the report and commits the coverage cursor before losing the response.
+
+| Reviewed route | State to read back before continuing |
+| --- | --- |
+| Review response lost | One open review and no complete message |
+| Interrupted before cursor commit | The same review and one complete message in the original session |
+| Cursor response lost | The same review and message, with coverage through the due time |
+
+Restart the controller at each boundary using the same store. Verify that
+the generation and original Turn remain unchanged, the model starts once,
+and quota is charged once. After recovery, poll again and check that the
+session reports verified publication with the original message ID.
+
+Run the public fixture with the native report adapter and synthetic model.
+
+```sh
+uv run --extra test python -m pytest -q tests/test_native_steward_reports.py -k report_publication_recovery
+```
 
 ## Optional Private Pack Mount Contract (`LOOPX_PRIVATE_VERIFY_TREES_DIR`)
 
@@ -40,5 +98,5 @@ LOOPX_PRIVATE_VERIFY_TREES_DIR=/path/to/loopx-verify-trees pytest -q tests/verif
 When `LOOPX_PRIVATE_VERIFY_TREES_DIR` is set, the mount contract fails closed unless:
 
 1. The directory exists and is a valid Git repository checkout (reporting observed `HEAD` for provenance).
-2. `packs/loopx-core-deep/manifest.json` exists, parses as a valid JSON object matching `pack_id` and `tier`, and declares a non-empty list of existing suite files (verifying any declared per-suite SHA-256 checksums and reporting observed manifest SHA-256).
+2. `packs/loopx-core-deep/manifest.json` exists, parses as a valid JSON object matching `pack_id` and `tier`, and validates as **`domain_verify_tree_pack_manifest_v2`** (zero-conflict directory discovery): declares `suite_discovery` (`dir`, `pattern`, optional `allow_empty`) instead of a central `suites` array, discovers `*.py` suites and `_*.py` helpers strictly inside the pack boundary (failing closed on symlink escapes, unmatched `.py` files, or empty discovery unless `allow_empty: true`), and reports the canonical SHA-256 over the manifest and discovered files.
 3. If `pinned_revision` and/or `manifest_sha256` are explicitly set on the binding (e.g., in a release lockfile), `git rev-parse HEAD` and/or the manifest SHA-256 digest match those pins exactly.

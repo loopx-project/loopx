@@ -59,6 +59,20 @@ def normal_turns_use_cli_interaction_contract(task_body: str) -> bool:
     return False
 
 
+def assert_turn_bootstrap(body: str, shell: str, guard: str) -> None:
+    """The shell expands the guard's argument before any command-prefix assignment."""
+    assignment = "LOOPX_TURN=<current_time_iso>"
+    assert body.count(assignment) == 1
+    assert '--turn-instance-id "${LOOPX_TURN:?}"' in guard
+    _, opening, rest = body.partition(f"```{shell}\n")
+    block, closing, _ = rest.partition("\n```")
+    assert opening and closing
+    lines = block.splitlines()
+    assert assignment in lines
+    following = lines[lines.index(assignment) + 1:]
+    assert following and (following[0] == guard or following[0].startswith(guard + " "))
+
+
 def read_installed_workflow_skill(
     skill: Path, *, references: set[str]
 ) -> dict[str, str]:
@@ -414,12 +428,12 @@ def main() -> int:
         runtime_package = release_root / "loopx" / "control_plane" / "runtime"
         assert (runtime_package / "run_compaction.py").is_file(), release_root
         assert (runtime_package / "session_runtime.py").is_file(), release_root
-        dashboard_page = release_root / "apps" / "presentation" / "dashboard" / "src" / "views" / "dashboard-page.tsx"
-        action_packet = release_root / "apps" / "presentation" / "dashboard" / "src" / "data" / "action-packet.ts"
-        dashboard_node_modules = release_root / "apps" / "presentation" / "dashboard" / "node_modules"
-        assert dashboard_page.is_file(), dashboard_page
-        assert action_packet.is_file(), action_packet
-        assert not dashboard_node_modules.exists(), dashboard_node_modules
+        site_app = release_root / "apps" / "presentation" / "site" / "src" / "App.tsx"
+        site_node_modules = release_root / "apps" / "presentation" / "site" / "node_modules"
+        chat_bundle_index = release_root / "loopx" / "web" / "chat" / "index.html"
+        assert site_app.is_file(), site_app
+        assert chat_bundle_index.is_file(), chat_bundle_index
+        assert not site_node_modules.exists(), site_node_modules
         assert (release_root / ".github" / "workflows" / "update-notes.yml").is_file(), release_root
         assert (release_root / "docs/development/contributor-tasks.md").is_file(), release_root
         assert (release_root / "LICENSE").is_file(), release_root
@@ -978,8 +992,7 @@ def main() -> int:
         assert not normal_turns_use_cli_interaction_contract(
             "Normal turns use the runtime skill and repair contract."
         )
-        assert "```sh\nLOOPX_TURN=<current_time_iso>\n" in payload["task_body"], payload
-        assert "not a command-prefix assignment" in payload["task_body"], payload
+        assert_turn_bootstrap(payload["task_body"], "sh", expected_quota_guard)
         assert "obey projected replan/stop, never wake counts" in payload["task_body"], payload
         assert "re-enter as instructed, do/verify authorized work." in payload["task_body"], payload
         assert "2 stalls->replan" not in payload["task_body"], payload
@@ -1029,8 +1042,7 @@ def main() -> int:
         assert canary_payload["quota_guard_command"] in canary_task_body, canary_payload
         assert canary_payload["progress_refresh_state_command"] not in canary_task_body, canary_payload
         assert canary_payload["quota_spend_command"] not in canary_task_body, canary_payload
-        assert "```bash\n" in canary_task_body and "LOOPX_TURN=<current_time_iso>" in canary_task_body, canary_payload
-        assert "not a command-prefix assignment" in canary_task_body, canary_payload
+        assert_turn_bootstrap(canary_task_body, "bash", canary_payload["quota_guard_command"])
 
         # The two upgrades exercise readiness and OpenCode with the original
         # default launcher in place. The first install already verified the

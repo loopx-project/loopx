@@ -181,7 +181,7 @@ test("read-only Codex sessions can disable an MCP server whose name is also a po
       cwd: "/tmp/ws", permissionMode: "read_only", launchArgs: ["-c", argument],
     });
     assert.equal(built.sessionOptions.launchArgs?.at(-1), argument);
-    assert.ok(built.sessionOptions.launchArgs?.includes('sandbox_mode="read-only"'));
+    assert.equal(built.sessionOptions.env?.OAR_CODEX_SANDBOX, "read-only");
   }
 });
 
@@ -231,7 +231,7 @@ test("session_policy prepends enforced security flags ahead of benign or trailin
   const codex = await loadOarRuntime("codex");
   const claude = await loadOarRuntime("claude");
 
-  // Benign Codex config flags remain allowed and LoopX's sandbox flags come first.
+  // Benign Codex config flags remain allowed and LoopX's approval policy comes first.
   const codexBenign = buildLoopxSessionOptions(codex, {
     cwd: "/tmp/ws",
     permissionMode: "read_only",
@@ -242,9 +242,7 @@ test("session_policy prepends enforced security flags ahead of benign or trailin
       'shell_environment_policy.set.LOOPX_EFFECT_RUNTIME_TRANSPORT="stdio"',
     ],
   });
-  assert.deepEqual(codexBenign.sessionOptions.launchArgs?.slice(0, 4), [
-    "-c",
-    'sandbox_mode="read-only"',
+  assert.deepEqual(codexBenign.sessionOptions.launchArgs?.slice(0, 2), [
     "-c",
     'approval_policy="never"',
   ]);
@@ -262,7 +260,7 @@ test("session_policy prepends enforced security flags ahead of benign or trailin
     launchArgs: ["--model"],
   });
   assert.equal(codexTrailingOption.sessionOptions.launchArgs?.[0], "-c");
-  assert.equal(codexTrailingOption.sessionOptions.launchArgs?.[1], 'sandbox_mode="read-only"');
+  assert.equal(codexTrailingOption.sessionOptions.launchArgs?.[1], 'approval_policy="never"');
   assert.equal(codexTrailingOption.sessionOptions.launchArgs?.at(-1), "--model");
 
   const claudeTrailingOption = buildLoopxSessionOptions(claude, {

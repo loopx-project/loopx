@@ -14,7 +14,7 @@ registerHooks({
   },
 });
 
-const { StewardConversation } = await import('../src/components/StewardConversation.js');
+const { StewardPage } = await import('../src/components/StewardPage.js');
 const { StewardBoard } = await import('../src/components/StewardBoard.js');
 const { buildStewardBoardModel } = await import('../src/loopx/steward-board.js');
 const {
@@ -175,7 +175,7 @@ test('StewardConversation renders inline cards, separated status dock pills, and
   try {
     await act(async () => {
       renderer = create(
-        createElement(StewardConversation, { token: 'tok', failure: null, api: fakeApi }),
+        createElement(StewardPage, { token: 'tok', failure: null, api: fakeApi }),
         { createNodeMock: () => ({ scrollIntoView() {} }) },
       );
       await tick();
@@ -318,6 +318,7 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
         id: 'review_escalated:task_esc',
         kind: 'review_escalated',
         taskId: 'task_esc',
+        turnId: 'report-turn',
         threadId: 'th_esc',
         title: '支付回调重试',
         reworkCount: 2,
@@ -348,7 +349,8 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
       dismissedAlerts.push(threadId);
       return { threadId, dismissed: true };
     },
-    async stewardReviewTask(taskId: string, body: { action?: 'accept' | 'rework' }) {
+    async stewardReviewTask(taskId: string, body: { action?: 'accept' | 'rework'; expectedLastTurnId?: string }) {
+      assert.equal(body.expectedLastTurnId, 'report-turn');
       reviewedTasks.push({ taskId, action: body.action });
       return { ok: true };
     },
@@ -358,7 +360,7 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
   try {
     await act(async () => {
       renderer = create(
-        createElement(StewardConversation, { token: 'tok', failure: null, api: fakeApi }),
+        createElement(StewardPage, { token: 'tok', failure: null, api: fakeApi }),
         { createNodeMock: () => ({ scrollIntoView() {} }) },
       );
       await tick();
@@ -529,7 +531,7 @@ test('StewardConversation consolidates cross-Goal core_action_proposal cards int
   try {
     await act(async () => {
       renderer = create(
-        createElement(StewardConversation, { token: 'tok', failure: null, api: fakeApi }),
+        createElement(StewardPage, { token: 'tok', failure: null, api: fakeApi }),
         { createNodeMock: () => ({ scrollIntoView() {} }) },
       );
       await tick();
@@ -853,6 +855,7 @@ test('StewardStatusDock reviewing tray surfaces pending_verification outcome and
         id: 'task:t_rev_1',
         kind: 'task',
         taskId: 't_rev_1',
+        turnId: 'report_1',
         threadId: 'th_rev_1',
         title: 'Task awaiting review',
         agent: 'codex',
@@ -868,6 +871,7 @@ test('StewardStatusDock reviewing tray surfaces pending_verification outcome and
         id: 'task:t_rev_2',
         kind: 'task',
         taskId: 't_rev_2',
+        turnId: 'report_2',
         threadId: 'th_rev_2',
         title: 'Task already pending verification',
         agent: 'codex',
@@ -915,7 +919,7 @@ test('StewardStatusDock reviewing tray surfaces pending_verification outcome and
       items[1]!.findByProps({ 'data-review-action': 'rework' }).props.onClick();
       await tick();
     });
-    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_2', body: { action: 'rework' } });
+    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_2', body: { expectedLastTurnId: 'report_2', action: 'rework' } });
 
     // Item 1: failure on reviewNow surfaces alert; retry succeeds -> displays pending_verification status + accept/rework.
     failReview = true;
@@ -930,7 +934,7 @@ test('StewardStatusDock reviewing tray surfaces pending_verification outcome and
       items[0]!.findByProps({ 'data-review-action': 'review' }).props.onClick();
       await tick();
     });
-    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: {} });
+    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: { expectedLastTurnId: 'report_1' } });
     const statusNote = items[0]!.findByProps({ role: 'status' });
     assert.equal(statusNote.props['data-review-status'], 'pending_verification');
     assert.match(String(statusNote.props.children), /保持待核/);
@@ -940,7 +944,7 @@ test('StewardStatusDock reviewing tray surfaces pending_verification outcome and
       items[0]!.findByProps({ 'data-review-action': 'accept' }).props.onClick();
       await tick();
     });
-    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: { verdict: 'accepted' } });
+    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: { expectedLastTurnId: 'report_1', verdict: 'accepted' } });
     assert.equal(changedCount, 3);
   } finally {
     await act(async () => {
@@ -1332,7 +1336,7 @@ test('EscalationApprovalCard renders cross-dir/permission metadata, full-path & 
   const expiresAt = '2026-12-08T09:30:00Z';
 
   // Pure helper checks
-  assert.equal(formatEscalationPermissionMode('full_access'), '完全访问权限');
+  assert.equal(formatEscalationPermissionMode('full_access'), '完全访问（无沙盒）');
   assert.equal(formatEscalationPermissionMode('auto_edit'), '帮我批准');
   assert.equal(formatEscalationPermissionMode('read_only'), '只读');
   assert.deepEqual(formatEscalationExpiry(expiresAt, nowMs), { text: '30 分钟内有效', expired: false });
@@ -1446,7 +1450,7 @@ test('EscalationApprovalCard renders cross-dir/permission metadata, full-path & 
     assert.match(defaultText, /30 分钟内有效/);
     assert.match(defaultText, /ops\/service/);
     assert.match(defaultText, /workspaces\/goal-alpha/);
-    assert.match(defaultText, /完全访问权限/);
+    assert.match(defaultText, /完全访问（无沙盒）/);
     assert.doesNotMatch(defaultText, /\bfull_access\b/, 'never expose raw permission enum');
     assert.match(defaultText, /将重启 :18980 并暂断活跃会话/);
     assert.equal(cardNode.findAllByProps({ 'data-escalation-full-path': 'true' }).length, 0, 'full path collapsed by default');
@@ -1693,7 +1697,7 @@ test('escalation_approval works in both StewardConversation and MainConversation
   try {
     await act(async () => {
       convRenderer = create(
-        createElement(StewardConversation, {
+        createElement(StewardPage, {
           token: 'tok',
           failure: null,
           api: fakeApi,
@@ -1737,19 +1741,9 @@ test('escalation_approval works in both StewardConversation and MainConversation
       scopeKey: 'th-goal-main:g-ops',
       surface: { ...surfaceWithEsc, inlineCards: dockCards },
       tasks: [],
-      supervisionStatus: null,
-      globalSupervisionEnabled: true,
-      approvalCards: dockCards,
+      approvalCards: filterMainDockApprovalCards({ ...surfaceWithEsc, inlineCards: dockCards }, 'th-goal-main'),
       approvalThreadIds: new Set<string>(),
       classifiedTasks: [],
-      activeGrantsByTaskId: new Map(),
-      hasAnyLoopGrant: false,
-      standingIntent: null,
-      eligibleTaskCount: 0,
-      loopRecentEvents: [],
-      supervisionUi: { panelOpen: false, busy: false, error: null, receipt: null, autoGrantedCount: 0 },
-      setSupervisionPanelOpen: () => undefined,
-      runSupervision: async () => null,
       reloadNow: () => undefined,
     });
     await act(async () => {
@@ -1769,12 +1763,7 @@ test('escalation_approval works in both StewardConversation and MainConversation
           thread: goalThread,
           goalId: 'g-ops',
           agents: [],
-          threads: [goalThread],
-          goal: undefined,
-          attention: undefined,
-          refreshTick: 0,
           sharedState: makeDockState(),
-          inlineDecision: true,
           onOpenThread: (tid) => dockOpened.push(tid),
           onChanged: () => undefined,
         }),
@@ -1795,12 +1784,7 @@ test('escalation_approval works in both StewardConversation and MainConversation
           thread: goalThread,
           goalId: 'g-ops',
           agents: [],
-          threads: [goalThread],
-          goal: undefined,
-          attention: undefined,
-          refreshTick: 1,
           sharedState: makeDockState(),
-          inlineDecision: true,
           onOpenThread: (tid) => dockOpened.push(tid),
           onChanged: () => undefined,
         }),
@@ -1820,5 +1804,119 @@ test('escalation_approval works in both StewardConversation and MainConversation
     });
     globalThis.fetch = originalFetch;
     if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+  }
+});
+
+test('StewardInlineCards renders 1-click relogin for auth_expired alerts (terminal & wizard) and resumes auth fence on completion', async () => {
+  const terminalCalls: string[] = [];
+  const dismissCalls: Array<{ threadId: string; opts?: { resumeAuthFence?: boolean } }> = [];
+  const wizardCalls: string[] = [];
+  let changed = 0;
+
+  const fakeApi = {
+    loginAgentTerminal: async (agentId: string) => {
+      terminalCalls.push(agentId);
+      return { terminalId: 'term-relogin-1' };
+    },
+    startAgentLogin: async (agentId: string) => {
+      wizardCalls.push(agentId);
+      return { id: 'login-1', status: 'waiting', url: 'https://example.test/oauth' };
+    },
+    agentLogin: async () => ({ id: 'login-1', status: 'success' }),
+    stewardDismissAlert: async (threadId: string, opts?: { resumeAuthFence?: boolean }) => {
+      dismissCalls.push({ threadId, opts });
+      return { threadId, dismissed: true, resumedLoopScopeKey: 'goal:test' };
+    },
+  } as unknown as Api;
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        createElement(StewardInlineCards, {
+          api: fakeApi,
+          onChanged: () => {
+            changed += 1;
+          },
+          cards: [
+            {
+              id: 'alert:th-pi:t1',
+              kind: 'supervision_alert',
+              alertKind: 'auth_expired',
+              threadId: 'th-pi',
+              threadTitle: 'Bench Pi',
+              turnId: 't1',
+              summary: '账号登录或 OAuth 授权已失效，已暂停自动续跑与督办，请重新登录后恢复',
+              detail: 'OAuth token expired (7-day limit)',
+              retryCount: 0,
+              detectedAt: '2026-12-11T12:00:00Z',
+              agentId: 'pi',
+              agentLabel: 'pi',
+              reloginMode: 'terminal',
+            },
+          ],
+        }),
+      );
+      await tick();
+    });
+
+    const card = renderer!.root.findByProps({ 'data-alert-kind': 'auth_expired' });
+    assert.match(textOf(card), /认证已失效/);
+
+    // 1. Click 1-click relogin -> launches terminal login without prematurely dismissing alert.
+    await act(async () => {
+      card.findByProps({ 'data-testid': 'supervision-alert-relogin-btn' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(terminalCalls, ['pi']);
+    assert.equal(dismissCalls.length, 0);
+    assert.ok(card.findByProps({ 'data-testid': 'supervision-alert-relogin-terminal-hint' }));
+
+    // 2. Click "已完成登录并恢复督办" -> dismisses alert with resumeAuthFence=true.
+    await act(async () => {
+      card.findByProps({ 'data-testid': 'supervision-alert-relogin-resume-btn' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(dismissCalls, [{ threadId: 'th-pi', opts: { resumeAuthFence: true } }]);
+    assert.equal(changed, 1);
+
+    // 3. Wizard relogin mode starts inline AgentLoginPanel via api.startAgentLogin.
+    await act(async () => {
+      renderer!.update(
+        createElement(StewardInlineCards, {
+          api: fakeApi,
+          onChanged: () => {
+            changed += 1;
+          },
+          cards: [
+            {
+              id: 'alert:th-claude:t2',
+              kind: 'supervision_alert',
+              alertKind: 'auth_expired',
+              threadId: 'th-claude',
+              threadTitle: 'Claude Worker',
+              turnId: 't2',
+              summary: '账号登录或 OAuth 授权已失效',
+              detail: 'invalid_grant',
+              retryCount: 0,
+              detectedAt: '2026-12-11T12:05:00Z',
+              agentId: 'claude',
+              agentLabel: 'Claude',
+              reloginMode: 'wizard',
+            },
+          ],
+        }),
+      );
+      await tick();
+    });
+    const wizCard = renderer!.root.findByProps({ 'data-alert-kind': 'auth_expired' });
+    await act(async () => {
+      wizCard.findByProps({ 'data-testid': 'supervision-alert-relogin-btn' }).props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.deepEqual(wizardCalls, ['claude']);
+  } finally {
+    await act(async () => renderer?.unmount());
   }
 });

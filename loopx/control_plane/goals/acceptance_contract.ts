@@ -2,6 +2,7 @@ import {NON_WORK_FIELDS, goalAcceptanceTodoDigest} from "./acceptance_work_basis
 export {goalAcceptanceTodoDigest} from "./acceptance_work_basis.ts";
 import {goalOutcomeCheckBasis, projectGoalOutcomes} from "./outcome_requirements.ts";
 import {projectGoalObjective, currentGoalObjective} from "./goal_objective.ts";
+import {projectGoalAcceptanceTree} from "./acceptance_tree.ts";
 /** Owner-configured acceptance basis.
  *  The Todo manifest is unchanged. */
 import type {JsonObject} from "../effect_program.ts";
@@ -594,8 +595,13 @@ export class GoalAcceptanceRead {
     const checks = structuredClone(this.checks());
     const outcomes = projectGoalOutcomes(this.head, this.goalId, checks, registeredAgents);
     const objective = projectGoalObjective(this.head, registeredAgents);
-    return {...checks, ...(outcomes === null ? {} : {outcome_requirements: outcomes}),
-      ...(objective === null ? {} : {goal_objective: objective})};
+    const acceptanceTree = projectGoalAcceptanceTree(this.head, this.goalId);
+    return {
+      ...checks,
+      ...(outcomes === null ? {} : {outcome_requirements: outcomes}),
+      ...(objective === null ? {} : {goal_objective: objective}),
+      ...(acceptanceTree === null ? {} : {acceptance_tree: acceptanceTree}),
+    };
   }
 
   workGuards(todoIds: readonly string[]): Record<string, JsonObject> {

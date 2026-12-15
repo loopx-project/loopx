@@ -25,6 +25,7 @@ WORKSPACE_DISTRIBUTION = "loopx-workspace"
 WORKSPACE_MODULES = {
     "loopx/chat.py",
     # Native session adapters use the Workspace store and original conversation.
+    "loopx/capabilities/native_chat/managed_inbox_read.py",
     "loopx/capabilities/native_chat/session_calendar_tasks.py",
     "loopx/capabilities/native_chat/steward_managed_mode.py",
     "loopx/capabilities/native_chat/steward_monitor.py",

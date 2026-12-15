@@ -321,4 +321,121 @@ for (const provider of ["file", "sqlite"] as const) {
     assert.equal((result.recovery as JsonObject).action, "reconcile_lease_owner");
     assert.deepEqual(await head(store), before);
   });
+  for (const status of ["open", "deferred"] as const) {
+    for (const state of [null, "active", "expired", "released"] as const) {
+      test(`${provider}: owner can prune retired unregistered agent exclusions on ${status} hard_lease todo (${state})`, options, async t => {
+        const {store, input, todo} = await fixture(t, provider, state);
+        const seeded = await head(store);
+        const withExclusions: JsonObject = {
+          ...todo,
+          status,
+          ...(status === "deferred" ? {resume_when: "resume_at:2099-01-01T00:00:00Z"} : {}),
+          excluded_agents: ["agent-b", "retired-peer"],
+        };
+        assert.equal((await store.commitAuthority({
+          operation_id: "seed-retired-exclusion",
+          expected_provider_revision: seeded.provider_revision,
+          events: [],
+          receipts: [],
+          next_projection: {
+            ...seeded.head,
+            todos: [withExclusions],
+            todo_read_model: coordinationTodoReadModel([withExclusions], TODO_DOMAIN_READ_RECORD_SCHEMA),
+          },
+        })).status, "applied");
+        const before = await head(store);
+        const pruneRequest: CoordinationTodoUpdateInput = {
+          ...input,
+          operation_id: `prune-retired-${status}-${state}`,
+          patch: {},
+          planning_intent: {excluded_agents: ["agent-b"]},
+        };
+        const planned = await executeCoordinationTodoUpdate(store, {...pruneRequest, dry_run: true});
+        assert.equal(planned.status, "planned", JSON.stringify(planned));
+        assert.deepEqual(await head(store), before);
+        const applied = await executeCoordinationTodoUpdate(store, pruneRequest);
+        assert.equal(applied.status, "applied", JSON.stringify(applied));
+        const after = await head(store);
+        assert.deepEqual(after.head.leases, before.head.leases);
+        const updatedTodo = (after.head.todos as JsonObject[])[0]!;
+        assert.deepEqual(updatedTodo.excluded_agents, ["agent-b"]);
+        assert.equal(updatedTodo.status, status);
+        assert.equal((await executeCoordinationTodoUpdate(store, pruneRequest)).status, "replayed");
+        assert.deepEqual(await head(store), after);
+      });
+    }
+  }
+  test(`${provider}: owner can clear excluded_agents when only unregistered agents remain; explicit proof bounds apply`, options, async t => {
+    const {store, input, todo} = await fixture(t, provider, "active");
+    const seeded = await head(store);
+    const onlyUnregistered: JsonObject = {...todo, excluded_agents: ["retired-peer"]};
+    assert.equal((await store.commitAuthority({
+      operation_id: "seed-only-retired",
+      expected_provider_revision: seeded.provider_revision,
+      events: [],
+      receipts: [],
+      next_projection: {
+        ...seeded.head,
+        todos: [onlyUnregistered],
+        todo_read_model: coordinationTodoReadModel([onlyUnregistered], TODO_DOMAIN_READ_RECORD_SCHEMA),
+      },
+    })).status, "applied");
+    const cleared = await executeCoordinationTodoUpdate(store, {
+      ...input,
+      operation_id: "clear-only-retired",
+      patch: {},
+      planning_intent: {excluded_agents: []},
+      lease_idempotency_key: "execution",
+      lease_expected_version: 7,
+    });
+    assert.equal(cleared.status, "applied", JSON.stringify(cleared));
+    const afterClear = await head(store);
+    assert.deepEqual((afterClear.head.todos as JsonObject[])[0]!.excluded_agents, []);
+    const staleProof = await executeCoordinationTodoUpdate(store, {
+      ...input,
+      operation_id: "stale-proof-prune",
+      patch: {},
+      planning_intent: {excluded_agents: []},
+      lease_idempotency_key: "stale",
+      lease_expected_version: 7,
+    });
+    assert.equal(staleProof.status, "failed", JSON.stringify(staleProof));
+    assert.deepEqual(await head(store), afterClear);
+  });
+  test(`${provider}: unregistering exclusion pruning still blocks registered removal, additions, partial cleanup, bundled notes, and foreign actors`, options, async t => {
+    const {store, input, todo} = await fixture(t, provider, "active");
+    const seeded = await head(store);
+    const current: JsonObject = {...todo, excluded_agents: ["agent-b", "retired-peer", "retired-other"]};
+    assert.equal((await store.commitAuthority({
+      operation_id: "seed-negative-exclusions",
+      expected_provider_revision: seeded.provider_revision,
+      events: [],
+      receipts: [],
+      next_projection: {
+        ...seeded.head,
+        todos: [current],
+        todo_read_model: coordinationTodoReadModel([current], TODO_DOMAIN_READ_RECORD_SCHEMA),
+      },
+    })).status, "applied");
+    const before = await head(store);
+    for (const [index, candidate] of [
+      {...input, patch: {}, planning_intent: {excluded_agents: ["retired-peer", "retired-other"]}},
+      {...input, registered_agents: ["agent-a", "agent-b", "agent-c"], patch: {}, planning_intent: {excluded_agents: ["agent-b", "agent-c"]}},
+      {...input, patch: {}, planning_intent: {excluded_agents: ["agent-b", "retired-other"]}},
+      {...input, patch: {note: "Bundled copy"}, planning_intent: {excluded_agents: ["agent-b"]}},
+      {...input, actor_agent_id: "agent-b", registered_agents: ["agent-a", "agent-b", "agent-c"], patch: {}, planning_intent: {excluded_agents: ["agent-b"]}},
+    ].entries()) {
+      const result = await executeCoordinationTodoUpdate(store, {...candidate, operation_id: `deny-prune-${index}`});
+      assert.equal(result.status, "failed", JSON.stringify(result));
+      assert.deepEqual(await head(store), before);
+    }
+    const dropRegistered = await executeCoordinationTodoUpdate(store, {
+      ...input,
+      operation_id: "deny-drop-registered",
+      patch: {},
+      planning_intent: {excluded_agents: []},
+    });
+    assert.equal(dropRegistered.reason_code, "handoff_mode_requires_lease", JSON.stringify(dropRegistered));
+    assert.deepEqual(await head(store), before);
+  });
 }

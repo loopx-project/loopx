@@ -66,7 +66,7 @@ value-discovery evaluator 的权限。本文不注册新的内置 finance capabi
 | `loopx/chat_actions.py` | 校验和应用内置动作；调用本地 API 不能证明用户确认了金融操作 |
 | `loopx/extensions/lark/event_collector.py` | 当前 collector 选择 `im.message.receive_v1`；文字监听就绪不等于卡片回调就绪 |
 | `loopx/capabilities/manager_context/roundtrip.py` | 原会话回传、回执持久化与传输重试；上下文委托不授予交易权限 |
-| `apps/presentation/dashboard/src/data/chat.ts` | 与现有聊天动作详情和控件配套的 typed-action schema |
+| `deprecated/dashboard/src/data/chat.ts` | 与现有聊天动作详情和控件配套的 typed-action schema |
 | `packages/loopx-finance-value-discovery/extension.toml` | 可选公开研究 evaluator，权限为空；提供研究展示面，没有执行契约 |
 
 通过明确的类型化扩展复用上述模块。不要在通用本地 HTTP 入口偷偷增加金融 `apply`
@@ -157,7 +157,7 @@ adapter 将凭据保存在单独配置的私有凭据设施中，返回标准化
   typed-action 权威中扩展垂域无关的操作信封；
 - 在 `loopx/extensions/lark/event_collector.py` 的文字监听路径旁增加独立、
   经认证的 `card.action.trigger` 消费者，保持现有 WebSocket 监督和回调确认契约；
-- 在 `apps/presentation/dashboard/src/data/chat.ts` 及其所属视图接入操作投影，
+- 在 `deprecated/dashboard/src/data/chat.ts` 及其所属视图接入操作投影，
   不另建订单存储或只在本地页面实现；
 - 在可选 finance 执行发行包中放模拟金融消费者及订单/结果 schema，不调用交易平台或签名器；
 - `manager_context` 只负责原会话结果回传和投递重试，不能成为确认账本或金融账本。

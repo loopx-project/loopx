@@ -25,7 +25,7 @@ import {TASK_LEASE_CANONICAL_ACQUIRE_REQUEST_SCHEMA, TASK_LEASE_ACQUIRE_REQUEST_
 import {shadowManagementStatePath} from "../../loopx/control_plane/coordination/shadow_management.ts";
 import {atomicWriteJson} from "../../loopx/control_plane/effect_runtime_io.ts";
 import {observeFencedExecution} from "../../loopx/control_plane/quota/execution_loss_closeout.ts";
-import {settlementIdentity} from "../../loopx/control_plane/effect_program.ts";
+import {settlementIdentity, type JsonObject} from "../../loopx/control_plane/effect_program.ts";
 
 const NOW = new Date("2026-09-13T10:05:00Z");
 const CHILD = fileURLToPath(new URL("./canonical_task_lease_renew_process.ts", import.meta.url));
@@ -139,8 +139,10 @@ for (const provider of ["file", "sqlite"] as const) {
       current_lease_epoch: lease.lease_epoch + 1,
       current_lease_version: lease.version + 1,
       current_owner: "agent-b",
+      current_lease_idempotency_key: "receiver-b",
       current_control_writer_active: false,
       can_reclaim_control_writer: false,
+      unclaimed_original_active_lease: false,
     });
     for (const patch of [
       {prepared_lease_key_sha256: createHash("sha256").update("receiver-b").digest("hex")},
@@ -150,6 +152,75 @@ for (const provider of ["file", "sqlite"] as const) {
     ]) {
       assert.equal(await observeFencedExecution(runtime, identity, {...receipt, details: {...details, ...patch}}), null);
     }
+  });
+  providerTest(`${provider} an unclaimed Todo under the original agent's active lease advertises the thin claim step`, async t => {
+    // Issue #10842: the managed wrapper re-acquired the lease for the same
+    // agent at a higher generation while the binding Todo never recorded
+    // claimed_by. The observation must name the recovery that actually
+    // completes: record the missing claim holder, keep the lease generation.
+    const root = await mkdtemp(join(tmpdir(), "loopx-unclaimed-closeout-"));
+    t.after(() => rm(root, {recursive: true, force: true}));
+    const runtime = join(root, "runtime"), goal = "unclaimed-closeout";
+    const store = provider === "sqlite"
+      ? new SqliteAuthorityStore(join(runtime, "authority/sqlite-v0"), goal)
+      : new FileAuthorityStore(join(runtime, "authority/file-v0"), goal);
+    if (provider === "sqlite") assert.equal((await selectLocalSqliteAuthority(runtime, goal, true)).ok, true);
+    const baseTodo = {todo_id: "todo_unclaimed", role: "agent", status: "open", done: false,
+      text: "Resume the interrupted execution", archive_state: "active", task_class: "advancement_task"};
+    const baseLease = {schema_version: "task_lease_v0", goal_id: goal, todo_id: "todo_unclaimed", owner: "agent-a",
+      idempotency_key: "reacquired-b", version: 2, lease_epoch: 8, status: "active", write_scopes: ["src/**"],
+      acquire_ttl_seconds: 600, acquired_at: "2026-09-13T10:02:00Z", updated_at: "2026-09-13T10:02:00Z", expires_at: "2026-09-13T10:10:00Z"};
+    const identity = settlementIdentity({goal_id: goal, agent_id: "agent-a", todo_id: "todo_unclaimed",
+      turn_instance_id: "original-turn"});
+    const details = {todo_id: "todo_unclaimed", settlement_effect_id: identity.effect_id,
+      closeout_required: true, prepared_lease_required: true, ok: true, should_run: true,
+      must_attempt_work: true, delivery_allowed: true, quiet_noop_allowed: false,
+      prepared_lease_key_sha256: createHash("sha256").update("execution-a").digest("hex"),
+      prepared_lease_version: 1, prepared_lease_epoch: 7};
+    const receipt = {schema_version: "loopx_rollout_event_v0", event_kind: "quota_should_run",
+      event_id: "original-admission", goal_id: goal, agent_id: "agent-a", run_id: "original-turn",
+      recorded_at: "2026-09-13T10:01:00Z", status: "normal_run", details};
+
+    let seedSequence = 0;
+    async function seed(todo: JsonObject, lease: JsonObject): Promise<void> {
+      const head = await store.loadAuthority();
+      const projection = authorityProjectionFixture(goal, [todo], [lease], "native", {handoff_mode: "hard_lease"});
+      seedSequence += 1;
+      assert.equal((await store.commitAuthority({
+        expected_provider_revision: head.status === "loaded" ? head.provider_revision : null,
+        operation_id: `seed-unclaimed-${seedSequence}`,
+        next_projection: projection, events: [], receipts: [],
+      })).status, "applied");
+    }
+    t.mock.timers.enable({apis: ["Date"], now: NOW});
+    await seed(structuredClone(baseTodo), structuredClone(baseLease));
+    assert.deepEqual(await observeFencedExecution(runtime, identity, receipt), {
+      original_prepared_epoch: 7,
+      current_lease_epoch: 8,
+      current_lease_version: 2,
+      current_owner: "agent-a",
+      current_lease_idempotency_key: "reacquired-b",
+      current_control_writer_active: false,
+      can_reclaim_control_writer: false,
+      unclaimed_original_active_lease: true,
+    });
+    // A recorded claim under the same active owner re-enters the original
+    // guard instead of forcing an administrative closeout.
+    await seed({...structuredClone(baseTodo), claimed_by: "agent-a"}, structuredClone(baseLease));
+    assert.equal(await observeFencedExecution(runtime, identity, receipt), null);
+    // A competing active owner must not receive the claim step.
+    await seed(structuredClone(baseTodo), {...structuredClone(baseLease), owner: "agent-b",
+      idempotency_key: "peer-c", version: 3, lease_epoch: 9});
+    assert.deepEqual(await observeFencedExecution(runtime, identity, receipt), {
+      original_prepared_epoch: 7,
+      current_lease_epoch: 9,
+      current_lease_version: 3,
+      current_owner: "agent-b",
+      current_lease_idempotency_key: "peer-c",
+      current_control_writer_active: false,
+      can_reclaim_control_writer: false,
+      unclaimed_original_active_lease: false,
+    });
   });
   providerTest(`${provider} malformed receipt scopes cannot become a root wildcard`, async t => {
     const {store, request, lease, goal} = await fixture(t, provider);

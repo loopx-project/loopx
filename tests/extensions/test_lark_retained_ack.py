@@ -53,8 +53,37 @@ def test_retained_ack_survives_processing_completion_and_restart(tmp_path):
     assert replay.calls == []
 
 
-def test_generic_default_cleans_only_recorded_reaction(tmp_path):
+def test_generic_default_retains_received_reaction(tmp_path):
     config, inbox, project = _fixture(tmp_path)
+    record_lark_inbox_reaction(
+        inbox=inbox,
+        message_id="om_reaction_fixture",
+        phase="received",
+        reaction_id="reaction_Get",
+        emoji_type="Get",
+    )
+    parsed = load_lark_event_inbox_config(project=project, config_path=config)
+    assert parsed["reply"]["received_reaction_policy"] == "retain"
+    runner = ReactionRunner()
+    result = complete_lark_event_inbox_reactions(
+        project=project,
+        config_path=config,
+        message_id="om_reaction_fixture",
+        execute=True,
+        runner=runner,
+    )
+    assert result["deleted_count"] == 0
+    assert runner.calls == []
+    assert set(
+        lark_inbox_reaction_receipts(inbox=inbox, message_id="om_reaction_fixture")
+    ) == {"received"}
+
+
+def test_explicit_transient_policy_cleans_only_recorded_reaction(tmp_path):
+    config, inbox, project = _fixture(tmp_path)
+    payload = json.loads(config.read_text())
+    payload["reply"]["received_reaction_policy"] = "transient"
+    config.write_text(json.dumps(payload))
     record_lark_inbox_reaction(
         inbox=inbox,
         message_id="om_reaction_fixture",

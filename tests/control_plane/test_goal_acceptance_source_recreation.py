@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 
 from loopx.control_plane.coordination.local_authority_shadow_projection import (
@@ -32,6 +32,15 @@ from loopx.control_plane.projects.registry_codec import (
     source_session_registry_transaction,
 )
 from loopx.control_plane.testing.canary_harness import write_fixture_registry
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(
+        tmp_path_factory,
+        prefix="goal-acceptance-recreation-",
+    ):
+        yield
 
 
 GOAL_ID = "goal-acceptance"
@@ -141,11 +150,8 @@ def _inspect(runtime_root: Path, goal_ref: dict[str, str]) -> dict[str, Any]:
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_python_acceptance_routing_uses_registered_goal_instance(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project = tmp_path / "project"
     project.mkdir()
     state_path = project / "state.md"
@@ -203,11 +209,8 @@ def _promote_with_legacy_acceptance(tmp_path, registry_path, provider):
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_promoted_source_recreation_fences_old_acceptance(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry_path = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry_path)
     runtime_root = _promote_with_legacy_acceptance(tmp_path, registry_path, provider)
@@ -237,8 +240,6 @@ def test_recreation_retry_repairs_acceptance_after_source_publication(
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry_path = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry_path)
     runtime_root = _promote_with_legacy_acceptance(tmp_path, registry_path, provider)
@@ -316,11 +317,8 @@ def test_recreation_retry_repairs_acceptance_after_source_publication(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_historical_recreation_migrates_legacy_acceptance_to_retired_instance(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry_path = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry_path)
     request = RecreateGoalRequest(
@@ -348,11 +346,8 @@ def test_historical_recreation_migrates_legacy_acceptance_to_retired_instance(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_historical_replay_does_not_replace_a_later_acceptance_successor(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry_path = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry_path)
     runtime_root = _promote_with_legacy_acceptance(tmp_path, registry_path, provider)
@@ -398,8 +393,6 @@ def test_recreate_goal_instance_shares_effect_runtime_request_scope_and_unwind(
     from loopx.control_plane import effect_runtime
     from loopx.control_plane.goals import acceptance, source_session_turn_effects
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry_path = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry_path)
     _promote_with_legacy_acceptance(tmp_path, registry_path, provider)

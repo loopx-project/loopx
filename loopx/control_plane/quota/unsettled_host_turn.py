@@ -14,7 +14,7 @@ from .states import quota_item_is_paused
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from ...rollout_event_log import RolloutAppendPreconditionChanged
 from ..effect_runtime import (
@@ -23,6 +23,7 @@ from ..effect_runtime import (
     effect_runtime_request_scope,
     effect_runtime_result,
 )
+from ..runtime.time import now_local_iso
 from ..scheduler.arbitration import SchedulerArbitration
 from ..scheduler.execution_context import SchedulerExecutionContextResolution
 from ..agents.agent_scope_frontier import AgentScopeFrontierAction
@@ -172,40 +173,33 @@ def restore_receipt_bound_todo_source(
     return payload
 
 
+class _CloseoutPreflight(NamedTuple):
+    candidate: dict[str, Any]
+    missing_receipts: list[str]
+    monitor_poll: dict[str, Any]
+    admissions: dict[str, Any]
+    auto_stale_turn: bool
+
+
 def _prior_closeout_preflight(
-    *,
-    runtime_root: Path,
-    goal_id: str,
-    agent_id: str,
-    current_turn_instance_id: str | None,
-    registry_path: Path | None = None,
-    goal_ref: Mapping[str, Any] | None = None,
-    owner_action_id: str | None = None,
-    inspect_current_execution_loss: bool = False,
-) -> tuple[dict[str, Any], list[str], dict[str, Any], dict[str, Any]] | None:
+    *, runtime_root: Path, goal_id: str, agent_id: str, current_turn_instance_id: str | None,
+    registry_path: Path | None = None, goal_ref: Mapping[str, Any] | None = None,
+    owner_action_id: str | None = None, inspect_current_execution_loss: bool = False,
+) -> _CloseoutPreflight | None:
     """Ask the typed owner which prior Turn must still be closed out.
 
     The preflight reads the goal's persisted guards and the selected Turn's
     settlement itself, so this side ships a runtime path and an identity rather
     than a megabyte log, and a settled prior Turn never causes a bound-fact read.
     """
-
     with quota_accounting_admission(
-        runtime_root=runtime_root,
-        registry_path=registry_path,
-        goal_id=goal_id,
-        goal_ref=goal_ref,
-        operation="prior-host-turn-closeout-preflight",
-        lock_legacy_index=False,
+        runtime_root=runtime_root, registry_path=registry_path, goal_id=goal_id,
+        goal_ref=goal_ref, operation="prior-host-turn-closeout-preflight", lock_legacy_index=False,
     ) as source_admission:
         return _read_prior_closeout_preflight(
-            runtime_root=runtime_root,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            current_turn_instance_id=current_turn_instance_id,
-            goal_ref=goal_ref,
-            owner_action_id=owner_action_id,
-            inspect_current_execution_loss=inspect_current_execution_loss,
+            runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
+            current_turn_instance_id=current_turn_instance_id, goal_ref=goal_ref,
+            owner_action_id=owner_action_id, inspect_current_execution_loss=inspect_current_execution_loss,
             source_admission=source_admission,
         )
 
@@ -238,31 +232,20 @@ def owed_host_turn_recovery(
 
 
 def _read_prior_closeout_preflight(
-    *,
-    runtime_root: Path,
-    goal_id: str,
-    agent_id: str,
-    current_turn_instance_id: str | None,
-    goal_ref: Mapping[str, Any] | None,
-    owner_action_id: str | None,
-    source_admission: Mapping[str, Any] | None,
-    borrow_source_admission: bool = False,
+    *, runtime_root: Path, goal_id: str, agent_id: str, current_turn_instance_id: str | None,
+    goal_ref: Mapping[str, Any] | None, owner_action_id: str | None,
+    source_admission: Mapping[str, Any] | None, borrow_source_admission: bool = False,
     inspect_current_execution_loss: bool = False,
-) -> tuple[dict[str, Any], list[str], dict[str, Any], dict[str, Any]] | None:
+) -> _CloseoutPreflight | None:
     try:
-        request_runtime_root = (
-            runtime_root.expanduser().resolve()
-            if source_admission is not None
-            else runtime_root.expanduser()
-        )
+        request_runtime_root = runtime_root.expanduser().resolve() if source_admission is not None else runtime_root.expanduser()
         result = effect_runtime_result(
             PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_METHOD,
             {
                 "schema_version": PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
-                "runtime_root": str(request_runtime_root),
-                "goal_id": goal_id,
-                "agent_id": agent_id,
+                "runtime_root": str(request_runtime_root), "goal_id": goal_id, "agent_id": agent_id,
                 "exclude_turn_instance_id": current_turn_instance_id,
+                "observed_at": now_local_iso(timespec="microseconds"),
                 **({"inspect_current_execution_loss": True} if inspect_current_execution_loss else {}),
                 "owner_action_id": owner_action_id,
                 **({"goal_ref": dict(goal_ref)} if goal_ref is not None else {}),
@@ -272,10 +255,7 @@ def _read_prior_closeout_preflight(
             timeout=PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_TIMEOUT_SECONDS,
         )
     except EffectRuntimeResponseAmbiguous as exc:
-        # This method only reads receipts. A lost query response is not a
-        # possibly committed mutation, and must not send the operator hunting
-        # for a nonexistent preflight write receipt. Do not infer a verdict or
-        # automatically restart/retry the shared runtime.
+        # Read-only query: never infer a verdict or retry/restart shared runtime on timeout.
         raise CloseoutQueryUnavailableError(
             f"Read-only {PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_METHOD} returned no "
             f"verifiable response within {PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_TIMEOUT_SECONDS:g}s; "
@@ -283,32 +263,27 @@ def _read_prior_closeout_preflight(
             "the preflight itself performs no durable writes",
         ) from exc
     except EffectRuntimeRejected as exc:
-        # Keep the public diagnostic the identity rule has always published,
-        # even though the rule now lives in the typed owner.
         if exc.diagnostic_code == "heartbeat_receipt_identity_conflict":
             raise HeartbeatReceiptIdentityConflictError(str(exc)) from None
         raise
-    if not isinstance(result, Mapping) or (
-        result.get("schema_version")
-        != PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_RESULT_SCHEMA
-    ):
+    if not isinstance(result, Mapping) or result.get("schema_version") != PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_RESULT_SCHEMA:
         raise RuntimeError("TypeScript closeout preflight result shape mismatch")
     status = result.get("status")
     if status == "none":
         return None
     if status != "candidate":
         raise RuntimeError("TypeScript closeout preflight result shape mismatch")
-    candidate = result.get("candidate")
-    missing_receipts = result.get("missing_receipts")
+    candidate, missing_receipts, monitor_poll = result.get("candidate"), result.get("missing_receipts"), result.get("committed_monitor_poll")
     if not isinstance(candidate, Mapping) or not isinstance(missing_receipts, list):
         raise RuntimeError("TypeScript closeout preflight result shape mismatch")
-    monitor_poll = result.get("committed_monitor_poll")
     if monitor_poll is not None and not isinstance(monitor_poll, Mapping):
         raise RuntimeError("TypeScript closeout monitor-poll fact shape mismatch")
-    return (
+    archival = result.get("archival_eligibility")
+    return _CloseoutPreflight(
         dict(candidate), [str(name) for name in missing_receipts],
-        dict(monitor_poll) if isinstance(monitor_poll, Mapping) else {},
-        dict(result["recovery_admissions"]),
+        dict(monitor_poll) if isinstance(monitor_poll, Mapping) else {}, dict(result["recovery_admissions"]),
+        isinstance(archival, Mapping) and archival.get("side_effect_free") is True
+        and archival.get("auto_stale_turn") is True,
     )
 
 
@@ -359,122 +334,106 @@ def recovery_admission_append_precondition(
                     inspect_current_execution_loss=(recovery.get("repair") == "execution_loss_closeout"
                         and recovery.get("prior_turn_instance_id") == turn_instance_id),
                 )
-                if (current is None or current[3]["checkpoint"] != recovery["admission_checkpoint"]
-                        or current[3]["count"] != recovery["admissions_without_progress"]):
+                if (current is None or current.admissions["checkpoint"] != recovery["admission_checkpoint"]
+                        or current.admissions["count"] != recovery["admissions_without_progress"]):
                     raise RolloutAppendPreconditionChanged("The recovery admission basis changed before append.")
 
             yield check
 
 
 def _unsettled_host_turn_recovery(
-    *,
-    registry_path: Path,
-    runtime_root: Path,
-    goal_id: str,
-    agent_id: str | None,
-    current_turn_instance_id: str | None,
-    goal_ref: Mapping[str, Any] | None = None,
-    owner_action_id: str | None = None,
-    inspect_current_execution_loss: bool = False,
+    *, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str | None,
+    current_turn_instance_id: str | None, goal_ref: Mapping[str, Any] | None = None,
+    owner_action_id: str | None = None, inspect_current_execution_loss: bool = False,
 ) -> dict[str, Any] | None:
     if not agent_id:
         return None
     preflight = _prior_closeout_preflight(
-        runtime_root=runtime_root,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        current_turn_instance_id=current_turn_instance_id,
-        registry_path=registry_path,
-        goal_ref=goal_ref,
-        owner_action_id=owner_action_id,
+        runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
+        current_turn_instance_id=current_turn_instance_id, registry_path=registry_path,
+        goal_ref=goal_ref, owner_action_id=owner_action_id,
         inspect_current_execution_loss=inspect_current_execution_loss,
     )
     if preflight is None:
         return None
-    selected, missing_receipts, monitor_poll, recovery_admissions = preflight
-    # A candidate carries exactly one binding: the Todo it must read, or the
-    # autonomous replan obligation that has no Todo to read.
-    todo_id = (
-        str(selected.get("binding_id") or "")
-        if selected.get("binding_kind") == "todo"
-        else ""
-    ) or None
-    # The preflight named this Turn as the one whose bound facts decide the
-    # verdict; this is the only provider read this side still performs.
-    todo_item = _bound_todo_item(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id=goal_id,
-        todo_id=todo_id,
-    )
-    binding_facts: dict[str, Any] = {
-        "status": "read",
-        "todo": _todo_binding_facts(todo_item),
-        "committed_monitor_poll": monitor_poll,
-    }
-    verdict = effect_runtime_result(
-        UNSETTLED_HOST_TURN_RECOVERY_METHOD,
-        {
-            "schema_version": UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA,
-            "goal_id": goal_id,
-            "agent_id": agent_id,
-            "candidate": selected,
-            "missing_receipts": missing_receipts,
-            "binding_facts": binding_facts,
-            "recovery_admissions": recovery_admissions,
-        },
-    )
-    if not isinstance(verdict, Mapping) or (
-        verdict.get("schema_version") != UNSETTLED_HOST_TURN_RECOVERY_RESULT_SCHEMA
-    ):
+    selected = preflight.candidate
+    todo_id = (str(selected.get("binding_id") or "") if selected.get("binding_kind") == "todo" else "") or None
+    todo_item = _bound_todo_item(registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id)
+    binding_facts: dict[str, Any] = {"status": "read", "todo": _todo_binding_facts(todo_item), "committed_monitor_poll": preflight.monitor_poll}
+    verdict = effect_runtime_result(UNSETTLED_HOST_TURN_RECOVERY_METHOD, {
+        "schema_version": UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA, "goal_id": goal_id, "agent_id": agent_id,
+        "candidate": selected, "missing_receipts": preflight.missing_receipts,
+        "binding_facts": binding_facts, "recovery_admissions": preflight.admissions,
+    })
+    if not isinstance(verdict, Mapping) or verdict.get("schema_version") != UNSETTLED_HOST_TURN_RECOVERY_RESULT_SCHEMA:
         raise RuntimeError("TypeScript recovery result shape mismatch")
     status = verdict.get("status")
     if status == "none":
         return None
     if status not in ("recovery_required", "attention_required"):
         raise RuntimeError("TypeScript recovery result shape mismatch")
-    recovery = verdict.get("recovery")
-    obligation = verdict.get("obligation")
-    if not isinstance(recovery, Mapping) or not isinstance(obligation, Mapping):
+    recovery, obligation = verdict.get("recovery"), verdict.get("obligation")
+    if (not isinstance(recovery, Mapping) or not isinstance(obligation, Mapping)
+            or recovery.get("schema_version") != UNSETTLED_HOST_TURN_RECOVERY_SCHEMA_VERSION):
         raise RuntimeError("TypeScript recovery result shape mismatch")
-    if recovery.get("schema_version") != UNSETTLED_HOST_TURN_RECOVERY_SCHEMA_VERSION:
-        raise RuntimeError("TypeScript recovery result shape mismatch")
-    return {"recovery": dict(recovery), "obligation": dict(obligation)}
+    return {
+        "recovery": dict(recovery), "obligation": dict(obligation),
+        "auto_stale_turn": preflight.auto_stale_turn,
+    }
 
 
 def apply_unsettled_host_turn_recovery_if_required(
-    payload: dict[str, Any],
-    *,
-    registry_path: Path,
-    runtime_root: Path,
-    goal_id: str,
-    agent_id: str | None,
-    current_turn_instance_id: str | None,
-    available_capabilities: list[str] | None,
+    payload: dict[str, Any], *, registry_path: Path, runtime_root: Path, goal_id: str,
+    agent_id: str | None, current_turn_instance_id: str | None, available_capabilities: list[str] | None,
     project_scheduler_hint: Callable[..., dict[str, Any]],
-    scheduler_execution_context: (
-        Mapping[str, Any] | SchedulerExecutionContextResolution | None
-    ),
-    goal_ref: Mapping[str, Any] | None = None,
-    owner_action_id: str | None = None,
+    scheduler_execution_context: Mapping[str, Any] | SchedulerExecutionContextResolution | None,
+    goal_ref: Mapping[str, Any] | None = None, owner_action_id: str | None = None,
     inspect_current_execution_loss: bool = False,
 ) -> bool:
     """Preempt ordinary selection when the preceding host Turn lacks closeout."""
-
     if quota_item_is_paused(payload):
         return False
 
+    from .execution_preparation import RefreshTaskLeaseUnavailable, commit_side_effect_free_turn_archival
+
     with effect_runtime_request_scope():
-        verdict = _unsettled_host_turn_recovery(
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            current_turn_instance_id=current_turn_instance_id,
-            goal_ref=goal_ref,
-            owner_action_id=owner_action_id,
-            inspect_current_execution_loss=inspect_current_execution_loss,
-        )
+        archived: list[dict[str, Any]] = []
+        while True:
+            verdict = _unsettled_host_turn_recovery(
+                registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
+                current_turn_instance_id=current_turn_instance_id, goal_ref=goal_ref,
+                owner_action_id=owner_action_id, inspect_current_execution_loss=inspect_current_execution_loss,
+            )
+            # Bound writes, but always read the remaining debt after the last commit.
+            if verdict is None or len(archived) >= 8:
+                break
+            recovery = verdict["recovery"]
+            prior_turn = recovery.get("prior_turn_instance_id")
+            binding_kind, binding_id = recovery.get("binding_kind"), recovery.get("binding_id")
+            if (not agent_id or not current_turn_instance_id or prior_turn == current_turn_instance_id
+                    or binding_kind not in ("todo", "autonomous_replan") or not isinstance(binding_id, str)
+                    or not isinstance(prior_turn, str) or recovery.get("repair") == "execution_loss_closeout"
+                    or verdict.get("auto_stale_turn") is not True):
+                break
+            try:
+                res = commit_side_effect_free_turn_archival(
+                    registry_path=registry_path, runtime_root_override=str(runtime_root),
+                    goal_id=goal_id, agent_id=agent_id,
+                    todo_id=binding_id if binding_kind == "todo" else None,
+                    replan_obligation_id=binding_id if binding_kind == "autonomous_replan" else None,
+                    turn_instance_id=prior_turn, goal_ref=goal_ref, trigger="auto_stale_turn", dry_run=False,
+                )
+            except (OSError, RuntimeError, TypeError, ValueError, RefreshTaskLeaseUnavailable):
+                break
+            if res.get("ok") is not True:
+                break
+            archived.append({
+                "turn_instance_id": prior_turn, "binding_kind": binding_kind,
+                "binding_id": binding_id, "classification": "side_effect_free_turn_archived",
+                "replay_phase": res.get("replay_phase"),
+            })
+        if archived:
+            payload["auto_archived_unsettled_turns"] = archived
         if verdict is None:
             return False
         arbitration = _apply_recovery_projection(

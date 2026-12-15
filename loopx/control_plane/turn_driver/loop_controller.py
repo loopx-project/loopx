@@ -6,8 +6,8 @@ settlement effect is executed by this boundary.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, NamedTuple
 
 from ..effect_program import SettlementIdentity
 from ..effect_runtime import (
@@ -15,6 +15,7 @@ from ..effect_runtime import (
     effect_runtime_request_scope,
     source_number_tokens,
 )
+from ..quota.effective_action import EffectiveAction
 from .driver import _historical_route_text
 from .transaction import LoopXTurnResultKind
 from .turn_contract_generated import LoopDisposition as LoopDisposition
@@ -22,6 +23,7 @@ from .turn_contract_generated import LoopDisposition as LoopDisposition
 LOOP_CONTROLLER_DISPOSITION_SCHEMA_VERSION = "loop_turn_loop_disposition_v0"
 BOUNDED_TURN_BUDGET_SCHEMA_VERSION = "loop_bounded_turn_budget_v0"
 VALIDATED_TURN_RECEIPT_SCHEMA_VERSION = "loop_validated_turn_receipt_v0"
+DEFAULT_BOUNDED_PROGRESS_MAX_TURNS = 8
 
 
 def _controller_result(operation: str, **facts: Any) -> dict[str, Any]:
@@ -121,10 +123,17 @@ class ValidatedTurnReceipt:
     @classmethod
     def from_execution(
         cls, execution_payload: Mapping[str, Any], *, request_identity: SettlementIdentity | None = None,
+        interrupted: Mapping[str, Any] | None = None, original_task: Mapping[str, Any] | None = None,
     ) -> ValidatedTurnReceipt:
         value = _controller_result("receipt", execution=(
             dict(execution_payload) if isinstance(execution_payload, Mapping) else {}
-        ), **({"request_identity": request_identity.as_dict()} if request_identity is not None else {}))
+        ), **({"request_identity": request_identity.as_dict()} if request_identity is not None else {}),
+           **({"original_task": dict(original_task)} if original_task is not None else {}),
+           **_interrupted_facts(interrupted))
+        return cls._from_qualified(value)
+
+    @classmethod
+    def _from_qualified(cls, value: Mapping[str, Any]) -> ValidatedTurnReceipt:
         return cls(
             result_kind=LoopXTurnResultKind(value["result_kind"]),
             status=value["status"], lineage=value["lineage"], turn_key=value["turn_key"],
@@ -201,9 +210,113 @@ class BoundedTurnBudget:
             "completed_turns": self.completed_turns,
         }
 
+    def _transport(self) -> dict[str, Any]:
+        return {**self.to_mapping(), "max_turns": str(self.max_turns), "completed_turns": str(self.completed_turns)}
+
     @property
     def remaining(self) -> int:
         return self.max_turns - self.completed_turns
+
+
+def selection_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
+    """Omit provider output while preserving an invalid or absent choice as such."""
+    if "agent_selection" not in execution:
+        return {}
+    selection = execution["agent_selection"]
+    return {"agent_selection": ({key: selection.get(key) for key in ("todo_id", "host_invoked")}
+                                if isinstance(selection, Mapping) else None)}
+
+
+def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
+    """Transport receipt facts only, without the provider response or task text."""
+    facts = {k: execution[k] for k in (
+        "schema_version", "ok", "status", "dry_run", "replayed", "execution_mode", "result_kind",
+        "receipt", "effects", "scheduler", "quota_slot_spend_count",
+    ) if k in execution}
+    settlement = execution.get("settlement_result")
+    if isinstance(settlement, Mapping):
+        facts["settlement_result"] = {k: settlement.get(k) for k in ("ok", "failure", "receipts")}
+    facts.update(selection_facts(execution))
+    return facts
+
+
+def _interrupted_facts(failure: Mapping[str, Any] | None) -> dict[str, Any]:
+    if failure is None:
+        return {}
+    facts = _execution_facts(failure)
+    facts.update((key, failure[key]) for key in (
+        "resume_turn_key", "mode", "effects_scope", "journal_observation", "error_code",
+    ) if key in failure)
+    return {"interrupted": facts}
+
+
+def reviewed_work(
+    execution: Mapping[str, Any], writeback: Mapping[str, Any], *,
+    actor: Mapping[str, Any], turn_instance_id: str, context: str,
+    interrupted: Mapping[str, Any] | None = None,
+) -> set[str]:
+    """Qualify one original review receipt and its settled decision with the shared owners."""
+    from ..work_items.replan_context_codec import replan_evidence_rows
+
+    lane = {key: actor[key] for key in ("goal_id", "agent_id")}
+    rows = replan_evidence_rows([writeback], **lane, include_decisions=True)
+    if len(rows) != 1:
+        return set()
+    result = _controller_result(
+        "reviewed_work", execution=_execution_facts(execution), actor=lane, row=rows[0],
+        turn_instance_id=turn_instance_id, context=context,
+        **_interrupted_facts(interrupted),
+    )
+    return set(result["todo_ids"])
+
+
+class ScheduledTurnCheck(NamedTuple):
+    """Keep a later settlement distinct from the invocation that selected the work."""
+
+    execution: Mapping[str, Any]
+    exhausted: bool = False
+    stop_observation: Mapping[str, Any] | None = None
+    recovered_progress: Mapping[str, Any] | None = None
+    review_observation: Mapping[str, Any] | None = None
+    watch_observation: Mapping[str, Any] | None = None
+
+    def facts(self) -> dict[str, Any]:
+        result = _execution_facts(self.execution)
+        check: dict[str, Any] = {"execution": result, "exhausted": self.exhausted}
+        if self.stop_observation:
+            check["stop_observation"] = self.stop_observation
+        if self.watch_observation or self.review_observation:
+            result.update({k: self.execution.get(k) for k in ("mode", "host", "resume_turn_key")})
+            for optional_key in ("host_failure", "validation_stage", "validation", "admission"):
+                if optional_key in self.execution:
+                    result[optional_key] = self.execution[optional_key]
+        if self.watch_observation:
+            check["watch_observation"] = self.watch_observation
+        if self.review_observation:
+            result["error_code"] = self.execution.get("error_code")
+            check["review_observation"] = self.review_observation
+        if self.recovered_progress:
+            result.update({k: self.execution.get(k) for k in ("mode", "effects_scope", "resume_turn_key")})
+            check["recovered_progress"] = _execution_facts(self.recovered_progress)
+        return check
+
+
+def scheduled_turn_followups(
+    decision: Mapping[str, Any], executions: Sequence[ScheduledTurnCheck], *,
+    actor: Mapping[str, Any], obligation: str | None = None, wait_count: int = 0,
+) -> list[dict[str, Any]]:
+    """Submit adjacent receipt facts once per current Quota snapshot, preserving order."""
+    if not executions:
+        return []
+    result = _controller_result(
+        "scheduled_followup", decision=decision, obligation=obligation, wait_count=wait_count,
+        actor={key: actor.get(key) for key in ("goal_id", "agent_id")},
+        checks=[check.facts() for check in executions],
+    )
+    followups = result.get("followups", [])
+    if not isinstance(followups, list):
+        raise RuntimeError("TypeScript Turn controller returned invalid followups")
+    return followups
 
 
 def decide_loop_disposition(
@@ -215,12 +328,179 @@ def decide_loop_disposition(
 ) -> dict[str, Any]:
     """Transport complete facts; the TS owner preserves ordered early returns."""
     with effect_runtime_request_scope():
-        budget = bounded_turn_budget.to_mapping() if bounded_turn_budget is not None else None
-        if budget is not None:
-            budget = {**budget, "max_turns": str(budget["max_turns"]),
-                      "completed_turns": str(budget["completed_turns"])}
         return _controller_result(
             "disposition", receipt=turn_receipt.to_mapping() if turn_receipt else None,
             decision=quota_decision, predecessor_turn_key=predecessor_turn_key,
-            budget=budget,
+            budget=bounded_turn_budget._transport() if bounded_turn_budget is not None else None,
         )
+
+
+_DecisionBuilder = Callable[[], Mapping[str, Any] | None]
+
+
+def resolve_validated_progress_continuation_step(
+    *,
+    prior_executions: Sequence[Mapping[str, Any]],
+    lineage: Mapping[str, str],
+    max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
+    quota_decision: Mapping[str, Any] | None = None,
+    decision_builder: _DecisionBuilder | Mapping[str, _DecisionBuilder] | None = None,
+    allow_host_execution_preparation: bool = False,
+    on_stop: Callable[[ValidatedTurnReceipt], None] | None = None,
+    stop_observation: Mapping[str, Any] | None = None,
+) -> int | None:
+    """Resolve the next bounded validated_progress step via the canonical TS controller.
+
+    Every prior Turn execution is qualified in one TypeScript request via
+    ``qualifyExecution``, bounded by ``BoundedTurnBudget``, and—when a full
+    ``quota_decision`` is supplied—checked via ``decide_loop_disposition``. Fails closed
+    (``None``) on any unqualified receipt, non-progress result, lineage mismatch, or
+    exhausted budget. For alternating choices, bind one lazy decision builder
+    per Todo and use the final Todo's lineage. No builder runs until every
+    receipt and the shared budget have been checked.
+    """
+    if not prior_executions or type(max_turns) is not int or max_turns <= 0:
+        return None
+    expected_goal = str(lineage.get("goal_id") or "")
+    expected_agent = str(lineage.get("agent_id") or "")
+    expected_todo = str(lineage.get("todo_id") or "")
+    if not (expected_goal and expected_agent and expected_todo):
+        return None
+    if len(prior_executions) > max_turns:
+        return None
+    expected_lineage = {
+        "goal_id": expected_goal,
+        "agent_id": expected_agent,
+        "todo_id": expected_todo,
+    }
+    budget = BoundedTurnBudget(lineage=expected_lineage, max_turns=max_turns, completed_turns=len(prior_executions))
+    with effect_runtime_request_scope():
+        runs = []
+        for execution in prior_executions:
+            if not isinstance(execution, Mapping):
+                return None
+            facts = _execution_facts(execution)
+            # Even null host failure metadata invalidates a progress receipt.
+            if "host_failure" in execution:
+                facts["host_failure"] = None
+            if "todo_completion" in execution:
+                facts["todo_completion"] = execution["todo_completion"]
+            runs.append(facts)
+        builders: dict[str, _DecisionBuilder | None]
+        args: dict[str, Any] = {}
+        if stop_observation is not None:
+            args["stop_observation"] = stop_observation
+        if isinstance(decision_builder, Mapping):
+            builders = dict(decision_builder)
+            args["todo_ids"] = list(builders)
+        else:
+            builders = {expected_todo: decision_builder}
+        try:
+            history = _controller_result("progress_history", executions=runs, budget=budget._transport(), **args)
+            latest = [ValidatedTurnReceipt._from_qualified(record) for record in history["latest"]]
+            receipts = {r.lineage["todo_id"]: r for r in latest}
+            if (not receipts or len(latest) != len(receipts) or receipts.keys() != builders.keys()
+                    or expected_todo not in receipts):
+                return None
+        except (ValueError, KeyError, TypeError):
+            return None
+        final = receipts[expected_todo]
+        if final.status == "stopped" or history.get("exhausted") is True:
+            if on_stop is not None:
+                on_stop(final)
+            return None
+        if history.get("exhausted") is not False:
+            return None
+        if decision_builder is not None and quota_decision is not None:
+            raise ValueError("supply one Quota decision source")
+        for tid, receipt in receipts.items():
+            builder = builders[tid]
+            decision = builder() if builder is not None else quota_decision
+            if not _allows_progress_continuation(
+                receipt, decision, budget=BoundedTurnBudget(
+                    lineage=receipt.lineage, max_turns=max_turns, completed_turns=len(prior_executions),
+                ), allow_host_execution_preparation=allow_host_execution_preparation,
+            ):
+                return None
+    return len(prior_executions)
+
+
+def _allows_progress_continuation(
+    latest_receipt: ValidatedTurnReceipt, quota_decision: Mapping[str, Any] | None, *,
+    budget: BoundedTurnBudget, allow_host_execution_preparation: bool,
+) -> bool:
+    expected_goal = latest_receipt.lineage["goal_id"]
+    expected_agent = latest_receipt.lineage["agent_id"]
+    expected_todo = latest_receipt.lineage["todo_id"]
+    if latest_receipt.result_kind is LoopXTurnResultKind.REPLAN_REQUIRED and quota_decision is None:
+        return False
+    if quota_decision is not None:
+        from ..quota.turn_envelope import compose_turn_decision
+        from .codex_execution_preparation import compact_execution_preparation_request
+
+        decision_for_controller: Mapping[str, Any] = quota_decision
+        if (
+            quota_decision.get("schema_version") != "loopx_turn_envelope_v1"
+            and "contract_binding" not in quota_decision
+        ):
+            try:
+                decision_for_controller = compose_turn_decision(dict(quota_decision))
+            except (ValueError, KeyError, TypeError):
+                return False
+        try:
+            disposition = decide_loop_disposition(
+                turn_receipt=latest_receipt,
+                quota_decision=decision_for_controller,
+                predecessor_turn_key=latest_receipt.turn_key,
+                bounded_turn_budget=budget,
+            )
+        except (ValueError, KeyError, TypeError):
+            return False
+        effective_disposition = disposition
+        if latest_receipt.result_kind is LoopXTurnResultKind.REPLAN_REQUIRED:
+            action_block = quota_decision.get("action")
+            selected_todo = quota_decision.get("selected_todo") or (
+                action_block.get("selected_todo")
+                if isinstance(action_block, Mapping)
+                else None
+            )
+            disp_lineage = disposition.get("lineage")
+            if not (
+                disposition.get("disposition") == LoopDisposition.REPLAN.value
+                and isinstance(disp_lineage, Mapping)
+                and disp_lineage.get("goal_id") == expected_goal
+                and disp_lineage.get("agent_id") == expected_agent
+                and disp_lineage.get("todo_id") == expected_todo
+                and isinstance(selected_todo, Mapping)
+                and selected_todo.get("todo_id") == expected_todo
+                and selected_todo.get("claimed_by") in (None, expected_agent)
+            ):
+                return False
+            try:
+                effective_disposition = decide_loop_disposition(
+                    turn_receipt=None,
+                    quota_decision=decision_for_controller,
+                    bounded_turn_budget=budget,
+                )
+            except (ValueError, KeyError, TypeError):
+                return False
+        if effective_disposition.get("disposition") != LoopDisposition.RUN_NOW.value:
+            if not (
+                allow_host_execution_preparation
+                and effective_disposition.get("disposition") == LoopDisposition.WAIT.value
+                and (
+                    quota_decision.get("should_run") is True
+                    or quota_decision.get("decision") == "run"
+                )
+                and quota_decision.get("effective_action") == EffectiveAction.NORMAL_RUN.value
+            ):
+                return False
+            prep = compact_execution_preparation_request(quota_decision)
+            if not (
+                isinstance(prep, Mapping)
+                and prep.get("goal_id") == expected_goal
+                and prep.get("agent_id") == expected_agent
+                and prep.get("todo_id") == expected_todo
+            ):
+                return False
+    return True

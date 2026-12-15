@@ -183,7 +183,8 @@ def test_mixed_replan_settles_after_return_removes_delegation(tmp_path, isolated
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_mixed_replan_settles_vision_after_linking_delegation_to_todo(tmp_path, isolated_effect, provider):
+@pytest.mark.parametrize("host", ["attached", "turn"])
+def test_mixed_replan_settles_vision_after_linking_delegation_to_todo(tmp_path, isolated_effect, provider, host):
     from loopx.control_plane.collaboration.peers import request
 
     registry, runtime, state = fixture(tmp_path)
@@ -218,7 +219,27 @@ def test_mixed_replan_settles_vision_after_linking_delegation_to_todo(tmp_path, 
     subject = (*scope, "--request-id", incoming["request_id"])
     guard = ("quota", "should-run", "--codex-app", "--context-delivery", "off", *scope, "--turn-instance-id")
     turn = "mixed-vision-link-turn"
-    admitted = call(*guard, turn)
+    if host == "attached":
+        admitted = call(*guard, turn)
+    else:
+        from loopx.control_plane.quota.effect_program import SettlementIdentity
+        from loopx.control_plane.quota.heartbeat_receipt import (
+            ensure_turn_heartbeat_settlement_receipt, heartbeat_receipt_view,
+        )
+        plan = call("turn", "plan", *scope, "--host", "codex-cli", "--turn-instance-id", turn,
+                    "--execution-mode", "isolated-headless",
+                    "--include-transaction-detail")
+        admitted = plan["work_contract"]
+        assert plan["route"]["would_invoke_host"]
+        channel = admitted["interaction_contract"]["cli_channel"]
+        binding = SettlementIdentity.from_runtime_payload(channel["settlement_plan"]["identity"])
+        event = ensure_turn_heartbeat_settlement_receipt(
+            runtime, binding, semantic_replan_guard_scoped=True,
+            semantic_replan_obligation_id=binding.replan_obligation_id,
+            decision_at_admission=admitted,
+            quota_spend_source="heartbeat",
+        )
+        admitted["heartbeat_receipt"] = heartbeat_receipt_view(event, turn_instance_id=turn, status="replayed")
     obligation = admitted["autonomous_replan_obligation"]
     kinds = {trigger["kind"] for trigger in obligation["triggers"]}
     assert {"vision_acceptance_gap", "unlinked_incoming_delegation"} <= kinds, kinds

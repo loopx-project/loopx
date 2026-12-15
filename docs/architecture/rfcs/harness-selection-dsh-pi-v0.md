@@ -677,7 +677,7 @@ selection.
 Validation: `tests/capabilities/test_steward_executor_machine_defaults.py`,
 `tests/test_manager_channel_binding.py`, `tests/test_chat_machine_configuration_api.py`,
 `tests/capabilities/test_capability_configuration_ui.py`, and
-`apps/presentation/dashboard/src/features/personal-workspace/personal-workspace-contract.test.mjs`.
+`deprecated/dashboard/src/features/personal-workspace/personal-workspace-contract.test.mjs`.
 
 ### Steward Answer Identity and Runtime Selection (2026-09-16)
 

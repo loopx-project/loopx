@@ -238,20 +238,19 @@ test("drift_guard fails closed on empty mounted L3 pack and frontier surfaces em
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vt-empty-ext-pack-"));
   try {
     const manifestDir = path.join(tmpDir, "packs", "empty-l3");
-    fs.mkdirSync(manifestDir, { recursive: true });
+    fs.mkdirSync(path.join(manifestDir, "suites"), { recursive: true });
     const manifestPath = path.join(manifestDir, "manifest.json");
     const manifestBody = JSON.stringify(
       {
-        schema_version: "domain_verify_tree_pack_manifest_v1",
+        schema_version: "domain_verify_tree_pack_manifest_v2",
         pack_id: "empty-l3",
         tier: "L3_private_eval",
-        suites: [],
+        suite_discovery: { dir: "suites", pattern: "test_*.py" },
       },
       null,
       2,
     );
     fs.writeFileSync(manifestPath, manifestBody, "utf8");
-    const manifestSha = crypto.createHash("sha256").update(manifestBody).digest("hex");
 
     execFileSync("git", ["init"], { cwd: tmpDir, stdio: "ignore" });
     execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: tmpDir, stdio: "ignore" });
@@ -267,7 +266,6 @@ test("drift_guard fails closed on empty mounted L3 pack and frontier surfaces em
           pack_id: "empty-l3",
           repository: "org/private-trees",
           pinned_revision: rev,
-          manifest_sha256: manifestSha,
           tier: "L3_private_eval",
           mount_env_var: "TEST_EMPTY_VT_MOUNT",
           manifest_path: "packs/empty-l3/manifest.json",

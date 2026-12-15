@@ -15,6 +15,12 @@ class _AcceptanceServer(Protocol):
     runtime_root: Path
 
 
+_TREE_ACTION_MAP: dict[str, str] = {
+    "bootstrap-tree": "bootstrap", "evolve-tree": "evolve",
+    "evaluate-tree": "evaluate", "resolve-tree-gate": "resolve_owner_gate",
+}
+
+
 class GoalAcceptanceRequestMixin:
     server: _AcceptanceServer
     path: str
@@ -28,8 +34,27 @@ class GoalAcceptanceRequestMixin:
     def _send_error(self, message: str, *, status: int, error_code: str) -> None:
         raise NotImplementedError
 
+    def _inspect_mounted_verify_tree(
+        self,
+        *,
+        runtime_root: Path,
+        repo_root: Path | None,
+        acceptance_contract: Any,
+    ) -> dict[str, Any] | None:
+        return None
+
+    def _dispatch_capability_acceptance_action(
+        self,
+        *,
+        action: str,
+        goal_id: str,
+        revision: str,
+        body: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        return None
+
     def _goal_acceptance_inspect(self) -> None:
-        from .acceptance import inspect_goal_acceptance, public_goal_acceptance, goal_acceptance_route
+        from .acceptance import inspect_goal_acceptance, load_goal_from_registry, public_goal_acceptance, goal_acceptance_route
 
         try:
             query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
@@ -39,13 +64,19 @@ class GoalAcceptanceRequestMixin:
                 or not query["goal_id"][0].strip()
             ):
                 raise ValueError("one goal_id is required")
-            result = public_goal_acceptance(
-                inspect_goal_acceptance(
-                    **goal_acceptance_route(self.server.registry_path, query["goal_id"][0],
-                                            str(self.server.runtime_root)),
-                )
+            gid = query["goal_id"][0]
+            route = goal_acceptance_route(self.server.registry_path, gid, str(self.server.runtime_root))
+            result = public_goal_acceptance(inspect_goal_acceptance(**route))
+            goal = load_goal_from_registry(route["registry_path"], gid) or {}
+            repo_val = goal.get("repo") or goal.get("project")
+            repo_root = Path(str(repo_val)) if isinstance(repo_val, str) and repo_val.strip() else None
+            explorer = self._inspect_mounted_verify_tree(
+                runtime_root=self.server.runtime_root,
+                repo_root=repo_root,
+                acceptance_contract=result.get("goal_acceptance_contract"),
             )
-            self._send_json({**result, "goal_id": query["goal_id"][0]})
+            extra = {"mounted_verify_tree": explorer} if explorer else {}
+            self._send_json({**result, "goal_id": gid, **extra})
         except (OSError, TypeError, ValueError, RuntimeError):
             self._send_error(
                 "Acceptance is unavailable for this Goal; reload after its local authority is available.",
@@ -57,6 +88,7 @@ class GoalAcceptanceRequestMixin:
         from .acceptance import (
             configure_goal_acceptance,
             handoff_goal_outcomes,
+            mutate_goal_acceptance_tree,
             refine_goal_outcome,
             public_goal_acceptance,
             verify_goal_acceptance, goal_acceptance_route,
@@ -110,6 +142,23 @@ class GoalAcceptanceRequestMixin:
                 result = verify_goal_acceptance(
                     **common, expected_provider_revision=revision
                 )
+            elif action in {"bind-mounted-packs", "run-tree"}:
+                dispatched = self._dispatch_capability_acceptance_action(
+                    action=str(action),
+                    goal_id=goal_id,
+                    revision=revision,
+                    body=body,
+                )
+                if dispatched is None:
+                    raise ValueError("unknown acceptance operation")
+                result = dispatched
+            elif action in _TREE_ACTION_MAP:
+                document, operation_id = body.get("document"), body.get("operation_id")
+                if (document is not None and not isinstance(document, dict)) or not isinstance(operation_id, str) or not operation_id:
+                    raise ValueError("AcceptanceTree mutation requires a JSON document and stable operation identity")
+                result = public_goal_acceptance(mutate_goal_acceptance_tree(
+                    **common, tree_operation=_TREE_ACTION_MAP[action], document=document,
+                    expected_provider_revision=revision, operation_id=operation_id))
             elif action in {"configure", "clear-checks"}:
                 document = body.get("document")
                 if (

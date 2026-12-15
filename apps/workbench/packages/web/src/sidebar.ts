@@ -2,6 +2,7 @@
 import type { Attention } from '@calli/extension-api';
 import type { AgentInfo, ExternalSession, Section, Thread } from './api';
 import { folderName } from './paths';
+import { goalDisplayTitle } from './loopx/goal-summary';
 import { goalOf } from './loopx/launch';
 import type { AgentMarkInfo } from './thread-cache';
 import { t } from './i18n';
@@ -87,16 +88,78 @@ export interface SidebarModel {
   count: number;
 }
 
+const BARE_BRACE_TITLE_RE = /^[\s"'`]*[{}\[\]]+[\s"'`]*$/;
+const PROTOCOL_JSON_TITLE_RE = /^\s*\{\s*"(?:ok|schema_version|goal_id|goal|turn_instance_id|activation_token|registry_path|runtime_root|request_id|event_type|type)"\s*:/;
+
+function extractReadableProtocolTitle(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const goal = parsed.goal && typeof parsed.goal === 'object' && !Array.isArray(parsed.goal)
+        ? (parsed.goal as Record<string, unknown>)
+        : null;
+      for (const candidate of [goal?.display_name, goal?.title, parsed.goal_title, parsed.display_name, parsed.title, parsed.objective, parsed.goal_id, goal?.id]) {
+        if (typeof candidate === 'string' && candidate.trim() && !/^loopx_[a-z0-9_]+_v\d+$/i.test(candidate.trim())) {
+          return candidate.replace(/\s+/g, ' ').trim().slice(0, 80);
+        }
+      }
+    }
+  } catch {
+    // Truncated JSON preview: fall back to targeted field extraction.
+  }
+  for (const key of ['goal_title', 'display_name', 'title', 'objective', 'goal_id', 'id']) {
+    const match = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])+)"`).exec(trimmed);
+    if (!match) continue;
+    const rawVal = match[1]!;
+    if (/^loopx_[a-z0-9_]+_v\d+$/i.test(rawVal.trim())) continue;
+    try {
+      const decoded = (JSON.parse(`"${rawVal}"`) as string).replace(/\s+/g, ' ').trim();
+      if (decoded) return decoded.slice(0, 80);
+    } catch {
+      const clean = rawVal.replace(/\s+/g, ' ').trim();
+      if (clean) return clean.slice(0, 80);
+    }
+  }
+  return null;
+}
+
+/** Sanitize raw protocol JSON envelopes or lone `{` titles for sidebar display without losing normal user titles. */
+export function sanitizeSidebarTitle(
+  rawTitle: string,
+  opts?: { goalTitle?: string | null; goalId?: string | null; fallback?: string | null },
+): string {
+  const trimmed = (rawTitle ?? '').trim();
+  const dirty = !trimmed
+    || BARE_BRACE_TITLE_RE.test(trimmed)
+    || (trimmed.startsWith('{') && trimmed.includes('loopx_start_goal_guided_v0'))
+    || PROTOCOL_JSON_TITLE_RE.test(trimmed);
+  if (!dirty) return trimmed;
+  const goalTitle = opts?.goalTitle?.trim();
+  if (goalTitle && !BARE_BRACE_TITLE_RE.test(goalTitle) && !PROTOCOL_JSON_TITLE_RE.test(goalTitle)) return goalTitle;
+  const extracted = extractReadableProtocolTitle(trimmed);
+  if (extracted) return extracted;
+  const goalId = opts?.goalId?.trim();
+  if (goalId) return goalId;
+  return opts?.fallback?.trim() || trimmed;
+}
+
 /** A session that is not a thread yet, shaped as the list's rows: it mixes in by its time and
  *  its directory, and the row it becomes carries the session for importing on click. */
 export function externalThreadRow(session: ExternalSession): Thread {
   const at = session.updatedAt ?? '';
+  const folderFallback = session.cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || session.cwd;
   return {
     id: `ext:${session.agent}:${session.sessionId}`,
     agent: session.agent,
     cwd: session.cwd,
     cwdReal: session.cwd,
-    title: session.title || session.cwd,
+    title: sanitizeSidebarTitle(session.title, {
+      goalTitle: session.loopx?.goalTitle,
+      goalId: session.loopx?.goalId,
+      fallback: folderFallback,
+    }),
     agentSessionId: null,
     status: 'idle',
     pinned: false,
@@ -129,6 +192,62 @@ export function withExternalSessions(threads: Thread[], external: ExternalSessio
 /** Whether a row (a thread, or a session not yet a thread) is a LoopX Goal conversation (main conversation). */
 export const isLoopxRow = (thread: Thread): boolean =>
   Boolean(thread.external ? thread.external.loopx : (thread.loopxInfo || goalOf(thread)));
+
+export interface HostedLoop {
+  thread: Thread;
+  hostId: string | null;
+}
+
+interface LoopGoalGroup {
+  key: string;
+  goalId: string;
+  hostId: string | null;
+  title: string;
+  editableTitle: string;
+  available: boolean;
+  hasOriginals: boolean;
+  items: HostedLoop[];
+}
+
+/** Partition the existing activity order without joining hosts or inferring a Goal from a title or cwd. */
+export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly { goalId: string; title: string }[] = [], managedGoals: ReadonlyMap<string, string> = new Map()): LoopGoalGroup[] {
+  const directory = new Map(goals.map(goal => [goal.goalId, goal.title.trim() || goal.goalId]));
+  const groups = new Map<string, LoopGoalGroup>();
+  for (const item of items) {
+    const { thread, hostId } = item;
+    const info = thread.external ? thread.external.loopx : thread.loopxInfo;
+    const binding = thread.external ? null : goalOf(thread);
+    const goalId = binding?.goalId || info?.goalId;
+    if (!goalId) continue;
+    const missing = Boolean(info?.missing);
+    const key = JSON.stringify(['goal', hostId, goalId, missing]);
+    const name = !missing && directory.get(goalId);
+    let group = groups.get(key);
+    if (!group) {
+      const hasOriginals = !hostId && !missing && managedGoals.has(goalId);
+      const editableTitle = goalDisplayTitle(name || (hasOriginals && managedGoals.get(goalId)) || binding?.goalTitle?.trim() || info?.goalTitle?.trim() || goalId);
+      group = {
+        key, goalId, hostId, hasOriginals, available: Boolean(name),
+        title: editableTitle, editableTitle, items: [],
+      };
+      groups.set(key, group);
+    }
+    group.items.push(item);
+  }
+  for (const [goalId, label] of managedGoals) {
+    const key = JSON.stringify(['goal', null, goalId, false]);
+    if (groups.has(key)) continue;
+    const title = goalDisplayTitle(directory.get(goalId) || label || goalId);
+    groups.set(key, { key, goalId, hostId: null, available: directory.has(goalId),
+      hasOriginals: true, title, editableTitle: title, items: [] });
+  }
+  const counts = new Map<string, number>();
+  for (const { title } of groups.values()) counts.set(title, (counts.get(title) ?? 0) + 1);
+  for (const group of groups.values()) {
+    if (counts.get(group.title)! > 1 && group.title !== group.goalId) group.title += ' · ' + group.goalId;
+  }
+  return [...groups.values()];
+}
 
 export type SidebarKindFilter = 'all' | 'main' | 'ordinary';
 export type SidebarTabKind = 'ordinary' | 'main';
@@ -169,8 +288,9 @@ export function threadSidebarKind(
 }
 
 /**
- * Resolves the active sidebar conversation tab (`ordinary` = Chat, `main` = loop) so the tabs stay
- * mutually exclusive without stranding a loop-only workspace on an empty Chat tab on first load.
+ * Resolves the active sidebar conversation tab (`main` = loop, `ordinary` = Chat) so the tabs stay
+ * mutually exclusive while prioritizing `loop` by default unless the user stored an explicit tab
+ * preference or opened an ordinary conversation.
  */
 export function resolveSidebarTabKind(opts: {
   stored: SidebarTabKind | null;
@@ -179,11 +299,26 @@ export function resolveSidebarTabKind(opts: {
   rows: Thread[];
 }): SidebarTabKind {
   if (opts.stored) return opts.stored;
-  if (opts.mainDraftActive) return 'main';
   if (opts.selectedKind) return opts.selectedKind;
-  if (opts.rows.some((row) => !isLoopxRow(row))) return 'ordinary';
-  if (opts.rows.some(isLoopxRow)) return 'main';
-  return 'ordinary';
+  if (opts.mainDraftActive) return 'main';
+  return 'main';
+}
+
+/**
+ * Resolves whether the initial blank new-conversation canvas should start in loop creation mode.
+ * Defaults to `true` on fresh root entry while preserving an explicit stored `'ordinary'` tab
+ * preference, thread/draft deep-links, and demo/showcase modes.
+ */
+export function initialDraftMain(opts: {
+  demo: boolean;
+  showcase: boolean;
+  hasStartThreadOrDraft: boolean;
+  hash: string;
+  storedKind: SidebarTabKind | null;
+}): boolean {
+  if (opts.demo || opts.showcase || opts.hasStartThreadOrDraft) return false;
+  if (opts.hash.startsWith('#/thread/')) return false;
+  return opts.storedKind !== 'ordinary';
 }
 
 export interface SidebarStatusPartition {
@@ -895,9 +1030,9 @@ export interface HostSource {
 }
 
 export interface MergedModel {
-  groups: Array<{ key: string; label: string; items: Array<{ thread: Thread; hostId: string | null }> }>;
+  groups: Array<{ key: string; label: string; items: HostedLoop[] }>;
   /** Threads the person marked done, together at the bottom under one fold. */
-  done: Array<{ thread: Thread; hostId: string | null }>;
+  done: HostedLoop[];
   count: number;
   /** Machines not read yet, unreachable or failing, in the order given: the list says so rather than leaving them out. */
   notes: HostSource[];

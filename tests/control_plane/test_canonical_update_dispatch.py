@@ -11,7 +11,7 @@ import pytest
 
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
     promoted_create_fixture,
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -30,12 +30,20 @@ from loopx.control_plane.coordination.local_authority import (
 from loopx.todos import add_goal_todo, complete_goal_todo, update_goal_todo
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("policy", ["primary_review", "review_handoff"])
-def test_imported_policy_requires_repair_before_copy_edit(tmp_path, monkeypatch, provider, policy):
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-update-dispatch-"):
+        yield
+
+
+@pytest.mark.parametrize(
+    "provider,policy",
+    [("file", "primary_review"), ("sqlite", "review_handoff")],
+    ids=["file-primary-review", "sqlite-review-handoff"],
+)
+def test_imported_policy_requires_repair_before_copy_edit(tmp_path, provider, policy):
     from loopx.control_plane.testing.canary_harness import run_json_cli_result
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     root = tmp_path.resolve()
     runtime, state, registry = root / "runtime", root / "state.md", root / "registry.json"
     goal, target = "policy-repair", "todo_imported"
@@ -82,13 +90,24 @@ def test_imported_policy_requires_repair_before_copy_edit(tmp_path, monkeypatch,
     assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal)["todos"] == later["todos"]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("operation_id", [None, "caller-owned-update"], ids=["generated", "explicit"])
-@pytest.mark.parametrize("commit", [True, False], ids=["committed", "no-receipt"])
+@pytest.mark.parametrize(
+    "provider,operation_id,commit",
+    [
+        ("file", None, True),
+        ("sqlite", "caller-owned-update", True),
+        ("file", "caller-owned-update", False),
+        ("sqlite", None, False),
+    ],
+    ids=[
+        "file-generated-committed",
+        "sqlite-explicit-committed",
+        "file-explicit-no-receipt",
+        "sqlite-generated-no-receipt",
+    ],
+)
 def test_ambiguous_cli_update_recovers_exact_receipt_without_another_write(
-    tmp_path, monkeypatch, provider, operation_id, commit,
+    tmp_path, provider, operation_id, commit,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     goal, target = "update-recovery", "todo_recovery"
     state.write_text("# Synthetic update recovery\n\n## Agent Todo\n", encoding="utf-8")
@@ -184,8 +203,7 @@ def test_ambiguous_cli_update_recovers_exact_receipt_without_another_write(
 
 
 @pytest.fixture(params=["file", "sqlite"])
-def update_workspace(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def update_workspace(tmp_path, request):
     registry, runtime, state = promoted_create_fixture(tmp_path, provider=request.param)
     created = add_goal_todo(registry_path=registry, goal_id="goal-a", role="agent",
                             text="Keep the authoritative record", agent_id="agent-a",

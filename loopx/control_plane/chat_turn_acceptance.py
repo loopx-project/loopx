@@ -260,7 +260,7 @@ def plan_native_mention_ingress(**facts: object) -> dict[str, object]:
 
 
 def _steering_attachment_count(attachments: object) -> int:
-    """Count queued attachments for text-only steering, failing closed on unexpected shapes."""
+    """Count queued attachments for steering, failing closed on unexpected shapes."""
     if attachments is None:
         return 0
     if isinstance(attachments, Sequence) and not isinstance(attachments, (str, bytes, bytearray, memoryview)):
@@ -273,12 +273,13 @@ def _steering_attachment_count(attachments: object) -> int:
 def plan_queued_chat_steering(
     session: Mapping[str, object], turn: Mapping[str, object], active: Mapping[str, object] | None,
     receipt: Mapping[str, object] | None, *, ingress_id: str, operation_id: str, target: str, phase: str,
-    web_origin_only: bool = False,
+    web_origin_only: bool = False, image_fingerprints: list[dict[str, str]] | None = None,
 ) -> dict[str, object]:
     session_payload = _session_projection(session) or {}
     session_payload["web_origin_only"] = web_origin_only
     turn_payload = _queued_turn_base(turn)
     turn_payload["attachment_count"] = _steering_attachment_count(turn.get("attachments"))
+    turn_payload["validated_web_images"] = len(image_fingerprints or [])
     raw_result: object = effect_runtime_result("chat.queue.steer", {
         "phase": phase,
         "request": {"client_ingress_id": ingress_id, "operation_id": operation_id, "target_turn_id": target},
@@ -286,7 +287,8 @@ def plan_queued_chat_steering(
         "active_status": active.get("status") if active is not None else None,
         "turn": turn_payload,
         "receipt": ({k: receipt.get(k) for k in _STEERING_RECEIPT_FIELDS} if receipt is not None else None),
-        "receipt_message_matches": receipt is not None and receipt.get("message") == turn.get("message"),
+        "receipt_message_matches": (receipt is not None and receipt.get("message") == turn.get("message")
+                                    and receipt.get("image_fingerprints") == (image_fingerprints or None)),
     })
     return _as_object_dict(raw_result, label="chat queued steering")
 

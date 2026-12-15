@@ -93,3 +93,11 @@ def test_failed_topic_config_publish_preserves_previous_config_and_cleans_tempor
     assert config_path.read_bytes() == previous
     assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
     assert list(config_path.parent.glob("*.tmp")) == []
+
+
+def test_bound_goal_topic_config_defaults_to_retain_received_reaction(tmp_path):
+    options = _options(tmp_path)
+    worker_options = {**options, "route": {**options["route"], "conversation_kind": "worker"}}
+    config_path, _ = runtime._inbox_config(**worker_options)
+    payload = json.loads(config_path.read_text())
+    assert payload["reply"]["received_reaction_policy"] == "retain"

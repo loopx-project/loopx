@@ -3,8 +3,9 @@
  * with their own status, priority, owner, dependencies and class, plus the Core Todo read/write APIs
  * (dry-run/apply creation, exact detail inspection, completed history pagination, delivery map and typed updates).
  */
+import type { GoalInlineTurnArtifact } from './goal-loop-turn';
 import { LoopxStatusError } from './status';
-import { loopxApiPath } from './host-url';
+import { getLoopxHostId, loopxApiPath } from './host-url';
 import {
   buildTodoMutationPayload,
   classifyTodoScopeError,
@@ -55,6 +56,8 @@ export interface Task {
   resumeReady: boolean | null;
   note: string | null;
   evidence: string | null;
+  reviewMaterials?: GoalInlineTurnArtifact[];
+  status?: string;
   /** Prerequisite task ids (normalized from depends_on, blocked_by and todo_done:<id> resume_when). */
   dependsOn: string[];
   blockedBy: string[];
@@ -138,12 +141,21 @@ function resumeTodoDependency(resumeWhen: string | null): string | null {
   return id || null;
 }
 
+export function isTaskDone(status: string | null) {
+  return status === 'done' || status === 'completed' || status === 'verified';
+}
+
+function taskState(status: string | null, done: unknown): TaskState {
+  if (done === true || isTaskDone(status)) return 'done';
+  return status === 'blocked' || status === 'deferred' ? status : 'open';
+}
+
 function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
   const r = rec(raw), id = str(r.todo_id), rawText = str(r.text) ?? str(r.title);
   if (!id || !rawText) return null;
   const role: TaskRole = r.role === 'user' || r.role === 'agent' ? r.role : fallbackRole;
   const status = str(r.status);
-  const state: TaskState = r.done === true || status === 'done' ? 'done' : status === 'blocked' ? 'blocked' : status === 'deferred' ? 'deferred' : 'open';
+  const state = taskState(status, r.done);
   const prefix = PRIORITY_PREFIX.exec(rawText)?.[1] ?? null;
   const priority = str(r.priority) ?? prefix;
   const resumeWhen = str(r.resume_when);
@@ -155,7 +167,8 @@ function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
   const blocks = uniqueIds([...strList(r.blocks), ...successorTodoIds, unblocksTodoId]);
   const archiveState = str(r.archive_state);
   return {
-    id, role, state, priority,
+    id, role, state, priority, status: status ?? undefined,
+    reviewMaterials: parseReviewMaterials(r.review_materials),
     title: str(r.title) ?? rawText.replace(PRIORITY_PREFIX, ''),
     text: rawText,
     owner: str(r.claimed_by),
@@ -254,11 +267,32 @@ export async function fetchGoalTasks(token: string | undefined, goalId: string, 
 
 // ---------------------------------------------------------------- todo APIs
 
-async function requestJson<T>(token: string | undefined, path: string, init: RequestInit = {}): Promise<T> {
+function normalizeExplicitHostId(hostId: string | null | undefined): string | null {
+  if (typeof hostId !== 'string') return null;
+  const trimmed = hostId.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function isMutationCancelled(
+  signal: AbortSignal | undefined,
+  capturedHostId: string | null,
+  bindToActiveHost: boolean,
+): boolean {
+  if (signal?.aborted) return true;
+  if (bindToActiveHost && getLoopxHostId() !== capturedHostId) return true;
+  return false;
+}
+
+async function requestJson<T>(
+  token: string | undefined,
+  path: string,
+  init: RequestInit = {},
+  hostId?: string | null,
+): Promise<T> {
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
   if (init.body) headers['Content-Type'] = 'application/json';
-  const res = await fetch(loopxApiPath(path), { ...init, headers: { ...headers, ...(init.headers as Record<string, string> | undefined) } });
+  const res = await fetch(loopxApiPath(path, hostId), { ...init, headers: { ...headers, ...(init.headers as Record<string, string> | undefined) } });
   const json = await res.json().catch(() => ({})) as Raw;
   if (!res.ok) {
     const code = str(json.error_code) ?? (str(json.error) === 'history_cursor_expired' ? 'history_cursor_expired' : `http_${res.status}`);
@@ -356,39 +390,64 @@ function parseTodoCreateResult(payload: unknown): TodoCreateResult {
 }
 
 /** Preview a new Todo via `/api/loopx/api/chat/todo/dry-run`. Nothing is written until `applyGoalTodo`. */
-export async function dryRunGoalTodo(token: string | undefined, input: TodoDraftInput, signal?: AbortSignal): Promise<TodoCreateResult> {
+export async function dryRunGoalTodo(
+  token: string | undefined,
+  input: TodoDraftInput,
+  signal?: AbortSignal,
+  hostId?: string | null,
+): Promise<TodoCreateResult> {
   const raw = await requestJson<unknown>(token, '/api/loopx/api/chat/todo/dry-run', {
     method: 'POST', signal, body: JSON.stringify(buildTodoDraftBody(input)),
-  });
+  }, hostId);
   return parseTodoCreateResult(raw);
 }
 
 /** Commit a reviewed Todo via `/api/loopx/api/chat/todo/apply` with the matching `previewId`. */
-export async function applyGoalTodo(token: string | undefined, input: TodoDraftInput & { previewId: string }, signal?: AbortSignal): Promise<TodoCreateResult> {
+export async function applyGoalTodo(
+  token: string | undefined,
+  input: TodoDraftInput & { previewId: string },
+  signal?: AbortSignal,
+  hostId?: string | null,
+): Promise<TodoCreateResult> {
   const raw = await requestJson<unknown>(token, '/api/loopx/api/chat/todo/apply', {
     method: 'POST', signal, body: JSON.stringify(buildTodoDraftBody(input, input.previewId)),
-  });
+  }, hostId);
   return parseTodoCreateResult(raw);
 }
 
 /**
  * Single-interaction Todo creation: runs Core dry-run first, stops cleanly if an identical
- * task already exists, and otherwise applies immediately (retrying once on 409 stale).
+ * task already exists, and otherwise applies immediately (retrying once on 409 stale on the
+ * same initiating machine while the caller remains active).
  */
 export async function createGoalTodoOneClick(
   token: string | undefined,
   input: TodoDraftInput,
   signal?: AbortSignal,
+  hostId?: string | null,
 ): Promise<TodoCreateResult> {
+  const bindToActiveHost = hostId === undefined;
+  const targetHostId = bindToActiveHost ? getLoopxHostId() : normalizeExplicitHostId(hostId);
   for (let attempt = 0; attempt < 2; attempt++) {
-    const preview = await dryRunGoalTodo(token, input, signal);
+    if (isMutationCancelled(signal, targetHostId, bindToActiveHost)) {
+      throw new TodoApiError(409, 'action_cancelled', 'Active machine or view changed before creating task');
+    }
+    const preview = await dryRunGoalTodo(token, input, signal, targetHostId);
     if (preview.alreadyExists || !preview.previewId) {
       return preview;
     }
+    if (isMutationCancelled(signal, targetHostId, bindToActiveHost)) {
+      throw new TodoApiError(409, 'action_cancelled', 'Active machine or view changed before creating task');
+    }
     try {
-      return await applyGoalTodo(token, { ...input, previewId: preview.previewId }, signal);
+      return await applyGoalTodo(token, { ...input, previewId: preview.previewId }, signal, targetHostId);
     } catch (cause) {
-      if (attempt === 0 && cause instanceof TodoApiError && cause.status === 409) {
+      if (
+        attempt === 0
+        && cause instanceof TodoApiError
+        && cause.status === 409
+        && !isMutationCancelled(signal, targetHostId, bindToActiveHost)
+      ) {
         continue;
       }
       throw cause;
@@ -439,7 +498,7 @@ export interface TodoDetail {
   completionValidationSha256: string | null;
   completionValidationRevision: string | null;
   completionValidationHistory: TodoValidationRevision[];
-  reviewMaterials: string[];
+  reviewMaterials: GoalInlineTurnArtifact[];
   reviewBasis: Raw | null;
   targetKey?: string | null;
   cadence?: string | null;
@@ -457,13 +516,16 @@ function parseResumeCondition(raw: unknown): string | null {
   return str(obj.summary) ?? str(obj.description) ?? str(obj.condition) ?? str(obj.kind) ?? null;
 }
 
-function parseReviewMaterials(raw: unknown): string[] {
+export function parseReviewMaterials(raw: unknown): GoalInlineTurnArtifact[] {
   if (!Array.isArray(raw)) return [];
-  return raw.flatMap(entry => {
-    if (typeof entry === 'string' && entry.trim()) return [entry];
+  return raw.flatMap<GoalInlineTurnArtifact>(entry => {
     const obj = rec(entry);
-    const label = str(obj.title) ?? str(obj.label) ?? str(obj.path) ?? str(obj.kind);
-    return label ? [label] : [];
+    const value = str(entry);
+    const path = str(obj.path) ?? (value && /\/|\.\w+$/.test(value) ? value : null);
+    const href = str(obj.href) ?? str(obj.url) ?? path ?? undefined;
+    const label = str(obj.title) ?? str(obj.label) ?? value ?? href ?? str(obj.kind);
+    const file = obj.kind === 'file' || obj.kind === 'screenshot' || (path && href === path);
+    return label ? [{ label, href, kind: file ? 'file' : 'link' }] : [];
   });
 }
 
@@ -486,7 +548,7 @@ export function parseGoalTodoDetail(payload: unknown, fallbackRole: TaskRole = '
   const text = str(p.text);
   if (!todoId || !text) throw new TodoApiError(502, 'bad_detail', 'the core returned an incomplete task detail');
   const status = str(p.status) ?? 'open';
-  const state: TaskState = status === 'done' ? 'done' : status === 'blocked' ? 'blocked' : status === 'deferred' ? 'deferred' : 'open';
+  const state = taskState(status, p.done);
   const role: TaskRole = p.role === 'user' || p.role === 'agent' ? p.role : fallbackRole;
   const resumeWhen = str(p.resume_when);
   const depFromResume = resumeTodoDependency(resumeWhen);
@@ -610,13 +672,22 @@ export interface TodoActionProposal {
   evidence: string[];
   stale: boolean;
   error: string | null;
+  receiptOutcome?: string | null;
+  turnId?: string | null;
+  turnStatus?: string | null;
 }
 
-function parseTodoActionProposal(raw: unknown): TodoActionProposal {
+function parseTodoActionProposal(raw: unknown, rawTurn?: unknown): TodoActionProposal {
   const p = rec(raw);
   const proposalId = str(p.proposal_id);
   if (!proposalId) throw new TodoApiError(502, 'bad_proposal', 'the core did not return a proposal');
   const errObj = rec(p.error);
+  const receipt = rec(p.receipt);
+  const resourceIds = rec(receipt.resource_ids);
+  const turn = rec(rawTurn);
+  const receiptOutcome = str(receipt.outcome);
+  const turnId = str(turn.turn_id) ?? str(resourceIds.turn_id);
+  const turnStatus = str(turn.status);
   return {
     proposalId,
     actionKind: str(p.action_kind) ?? 'todo.update',
@@ -625,6 +696,9 @@ function parseTodoActionProposal(raw: unknown): TodoActionProposal {
     evidence: strList(p.validation_evidence),
     stale: p.status === 'stale',
     error: str(errObj.message),
+    ...(receiptOutcome ? { receiptOutcome } : {}),
+    ...(turnId ? { turnId } : {}),
+    ...(turnStatus ? { turnStatus } : {}),
   };
 }
 
@@ -633,6 +707,7 @@ export async function previewTodoMutation(
   token: string | undefined,
   request: TodoMutationRequest,
   signal?: AbortSignal,
+  hostId?: string | null,
 ): Promise<TodoActionProposal> {
   const { action_kind, normalized_parameters } = buildTodoMutationPayload(request);
   const envelope = await requestJson<{ proposal?: unknown }>(token, '/api/loopx/api/actions/preview', {
@@ -645,7 +720,7 @@ export async function previewTodoMutation(
       normalized_parameters,
       idempotency_key: compactKey(),
     }),
-  });
+  }, hostId);
   return parseTodoActionProposal(envelope.proposal);
 }
 
@@ -654,38 +729,57 @@ export async function applyTodoMutation(
   token: string | undefined,
   proposalId: string,
   signal?: AbortSignal,
+  hostId?: string | null,
 ): Promise<TodoActionProposal> {
-  const envelope = await requestJson<{ proposal?: unknown }>(token, `/api/loopx/api/actions/${encodeURIComponent(proposalId)}/apply`, {
+  const envelope = await requestJson<{ proposal?: unknown; turn?: unknown }>(token, `/api/loopx/api/actions/${encodeURIComponent(proposalId)}/apply`, {
     method: 'POST',
     signal,
     body: '{}',
-  });
-  return parseTodoActionProposal(envelope.proposal);
+  }, hostId);
+  return parseTodoActionProposal(envelope.proposal, envelope.turn);
 }
 
 /**
  * Single-interaction Todo/monitor mutation: runs Core preview first to enforce server-side
  * authority and validation gates, then applies immediately (retrying once on 409 stale).
+ *
+ * Captures the initiating machine scope at entry so preview, apply, and stale retries never
+ * cross onto another machine after a host switch, and cancels unsent follow-up requests if
+ * the active machine changed or the initiating view aborted/unmounted.
  */
 export async function executeTodoMutationOneClick(
   token: string | undefined,
   request: TodoMutationRequest,
   signal?: AbortSignal,
+  hostId?: string | null,
 ): Promise<TodoActionProposal> {
+  const bindToActiveHost = hostId === undefined;
+  const targetHostId = bindToActiveHost ? getLoopxHostId() : normalizeExplicitHostId(hostId);
   for (let attempt = 0; attempt < 2; attempt++) {
-    const preview = await previewTodoMutation(token, request, signal);
+    if (isMutationCancelled(signal, targetHostId, bindToActiveHost)) {
+      throw new TodoApiError(409, 'action_cancelled', 'Active machine or view changed before applying');
+    }
+    const preview = await previewTodoMutation(token, request, signal, targetHostId);
     if (preview.error || preview.status === 'failed' || preview.status === 'gated') {
       return preview;
     }
+    if (isMutationCancelled(signal, targetHostId, bindToActiveHost)) {
+      throw new TodoApiError(409, 'action_cancelled', 'Active machine or view changed before applying');
+    }
     try {
-      const applied = await applyTodoMutation(token, preview.proposalId, signal);
+      const applied = await applyTodoMutation(token, preview.proposalId, signal, targetHostId);
       if (applied.stale) {
-        if (attempt === 0) continue;
+        if (attempt === 0 && !isMutationCancelled(signal, targetHostId, bindToActiveHost)) continue;
         return applied;
       }
       return applied;
     } catch (cause) {
-      if (attempt === 0 && cause instanceof TodoApiError && cause.code === 'action_stale') {
+      if (
+        attempt === 0
+        && cause instanceof TodoApiError
+        && cause.code === 'action_stale'
+        && !isMutationCancelled(signal, targetHostId, bindToActiveHost)
+      ) {
         continue;
       }
       throw cause;
@@ -881,8 +975,8 @@ export async function fetchGoalDeliveryMap(
 
 // ---------------------------------------------------------------- browsing
 
-export type TaskFilter = 'all' | 'needsYou' | 'open' | 'blocked' | 'done';
-export const TASK_FILTERS: TaskFilter[] = ['all', 'needsYou', 'open', 'blocked', 'done'];
+export type TaskFilter = 'all' | 'needsYou' | 'open' | 'blocked' | 'monitors' | 'done';
+export const TASK_FILTERS: TaskFilter[] = ['all', 'needsYou', 'open', 'blocked', 'monitors', 'done'];
 export type TaskView = 'board' | 'list';
 
 export interface Browse { view: TaskView; query: string; filter: TaskFilter; /** 'all', '' for unassigned, or an agent id. */ owner: string }

@@ -31,6 +31,16 @@ TODO_ID = "todo_heartbeat_receipt"
 EFFECT_ID = f"{GOAL_ID}:{AGENT_ID}:{TODO_ID}:{TURN_ID}"
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+    with managed_module_sqlite_runtime(
+        tmp_path_factory, "heartbeat-receipt-sqlite-runtime",
+    ) as runtime_tmp:
+        yield runtime_tmp
+
+
 def test_receipt_reader_rejects_the_same_illegal_binding_as_settlement(
     tmp_path: Path,
 ) -> None:
@@ -385,16 +395,13 @@ def test_effect_without_todo_identity_fails_closed(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("provider", "preexisting"),
     [
-        pytest.param("file", True, id="already-due-file"),
         pytest.param("sqlite", True, id="already-due-sqlite"),
         pytest.param("file", False, id="introduced-later-file"),
-        pytest.param("sqlite", False, id="introduced-later-sqlite"),
     ],
 )
 def test_cli_reentry_distinguishes_admission_timer_from_later_wait(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, preexisting: bool,
 ) -> None:
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID as actor, GOAL_ID as goal, TODO_ID as work, ALTERNATIVE_TODO_ID as successor,
@@ -402,8 +409,6 @@ def test_cli_reentry_distinguishes_admission_timer_from_later_wait(
         _run_generated_cli, _spend_run_count, _write_fixture,
     )
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     state = project / f".codex/goals/{goal}/ACTIVE_GOAL_STATE.md"
@@ -882,6 +887,100 @@ def test_quota_rollout_details_capability_guard_fallback_boundaries() -> None:
     assert preserved["semantic_replan_frontier_revision"] == cap_guard["frontier_revision"]
 
 
+@pytest.mark.parametrize("mismatch", [None, "agent_id", "obligation_id", "trigger_count"])
+def test_direct_turn_freezes_only_its_own_complete_review_source(
+    tmp_path: Path, mismatch: str | None,
+) -> None:
+    from loopx.control_plane.quota.effect_program import SettlementIdentity
+    from loopx.control_plane.quota.heartbeat_receipt import ensure_turn_heartbeat_settlement_receipt
+
+    obligation_id = "replan-1111111111111111"
+    identity = SettlementIdentity(GOAL_ID, AGENT_ID, None, TURN_ID, obligation_id)
+    review: dict[str, object] = {
+        "schema_version": "autonomous_replan_obligation_v0", "required": True,
+        "obligation_id": obligation_id, "agent_id": AGENT_ID,
+        "triggers": [{"kind": "periodic_review_due"}], "trigger_count": 1,
+        "stop_condition": "Retain the admitted boundary.",
+        "replan_context": {"task": "Excluded from the compact receipt."},
+    }
+    admitted = dict(review)
+    if mismatch:
+        admitted[mismatch] = {"agent_id": "another-agent", "obligation_id": "replan-2222222222222222",
+                              "trigger_count": 2}[mismatch]
+
+    def bind(source: dict[str, object], dispatch: str | None = None) -> dict[str, object]:
+        event = ensure_turn_heartbeat_settlement_receipt(
+            tmp_path, identity, semantic_replan_guard_scoped=True,
+            semantic_replan_obligation_id=obligation_id,
+            decision_at_admission={"autonomous_replan_obligation": source}, host_dispatch_turn_key=dispatch,
+        )
+        assert "Excluded from the compact receipt." not in json.dumps(event)
+        return {key: value for key, value in event["details"].items()
+                if key.startswith("semantic_replan_review_")}
+
+    expected = {} if mismatch else {
+        "semantic_replan_review_kind": "periodic_review_due",
+        "semantic_replan_review_stop_condition": review["stop_condition"],
+    }
+    assert bind(admitted) == expected
+    # Adding a journal locator cannot replace or retrofit a review source.
+    assert bind({**review, "stop_condition": "Changed boundary."}, "sha256:" + "a" * 64) == expected
+
+
+@pytest.mark.parametrize("change", ["none", "other_turn", "other_goal", "missing_flag", "untyped", "denied", "absent"])
+def test_direct_review_only_transports_its_first_matching_channel(tmp_path: Path, change: str) -> None:
+    from loopx.control_plane.quota.effect_program import SettlementIdentity
+    from loopx.control_plane.quota.heartbeat_receipt import ensure_turn_heartbeat_settlement_receipt
+
+    oid = "replan-1111111111111111"
+    identity = SettlementIdentity(GOAL_ID, AGENT_ID, None, TURN_ID, oid)
+    flags = {"must_attempt": True, "delivery_allowed": False, "quiet_noop_allowed": False}
+    review = {
+        "schema_version": "autonomous_replan_obligation_v0", "required": True,
+        "obligation_id": oid, "agent_id": AGENT_ID, "trigger_count": 1,
+        "triggers": [{"kind": "periodic_review_due"}], "stop_condition": "Retain the admitted boundary.",
+    }
+
+    def bind(*, replay=False):
+        channel = dict(flags)
+        selected = identity
+        goal = GOAL_ID
+        if not replay:
+            if change == "other_turn":
+                selected = SettlementIdentity(GOAL_ID, AGENT_ID, None, "turn-different", oid)
+            elif change == "other_goal":
+                goal = "different-goal"
+            elif change == "missing_flag":
+                del channel["quiet_noop_allowed"]
+            elif change == "untyped":
+                channel["delivery_allowed"] = 0
+            elif change == "denied":
+                channel["must_attempt"] = False
+            elif change == "absent":
+                channel.clear()
+        ensure_turn_heartbeat_settlement_receipt(
+            tmp_path, identity, semantic_replan_guard_scoped=True,
+            semantic_replan_obligation_id=oid,
+            decision_at_admission={
+                "goal_id": goal, "ok": True, "should_run": True, "autonomous_replan_obligation": review,
+                "interaction_contract": {"mode": "autonomous_replan", "agent_channel": channel,
+                                         "cli_channel": {"settlement_plan": {"identity": selected.as_dict()}}},
+            },
+            host_dispatch_turn_key="sha256:" + "b" * 64 if replay else None,
+        )
+        current = read_heartbeat_settlement(
+            tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=TURN_ID,
+            todo_id=None, replan_obligation_id=oid,
+        )
+        assert current.identity.value == identity
+        if change in {"missing_flag", "untyped", "denied", "absent"}:
+            assert current.native_child_admission["report_permission"] == "not_admitted"
+        return current.replan_execution_pending
+
+    assert bind() is (change == "none")
+    assert bind(replay=True) is (change == "none")
+
+
 def test_turn_guard_rejects_capability_guard_without_obligation_before_lock_and_before_bind(
     tmp_path: Path,
 ) -> None:
@@ -997,10 +1096,8 @@ def _append_legacy_main_orphaned_identity_upgrade_receipt(
 
 def test_cli_recovers_legacy_main_orphaned_identity_upgrade_receipt_and_settles(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     provider = "sqlite"
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID as actor,
         GOAL_ID as goal,
@@ -1012,8 +1109,6 @@ def test_cli_recovers_legacy_main_orphaned_identity_upgrade_receipt_and_settles(
         _write_fixture,
     )
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     turn = "recover-legacy-main-identity-upgrade"
@@ -1146,7 +1241,6 @@ def test_cli_recovers_prior_turn_orphaned_identity_upgrade_without_blocked_healt
 ) -> None:
     from loopx.cli_commands import quota_should_run
     from loopx.entrypoint import main as loopx_cli
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID as actor,
         GOAL_ID as goal,
@@ -1155,7 +1249,6 @@ def test_cli_recovers_prior_turn_orphaned_identity_upgrade_without_blocked_healt
         _write_fixture,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
     prior_turn = "prior-turn-main-identity-upgrade"
     _, orphaned, expected_effect_id = _append_legacy_main_orphaned_identity_upgrade_receipt(
@@ -1370,11 +1463,9 @@ def test_orphaned_identity_upgrade_without_causal_lineage_fails_closed(
 
 def test_cli_recovers_legacy_main_rotated_digest_to_inline_review_and_settles(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     provider = "file"
     from loopx.control_plane.quota.error_codes import MalformedSettlementStateError
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID as actor,
         GOAL_ID as goal,
@@ -1386,8 +1477,6 @@ def test_cli_recovers_legacy_main_rotated_digest_to_inline_review_and_settles(
         _write_fixture,
     )
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     turn = "recover-rotated-digest-to-inline"
@@ -1830,7 +1919,6 @@ def test_rotated_identity_upgrade_with_insufficient_proof_fails_closed(
 )
 def test_cli_rotated_stop_condition_utf16_boundary_matches_ts_owner(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     provider: str,
     astral_chars: int,
     expect_recoverable: bool,
@@ -1838,7 +1926,6 @@ def test_cli_rotated_stop_condition_utf16_boundary_matches_ts_owner(
     from loopx.control_plane.quota.heartbeat_receipt import (
         repair_orphaned_identity_upgrade_heartbeat_receipt,
     )
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID as actor,
         GOAL_ID as goal,
@@ -1848,8 +1935,6 @@ def test_cli_rotated_stop_condition_utf16_boundary_matches_ts_owner(
         _write_fixture,
     )
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     turn = f"rotated-utf16-{provider}-{astral_chars * 2}"

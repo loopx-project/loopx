@@ -27,7 +27,12 @@ from loopx.extensions.lark.inbox_reply import (
 )
 
 
-def _fixture(tmp_path: Path, *, lifecycle: bool = True) -> tuple[Path, Path, Path]:
+def _fixture(
+    tmp_path: Path,
+    *,
+    lifecycle: bool = True,
+    received_reaction_policy: str | None = None,
+) -> tuple[Path, Path, Path]:
     inbox = tmp_path / ".loopx" / "inbox" / "feedback"
     inbox.mkdir(parents=True)
     config = tmp_path / ".loopx" / "config" / "lark-inbox.json"
@@ -46,6 +51,8 @@ def _fixture(tmp_path: Path, *, lifecycle: bool = True) -> tuple[Path, Path, Pat
                 "processing_reaction_emoji": "OnIt",
             }
         )
+        if received_reaction_policy is not None:
+            reply["received_reaction_policy"] = received_reaction_policy
     else:
         reply["received_reaction_emoji"] = ""
     config.write_text(
@@ -621,8 +628,33 @@ def _mark_message_processing(project, config, *, runner):
     )
 
 
-def test_processing_replaces_received_reaction(tmp_path: Path) -> None:
+def test_default_policy_retains_received_reaction_through_processing_and_completion(
+    tmp_path: Path,
+) -> None:
     config, inbox, project = _fixture(tmp_path)
+    _record_received_reaction(inbox, phase="received", reaction_id="reaction_Get", emoji_type="Get")
+    proc_runner = ReactionRunner()
+    proc = _mark_message_processing(project, config, runner=proc_runner)
+    assert proc["ok"] is True
+    assert proc["created_count"] == 1
+    assert proc["deleted_count"] == 0
+    assert set(_message_reactions(inbox)) == {"received", "processing"}
+
+    done_runner = ReactionRunner()
+    done = complete_lark_event_inbox_reactions(
+        project=project,
+        config_path=config,
+        message_id="om_reaction_fixture",
+        execute=True,
+        runner=done_runner,
+    )
+    assert done["ok"] is True
+    assert done["deleted_count"] == 1
+    assert set(_message_reactions(inbox)) == {"received"}
+
+
+def test_processing_replaces_received_reaction(tmp_path: Path) -> None:
+    config, inbox, project = _fixture(tmp_path, received_reaction_policy="transient")
     _record_received_reaction(inbox, phase="received", reaction_id="reaction_Get", emoji_type="Get")
     runner = ReactionRunner()
 
@@ -645,7 +677,7 @@ def test_processing_replaces_received_reaction(tmp_path: Path) -> None:
 
 
 def test_processing_delete_failure_is_retryable(tmp_path: Path) -> None:
-    config, inbox, project = _fixture(tmp_path)
+    config, inbox, project = _fixture(tmp_path, received_reaction_policy="transient")
     _record_received_reaction(inbox, phase="received", reaction_id="reaction_Get", emoji_type="Get")
     failed_runner = ReactionRunner(fail_delete=True)
 
@@ -668,7 +700,7 @@ def test_processing_delete_failure_is_retryable(tmp_path: Path) -> None:
 
 
 def test_delete_retry_accepts_already_absent_reaction(tmp_path: Path) -> None:
-    config, inbox, project = _fixture(tmp_path)
+    config, inbox, project = _fixture(tmp_path, received_reaction_policy="transient")
     _record_received_reaction(inbox, phase="received", reaction_id="reaction_Get", emoji_type="Get")
     runner = ReactionRunner(
         fail_delete=True,
@@ -686,7 +718,7 @@ def test_delete_retry_accepts_already_absent_reaction(tmp_path: Path) -> None:
 
 
 def test_completion_removes_only_recorded_bot_reactions(tmp_path: Path) -> None:
-    config, inbox, project = _fixture(tmp_path)
+    config, inbox, project = _fixture(tmp_path, received_reaction_policy="transient")
     for phase, reaction_id, emoji_type in (
         ("received", "reaction_Get", "Get"),
         ("processing", "reaction_OnIt", "OnIt"),

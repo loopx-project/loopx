@@ -1,8 +1,10 @@
-"""Read-only frontstage channel projection for LoopX goals."""
+"""Python facade for TypeScript-owned read-only Goal Channel projection."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import cast
 
+from ..effect_runtime import effect_runtime_result
 from .goal_channel_projection_contracts import (
     GOAL_CHANNEL_PROJECTION_SCHEMA_VERSION as GOAL_CHANNEL_PROJECTION_SCHEMA_VERSION,
     PRIVATE_VALUE_HINTS as PRIVATE_VALUE_HINTS,
@@ -11,13 +13,10 @@ from .goal_channel_projection_contracts import (
     GoalChannelSourceRefs as GoalChannelSourceRefs,
     GoalChannelSourceWarning as GoalChannelSourceWarning,
     GoalChannelTruthContract as GoalChannelTruthContract,
-    _GoalChannelMode,
     _TodoRole,
     _as_mapping as _as_mapping,
     _as_mappings as _as_mappings,
-    _copy_compact_text_fields,
     _first_text as _first_text,
-    _interaction_channel,
     _mapping_or_empty,
     _private_value as _private_value,
     _project_asset as _project_asset,
@@ -27,6 +26,201 @@ from .goal_channel_projection_contracts import (
 )
 
 
+_RUN_RENDERED_FIELDS: frozenset[str] = frozenset(
+    {"generated_at", "classification", "health_check", "recommended_action"}
+)
+_MAX_SCALAR_BYTES = 4096
+_MAX_RENDERED_TEXT_CHARS = 512
+_MAX_INLINE_CONTAINER_NODES = 64
+
+
+def _plain_json(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {str(key): _plain_json(entry) for key, entry in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_json(entry) for entry in value]
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return str(value)
+
+
+def _record_raw_summary(value: object, summary_keys: dict[str, object]) -> bool:
+    if isinstance(value, Mapping):
+        has_private = False
+        for key, child in value.items():
+            key_str = str(key)
+            if _record_raw_summary(child, summary_keys):
+                summary_keys[key_str] = "/private/"
+                has_private = True
+            else:
+                summary_keys.setdefault(key_str, 0)
+            if _private_value(key_str):
+                has_private = True
+        return has_private
+    if isinstance(value, (list, tuple)):
+        has_private = False
+        for child in value:
+            if _record_raw_summary(child, summary_keys):
+                has_private = True
+        return has_private
+    if isinstance(value, str):
+        return _private_value(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return False
+    return _private_value(str(value))
+
+
+def _container_within_inline_budget(value: object, remaining: list[int]) -> bool:
+    if remaining[0] <= 0:
+        return False
+    remaining[0] -= 1
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            if len(str(key)) > _MAX_SCALAR_BYTES or not _container_within_inline_budget(child, remaining):
+                return False
+        return True
+    if isinstance(value, (list, tuple)):
+        return all(_container_within_inline_budget(child, remaining) for child in value)
+    if isinstance(value, str):
+        return len(value) <= _MAX_SCALAR_BYTES
+    if value is None or isinstance(value, (bool, int, float)):
+        return True
+    return len(str(value)) <= _MAX_SCALAR_BYTES
+
+
+def _compact_rendered_value(value: object, summary_keys: dict[str, object] | None = None) -> object:
+    if isinstance(value, str):
+        if len(value) <= _MAX_SCALAR_BYTES:
+            return value
+        return "/private/" if _private_value(value) else " ".join(value.split())[:_MAX_RENDERED_TEXT_CHARS]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, (Mapping, list, tuple)):
+        if _container_within_inline_budget(value, [_MAX_INLINE_CONTAINER_NODES]):
+            return _plain_json(value)
+        if summary_keys is not None and _record_raw_summary(value, summary_keys):
+            return "/private/"
+        return " ".join(str(_plain_json(value)).split())[:_MAX_RENDERED_TEXT_CHARS]
+    text_val = str(value)
+    if len(text_val) <= _MAX_SCALAR_BYTES:
+        return text_val
+    return "/private/" if _private_value(text_val) else " ".join(text_val.split())[:_MAX_RENDERED_TEXT_CHARS]
+
+
+def _compact_value_for_raw_keys(value: object) -> object:
+    if isinstance(value, str):
+        if len(value) <= _MAX_SCALAR_BYTES:
+            return value
+        return "/private/" if _private_value(value) else ""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, Mapping):
+        if _container_within_inline_budget(value, [_MAX_INLINE_CONTAINER_NODES]):
+            return _plain_json(value)
+        summary: dict[str, object] = {}
+        _record_raw_summary(value, summary)
+        return summary
+    if isinstance(value, (list, tuple)):
+        if _container_within_inline_budget(value, [_MAX_INLINE_CONTAINER_NODES]):
+            return _plain_json(value)
+        summary = {}
+        has_private = _record_raw_summary(value, summary)
+        if summary:
+            return [summary]
+        return ["/private/"] if has_private else []
+    text_val = str(value)
+    if len(text_val) <= _MAX_SCALAR_BYTES:
+        return text_val
+    return "/private/" if _private_value(text_val) else ""
+
+
+def _project_run_history_goal(
+    run_history_goal: Mapping[str, object],
+    *,
+    max_runs: int | None = None,
+    include_tail_summary: bool = True,
+) -> dict[str, object]:
+    projected: dict[str, object] = {}
+    for key, value in run_history_goal.items():
+        key_str = str(key)
+        if key_str == "display_name":
+            projected[key_str] = _compact_rendered_value(value)
+        elif key_str == "latest_runs":
+            continue
+        elif include_tail_summary:
+            projected[key_str] = _compact_value_for_raw_keys(value)
+
+    raw_runs = run_history_goal.get("latest_runs")
+    if isinstance(raw_runs, Sequence) and not isinstance(raw_runs, (str, bytes, bytearray)):
+        head_limit = 5 if max_runs is None else max(0, max_runs)
+        head_runs = raw_runs[:head_limit]
+        tail_runs = raw_runs[head_limit:] if include_tail_summary else ()
+        allowed_fields = frozenset({"generated_at"}) if max_runs == 1 else _RUN_RENDERED_FIELDS
+        summary_keys: dict[str, object] = {}
+        projected_runs: list[object] = []
+        for entry in head_runs:
+            if isinstance(entry, Mapping):
+                projected_entry: dict[str, object] = {}
+                for run_key, run_value in entry.items():
+                    run_key_str = str(run_key)
+                    if run_key_str in allowed_fields:
+                        projected_entry[run_key_str] = _compact_rendered_value(run_value, summary_keys)
+                    elif include_tail_summary:
+                        if tail_runs:
+                            if _record_raw_summary(run_value, summary_keys):
+                                summary_keys[run_key_str] = "/private/"
+                            else:
+                                summary_keys.setdefault(run_key_str, 0)
+                        else:
+                            projected_entry[run_key_str] = _compact_value_for_raw_keys(run_value)
+                projected_runs.append(projected_entry)
+            elif include_tail_summary:
+                if tail_runs and isinstance(entry, (list, tuple)):
+                    projected_runs.append("/private/" if _record_raw_summary(entry, summary_keys) else None)
+                else:
+                    projected_runs.append(_compact_value_for_raw_keys(entry))
+            else:
+                projected_runs.append(None)
+
+        tail_bare_private = False
+        for entry in tail_runs:
+            if _record_raw_summary(entry, summary_keys) and not isinstance(entry, Mapping):
+                tail_bare_private = True
+
+        if include_tail_summary and (summary_keys or tail_bare_private):
+            while len(projected_runs) < 5:
+                projected_runs.append(None)
+            if summary_keys:
+                projected_runs.append(summary_keys)
+            if tail_bare_private:
+                projected_runs.append("/private/")
+        projected["latest_runs"] = projected_runs
+    elif "latest_runs" in run_history_goal and include_tail_summary:
+        projected["latest_runs"] = _compact_value_for_raw_keys(raw_runs)
+    return projected
+
+
+def _call_policy(operation: str, **params: object) -> object:
+    response = effect_runtime_result(
+        "goals.goal_channel_projection.policy",
+        {"operation": operation, **{key: _plain_json(value) for key, value in params.items()}},
+        large_local_snapshot=True,
+    )
+    if not isinstance(response, Mapping) or "result" not in response:
+        raise RuntimeError("TypeScript goals.goal_channel_projection.policy returned invalid payload")
+    return response["result"]
+
+
+def _as_dict_result(value: object) -> dict[str, object]:
+    return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _as_list_of_dicts(value: object) -> list[dict[str, object]]:
+    if not isinstance(value, list):
+        return []
+    return [dict(item) for item in value if isinstance(item, Mapping)]
+
+
 def _source_refs(
     *,
     status_payload: Mapping[str, object],
@@ -34,109 +228,46 @@ def _source_refs(
     run_history_goal: Mapping[str, object],
     review_packet: Mapping[str, object],
 ) -> GoalChannelSourceRefs:
-    latest_runs_raw = run_history_goal.get("latest_runs")
-    latest_runs = latest_runs_raw if isinstance(latest_runs_raw, list) else []
-    latest_run: Mapping[str, object] = (
-        latest_runs[0] if latest_runs and isinstance(latest_runs[0], Mapping) else {}
+    return cast(
+        GoalChannelSourceRefs,
+        _as_dict_result(
+            _call_policy(
+                "source_refs",
+                status_payload=status_payload,
+                project_asset=project_asset,
+                run_history_goal=_project_run_history_goal(
+                    run_history_goal, max_runs=1, include_tail_summary=False
+                ),
+                review_packet=review_packet,
+            )
+        ),
     )
-    return {
-        "status_generated_at": _first_text(
-            status_payload.get("generated_at"),
-            project_asset.get("status_generated_at"),
-            limit=80,
-        ),
-        "active_state_updated_at": _first_text(
-            project_asset.get("state_updated_at"),
-            project_asset.get("active_state_updated_at"),
-            status_payload.get("state_updated_at"),
-            limit=80,
-        ),
-        "latest_run_generated_at": _first_text(latest_run.get("generated_at"), limit=80),
-        "review_packet_generated_at": _first_text(
-            review_packet.get("generated_at"),
-            review_packet.get("created_at"),
-            limit=80,
-        ),
-        "event_ledger_source": "run_history",
-    }
 
 
 def _compact_quota(
     quota_payload: Mapping[str, object],
     project_asset: Mapping[str, object],
 ) -> dict[str, object]:
-    raw_quota = quota_payload.get("quota")
-    source: Mapping[str, object] = raw_quota if isinstance(raw_quota, Mapping) else {}
-    if not source:
-        asset_quota = project_asset.get("quota")
-        if isinstance(asset_quota, Mapping):
-            source = asset_quota
-    compact: dict[str, object] = {}
-    _copy_compact_text_fields(
-        compact, source, ("state", "reason", "spend_policy", "spent_slots", "allowed_slots"), limit=220,
+    return _as_dict_result(
+        _call_policy("compact_quota", quota_payload=quota_payload, project_asset=project_asset)
     )
-    return compact
 
 
 def _todo_candidates(summary: Mapping[str, object]) -> list[dict[str, object]]:
-    for key in (
-        "first_open_items",
-        "first_executable_items",
-        "open_items",
-        "backlog_items",
-        "items",
-    ):
-        values = summary.get(key)
-        if isinstance(values, list) and values:
-            return [dict(item) for item in values if isinstance(item, Mapping)]
-    return []
+    return _as_list_of_dicts(_call_policy("todo_candidates", summary=summary))
 
 
 def _compact_todo(item: Mapping[str, object]) -> dict[str, object] | None:
-    title = _first_text(item.get("title"), item.get("text"), limit=220)
-    if not title:
-        return None
-    compact: dict[str, object] = {
-        "title": title,
-        "status": _first_text(item.get("status"), limit=40) or "open",
-    }
-    _copy_compact_text_fields(
-        compact,
-        item,
-        (
-            "todo_id",
-            "priority",
-            "claimed_by",
-            "bound_agent",
-            "goal_bound",
-            "task_class",
-            "action_kind",
-            "task_repository",
-        ),
-        limit=120,
-    )
-    return compact
+    result = _call_policy("compact_todo", item=item)
+    return dict(result) if isinstance(result, Mapping) else None
 
 
 def _compact_todos(project_asset: Mapping[str, object], role: _TodoRole) -> list[dict[str, object]]:
-    summary = project_asset.get(f"{role}_todos")
-    if not isinstance(summary, Mapping):
-        return []
-    compact: list[dict[str, object]] = []
-    for item in _todo_candidates(summary):
-        todo = _compact_todo(item)
-        if todo:
-            compact.append(todo)
-    return compact
+    return _as_list_of_dicts(_call_policy("compact_todos", project_asset=project_asset, role=role))
 
 
 def _user_gate_todos(user_todos: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
-    return [
-        dict(todo)
-        for todo in user_todos
-        if todo.get("task_class") == "user_gate"
-        and todo.get("status") not in {"done", "closed", "resolved"}
-    ]
+    return _as_list_of_dicts(_call_policy("user_gate_todos", user_todos=list(user_todos)))
 
 
 def _open_gates(
@@ -147,115 +278,44 @@ def _open_gates(
     user_channel: Mapping[str, object] | None = None,
     user_gate_todos: Sequence[Mapping[str, object]] | None = None,
 ) -> list[dict[str, object]]:
-    gates: list[dict[str, object]] = []
-    resolved_user_gates = list(user_gate_todos) if user_gate_todos is not None else _user_gate_todos(user_todos)
-    raw_gates = project_asset.get("open_gates")
-    if isinstance(raw_gates, list):
-        for gate in raw_gates:
-            if not isinstance(gate, Mapping):
-                continue
-            status = _first_text(gate.get("status"), gate.get("state"), limit=80)
-            if status in {None, "done", "closed", "resolved"}:
-                continue
-            compact: dict[str, object] = {
-                "gate_id": _first_text(gate.get("gate_id"), gate.get("id"), limit=120) or "gate",
-                "kind": _first_text(gate.get("kind"), gate.get("type"), limit=80) or "operator_gate",
-                "status": status or "open",
-            }
-            blocks = gate.get("blocks")
-            if isinstance(blocks, list):
-                compact["blocks"] = [text for item in blocks if (text := _text(item, limit=120))]
-            gates.append(compact)
-    resolved_user_channel = (
-        user_channel
-        if user_channel is not None
-        else _interaction_channel(quota_payload.get("interaction_contract"), "user_channel")
-    )
-    action_required = resolved_user_channel.get("action_required") is True
-    if (action_required or resolved_user_gates) and not gates:
-        blocking_todos = resolved_user_gates or list(user_todos)
-        gates.append(
-            {
-                "gate_id": (
-                    "interaction_contract_user_channel"
-                    if action_required
-                    else "project_asset_user_gate_todos"
-                ),
-                "kind": "user_channel" if action_required else "user_todo",
-                "status": "action_required",
-                "blocks": [
-                    str(todo.get("todo_id") or todo.get("title") or "user_todo")
-                    for todo in blocking_todos
-                ],
-            }
+    return _as_list_of_dicts(
+        _call_policy(
+            "open_gates",
+            quota_payload=quota_payload,
+            project_asset=project_asset,
+            user_todos=list(user_todos),
+            user_channel=user_channel,
+            user_gate_todos=list(user_gate_todos) if user_gate_todos is not None else None,
         )
-    return gates
+    )
 
 
 def _compact_coordination_entry(item: Mapping[str, object]) -> dict[str, object]:
-    """The existing channel redaction boundary owns display text, not lease rules."""
-    row: dict[str, object] = {}
-    _copy_compact_text_fields(
-        row,
-        item,
-        ("todo_id", "owner_agent", "claimed_by", "lease_until", "expires_at", "status", "reason"),
-        limit=120,
-    )
-    for key in ("lease_version", "lease_epoch"):
-        val = item.get(key)
-        if isinstance(val, int) and not isinstance(val, bool):
-            row[key] = val
-    write_scope = item.get("write_scope")
-    if isinstance(write_scope, list):
-        row["write_scope"] = [text for value in write_scope if (text := _text(value, limit=120))]
-    return row
+    return _as_dict_result(_call_policy("compact_coordination_entry", item=item))
 
 
 def _compact_artifacts(artifacts: Sequence[Mapping[str, object]] | None) -> list[dict[str, object]]:
-    if not artifacts:
-        return []
-    compact: list[dict[str, object]] = []
-    for item in artifacts:
-        if not isinstance(item, Mapping):
-            continue
-        artifact: dict[str, object] = {}
-        _copy_compact_text_fields(artifact, item, ("kind", "label", "path", "run_id"), limit=160)
-        if artifact:
-            compact.append(artifact)
-    return compact
+    return _as_list_of_dicts(
+        _call_policy("compact_artifacts", artifacts=list(artifacts) if artifacts else [])
+    )
 
 
 def _recent_events(run_history_goal: Mapping[str, object]) -> list[dict[str, object]]:
-    raw_runs = run_history_goal.get("latest_runs")
-    runs = raw_runs if isinstance(raw_runs, list) else []
-    events: list[dict[str, object]] = []
-    for run in runs[:5]:
-        if not isinstance(run, Mapping):
-            continue
-        event: dict[str, object] = {}
-        _copy_compact_text_fields(event, run, ("generated_at", "classification"), limit=160)
-        summary = _first_text(run.get("health_check"), run.get("recommended_action"), limit=260)
-        if summary:
-            event["summary"] = summary
-        if event:
-            events.append(event)
-    return events
+    return _as_list_of_dicts(
+        _call_policy(
+            "recent_events",
+            run_history_goal=_project_run_history_goal(
+                run_history_goal, max_runs=5, include_tail_summary=False
+            ),
+        )
+    )
 
 
 def _source_warnings(raw_keys: Sequence[str]) -> list[GoalChannelSourceWarning]:
-    if not raw_keys:
-        return []
-    return [
-        {
-            "kind": "raw_or_private_material_omitted",
-            "key_names": list(raw_keys),
-            "message": (
-                "raw/private-looking fields were omitted; inspect the compact "
-                "source references instead of copying raw material into the "
-                "frontstage channel projection"
-            ),
-        }
-    ]
+    return cast(
+        list[GoalChannelSourceWarning],
+        _as_list_of_dicts(_call_policy("source_warnings", raw_keys=list(raw_keys))),
+    )
 
 
 def build_goal_channel_projection(
@@ -271,149 +331,27 @@ def build_goal_channel_projection(
     generated_at: str | None = None,
     runtime_root: object = None,
 ) -> dict[str, object]:
-    """Build a read-only channel snapshot for a LoopX goal.
-
-    The returned object is a frontstage projection.
-    It summarizes existing compact status/quota/history/todo surfaces and
-    records raw/private-looking inputs as warnings without copying their values.
-    """
-
-    status_item_dict = _mapping_or_empty(status_item)
-    status_payload_dict = _mapping_or_empty(status_payload)
-    quota_payload_dict = _mapping_or_empty(quota_payload)
-    run_history_goal_dict = _mapping_or_empty(run_history_goal)
-    review_packet_dict = _mapping_or_empty(review_packet)
-    project_asset = _project_asset(status_item_dict)
-    user_todos = _compact_todos(project_asset, "user")
-    agent_todos = _compact_todos(project_asset, "agent")
+    """Build a read-only channel snapshot for a LoopX goal."""
     from .coordination_observation import (
         coordination_authority_transition,
         observe_goal_coordination,
     )
 
     observation = observe_goal_coordination(runtime_root=runtime_root, goal_id=str(goal_id))
-    raw_keys = _raw_material_keys(
-        status_item_dict,
-        status_payload_dict,
-        quota_payload_dict,
-        run_history_goal_dict,
-        review_packet_dict,
-        artifacts or [],
-        active_leases or [],
-    )
-
-    interaction = quota_payload_dict.get("interaction_contract")
-    user_channel = _interaction_channel(interaction, "user_channel")
-    agent_channel = _interaction_channel(interaction, "agent_channel")
-    user_gate_todos = _user_gate_todos(user_todos)
-    source_warnings = _source_warnings(raw_keys)
-
-    raw_entries = observation.get("entries")
-    entries: Sequence[object] = (
-        raw_entries if isinstance(raw_entries, Sequence) and not isinstance(raw_entries, (str, bytes)) else ()
-    )
-
-    mode: _GoalChannelMode = "read_only"
-    decision_frame: GoalChannelDecisionFrame = {
-        "user_action_required": bool(user_channel.get("action_required") or user_gate_todos),
-        "agent_action_required": bool(agent_channel.get("must_attempt")),
-        "quiet_noop_allowed": bool(agent_channel.get("quiet_noop_allowed")),
-    }
-    truth_contract: GoalChannelTruthContract = {
-        "event_ledger_is_source_of_truth": True,
-        "projection_is_writable": False,
-        "write_authority": "none",
-        "recompute_rule": (
-            "refresh from LoopX status/quota/run history; do not "
-            "edit the channel projection as project truth"
-        ),
-    }
-
-    projection: dict[str, object] = {
-        "schema_version": GOAL_CHANNEL_PROJECTION_SCHEMA_VERSION,
-        "goal_id": str(goal_id),
-        "mode": mode,
-        "generated_at": _text(generated_at, limit=80),
-        "display_name": _first_text(
-            # History carries the current registry name, including after a rename.
-            run_history_goal_dict.get("display_name"),
-            project_asset.get("display_name"),
-            status_item_dict.get("display_name"),
-            status_item_dict.get("domain"),
-            goal_id,
-            limit=120,
-        ),
-        "source_refs": _source_refs(
-            status_payload=status_payload_dict,
-            project_asset=project_asset,
-            run_history_goal=run_history_goal_dict,
-            review_packet=review_packet_dict,
-        ),
-        "waiting_on": _first_text(
-            status_item_dict.get("waiting_on"),
-            quota_payload_dict.get("waiting_on"),
-            limit=80,
-        ),
-        "latest_status": _first_text(
-            status_item_dict.get("status"),
-            quota_payload_dict.get("status"),
-            limit=160,
-        ),
-        "next_action": _first_text(
-            quota_payload_dict.get("recommended_action"),
-            project_asset.get("next_action"),
-            status_item_dict.get("recommended_action"),
-            limit=260,
-        ),
-        "decision_frame": decision_frame,
-        "quota": _compact_quota(quota_payload_dict, project_asset),
-        "user_todos": user_todos,
-        "agent_todos": agent_todos,
-        "open_gates": _open_gates(
-            quota_payload=quota_payload_dict,
-            project_asset=project_asset,
-            user_todos=user_todos,
-            user_channel=user_channel,
-            user_gate_todos=user_gate_todos,
-        ),
-        "artifacts": _compact_artifacts(artifacts),
-        "active_leases": [
-            _compact_coordination_entry(row) for row in entries if isinstance(row, Mapping)
-        ],
-        "coordination_authority": coordination_authority_transition(observation),
-        "recent_events": _recent_events(run_history_goal_dict),
-        "source_warnings": source_warnings,
-        "truth_contract": truth_contract,
-    }
-    if "source_authority" in observation:
-        projection["coordination_observation"] = {
-            key: observation[key]
-            for key in (
-                "status",
-                "source_authority",
-                "provider_revision",
-                "observed_at",
-                "legacy_fallback_used",
-                "total_count",
-                "truncated",
-                "display_limit",
-                "todo_count",
-                "lease_count",
-            )
-            if key in observation
-        }
-    if observation.get("status") != "loaded":
-        source_warnings.append(
-            {
-                "kind": "coordination_unavailable",
-                "message": "Task ownership could not be read; an empty list does not prove that no task is owned.",
-            }
+    coordination_authority = coordination_authority_transition(observation)
+    return _as_dict_result(
+        _call_policy(
+            "build_goal_channel_projection",
+            goal_id=str(goal_id),
+            status_item=_mapping_or_empty(status_item),
+            status_payload=_mapping_or_empty(status_payload),
+            quota_payload=_mapping_or_empty(quota_payload),
+            run_history_goal=_project_run_history_goal(_mapping_or_empty(run_history_goal)),
+            review_packet=_mapping_or_empty(review_packet),
+            artifacts=list(artifacts) if artifacts else [],
+            active_leases=list(active_leases) if active_leases else [],
+            generated_at=generated_at,
+            observation=observation,
+            coordination_authority=coordination_authority,
         )
-    elif observation.get("truncated") is True:
-        source_warnings.append(
-            {
-                "kind": "coordination_truncated",
-                "message": "Ownership display is limited to 100 entries; diagnostics are shown first. Read the full task/lease state before acting.",
-            }
-        )
-    return {key: value for key, value in projection.items() if value is not None}
+    )

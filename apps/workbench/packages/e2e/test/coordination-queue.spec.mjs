@@ -16,6 +16,7 @@ test('queued collaboration restores text and target tasks separately in all view
         const page = await context.newPage();
         await openUi(page, daemon);
         if (phone) await page.locator('.menu-btn').click();
+        await page.getByTestId('sidebar-seg-chat').click();
         await page.locator('.thread-row', { hasText: title }).click();
         await openCollaboration(page);
         await page.getByRole('button', { name: '协作设置', exact: true }).click();

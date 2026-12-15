@@ -1,43 +1,91 @@
 import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
+import { prepareImage } from '../images';
+import { Lightbox } from './Lightbox';
+import { IconClose, IconImage } from './icons';
 import {
   originalHistory,
+  OriginalSteerRefused,
   steerOriginalTurn,
   type OriginalConversation,
 } from '../loopx/original-conversations';
 import {
   sendManagerTurn,
   streamManagerEvents,
+  type ChatImage,
   type ManagerActiveTurn,
   type ManagerMessage,
 } from '../loopx/manager';
 import { loopxApiPath } from '../loopx/host-url';
 
-type Attempt = { message: string; id: string; turnId?: string };
+type Attempt = { message: string; id: string; turnId?: string; steerTarget?: string; imageKey?: string };
+export type SteeringUpdate = { id: string; messageId?: string; message: string; images?: ChatImage[] };
+
+export function ConversationImages({ images, remove }: {
+  images?: ChatImage[]; remove?: (index: number) => void;
+}) {
+  const [preview, setPreview] = useState<number | null>(null);
+  if (!images?.length) return null;
+  return <div className={remove ? 'attachments' : 'sent-images'} aria-label={t('composer.attachments')}>
+    {images.map(({ name, data_url }, index) => <div key={index} className={remove ? 'attachment' : undefined}>
+      <button type="button" className={remove ? 'attachment-view' : 'sent-image'} aria-label={t('preview.label', name)}
+        onClick={() => setPreview(index)}>
+        <img src={data_url} alt={name} />
+      </button>
+      {remove && <button type="button" className="attachment-remove" aria-label={t('composer.remove', name)}
+        onClick={() => remove(index)}><IconClose size={12} /></button>}
+    </div>)}
+    {preview !== null && <Lightbox images={images.map(img => ({ name: img.name, url: img.data_url }))}
+      initialIndex={preview} onClose={() => setPreview(null)} />}
+  </div>;
+}
+
+// Session storage keeps only a digest for retry, never a multi-megabyte image.
+async function imageKey(images: ChatImage[]): Promise<string | undefined> {
+  if (!images.length) return undefined;
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(images)));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function prepareChatImage(file: File): Promise<ChatImage> {
+  const image = await prepareImage(file);
+  URL.revokeObjectURL(image.previewUrl);
+  return { name: image.name, data_url: `data:${image.mimeType};base64,${image.data}` };
+}
 
 export function OriginalConversationComposer({
   target,
+  operatorLinkId,
   token,
   activeTurn = null,
+  messageReadOnly = false,
+  imagesEnabled = false,
   onHistory,
   onTurnStarted,
   onSteered,
 }: {
   target: OriginalConversation;
+  operatorLinkId?: string;
   token?: string;
   activeTurn?: ManagerActiveTurn | null;
+  messageReadOnly?: boolean;
+  imagesEnabled?: boolean;
   onHistory: (history: ManagerMessage[]) => void;
-  onTurnStarted?: (turn: ManagerActiveTurn) => void;
-  onSteered?: (message: string) => void;
+  onTurnStarted?: (turn: ManagerActiveTurn, input: ManagerMessage) => void;
+  onSteered?: (turnId: string, update: SteeringUpdate) => void;
 }) {
-  const storageKey = JSON.stringify(['loopx.original.send', target.goalId, target.instance, target.agentId, target.sessionId]);
+  // Keep an owner's pending attempt private when the same browser opens a temporary link.
+  const storageKey = JSON.stringify(['loopx.original.send', target.goalId, target.instance, target.agentId, target.sessionId,
+    ...(operatorLinkId ? [operatorLinkId] : [])]);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [steeredNotice, setSteeredNotice] = useState(false);
-  const [accepted, setAccepted] = useState(false);
+  const [steeredNotice, setSteeredNotice] = useState<string | null>(null);
   const controller = useRef<AbortController | null>(null);
-  const pending = useRef<Attempt | null>(null);
+  const [retry, setRetry] = useState<Attempt | null>(null);
+  const [images, setImages] = useState<ChatImage[]>([]);
+  const [preparing, setPreparing] = useState(false);
+  const picker = useRef<HTMLInputElement>(null);
   const [storageFailed, setStorageFailed] = useState(false);
 
   useEffect(() => {
@@ -46,69 +94,101 @@ export function OriginalConversationComposer({
       if (raw) {
         const saved: Attempt = JSON.parse(raw);
         if (!saved || typeof saved.message !== 'string' || !saved.id || typeof saved.id !== 'string'
+          || (saved.steerTarget !== undefined && (typeof saved.steerTarget !== 'string' || !saved.steerTarget || saved.turnId))
+          || (saved.imageKey !== undefined && !/^[a-f\d]{64}$/.test(saved.imageKey))
           || (saved.turnId !== undefined && typeof saved.turnId !== 'string')) throw new Error('Invalid saved turn');
-        pending.current = saved;
+        setRetry(saved);
         setDraft(saved.message);
-        setAccepted(Boolean(saved.turnId));
       }
     } catch { setStorageFailed(true); }
     return () => controller.current?.abort();
   }, [storageKey]);
 
-  const steeringActive = Boolean(activeTurn && !accepted);
+  const accepted = Boolean(retry?.turnId);
+  const steeringActive = Boolean(retry ? retry.steerTarget : activeTurn);
+  const canPick = imagesEnabled && (!retry || !!retry.imageKey) && !busy && !accepted && !storageFailed;
+  const missingImages = Boolean(retry?.imageKey && !images.length && !accepted);
+  const disabled = busy || storageFailed || preparing || missingImages
+    || (!accepted && !draft.trim() && !images.length) || (images.length > 0 && !imagesEnabled);
+
+  async function pick(files: File[]) {
+    if (!canPick || preparing || !files.length) return;
+    if (images.length + files.length > 4) return setError(t('composer.maxImages', 4));
+    setError(null);
+    setPreparing(true);
+    setSteeredNotice(null);
+    try {
+      const next = await Promise.all(files.map(prepareChatImage));
+      const bytes = [...images, ...next].reduce((sum, img) => {
+        const encoded = img.data_url.split(',')[1]!;
+        return sum + encoded.length * 3 / 4 - (encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0);
+      }, 0);
+      if (bytes > 12 * 1024 * 1024) return setError(t('loopx.original.imageBudget'));
+      setImages(previous => [...previous, ...next]);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : t('composer.imageFailed'));
+    } finally { setPreparing(false); }
+  }
+
+  function forgetAttempt() {
+    sessionStorage.removeItem(storageKey);
+    setRetry(null);
+    setImages([]);
+    setDraft('');
+    setError(null);
+  }
 
   async function submit() {
     const message = draft.trim();
-    if (!message || controller.current || storageFailed) return;
+    if (disabled || controller.current) return;
     const action = new AbortController();
     controller.current = action;
     setBusy(true);
     setError(null);
-    setSteeredNotice(false);
+    setSteeredNotice(null);
     try {
-      if (activeTurn && !accepted) {
-        const attempt = pending.current?.message === message ? pending.current : { message, id: crypto.randomUUID() };
-        pending.current = attempt;
+      const key = await imageKey(images);
+      if (action.signal.aborted) return;
+      if (retry?.imageKey && !retry.turnId && retry.imageKey !== key) throw new Error(t('loopx.original.reselectImages'));
+      let attempt: Attempt = retry ?? {
+        message, id: crypto.randomUUID(), steerTarget: activeTurn?.turnId, imageKey: key,
+      };
+      if (attempt.steerTarget) {
+        setRetry(attempt);
         sessionStorage.setItem(storageKey, JSON.stringify(attempt));
-        await steerOriginalTurn(target, token, activeTurn.turnId, message, attempt.id, action.signal);
+        await steerOriginalTurn(target, token, attempt.steerTarget, message, attempt.id, action.signal, images);
         if (action.signal.aborted) return;
-        sessionStorage.removeItem(storageKey);
-        pending.current = null;
-        setDraft('');
-        setSteeredNotice(true);
-        onSteered?.(message);
+        forgetAttempt();
+        setSteeredNotice(attempt.steerTarget);
+        onSteered?.(attempt.steerTarget, { id: attempt.id, message, images });
         return;
       }
 
       await originalHistory(target, token, action.signal);
-      const attempt = pending.current?.message === message ? pending.current : { message, id: crypto.randomUUID() };
-      pending.current = attempt;
+      if (action.signal.aborted) return;
+      setRetry(attempt);
       sessionStorage.setItem(storageKey, JSON.stringify(attempt));
       const streamPath = (turnId: string) =>
         loopxApiPath('/api/loopx/api/chat/sessions/' + encodeURIComponent(target.sessionId) + '/turns/' + encodeURIComponent(turnId) + '/events');
       if (!attempt.turnId) {
-        const ack = await sendManagerTurn(token, target.sessionId, message, attempt.id, action.signal);
+        const text = message || t('images.image');
+        const ack = await sendManagerTurn(token, target.sessionId, text, attempt.id, action.signal, images);
+        if (action.signal.aborted) return;
         if (ack.eventsPath !== streamPath(ack.turnId)) throw new Error('Unexpected turn stream');
-        attempt.turnId = ack.turnId;
+        attempt = { ...attempt, turnId: ack.turnId };
+        setRetry(attempt);
         sessionStorage.setItem(storageKey, JSON.stringify(attempt));
-        setAccepted(true);
         if (onTurnStarted) {
-          onTurnStarted({
-            turnId: ack.turnId,
-            status: 'running',
-            eventsPath: ack.eventsPath,
-            startedAt: new Date().toISOString(),
-          });
-          sessionStorage.removeItem(storageKey);
-          pending.current = null;
-          setAccepted(false);
-          setDraft('');
+          const startedAt = new Date().toISOString();
+          onTurnStarted({ turnId: ack.turnId, status: 'running', eventsPath: ack.eventsPath, startedAt },
+            { id: attempt.id, turnId: ack.turnId, role: 'user', text, images, createdAt: startedAt });
+          forgetAttempt();
           return;
         }
       }
       let terminal = false;
       let failed = false;
-      await streamManagerEvents(token, streamPath(attempt.turnId), {
+      await streamManagerEvents(token, streamPath(attempt.turnId!), {
         signal: action.signal,
         onEvent: event => {
           if (['turn.completed', 'turn.failed', 'turn.interrupted'].includes(event.kind)) {
@@ -121,13 +201,15 @@ export function OriginalConversationComposer({
       const latest = await originalHistory(target, token, action.signal);
       if (action.signal.aborted) return;
       onHistory(latest);
-      sessionStorage.removeItem(storageKey);
-      pending.current = null;
-      setAccepted(false);
-      setDraft(failed ? message : '');
+      forgetAttempt();
+      if (failed) { setDraft(message); setImages(images); }
       setError(failed ? t('loopx.original.sendError') : null);
     } catch (cause) {
       if (!action.signal.aborted) {
+        if (cause instanceof OriginalSteerRefused) {
+          sessionStorage.removeItem(storageKey);
+          setRetry(null);
+        }
         setError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.sendError'));
       }
     } finally {
@@ -136,18 +218,40 @@ export function OriginalConversationComposer({
     }
   }
 
-  return <form className="original-composer" data-original-composer-mode={steeringActive ? 'steer' : 'send'} onSubmit={e => { e.preventDefault(); void submit(); }}>
+  return <form className="original-composer" data-original-composer-mode={steeringActive ? 'steer' : 'send'} onSubmit={e => { e.preventDefault(); return submit(); }}>
+    {imagesEnabled && <>
+      <ConversationImages images={images} remove={index => {
+        if (canPick && !preparing) setImages(prev => prev.filter((_, i) => i !== index));
+      }} />
+      <input ref={picker} hidden type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple
+        onChange={event => { void pick(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
+      <button type="button" className="icon-btn" disabled={!canPick || preparing || images.length >= 4}
+        aria-label={t('loopx.original.addImage')} title={t('loopx.original.addImage')}
+        onClick={() => picker.current?.click()}><IconImage size={20} /></button>
+    </>}
     <textarea
+      onPaste={event => {
+        const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
+        if (!files.length) return;
+        event.preventDefault();
+        if (canPick) return pick(files);
+        setError(t('composer.imageFailed'));
+      }}
       aria-label={t('loopx.original.message')}
       placeholder={steeringActive ? t('loopx.original.steerPlaceholder') : t('loopx.original.message')}
       value={draft}
-      disabled={busy || accepted || storageFailed}
-      onChange={e => { setDraft(e.target.value); setSteeredNotice(false); }}
+      readOnly={Boolean(retry)} disabled={busy || accepted || storageFailed}
+      onChange={e => { setDraft(e.target.value); setSteeredNotice(null); }}
     />
-    <button type="submit" className="ghost" disabled={busy || !draft.trim() || storageFailed}>
-      {busy ? t('composer.sendingEllipsis') : accepted ? t('loopx.goal.refresh') : steeringActive ? t('loopx.original.steer') : t('common.send')}
+    <button type="submit" className="ghost" disabled={disabled}>
+      {busy ? t('composer.sendingEllipsis') : accepted ? t('loopx.goal.refresh') : retry ? t('common.retry') : steeringActive ? t('loopx.original.steer')
+        : messageReadOnly ? t('loopx.original.askReadOnly') : t('common.send')}
     </button>
-    {steeredNotice && !error && <p role="status" className="original-steer-notice">{t('loopx.original.steerSent')}</p>}
+    {retry && !busy && !accepted && <button type="button" className="ghost" onClick={forgetAttempt}>
+      {t('loopx.original.discardAttempt')}
+    </button>}
+    {missingImages && !error && <p role="status" className="original-steer-notice">{t('loopx.original.reselectImages')}</p>}
+    {steeredNotice && steeredNotice === activeTurn?.turnId && !error && <p role="status" className="original-steer-notice">{t('loopx.original.steerSent')}</p>}
     {(error || storageFailed) && <p role="alert" className="goal-failure">{error || t('loopx.original.sendError')}</p>}
   </form>;
 }

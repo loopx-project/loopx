@@ -29,7 +29,9 @@ PROJECT_COORDINATION_GUIDANCE = (
     "Find responsible members with loopx_context_read view=agents; registration does not prove execution readiness. "
     "Use the supplied context_delegation catalog for an explicitly requested handoff "
     "to an exact registered member, preserving the objective, corrections, constraints "
-    "and required return. The member independently assesses, investigates and plans. "
+    "and required return. For multiple recipients use one context_handoff array "
+    "with a separate brief for each selected member of this Goal. Track each receipt "
+    "and return independently. Each member assesses, investigates and plans. "
     "A project coordinator remains responsible for substantive work, dependent "
     "artifacts and synthesis, and may coordinate peers through the same scoped tools. "
     "Do not route routine project collaboration through the global steward. "
@@ -151,7 +153,8 @@ class _GoalSessionCheckPreparation:
         session = controller.store.load_session(self.session_id) or {}
         turn = controller.store.load_turn(self.session_id, self.turn_id) or {}
         fields = ("session_id", "goal_id", "goal_instance_id", "managed_agent_id",
-            "managed_workspace_path", "agent_id", "executor_endpoint_id", "adapter_kind",
+            "managed_workspace_path", "managed_worktree", "managed_worktree_registration",
+            "agent_id", "executor_endpoint_id", "adapter_kind",
             "session_mode", "upstream_mode", "upstream_thread_id", "channel_id",
             "project_context", "steward_context", "codex_home", "loopx_tools", "loopx_mode")
         if (controller.closed.is_set() or controller.registry_path != self.registry_path
@@ -169,10 +172,16 @@ class _GoalSessionCheckPreparation:
                 or Path(self.adapter.session.work_dir) != self.workspace
                 or conversation_scope(session, origin="web")["kind"] != "owner_goal"):
             raise ValueError("the original local-owner managed Session and active read-only Turn are unavailable")
+        workspace = self.workspace
+        if "managed_worktree" in session:
+            from ..capabilities.native_chat.managed_worktree import observed_worktree
+            if observed_worktree(controller.store, session) != workspace:
+                raise ValueError("the original managed worktree changed")
+            workspace = Path(session["managed_workspace_path"])
         return registered_managed_session_identity(registry_path=self.registry_path,
             goal_id=cast(str, session.get("goal_id")),
             agent_id=cast(str, session.get("managed_agent_id")),
-            workspace=self.workspace, session=session)
+            workspace=workspace, session=session)
 
     def _current(self) -> None:
         if self._current_identity() != self.identity:
@@ -547,7 +556,7 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
             context=context, registry_path=controller.registry_path,
             runtime_root=runtime_root,
             owner_scope=scope["private_conversation"],
-            channel_id=session.get("channel_id"),
+            channel_id=session.get("channel_id"), session_id=session_id, source_store=controller.store,
             scope_valid=scope_valid,
             discovery_scope=(
                 (lambda: None) if scope["kind"] == "owner_portfolio" else

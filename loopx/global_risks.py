@@ -17,77 +17,77 @@ from .control_plane.effect_runtime import effect_runtime_result
 from .control_plane.projection_envelope_facts import render_projection_envelope_markdown
 
 class _CollectStatus(Protocol):
-	def __call__(
-		self,
-		*,
-		registry_path: Path,
-		runtime_root_override: str | None,
-		limit: int,
-	) -> dict[str, Any]: ...
+    def __call__(
+        self,
+        *,
+        registry_path: Path,
+        runtime_root_override: str | None,
+        limit: int,
+    ) -> dict[str, Any]: ...
 
 
 class _ReadHostPollReceiptObservation(Protocol):
-	def __call__(
-		self,
-		path: Path | None,
-		*,
-		expected_goal_id: str | None = None,
-	) -> dict[str, Any]: ...
+    def __call__(
+        self,
+        path: Path | None,
+        *,
+        expected_goal_id: str | None = None,
+    ) -> dict[str, Any]: ...
 
 
 now_utc_iso = cast(
-	Callable[[], str],
-	getattr(import_module("loopx.control_plane.runtime.time"), "now_utc_iso"),
+    Callable[[], str],
+    getattr(import_module("loopx.control_plane.runtime.time"), "now_utc_iso"),
 )
 public_safe_boundary = cast(
-	Callable[[], dict[str, bool]],
-	getattr(
-		import_module("loopx.presentation.public_safety"),
-		"public_safe_boundary",
-	),
+    Callable[[], dict[str, bool]],
+    getattr(
+        import_module("loopx.presentation.public_safety"),
+        "public_safe_boundary",
+    ),
 )
 load_registry = cast(
-	Callable[[Path], dict[str, Any]],
-	getattr(import_module("loopx.history"), "load_registry"),
+    Callable[[Path], dict[str, Any]],
+    getattr(import_module("loopx.history"), "load_registry"),
 )
 redact_public_text = cast(
-	Callable[..., str],
-	getattr(
-		import_module("loopx.presentation.public_safety"),
-		"redact_public_text",
-	),
+    Callable[..., str],
+    getattr(
+        import_module("loopx.presentation.public_safety"),
+        "redact_public_text",
+    ),
 )
 collect_status = cast(
-	_CollectStatus,
-	getattr(import_module("loopx.status"), "collect_status"),
+    _CollectStatus,
+    getattr(import_module("loopx.status"), "collect_status"),
 )
 resolve_goal_local_path = cast(
-	Callable[..., Path | None],
-	getattr(
-		import_module("loopx.control_plane.goals.path_resolution"),
-		"resolve_goal_local_path",
-	),
+    Callable[..., Path | None],
+    getattr(
+        import_module("loopx.control_plane.goals.path_resolution"),
+        "resolve_goal_local_path",
+    ),
 )
 receipt_path_for_goal = cast(
-	Callable[[dict[str, Any], Path | None], Path | None],
-	getattr(
-		import_module("loopx.control_plane.quota.host_poll_receipts"),
-		"receipt_path_for_goal",
-	),
+    Callable[[dict[str, Any], Path | None], Path | None],
+    getattr(
+        import_module("loopx.control_plane.quota.host_poll_receipts"),
+        "receipt_path_for_goal",
+    ),
 )
 read_host_poll_receipt_observation = cast(
-	_ReadHostPollReceiptObservation,
-	getattr(
-		import_module("loopx.control_plane.quota.host_poll_receipts"),
-		"read_host_poll_receipt_observation",
-	),
+    _ReadHostPollReceiptObservation,
+    getattr(
+        import_module("loopx.control_plane.quota.host_poll_receipts"),
+        "read_host_poll_receipt_observation",
+    ),
 )
 def as_dict(value: object) -> dict[str, Any]:
-	return value if isinstance(value, dict) else {}
+    return value if isinstance(value, dict) else {}
 
 
 def as_list(value: object) -> list[Any]:
-	return value if isinstance(value, list) else []
+    return value if isinstance(value, list) else []
 
 
 COMMAND = "/loopx-global-risks"
@@ -122,34 +122,34 @@ def _read_host_poll_sources(registry_path: Path, scan_limit: int) -> dict[str, A
 
 
 def _transport_error_time_range(value: str) -> str:
-	normalized = str(value or "24h").strip().lower()
-	if normalized.endswith("h") and normalized[:-1].isdigit():
-		hours = int(normalized[:-1])
-		if hours > 0:
-			return normalized
-	if normalized.endswith("d") and normalized[:-1].isdigit():
-		days = int(normalized[:-1])
-		if days > 0:
-			return normalized
-	return "24h"
+    normalized = str(value or "24h").strip().lower()
+    if normalized.endswith("h") and normalized[:-1].isdigit():
+        hours = int(normalized[:-1])
+        if hours > 0:
+            return normalized
+    if normalized.endswith("d") and normalized[:-1].isdigit():
+        days = int(normalized[:-1])
+        if days > 0:
+            return normalized
+    return "24h"
 
 
 def _transport_error_request(time_range: str) -> dict[str, Any]:
-	return {
-		"schema_version": "global_manager_command_request_v0",
-		"command": COMMAND,
-		"legacy_aliases": ["/loop-global-risks"],
-		"cli_command": "loopx global-risks",
-		"time_range": _transport_error_time_range(time_range),
-		"include": [
-			"stale_runs",
-			"boundary_warnings",
-			"failing_checks",
-			"rollback_candidates",
-		],
-		"privacy_mode": "public_safe_summary",
-		"dry_run": True,
-	}
+    return {
+        "schema_version": "global_manager_command_request_v0",
+        "command": COMMAND,
+        "legacy_aliases": ["/loop-global-risks"],
+        "cli_command": "loopx global-risks",
+        "time_range": _transport_error_time_range(time_range),
+        "include": [
+            "stale_runs",
+            "boundary_warnings",
+            "failing_checks",
+            "rollback_candidates",
+        ],
+        "privacy_mode": "public_safe_summary",
+        "dry_run": True,
+    }
 
 
 def build_global_risks_error(
@@ -198,112 +198,112 @@ def build_global_risks(
 
 
 def _render_risk_line(risk: dict[str, Any]) -> str:
-	goal_id = _redact_text(risk.get("goal_id"), limit=120) or "global"
-	evidence = ", ".join(
-		_redact_text(item, limit=180)
-		for item in as_list(risk.get("evidence_refs"))
-		if _redact_text(item, limit=180)
-	)
-	line = (
-		f"- severity=`{_redact_text(risk.get('severity'), limit=40)}` "
-		f"goal=`{goal_id}` kind=`{_redact_text(risk.get('kind'), limit=120)}` "
-		f"occurrence=`{_redact_text(risk.get('occurrence_id'), limit=40)}` "
-		f"count=`{_redact_text(risk.get('occurrence_count'), limit=20)}` "
-		f"approval=`{bool(risk.get('requires_user_approval'))}`: "
-		f"{_redact_text(risk.get('summary')) or 'Structured risk requires attention.'}"
-	)
-	if evidence:
-		line += f" evidence={evidence}."
-	next_safe_action = _redact_text(risk.get("next_safe_action"))
-	if next_safe_action:
-		line += f" Next: {next_safe_action}"
-	return line
+    goal_id = _redact_text(risk.get("goal_id"), limit=120) or "global"
+    evidence = ", ".join(
+        _redact_text(item, limit=180)
+        for item in as_list(risk.get("evidence_refs"))
+        if _redact_text(item, limit=180)
+    )
+    line = (
+        f"- severity=`{_redact_text(risk.get('severity'), limit=40)}` "
+        f"goal=`{goal_id}` kind=`{_redact_text(risk.get('kind'), limit=120)}` "
+        f"occurrence=`{_redact_text(risk.get('occurrence_id'), limit=40)}` "
+        f"count=`{_redact_text(risk.get('occurrence_count'), limit=20)}` "
+        f"approval=`{bool(risk.get('requires_user_approval'))}`: "
+        f"{_redact_text(risk.get('summary')) or 'Structured risk requires attention.'}"
+    )
+    if evidence:
+        line += f" evidence={evidence}."
+    next_safe_action = _redact_text(risk.get("next_safe_action"))
+    if next_safe_action:
+        line += f" Next: {next_safe_action}"
+    return line
 
 
 def _render_warning_line(warning: dict[str, Any]) -> str:
-	line = f"- `{_redact_text(warning.get('reason_code'), limit=120)}`"
-	source = _redact_text(warning.get("source"), limit=160)
-	if source:
-		line += f" source=`{source}`"
-	goal_id = _redact_text(warning.get("goal_id"), limit=120)
-	if goal_id:
-		line += f" goal=`{goal_id}`"
-	if warning.get("available_count") is not None:
-		line += f" available=`{warning.get('available_count')}`"
-	if warning.get("inspected_count") is not None:
-		line += f" inspected=`{warning.get('inspected_count')}`"
-	detail = _redact_text(warning.get("detail"))
-	return f"{line}: {detail}" if detail else line
+    line = f"- `{_redact_text(warning.get('reason_code'), limit=120)}`"
+    source = _redact_text(warning.get("source"), limit=160)
+    if source:
+        line += f" source=`{source}`"
+    goal_id = _redact_text(warning.get("goal_id"), limit=120)
+    if goal_id:
+        line += f" goal=`{goal_id}`"
+    if warning.get("available_count") is not None:
+        line += f" available=`{warning.get('available_count')}`"
+    if warning.get("inspected_count") is not None:
+        line += f" inspected=`{warning.get('inspected_count')}`"
+    detail = _redact_text(warning.get("detail"))
+    return f"{line}: {detail}" if detail else line
 
 
 def render_global_risks_markdown(payload: dict[str, Any]) -> str:
-	if not payload.get("ok"):
-		lines = [
-			"# LoopX Global Risks Unavailable",
-			"",
-			"- ok: `False`",
-			f"- error_code: `{_redact_text(payload.get('error_code'), limit=120)}`",
-			f"- error: {_redact_text(payload.get('error'))}",
-			*render_projection_envelope_markdown(payload.get("projection_envelope")),
-		]
-		omissions = [
-			_redact_text(item)
-			for item in as_list(payload.get("omissions"))
-			if _redact_text(item)
-		]
-		if omissions:
-			lines.extend(["", "## Omissions"])
-			lines.extend(f"- {item}" for item in omissions)
-		return "\n".join(lines)
+    if not payload.get("ok"):
+        lines = [
+            "# LoopX Global Risks Unavailable",
+            "",
+            "- ok: `False`",
+            f"- error_code: `{_redact_text(payload.get('error_code'), limit=120)}`",
+            f"- error: {_redact_text(payload.get('error'))}",
+            *render_projection_envelope_markdown(payload.get("projection_envelope")),
+        ]
+        omissions = [
+            _redact_text(item)
+            for item in as_list(payload.get("omissions"))
+            if _redact_text(item)
+        ]
+        if omissions:
+            lines.extend(["", "## Omissions"])
+            lines.extend(f"- {item}" for item in omissions)
+        return "\n".join(lines)
 
-	request = as_dict(payload.get("request"))
-	summary = as_dict(payload.get("summary"))
-	lines = [
-		"# LoopX Global Risks",
-		"",
-		f"- command: `{_redact_text(request.get('command'), limit=120)}`",
-		f"- time_range: `{_redact_text(request.get('time_range'), limit=40)}`",
-		f"- matched: `{summary.get('matched_risk_count')}`",
-		f"- returned: `{summary.get('returned_risk_count')}`",
-		f"- truncated: `{bool(summary.get('truncated'))}`",
-		*render_projection_envelope_markdown(payload.get("projection_envelope")),
-		"",
-		(
-			"No current accepted source proves a rollback candidate; "
-			"the rollback group is intentionally empty."
-		),
-		(
-			"This read-only report does not authorize rollback, history rewrite, "
-			"external cleanup, or merge."
-		),
-	]
-	groups = as_dict(payload.get("groups"))
-	for key, heading in (
-		("stale_runs", "Stale Runs"),
-		("boundary_warnings", "Boundary Warnings"),
-		("failing_checks", "Failing Checks"),
-		("rollback_candidates", "Rollback Candidates"),
-	):
-		lines.extend(["", f"## {heading}"])
-		items = [item for item in as_list(groups.get(key)) if isinstance(item, dict)]
-		if items:
-			lines.extend(_render_risk_line(item) for item in items)
-		else:
-			lines.append("- None.")
+    request = as_dict(payload.get("request"))
+    summary = as_dict(payload.get("summary"))
+    lines = [
+        "# LoopX Global Risks",
+        "",
+        f"- command: `{_redact_text(request.get('command'), limit=120)}`",
+        f"- time_range: `{_redact_text(request.get('time_range'), limit=40)}`",
+        f"- matched: `{summary.get('matched_risk_count')}`",
+        f"- returned: `{summary.get('returned_risk_count')}`",
+        f"- truncated: `{bool(summary.get('truncated'))}`",
+        *render_projection_envelope_markdown(payload.get("projection_envelope")),
+        "",
+        (
+            "No current accepted source proves a rollback candidate; "
+            "the rollback group is intentionally empty."
+        ),
+        (
+            "This read-only report does not authorize rollback, history rewrite, "
+            "external cleanup, or merge."
+        ),
+    ]
+    groups = as_dict(payload.get("groups"))
+    for key, heading in (
+        ("stale_runs", "Stale Runs"),
+        ("boundary_warnings", "Boundary Warnings"),
+        ("failing_checks", "Failing Checks"),
+        ("rollback_candidates", "Rollback Candidates"),
+    ):
+        lines.extend(["", f"## {heading}"])
+        items = [item for item in as_list(groups.get(key)) if isinstance(item, dict)]
+        if items:
+            lines.extend(_render_risk_line(item) for item in items)
+        else:
+            lines.append("- None.")
 
-	warnings = [
-		item
-		for item in as_list(payload.get("source_warnings"))
-		if isinstance(item, dict)
-	]
-	if warnings:
-		lines.extend(["", "## Source Warnings"])
-		lines.extend(_render_warning_line(item) for item in warnings)
-	lines.extend(
-		[
-			"",
-			"## Boundary",
-			"- Raw/private material omitted; local paths are not recorded.",
-		]
-	)
-	return "\n".join(lines)
+    warnings = [
+        item
+        for item in as_list(payload.get("source_warnings"))
+        if isinstance(item, dict)
+    ]
+    if warnings:
+        lines.extend(["", "## Source Warnings"])
+        lines.extend(_render_warning_line(item) for item in warnings)
+    lines.extend(
+        [
+            "",
+            "## Boundary",
+            "- Raw/private material omitted; local paths are not recorded.",
+        ]
+    )
+    return "\n".join(lines)

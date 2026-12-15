@@ -1,7 +1,7 @@
 """The existing same-Session FIFO, preparation and recovery consumer."""
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import logging
 import math
@@ -374,18 +374,60 @@ def _is_observation_only_monitor_turn(turn: dict[str, Any] | None) -> bool:
 
 def drain_session_queue(controller: Any, *, session_id: str, work_dir: Path, objective: str) -> None:
     wakeup = threading.Event()
-    with controller.turn_release_wakeup(wakeup):
-        _drain_session_queue_events(controller, session_id=session_id, work_dir=work_dir,
-            objective=objective, wakeup=wakeup)
+    claims = controller.queue_claims
+    try:
+        if claims is None:
+            _drain_session_queue_events(controller, session_id=session_id, work_dir=work_dir,
+                                        objective=objective, wakeup=wakeup)
+            return
+        # The execution lock begins *after* adapter preparation. An early
+        # replacement wake must not recover a live claim during that gap.
+        while not controller.closed.is_set() and claims.successor is None:
+            with claims.session(controller.store.root, session_id) as owned:
+                if owned:
+                    _drain_session_queue_events(controller, session_id=session_id, work_dir=work_dir,
+                                                objective=objective, wakeup=wakeup)
+                    return
+            controller.closed.wait(0.25)
+    finally:
+        with controller.lock:
+            if controller.session_queue_threads.get(session_id) is threading.current_thread():
+                controller.session_queue_workers.discard(session_id)
+                controller.session_queue_threads.pop(session_id, None)
+                controller.session_queue_wakeups.discard(session_id)
+                successor = claims.successor if claims else None
+                # A direct submission can outlive its FIFO reader. Its own
+                # completion signal, not the reader's exit, ends the Turn.
+                outstanding = [event for (sid, _), event in controller.turn_done_events.items()
+                               if sid == session_id] if successor else []
+            else:
+                successor = None
+        if successor is not None:
+            for done in outstanding:
+                done.wait()
+            successor.put(session_id)
+
+
+def _consume_creation(controller: Any, session_id: str) -> bool:
+    from .creation_queue import consume_creation_request
+    try:
+        return consume_creation_request(controller, session_id)
+    except (OSError, ValueError, RuntimeError):
+        return True
 
 
 def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: Path,
                                 objective: str, wakeup: threading.Event) -> None:
-    try:
+    from .codex_context import cold_writer_busy
+
+    claims = controller.queue_claims
+    with controller.turn_release_wakeup(wakeup):
         while not controller.closed.is_set():
             # Register and clear before reading durable state. A signal
             # during this read remains visible when a pending request waits.
             wakeup.clear()
+            if claims and claims.successor is not None:
+                return
             session = controller.store.load_session(session_id)
             if (
                 controller.closed.is_set()
@@ -405,17 +447,22 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                     controller.closed.wait(0.25)
                     continue
                 active = controller.store.load_turn(session_id, active_turn_id)
+                if claims:
+                    with controller.lock:
+                        local = controller.turn_done_events.get((session_id, active_turn_id))
+                    if local is not None and not local.is_set():
+                        wakeup.wait(timeout=0.25)
+                        continue
                 if active and scheduled_task_completion_request(active) is not None:
                     # The managed pump can release this reservation without opening a Host.
                     wakeup.wait()
                     continue
                 if active and isinstance((active.get("loopx_request") or {}).get("creation_request"), dict):
                     if active.get("status") == "queued":
-                        from .creation_queue import consume_creation_request
-                        try:
-                            pending = consume_creation_request(controller, session_id)
-                        except (OSError, ValueError, RuntimeError):
-                            pending = True
+                        with (claims.claim() if claims else nullcontext(True)) as allowed:
+                            if not allowed:
+                                return
+                            pending = _consume_creation(controller, session_id)
                         if not pending:
                             # The native worker can terminalize after this
                             # queue cached its queued state. Reconcile the
@@ -444,7 +491,10 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                     # A crash can leave the queue claim before native
                     # dispatch. Keep that exact claim and pass through the
                     # normal preparation and execution fences below.
-                    turn = active
+                    with (claims.claim() if claims else nullcontext(True)) as allowed:
+                        if not allowed:
+                            return
+                        turn = active
                 else:
                     if (
                         active
@@ -489,14 +539,25 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                 return
             with controller.lock:
                 controller.session_queue_wakeups.discard(session_id)
+            # An older generation can finish a Turn before dropping its
+            # cached native writer. Preserve the FIFO (including a recovered
+            # unstarted reservation) until that writer has actually exited.
+            if claims and cold_writer_busy(controller, refreshed):
+                if turn is not None or controller.store.queued_turns(session_id):
+                    wakeup.wait(timeout=0.25)
+                    continue
+                # Empty is a snapshot. A concurrent enqueue must go through
+                # the wakeup recheck below and a fresh writer check.
+            elif turn is None:
+                with (claims.claim() if claims else nullcontext(True)) as allowed:
+                    if not allowed:
+                        return
+                    turn = controller.store.claim_next_queued_turn(session_id)
             if turn is None:
-                turn = controller.store.claim_next_queued_turn(session_id)
-            if turn is None:
-                from .creation_queue import consume_creation_request
-                try:
-                    pending = consume_creation_request(controller, session_id)
-                except (OSError, ValueError, RuntimeError):
-                    pending = True
+                with (claims.claim() if claims else nullcontext(True)) as allowed:
+                    if not allowed:
+                        return
+                    pending = _consume_creation(controller, session_id)
                 if pending:
                     # The request lives in its creation receipt. Existing
                     # action/Turn signals and startup discovery re-read it;
@@ -529,7 +590,12 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                 continue
             done_event = threading.Event()
             with controller.lock:
-                controller.turn_done_events[(session_id, turn_id)] = done_event
+                existing = controller.turn_done_events.setdefault((session_id, turn_id), done_event)
+            if existing is not done_event:
+                # A direct submit can register after the queue read. Its live
+                # completion event must survive the racing worker's cleanup.
+                existing.wait(timeout=0.25)
+                continue
             try:
                 with _acquire_steward_lane_slot(
                     controller,
@@ -600,10 +666,3 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                 finally:
                     controller._release_done_event((session_id, turn_id), done_event, drop_event=True)
                 continue
-    finally:
-        with controller.lock:
-            worker = controller.session_queue_threads.get(session_id)
-            if worker is threading.current_thread():
-                controller.session_queue_workers.discard(session_id)
-                controller.session_queue_threads.pop(session_id, None)
-                controller.session_queue_wakeups.discard(session_id)

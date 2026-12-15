@@ -674,6 +674,11 @@ exception: its typed approve/reject/cancel completion is attributed to the
 owner/controller decision instead of an agent actor. Old projects without
 `coordination.registered_agents` still fail closed before ownership metadata
 can be written.
+
+When a previously registered peer leaves the Goal, contract health reports its
+persisted executor exclusion as a warning. The stored list still applies if the
+peer is registered again. New exclusions still require currently registered
+peers, and a claim that conflicts with an exclusion remains a contract error.
 `todo claim` is non-destructive: if another registered agent already owns the
 todo, it fails closed instead of silently replacing `claimed_by`. Transfer
 ownership with an explicit `todo update --clear-claim` or

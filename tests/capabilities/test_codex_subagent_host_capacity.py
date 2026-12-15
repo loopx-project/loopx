@@ -370,3 +370,12 @@ def test_host_failure_after_goal_write_returns_truthful_partial_receipt(
     assert not (codex_home / "config.toml").exists()
     goal = json.loads(registry.read_text(encoding="utf-8"))["goals"][0]
     assert goal["spawn_policy"]["max_children"] == 6
+
+
+def test_public_capacity_exports_resolve_to_the_same_owner() -> None:
+    from loopx.capabilities import multi_subagent
+    from loopx.capabilities.multi_subagent import codex_host_capacity
+
+    for name in ("apply_codex_subagent_capacity", "plan_codex_subagent_capacity", "public_codex_host_capacity"):
+        assert name in dir(multi_subagent)
+        assert getattr(multi_subagent, name) is getattr(codex_host_capacity, name)

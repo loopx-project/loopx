@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import tempfile
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -249,6 +250,7 @@ def _store_codex_cli_session(
     host: str = "codex-cli",
     session_id: str,
     goal_ref: Mapping[str, Any] | None = None,
+    context_epoch: str | None = None,
     session_profile_digest: str | None = None,
     operation_profile_digest: str | None = None,
     operation_transport: str | None = None,
@@ -321,6 +323,7 @@ def _store_codex_cli_session(
             lineage=lineage,
             session_scope=session_scope,
             host=host,
+            context_epoch=context_epoch,
             session_profile_digest=session_profile_digest,
             session_id=session_id,
             goal_ref=goal_ref,
@@ -541,6 +544,7 @@ def _write_codex_cli_session(
     host: str = "codex-cli",
     session_id: str,
     goal_ref: Mapping[str, Any] | None = None,
+    context_epoch: str | None = None,
     session_profile_digest: str | None = None,
     operation_profile_digest: str | None = None,
     operation_transport: str | None = None,
@@ -581,6 +585,10 @@ def _write_codex_cli_session(
             }
             if session_scope != "todo":
                 payload["session_scope"] = session_scope
+            if context_epoch is not None:
+                if host != "oar" or not BARE_SHA256_PATTERN.fullmatch(context_epoch):
+                    raise ValueError("invalid OAR context epoch")
+                payload["context_epoch"] = context_epoch
             if session_profile_digest is not None:
                 payload["session_profile_digest"] = session_profile_digest
             if goal_ref is not None:
@@ -610,7 +618,7 @@ def _write_codex_cli_session(
                 sort_keys=True,
             )
             handle.write("\n")
-            if checkpoint_artifact_sha256 is not None:
+            if checkpoint_artifact_sha256 is not None or context_epoch is not None:
                 handle.flush()
                 os.fsync(handle.fileno())
         os.replace(temporary, path)
@@ -732,6 +740,56 @@ def validate_checkpoint_model_transition(value: Mapping[str, str]) -> None:
         raise ValueError("checkpoint model transition facts are invalid")
 
 
+def read_codex_user_config(home: Path) -> bytes:
+    try:
+        return (home / "config.toml").read_bytes()
+    except FileNotFoundError:
+        return b""
+
+
+def _same_toml_values(before: Any, after: Any) -> bool:
+    # Python considers True equal to 1. A type change is a config change.
+    if type(before) is not type(after):
+        return False
+    if isinstance(before, dict):
+        return before.keys() == after.keys() and all(
+            _same_toml_values(before[key], after[key]) for key in before
+        )
+    if isinstance(before, list):
+        return len(before) == len(after) and all(
+            _same_toml_values(left, right) for left, right in zip(before, after)
+        )
+    return before == after
+
+
+def codex_native_start_added_project_trust(
+    project: Path, *, before: bytes, after: bytes,
+) -> bool:
+    """Recognize the one project record written by a writable Codex thread/start."""
+    try:
+        original = tomllib.loads(before.decode())
+        opened = tomllib.loads(after.decode())
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return False
+
+    project = project.resolve()
+    # Native Codex records the Git root for a nested workdir, or the workdir
+    # itself when there is no Git root. Worktrees have a .git file.
+    root = next((path for path in (project, *project.parents) if (path / ".git").exists()), project)
+    target = str(root)
+    previous_projects = original.get("projects", {})
+    projects = opened.get("projects")
+    if (not isinstance(previous_projects, dict) or not isinstance(projects, dict)
+            or (target in previous_projects and previous_projects[target] != {})
+            or projects.get(target) != {"trust_level": "trusted"}):
+        return False
+    if "projects" not in original:
+        original["projects"] = {}
+    previous_projects.pop(target, None)
+    del projects[target]
+    return _same_toml_values(original, opened)
+
+
 def codex_session_profile_digest(
     *,
     project: Path,
@@ -749,7 +807,6 @@ def codex_session_profile_digest(
     paths. It does not install them or admit a changed active-session profile.
     """
     home = home.expanduser().resolve()
-    config = home / "config.toml"
     profile = {
         "workspace": str(project.resolve()),
         "codex_home": str(home),
@@ -759,8 +816,7 @@ def codex_session_profile_digest(
         "sandbox": sandbox,
         "mcp_server": mcp_server,
         "config_digest": hashlib.sha256(
-            config_bytes if config_bytes is not None else
-            config.read_bytes() if config.exists() else b""
+            config_bytes if config_bytes is not None else read_codex_user_config(home)
         ).hexdigest(),
     }
     return hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()

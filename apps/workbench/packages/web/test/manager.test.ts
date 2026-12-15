@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  applyManagerEvent, buildManagerTurnEventsPath, openManagerSession, parseManagerActiveTurn,
-  parseManagerHistory, parseSseFrame, proxyPathOfCorePath, readManagerSessionSnapshot,
-  streamManagerEvents, switchManagerAgent, type ManagerTurn,
+  applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
+  DEFAULT_MANAGER_HISTORY_LIMIT, hasPendingGoalReturns, loadOlderManagerHistory, mergeManagerMessages,
+  openGoalStewardSession, openManagerSession, parseManagerActiveTurn, parseManagerHistory, parseManagerHistoryPage,
+  parseSseFrame, prependOlderManagerMessages, proxyPathOfCorePath, readManagerSessionSnapshot,
+  reconcileManagerSnapshot, streamManagerEvents, switchManagerAgent,
+  type ManagerMessage, type ManagerTurn,
 } from '../src/loopx/manager.js';
 
 test('the Steward requests terminal recovery only when resuming and stops at the first terminal', async t => {
@@ -243,6 +246,7 @@ test('readManagerSessionSnapshot, openManagerSession and switchManagerAgent surf
   });
   const snap = await readManagerSessionSnapshot('tok', 'mgr-1');
   assert.equal(snap.messages.length, 1);
+  assert.equal(snap.historyPage, null, 'an unpaged snapshot always exposes a null page');
   assert.equal(snap.activeTurn?.turnId, 't-active');
   assert.equal(snap.activeTurn?.startedAt, '2026-12-08T01:10:00.000Z');
 
@@ -254,4 +258,205 @@ test('readManagerSessionSnapshot, openManagerSession and switchManagerAgent surf
   const switched = await switchManagerAgent('tok', 'codex', null);
   assert.equal(switched.sessionId, 'mgr-1');
   assert.equal(switched.activeTurn?.turnId, 't-active');
+});
+
+test('readManagerSessionSnapshot requests tail-paged history, parses prevCursor, and falls back on HTTP 400', async t => {
+  const seenUrls: string[] = [];
+  let rejectTail = false;
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const raw = String(input);
+    seenUrls.push(raw);
+    const u = new URL(raw, 'http://localhost');
+    if (rejectTail && u.searchParams.get('message_order') === 'tail') {
+      return new Response(JSON.stringify({ ok: false, error: 'invalid history page arguments' }), { status: 400 });
+    }
+    if (u.searchParams.get('message_cursor') === 'cur-older') {
+      return new Response(JSON.stringify({
+        messages: [
+          { message_id: 'm1', role: 'user', text: 'earlier q', turn_id: 't1' },
+          { message_id: 'm2', role: 'agent', text: 'earlier a', turn_id: 't1' },
+        ],
+        message_page: { offset: 0, total: 4, prev_cursor: null, next_cursor: null, order: 'tail' },
+      }));
+    }
+    return new Response(JSON.stringify({
+      messages: [
+        { message_id: 'm3', role: 'user', text: 'latest q', turn_id: 't2' },
+        { message_id: 'm4', role: 'agent', text: 'latest a', turn_id: 't2' },
+      ],
+      message_page: { offset: 2, total: 4, prev_cursor: 'cur-older', next_cursor: null, order: 'tail' },
+    }));
+  });
+
+  const latest = await readManagerSessionSnapshot('tok', 'mgr-tail');
+  assert.equal(seenUrls[0], `/api/loopx/api/chat/sessions/mgr-tail?message_limit=${DEFAULT_MANAGER_HISTORY_LIMIT}&message_order=tail`);
+  assert.deepEqual(latest.messages.map(m => m.id), ['m3', 'm4']);
+  assert.deepEqual(latest.historyPage, { total: 4, offset: 2, prevCursor: 'cur-older', nextCursor: null, order: 'tail' });
+
+  const older = await loadOlderManagerHistory('tok', 'mgr-tail', 'cur-older');
+  assert.match(seenUrls[1]!, /message_cursor=cur-older/);
+  assert.deepEqual(older.messages.map(m => m.id), ['m1', 'm2']);
+  assert.equal(older.historyPage?.prevCursor, null);
+
+  const combined = prependOlderManagerMessages(older.messages, latest.messages);
+  assert.deepEqual(combined.map(m => m.id), ['m1', 'm2', 'm3', 'm4']);
+
+  const merged = mergeManagerMessages(combined, [
+    { id: 'm3', role: 'user', text: 'latest q', createdAt: null, turnId: 't2' },
+    { id: 'm4', role: 'agent', text: 'latest a', createdAt: null, turnId: 't2' },
+    { id: 'm5', role: 'user', text: 'new q', createdAt: null, turnId: 't3' },
+  ]);
+  assert.deepEqual(merged.map(m => m.id), ['m1', 'm2', 'm3', 'm4', 'm5']);
+
+  // Older Core that rejects message_order=tail with 400 falls back once to unparameterized snapshot.
+  rejectTail = true;
+  const fallback = await readManagerSessionSnapshot('tok', 'mgr-legacy');
+  assert.deepEqual(fallback.messages.map(m => m.id), ['m3', 'm4']);
+  assert.equal(seenUrls.at(-1), '/api/loopx/api/chat/sessions/mgr-legacy');
+  assert.equal(parseManagerHistoryPage(null), null);
+});
+
+test('reconcileManagerSnapshot and applyOlderManagerHistoryPage bridge disjoint foreground jumps without losing expanded history', () => {
+  const makeRange = (start: number, end: number): ManagerMessage[] =>
+    Array.from({ length: end - start + 1 }, (_, idx) => {
+      const n = start + idx;
+      return { id: `m${n}`, role: n % 2 === 1 ? 'user' : 'agent', text: `msg-${n}`, createdAt: null, turnId: `t${n}` };
+    });
+
+  // Start with fully expanded messages #1-#45 (prevCursor null).
+  const expanded = makeRange(1, 45);
+  const exhaustedPage = { total: 45, offset: 0, prevCursor: null, nextCursor: null, order: 'tail' as const };
+
+  // Overlapping refresh (+18 messages -> #34-#63): contiguous #1-#63, no gap, prevCursor stays null.
+  const overlapping = reconcileManagerSnapshot({
+    existing: expanded,
+    currentHistoryPage: exhaustedPage,
+    gap: null,
+    expandedOlder: true,
+    snapshotMessages: makeRange(34, 63),
+    snapshotHistoryPage: { total: 63, offset: 33, prevCursor: 'cur-33', nextCursor: null, order: 'tail' },
+  });
+  assert.deepEqual(overlapping.messages.map(m => m.id), makeRange(1, 63).map(m => m.id));
+  assert.equal(overlapping.gap, null);
+  assert.equal(overlapping.historyPage?.prevCursor, null);
+
+  // Disjoint refresh (+31 messages -> #47-#76, missing #46): preserves #1-#45 AND exposes prevCursor 'cur-46'.
+  const disjoint = reconcileManagerSnapshot({
+    existing: expanded,
+    currentHistoryPage: exhaustedPage,
+    gap: null,
+    expandedOlder: true,
+    snapshotMessages: makeRange(47, 76),
+    snapshotHistoryPage: { total: 76, offset: 46, prevCursor: 'cur-46', nextCursor: null, order: 'tail' },
+  });
+  assert.deepEqual(
+    disjoint.messages.map(m => m.id),
+    [...makeRange(1, 45), ...makeRange(47, 76)].map(m => m.id),
+  );
+  assert.notEqual(disjoint.gap, null);
+  assert.equal(disjoint.historyPage?.prevCursor, 'cur-46');
+
+  // Loading older page from 'cur-46' (#17-#46) bridges into #1-#45, fills #46 in order, and restores exhaustedPage.
+  const bridged = applyOlderManagerHistoryPage({
+    current: disjoint.messages,
+    gap: disjoint.gap,
+    olderMessages: makeRange(17, 46),
+    olderHistoryPage: { total: 76, offset: 16, prevCursor: 'cur-16', nextCursor: null, order: 'tail' },
+  });
+  assert.deepEqual(bridged.messages.map(m => m.id), makeRange(1, 76).map(m => m.id));
+  assert.equal(bridged.gap, null);
+  assert.equal(bridged.historyPage?.prevCursor, null);
+
+  // Multi-page disjoint jump (+70 messages -> #86-#115): first older load (#56-#85) keeps gap & button active,
+  // second older load (#26-#55) closes the gap cleanly into contiguous #1-#115.
+  const multiDisjoint = reconcileManagerSnapshot({
+    existing: expanded,
+    currentHistoryPage: exhaustedPage,
+    gap: null,
+    expandedOlder: true,
+    snapshotMessages: makeRange(86, 115),
+    snapshotHistoryPage: { total: 115, offset: 85, prevCursor: 'cur-85', nextCursor: null, order: 'tail' },
+  });
+  const step1 = applyOlderManagerHistoryPage({
+    current: multiDisjoint.messages,
+    gap: multiDisjoint.gap,
+    olderMessages: makeRange(56, 85),
+    olderHistoryPage: { total: 115, offset: 55, prevCursor: 'cur-55', nextCursor: null, order: 'tail' },
+  });
+  assert.notEqual(step1.gap, null);
+  assert.equal(step1.historyPage?.prevCursor, 'cur-55');
+  assert.deepEqual(
+    step1.messages.map(m => m.id),
+    [...makeRange(1, 45), ...makeRange(56, 115)].map(m => m.id),
+  );
+  const step2 = applyOlderManagerHistoryPage({
+    current: step1.messages,
+    gap: step1.gap,
+    olderMessages: makeRange(26, 55),
+    olderHistoryPage: { total: 115, offset: 25, prevCursor: 'cur-25', nextCursor: null, order: 'tail' },
+  });
+  assert.equal(step2.gap, null);
+  assert.equal(step2.historyPage?.prevCursor, null);
+  assert.deepEqual(step2.messages.map(m => m.id), makeRange(1, 115).map(m => m.id));
+});
+
+test('the Goal steward resumes only its own coordinator and never falls back to a worker or portfolio', async t => {
+  const coordinator = { session_id: 'a', goal_id: 'preview', channel_id: 'goal.preview' };
+  let current: Record<string, unknown> = coordinator;
+  let snapshot: Record<string, unknown> = coordinator;
+  let opens = 0;
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path === '/api/loopx/api/chat/sessions') {
+      assert.equal(init?.method, 'POST');
+      assert.deepEqual(JSON.parse(String(init?.body)), { context_kind: 'goal', goal_id: 'preview' });
+      opens++;
+      return Response.json({ ...coordinator, context_kind: 'goal', session: current });
+    }
+    assert.equal(path, '/api/loopx/api/chat/sessions/a');
+    return Response.json({ session: snapshot, messages: [] });
+  });
+  assert.equal((await openGoalStewardSession('tok', 'preview')).sessionId, 'a');
+  for (const changed of [{ channel_id: 'manager' }, { session_id: 'b' }, { goal_id: 'another' }, { managed_agent_id: 'worker' }]) {
+    current = { ...coordinator, ...changed };
+    await assert.rejects(openGoalStewardSession('tok', 'preview'));
+    snapshot = current;
+    current = coordinator;
+    await assert.rejects(openGoalStewardSession('tok', 'preview'));
+    snapshot = coordinator;
+  }
+  assert.equal(opens, 9);
+});
+
+test('each delegation is scoped to a Goal, recipient, original request and current revision', () => {
+  const a = { schema_version: 'collaboration_request_readback_v0', request_id: 'a', goal_id: 'preview',
+    agent_id: 'writer', request_revision: 2, read_status: 'supplied', decision: 'adopt',
+    returns: [{ phase: 'conclusion', status: 'delivered', request_revision: 1 }] };
+  const b = { ...a, request_id: 'b', agent_id: 'checker', returns: [{ phase: 'conclusion', status: 'delivered', request_revision: 2 }] };
+  const packet = [{ message_id: 'm1', role: 'user', text: 'Review', collaborations: [a, b, b,
+    { ...b, request_id: 'sibling', goal_id: 'another' }, { ...a, request_id: 'unknown', schema_version: 'unknown' }] }];
+  const rows = parseManagerHistory(packet, { goalId: 'preview' })[0]!.delegations!;
+  assert.deepEqual(rows.map(row => [row.agentId, row.decision, row.returnStatus]), [
+    ['writer', 'adopt', null], ['checker', 'adopt', 'delivered'],
+  ]);
+  assert.equal(parseManagerHistory(packet)[0]!.delegations?.length, 3);
+  assert.equal(parseManagerHistory([{ role: 'agent', collaboration: b }], { goalId: 'preview' })[0]!.delegations?.length, 1);
+});
+
+test('only outstanding receipts in the same Goal and current history page need refreshing', () => {
+  const receipt = { schema_version: 'collaboration_request_readback_v0', request_id: 'r1',
+    agent_id: 'layout', goal_id: 'preview', read_status: 'supplied', decision: 'adopt' };
+  const messages = (patch: Record<string, unknown> = {}) => parseManagerHistory([
+    { role: 'agent', text: 'Preview', collaboration: {...receipt, ...patch} },
+  ]);
+  assert.equal(hasPendingGoalReturns(null, 'preview'), false);
+  assert.equal(hasPendingGoalReturns(messages(), 'other'), false);
+  assert.equal(hasPendingGoalReturns(messages(), 'preview'), true);
+  assert.equal(hasPendingGoalReturns(messages({decision: 'reject'}), 'preview'), false);
+  assert.equal(hasPendingGoalReturns(messages({decision: 'unavailable'}), 'preview'), false);
+  const done = messages({returns: [{phase: 'conclusion', status: 'delivered'}]});
+  const queued = messages({returns: [{phase: 'conclusion', status: 'queued'}]});
+  assert.equal(hasPendingGoalReturns(done, 'preview'), false);
+  assert.equal(hasPendingGoalReturns([...queued, ...done], 'preview'), true);
+  assert.equal(hasPendingGoalReturns([...queued, ...Array(DEFAULT_MANAGER_HISTORY_LIMIT).fill(done[0])], 'preview'), false);
 });

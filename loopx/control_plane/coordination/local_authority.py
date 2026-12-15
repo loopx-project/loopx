@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, NoReturn, cast
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from ..runtime.json_clone import clone_json_mapping, clone_json_value
 from pathlib import Path
 from uuid import uuid4
@@ -191,6 +191,8 @@ def claim_canonical_todo_if_promoted(
     operation_id: str | None = None,
     task_lease_idempotency_key: str | None = None,
     task_lease_expected_version: int | None = None,
+    require_lease_idempotency_key: str | None = None,
+    require_lease_expected_version: int | None = None,
     ttl_seconds: int | None = None,
     manage_execution: bool = False,
     expected_provider_revision: str | None = None,
@@ -212,6 +214,16 @@ def claim_canonical_todo_if_promoted(
         raise ValueError("ttl seconds must be between 1 and 86400")
     if ttl_seconds is not None and task_lease_idempotency_key is None and not manage_execution:
         raise ValueError("ttl_seconds requires managed execution or task_lease_idempotency_key")
+    if require_lease_expected_version is not None and require_lease_idempotency_key is None:
+        raise ValueError(
+            "--require-lease-expected-version requires --require-lease-idempotency-key"
+        )
+    if require_lease_idempotency_key is not None and (
+            task_lease_idempotency_key is not None or manage_execution):
+        raise ValueError(
+            "a bound recovery claim verifies the observed lease and allocates "
+            "no lease; it cannot combine with --task-lease-* or managed execution"
+        )
     with authority_registry_source(registry_path, routing_registry_witness=routing_registry_witness) as registry_source:
         registered = registered_agent_ids_from_registry(registry_path, goal_id)
     # This is only a candidate location. The lease owner observes physical
@@ -258,6 +270,16 @@ def claim_canonical_todo_if_promoted(
                 }
                 if task_lease_idempotency_key is not None
                 else None
+            ),
+            **(
+                {
+                    "required_active_lease": {
+                        "idempotency_key": require_lease_idempotency_key,
+                        "expected_version": require_lease_expected_version,
+                    }
+                }
+                if require_lease_idempotency_key is not None
+                else {}
             ),
             "observed_at": now_local_iso(timespec="milliseconds"),
             "dry_run": dry_run,
@@ -321,6 +343,7 @@ def read_canonical_todos_if_promoted(
     include_summary: bool = False, rollout_events: Any = None, available_capabilities: Any = None,
     include_contract_rows: bool = False,
     lease_todo_ids: set[str] | None = None,
+    goal_ref: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Read canonical Todos or fail with the native migration/recovery cause.
 
@@ -330,6 +353,8 @@ def read_canonical_todos_if_promoted(
     A lease selection validates the same provider snapshot and returns only
     matching leases. It cannot supply a Todo summary or confirm a writeback.
     """
+    if goal_ref is not None and (include_summary or include_leases or projection_readback is not None):
+        raise ValueError("exact Goal snapshots require a read-only Todo request")
     if lease_todo_ids is not None and (
         not include_leases or include_summary or projection_readback is not None
     ):
@@ -366,6 +391,7 @@ def read_canonical_todos_if_promoted(
             projection_readback=projection_readback,
             timeout=LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS,
             lease_todo_ids=lease_todo_ids,
+            **({"goal_ref": goal_ref} if goal_ref is not None else {}),
         )
     payload = validate_canonical_todo_read(result, goal_id=goal_id, include_leases=include_leases,
         projection_readback=projection_readback, contract_fields=contract_fields,
@@ -565,7 +591,7 @@ LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA = (
 )
 
 
-def check_canonical_todo_commit_current(
+def inspect_canonical_todo_commit_current(
     *,
     runtime_root: Path,
     goal_id: str,
@@ -573,13 +599,18 @@ def check_canonical_todo_commit_current(
     provider_revision: str,
     cursor: str,
     operation_id: str | None = None,
-) -> str:
-    """Return whether a committed Todo transaction is still latest for that Todo.
+    fields: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Return canonical Todo commit currency status and current Goal revision.
 
-    Returns ``"current"`` when no later canonical transaction in the Goal
-    touched ``todo_id`` (unrelated Goal Todos do not supersede it),
-    ``"superseded"`` when a later canonical transaction touched ``todo_id`` or
-    mutated its record, and ``"unavailable"`` when canonical verification fails.
+    ``status`` is ``"current"`` when no later canonical transaction in the Goal
+    touched ``todo_id`` (or, when ``fields`` is provided, wrote any of those
+    fields on ``todo_id``; unrelated Goal Todos do not supersede it),
+    ``"superseded"`` when a later canonical transaction touched ``todo_id`` (or
+    wrote/changed a watched field), and ``"unavailable"`` when canonical
+    verification fails. When ``status == "current"``, ``provider_revision`` and
+    ``cursor`` identify the verified Goal-wide authority head observed by the
+    check.
     """
     request: dict[str, Any] = {
         "schema_version": LOCAL_COORDINATION_TODO_COMMIT_CURRENT_REQUEST_SCHEMA,
@@ -591,6 +622,11 @@ def check_canonical_todo_commit_current(
     }
     if isinstance(operation_id, str) and operation_id:
         request["operation_id"] = operation_id
+    if fields is not None:
+        normalized_fields = [str(field) for field in fields if isinstance(field, str) and field]
+        if not normalized_fields or len(normalized_fields) != len(fields):
+            return {"status": "unavailable"}
+        request["fields"] = normalized_fields
     try:
         result = effect_runtime_result(
             "coordination.local_authority.todo_commit_current",
@@ -598,7 +634,7 @@ def check_canonical_todo_commit_current(
             timeout=LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS,
         )
     except Exception:
-        return "unavailable"
+        return {"status": "unavailable"}
     if (
         not isinstance(result, Mapping)
         or result.get("schema_version") != LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA
@@ -606,11 +642,61 @@ def check_canonical_todo_commit_current(
         or result.get("decision_read_from_provider") is not True
         or result.get("legacy_fallback_used") is not False
     ):
-        return "unavailable"
+        return {"status": "unavailable"}
     status = result.get("status")
-    if status in {"current", "superseded"}:
-        return str(status)
-    return "unavailable"
+    if status not in {"current", "superseded"}:
+        return {"status": "unavailable"}
+    raw_revision = result.get("provider_revision")
+    raw_cursor = result.get("cursor")
+    current_revision = (
+        raw_revision.strip()
+        if isinstance(raw_revision, str) and raw_revision.strip()
+        else None
+    )
+    current_cursor = (
+        raw_cursor.strip()
+        if isinstance(raw_cursor, str) and raw_cursor.strip()
+        else None
+    )
+    if status == "current" and (not current_revision or not current_cursor):
+        return {"status": "unavailable"}
+    return {
+        "status": str(status),
+        "provider_revision": current_revision,
+        "cursor": current_cursor,
+    }
+
+
+def check_canonical_todo_commit_current(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    todo_id: str,
+    provider_revision: str,
+    cursor: str,
+    operation_id: str | None = None,
+    fields: Sequence[str] | None = None,
+) -> str:
+    """Return whether a committed Todo transaction is still latest for that Todo.
+
+    Returns ``"current"`` when no later canonical transaction in the Goal
+    touched ``todo_id`` (or, when ``fields`` is provided, wrote any of those
+    fields on ``todo_id``; unrelated Goal Todos do not supersede it),
+    ``"superseded"`` when a later canonical transaction touched ``todo_id`` (or
+    wrote/changed a watched field), and ``"unavailable"`` when canonical
+    verification fails.
+    """
+    return str(
+        inspect_canonical_todo_commit_current(
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            todo_id=todo_id,
+            provider_revision=provider_revision,
+            cursor=cursor,
+            operation_id=operation_id,
+            fields=fields,
+        )["status"]
+    )
 
 
 def canonical_todo_items(todos: list[dict[str, Any]]) -> list[dict[str, Any]]:

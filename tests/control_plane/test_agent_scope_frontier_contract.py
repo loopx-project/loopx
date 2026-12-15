@@ -211,26 +211,13 @@ def test_agent_scope_reexports_all_frontier_helpers_by_identity():
         "AGENT_LANE_FRONTIER_HINT_SCHEMA_VERSION",
         "AgentLaneFrontierHintDecision",
         "AgentScopeFrontierAction",
-        "_WAIT_HINT_CANDIDATE_KEYS",
-        "_AgentScopeNoCandidateContext",
         "_agent_identity_has_scoped_lane",
         "_agent_scope_deferred_resume_candidates",
-        "_agent_scope_handoff_gates_by_state",
         "_agent_scope_monitor_blocked_resume_candidates",
         "_agent_scope_route_continuation_replan_candidates",
-        "_as_dict",
-        "_blocking_handoff_copy",
-        "_build_frontier_hint",
-        "_collect_lane_or_fallback",
         "_dict_items",
-        "_first_compact_todo_id",
-        "_first_dict",
-        "_int_value",
-        "_select_and_compact_candidates",
+        "_mapping_for_wire",
         "_selectable_unclaimed_advancement_count",
-        "_successor_replan_frontier_hint",
-        "_todo_identity",
-        "_wait_frontier_hint",
         "agent_scope_blocking_handoff_gates",
         "agent_scope_count_advancement_items",
         "agent_scope_item_claimed_by",
@@ -301,42 +288,65 @@ def test_frontier_item_scope_and_advancement_counting_parity():
 
 
 def test_frontier_hint_precedence_and_negative_cases():
-    from loopx.control_plane.agents import agent_scope, agent_scope_frontier
+    from loopx.control_plane.agents import agent_scope
 
     identity = {"agent_id": "peer-a", "agent_model": "peer_v1"}
-    for module in (agent_scope_frontier, agent_scope):
-        assert module._successor_replan_frontier_hint(
-            {"dependency_cycle_candidates": [{"todo_id": "todo_cycle1"}]},
-            goal_id="g1",
-            agent_id="peer-a",
-        ) is None
+    assert agent_scope._agent_lane_frontier_hint(
+        goal_id="g1",
+        agent_identity=identity,
+        agent_todo_summary={},
+        agent_lane_next_action=None,
+        agent_scope_frontier={
+            "action": "successor_replan_required",
+            "dependency_cycle_candidates": [{"todo_id": "todo_cycle1"}],
+        },
+        work_lane_contract=None,
+    ) is None
 
-        cleared_hint = module._successor_replan_frontier_hint(
-            {
-                "cleared_without_successor_handoff_gates": [{"todo_id": "todo_cleared1"}],
-                "deferred_resume_candidates": [{"todo_id": "todo_deferred1"}],
-            },
-            goal_id="g1",
-            agent_id="peer-a",
-        )
-        assert cleared_hint is not None
-        assert cleared_hint["decision"] == "record_no_followup"
-        assert cleared_hint["target_todo_id"] == "todo_cleared1"
+    cleared_hint = agent_scope._agent_lane_frontier_hint(
+        goal_id="g1",
+        agent_identity=identity,
+        agent_todo_summary={},
+        agent_lane_next_action=None,
+        agent_scope_frontier={
+            "action": "successor_replan_required",
+            "cleared_without_successor_handoff_gates": [{"todo_id": "todo_cleared1"}],
+            "deferred_resume_candidates": [{"todo_id": "todo_deferred1"}],
+        },
+        work_lane_contract=None,
+    )
+    assert cleared_hint is not None
+    assert cleared_hint["decision"] == "record_no_followup"
+    assert cleared_hint["target_todo_id"] == "todo_cleared1"
 
-        wait_hint = module._wait_frontier_hint(
-            {
-                "blocked_todo_wait_candidates": [{"todo_id": "todo_blocked1"}],
-                "other_agent_claimed_items": [{"todo_id": "todo_other1"}],
-            },
-            agent_id="peer-a",
-        )
-        assert wait_hint["decision"] == "quiet_noop_blocker"
-        assert wait_hint["reason_code"] == "current_agent_blocker"
-        assert wait_hint["target_todo_id"] == "todo_blocked1"
+    wait_hint = agent_scope._agent_lane_frontier_hint(
+        goal_id="g1",
+        agent_identity=identity,
+        agent_todo_summary={},
+        agent_lane_next_action=None,
+        agent_scope_frontier={
+            "action": "agent_scope_wait",
+            "blocked_todo_wait_candidates": [{"todo_id": "todo_blocked1"}],
+            "other_agent_claimed_items": [{"todo_id": "todo_other1"}],
+        },
+        work_lane_contract=None,
+    )
+    assert wait_hint is not None
+    assert wait_hint["decision"] == "quiet_noop_blocker"
+    assert wait_hint["reason_code"] == "current_agent_blocker"
+    assert wait_hint["target_todo_id"] == "todo_blocked1"
 
-        empty_wait_hint = module._wait_frontier_hint({}, agent_id="peer-a")
-        assert empty_wait_hint["decision"] == "add_next_advancement"
-        assert empty_wait_hint["reason_code"] == "no_current_agent_advancement_todo"
+    empty_wait_hint = agent_scope._agent_lane_frontier_hint(
+        goal_id="g1",
+        agent_identity=identity,
+        agent_todo_summary={},
+        agent_lane_next_action=None,
+        agent_scope_frontier={"action": "agent_scope_wait"},
+        work_lane_contract=None,
+    )
+    assert empty_wait_hint is not None
+    assert empty_wait_hint["decision"] == "add_next_advancement"
+    assert empty_wait_hint["reason_code"] == "no_current_agent_advancement_todo"
 
     assert agent_scope._agent_lane_frontier_hint(
         goal_id="g1",
@@ -477,19 +487,3 @@ def test_frontier_candidate_selectors_and_handoff_gates_parity():
         assert [item["todo_id"] for item in route_candidates] == ["todo_route_1"]
         assert route_candidates[0]["route_continuation_replan_required"] is True
         assert route_candidates[0]["route_id"] == "route-a"
-
-        ctx = module._AgentScopeNoCandidateContext(
-            agent_id="peer-a",
-            summary=summary,
-            current_agent_count=0,
-            unclaimed_count=0,
-            has_advancement_contract=True,
-        )
-        assert ctx.counts(blocking_handoff_gate_count=1) == {
-            "current_agent_claimed_advancement_count": 0,
-            "unclaimed_advancement_count": 0,
-            "blocking_handoff_gate_count": 1,
-        }
-        reason, action = module._blocking_handoff_copy("peer-a", "peer-b")
-        assert "peer-a" in reason and "peer-b" in reason
-        assert "peer-a" in action and "peer-b" in action

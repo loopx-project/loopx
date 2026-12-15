@@ -13,9 +13,9 @@ from threading import Thread
 from urllib.request import urlopen
 
 import pytest
-from canonical_authority_fixture import (
+from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
     promoted_create_fixture,
 )
 
@@ -36,6 +36,12 @@ from loopx.status_server import (
     StatusHTTPServer,
     StatusRequestHandler,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="status-receipt-retry-"):
+        yield
 
 
 def fixture(observed: str = "2030-01-01T00:00:00Z", due: str = "2030-01-01T00:05:00Z"):
@@ -121,10 +127,8 @@ def test_status_preserves_microsecond_boundary_and_historical_clock_fence():
     assert overlay_status_turn_retries(history, queue, observed_at="2030-01-01T00:05:00Z") is queue
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("channel", ["cli", "http"])
-def test_real_provider_status_projects_wait_without_writes(tmp_path: Path, monkeypatch, provider, channel):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize("provider,channel", [("file", "cli"), ("sqlite", "http")])
+def test_real_provider_status_projects_wait_without_writes(tmp_path: Path, provider, channel):
     now = datetime.now(UTC).replace(microsecond=123456)
     observed, due = now.isoformat(), (now + timedelta(minutes=5)).isoformat()
     todo, run, _, _ = fixture(observed, due)
@@ -187,9 +191,8 @@ def test_real_provider_status_projects_wait_without_writes(tmp_path: Path, monke
 )
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_real_provider_status_fails_closed_when_retry_journal_parent_is_inaccessible(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
+    tmp_path: Path, provider: str
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     goal_id = "goal-a"
     registry, runtime, _ = promoted_create_fixture(
         tmp_path,

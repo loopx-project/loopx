@@ -4,23 +4,44 @@
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from examples.legacy_dashboard_paths import legacy_dashboard_dir  # noqa: E402
+
+
+def legacy_dashboard_scan_targets(
+    repo_root: Path = REPO_ROOT,
+) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Return legacy dashboard scan roots and files while the retired tree exists."""
+    dashboard_dir = legacy_dashboard_dir(repo_root)
+    if not dashboard_dir.is_dir():
+        return (), ()
+    return (
+        (dashboard_dir / "src", dashboard_dir / "smoke"),
+        (dashboard_dir / "README.md",),
+    )
+
+
+_LEGACY_DASHBOARD_SCAN_ROOTS, _LEGACY_DASHBOARD_SCAN_FILES = legacy_dashboard_scan_targets(
+    REPO_ROOT
+)
 SCAN_ROOTS = (
     REPO_ROOT / "loopx",
     REPO_ROOT / "docs",
     REPO_ROOT / "skills",
-    REPO_ROOT / "apps" / "presentation" / "dashboard" / "src",
-    REPO_ROOT / "apps" / "presentation" / "dashboard" / "smoke",
+    *_LEGACY_DASHBOARD_SCAN_ROOTS,
     REPO_ROOT / "examples" / "fixtures",
 )
 SCAN_FILES = (
     REPO_ROOT / "README.md",
     REPO_ROOT / "README.zh-CN.md",
     REPO_ROOT / "docs/development/contributor-tasks.md",
-    REPO_ROOT / "apps" / "presentation" / "dashboard" / "README.md",
+    *_LEGACY_DASHBOARD_SCAN_FILES,
     REPO_ROOT / "examples" / "status.example.json",
     REPO_ROOT / "examples" / "registry.example.json",
     REPO_ROOT / "examples" / "peer-agent-task-orchestration.registry.example.json",

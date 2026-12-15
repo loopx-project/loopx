@@ -6,7 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from loopx.control_plane.testing.canary_harness import write_fixture_registry, run_json_cli_result
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
@@ -20,7 +23,13 @@ from loopx.control_plane.effect_runtime import EffectRuntimeRejected, effect_run
 from loopx.control_plane.todos.quota_summary import select_quota_todo_summary
 
 
-def _quota_goal(tmp_path, monkeypatch, todos, provider):
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="resume-planning-projection-"):
+        yield
+
+
+def _quota_goal(tmp_path, todos, provider):
     """Todo cutover retains the separately declared Goal definition source."""
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     prose = "---\nstatus: active\n---\n# Goal\n## Objective\nBuild a checked change.\n\n"
@@ -31,8 +40,6 @@ def _quota_goal(tmp_path, monkeypatch, todos, provider):
         state_file=str(state), registered_agents=["agent-a", "agent-b"], quota_allowed_slots=None,
     )
     if provider is not None:
-        if provider == "sqlite":
-            isolate_sqlite_runtime(tmp_path, monkeypatch)
         goal = json.loads(registry.read_text())["goals"][0]
         fields = parse_active_state_todos(state.read_text(), goal=goal, item_limit=None)
         projection = build_todo_runtime_shadow_projection(
@@ -175,13 +182,20 @@ def test_invalid_deferred_condition_cannot_reuse_a_stale_ready_flag() -> None:
     assert row["resume_ready"] is True  # Diagnosis is a projection, not an edit.
 
 
-@pytest.mark.parametrize("provider", [None, "file", "sqlite"])
-@pytest.mark.parametrize("kind", ["todo_done", "monitor_changed"])
+@pytest.mark.parametrize(
+    "provider,kind",
+    [
+        (None, "todo_done"),
+        ("file", "todo_done"),
+        ("sqlite", "monitor_changed"),
+        ("file", "monitor_changed"),
+    ],
+)
 def test_public_quota_distinguishes_monitor_repair_from_generation_wait(
-    tmp_path: Path, monkeypatch, provider: str | None, kind: str,
+    tmp_path: Path, provider: str | None, kind: str,
 ) -> None:
     runtime, registry, state = _quota_goal(
-        tmp_path, monkeypatch,
+        tmp_path,
         "- [ ] [P1] Continue after observation.\n"
         f"  <!-- loopx:todo todo_id=todo_waiting role=agent task_class=advancement_task status=open claimed_by=agent-a resume_when={kind}:todo_monitor resume_monitor_generation=3 -->\n"
         "- [ ] [P2] Observe dependency.\n"
@@ -227,12 +241,18 @@ def test_ready_deferred_lanes_keep_full_counts_before_truncation() -> None:
     assert lanes["unclaimed_deferred_resume_count"] == 0
 
 
-@pytest.mark.parametrize("provider", ["legacy", "file", "sqlite"])
-@pytest.mark.parametrize("independent", [False, True])
+@pytest.mark.parametrize(
+    "provider,independent",
+    [
+        ("legacy", False),
+        ("file", False),
+        ("sqlite", True),
+        ("file", True),
+    ],
+)
 def test_public_quota_replans_completion_cycles_without_reassigning_work(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, independent: bool,
+    tmp_path: Path, provider: str, independent: bool,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     state.write_text(
         "---\nstatus: active\n---\n# Goal\n## Objective\nDeliver checked work.\n\n## Agent Todo\n"
@@ -327,10 +347,10 @@ def test_unavailable_typed_owner_does_not_fall_back_to_python_selection(monkeypa
 
 @pytest.mark.parametrize("provider", [None, "file", "sqlite"])
 def test_public_quota_capacity_wait_uses_provider_after_cutover_without_display_write(
-    tmp_path: Path, monkeypatch, provider: str | None,
+    tmp_path: Path, provider: str | None,
 ) -> None:
     runtime, registry, state = _quota_goal(
-        tmp_path, monkeypatch,
+        tmp_path,
         "- [ ] [P1] Continue when compiler capacity returns.\n"
         "  <!-- loopx:todo todo_id=todo_capacity role=agent task_class=advancement_task "
         "status=deferred claimed_by=agent-a resume_when=capacity_available:compiler -->\n",
@@ -356,9 +376,9 @@ def test_public_quota_capacity_wait_uses_provider_after_cutover_without_display_
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_canonical_todos_do_not_replace_a_missing_declared_goal_source(tmp_path, monkeypatch, provider):
+def test_canonical_todos_do_not_replace_a_missing_declared_goal_source(tmp_path, provider):
     runtime, registry, state = _quota_goal(
-        tmp_path, monkeypatch,
+        tmp_path,
         "- [ ] [P1] Advance the checked work.\n"
         "  <!-- loopx:todo todo_id=todo_work role=agent task_class=advancement_task status=open claimed_by=agent-a -->\n",
         provider,

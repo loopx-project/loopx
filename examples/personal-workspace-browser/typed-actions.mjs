@@ -930,7 +930,7 @@ export const typedActionsScenario = {
       await unclaimedOwner.getByText("未分配", {exact: true}).waitFor();
       await page.getByRole("button", {name: /关闭详情/}).click();
       if ((await page.locator(".personal-channel-title").innerText()).includes("Current Todo")) throw new Error("Header repeated the task already shown in the workspace");
-      const progressColumn = page.locator(".personal-object-list", { hasText: "待执行 / 进行中" });
+      const progressColumn = page.locator(".personal-object-list", { hasText: /待执行 \/ 进行中|未完成任务/ });
       if ((await progressColumn.locator(".personal-task-card").count()) !== 5) throw new Error("Id-less long Todo was duplicated across compact and full projections");
       await progressColumn.getByText("Full queue follow-up", { exact: true }).waitFor();
       await progressColumn.getByText("Deferred queue task", { exact: true }).waitFor();
@@ -1022,14 +1022,14 @@ export const typedActionsScenario = {
       if (multiAgentHeader.includes("codex-older-lane")) {
         throw new Error(`Multi-Agent Goal header still implies arbitrary single-lane ownership: ${multiAgentHeader}`);
       }
-      if ((await page.locator(".personal-object-list", { hasText: "待执行 / 进行中" }).locator(".personal-task-card").count()) !== 2) {
+      if ((await page.locator(".personal-object-list", { hasText: /待执行 \/ 进行中|未完成任务/ }).locator(".personal-task-card").count()) !== 2) {
         throw new Error("All-Agent default did not preserve both projected work lanes");
       }
       const laneFilter = page.getByRole("combobox", { name: "按工作 Agent 筛选" });
       if (await laneFilter.inputValue() !== "all") throw new Error("Multi-Agent Tasks view did not default to all work lanes");
       await page.screenshot({ path: resolve(outputDir, "multi-agent-task-lanes.png"), fullPage: false, animations: "disabled" });
       await laneFilter.selectOption("codex-latest-lane");
-      const filteredText = await page.locator(".personal-object-list", { hasText: "待执行 / 进行中" }).innerText();
+      const filteredText = await page.locator(".personal-object-list", { hasText: /待执行 \/ 进行中|未完成任务/ }).innerText();
       if (!filteredText.includes("Latest lane work") || filteredText.includes("Older lane work")) {
         throw new Error(`Work-Agent filter did not consistently filter task cards: ${filteredText}`);
       }
@@ -1878,7 +1878,7 @@ export const typedActionsScenario = {
       await page.getByRole("button", { name: "概览", exact: true }).click();
       await page.getByRole("button", { name: "Goal 信息", exact: true }).click();
       await page.getByRole("button", { name: /^(Tasks|任务)$/ }).click();
-      const taskCards = page.locator(".personal-object-list", { hasText: "进行中" }).locator(".personal-task-card");
+      const taskCards = page.locator(".personal-object-list", { hasText: /进行中|未完成任务/ }).locator(".personal-task-card");
       const taskRow = taskCards.first().locator(":scope > button");
       await taskRow.click();
       const taskInspector = page.getByRole("dialog", { name: "Todo 详情" });

@@ -54,6 +54,10 @@ const PROGRESS_DELIVERY_OUTCOMES = new Set<DeliveryOutcome>([
   "primary_goal_outcome",
 ]);
 
+export function isProgressDeliveryOutcome(value: unknown): boolean {
+  return typeof value === "string" && PROGRESS_DELIVERY_OUTCOMES.has(value as DeliveryOutcome);
+}
+
 function jsonObject(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -72,7 +76,7 @@ export function isTurnScopedSettlementOutcome(
   expectedSettlementBindingId: string | null,
 ): boolean {
   const normalizedOutcome = String(deliveryOutcome ?? "").trim() as DeliveryOutcome;
-  if (PROGRESS_DELIVERY_OUTCOMES.has(normalizedOutcome)) return true;
+  if (isProgressDeliveryOutcome(normalizedOutcome)) return true;
   if (
     normalizedOutcome !== "outcome_gap" ||
     expectedSettlementBindingId === null

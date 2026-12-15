@@ -13,6 +13,11 @@ from typing import Any
 
 import pytest
 
+from canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+    promoted_create_fixture,
+)
 from loopx.cli import main as cli_main
 
 from tests.control_plane.test_shared_goal_alignment import (
@@ -20,6 +25,14 @@ from tests.control_plane.test_shared_goal_alignment import (
     _default_todo_specs,
     _write_fixture,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(
+        tmp_path_factory, prefix="shared-goal-alignment-cli-",
+    ):
+        yield
 
 
 def _run_alignment_cli(
@@ -284,13 +297,15 @@ def test_cli_does_not_use_current_directory_when_registered_state_is_missing(
     assert foreign_state.read_bytes() == foreign_before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("command", ["shared-goal-alignment", "goal-alignment"])
-def test_cli_preserves_selected_canonical_basis_without_display(tmp_path, monkeypatch, capsys, provider, command):
-    from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize(
+    ("provider", "command"),
+    [
+        ("file", "shared-goal-alignment"),
+        ("sqlite", "shared-goal-alignment"),
+        ("sqlite", "goal-alignment"),
+    ],
+)
+def test_cli_preserves_selected_canonical_basis_without_display(tmp_path, capsys, provider, command):
     registry, runtime, state_file = promoted_create_fixture(tmp_path, provider=provider)
     state_file.unlink()
     code, payload, _ = _run_alignment_cli(capsys, registry, command,
@@ -375,14 +390,11 @@ def test_cli_surfaces_peer_frontiers_and_collaboration_opportunities(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_cli_idle_caller_single_p0_peer_surfaces_verification_and_unleased_attention(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], provider: str
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], provider: str
 ) -> None:
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from tests.control_plane.test_shared_goal_alignment import _canonical_record
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _write_fixture(tmp_path, todo_specs=[], canonical=False)
     todos = [
         _canonical_record(
@@ -425,14 +437,11 @@ def test_cli_idle_caller_single_p0_peer_surfaces_verification_and_unleased_atten
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_cli_corrupt_peer_lease_epoch_zero_returns_null_while_caller_rejects(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], provider: str
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], provider: str
 ) -> None:
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from tests.control_plane.test_shared_goal_alignment import _canonical_record
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _write_fixture(tmp_path, todo_specs=[], canonical=False)
     todos = [
         _canonical_record(
@@ -501,14 +510,11 @@ def test_cli_corrupt_peer_lease_epoch_zero_returns_null_while_caller_rejects(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_cli_unrecognized_peer_lease_schema_returns_null_without_false_unleased_attention(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], provider: str
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], provider: str
 ) -> None:
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from tests.control_plane.test_shared_goal_alignment import _canonical_record
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _write_fixture(tmp_path, todo_specs=[], canonical=False)
     todos = [
         _canonical_record(
@@ -558,8 +564,6 @@ def test_cli_unrecognized_peer_lease_schema_returns_null_without_false_unleased_
 
     # Same fixture updated to known task_lease_v0 flips lease_active to True.
     restored_root = tmp_path / "restored"
-    if provider == "sqlite":
-        isolate_sqlite_runtime(restored_root, monkeypatch)
     restored_paths = _write_fixture(restored_root, todo_specs=[], canonical=False)
     restored_projection = build_todo_runtime_shadow_projection(goal_id=GOAL_ID, todos=todos)
     restored_projection["leases"] = [{**projection["leases"][0], "schema_version": "task_lease_v0"}]

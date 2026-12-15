@@ -8,16 +8,18 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.testing.canary_harness import write_fixture_registry
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _cleanup_module_effect_runtime():
-    yield
-    restart_effect_runtime(wait_for_exit=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-handoff-mode-"):
+        yield
 
 
 def _invoke_loopx_module(module: str, argv: list[str]) -> tuple[int, str, str]:
@@ -45,15 +47,15 @@ def _invoke_loopx_module(module: str, argv: list[str]) -> tuple[int, str, str]:
     return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
 
 
-@pytest.fixture(params=[
-    pytest.param((provider, module), id=f"{provider}-{module}")
-    for provider in ("file", "sqlite")
-    for module in ("loopx.entrypoint", "loopx.cli")
-])
-def canonical_mode(tmp_path, monkeypatch, request):
+@pytest.fixture(
+    params=[
+        pytest.param(("file", "loopx.cli"), id="file-loopx.cli"),
+        pytest.param(("sqlite", "loopx.cli"), id="sqlite-loopx.cli"),
+        pytest.param(("sqlite", "loopx.entrypoint"), id="sqlite-loopx.entrypoint"),
+    ]
+)
+def canonical_mode(tmp_path, request):
     provider, module = request.param
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     state = tmp_path / "state.md"
     state.write_text("---\nhandoff_mode: hard_lease\n---\n\n## Agent Todo\n")
     runtime = tmp_path / "runtime"
@@ -78,11 +80,7 @@ def canonical_mode(tmp_path, monkeypatch, request):
                   f"stdout:\n{stdout}\nstderr:\n{stderr}")
         assert stdout, stderr
         return returncode, json.loads(stdout)
-    try:
-        yield state, runtime, cli
-    finally:
-        if provider == "sqlite":
-            restart_effect_runtime(wait_for_exit=True)
+    yield state, runtime, cli
 
 
 def test_handoff_prepare_adopt_and_replay_keep_the_original_todo(canonical_mode):

@@ -13,8 +13,10 @@ Use the activation packet for the already registered Goal/Agent. Bind its native
 conversation id from the current host's `ANTIGRAVITY_CONVERSATION_ID` (or the
 `<user_information>` `Conversation ID`), never another chat's title or the only
 registered lane: run `bind-agent-thread --goal-id <goal-id> --thread-id <conversation-id>
---host-surface agy --agent-id <agent-id> --with-agy-hooks --execute` and `sync-global`
-so `~/.gemini/config/hooks.json` points to the active `loopx` CLI and `--conversation-id`.
+--host-surface agy --agent-id <agent-id> --with-agy-hooks --with-agy-watchdog --execute`
+on macOS (omit `--with-agy-watchdog` on non-macOS) and `sync-global` so
+`~/.gemini/config/hooks.json` and `~/Library/LaunchAgents/com.loopx.agy-watchdog.<digest>.plist`
+point to the active `loopx` CLI and `--conversation-id`.
 
 For a fixed resident in-session patrol (default when bound in an active
 Antigravity App conversation), do not create a `sidecar.json` (`agentapi new-conversation`).
@@ -174,7 +176,9 @@ scheduler ACK. Otherwise use `automation_update` only when
 RRULE update, run `loopx` with
 `scheduler_hint.app_automation.ack_hint.cli_args` (normally `quota scheduler-ack-current`,
 which re-reads the latest scheduler hint instead of hand-copying short-lived
-reset tokens). Attempt the host update at most once per hint and turn. If it
+reset tokens). Pass `cli_args` as an argument array; a host that only accepts a
+command string must shell-quote every element, because the RRULE contains `;`.
+Attempt the host update at most once per hint and turn. If it
 fails or times out, do not retry or ACK; run
 `scheduler_hint.app_automation.failure_hint.cli_args` once. That no-spend writeback
 records the failed target/observed-host pair so later heartbeats suppress the

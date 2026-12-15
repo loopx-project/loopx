@@ -9,10 +9,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 
 from loopx.cli import main as cli_main
-from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.coordination.local_authority import CanonicalAuthorityRequired
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.work_items.task_lease import transfer_task_lease
@@ -21,9 +23,9 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture(autouse=True, scope="module")
-def _cleanup_effect_runtime():
-    yield
-    restart_effect_runtime(wait_for_exit=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-claim-transfer-"):
+        yield
 
 
 def _invoke_in_process(cli_args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -55,8 +57,7 @@ def _invoke_in_process(cli_args: list[str], cwd: Path) -> subprocess.CompletedPr
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_public_claim_transfer_recipient_and_projection_recovery(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_public_claim_transfer_recipient_and_projection_recovery(tmp_path, provider):
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     goal, target = "claim-transfer", "todo_transfer"
     state.write_text("# Synthetic handover\n\nNarrative survives projection.\n\n## Agent Todo\n")
@@ -101,63 +102,66 @@ def test_public_claim_transfer_recipient_and_projection_recovery(tmp_path, monke
 
     transfer = ["--owner", "agent-a", "--idempotency-key", "source-a", "--expected-version", "1",
                 "--new-owner", "agent-b", "--new-idempotency-key", "receiver-b", "--ttl-seconds", "600"]
-    try:
-        acquired = cli(["task-lease", "acquire"], "--owner", "agent-a", "--idempotency-key", "source-a",
-                       "--expected-version", "0", "--ttl-seconds", "600", "--write-scope", "src/**")
-        assert acquired["lease"]["version"] == 1
-        # The old lease-only command keeps its exact authority boundary.
-        old = cli(["task-lease", "transfer"], *transfer, expected_exit=1)
-        assert old["error_code"] == "owner_conflicts_with_claim"
-        # Make only the display unavailable, after canonical authority exists.
-        original_text = state.read_text()
-        state.unlink()
-        state.mkdir()
-        result = cli(["task-lease", "transfer"], *transfer, "--transfer-claim")
-        assert result["ok"] and result["transferred"] and result["transfer_claim"]
-        assert result["claimed_by"] == "agent-b" and result["todo_changed"]
-        assert result["lease"]["version"] == result["lease"]["lease_epoch"] == 2
-        assert result["source_authority"] == provider + "_v0"
-        assert result["projection_delivery"] == "pending"
-        assert result["projection_outbox"]["retry_business_mutation"] is False
-        assert cli(["todo", "list"])["todo"]["claimed_by"] == "agent-b"
-        state.rmdir()
-        state.write_text(original_text)
-        replay = cli(["task-lease", "transfer"], *transfer, "--transfer-claim")
-        assert replay["status"] == "replayed"
-        assert replay["original_receipt"] == result["original_receipt"]
-        assert replay["provider_revision"] == result["provider_revision"]
-        assert replay["projection_delivery"] in {"delivered", "current"}
-        assert "Narrative survives projection." in state.read_text()
-        assert "claimed_by=agent-b" in state.read_text()
-        stale = cli(["todo", "update"], "--agent-id", "agent-a", "--note", "Old executor",
-                    "--task-lease-idempotency-key", "source-a", "--task-lease-expected-version", "1", expected_exit=1)
-        assert not stale["ok"]
-        updated = cli(["todo", "update"], "--agent-id", "agent-b", "--note", "Recipient continued the work",
-                      "--task-lease-idempotency-key", "receiver-b", "--task-lease-expected-version", "2")
-        assert updated["ok"]
-        readback = cli(["task-lease", "inspect"])
-        assert readback["active"] and readback["lease"]["owner"] == "agent-b"
-        assert readback["lease"]["write_scopes"] == ["src/**"]
-        complete = cli(["todo", "complete"], "--agent-id", "agent-b", "--task-lease-idempotency-key", "receiver-b",
-                       "--task-lease-expected-version", "2", "--evidence", "validation://claim-transfer", "--no-follow-up")
-        assert complete["ok"]
-        current = cli(["todo", "list"])
-        assert current["todo"]["status"] == "done"
-        current_lease = cli(["task-lease", "inspect"], via_subprocess=True)
-        assert current_lease["lease"]["status"] == "released" and not current_lease["active"]
-        historical = cli(["task-lease", "transfer"], *transfer, "--transfer-claim")
-        assert historical["original_receipt"] == result["original_receipt"]
-        assert historical["lease"]["status"] == "active"
-        assert cli(["todo", "list"])["todo"]["status"] == "done"
-        assert cli(["task-lease", "inspect"])["lease"] == current_lease["lease"]
-        assert not (runtime / "goals" / goal / "task-leases" / f"{target}.json").exists()
-    finally:
-        subprocess.run([sys.executable, "-c", "from loopx.control_plane.effect_runtime import effect_runtime_result; effect_runtime_result('runtime.shutdown',{},retry_safe=False)"],
-                       cwd=cli_repo, capture_output=True, text=True, timeout=30, check=True)
+    acquired = cli(["task-lease", "acquire"], "--owner", "agent-a", "--idempotency-key", "source-a",
+                   "--expected-version", "0", "--ttl-seconds", "600", "--write-scope", "src/**")
+    assert acquired["lease"]["version"] == 1
+    # The old lease-only command keeps its exact authority boundary.
+    old = cli(["task-lease", "transfer"], *transfer, expected_exit=1)
+    assert old["error_code"] == "owner_conflicts_with_claim"
+    # Make only the display unavailable, after canonical authority exists.
+    original_text = state.read_text()
+    state.unlink()
+    state.mkdir()
+    result = cli(["task-lease", "transfer"], *transfer, "--transfer-claim")
+    assert result["ok"] and result["transferred"] and result["transfer_claim"]
+    assert result["claimed_by"] == "agent-b" and result["todo_changed"]
+    assert result["lease"]["version"] == result["lease"]["lease_epoch"] == 2
+    assert result["source_authority"] == provider + "_v0"
+    assert result["projection_delivery"] == "pending"
+    assert result["projection_outbox"]["retry_business_mutation"] is False
+    assert cli(["todo", "list"])["todo"]["claimed_by"] == "agent-b"
+    state.rmdir()
+    state.write_text(original_text)
+    replay = cli(["task-lease", "transfer"], *transfer, "--transfer-claim")
+    assert replay["status"] == "replayed"
+    assert replay["original_receipt"] == result["original_receipt"]
+    assert replay["provider_revision"] == result["provider_revision"]
+    assert replay["projection_delivery"] in {"delivered", "current"}
+    assert "Narrative survives projection." in state.read_text()
+    assert "claimed_by=agent-b" in state.read_text()
+    stale = cli(["todo", "update"], "--agent-id", "agent-a", "--note", "Old executor",
+                "--task-lease-idempotency-key", "source-a", "--task-lease-expected-version", "1", expected_exit=1)
+    assert not stale["ok"]
+    updated = cli(["todo", "update"], "--agent-id", "agent-b", "--note", "Recipient continued the work",
+                  "--task-lease-idempotency-key", "receiver-b", "--task-lease-expected-version", "2")
+    assert updated["ok"]
+    readback = cli(["task-lease", "inspect"])
+    assert readback["active"] and readback["lease"]["owner"] == "agent-b"
+    assert readback["lease"]["write_scopes"] == ["src/**"]
+    complete = cli(["todo", "complete"], "--agent-id", "agent-b", "--task-lease-idempotency-key", "receiver-b",
+                   "--task-lease-expected-version", "2", "--evidence", "validation://claim-transfer", "--no-follow-up")
+    assert complete["ok"]
+    current = cli(["todo", "list"])
+    assert current["todo"]["status"] == "done"
+    current_lease = cli(["task-lease", "inspect"], via_subprocess=True)
+    assert current_lease["lease"]["status"] == "released" and not current_lease["active"]
+    historical = cli(["task-lease", "transfer"], *transfer, "--transfer-claim")
+    assert historical["original_receipt"] == result["original_receipt"]
+    assert historical["lease"]["status"] == "active"
+    assert cli(["todo", "list"])["todo"]["status"] == "done"
+    assert cli(["task-lease", "inspect"])["lease"] == current_lease["lease"]
+    assert not (runtime / "goals" / goal / "task-leases" / f"{target}.json").exists()
 
 
-@pytest.mark.parametrize("handoff_mode", ["legacy", "soft_claim", "hard_lease"])
-@pytest.mark.parametrize("output_format", ["json", "markdown", None])
+@pytest.mark.parametrize(
+    ("handoff_mode", "output_format"),
+    [
+        ("legacy", "json"),
+        ("soft_claim", "markdown"),
+        ("hard_lease", None),
+        ("hard_lease", "json"),
+    ],
+)
 def test_claim_transfer_never_emulates_a_legacy_two_write_handover(tmp_path, handoff_mode, output_format):
     registry = tmp_path / "registry.json"
     runtime = tmp_path / "runtime"

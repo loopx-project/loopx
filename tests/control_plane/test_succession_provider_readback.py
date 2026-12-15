@@ -8,7 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from loopx.chat.manager_details import read_manager_goal_details
 from loopx.control_plane.coordination.local_authority import (
     canonical_todo_summary_fields, read_canonical_todos_if_promoted,
@@ -19,6 +22,12 @@ from loopx.control_plane.todos.goal_todo_projection import (
 from loopx.control_plane.todos.machine_section_projection import render_canonical_todo_sections
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.todos import list_goal_todos
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="succession-provider-readback-"):
+        yield
 
 
 def fixture_projection():
@@ -57,8 +66,7 @@ def selected_summary(registry: Path, runtime: Path, state: Path, todo_id: str, *
 
 
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])
-def test_real_cli_historical_route_advisory_preserves_old_source_and_provider(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_real_cli_historical_route_advisory_preserves_old_source_and_provider(tmp_path, provider):
     runtime, state, registry = tmp_path / 'runtime', tmp_path / 'state.md', tmp_path / 'registry.json'
     gate = {'schema_version': 'todo_item_v0', 'archive_state': 'active', 'source_section': 'Agent Todo',
             'role': 'agent', 'text': 'stale handoff closeout', 'status': 'open', 'done': False,
@@ -93,8 +101,7 @@ def test_real_cli_historical_route_advisory_preserves_old_source_and_provider(tm
 
 
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])
-def test_real_cli_graph_selection_history_and_read_only_manager(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_real_cli_graph_selection_history_and_read_only_manager(tmp_path, provider):
     fixture = fixture_projection()
     projection, cases = fixture['projection'], fixture['cases']
     runtime = tmp_path / 'runtime'
@@ -135,8 +142,7 @@ def test_real_cli_graph_selection_history_and_read_only_manager(tmp_path, monkey
 
 
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])
-def test_large_goal_reuses_complete_succession_without_exceeding_rpc_budget(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_large_goal_reuses_complete_succession_without_exceeding_rpc_budget(tmp_path, provider):
     runtime, state, registry = tmp_path / 'runtime', tmp_path / 'state.md', tmp_path / 'registry.json'
     state.write_text('# Goal\n\n## Agent Todo\n')
     records = [{

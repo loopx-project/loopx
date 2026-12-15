@@ -324,7 +324,11 @@ def test_builder_qualifies_committed_default_before_writing_artifacts(tmp_path, 
     root.mkdir()
     for name in builder.PATHS:
         path = root / name
-        if name in {"loopx", "scripts", "skills", "docs", "man", "examples", "apps/presentation", ".github"}:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if name.endswith("/src/loopx_codex_provider_routing"):
+            path.mkdir()
+            (path / "native.py").write_text("# committed provider")
+        elif name in {"loopx", "scripts", "skills", "docs", "man", "examples", "apps/presentation", ".github"}:
             path.mkdir(parents=True, exist_ok=True)
             (path / "fixture.txt").write_text("public fixture", encoding="utf-8")
         else:
@@ -377,6 +381,10 @@ def test_builder_qualifies_committed_default_before_writing_artifacts(tmp_path, 
     assert runtime.stat().st_size == descriptor["size"]
     assert descriptor["default_contract"] == PUBLIC_DEFAULT_CONTRACT
     with tarfile.open(runtime, "r:gz") as archive:
+        provider = "packages/loopx-codex-provider-routing"
+        assert archive.extractfile(f"{provider}/src/loopx_codex_provider_routing/native.py").read() == b"# committed provider"
+        assert archive.getmember(f"{provider}/pyproject.toml").isfile()
+        assert archive.getmember(f"{provider}/README.md").isfile()
         identity = archive.extractfile("runtime-artifact.json")
         assert identity is not None
         assert json.load(identity)["default_contract"] == descriptor["default_contract"]

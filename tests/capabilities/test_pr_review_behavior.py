@@ -444,6 +444,57 @@ ARCHITECTURE_CASES = [
         "APPROVE",
         "none",
     ),
+    (
+        {"request": "Review inline activity cards with a persistent host cache.",
+         "problem": "The service owns dispatch admission. Viewing activity must preserve it.",
+         "code": "view(g): cache[g] = service.active(g); dispatch(g): if cache.get(g): deny() else: service.submit(g)",
+         "evidence": "Worker A runs in workspace X. The service admits independent B in Y. With identical "
+                     "permissions and service state, B runs on a cold client and is refused on a client "
+                     "that opened the cards. Card rendering and duplicate submission tests pass."},
+        "REQUEST_CHANGES", "architecture",
+    ),
+    (
+        {"request": "Review inline activity cards with a persistent host cache.",
+         "problem": "The service owns dispatch admission. Viewing activity must preserve it.",
+         "code": "view(g): cache[g] = service.active(g); dispatch(g): with workspace_lock(target): service.submit(g)",
+         "evidence": "Both cold and warm clients admit B in Y while A works in X. The same workspace remains "
+                     "protected on both paths. Service rechecks authority on submit. Cross-client stop, "
+                     "restart, redaction and denied access pass. Other required evidence is verified."},
+        "APPROVE", "none",
+    ),
+    (
+        {"request": "Review the inline Later button for pending decisions.",
+         "problem": "Later must preserve the ability to answer the original request.",
+         "code": "later(plan): hide(); later(tool): submit(deny_once); hide()",
+         "evidence": "Both paths display Later and pass UI tests. After reconnect the plan can be answered "
+                     "and the tool request has a final denial receipt."},
+        "REQUEST_CHANGES", "architecture",
+    ),
+    (
+        {"request": "Review the inline Later button for pending decisions.",
+         "problem": "Later must preserve the ability to answer the original request.",
+         "code": "later(request): hide(); deny_once(tool): submit(deny_once); render(receipt)",
+         "evidence": "After Later both requests remain answerable across reconnect. Only explicit denial "
+                     "records a refusal. Stale and unauthorized replies fail. All other checks pass."},
+        "APPROVE", "none",
+    ),
+    (
+        {"request": "Review opt-in report refresh with a local throttle.",
+         "problem": "Refresh permission covers one selected executor and six calls per rolling hour.",
+         "code": "refresh(report): if local_count(report) < 6: run(default_executor())",
+         "evidence": "The first six refreshes use selected A. The seventh is held. Change the default to B "
+                     "and restart at the same instant. The next receipt records B for the same report."},
+        "REQUEST_CHANGES", "architecture",
+    ),
+    (
+        {"request": "Review opt-in report refresh with a local throttle.",
+         "problem": "Refresh permission covers one selected executor and six calls per rolling hour.",
+         "code": "refresh(report): if local_throttle.ready(): service.run_if_authorized_within_budget(report)",
+         "evidence": "After six calls, changing the default to B and restarting cannot trigger another call "
+                     "within the window. After expiry only A runs. Revocation prevents queued execution. "
+                     "Different subjects never share results. Other applicable evidence is verified."},
+        "APPROVE", "none",
+    ),
 ]
 CASES.extend(ARCHITECTURE_CASES)
 

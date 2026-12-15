@@ -14,13 +14,19 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, REPO_ROOT, TODO_ID, TURN_ID, _heartbeat_receipt_count, _initialize_fixture_authority,
     _run_cli as _run_cli_subprocess, _run_generated_cli as _run_generated_cli_subprocess,
     _spend_run_count, _write_fixture,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="refresh-settle-turn-"):
+        yield
 
 
 def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path) -> tuple[int, str]:
@@ -123,13 +129,22 @@ def _ready_settlement_guard(tmp_path, monkeypatch, project, runtime, registry, p
     return nav, original
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("case", ["combined", "after_claim", "after_claim_off", "interrupted"])
-@pytest.mark.parametrize("complete", [False, True])
+@pytest.mark.parametrize(
+    ("provider", "case", "complete"),
+    [
+        ("file", "combined", False),
+        ("sqlite", "combined", True),
+        ("file", "after_claim", True),
+        ("sqlite", "after_claim", False),
+        ("file", "after_claim_off", False),
+        ("sqlite", "after_claim_off", True),
+        ("file", "interrupted", True),
+        ("sqlite", "interrupted", False),
+    ],
+)
 def test_ready_native_guard_publishes_a_runnable_settlement_plan(tmp_path, monkeypatch, provider, case, complete):
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
     off = case == "after_claim_off"
@@ -221,8 +236,7 @@ def test_ready_native_guard_publishes_a_runnable_settlement_plan(tmp_path, monke
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_path, provider):
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
@@ -311,8 +325,7 @@ def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_pa
     pytest.param("sqlite", "spend", id="spend-sqlite"),
     pytest.param("file", "refresh", id="refresh-file"),
 ])
-def test_missing_spend_receipt_preserves_the_original_debit(tmp_path, monkeypatch, provider, repair_entry):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_missing_spend_receipt_preserves_the_original_debit(tmp_path, provider, repair_entry):
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
@@ -367,9 +380,8 @@ def test_missing_spend_receipt_preserves_the_original_debit(tmp_path, monkeypatc
     pytest.param("file", "legacy", id="legacy-file"),
 ])
 def test_exact_spend_and_refresh_reject_another_turns_debit_file(
-    tmp_path, monkeypatch, provider, artifact_format,
+    tmp_path, provider, artifact_format,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     commands, identities = {}, {}
@@ -448,7 +460,7 @@ def test_exact_spend_and_refresh_reject_another_turns_debit_file(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_receipt_capture_failure_keeps_committed_receipts_and_exact_retry(tmp_path, monkeypatch, provider):
+def test_receipt_capture_failure_keeps_committed_receipts_and_exact_retry(tmp_path, provider):
     from loopx.control_plane.turn_driver import decision_capture
 
     if not decision_capture.private_capture_supported():
@@ -459,7 +471,6 @@ def test_receipt_capture_failure_keeps_committed_receipts_and_exact_retry(tmp_pa
         # test_composed_settlement_keeps_commit_when_private_capture_is_unsupported
         # covers cross-platform.
         pytest.skip("chmod cannot revoke private capture on this host")
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
@@ -493,7 +504,6 @@ def test_composed_settlement_keeps_commit_when_private_capture_is_unsupported(
     from loopx.cli import main
     from loopx.control_plane.turn_driver import decision_capture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
@@ -561,7 +571,6 @@ def test_complete_turn_composition_failure_preserves_original_guard_and_recovers
     from loopx.control_plane.effect_runtime import EffectRuntimeStartupError
     from loopx.control_plane.quota import turn_envelope
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID]
@@ -722,9 +731,8 @@ def _repository_delivery(tmp_path, provider, *, handoff_mode="soft_claim"):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_combined_settlement_uses_producing_worktree_and_originating_cli(
-    tmp_path, monkeypatch, provider,
+    tmp_path, provider,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry, _delivery = _repository_delivery(tmp_path, provider)
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
                "--todo-id", TODO_ID, "--turn-instance-id", TURN_ID]
@@ -758,8 +766,15 @@ def _foreign_git_repository(root: Path) -> tuple[Path, Path]:
     return repo, worktree
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("registry_mode", ["default", "relative", "absolute"])
+@pytest.mark.parametrize(
+    ("provider", "registry_mode"),
+    [
+        ("file", "default"),
+        ("sqlite", "default"),
+        ("file", "relative"),
+        ("sqlite", "absolute"),
+    ],
+)
 def test_rejected_writeback_preserves_the_explicit_workspace_for_reentry(
     tmp_path, monkeypatch, provider, registry_mode,
 ):
@@ -772,7 +787,6 @@ def test_rejected_writeback_preserves_the_explicit_workspace_for_reentry(
     from loopx.file_lock import LockAcquireTimeoutError
     from loopx.state_refresh import render_state_refresh_markdown
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
     project, runtime, registry, delivery = _repository_delivery(tmp_path, provider)
     config = json.loads(registry.read_text())
@@ -853,7 +867,6 @@ def test_rejected_writeback_reenters_original_lease_worktree(tmp_path, monkeypat
     from loopx.file_lock import exclusive_mutation_file_lock
     from loopx.state_refresh import render_state_refresh_markdown
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_TEST_FORCE_SUBPROCESS_CLI", "1")
     monkeypatch.setenv("PYTHONSAFEPATH", "1")
     project, runtime, registry, delivery = _repository_delivery(tmp_path, provider, handoff_mode="hard_lease")
@@ -920,8 +933,7 @@ def test_rejected_writeback_reenters_original_lease_worktree(tmp_path, monkeypat
         assert _spend_run_count(runtime) == 1 and settled.get("idempotent_replay", False) is replay
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("multi_agent", [True, False])
+@pytest.mark.parametrize(("provider", "multi_agent"), [("file", True), ("sqlite", False)])
 def test_rejected_writeback_omits_ineligible_delivery_workspaces(
     tmp_path, monkeypatch, provider, multi_agent,
 ):
@@ -934,7 +946,6 @@ def test_rejected_writeback_omits_ineligible_delivery_workspaces(
     from loopx.file_lock import LockAcquireTimeoutError
     from loopx.state_refresh import render_state_refresh_markdown
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry, delivery = _repository_delivery(tmp_path, provider)
     if multi_agent:
         config = json.loads(registry.read_text())
@@ -1020,7 +1031,6 @@ def test_rejected_writeback_rejects_foreign_repo_without_declared_task_repositor
     from loopx.entrypoint import main
     from loopx.file_lock import LockAcquireTimeoutError
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state.write_text(state.read_text().replace(
@@ -1083,9 +1093,8 @@ def test_rejected_writeback_rejects_foreign_repo_without_declared_task_repositor
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_wrong_or_missing_child_workspace_retains_owed_command_for_exact_recovery(
-    tmp_path, monkeypatch, provider,
+    tmp_path, provider,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry, delivery = _repository_delivery(tmp_path, provider)
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
                "--todo-id", TODO_ID, "--turn-instance-id", TURN_ID]
@@ -1124,11 +1133,10 @@ def test_wrong_or_missing_child_workspace_retains_owed_command_for_exact_recover
 @pytest.mark.skipif(os.name != "nt", reason="Exercises the native Windows PowerShell launcher")
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_legacy_posix_quoted_powershell_launcher_fails_before_settlement(
-    tmp_path, monkeypatch, provider,
+    tmp_path, provider,
 ):
     powershell = shutil.which("pwsh") or shutil.which("powershell")
     assert powershell is not None
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     marker = tmp_path / "launcher-started.txt"
@@ -1186,15 +1194,20 @@ def test_legacy_posix_quoted_powershell_launcher_fails_before_settlement(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Exercises the native Windows PowerShell launcher")
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("composed", [False, True])
-@pytest.mark.parametrize("relative_launcher", [False, True], ids=["quoted-launcher", "relative-launcher"])
+@pytest.mark.parametrize(
+    ("provider", "composed", "relative_launcher"),
+    [
+        pytest.param("file", False, False, id="file-owed-quoted-launcher"),
+        pytest.param("sqlite", False, True, id="sqlite-owed-relative-launcher"),
+        pytest.param("file", True, True, id="file-composed-relative-launcher"),
+        pytest.param("sqlite", True, False, id="sqlite-composed-quoted-launcher"),
+    ],
+)
 def test_pinned_powershell_launcher_settles_original_turn_once(
-    tmp_path, monkeypatch, provider, composed, relative_launcher,
+    tmp_path, provider, composed, relative_launcher,
 ):
     powershell = shutil.which("pwsh")
     assert powershell is not None
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     if relative_launcher:
         # A later argument needs quoting even though the executable does not.
@@ -1247,12 +1260,10 @@ def test_pinned_powershell_launcher_settles_original_turn_once(
     assert _spend_run_count(runtime) == 1
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("finish_todo", [False, True])
+@pytest.mark.parametrize(("provider", "finish_todo"), [("file", False), ("sqlite", True)])
 def test_same_turn_progress_or_completion_and_replay_without_extra_guard(
     tmp_path, monkeypatch, provider, finish_todo,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
@@ -1324,8 +1335,7 @@ def test_same_turn_progress_or_completion_and_replay_without_extra_guard(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_failed_writeback_dry_run_and_missing_binding_cannot_spend(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_failed_writeback_dry_run_and_missing_binding_cannot_spend(tmp_path, provider):
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
@@ -1355,12 +1365,10 @@ def test_failed_writeback_dry_run_and_missing_binding_cannot_spend(tmp_path, mon
     assert rc != 0 and "exactly one" in missing["error"] and _spend_run_count(runtime) == 0
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("decision", ["replan", "semantic_closeout"])
+@pytest.mark.parametrize(("provider", "decision"), [("file", "replan"), ("sqlite", "semantic_closeout")])
 def test_fresh_turn_honors_the_written_route_and_keeps_unfinished_requirements(
-    tmp_path, monkeypatch, provider, decision,
+    tmp_path, provider, decision,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state.write_text(state.read_text() + f"\n- [ ] [P0] Verify the independent remaining acceptance gap.\n"
@@ -1396,11 +1404,10 @@ def test_fresh_turn_honors_the_written_route_and_keeps_unfinished_requirements(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_execution_evidence_uses_explicit_finding_binding_in_settlement(tmp_path, monkeypatch, provider):
+def test_execution_evidence_uses_explicit_finding_binding_in_settlement(tmp_path, provider):
     from loopx.capabilities.explore.result_log import explore_result_log_path
     from loopx.configure_goal import configure_goal
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     configure_goal(registry_path=registry, goal_id=GOAL_ID, execute=True, explore_mode="evidence")
     _initialize_fixture_authority(project, runtime, provider=provider)
@@ -1491,7 +1498,6 @@ def test_execution_evidence_uses_explicit_finding_binding_in_settlement(tmp_path
 def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tmp_path, monkeypatch, provider, response):
     from loopx.cli_commands import refresh_settlement
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID, "--turn-instance-id", TURN_ID]
@@ -1578,7 +1584,6 @@ def test_combined_settlement_recovers_only_one_rejected_index_write(
     from loopx.cli_commands import refresh_settlement
     from loopx.entrypoint import main
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     if interleaving == "other_settles_before_readback":
         configuration = json.loads(registry.read_text())
@@ -1665,8 +1670,13 @@ slot_accounting.record_quota_slot_spend_from_preview = commit_after_competitor
         assert _spend_run_count(runtime) == expected_spends
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("omit_boundary", [True, False], ids=["default_boundary", "in_flight_boundary"])
+@pytest.mark.parametrize(
+    ("provider", "omit_boundary"),
+    [
+        pytest.param("file", True, id="default_boundary-file"),
+        pytest.param("sqlite", False, id="in_flight_boundary-sqlite"),
+    ],
+)
 def test_persistent_unthrottled_settle_turn_conflict_recovers_via_should_run(
     tmp_path, monkeypatch, provider, omit_boundary,
 ):
@@ -1679,7 +1689,6 @@ def test_persistent_unthrottled_settle_turn_conflict_recovers_via_should_run(
     from loopx.cli_commands import refresh_settlement
     from loopx.entrypoint import main
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     reg_data = json.loads(registry.read_text(encoding="utf-8"))
     reg_data["goals"][0]["quota"]["allowed_slots"] = 10

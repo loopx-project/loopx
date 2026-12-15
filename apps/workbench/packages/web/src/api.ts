@@ -1,10 +1,15 @@
-import type { GoalBinding } from './loopx/launch';
-import type { PreviewNote, PreviewPick } from './preview-notes';
+import type { GoalInlineTurnsResponse, GateDecision, GateOutcome } from './loopx/goal-loop-turn';
+import type { GoalBinding, GoalPermission } from './loopx/launch';
+import { parseGoalDetail, type LoopxGoalDetail } from './loopx/goal-detail';
+import { LoopxStatusError } from './loopx/status';
+import type { PreviewNote, PreviewPick, PreviewPolicy } from './preview-notes';
 import type { ContextReference } from './context-references';
 import type { LoopDiscoveryStatus } from './loopx/discovery';
 import type { GoalDraftInput, GoalDraftResult } from './loopx/goal-draft';
 import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
 export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit } from '../../daemon/src/git';
+import type { ObservedHostSubagent } from '../../daemon/src/subagent-tool';
+export type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
 export type WorkMode = 'execute' | 'plan';
 export type AutoArchiveDays = 1 | 3 | 7 | 15 | 30 | null;
@@ -22,6 +27,11 @@ export interface GeneralSettings {
 }
 
 import type { CoreActionKind, CoreActionRiskLevel } from './loopx/actions';
+import {
+  parseStitchLoop, parseStitchLoops, readGoalSurfaceAction,
+  type AllowedSurfaceActionId, type A2UISurfaceSpec, type GoalSurfaceActionResult, type GoalSurfaceEnvelope, type GoalSurfaceGenerateOptions,
+  type GoalSurfaceProbeSnapshot, type GoalSurfaceStage, type StitchLoop, type StitchLoopCreateInput, type StitchLoopPatch,
+} from './a2ui/goal-surface';
 
 export type StewardLedgerPhase = 'running' | 'needs_user' | 'blocked' | 'idle_open' | 'done_recent';
 export type StewardGovernanceTier = 'goal' | 'supervised' | 'observed';
@@ -117,7 +127,7 @@ export interface StewardPromoteTaskInput {
   objective?: string;
   completion?: string;
   boundary?: string;
-  permission?: 'read_only' | 'workspace_auto';
+  permission?: GoalPermission;
   cwd?: string;
   agent?: string;
 }
@@ -289,6 +299,9 @@ export type StewardInlineCard =
         doneWhen: string[];
         cwd: string;
         agent: string;
+        model?: string | null;
+        permissionMode?: StewardTaskRecord['permissionMode'];
+        readonly?: boolean;
         ownerStep: StewardOwnerStep | null;
       }>;
       createdAt: string;
@@ -347,7 +360,7 @@ export type StewardInlineCard =
   | {
       id: string;
       kind: 'supervision_alert';
-      alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+      alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit' | 'auth_expired';
       threadId: string;
       threadTitle: string;
       turnId: string | null;
@@ -355,12 +368,16 @@ export type StewardInlineCard =
       detail: string | null;
       retryCount: number;
       detectedAt: string;
+      agentId?: string | null;
+      agentLabel?: string | null;
+      reloginMode?: 'wizard' | 'terminal' | null;
     }
   | {
       id: string;
       kind: 'review_escalated';
       taskId: string;
       threadId: string | null;
+      turnId?: string | null;
       title: string;
       reworkCount: number;
       maxReworkRounds: number;
@@ -426,7 +443,7 @@ export interface StewardSupervisionStatus {
   activeGrants: StewardSupervisionGrant[];
   activeAlerts: Array<{
     id: string;
-    alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+    alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit' | 'auth_expired';
     threadId: string;
     threadTitle: string;
     turnId: string | null;
@@ -434,6 +451,9 @@ export interface StewardSupervisionStatus {
     detail: string | null;
     retryCount: number;
     detectedAt: string;
+    agentId?: string | null;
+    agentLabel?: string | null;
+    reloginMode?: 'wizard' | 'terminal' | null;
   }>;
   pendingQuestions: Array<{
     id: string;
@@ -520,6 +540,7 @@ export interface StewardSurfaceItem {
   kind: 'task' | 'thread';
   taskId: string | null;
   threadId: string | null;
+  turnId?: string | null;
   title: string;
   agent: string;
   cwd: string;
@@ -612,81 +633,16 @@ export interface StewardTaskRecord {
   pendingPromotionProposalId?: string | null;
 }
 
-export interface StewardPlanTaskOverride {
-  taskId: string;
-  agent?: string;
-  model?: string | null;
-  effort?: string | null;
-  permissionMode?: StewardTaskPermissionMode;
-  readonly?: boolean;
-  workspace?: 'new' | 'existing' | 'existing_queue' | 'none' | 'shared' | 'readonly';
-}
-
-export interface StewardTaskPlanItemInput {
-  title: string;
-  objective: string;
-  doneWhen?: string[];
-  cwd?: string;
-  agent?: string;
-  model?: string | null;
-  effort?: string | null;
-  readonly?: boolean;
-  permissionMode?: StewardTaskPermissionMode;
-  workspace?: 'new' | 'existing' | 'existing_queue' | 'none' | 'shared' | 'readonly';
-  clientRequestId?: string;
-}
-
-export interface StewardTaskPlanInput {
-  tasks: StewardTaskPlanItemInput[];
-  requireApproval?: boolean;
-  returnRoute?: StewardReturnRoute | null;
-}
-
-export interface StewardTaskPlanResult {
-  planId: string;
-  status: 'started' | 'queued' | 'awaiting_approval' | 'partial';
-  requiresApproval: boolean;
-  tasks: StewardTaskRecord[];
-}
-
-export interface StewardSessionHandoffInput {
-  mode: 'spawn' | 'continue';
-  title?: string;
-  objective?: string;
-  message?: string;
-  doneWhen?: string[];
-  readonly?: boolean;
-  cwd?: string;
-  repo?: string;
-  agent?: string;
-  model?: string | null;
-  effort?: string | null;
-  permissionMode?: StewardTaskPermissionMode | null;
-  workspace?: 'new' | 'existing' | 'existing_queue' | 'none';
-  ownerStep?: StewardOwnerStep | null;
-  requireApproval?: boolean;
-  targetKind?: 'workbench_thread' | 'local_session';
-  targetId?: string;
-  expectedLastTurnId?: string | null;
-  queue?: boolean;
-  returnRoute?: StewardReturnRoute | null;
-  clientRequestId?: string | null;
-}
-
-export interface StewardSessionHandoffResult {
-  mode: 'spawn' | 'continue';
-  task: StewardTaskRecord;
-  threadId: string | null;
-  turnId: string | null;
-  queuedId: string | null;
-  imported: boolean;
-  reused?: boolean;
-}
-
 export interface StewardSurfaceSnapshot {
   generatedAt: string;
   supervisionEnabled?: boolean;
   loopSupervisionPaused?: boolean;
+  loopSupervisionPausedReason?: string | null;
+  loopHasActiveGrants?: boolean;
+  loopStandingSupervision?: {
+    armedAt: string;
+    source: 'top_bar' | 'chat_input';
+  } | null;
   counts: {
     needsYou: number;
     coreActions?: number;
@@ -710,7 +666,6 @@ import type { DraftModelPreference, ModelPreferencePatch } from '../../daemon/sr
 export type { DraftModelPreference } from '../../daemon/src/model-preferences';
 import type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
 export type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
-export type StewardPlanRememberScope = 'none' | 'thread' | 'global';
 export interface UserQuestion { id: string; question: string; header?: string; options: Array<{ value: string; label: string; description?: string }>; multiple?: boolean; freeText?: boolean; customFieldId?: string; schemaType?: 'string' | 'array' | 'boolean'; required?: boolean }
 export type UserInputAnswer = { answers: Record<string, string[]> } | { cancelled: true };
 import type { UsageReport, AgentDiagnostic, CostReport, DailyUsage } from './observability';
@@ -946,6 +901,8 @@ export interface ThreadBrief {
 }
 
 export interface Thread {
+  /** Null on attached pointers with no local conversation. */
+  hubTurnAt?: string | null;
   autoHandover?: AutoHandoverView;
   /** Present when the daemon retries this thread's transient failure; absent on older daemons. */
   autoRetry?: AutoRetryView | null;
@@ -1161,6 +1118,7 @@ export interface ChildTaskReport {
 }
 
 export interface QueuedMessage {
+  prioritize?: boolean;
   channel?: TurnChannel;
   childTaskReport?: ChildTaskReport;
   targets?: string[];
@@ -1558,6 +1516,8 @@ export interface AgentInfo {
   /** The login this instance runs as, when it is a linked account (an email). */
   account?: string | null;
   available: boolean;
+  /** True when a companion desktop app is installed on this host even though the CLI binary is absent. */
+  externalApp?: boolean;
   unavailableReason?: string;
   /** How it can be signed in from the hub, when its adapter can start the CLI's login. */
   login?: 'terminal' | 'wizard';
@@ -1946,6 +1906,41 @@ export function getTabVoiceOwner(): string {
   return TAB_VOICE_OWNER;
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/**
+ * The loop record a monitoring loop answer carries under `loop`. Anything else is a failed read, not
+ * an empty loop.
+ */
+function answeredLoop(raw: unknown): StitchLoop {
+  if (isRecord(raw) && raw.ok === false) throw new ApiError('the hub refused the loop request', raw, 502);
+  const loop = parseStitchLoop(isRecord(raw) ? raw.loop : raw);
+  if (!loop) throw new ApiError('the hub did not send a loop', {}, 502);
+  return loop;
+}
+
+/** What one probe measured, from the `snapshot` a probe answer carries. */
+function answeredProbe(raw: unknown): GoalSurfaceProbeSnapshot {
+  if (isRecord(raw) && raw.ok === false) throw new ApiError('the hub refused the probe request', raw, 502);
+  const snapshot = isRecord(raw) && isRecord(raw.snapshot) ? raw.snapshot : null;
+  if (!snapshot) throw new ApiError('the hub did not say what the probe measured', {}, 502);
+  const value = snapshot.value;
+  const freshness = snapshot.freshness;
+  if ((value !== null && (typeof value !== 'number' || !Number.isFinite(value)))
+    || (freshness !== 'fresh' && freshness !== 'stale' && freshness !== 'unavailable')
+    || (value === null && freshness !== 'unavailable')) {
+    throw new ApiError('the hub sent an invalid probe reading', {}, 502);
+  }
+  return {
+    observedAt: typeof snapshot.observedAt === 'string' ? snapshot.observedAt : '',
+    value: freshness === 'unavailable' ? null : value,
+    freshness,
+    label: typeof snapshot.label === 'string' ? snapshot.label : '',
+    unit: typeof snapshot.unit === 'string' ? snapshot.unit : '',
+    ...(typeof snapshot.error === 'string' ? { error: snapshot.error } : {}),
+  };
+}
+
 /** The server pings every 15 seconds; a stream silent for this long is dead, not quiet. */
 const STREAM_IDLE_MS = 40_000;
 /** Back in the foreground, a stream that has said nothing for this long is reconnected at once. */
@@ -2053,6 +2048,18 @@ export class Api {
     return this.request('GET', `/api/threads${opts.archived ? '?archived=1' : ''}`);
   }
 
+  async threadSubagents(ids?: readonly string[], signal?: AbortSignal): Promise<{ byThread: Record<string, ObservedHostSubagent[]>; observedThreadIds: string[] }> {
+    const empty = { byThread: {}, observedThreadIds: [] };
+    if (this.demo || ids && ids.length === 0) return empty;
+    const suffix = ids ? `?ids=${encodeURIComponent(ids.slice(0, 64).join(','))}` : '';
+    try {
+      return await this.request('GET', `/api/threads/subagents${suffix}`, undefined, { signal });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return empty;
+      throw error;
+    }
+  }
+
   sections(): Promise<Section[]> {
     return this.request('GET', '/api/sections');
   }
@@ -2123,33 +2130,8 @@ export class Api {
     const suffix = q.toString();
     return this.request('GET', `/api/steward/tasks${suffix ? `?${suffix}` : ''}`, undefined, { signal });
   }
-  stewardHandoff(input: StewardSessionHandoffInput): Promise<StewardSessionHandoffResult> {
-    return this.request('POST', '/api/steward/handoff', input);
-  }
-  stewardTaskPlan(input: StewardTaskPlanInput): Promise<StewardTaskPlanResult> {
-    return this.request('POST', '/api/steward/tasks/plan', input);
-  }
-  stewardApprovePlan(
-    planId: string,
-    overrides?: readonly StewardPlanTaskOverride[],
-    opts?: {
-      rememberScope?: StewardPlanRememberScope;
-      rememberPresetId?: string | null;
-      rememberPresetName?: string | null;
-    },
-  ): Promise<{ id: string; tasks: StewardTaskRecord[]; dispatchPresets?: DispatchPresetSettings }> {
-    const body: Record<string, unknown> = {};
-    if (overrides?.length) body.overrides = overrides;
-    if (opts?.rememberScope && opts.rememberScope !== 'none') {
-      body.rememberScope = opts.rememberScope;
-      if (opts.rememberPresetId) body.rememberPresetId = opts.rememberPresetId;
-      if (opts.rememberPresetName) body.rememberPresetName = opts.rememberPresetName;
-    }
-    return this.request(
-      'POST',
-      `/api/steward/plans/${encodeURIComponent(planId)}/approve`,
-      body,
-    );
+  stewardApprovePlan(planId: string): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, {});
   }
   stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {
     return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, reason ? { reason } : {});
@@ -2165,7 +2147,7 @@ export class Api {
       note ? { decision, note } : { decision },
     );
   }
-  stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null }> {
+  stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null; droppedQueued: number; taskId: string | null }> {
     return this.request('POST', `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`, {});
   }
   stewardAckConcern(concernId: string): Promise<StewardConcernRecord> {
@@ -2186,15 +2168,22 @@ export class Api {
   stewardDismissFreeTextQuestion(threadId: string): Promise<{ threadId: string; dismissed: boolean }> {
     return this.request('POST', `/api/steward/supervision/questions/${encodeURIComponent(threadId)}/dismiss`, {});
   }
-  stewardDismissAlert(threadId: string): Promise<{ threadId: string; dismissed: boolean }> {
-    return this.request('POST', `/api/steward/supervision/alerts/${encodeURIComponent(threadId)}/dismiss`, {});
+  stewardDismissAlert(
+    threadId: string,
+    opts?: { resumeAuthFence?: boolean },
+  ): Promise<{ threadId: string; dismissed: boolean; resumedLoopScopeKey?: string | null }> {
+    return this.request(
+      'POST',
+      `/api/steward/supervision/alerts/${encodeURIComponent(threadId)}/dismiss`,
+      opts?.resumeAuthFence ? { resumeAuthFence: true } : {},
+    );
   }
   stewardDismissCoreAction(proposalId: string): Promise<{ proposalId: string; dismissed: boolean; dismissedAt: string }> {
     return this.request('POST', `/api/steward/core-actions/${encodeURIComponent(proposalId)}/dismiss`, {});
   }
   stewardReviewTask(
     taskId: string,
-    body: { action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
+    body: { expectedLastTurnId?: string | null; action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
   ): Promise<StewardTaskReviewResult> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
   }
@@ -2217,9 +2206,11 @@ export class Api {
     taskIds: readonly string[],
     action: StewardBatchReviewAction,
     reason?: string,
+    expectedLastTurnIds?: Record<string, string | null>,
   ): Promise<StewardBatchReviewResult> {
     return this.request('POST', '/api/steward/tasks/review/batch', {
       taskIds: [...taskIds],
+      expectedLastTurnIds,
       action,
       ...(reason ? { reason } : {}),
     });
@@ -2230,8 +2221,11 @@ export class Api {
   stewardSupervisionStatus(signal?: AbortSignal): Promise<StewardSupervisionStatus> {
     return this.request('GET', '/api/steward/supervision', undefined, { signal });
   }
-  stewardSupervisionGrants(activeOnly = false): Promise<{ grants: StewardSupervisionGrant[] }> {
-    return this.request('GET', `/api/steward/supervision/grants${activeOnly ? '?activeOnly=true' : ''}`);
+  stewardSupervisionGrants(activeOnly = false, taskId?: string): Promise<{ grants: StewardSupervisionGrant[] }> {
+    const query = new URLSearchParams();
+    if (activeOnly) query.set('activeOnly', 'true');
+    if (taskId) query.set('taskId', taskId);
+    return this.request('GET', '/api/steward/supervision/grants' + (query.size ? '?' + query : ''));
   }
   stewardGrantTaskSupervision(
     taskId: string,
@@ -2242,13 +2236,10 @@ export class Api {
   stewardRevokeTaskSupervision(taskId: string, reason?: string): Promise<StewardSupervisionGrant> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/revoke`, reason ? { reason } : {});
   }
-  stewardSetLoopSupervision(body: {
-    goalId?: string;
-    parentThreadId?: string;
-    enabled: boolean;
-    reason?: string;
-  }): Promise<{ scopeKey: string; enabled: boolean; pausedReason: string | null; updatedAt: string }> {
-    return this.request('POST', '/api/steward/supervision/loop', body);
+  revokeLoopRecovery(goalId: string, parentThreadId: string): Promise<void> {
+    return this.request('POST', '/api/steward/supervision/loop', {
+      goalId, parentThreadId, enabled: false, reason: 'owner_revoked_in_loop',
+    });
   }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
   startExplore(sources: ExploreSourceId[]): Promise<{ id: string }> { return this.request('POST', '/api/personal/explore', { sources }); }
@@ -2386,6 +2377,122 @@ export class Api {
   /** Read-only: the static draft of a starter or candidate made concrete by the configured model, or unchanged. */
   goalDraft(input: GoalDraftInput, signal?: AbortSignal): Promise<GoalDraftResult> {
     return this.request('POST', '/api/loopx/goal-draft', input, { signal });
+  }
+
+  goalInlineTurns(goalId: string, opts?: AbortSignal | { parentThreadId?: string | null; limit?: number; signal?: AbortSignal }): Promise<GoalInlineTurnsResponse> {
+    const options = opts && 'aborted' in opts ? { signal: opts as AbortSignal } : opts ?? {};
+    const query = new URLSearchParams();
+    if (options.parentThreadId) query.set('parentThreadId', options.parentThreadId);
+    if (options.limit !== undefined) query.set('limit', String(options.limit));
+    const suffix = query.size ? '?' + query.toString() : '';
+    return this.request('GET', `/api/loopx/goals/${encodeURIComponent(goalId)}/inline-turns${suffix}`, undefined, { signal: options.signal });
+  }
+
+  setGoalPermission(goalId: string, input: { permission: GoalPermission; threadId: string; expectedPermission: GoalPermission; goalInstanceId?: string | null }): Promise<{
+    ok: true; goalId: string; threadId: string; goalInstanceId: string | null; permission: GoalPermission;
+  }> {
+    return this.request('POST', '/api/loopx/goals/' + encodeURIComponent(goalId) + '/permission', {
+      ...input, goalInstanceId: input.goalInstanceId ?? null,
+    });
+  }
+
+  resolveGoalGate(goalId: string, gateId: string, decision: GateDecision, answers?: Record<string, string[]>, parentThreadId?: string | null):
+    Promise<{ ok: true; gateId: string; decision: GateDecision; outcome?: GateOutcome }> {
+    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/gates/${encodeURIComponent(gateId)}/resolve`, {
+      decision, answers, ...(parentThreadId ? { parentThreadId } : {}),
+    });
+  }
+
+  // A2UI Goal Surfaces and monitoring loops. The daemon owns the data; a surface is layout that binds to it.
+  // Every read comes back unchecked: the page runs the layout through the catalog validator
+  // (`readGoalSurfaceDocument`) before anything is drawn.
+
+  /** Scoped Core state uses the same host, base and identity as the Goal's surface. */
+  async getGoalDetail(goalId: string, signal?: AbortSignal): Promise<LoopxGoalDetail> {
+    let answer: unknown;
+    try {
+      answer = await this.request('GET', `/api/loopx/status.json?goal_id=${encodeURIComponent(goalId)}`, undefined, { signal });
+    } catch (cause) {
+      if (cause instanceof ApiError) throw new LoopxStatusError(cause.status === 404 ? 'not-connected' : 'unavailable', cause.message);
+      throw cause;
+    }
+    try { return parseGoalDetail(answer, goalId); }
+    catch (cause) { throw new LoopxStatusError('bad-data', cause instanceof Error ? cause.message : String(cause)); }
+  }
+
+  /** The surface of a Goal: the one saved for its stage, or the one the daemon made. */
+  getGoalSurface(goalId: string, stage?: GoalSurfaceStage, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {
+    return this.request<GoalSurfaceEnvelope>('GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}${stage ? `?stage=${encodeURIComponent(stage)}` : ''}`, undefined, { signal });
+  }
+
+  getGoalSurfaceGeneration(goalId: string, stage: GoalSurfaceStage, signal: AbortSignal) {
+    return this.request<Pick<GoalSurfaceEnvelope, 'goalId' | 'stage' | 'generation' | 'governance'>>(
+      'GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}?stage=${stage}&generation=1`, undefined, { signal });
+  }
+
+  generateGoalSurface(goalId: string, opts: GoalSurfaceGenerateOptions = {}, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {
+    const id = encodeURIComponent(goalId);
+    const path = opts.async ? `goals/${id}/surface` : `goal-surfaces/${id}`;
+    return this.request('POST', `/api/loopx/${path}/generate`, opts, { signal });
+  }
+
+  /** Saves the layout of a Goal's stage (its current stage when `stage` is left out) as this person's edit. */
+  putGoalSurface(goalId: string, surface: A2UISurfaceSpec, stage?: GoalSurfaceStage): Promise<GoalSurfaceEnvelope> {
+    return this.request('PUT', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}`, { surface, authoredBy: 'user', ...(stage ? { stage } : {}) });
+  }
+
+  /** Forgets the saved surfaces of a Goal, which then shows the daemon's own. */
+  resetGoalSurface(goalId: string): Promise<GoalSurfaceEnvelope> {
+    return this.request('DELETE', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}`);
+  }
+
+  /** Runs one of the allowlisted surface actions for the Goal, from the stage on screen when it is named. */
+  dispatchGoalSurfaceAction(goalId: string, actionId: AllowedSurfaceActionId, payload?: Record<string, unknown>, stage?: GoalSurfaceStage | null): Promise<GoalSurfaceActionResult> {
+    return this.request('POST', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}/action${stage ? `?stage=${encodeURIComponent(stage)}` : ''}`,
+      payload && Object.keys(payload).length ? { actionId, payload } : { actionId }).then(readGoalSurfaceAction);
+  }
+
+  /** The monitoring loops of one Goal, or of the whole workspace. */
+  listStitchLoops(goalId?: string, signal?: AbortSignal): Promise<StitchLoop[]> {
+    return this.request('GET', `/api/loopx/stitch-loops${goalId ? `?goalId=${encodeURIComponent(goalId)}` : ''}`, undefined, { signal })
+      .then((answer: unknown) => parseStitchLoops(answer, goalId));
+  }
+
+  /** Attaches a loop to a Goal. The daemon runs its first probe unless told not to. */
+  createStitchLoop(input: StitchLoopCreateInput): Promise<StitchLoop> {
+    return this.request('POST', '/api/loopx/stitch-loops', input).then(answeredLoop);
+  }
+
+  getStitchLoop(loopId: string): Promise<StitchLoop> {
+    return this.request('GET', `/api/loopx/stitch-loops/${encodeURIComponent(loopId)}`).then(answeredLoop);
+  }
+
+  updateStitchLoop(loopId: string, patch: StitchLoopPatch): Promise<StitchLoop> {
+    return this.request('PATCH', `/api/loopx/stitch-loops/${encodeURIComponent(loopId)}`, patch).then(answeredLoop);
+  }
+
+  /** Runs a loop's probe once, now, and returns what it measured. A probe that could not read its source says so. */
+  runStitchLoopProbe(loopId: string): Promise<GoalSurfaceProbeSnapshot> {
+    return this.request('POST', `/api/loopx/stitch-loops/${encodeURIComponent(loopId)}/probe`).then(answeredProbe);
+  }
+
+  /** Chooses a solution for a cycle; with `build`, the build starts right after. */
+  selectStitchLoopSolution(loopId: string, cycleId: string, solutionId: string, build?: boolean): Promise<StitchLoop> {
+    return this.request('POST', `/api/loopx/stitch-loops/${encodeURIComponent(loopId)}/cycles/${encodeURIComponent(cycleId)}/select`, { solutionId, ...(build ? { build: true } : {}) }).then(answeredLoop);
+  }
+
+  /** Closes a cycle without building. The reason is kept for the next cycle. */
+  dismissStitchLoopCycle(loopId: string, cycleId: string, reason: string): Promise<StitchLoop> {
+    return this.request('POST', `/api/loopx/stitch-loops/${encodeURIComponent(loopId)}/cycles/${encodeURIComponent(cycleId)}/dismiss`, { reason }).then(answeredLoop);
+  }
+
+  buildStitchLoopCycle(loopId: string, cycleId: string): Promise<StitchLoop> {
+    return this.request('POST', `/api/loopx/stitch-loops/${encodeURIComponent(loopId)}/cycles/${encodeURIComponent(cycleId)}/build`).then(answeredLoop);
+  }
+
+  /** Reads the metric again after a merge and records what changed. */
+  reflectStitchLoopCycle(loopId: string, cycleId: string): Promise<StitchLoop> {
+    return this.request('POST', `/api/loopx/stitch-loops/${encodeURIComponent(loopId)}/cycles/${encodeURIComponent(cycleId)}/reflect`).then(answeredLoop);
   }
 
   createSchedule(input: {
@@ -2740,7 +2847,7 @@ export class Api {
   }
 
   /** Stops the running turn. Messages that were waiting are not sent; their text comes back. */
-  cancel(threadId: string): Promise<{ dropped: string[]; mentions?: AgentMention[] }> {
+  cancel(threadId: string): Promise<{ dropped: string[]; mentions?: AgentMention[]; droppedHandoffs?: number }> {
     return this.request('POST', `/api/threads/${threadId}/cancel`);
   }
 
@@ -2759,6 +2866,23 @@ export class Api {
 
   answerInput(id: string, answer: UserInputAnswer): Promise<void> {
     return this.request('POST', `/api/inputs/${id}`, answer);
+  }
+
+  async changeGoalPermission(id: string, expectedPermission: GoalPermission, permission: GoalPermission,
+    goalInstanceId: string | null, goalId: string): Promise<Thread> {
+    try {
+      await this.request('POST', `/api/loopx/goal/${encodeURIComponent(id)}/permission`, {
+        expectedPermission, permission, goalInstanceId, goalId,
+      });
+    } catch (error) {
+      if (error instanceof ApiError && error.message === 'goal_permission_changed') throw new Error(t('loopx.goal.permissionUnconfirmed'));
+      if (error instanceof ApiError && error.message === 'goal_permission_busy') throw new Error(t('loopx.goal.permissionBusy'));
+      throw error;
+    }
+    const thread = await this.thread(id);
+    if (thread.id !== id || thread.loopx?.goalId !== goalId || (thread.loopx.goalInstanceId ?? null) !== goalInstanceId
+      || thread.loopx.permission !== permission) throw new Error(t('loopx.goal.permissionUnconfirmed'));
+    return thread;
   }
 
   updateThread(
@@ -2885,6 +3009,11 @@ export class Api {
   /** A short-lived signed URL for one file of the thread's directory, for a preview iframe. */
   previewLink(threadId: string, path: string): Promise<{ url: string }> {
     return this.request('GET', `/api/threads/${threadId}/preview-link?path=${encodeURIComponent(path)}`);
+  }
+
+  /** Daemon-approved embedded preview origins matching the SPA Content-Security-Policy frame-src. */
+  previewPolicy(): Promise<PreviewPolicy> {
+    return this.request('GET', '/api/preview-policy');
   }
 
   previewNotes(threadId: string, page: string): Promise<PreviewNote[]> { return this.request('GET', `/api/threads/${threadId}/preview-notes?page=${encodeURIComponent(page)}`); }

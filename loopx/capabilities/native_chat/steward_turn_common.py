@@ -20,6 +20,7 @@ from ...control_plane.turn_driver.transaction import (
     LOOPX_TURN_RECEIPT_VALIDATION_SCHEMA_VERSION,
 )
 from ...control_plane.turn_driver.turn_contract_generated import LoopXTurnResultKind
+from ...control_plane.work_items.delivery_outcome import DeliveryOutcome
 
 if TYPE_CHECKING:
     from ...chat_runtime import ChatRuntimeAdapter
@@ -37,6 +38,10 @@ _WORKER_EXITED_ERROR = (
 )
 _POST_CONTEXT_WATCH_ERRORS = frozenset({
     "steward monitor external signal source temporarily unavailable",
+    # Allow correlation of an old failed recovery carrier. Core still checks
+    # the original journal, lease and native receipts before any observation.
+    "the native steward operation was not committed: monitor_poll_admission_rejected: "
+    "monitor-poll requires monitor_quiet_skip, due monitor todo, external monitor observation, or exact blocked successor wait",
     "the portfolio scope changed after observation",
     "disk I/O error",
     _WORKER_EXITED_ERROR,
@@ -92,6 +97,9 @@ class AcceptedTurnProtocol(Protocol):
     @property
     def created(self) -> bool: ...
 
+    @property
+    def dispatch_required(self) -> bool: ...
+
 
 class MonitorRestartCarrier(TypedDict, total=False):
     """Typed carrier returned by monitor_restart_carrier while preserving dict keys."""
@@ -104,6 +112,8 @@ class MonitorRestartCarrier(TypedDict, total=False):
 class StewardStoreProtocol(Protocol):
     """Chat turn/session persistence surface consumed by StewardTurnHost."""
 
+    def list_sessions(self) -> list[dict[str, object]]: ...
+
     def load_session(self, session_id: str) -> dict[str, object] | None: ...
 
     def update_session(
@@ -113,6 +123,7 @@ class StewardStoreProtocol(Protocol):
         expected_statuses: set[str] | None = None,
         expected_upstream_thread_id: str | None = None,
         metadata_review: bool = False,
+        expected_updated_at: str | None = None,
         quota_recovery: bool = False,
         preparation_recovery_attempt: int | None = None,
         answer_review_admission: bool = False,
@@ -139,6 +150,8 @@ class StewardStoreProtocol(Protocol):
         origin: str = "web",
         loopx_execution: bool = False,
         loopx_request: dict[str, object] | None = None,
+        automatic_continuation: bool | None = None,
+        expected_updated_at: str | None = None,
     ) -> AcceptedTurnProtocol: ...
 
     def append_event(
@@ -267,6 +280,7 @@ class StewardTurnHostProtocol(Protocol):
     store: StewardStoreProtocol
     bindings: StewardBindingsProtocol | None
     managed: StewardManagedProtocol
+    handoff_allowed: Callable[[], bool] | None
 
     def _observe(self, actor: Mapping[str, object]) -> dict[str, object] | None: ...
 
@@ -306,6 +320,8 @@ class StewardTurnHostProtocol(Protocol):
         self,
         request: Mapping[str, object],
         lease: Mapping[str, object] | None,
+        *,
+        allow_settled_self_release: bool = False,
     ) -> dict[str, object]: ...
 
     def _task_execution_lease(
@@ -624,6 +640,8 @@ def normalize_report_kernel_candidate(candidate: Mapping[str, object]) -> dict[s
     normalized["result_kind"] = "validated_completion"
     if normalized.get("delivery_batch_scale") == "multi_surface_or_implementation":
         normalized["delivery_batch_scale"] = "multi_surface"
+    if normalized.get("delivery_outcome") == DeliveryOutcome.SURFACE_ONLY.value:
+        normalized["delivery_outcome"] = DeliveryOutcome.OUTCOME_PROGRESS.value
     return normalized
 
 

@@ -22,19 +22,21 @@ def project_asset_handoff_state(
         if isinstance(project_asset.get("execution_profile"), dict)
         else None
     )
-    parsed_runs = [
-        (run, parse_timestamp(run.get("generated_at")))
+    parsed_runs: list[tuple[dict[str, Any], datetime]] = [
+        (run, generated_at)
         for run in runs
+        if (generated_at := parse_timestamp(run.get("generated_at"))) is not None
     ]
-    parsed_runs = [(run, generated_at) for run, generated_at in parsed_runs if generated_at]
     parsed_runs.sort(key=lambda item: item[1], reverse=True)
 
     handoff_run: dict[str, Any] | None = None
     handoff_at: datetime | None = None
-    for run, generated_at in parsed_runs:
+    handoff_index: int | None = None
+    for index, (run, generated_at) in enumerate(parsed_runs):
         if is_handoff_ready_run(run):
             handoff_run = run
             handoff_at = generated_at
+            handoff_index = index
             break
 
     post_handoff_run: dict[str, Any] | None = None
@@ -65,8 +67,20 @@ def project_asset_handoff_state(
                 handoff_run = latest_validation_run
 
     if handoff_at is not None and post_handoff_run is None:
-        for run, generated_at in parsed_runs:
-            if generated_at <= handoff_at:
+        # `latest_runs` arrives newest-first in durable commit order and Timsort
+        # preserves relative order on same-second ties. When the handoff entry is
+        # present in `parsed_runs`, entries before `handoff_index` were committed
+        # strictly after the handoff (including same-second deliveries), while
+        # entries at or after `handoff_index` were committed at or before it.
+        # Only fall back to strict timestamp comparison when `handoff_at` came
+        # from `latest_validation` outside `parsed_runs`.
+        candidate_runs = (
+            parsed_runs[:handoff_index]
+            if handoff_index is not None
+            else parsed_runs
+        )
+        for run, generated_at in candidate_runs:
+            if handoff_index is None and generated_at <= handoff_at:
                 continue
             if is_status_neutral_run(run) or is_handoff_ready_run(run):
                 continue

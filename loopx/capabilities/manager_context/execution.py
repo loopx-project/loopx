@@ -236,6 +236,11 @@ class QueuedSourcePump:
         return False
 
 
+_NOT_DELIVERED = "材料尚未转交。请检查目标绑定、来源授权和收件回执。任务和优先级未变。"
+_DELIVERED = "已送达，是否已开始处理尚未核实。"
+_RETURN_HERE = "处理结论会回到本次对话。"
+
+
 def handoff_message(
     receipt: dict[str, Any],
     execution: dict[str, Any],
@@ -248,6 +253,9 @@ def handoff_message(
     Display limits do not change the full normalized brief in the inbox.
     The sender's free-form message cannot establish delivery or completion.
     """
+    if "followup_key" in receipt:
+        label = recipient_label or receipt["agent_id"]
+        return f"{label} 的原委派已有提醒。" if receipt["replayed"] else f"已在 {label} 的原委派上留下提醒，对方下次查收时可见。"
     blocks = [f"**已转交给 `{recipient_label or receipt['agent_id']}`。**"]
 
     def preview(value: str, limit: int) -> str:
@@ -278,8 +286,8 @@ def handoff_message(
     elif execution.get("reason"):
         state = "交接已保存，本次未提交受控执行；是否已开始处理尚未核实。"
     else:
-        state = "已送达；是否已开始处理尚未核实。"
-    blocks.append(state + "处理结论会回到本次对话。")
+        state = _DELIVERED
+    blocks.append(state + _RETURN_HERE)
     return "\n\n".join(blocks)
 
 
@@ -308,25 +316,37 @@ def handoff_response(
         answer = response.get("message")
         answer = answer if isinstance(answer, str) and answer.strip() else ""
         receipts, executions, failures, notices = [], [], [], []
+        delivered: list[str] = []
+        undelivered: list[str] = []
         for request in requests:
             current = handoff_response(root, registry, session=session, turn=turn,
                 response={"context_handoff": request}, source_authorized=source_authorized,
                 execution_allowed=execution_allowed, source_store=source_store)
             receipt = current.get("context_handoff_receipt")
-            if receipt:
-                receipts.append(receipt)
-                executions.append({"goal_id": request["goal_id"], "agent_id": request["agent_id"],
-                    **current["context_execution"]})
+            target = {key: request[key] for key in ("goal_id", "agent_id")}
+            label = f"{target['goal_id']} / {target['agent_id']}"
+            if not receipt:
+                failures.append(target)
+                undelivered.append(label)
+                continue
+            receipts.append(receipt)
+            execution = current["context_execution"]
+            executions.append({**target, **execution})
+            # Group only identical delivery facts. Preserve individual briefs
+            # when there is no answer, and every follow-up or execution result.
+            if answer and "followup_key" not in receipt and execution == {"submitted": False}:
+                delivered.append(label)
             else:
-                failures.append({"goal_id": request["goal_id"], "agent_id": request["agent_id"]})
-            label = f"{request['goal_id']} / {request['agent_id']}"
-            notices.append(handoff_message(receipt, current["context_execution"],
-                brief=None if answer else request.get("brief"), recipient_label=label) if receipt
-                else f"**{label}**\n\n" + current["message"])
+                notices.append(handoff_message(receipt, execution,
+                    brief=None if answer else request.get("brief"), recipient_label=label))
+        if delivered:
+            notices.insert(0, "、".join(f"`{label}`" for label in delivered) + " " + _DELIVERED + _RETURN_HERE)
+        if undelivered:
+            notices.append("、".join(f"`{label}`" for label in undelivered) + " " + _NOT_DELIVERED)
         return {**response, "proposals": [], "gate": None,
             "context_handoff_receipts": receipts, "context_executions": executions,
             "context_handoff_failures": failures,
-            "message": "\n\n".join(([answer] if isinstance(answer, str) and answer.strip() else []) + notices)}
+            "message": "\n\n".join(([answer] if answer else []) + notices)}
 
     answer = response.get("message")
     answer = answer if isinstance(answer, str) and answer.strip() else ""
@@ -348,4 +368,4 @@ def handoff_response(
                     brief=None if answer else response["context_handoff"].get("brief")))}
     except (OSError, ValueError):
         return {**response, "proposals": [], "gate": None,
-                "message": present("材料尚未转交：目标绑定、来源授权或持久收件回读未通过。需要修复交接链路；没有改动任务或优先级。")}
+                "message": present(_NOT_DELIVERED)}

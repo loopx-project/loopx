@@ -35,7 +35,7 @@ test('a Goal from the composer is created at once: a directory the core refuses 
         if (mobile) await page.locator('.menu-btn').click();
         await page.locator('.sidebar').getByRole('button', { name: '新建', exact: true }).click();
         await page.getByRole('menuitem', { name: '新 loop', exact: true }).click();
-        const foot = page.locator('.wb-composer-foot');
+        const foot = page.locator('.composer-context');
         await foot.waitFor();
         assert.match(await foot.innerText(), new RegExp(daemon.workdir.split('/').pop()), 'the directory chosen is shown where the words are typed');
         const box = page.locator('.composer textarea');

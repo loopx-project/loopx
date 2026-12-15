@@ -392,9 +392,9 @@ test("planStewardMonitor standard 3-preset catalog derives dynamic GitHub repos,
     "steward-delegation-followthrough",
     "steward-stalled-pr-followthrough",
   ]);
-  assert.deepEqual(presets.map((p) => p.default_enabled), [true, true, true]);
+  assert.deepEqual(presets.map((p) => p.default_enabled), [true, false, true]);
   assert.deepEqual(presets.map((p) => p.cadence_minutes), [120, 720, 1440]);
-  assert.deepEqual(presets.map((p) => p.planned_action), ["enable", "enable", "enable"]);
+  assert.deepEqual(presets.map((p) => p.planned_action), ["enable", "skip", "enable"]);
   const delegPreset = presets[1];
   assert.deepEqual(
     (delegPreset.signal_scope as Record<string, unknown>).delegation_filter,
@@ -420,7 +420,7 @@ test("planStewardMonitor standard 3-preset catalog derives dynamic GitHub repos,
   });
   const noRepoPresets = noRepoPlan.presets as Record<string, unknown>[];
   assert.equal(noRepoPresets[0].planned_action, "enable");
-  assert.equal(noRepoPresets[1].planned_action, "enable");
+  assert.equal(noRepoPresets[1].planned_action, "skip");
   assert.equal(noRepoPresets[2].planned_action, "skip");
   assert.equal(noRepoPresets[2].skipped_reason, "no_authorized_github_repositories");
   assert.equal(noRepoPresets[2].signal_scope, null);
@@ -442,6 +442,15 @@ test("planStewardMonitor standard 3-preset catalog derives dynamic GitHub repos,
     (retainCadencePlan.presets as Record<string, unknown>[]).map((p) => p.cadence_minutes),
     [90, 720, 1440],
   );
+  assert.equal((retainCadencePlan.presets as Record<string, unknown>[])[1].planned_action, "keep");
+  const pausedPlan = planStewardMonitor({
+    ...planInput,
+    todos: [{...existingTodos[1], status: "blocked", cadence: "360m"}],
+    enable_standard_presets: true,
+  });
+  const paused = (pausedPlan.presets as Record<string, unknown>[])[1];
+  assert.equal(paused.planned_action, "keep");
+  assert.equal(paused.cadence_minutes, 360);
   const resumeRetainPlan = planStewardMonitor({
     ...planInput,
     cadence_minutes: 30,
@@ -602,4 +611,82 @@ test("observeStewardSignalMonitor keeps partial conclusion with remaining_work o
   const s3 = finalSettled.delegation_summary as Record<string, unknown>;
   assert.equal(s3.newly_concluded_count, 1);
   assert.equal(s3.stalled_in_flight_count, 0);
+});
+
+
+test("delegation follow-through respects current work, missing receipts, gated requests and prior revisions", () => {
+  const current = {
+    request_id: "c".repeat(64), goal_id: "cart", agent_id: "worker", request_revision: 1,
+    delivery: {at: "2026-12-04T01:00:00Z"}, decision: {status: "adopt", at: "2026-12-04T01:30:00Z"},
+  };
+  const inspect = (items: unknown[], previous_hash?: unknown) => observeStewardSignalMonitor({
+    signal_scope: {schema_version: "steward_signal_monitor_scope_v0", include_portfolio: false, include_inbox: false, delegation_filter: {}},
+    delegation_snapshot: {items}, observed_at: "2026-12-05T06:00:00Z", previous_hash,
+  });
+  const revised = {...current, decision: {}, request_revision: 2};
+  for (const revision_created_at of [undefined, "invalid", "2026-12-04T00:59:59Z", "2026-12-05T06:00:01Z"]) {
+    const gap = inspect([{...revised, request_control: {revision_created_at}}]);
+    assert.equal(gap.observation_incomplete, true);
+    assert.equal(gap.material_change, false);
+  }
+  const revisedAt = (revision_created_at: string) => inspect([{...revised, request_control: {revision_created_at}}]);
+  assert.equal(revisedAt("2026-12-05T02:00:01Z").material_change, false);
+  assert.equal(revisedAt("2026-12-05T02:00:00Z").material_change, true);
+  const fresh = {...current, linked_activity: ["2026-12-05T05:00:00Z"]};
+  const prior = inspect([current]);
+  assert.equal(prior.material_change, true);
+  assert.equal(inspect([fresh], prior.result_hash).material_change, false);
+  assert.equal(inspect([{...fresh, request_revision: 2, return_replies: [
+    {phase: "conclusion", request_revision: 1, recorded_at: "2026-12-05T05:00:00Z"},
+  ]}]).material_change, true);
+  for (const gap of [{agent_id: ""}, {evidence_unavailable: true}, {inbox_state: "receipt_unavailable"},
+    {decision: {status: "adopt"}}, {linked_todos: [{status: "unknown"}]}]) {
+    const result = inspect([{...current, ...gap}], prior.result_hash);
+    assert.equal(result.observation_incomplete, true);
+    assert.equal(result.result_hash, prior.result_hash);
+    assert.equal(result.material_change, false);
+  }
+  const waiting = {...current, inbox_state: "settled", agenda: {step: "await_return_delivery"}};
+  assert.equal(inspect([waiting]).observation_incomplete, true);
+  const inTransit = inspect([{...waiting, return_replies: [
+    {phase: "conclusion", request_revision: 1, status: "queued"},
+  ]}]);
+  assert.equal(inTransit.observation_incomplete, false);
+  assert.equal(inTransit.material_change, false);
+  const transit = inTransit.delegation_buckets as Record<string, Record<string, unknown>[]>;
+  assert.equal(transit.active_healthy[0].auto_nudge_eligible, false);
+  assert.equal(transit.newly_concluded.length, 0);
+  const mixed = inspect([
+    {...waiting, request_id: "e".repeat(64)},
+    {...current, linked_todos: [{todo_id: "cart-1", status: "open", title: "private title"}],
+      evidence_refs: ["ref-1"], remaining_work: {summary: "private details"}},
+  ]);
+  assert.equal(mixed.material_change, true);
+  const buckets = mixed.delegation_buckets as Record<string, Record<string, unknown>[]>;
+  assert.equal((mixed.delegation_summary as Record<string, unknown>).unknown_count, 1);
+  assert.equal(buckets.newly_concluded.length, 0);
+  assert.equal(buckets.stalled_in_flight.length, 1);
+  assert.equal(buckets.stalled_in_flight[0].has_remaining_work, true);
+  assert.deepEqual(buckets.stalled_in_flight[0].linked_todo_ids, ["cart-1"]);
+  assert.deepEqual(buckets.stalled_in_flight[0].evidence_refs, ["ref-1"]);
+  assert.doesNotMatch(JSON.stringify(mixed), /private/);
+  const gated = {...current, owner_user_gate_open: true};
+  assert.equal(inspect([gated]).material_change, false);
+  assert.equal(inspect([current, {...gated, request_id: "d".repeat(64)}], prior.result_hash).material_change, false);
+});
+
+test("a scoped owner decision blocks only its recipient and a saved reminder is not sent again", () => {
+  const row = {request_id: "a".repeat(64), goal_id: "site", agent_id: "writer", delivery: {at: "2026-06-01T03:00:00Z"}};
+  const result = observeStewardSignalMonitor({
+    signal_scope: {schema_version: "steward_signal_monitor_scope_v0", include_portfolio: false, include_inbox: false,
+      delegation_filter: {max_auto_nudges_per_phase: 3}},
+    observed_at: "2026-06-01T09:00:00Z",
+    delegation_snapshot: {goals: [{goal_id: "site", attention: [
+      {role: "user", task_class: "user_action", status: "open"},
+      {role: "user", task_class: "user_gate", status: "open", blocks_agent: "reviewer"},
+    ]}], items: [row, {...row, request_id: "b".repeat(64), agent_id: "reviewer"},
+      {...row, request_id: "c".repeat(64), agent_id: "editor", followup_key: "c".repeat(64) + ".1.unacknowledged"}]},
+  });
+  const buckets = result.delegation_buckets as Record<string, Record<string, unknown>[]>;
+  assert.deepEqual(buckets.stalled_unacknowledged.filter(item => item.auto_nudge_eligible).map(item => item.agent_id), ["writer"]);
 });

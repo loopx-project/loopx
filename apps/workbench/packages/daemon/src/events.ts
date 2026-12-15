@@ -13,6 +13,7 @@ export type EventType =
   /** Current conversation changed; clients reload history without rewinding the SSE cursor. */
   | 'thread.historyChanged'
   | 'turn.started'
+  | 'turn.steered'
   /** Request milestones, with elapsedMs and sincePreviousPhaseMs assigned by the hub. */
   | 'turn.phase'
   | 'turn.done'
@@ -38,6 +39,8 @@ export type EventType =
   | 'usage.sample'
   /** The thread's native goal changed or was cleared; the card reads it. */
   | 'goal.updated'
+  | 'goal_surface.changed'
+  | 'goal_inline_turns.updated'
   | 'approval.request'
   | 'approval.resolved'
   /** Deferred model capabilities changed. Broadcast only, never stored in an event log. */

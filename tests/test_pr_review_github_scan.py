@@ -855,8 +855,12 @@ def test_required_review_history_recovers_without_inventing_coverage(
     assert item["review_conclusion"]["verdict"] == verdict
     assert packet["result_completeness"]["complete"] is recovered
     if recovered:
-        expected = "qualify_pull_request_merge_readiness" if approved else "rereview_pull_request_exact_head"
-        assert item["review_action_kind"] == expected
+        assert item["review_conclusion"]["valid"] is True
+        assert item["review_action_kind"] == ("qualify_pull_request_merge_readiness" if approved else None)
+        if not approved:
+            assert item["review_plan"] is None
+            assert item["evidence_commands"] == []
+            assert "retry" not in item["review_goal"]
     else:
         assert item["review_action_kind"] is None
         assert item["review_plan"] is None

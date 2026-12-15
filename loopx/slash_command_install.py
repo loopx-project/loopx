@@ -50,7 +50,7 @@ from .slash_command_files import (
     target_status as _target_status,
 )
 from .slash_commands import build_slash_command_catalog
-from .zcode_goal_mode import zcode_home as _zcode_home
+from .hosts.zcode_goal_mode import zcode_home as _zcode_home
 
 SCHEMA_VERSION = "loopx_slash_command_install_v0"
 OPENCODE_GOAL_DEPENDENCIES = {
@@ -212,7 +212,7 @@ def _command_prompt_specs(
         else None
     )
     antigravity_resident_instruction = (
-        f"For an Antigravity App fixed resident session (`antigravity-app` / `agy`), read `<user_information>` `Conversation ID` (or `$ANTIGRAVITY_CONVERSATION_ID`), bind it once via `{cli_bin} bind-agent-thread --goal-id <goal-id> --thread-id <conversation-id> --host-surface agy --agent-id <agent-id> --with-agy-hooks --execute` and `{cli_bin} sync-global` (updating `~/.gemini/config/hooks.json` `Stop` recovery with the active `{cli_bin}` path and `--conversation-id`; do not create a `new-conversation` `sidecar.json` for a fixed session). On every wake, run `{cli_bin} --format json heartbeat-prompt --thin --runtime-profile antigravity_app --goal-id <goal-id> --agent-id <agent-id>`, follow `task_body` only when `ok=true`, perform peer code/doc edits and `quota should-run` inside an isolated `.worktrees/` git worktree (keeping the main checkout clean for `workspace_guard`), and before ending every turn (settled, `waiting_external`, or idle) unless stopped, call `schedule(DurationSeconds=max(180, recommended_interval_minutes * 60), TimerCondition=\"any\", Prompt=...)` (`180`s floor; `3 -> 6 -> 10`m backoff) without shell `sleep`."
+        f"For an Antigravity App fixed resident session (`antigravity-app` / `agy`), read `<user_information>` `Conversation ID` (or `$ANTIGRAVITY_CONVERSATION_ID`), bind it once via `{cli_bin} bind-agent-thread --goal-id <goal-id> --thread-id <conversation-id> --host-surface agy --agent-id <agent-id> --with-agy-hooks --with-agy-watchdog --execute` on macOS (omit `--with-agy-watchdog` on non-macOS) and `{cli_bin} sync-global` (updating `~/.gemini/config/hooks.json` `Stop` recovery and macOS `~/Library/LaunchAgents/com.loopx.agy-watchdog.<digest>.plist` with the active `{cli_bin}` path and `--conversation-id`; if already bound on macOS without a loaded `com.loopx.agy-watchdog.*` LaunchAgent, rerun that `bind-agent-thread` command immediately; do not create a `new-conversation` `sidecar.json` for a fixed session). On every wake, run `{cli_bin} --format json heartbeat-prompt --thin --runtime-profile antigravity_app --goal-id <goal-id> --agent-id <agent-id>`, follow `task_body` only when `ok=true`, perform peer code/doc edits and `quota should-run` inside an isolated `.worktrees/` git worktree (keeping the main checkout clean for `workspace_guard`), and before ending every turn (settled, `waiting_external`, or idle) unless stopped, call `schedule(DurationSeconds=max(180, recommended_interval_minutes * 60), TimerCondition=\"any\", Prompt=...)` (`180`s floor; `3 -> 6 -> 10`m backoff) without shell `sleep`."
         if host_surface in {"agy", "antigravity-app"}
         else None
     )
@@ -635,7 +635,7 @@ def _provisioned_mcp_interpreter() -> str | None:
     dedicated venv and one `mcp` dependency.
     """
     try:
-        from loopx.claude_goal_mode.scripts import install as claude_install
+        from loopx.hosts.claude_goal_mode.scripts import install as claude_install
     except ImportError:
         return None
     try:
@@ -670,7 +670,7 @@ def _mcp_command_for_script(script: Path) -> tuple[str, str] | None:
 def _loopx_mcp_command() -> tuple[str, str] | None:
     """The shared Claude-profile server Cursor registers."""
     try:
-        from loopx.claude_goal_mode.scripts import install as claude_install
+        from loopx.hosts.claude_goal_mode.scripts import install as claude_install
     except ImportError:
         return None
     return _mcp_command_for_script(Path(claude_install._p("mcp", "loopx_mcp.py")))

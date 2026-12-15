@@ -1,21 +1,71 @@
-import { mergeManagerWorkStep, type ManagerWorkStep } from './manager-steps';
+import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, workActions, type ManagerWorkStep } from './manager-steps';
 import { loopxApiPath } from './host-url';
 
 /**
  * The LoopX steward conversation, on the Python manager service, read through the workbench proxy
- * (`/api/loopx/api/chat/*`). One session per person (context_kind "manager"), turns streamed over
+ * (`/api/loopx/api/chat/*`). Portfolio and Goal conversations share history and turns streamed over
  * SSE. The event stream carries the core's own words; unknown kinds pass through as-is instead of
  * being dropped, so a newer core never renders as silence.
  */
 
+export interface ChatImage {
+  name: string;
+  data_url: string;
+}
+
 /** One stored message of the manager conversation, as the session snapshot serves it. */
 export interface ManagerMessage {
   origin?: 'native_loopx';
+  delegations?: ManagerDelegation[];
+  images?: ChatImage[];
   id: string;
   role: 'user' | 'agent' | 'error';
   text: string;
   createdAt: string | null;
   turnId: string | null;
+}
+
+// Core supplies the audience-checked replies on the original message. Display
+// only the per-recipient summary, never a host dispatch or a guessed completion.
+export interface ManagerDelegation {
+  requestId: string;
+  goalId: string;
+  agentId: string;
+  purpose: string;
+  readStatus: string;
+  decision: string;
+  returnStatus: string | null;
+}
+
+function objectRow(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function readDelegations(message: Record<string, unknown>, goalId?: string): ManagerDelegation[] {
+  const rows = Array.isArray(message.collaborations) ? message.collaborations : [message.collaboration];
+  const out = new Map<string, ManagerDelegation>();
+  for (const value of rows) {
+    const row = objectRow(value);
+    if (row.schema_version !== 'collaboration_request_readback_v0'
+      || typeof row.request_id !== 'string' || !row.request_id
+      || typeof row.agent_id !== 'string' || !row.agent_id
+      || typeof row.goal_id !== 'string' || !row.goal_id || (goalId && row.goal_id !== goalId)) continue;
+    const purpose = objectRow(row.brief).purpose;
+    const returns = Array.isArray(row.returns) ? row.returns.map(objectRow) : [];
+    const conclusion = returns.filter(reply => reply.phase === 'conclusion'
+      && (row.request_revision === undefined
+        ? reply.request_revision === undefined || reply.request_revision === 1
+        : reply.request_revision === row.request_revision && Number.isInteger(row.request_revision))).at(-1);
+    out.set(row.request_id, {
+      requestId: row.request_id, goalId: row.goal_id, agentId: row.agent_id,
+      purpose: typeof purpose === 'string' ? purpose : '',
+      readStatus: typeof row.read_status === 'string' ? row.read_status : 'unavailable',
+      decision: typeof row.decision === 'string' ? row.decision : 'unavailable',
+      returnStatus: conclusion && !conclusion.error && typeof conclusion.status === 'string'
+        ? conclusion.status : conclusion ? 'unavailable' : null,
+    });
+  }
+  return [...out.values()];
 }
 
 /** One live activity event of a turn (agent.phase steps, answer deltas, turn bookkeeping). */
@@ -24,6 +74,9 @@ export interface ManagerEvent {
   kind: string;
   payload: Record<string, unknown>;
   replayAfter?: string;
+  createdAt?: string;
+  /** The compacted terminal checkpoint omits command text and output. */
+  stepOutcomes?: ReturnType<typeof compactWorkSummary>;
 }
 
 export type ManagerTurnState = 'idle' | 'sending' | 'streaming' | 'stopping';
@@ -36,9 +89,32 @@ export interface ManagerActiveTurn {
   startedAt: string | null;
 }
 
+export interface ManagerHistoryPage {
+  total: number;
+  offset: number;
+  prevCursor: string | null;
+  nextCursor: string | null;
+  order: 'tail' | 'forward';
+}
+
 export interface ManagerSessionSnapshot {
   messages: ManagerMessage[];
   activeTurn: ManagerActiveTurn | null;
+  historyPage: ManagerHistoryPage | null;
+}
+
+/** Number of recent messages loaded on initial Steward open and refresh. */
+export const DEFAULT_MANAGER_HISTORY_LIMIT = 30;
+
+/** Only receipts the next tail read could update justify a refresh. */
+export function hasPendingGoalReturns(messages: readonly ManagerMessage[] | null, goalId: string): boolean {
+  if (!messages) return false;
+  return messages.slice(-DEFAULT_MANAGER_HISTORY_LIMIT).some(message => message.delegations?.some(item => {
+    if (item.goalId !== goalId) return false;
+    if (item.returnStatus !== null) return item.returnStatus === 'queued';
+    return item.decision === 'pending' || item.decision === 'not_recorded'
+      || item.decision === 'adopt' || item.decision === 'defer';
+  }));
 }
 
 export interface ManagerTurn {
@@ -53,6 +129,8 @@ export interface ManagerTurn {
   steps: string[];
   /** Bounded live-only Core step details; stored history remains authoritative. */
   workSteps?: ManagerWorkStep[];
+  earlierSteps?: boolean;
+  workWindow?: WorkStepWindow;
   /** The answer text accumulated from answer.delta events. */
   answer: string;
   error: string | null;
@@ -76,6 +154,8 @@ export interface ManagerCapabilities {
   selectedAgentId: string | null;
   runtimeProfile: 'trusted_owner' | 'restricted' | null;
   selectionPolicy: 'preferred' | 'pinned' | 'flexible' | null;
+  endpointSource?: string | null;
+  configuredEndpoint?: string | null;
   eligibleEndpoints: string[];
   adapters: ManagerAdapter[];
   /** Available adapters the person can switch the steward to under the current policy. */
@@ -84,8 +164,64 @@ export interface ManagerCapabilities {
 
 export const TRUSTED_OWNER_ENDPOINTS = new Set(['codex', 'antigravity']);
 
-async function call<T>(token: string | undefined, path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(loopxApiPath(path), {
+export interface StewardHostContainerEnv {
+  search?: string;
+  hash?: string;
+  userAgent?: string;
+  hostContainer?: string | null;
+  hasAntigravityGlobal?: boolean;
+}
+
+/** Detect whether Workbench is mounted inside an Antigravity plugin/webview container. */
+export function detectStewardHostContainer(env?: StewardHostContainerEnv): 'antigravity' | null {
+  const hostAttr = env?.hostContainer ?? (typeof document !== 'undefined' ? document.documentElement?.dataset?.hostContainer : null);
+  if (typeof hostAttr === 'string' && hostAttr.trim().toLowerCase() === 'antigravity') return 'antigravity';
+
+  const hasGlobal = env?.hasAntigravityGlobal ?? (
+    typeof window !== 'undefined'
+    && Boolean((window as unknown as Record<string, unknown>).__ANTIGRAVITY__)
+  );
+  if (hasGlobal) return 'antigravity';
+
+  const search = env?.search ?? (typeof window !== 'undefined' ? window.location?.search ?? '' : '');
+  const hash = env?.hash ?? (typeof window !== 'undefined' ? window.location?.hash ?? '' : '');
+  for (const raw of [search, hash.includes('?') ? hash.slice(hash.indexOf('?')) : '']) {
+    if (!raw) continue;
+    try {
+      const params = new URLSearchParams(raw.startsWith('?') ? raw : `?${raw}`);
+      for (const key of ['host', 'container', 'host_container']) {
+        if (params.get(key)?.trim().toLowerCase() === 'antigravity') return 'antigravity';
+      }
+    } catch {
+      // Ignore malformed query/hash fragments.
+    }
+  }
+
+  const ua = env?.userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent ?? '' : '');
+  if (/\bAntigravity\b/i.test(ua)) return 'antigravity';
+  return null;
+}
+
+/**
+ * When opening the steward fails because the unconfigured shipped default (codex) is not installed,
+ * return the ready Antigravity adapter for one automatic recovery attempt. Never overrides an
+ * explicit machine configuration, pinned policy, or explicit user agent selection.
+ */
+export function selectUnconfiguredStewardAutoRecovery(
+  cause: unknown,
+  capabilities: ManagerCapabilities | null,
+  explicitlySelectedAgent?: string,
+): ManagerAdapter | null {
+  if (explicitlySelectedAgent || !capabilities) return null;
+  if (!(cause instanceof ManagerError) || cause.code !== 'agent_endpoint_unavailable') return null;
+  if (capabilities.selectionPolicy === 'pinned') return null;
+  if (capabilities.endpointSource !== 'product_default') return null;
+  if (capabilities.configuredEndpoint) return null;
+  return capabilities.availableAlternatives.find(a => a.available && a.agentId === 'antigravity') ?? null;
+}
+
+async function call<T>(token: string | undefined, path: string, init: RequestInit = {}, hostId?: string | null): Promise<T> {
+  const res = await fetch(loopxApiPath(path, hostId), {
     ...init,
     headers: { Authorization: `Bearer ${token ?? ''}`, ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...init.headers },
   });
@@ -102,25 +238,69 @@ export async function openManagerSession(
   token: string | undefined,
   signal?: AbortSignal,
   agentId?: string,
-): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null }> {
+  hostContainer: 'antigravity' | null = detectStewardHostContainer(),
+): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null; historyPage: ManagerHistoryPage | null }> {
   const created = await call<{ session_id: string }>(token, '/api/loopx/api/chat/sessions', {
-    method: 'POST', body: JSON.stringify({ context_kind: 'manager', ...(agentId ? { agent_id: agentId } : {}) }), signal,
+    method: 'POST',
+    headers: !agentId && hostContainer ? { 'X-LoopX-Host-Container': hostContainer } : undefined,
+    body: JSON.stringify({ context_kind: 'manager', ...(agentId ? { agent_id: agentId } : {}) }),
+    signal,
   });
   if (!created.session_id) throw new ManagerError(502, 'bad_session_answer', 'the core did not name the manager session');
   const snapshot = await readManagerSessionSnapshot(token, created.session_id, signal);
-  return { sessionId: created.session_id, messages: snapshot.messages, activeTurn: snapshot.activeTurn };
+  return {
+    sessionId: created.session_id,
+    messages: snapshot.messages,
+    activeTurn: snapshot.activeTurn,
+    historyPage: snapshot.historyPage,
+  };
+}
+
+function requireGoalCoordinator(raw: unknown, sessionId: string, goalId: string) {
+  const session = objectRow(raw);
+  if (session.session_id !== sessionId || session.goal_id !== goalId
+    || session.channel_id !== 'goal.' + goalId || session.managed_agent_id != null) {
+    throw new ManagerError(409, 'wrong_goal_session', 'The original Goal conversation is unavailable.');
+  }
+}
+
+/** A Goal steward coordinates registered members. No worker selection, portfolio fallback or host override. */
+export async function openGoalStewardSession(token: string | undefined, goalId: string, signal?: AbortSignal) {
+  if (!goalId.trim()) throw new ManagerError(400, 'missing_goal', 'Select a Goal.');
+  const opened = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/sessions', {
+    method: 'POST', body: JSON.stringify({ context_kind: 'goal', goal_id: goalId }), signal,
+  });
+  const sessionId = opened.session_id;
+  if (typeof sessionId !== 'string' || !sessionId || opened.goal_id !== goalId || opened.context_kind !== 'goal') {
+    throw new ManagerError(409, 'wrong_goal_session', 'The original Goal conversation is unavailable.');
+  }
+  requireGoalCoordinator(opened.session, sessionId, goalId);
+  const snapshot = await readManagerSessionSnapshot(token, sessionId, signal, { goalId });
+  return {sessionId, ...snapshot, historyPage: snapshot.historyPage ?? null};
 }
 
 /** Read the core's adapter readiness and steward channel policy when opening the steward fails. */
-export async function readManagerCapabilities(token: string | undefined, failedAgentId?: string | null, signal?: AbortSignal): Promise<ManagerCapabilities | null> {
+export async function readManagerCapabilities(
+  token: string | undefined,
+  failedAgentId?: string | null,
+  signal?: AbortSignal,
+  hostContainer: 'antigravity' | null = detectStewardHostContainer(),
+): Promise<ManagerCapabilities | null> {
   try {
-    const raw = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/capabilities', { signal });
+    const raw = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/capabilities', {
+      headers: hostContainer ? { 'X-LoopX-Host-Container': hostContainer } : undefined,
+      signal,
+    });
     const manager = typeof raw.manager === 'object' && raw.manager !== null ? raw.manager as Record<string, unknown> : {};
     const runtime = typeof manager.runtime === 'object' && manager.runtime !== null ? manager.runtime as Record<string, unknown> : {};
     const binding = typeof manager.channel_binding === 'object' && manager.channel_binding !== null ? manager.channel_binding as Record<string, unknown> : {};
     const runtimeProfile = runtime.runtime_profile === 'trusted_owner' || runtime.runtime_profile === 'restricted' ? runtime.runtime_profile : null;
     const selectionPolicy = binding.selection_policy === 'preferred' || binding.selection_policy === 'pinned' || binding.selection_policy === 'flexible'
       ? binding.selection_policy : null;
+    const endpointSource = typeof binding.executor_endpoint_source === 'string' && binding.executor_endpoint_source
+      ? binding.executor_endpoint_source : null;
+    const configuredEndpoint = typeof binding.configured_endpoint === 'string' && binding.configured_endpoint
+      ? binding.configured_endpoint : null;
     const selectedAgentId = typeof binding.executor_endpoint === 'string' && binding.executor_endpoint ? binding.executor_endpoint : (failedAgentId ?? null);
     const eligibleEndpoints = Array.isArray(binding.eligible_endpoints)
       ? binding.eligible_endpoints.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
@@ -142,25 +322,27 @@ export async function readManagerCapabilities(token: string | undefined, failedA
     const availableAlternatives = selectionPolicy === 'pinned'
       ? []
       : adapters.filter(a => a.available && a.agentId !== excluded && (selectionPolicy !== 'flexible' || eligibleEndpoints.includes(a.agentId)));
-    return { selectedAgentId, runtimeProfile, selectionPolicy, eligibleEndpoints, adapters, availableAlternatives };
+    return { selectedAgentId, runtimeProfile, selectionPolicy, endpointSource, configuredEndpoint, eligibleEndpoints, adapters, availableAlternatives };
   } catch {
     return null;
   }
 }
 
-async function applyMachineNamespace(token: string | undefined, namespace: string, namespaceConfiguration: Record<string, unknown>, signal?: AbortSignal): Promise<string | null> {
-  const preview = await call<{ plan_revision?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/preview', {
+export async function applyMachineNamespace(token: string | undefined, namespace: string, namespaceConfiguration: Record<string, unknown>, signal?: AbortSignal,
+  source?: { revision: string; hostId: string | null }): Promise<string | null> {
+  const preview = await call<{ plan_revision?: unknown; current_revision?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/preview', {
     method: 'POST',
     body: JSON.stringify({ namespace, operation: 'upsert', namespace_configuration: namespaceConfiguration }),
     signal,
-  });
+  }, source?.hostId);
+  if (source && preview.current_revision !== source.revision) return null;
   const revision = typeof preview.plan_revision === 'string' ? preview.plan_revision : '';
   if (!revision) return null;
   const applied = await call<{ transaction_id?: unknown; rollback_id?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/apply', {
     method: 'POST',
     body: JSON.stringify({ namespace, operation: 'upsert', namespace_configuration: namespaceConfiguration, expected_plan_revision: revision }),
     signal,
-  });
+  }, source?.hostId);
   if (typeof applied.transaction_id === 'string' && applied.transaction_id) return applied.transaction_id;
   if (typeof applied.rollback_id === 'string' && applied.rollback_id) return applied.rollback_id;
   return null;
@@ -197,7 +379,7 @@ export async function switchManagerAgent(
   agentId: string,
   capabilities?: ManagerCapabilities | null,
   signal?: AbortSignal,
-): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null }> {
+): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null; historyPage: ManagerHistoryPage | null }> {
   const priorProfile = capabilities?.runtimeProfile;
   let runtimeTransactionId: string | null = null;
 
@@ -229,7 +411,7 @@ export function buildManagerTurnEventsPath(sessionId: string, turnId: string): s
 }
 
 function parseTimestampIso(raw: unknown): string | null {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return new Date(raw).toISOString();
+  if (typeof raw === 'number' && Number.isFinite(new Date(raw).getTime())) return new Date(raw).toISOString();
   if (typeof raw === 'string' && raw.trim()) {
     const ms = Date.parse(raw);
     return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
@@ -286,17 +468,319 @@ export function parseManagerActiveTurn(sessionId: string, raw: unknown): Manager
   return null;
 }
 
+export function parseManagerHistoryPage(raw: unknown): ManagerHistoryPage | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const page = raw as Record<string, unknown>;
+  const total = typeof page.total === 'number' && Number.isInteger(page.total) && page.total >= 0 ? page.total : null;
+  const offset = typeof page.offset === 'number' && Number.isInteger(page.offset) && page.offset >= 0 ? page.offset : null;
+  if (total === null || offset === null) return null;
+  const prevCursor = typeof page.prev_cursor === 'string' && page.prev_cursor.trim() ? page.prev_cursor.trim() : null;
+  const nextCursor = typeof page.next_cursor === 'string' && page.next_cursor.trim() ? page.next_cursor.trim() : null;
+  const order = page.order === 'tail' ? 'tail' : 'forward';
+  return { total, offset, prevCursor, nextCursor, order };
+}
+
+export interface ManagerHistoryGap {
+  /** Contiguous older messages already expanded before a disjoint tail refresh. */
+  prefixMessages: ManagerMessage[];
+  /** Pagination state of `prefixMessages`, restored once the gap bridges back into it. */
+  prefixHistoryPage: ManagerHistoryPage | null;
+}
+
+export interface ManagerHistoryReconcileResult {
+  messages: ManagerMessage[];
+  historyPage: ManagerHistoryPage | null;
+  gap: ManagerHistoryGap | null;
+  expandedOlder: boolean;
+}
+
+/**
+ * Merge a freshly fetched latest window into an already-expanded Steward history without
+ * duplicating overlapping rows or losing older pages loaded earlier in this session.
+ */
+export function mergeManagerMessages(
+  existing: readonly ManagerMessage[] | null,
+  latest: readonly ManagerMessage[],
+): ManagerMessage[] {
+  if (!existing || existing.length === 0) return [...latest];
+  if (latest.length === 0) return [];
+  const firstLatestId = latest[0]?.id;
+  if (!firstLatestId) return [...latest];
+  const overlapIdx = existing.findIndex(item => item.id === firstLatestId);
+  if (overlapIdx < 0) return [...latest];
+  if (overlapIdx === 0) return [...latest];
+  const latestIds = new Set(latest.map(item => item.id).filter(Boolean));
+  const preservedOlder = existing.slice(0, overlapIdx).filter(item => !item.id || !latestIds.has(item.id));
+  return [...preservedOlder, ...latest];
+}
+
+/** Prepend an older history page ahead of currently displayed messages without duplicates. */
+export function prependOlderManagerMessages(
+  older: readonly ManagerMessage[],
+  current: readonly ManagerMessage[] | null,
+): ManagerMessage[] {
+  if (!current || current.length === 0) return [...older];
+  if (older.length === 0) return [...current];
+  const currentIds = new Set(current.map(item => item.id).filter(Boolean));
+  const uniqueOlder = older.filter(item => !item.id || !currentIds.has(item.id));
+  return [...uniqueOlder, ...current];
+}
+
+function appendUniqueMessages(
+  prefix: readonly ManagerMessage[],
+  suffix: readonly ManagerMessage[],
+): ManagerMessage[] {
+  if (prefix.length === 0) return [...suffix];
+  if (suffix.length === 0) return [...prefix];
+  const prefixIds = new Set(prefix.map(item => item.id).filter(Boolean));
+  const uniqueSuffix = suffix.filter(item => !item.id || !prefixIds.has(item.id));
+  return [...prefix, ...uniqueSuffix];
+}
+
+function findOverlapIndex(
+  haystack: readonly ManagerMessage[],
+  needleFirst: ManagerMessage | undefined,
+): number {
+  const id = needleFirst?.id;
+  if (!id) return -1;
+  return haystack.findIndex(item => item.id === id);
+}
+
+/**
+ * Reconcile a newly fetched latest tail snapshot against the currently displayed Steward history.
+ * - Overlapping windows preserve already-expanded older messages seamlessly.
+ * - Disjoint windows (more than one full page of new messages while away) retain the expanded
+ *   older prefix AND adopt the incoming tail's `prevCursor` so the user can backfill the gap
+ *   in exact chronological order without losing earlier messages or the load-earlier control.
+ */
+export function reconcileManagerSnapshot(state: {
+  existing: readonly ManagerMessage[] | null;
+  currentHistoryPage: ManagerHistoryPage | null;
+  gap: ManagerHistoryGap | null;
+  expandedOlder: boolean;
+  snapshotMessages: readonly ManagerMessage[];
+  snapshotHistoryPage: ManagerHistoryPage | null;
+}): ManagerHistoryReconcileResult {
+  const { existing, currentHistoryPage, gap, expandedOlder, snapshotMessages, snapshotHistoryPage } = state;
+  if (!expandedOlder || !existing || existing.length === 0) {
+    return {
+      messages: [...snapshotMessages],
+      historyPage: snapshotHistoryPage,
+      gap: null,
+      expandedOlder: false,
+    };
+  }
+  if (snapshotMessages.length === 0) {
+    return {
+      messages: [],
+      historyPage: snapshotHistoryPage,
+      gap: null,
+      expandedOlder: false,
+    };
+  }
+
+  if (gap) {
+    const prefix = gap.prefixMessages;
+    const currentTail = existing.slice(prefix.length);
+    const prefixOverlap = findOverlapIndex(prefix, snapshotMessages[0]);
+    if (prefixOverlap >= 0) {
+      return {
+        messages: mergeManagerMessages(prefix, snapshotMessages),
+        historyPage: gap.prefixHistoryPage,
+        gap: null,
+        expandedOlder: true,
+      };
+    }
+    const prefixStartInLatest = findOverlapIndex(snapshotMessages, prefix[0]);
+    if (prefixStartInLatest >= 0) {
+      return {
+        messages: [...snapshotMessages],
+        historyPage: snapshotHistoryPage,
+        gap: null,
+        expandedOlder: true,
+      };
+    }
+    const tailOverlap = findOverlapIndex(currentTail, snapshotMessages[0]);
+    if (tailOverlap >= 0) {
+      const mergedTail = mergeManagerMessages(currentTail, snapshotMessages);
+      return {
+        messages: appendUniqueMessages(prefix, mergedTail),
+        historyPage: currentHistoryPage,
+        gap,
+        expandedOlder: true,
+      };
+    }
+    const tailStartInLatest = findOverlapIndex(snapshotMessages, currentTail[0]);
+    if (tailStartInLatest >= 0) {
+      return {
+        messages: appendUniqueMessages(prefix, snapshotMessages),
+        historyPage: snapshotHistoryPage,
+        gap,
+        expandedOlder: true,
+      };
+    }
+    // Latest jumped ahead of the previous disjoint tail too: keep the original expanded prefix
+    // and adopt the newest window's prevCursor so one contiguous cursor chain backfills everything.
+    if (snapshotHistoryPage?.prevCursor) {
+      return {
+        messages: appendUniqueMessages(prefix, snapshotMessages),
+        historyPage: snapshotHistoryPage,
+        gap,
+        expandedOlder: true,
+      };
+    }
+    return {
+      messages: [...snapshotMessages],
+      historyPage: snapshotHistoryPage,
+      gap: null,
+      expandedOlder: false,
+    };
+  }
+
+  const overlapIdx = findOverlapIndex(existing, snapshotMessages[0]);
+  if (overlapIdx >= 0) {
+    return {
+      messages: mergeManagerMessages(existing, snapshotMessages),
+      historyPage: currentHistoryPage,
+      gap: null,
+      expandedOlder: true,
+    };
+  }
+  const existingStartInLatest = findOverlapIndex(snapshotMessages, existing[0]);
+  if (existingStartInLatest >= 0) {
+    return {
+      messages: [...snapshotMessages],
+      historyPage: snapshotHistoryPage,
+      gap: null,
+      expandedOlder: true,
+    };
+  }
+
+  // Disjoint tail window: preserve the expanded history prefix and expose the incoming prevCursor
+  // so the operator can bridge the gap without losing already-expanded messages.
+  if (snapshotHistoryPage?.prevCursor) {
+    const prefixMessages = [...existing];
+    return {
+      messages: appendUniqueMessages(prefixMessages, snapshotMessages),
+      historyPage: snapshotHistoryPage,
+      gap: { prefixMessages, prefixHistoryPage: currentHistoryPage },
+      expandedOlder: true,
+    };
+  }
+
+  return {
+    messages: [...snapshotMessages],
+    historyPage: snapshotHistoryPage,
+    gap: null,
+    expandedOlder: false,
+  };
+}
+
+/**
+ * Apply an older page fetched via `loadOlderManagerHistory`.
+ * When filling a disjoint gap created by a large foreground jump, splice the older page right
+ * before the disjoint tail and close the gap once it bridges back into `gap.prefixMessages`.
+ */
+export function applyOlderManagerHistoryPage(state: {
+  current: readonly ManagerMessage[] | null;
+  gap: ManagerHistoryGap | null;
+  olderMessages: readonly ManagerMessage[];
+  olderHistoryPage: ManagerHistoryPage | null;
+}): ManagerHistoryReconcileResult {
+  const { current, gap, olderMessages, olderHistoryPage } = state;
+  if (!gap) {
+    return {
+      messages: prependOlderManagerMessages(olderMessages, current),
+      historyPage: olderHistoryPage,
+      gap: null,
+      expandedOlder: true,
+    };
+  }
+
+  const prefix = gap.prefixMessages;
+  const currentTail = current ? current.slice(prefix.length) : [];
+  const prefixOverlap = findOverlapIndex(prefix, olderMessages[0]);
+  if (prefixOverlap >= 0) {
+    const bridgedPrefix = mergeManagerMessages(prefix, olderMessages);
+    return {
+      messages: prependOlderManagerMessages(bridgedPrefix, currentTail),
+      historyPage: gap.prefixHistoryPage,
+      gap: null,
+      expandedOlder: true,
+    };
+  }
+
+  const prefixStartInOlder = findOverlapIndex(olderMessages, prefix[0]);
+  if (prefixStartInOlder >= 0) {
+    return {
+      messages: prependOlderManagerMessages(olderMessages, currentTail),
+      historyPage: olderHistoryPage,
+      gap: null,
+      expandedOlder: true,
+    };
+  }
+
+  // Even if `olderMessages` reached offset 0 without overlapping (e.g. truncated prefix), close the gap.
+  if (!olderHistoryPage?.prevCursor) {
+    return {
+      messages: prependOlderManagerMessages(olderMessages, currentTail),
+      historyPage: olderHistoryPage,
+      gap: null,
+      expandedOlder: true,
+    };
+  }
+
+  const extendedTail = prependOlderManagerMessages(olderMessages, currentTail);
+  return {
+    messages: appendUniqueMessages(prefix, extendedTail),
+    historyPage: olderHistoryPage,
+    gap,
+    expandedOlder: true,
+  };
+}
+
 /** Read the stored conversation and any currently running turn from `GET /api/chat/sessions/:id`. */
 export async function readManagerSessionSnapshot(
   token: string | undefined,
   sessionId: string,
   signal?: AbortSignal,
+  options: { limit?: number; cursor?: string | null; goalId?: string } = {},
 ): Promise<ManagerSessionSnapshot> {
-  const snapshot = await call<Record<string, unknown>>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}`, { signal });
+  const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? DEFAULT_MANAGER_HISTORY_LIMIT)));
+  const cursor = options.cursor?.trim() || null;
+  const basePath = `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}`;
+  const params = new URLSearchParams({ message_limit: String(limit), message_order: 'tail' });
+  if (cursor) params.set('message_cursor', cursor);
+  let snapshot: Record<string, unknown>;
+  try {
+    snapshot = await call<Record<string, unknown>>(token, `${basePath}?${params}`, { signal });
+  } catch (cause) {
+    // Older Core services predating `message_order=tail` return HTTP 400; fall back gracefully once.
+    if (!cursor && cause instanceof ManagerError && cause.status === 400) {
+      snapshot = await call<Record<string, unknown>>(token, basePath, { signal });
+    } else {
+      throw cause;
+    }
+  }
+  if (options.goalId) requireGoalCoordinator(snapshot.session, sessionId, options.goalId);
   return {
-    messages: parseManagerHistory(snapshot.messages),
+    messages: parseManagerHistory(snapshot.messages, { goalId: options.goalId }),
     activeTurn: parseManagerActiveTurn(sessionId, snapshot),
+    historyPage: parseManagerHistoryPage(snapshot.message_page),
   };
+}
+
+/** Load one older page of stored Steward messages using the `prevCursor` from the previous read. */
+export async function loadOlderManagerHistory(
+  token: string | undefined,
+  sessionId: string,
+  cursor: string,
+  signal?: AbortSignal,
+  limit = DEFAULT_MANAGER_HISTORY_LIMIT,
+  goalId?: string,
+): Promise<{ messages: ManagerMessage[]; historyPage: ManagerHistoryPage | null }> {
+  const snapshot = await readManagerSessionSnapshot(token, sessionId, signal, { limit, cursor, goalId });
+  return { messages: snapshot.messages, historyPage: snapshot.historyPage };
 }
 
 /** The stored conversation, oldest first, ready to render before any new turn runs. */
@@ -304,7 +788,17 @@ export async function readManagerHistory(token: string | undefined, sessionId: s
   return (await readManagerSessionSnapshot(token, sessionId, signal)).messages;
 }
 
-export function parseManagerHistory(raw: unknown): ManagerMessage[] {
+function chatImages(raw: unknown): ChatImage[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 4).flatMap(row => {
+    const data = row?.data_url;
+    if (typeof data !== 'string' || data.length > 7_000_000
+      || !/^data:image\/(?:png|jpeg|gif|webp);base64,[a-zA-Z0-9+/=]+$/.test(data)) return [];
+    return [{ data_url: data, name: typeof row.name === 'string' ? row.name.slice(0, 180) : '' }];
+  });
+}
+
+export function parseManagerHistory(raw: unknown, { goalId, includeImages = false }: { goalId?: string; includeImages?: boolean } = {}): ManagerMessage[] {
   if (!Array.isArray(raw)) return [];
   const out: ManagerMessage[] = [];
   for (const item of raw) {
@@ -312,10 +806,14 @@ export function parseManagerHistory(raw: unknown): ManagerMessage[] {
     const record = item as Record<string, unknown>;
     const role = record.role === 'user' || record.role === 'agent' || record.role === 'error' ? record.role : null;
     const text = typeof record.text === 'string' ? record.text : '';
-    if (!role || !text.trim()) continue;
+    const images = includeImages && role === 'user' ? chatImages(record.attachments) : [];
+    const delegations = readDelegations(record, goalId);
+    if (!role || (!text.trim() && !delegations.length && !images.length)) continue;
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
+      ...(delegations.length ? {delegations} : {}),
+      ...(images.length ? { images } : {}),
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,
       turnId: typeof record.turn_id === 'string' ? record.turn_id : null,
@@ -325,9 +823,16 @@ export function parseManagerHistory(raw: unknown): ManagerMessage[] {
 }
 
 /** Submit a turn; the core answers 202 with the turn and its event stream. */
-export async function sendManagerTurn(token: string | undefined, sessionId: string, text: string, clientTurnId: string, signal?: AbortSignal): Promise<{ turnId: string; eventsPath: string }> {
+export async function sendManagerTurn(
+  token: string | undefined, sessionId: string, text: string, clientTurnId: string,
+  signal?: AbortSignal, attachments?: ChatImage[],
+): Promise<{ turnId: string; eventsPath: string }> {
   const accepted = await call<{ turn_id?: string; events_url?: string }>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns`, {
-    method: 'POST', body: JSON.stringify({ message: text, client_turn_id: clientTurnId }), signal,
+    method: 'POST', signal,
+    body: JSON.stringify({
+      message: text, client_turn_id: clientTurnId,
+      ...(attachments?.length ? { attachments: attachments.map((image, i) => ({ ...image, id: clientTurnId + '-' + i })) } : {}),
+    }),
   });
   if (!accepted.turn_id || !accepted.events_url) throw new ManagerError(502, 'bad_turn_answer', 'the core did not name the turn');
   return { turnId: accepted.turn_id, eventsPath: proxyPathOfCorePath(accepted.events_url) };
@@ -349,12 +854,27 @@ export type ManagerEventListener = (event: ManagerEvent) => void;
 export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): ManagerTurn {
   const payload = event.payload ?? {};
   switch (event.kind) {
+    case 'turn.started':
+      // Reconnecting to an active turn can supply only its id. The replay
+      // supplies the original start rather than the time the page opened.
+      return event.createdAt && (!turn.startedAt || Date.parse(event.createdAt) < Date.parse(turn.startedAt))
+        ? { ...turn, startedAt: event.createdAt } : turn;
     case 'agent.phase': {
       const label = typeof payload.label === 'string' ? payload.label : '';
 
       // The core announces each step at least twice (started, completed); consecutive repeats are one step.
       const steps = !label ? turn.steps : turn.steps.length && turn.steps[turn.steps.length - 1] === label ? turn.steps : [...turn.steps, label].slice(-80);
-      return { ...turn, steps, workSteps: mergeManagerWorkStep(turn.workSteps, payload.step) };
+      // A distinct action separates a visible progress note from the next
+      // answer. A status update or a chunk of tool output does not.
+      if (!payload.step) return { ...turn, steps };
+      const actions = new Map(turn.workSteps?.map(step => [step.id, step]));
+      const workWindow = new WorkStepWindow(LIVE_WORK_LIMIT, turn.workWindow);
+      const inserted = recordManagerWorkStep(actions, payload.step, turn.answer, workWindow);
+      return {
+        ...turn, steps, workSteps: [...actions.values()], workWindow,
+        answer: inserted ? '' : turn.answer,
+        ...(workWindow.partial ? { earlierSteps: true } : {}),
+      };
     }
     case 'answer.delta': {
       const text = typeof payload.text === 'string' ? payload.text : '';
@@ -365,13 +885,13 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
       const response = payload.response as { message?: unknown } | undefined;
       const answer = typeof response?.message === 'string' && response.message ? response.message : turn.answer;
       return event.kind === 'turn.completed'
-        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], answer }
+        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, answer }
         : { ...turn, answer };
     }
     case 'turn.interrupted':
-      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [] };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined };
     case 'turn.failed':
-      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], error: errorMessage(payload) ?? 'turn failed' };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, error: errorMessage(payload) ?? 'turn failed' };
     default:
       return turn;
   }
@@ -386,6 +906,49 @@ function errorMessage(payload: Record<string, unknown>): string | null {
 
 /** The turn statuses after which the core closes the event stream. */
 const TERMINAL_KINDS = new Set(['turn.completed', 'turn.failed', 'turn.interrupted']);
+
+/** Replay public activity on demand. The stored answer remains the only final response. */
+export async function readManagerWork(token: string | undefined, sessionId: string, turnId: string, signal: AbortSignal) {
+  const path = buildManagerTurnEventsPath(sessionId, turnId);
+  const actions = new Map<string, ManagerWorkStep>();
+  let startedAt: string | undefined;
+  let endedAt: string | undefined;
+  let completed = false;
+  let partial = false;
+  let summary: ManagerEvent['stepOutcomes'];
+  let pending = '';
+  const workWindow = new WorkStepWindow(2048);
+  await streamManagerEvents(token, path, {
+    signal,
+    onEvent(event) {
+      if (signal.aborted) return;
+      if (event.kind === 'turn.started') startedAt ??= event.createdAt;
+      if (event.kind === 'answer.delta' && typeof event.payload.text === 'string') {
+        const remaining = WORK_NOTE_LIMIT + 1 - pending.length;
+        if (remaining > 0) pending += event.payload.text.slice(0, remaining);
+      }
+      if (event.kind === 'answer.final') pending = '';
+      if (event.kind === 'agent.phase' && recordManagerWorkStep(actions, event.payload.step, pending, workWindow)) {
+        if (pending.length > WORK_NOTE_LIMIT) partial = true;
+        pending = '';
+      }
+      if (TERMINAL_KINDS.has(event.kind)) {
+        completed = true;
+        endedAt = event.createdAt;
+        summary = event.stepOutcomes;
+      }
+    },
+  });
+  if (!completed || signal.aborted) throw new Error('Incomplete turn history');
+  const steps = [...actions.values()];
+  const commandsAndTools = workActions(steps);
+  if (steps.length || !summary?.count) summary = undefined;
+  return {
+    steps, partial: partial || workWindow.partial, startedAt, endedAt, outcomes: Boolean(summary),
+    count: summary?.count ?? commandsAndTools.length,
+    failed: summary?.failed ?? commandsAndTools.filter(step => step.state === 'failed').length,
+  };
+}
 
 /**
  * Read one turn's SSE stream with fetch (EventSource cannot send the proxy's Bearer token).
@@ -441,11 +1004,17 @@ export function parseSseFrame(frame: string): ManagerEvent | null {
   if (!kind || kind === 'heartbeat') return null;
   let payload: Record<string, unknown> = {};
   let replayAfter: string | undefined;
+  let createdAt: string | null = null;
+  let stepOutcomes: ManagerEvent['stepOutcomes'];
   if (data) {
     try {
       const parsed = JSON.parse(data);
       if (parsed && typeof parsed === 'object') {
         if (typeof parsed.replay_after === 'string') replayAfter = parsed.replay_after;
+        createdAt = parseTimestampIso(parsed.created_at);
+        if (TERMINAL_KINDS.has(kind) && Array.isArray(parsed.step_outcomes)) {
+          stepOutcomes = compactWorkSummary(parsed.step_outcomes);
+        }
         // The data frame carries the whole event envelope; its payload field is the event's own.
         const inner = (parsed as { payload?: unknown }).payload;
         payload = inner && typeof inner === 'object' ? inner as Record<string, unknown> : parsed as Record<string, unknown>;
@@ -453,5 +1022,10 @@ export function parseSseFrame(frame: string): ManagerEvent | null {
     } catch { /* the core's frames are JSON; a stray frame stays empty rather than failing the stream */ }
   }
   // The frame's own event field is the kind; the payload's copy of it stays in the payload.
-  return { id, kind, payload, ...(replayAfter === undefined ? {} : { replayAfter }) };
+  return {
+    id, kind, payload,
+    ...(replayAfter === undefined ? {} : { replayAfter }),
+    ...(createdAt ? { createdAt } : {}),
+    ...(stepOutcomes ? { stepOutcomes } : {}),
+  };
 }

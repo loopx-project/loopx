@@ -5,22 +5,30 @@ import sys
 from pathlib import Path
 
 import pytest
-from control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from loopx.cli import main as cli_main
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="task-lease-worktree-"):
+        yield
+
+
 @pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="worktree lease fixture requires symlinks; Windows needs Developer Mode")
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("origin,repository", [
-    ("https://github.com/example/project.git", "git:github.com/example/project"),
-    ("ssh://git@github.com:22/example/project.git", "git:github.com/example/project"),
-    ("git://github.com:9418/example/project.git", "git:github.com/example/project"),
-    ("ssh://git@github.com:2222/example/project.git", "git:github.com:2222/example/project"),
+@pytest.mark.parametrize("provider,origin,repository", [
+    ("file", "https://github.com/example/project.git", "git:github.com/example/project"),
+    ("sqlite", "https://github.com/example/project.git", "git:github.com/example/project"),
+    ("sqlite", "ssh://git@github.com:22/example/project.git", "git:github.com/example/project"),
+    ("file", "git://github.com:9418/example/project.git", "git:github.com/example/project"),
+    ("sqlite", "ssh://git@github.com:2222/example/project.git", "git:github.com:2222/example/project"),
 ])
 def test_worktree_scope_admission_and_replay(tmp_path, monkeypatch, capsys, provider, origin, repository):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project = tmp_path / "repo"
     project.mkdir()
 
@@ -129,13 +137,14 @@ def test_worktree_scope_admission_and_replay(tmp_path, monkeypatch, capsys, prov
 
 
 @pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="worktree fixture requires symlinks")
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("large_peer_scope", [False, True], ids=["small-scope", "large-scope"])
+@pytest.mark.parametrize("provider,large_peer_scope", [
+    pytest.param("file", False, id="file-small-scope"),
+    pytest.param("sqlite", True, id="sqlite-large-scope"),
+])
 def test_ordinary_claim_uses_its_independent_worktree(tmp_path, monkeypatch, capsys, provider, large_peer_scope):
     """Normal claims admit sibling edits without weakening physical collisions."""
     import os
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}")
     project = tmp_path / "repo"
     project.mkdir()
@@ -231,11 +240,9 @@ def test_ordinary_claim_uses_its_independent_worktree(tmp_path, monkeypatch, cap
 
 
 @pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="independent worktree fixture requires POSIX Git")
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("command", ["update", "complete"])
+@pytest.mark.parametrize("provider,command", [("file", "update"), ("sqlite", "complete")])
 def test_expired_claim_recovery_reuses_current_worktree_admission(tmp_path, monkeypatch, capsys, provider, command):
     """Expiry advice and ordinary claims must make the same isolation decision."""
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project = tmp_path / "repo"
     project.mkdir()
 

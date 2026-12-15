@@ -731,7 +731,7 @@ the change only needs a few Python tests.
 | Full Python suite, lint, integration tests or premerge / 完整 Python 测试、静态检查、集成测试或提交前验证 | `uv sync --extra test`; selected `semantic-vocabulary-drift-smoke.py` also needs root `npm ci --ignore-scripts` / 若选择全库语义检查，还需在根目录安装其 Node 依赖 |
 | Full control-plane TypeScript tests or coverage / 完整控制面 TypeScript 测试或覆盖率 | Root `npm ci` plus `uv sync --extra test` for Python subprocesses / 根目录 Node 依赖及测试子进程所需的 Python 环境 |
 | Control-plane typecheck / 控制面类型检查 | `npm ci` at the repository root / 仓库根目录 |
-| Dashboard build or browser tests / Dashboard 构建或浏览器测试 | `npm ci --prefix apps/presentation/dashboard`; browser tests also require their documented browser and backend setup / 浏览器测试另需其文档指定的浏览器与后端环境 |
+| Dashboard build or browser tests / Dashboard 构建或浏览器测试 | `npm ci --prefix deprecated/dashboard`; browser tests also require their documented browser and backend setup / 浏览器测试另需其文档指定的浏览器与后端环境 |
 | Site or desktop changes / 官网或桌面端改动 | Install in the affected app; include its documented build prerequisites / 在对应应用目录安装，并满足其构建前置条件 |
 
 For example, this targeted Python check needs neither the dashboard packages
@@ -814,7 +814,7 @@ active users and recoverable dependency definitions. Keep this an explicit maint
 目录较旧不能证明无人使用；清理应作为显式维护操作进行。
 
 `npm run typecheck:control-plane` discovers all TypeScript sources under
-`loopx/control_plane/` and `loopx/zcode_goal_mode/`, including standalone bridges
+`loopx/control_plane/` and `loopx/hosts/zcode_goal_mode/`, including standalone bridges
 launched from Python and control-plane test drivers. New source files in these
 owners need no per-file compiler registration. All TypeScript tests under
 `tests/control_plane_ts/` and examples under `examples/coordination/` are included
@@ -2620,6 +2620,16 @@ results from an earlier commit cannot qualify a later tag.
 | `install_upgrade_host` | Install, upgrade, and host routes all passed / 安装、升级与 host 路径均通过 |
 | `public_boundary` | Zero public/private violations / 零公开私有边界违规 |
 | `doubao_actual_default` | The catalog-derived actual-default portfolio passed every scenario repeat and contrast with zero failures or skips / 从固定 catalog 推导的实际默认 portfolio，其全部场景重复与对照均通过，且零失败、零跳过 |
+| `verify_tree` | All three private offline packs at one pinned revision and the candidate Core SHA, complete coverage with zero failures or skips / 同一私仓修订和候选 Core 提交下，三个离线包全部执行，零失败、零跳过 |
+
+Follow the [release guide](../product/release-readiness.md#compatibility-gate)
+to produce `receipt-verify-tree.json`. The reducer checks the bounded attestation
+digests and counts without reading the private repository. An older manifest
+with only eight checks cannot qualify a new release.
+
+按[发布指南](../product/release-readiness.md#compatibility-gate)生成
+`receipt-verify-tree.json`。汇总时只校验紧凑证明的摘要和计数，无需读取私仓。
+只有八项检查的旧清单不能用于新发布。
 
 Alongside repeated source identity and status, each receipt keeps only its
 result schema, result digest, completion time, and bounded counters. Result

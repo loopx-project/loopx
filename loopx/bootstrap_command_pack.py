@@ -1080,6 +1080,7 @@ def build_loopx_bootstrap_command_pack(
         fine_grained=fine_grained,
     )
     slash_command_catalog = build_slash_command_catalog(cli_bin=cli_bin)
+    from .hosts.agy.thread_activity import render_goal_start_bind_thread_command
 
     identity_selection_gate = host_loop_activation.get("identity_selection_gate")
     if isinstance(identity_selection_gate, dict):
@@ -1182,17 +1183,14 @@ def build_loopx_bootstrap_command_pack(
                 else {}
             ),
             "goal_start_plan_prompt": goal_start_plan_prompt,
-            "goal_start_bind_thread": (
-                f"{render_cli_command_prefix(cli_bin=cli_bin, runtime_root=identity_runtime_root)} "
-                f"bind-agent-thread --goal-id {shell_arg_for_host(resolved_goal_id)} "
-                f"--thread-id {shell_arg_for_host(normalized_thread_id)} --host-surface {shell_arg_for_host(host_surface)} "
-                f"--agent-id {shell_arg_for_host(str(selected_agent_id))} --execute"
-                if (
-                    normalized_thread_id
-                    and selected_agent_id
-                    and thread_binding.get("status") == "missing"
-                )
-                else None
+            "goal_start_bind_thread": render_goal_start_bind_thread_command(
+                cli_bin=cli_bin,
+                identity_runtime_root=identity_runtime_root,
+                goal_id=resolved_goal_id,
+                thread_id=normalized_thread_id,
+                host_surface=host_surface,
+                agent_id=selected_agent_id,
+                binding_status=thread_binding.get("status"),
             ),
             "goal_start_refresh_state": render_refresh_state_command(
                 resolved_goal_id,
@@ -1634,26 +1632,10 @@ def build_start_goal_guided_packet(
         if host_surface in {"codex-app", "trae_app"}
         else []
     )
-    bind_thread_steps = (
-        [
-            {
-                "id": "bind_thread_identity",
-                "kind": "identity_mutation",
-                "command": commands.get("goal_start_bind_thread"),
-                "purpose": "bind thread; verify readback before Todo writeback",
-                "must_stop_on_failure": True,
-                "result_contract": {
-                    "schema_version": "loopx_thread_agent_binding_continuation_v0",
-                    "required_result": {
-                        "ok": True,
-                        "global_sync": {"ok": True},
-                        "registration_readback": {"verified": True},
-                    },
-                },
-            }
-        ]
-        if commands.get("goal_start_bind_thread")
-        else []
+    from .hosts.agy.thread_activity import build_goal_start_bind_thread_steps
+
+    bind_thread_steps = build_goal_start_bind_thread_steps(
+        commands.get("goal_start_bind_thread")
     )
     fine_mode_steps = (
         [

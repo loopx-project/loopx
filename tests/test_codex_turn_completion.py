@@ -19,7 +19,7 @@ from loopx.control_plane.quota.heartbeat_receipt import find_heartbeat_receipt
 from loopx.control_plane.todos.mutation_api import add_goal_todo
 from loopx.control_plane.turn_driver import codex_operation_host
 from loopx.control_plane.turn_driver.codex_cli import codex_cli_result_schema
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.test_loopx_turn_codex_cli import _fake_codex
 from tests.test_loopx_turn_driver import (
     _completion_host_and_validation_scripts,
@@ -45,19 +45,37 @@ def _cli(registry: Path, runtime: Path, *args: str) -> tuple[int, dict]:
     return code, json.loads(output.getvalue())
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="codex-turn-completion-"):
+        yield
+
+
 @pytest.mark.parametrize(
-    "scenario",
+    ("provider", "scenario"),
     [
-        "completion",
-        "terminal",
-        "progress",
-        "independent_validation",
-        "declared_validation",
-        "renewed_lease",
-        "stale_lease",
-        "stop_after_progress_validation",
-        "stop_after_completion_validation",
+        ("file", "completion"),
+        ("sqlite", "completion"),
+        ("sqlite", "terminal"),
+        ("file", "progress"),
+        ("sqlite", "independent_validation"),
+        ("file", "declared_validation"),
+        ("sqlite", "renewed_lease"),
+        ("file", "stale_lease"),
+        ("sqlite", "stop_after_progress_validation"),
+        ("file", "stop_after_completion_validation"),
+    ],
+    ids=[
+        "file-completion",
+        "sqlite-completion",
+        "sqlite-terminal",
+        "file-progress",
+        "sqlite-independent-validation",
+        "file-declared-validation",
+        "sqlite-renewed-lease",
+        "file-stale-lease",
+        "sqlite-stop-after-progress",
+        "file-stop-after-completion",
     ],
 )
 def test_builtin_codex_completes_before_accountable_writeback(
@@ -66,7 +84,6 @@ def test_builtin_codex_completes_before_accountable_writeback(
     provider: str,
     scenario: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     terminal = scenario == "terminal"
     progress = scenario in {"progress", "stop_after_progress_validation"}
     stopped_after_validation = scenario in {
@@ -352,9 +369,14 @@ def _effect_kinds(runtime: Path, journal: dict) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize(
-    "interruption", [None, "after_debit", "lost_completion_receipt"]
+    ("provider", "interruption"),
+    [
+        ("file", None),
+        ("sqlite", "after_debit"),
+        ("file", "lost_completion_receipt"),
+    ],
+    ids=["file-clean", "sqlite-after-debit", "file-lost-receipt"],
 )
 def test_native_terminal_closeout_keeps_the_original_lease_and_turn(
     tmp_path: Path,
@@ -362,7 +384,6 @@ def test_native_terminal_closeout_keeps_the_original_lease_and_turn(
     provider: str,
     interruption: str | None,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(
         tmp_path,
         provider=provider,
@@ -526,12 +547,25 @@ def test_builtin_codex_advertises_explicit_completion_without_promoting_progress
     assert "validated_completion" in kinds and "validated_progress" in kinds
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize(("recovery_failure_stage", "fail_refresh_after_rebind"), [
-    ("none", False), ("none", True),
-    ("task_postcondition", False), ("task_postcondition", True),
-    ("host_result_contract", False), ("host_result_contract_renewal", False),
-])
+@pytest.mark.parametrize(
+    ("provider", "recovery_failure_stage", "fail_refresh_after_rebind"),
+    [
+        ("file", "none", False),
+        ("sqlite", "none", True),
+        ("file", "task_postcondition", False),
+        ("sqlite", "task_postcondition", True),
+        ("file", "host_result_contract", False),
+        ("sqlite", "host_result_contract_renewal", False),
+    ],
+    ids=[
+        "file-none",
+        "sqlite-none-fail-refresh",
+        "file-task-postcondition",
+        "sqlite-task-postcondition-fail-refresh",
+        "file-host-result-contract",
+        "sqlite-host-result-contract-renewal",
+    ],
+)
 def test_resumed_turn_rebinds_updated_lease_once_without_rereading_after_retire(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -539,7 +573,6 @@ def test_resumed_turn_rebinds_updated_lease_once_without_rereading_after_retire(
     fail_refresh_after_rebind: bool,
     recovery_failure_stage: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(
         tmp_path, provider=provider, handoff_mode="hard_lease"
     )

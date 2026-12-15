@@ -528,7 +528,7 @@ async function arrange(page, { empty = false, unavailable = false, historyRounds
   });
 
   await page.route('**/api/loopx/api/chat/sessions', (route) => json(route, { session_id: 'design-session' }));
-  await page.route('**/api/loopx/api/chat/sessions/design-session', (route) =>
+  await page.route(/\/api\/loopx\/api\/chat\/sessions\/design-session(?:\?.*)?$/, (route) =>
     json(route, {
       messages: empty
         ? []
@@ -1297,7 +1297,7 @@ test(
           assert.match(chatText, /单次跨目录授权/);
           assert.match(chatText, /30 分钟内有效/);
           assert.match(chatText, /demo-deploy\/service/);
-          assert.match(chatText, /完全访问权限/);
+          assert.equal(await chatCard.locator('[data-escalation-permission]').innerText(), '完全访问（无沙盒）');
           assert.doesNotMatch(chatText, /\bfull_access\b/, 'never leak raw permission enum');
           assert.match(chatText, /将重启 :18980 并暂断活跃会话/);
           assert.equal(await chatCard.locator('[data-escalation-full-path="true"]').count(), 0);

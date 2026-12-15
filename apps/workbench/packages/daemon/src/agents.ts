@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -609,7 +609,7 @@ export class AgentRegistry {
     for (const dir of dirs) {
       let names: string[];
       try {
-        names = readdirSync(dir);
+        names = await readdir(dir);
       } catch {
         continue; // unreadable or gone
       }
@@ -620,8 +620,8 @@ export class AgentRegistry {
         const full = join(dir, name);
         let realPath: string;
         try {
-          if (!statSync(full).isFile()) continue;
-          realPath = realpathSync(full);
+          if (!(await stat(full)).isFile()) continue;
+          realPath = await realpath(full);
         } catch {
           continue;
         }

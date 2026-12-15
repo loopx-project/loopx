@@ -3,16 +3,23 @@ import json
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.goals.goal_channel_projection import build_goal_channel_projection
 from test_goal_channel_hard_lease_visibility import GOAL_ID, _status_item, _write_active_lease
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-goal-channel-"):
+        yield
+
+
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])
-def test_empty_canonical_ownership_never_revives_display_claim_or_local_lease(tmp_path, monkeypatch, provider):
-    if provider == 'sqlite':
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_empty_canonical_ownership_never_revives_display_claim_or_local_lease(tmp_path, provider):
     state = tmp_path / 'state.md'
     state.write_text('---\nhandoff_mode: legacy\n---\n\n## Agent Todo\n')
     _write_active_lease(tmp_path, owner='stale-agent')
@@ -45,8 +52,6 @@ def test_explicit_empty_observation_is_not_unspecified():
 def test_canonical_failure_is_visible_and_never_discloses_or_falls_back(tmp_path, monkeypatch, provider):
     from loopx.control_plane.goals import coordination_observation as adapter
     from loopx.presentation.renderers.goal_channel_html import render_goal_channel_projection_html
-    if provider == 'sqlite':
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     state = tmp_path / 'state.md'
     state.write_text('## Agent Todo\n')
     projection = build_todo_runtime_shadow_projection(goal_id=GOAL_ID, handoff_mode='legacy', todos=[])
@@ -70,11 +75,9 @@ def test_canonical_failure_is_visible_and_never_discloses_or_falls_back(tmp_path
 
 
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])
-def test_real_cli_export_uses_canonical_ownership(tmp_path, monkeypatch, provider):
+def test_real_cli_export_uses_canonical_ownership(tmp_path, provider):
     import subprocess
     import sys
-    if provider == 'sqlite':
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     from test_goal_channel_hard_lease_visibility import _write_status_workspace
     registry, repo, runtime = _write_status_workspace(tmp_path)
     _write_active_lease(runtime, owner='stale-agent')

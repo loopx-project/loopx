@@ -35,7 +35,7 @@ def prepare_turn_host_arguments(
         native_host_runner is None or native_session_binding_resolver is None
     ):
         raise ValueError("app-server execution requires its original in-process Chat connection")
-    if args.host not in {"codex-app-server", "oar"} and (
+    if args.host not in {"codex-app-server", "oar", "ark-managed-agent"} and (
         native_host_runner is not None or native_session_binding_resolver is not None
     ):
         raise ValueError("a native Chat connection cannot replace a selected CLI host")
@@ -60,7 +60,7 @@ def prepare_turn_host_arguments(
         if getattr(args, "host_adapter_request_schema", None):
             raise ValueError("--host-adapter-request-schema is only for generic-cli")
     if native_task_validator is not None and (
-        args.host not in {"codex-app-server", "oar"} or native_host_runner is None
+        args.host not in {"codex-app-server", "oar", "ark-managed-agent"} or native_host_runner is None
     ):
         raise ValueError("a native task validator cannot replace a selected CLI validator")
     task_validator = native_task_validator
@@ -159,8 +159,12 @@ def read_role_task_validation(
 def bind_role_task_validation(
     args: argparse.Namespace, *, registry_path: Path, runtime_root: Path, todo_id: str | None,
 ) -> None:
-    if args.host != "codex-cli" or args.codex_controller_worker_preview is None or not todo_id:
-        raise ValueError("--validation-from-task requires an exact Todo and scoped Codex role workspace")
+    is_codex_role = args.host == "codex-cli" and args.codex_controller_worker_preview is not None
+    is_oar_managed = args.host == "oar" and bool(getattr(args, "oar_runtime", None))
+    if (not is_codex_role and not is_oar_managed) or not todo_id:
+        raise ValueError(
+            "--validation-from-task requires an exact Todo and scoped Codex role workspace or OAR runtime"
+        )
     try:
         plan = read_role_task_validation(args, registry_path=registry_path, runtime_root=runtime_root, todo_id=todo_id)
     except CodexRoleValidationIncompatible as exc:
@@ -307,6 +311,11 @@ def bind_codex_role_preview(
     if operator_input:
         from ..control_plane.turn_driver.host_process_transport import HOST_PROCESS_RECORD_ENV
 
+        if not args.execute and pinned is None and plan.get("goal_ref") is None:
+            # Preview has no launch witness. Execution still verifies the current registration.
+            from ..control_plane.turn_driver.codex_role_continuity import role_creation_receipt_binding
+
+            creation_binding = role_creation_receipt_binding(runtime_root, registry_path, args.goal_id, goal_identity[1])
         if creation_binding is None and plan.get("goal_ref") is None:
             raise ValueError("Native role input requires the original canonical Goal creation")
         if os.environ.get(HOST_PROCESS_RECORD_ENV):
@@ -385,7 +394,7 @@ def build_codex_cli_host_runner(
             "runtime_root": runtime_root,
             "project": project,
             "codex_bin": args.codex_bin,
-            "sandbox": args.codex_sandbox,
+            "sandbox": "read-only" if operation_tools and args.codex_sandbox is None else args.codex_sandbox,
             "model": args.codex_model,
             "reasoning_effort": args.codex_reasoning_effort,
             "mcp_server": args.codex_mcp_server_json,
@@ -419,6 +428,7 @@ def build_codex_cli_host_runner(
         if (directory := getattr(args, "codex_write_dir", None)) is not None:
             options["write_directory"] = directory
         optional_options = {
+            "agent_choice": getattr(args, "_codex_agent_choice", None),
             "on_session_stored": on_session_stored,
             "on_usage_observed": on_usage_observed,
             "finalize_request": finalize_request,

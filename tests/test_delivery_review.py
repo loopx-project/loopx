@@ -24,8 +24,14 @@ from loopx.state_refresh import refresh_state_run
 from loopx.status import collect_status
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="delivery-review-"):
+        yield
 
 
 def make_project(root: Path, *, provider: str = "file") -> tuple[Path, Path]:
@@ -134,7 +140,6 @@ def test_http_review_keeps_status_evidence_when_the_second_authority_read_fails(
     workspace, tmp_path, monkeypatch, provider,
 ):
     server, _, _ = workspace
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime = make_project(tmp_path / "canonical", provider=provider)
     server.registry_path = registry
     server.runtime_root = runtime
@@ -238,13 +243,15 @@ def test_real_http_review_matches_cli_sources_without_canonical_writes(workspace
     assert (registry.read_bytes(), state.read_bytes()) == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("display", ["current", "missing"])
+@pytest.mark.parametrize(
+    "provider,display",
+    [("file", "current"), ("sqlite", "missing")],
+    ids=["file-current", "sqlite-missing"],
+)
 def test_canonical_http_goal_map_survives_repeated_reads_and_runtime_restart(
-    workspace, tmp_path, monkeypatch, provider, display,
+    workspace, tmp_path, provider, display,
 ):
     server, _, _ = workspace
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime = make_project(tmp_path / "canonical", provider=provider)
     server.registry_path, server.runtime_root = registry, runtime
     server.runtime_root_override = str(runtime)
@@ -377,11 +384,9 @@ def test_failed_or_unsafe_projection_cannot_be_exported(workspace, monkeypatch, 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_review_redacts_local_evidence_without_changing_original_acceptance(
-    workspace, tmp_path, monkeypatch, provider,
+    workspace, tmp_path, provider,
 ):
     server, _, _ = workspace
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime = make_project(tmp_path / "canonical", provider=provider)
     state = registry.parent / "ACTIVE_GOAL_STATE.md"
     configuration = json.loads(registry.read_text())

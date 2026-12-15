@@ -11,6 +11,7 @@ import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
+from uuid import UUID
 
 if TYPE_CHECKING:
     from ...control_plane.turn_driver.codex_worker_identity import CodexWorkerIdentity
@@ -99,6 +100,45 @@ def require_session_home(base_home: Path, session: Mapping[str, Any]) -> None:
             "A workspace-only Session created with shared host context must be explicitly replaced.",
             error_code="codex_home_mismatch", gate=None,
         )
+
+
+def cold_writer_busy(controller: Any, row: Mapping[str, Any]) -> bool:
+    """Only positive contention delays an automatic cold resume. Codex still owns admission."""
+    if os.name != "posix" or row.get("adapter_kind") != "codex_app_server":
+        return False
+    thread, home = row.get("upstream_thread_id"), row.get("codex_home")
+    if not isinstance(thread, str) or not isinstance(home, str) or not os.path.isabs(home):
+        return False
+    adapter = getattr(controller, "adapters", {}).get(row.get("session_id"))
+    if adapter and adapter.upstream_thread_id == thread and adapter.healthcheck():
+        return False
+    return _writer_locked(Path(home), thread)
+
+
+def _writer_locked(home: Path, thread: str) -> bool:
+    import fcntl
+
+    from ...file_lock import _open_lock_descriptor
+
+    # The advisory lock is host-private. Older stores, unsupported filesystems
+    # and unrecognized identities use the ordinary native resume path.
+    try:
+        directory = home / "thread-writer-locks"
+        if str(UUID(thread)) != thread or directory.resolve(strict=True) != directory:
+            return False
+        path = directory / (thread + ".lock")
+        descriptor = _open_lock_descriptor(
+            path, flags=os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        )
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(descriptor)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return False
 
 
 def process_environment(home: Path, *, isolated: bool) -> dict[str, str]:

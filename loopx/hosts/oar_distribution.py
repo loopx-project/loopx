@@ -11,7 +11,7 @@ import hashlib
 from itertools import islice
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 import shutil
 import subprocess
 import sys
@@ -188,6 +188,16 @@ def _move_locked_packages(install: Path, bundle: Path, packages: dict[str, dict]
         _relocate_package(parked, target, copy_required=copy_required)
 
 
+def _npm_cwd(install: PurePath) -> PurePath:
+    # cmd.exe can reject an extended drive path as a UNC working directory
+    # before npm.cmd reads the staged lock. Keep extended paths for file I/O.
+    if isinstance(install, PureWindowsPath):
+        drive = install.drive.removeprefix('\\\\?\\')
+        if drive != install.drive and len(drive) == 2 and drive.endswith(":"):
+            return PureWindowsPath(drive + install.root, *install.parts[1:])
+    return install
+
+
 @contextmanager
 def prepared_oar_bundle(root: Path, *, staging_parent: Path | None = None) -> Iterator[Path | None]:
     """Reuse a verified sdist bundle, or prepare one in an isolated build tree."""
@@ -212,7 +222,7 @@ def prepared_oar_bundle(root: Path, *, staging_parent: Path | None = None) -> It
             shutil.copyfile(root / name, install / name)
         result = subprocess.run(
             [npm, "ci", "--omit=dev", "--omit=optional", "--ignore-scripts", "--no-audit", "--no-fund"],
-            cwd=install, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+            cwd=_npm_cwd(install), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
         )
         if result.returncode:
             raise RuntimeError(f"Locked OAR dependency build failed:\n{result.stderr[-4000:]}")

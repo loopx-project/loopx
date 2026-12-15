@@ -16,7 +16,8 @@ import os
 from loopx.capabilities.periodic_report.review import report_review_inventory
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
-from tests.capabilities.test_periodic_report_review import seed_search_catalog
+from tests.capabilities.test_periodic_report_review import seed_search_catalog, review_bundle
+from loopx.capabilities.periodic_report.review import request_report_review
 
 
 def main():
@@ -36,6 +37,10 @@ def main():
         registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": goals}))
         scope = {"registry_path": registry, "runtime_root": runtime, "goal_id": "research"}
         first = seed_search_catalog(scope)
+        newer = None
+        if "--report-links" in sys.argv:
+            newer = request_report_review(**scope, agent_id="researcher",
+                bundle=review_bundle("Newer report — keep the linked edition distinct"), execute=True)
         before = report_review_inventory(**scope)
         released = threading.Event()
         released.set()
@@ -79,7 +84,7 @@ def main():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         print(json.dumps({"event": "ready", "origin": f"http://127.0.0.1:{server.server_port}",
-            "todo_id": first["todo_id"]}), flush=True)
+            "todo_id": first["todo_id"], "newer_todo_id": newer["todo_id"] if newer else None}), flush=True)
         try:
             for line in sys.stdin:
                 command = line.strip()
@@ -103,7 +108,9 @@ def main():
                     "catalog_reads": server.catalog_reads, "unchanged": report_review_inventory(**scope) == before}), flush=True)
         finally:
             released.set()
-            server.shutdown(); server.server_close(); thread.join(timeout=5)
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
 
 if __name__ == "__main__":

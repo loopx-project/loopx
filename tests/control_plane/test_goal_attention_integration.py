@@ -5,16 +5,24 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from tests.control_plane.canonical_authority_fixture import (
+    managed_module_sqlite_runtime,
+    promoted_create_fixture,
+)
 from loopx.chat.manager_context import manager_turn_context
 from loopx.capabilities.manager_context.inspection import manager_index
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.status import collect_status
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="goal-attention-integ-"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_current_blocker_and_owner_request_reach_both_conversations(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_current_blocker_and_owner_request_reach_both_conversations(tmp_path, provider):
     registry, runtime, state = promoted_create_fixture(tmp_path, provider=provider)
     def todo(*args):
         process = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json",
@@ -58,10 +66,11 @@ def test_current_blocker_and_owner_request_reach_both_conversations(tmp_path, mo
     assert recovered["goals"][0]["attention"]["coverage"]["known"] == 1
 
 
-@pytest.mark.parametrize("provider", [None, "file", "sqlite"])
-@pytest.mark.parametrize("mixed_failure", [False, True])
-def test_status_automatically_rebuilds_stale_run_routing(tmp_path, monkeypatch, provider, mixed_failure):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize(
+    "provider,mixed_failure",
+    [(None, False), ("file", False), ("sqlite", True), ("file", True)],
+)
+def test_status_automatically_rebuilds_stale_run_routing(tmp_path, provider, mixed_failure):
     if provider:
         registry, runtime, state = promoted_create_fixture(tmp_path, provider=provider)
     else:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run isolated, exact-commit pytest preflight and single-wave shard qualification."""
+"""Run exact-commit VerifyTree, pytest preflight and single-wave shard qualification."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -19,6 +20,7 @@ import time
 import tomllib
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -32,10 +34,14 @@ from loopx.control_plane.testing.release_commit_qualification import (  # noqa: 
     EXACT_RELEASE_CHECK_RECEIPT_SCHEMA_VERSION,
     EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION,
     collect_release_source_identity,
+    validate_release_verify_tree,
 )
+from loopx.file_lock import LockAcquireTimeoutError, exclusive_file_lock, write_bytes_atomic  # noqa: E402
 
 PYTEST_SUMMARY_SCHEMA_VERSION = EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["pytest"]
 _STRIPPED_ENV_PREFIXES = ("CODEX_", "LOOPX_", "ANTIGRAVITY_")
+# Local options and plugins can silently deselect tests in both preflight and shards.
+_PYTEST_SELECTION_ENV = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 _MAX_DEFAULT_SHARDS = 12
 _MAX_DARWIN_DEFAULT_SHARDS = 8
 _MAX_SHARD_TEMP_BASE_DIR_LEN = 32
@@ -65,6 +71,17 @@ def default_pytest_parallelism(
     if platform == "darwin":
         return min(_MAX_DARWIN_DEFAULT_SHARDS, max(1, cpus // 2))
     return max(1, min(_MAX_DEFAULT_SHARDS, round(cpus * 2 / 3)))
+
+
+def _pytest_layout(shards: int | None, max_workers: int | None) -> tuple[int, int]:
+    """Size automatic partitions for one wave. Explicit partitions can span waves."""
+    if shards is not None and shards < 1:
+        raise ValueError("--shards must be at least 1")
+    default = default_pytest_parallelism()
+    limit = default if max_workers is None else max(1, max_workers)
+    if shards is None:
+        shards = min(default, limit)
+    return shards, min(shards, limit)
 
 
 def _canonical_sha256(payload: Mapping[str, Any]) -> str:
@@ -343,7 +360,9 @@ def _isolated_env(
     env = {
         key: value
         for key, value in os.environ.items()
-        if key != "PYTHONHOME" and not key.startswith(_STRIPPED_ENV_PREFIXES)
+        if key != "PYTHONHOME"
+        and key not in _PYTEST_SELECTION_ENV
+        and not key.startswith(_STRIPPED_ENV_PREFIXES)
     }
     path_parts = [str(python_bin.parent), *(str(item) for item in extra_bin_dirs)]
     if env.get("PATH"):
@@ -378,77 +397,118 @@ def _isolated_env(
     return env
 
 
+def _split_inputs(
+    repo_root: Path, durations_path: Path | None, *, store_durations: bool,
+) -> tuple[str, bytes | None]:
+    """Freeze pytest-split's seed before any worker can observe a cache refresh."""
+    if durations_path is None or not durations_path.is_file():
+        # Recording starts without timings unless explicitly seeded.
+        durations_path = repo_root / ".test_durations"
+        if store_durations or not durations_path.is_file():
+            return "duration_based_chunks", None
+    # Contiguous chunks can leave a group empty when slow tests come last.
+    return "least_duration", durations_path.read_bytes()
+
+
 def shard_selection_fingerprint(
     *,
     shards: int,
-    use_pytest_split: bool,
-    durations_path: Path | None,
+    split_algorithm: str | None,
+    seed: bytes | None,
     extra_pytest_args: Sequence[str],
 ) -> str:
-    """Compute a deterministic fingerprint over shard-selection inputs for safe resume."""
-    durations_sha256: str | None = None
-    if durations_path is not None and durations_path.is_file():
-        durations_sha256 = hashlib.sha256(durations_path.read_bytes()).hexdigest()
+    """Bind resume to the algorithm and bytes actually supplied to every worker."""
     return _canonical_sha256(
         {
             "shards": shards,
-            "use_pytest_split": use_pytest_split,
-            "durations_sha256": durations_sha256,
+            "split_algorithm": split_algorithm,
+            "durations_sha256": hashlib.sha256(seed).hexdigest() if seed is not None else None,
             "extra_pytest_args": list(extra_pytest_args),
+            # Earlier shards could have run with unrecorded operator filters.
+            "excluded_pytest_env": _PYTEST_SELECTION_ENV,
+            "plugin_autoload_disabled": bool(os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")),
         }
     )
 
 
-def can_reuse_shard_receipt(
+def _junit_report(
+    path: Path, *, publish_to: Path | None = None,
+) -> tuple[str, dict[str, int]] | None:
+    """Hash and count the same pytest report, including skip-only shards."""
+    try:
+        raw = path.read_bytes()
+        root = ET.fromstring(raw)
+        suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+        passed = failed = skipped = 0
+        for suite in suites:
+            tests, failures, errors, skips = (
+                int(suite.attrib[key]) for key in ("tests", "failures", "errors", "skipped")
+            )
+            if min(failures, errors, skips, tests - failures - errors - skips) < 0:
+                return None
+            passed += tests - failures - errors - skips
+            failed += failures + errors
+            skipped += skips
+    except (OSError, ET.ParseError, ValueError, LookupError):
+        return None
+    if not (passed or failed or skipped):
+        return None
+    if publish_to is not None:
+        write_bytes_atomic(publish_to, raw)
+    return hashlib.sha256(raw).hexdigest(), {
+        "passed_count": passed, "failed_count": failed, "skipped_count": skipped,
+    }
+
+
+def _reusable_shard(
     summary_path: Path,
     xml_path: Path,
     *,
     expected_source: Mapping[str, Any],
-    expected_groups: int,
-    expected_selection_fingerprint: str | None = None,
-) -> bool:
-    """Reuse a shard receipt only when commit, tree, clean status, and selection match."""
-    if not summary_path.is_file() or not xml_path.is_file():
-        return False
-    if expected_source.get("git_dirty") is not False:
-        return False
+    group: int,
+    groups: int,
+    selection_fingerprint: str,
+) -> dict[str, Any] | None:
+    """A group and its JUnit output must come from the same successful run."""
     try:
-        data = json.loads(summary_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    if not isinstance(data, Mapping):
-        return False
-    if data.get("exit_code") != 0 or data.get("groups") != expected_groups:
-        return False
+        data = json.loads(summary_path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or expected_source.get("git_dirty") is not False:
+        return None
+    for key, expected in (("exit_code", 0), ("group", group), ("groups", groups)):
+        if type(data.get(key)) is not int or data[key] != expected:
+            return None
     if (
-        expected_selection_fingerprint is not None
-        and data.get("selection_fingerprint") != expected_selection_fingerprint
+        data.get("selection_fingerprint") != selection_fingerprint
+        or data.get("source") != expected_source
+        or data.get("current_source") != expected_source
     ):
-        return False
-    expected = dict(expected_source)
-    return data.get("source") == expected and data.get("current_source") == expected
+        return None
+    report = _junit_report(xml_path)
+    if not report or report[0] != data.get("junit_sha256") or report[1]["failed_count"]:
+        return None
+    return {**data, "resumed": True, "counts": report[1]}
 
 
-def summarize_junit_xml_files(xml_paths: Sequence[Path]) -> dict[str, int]:
-    """Aggregate passed, failed+error, and skipped counts across pytest JUnit XML files."""
-    total = 0
-    failed = 0
-    skipped = 0
-    for xml_path in xml_paths:
-        if not xml_path.is_file():
+def _reduce_shards(output_dir: Path, results: list[dict[str, Any]]) -> tuple[dict[str, int], bool]:
+    counts = {"passed_count": 0, "failed_count": 0, "skipped_count": 0}
+    ok = True
+    for row in results:
+        # Another attempt may have replaced the report while slower shards ran.
+        xml = output_dir / f"pytest-shard-{row['group']}.xml"
+        try:
+            digest = hashlib.sha256(xml.read_bytes()).hexdigest()
+        except OSError:
+            ok = False
             continue
-        root = ET.parse(xml_path).getroot()
-        suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
-        for suite in suites:
-            tests = int(suite.attrib.get("tests", 0))
-            failures = int(suite.attrib.get("failures", 0))
-            errors = int(suite.attrib.get("errors", 0))
-            suite_skipped = int(suite.attrib.get("skipped", 0))
-            total += tests
-            failed += failures + errors
-            skipped += suite_skipped
-    passed = max(0, total - failed - skipped)
-    return {"passed_count": passed, "failed_count": failed, "skipped_count": skipped}
+        if digest != row["junit_sha256"]:
+            ok = False
+            continue
+        for key in counts:
+            counts[key] += row["counts"][key]
+        ok = ok and row["exit_code"] == 0
+    return counts, ok and counts["failed_count"] == 0
 
 
 def _require_clean_source(repo_root: Path) -> dict[str, Any]:
@@ -514,6 +574,37 @@ def _ensure_chat_bundle(
     return {"verified_initially": False, "built": True}
 
 
+class _PytestNamespace:
+    """Keep failed attempts for diagnosis unless the caller opts out."""
+
+    def __init__(self, prefix: str, *, keep_failed: bool) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix=prefix, dir=_shard_temp_base_dir())).resolve()
+        self.remove = not keep_failed
+
+    def command(self, python_bin: Path) -> list[str]:
+        return [
+            str(python_bin), "-m", "pytest", "-q",
+            "-o", "tmp_path_retention_policy=failed",
+            "-o", f"cache_dir={self.root / 'pytest-cache'}",
+        ]
+
+    def shutdown(self, runtime_stopper: Any) -> None:
+        if runtime_stopper is not None:
+            try:
+                runtime_stopper(self.root)
+            except BaseException:
+                # A runtime whose shutdown failed may still need its files.
+                self.remove = False
+                raise
+
+    def __enter__(self) -> _PytestNamespace:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self.remove:
+            _remove_tree_tolerant(self.root)
+
+
 def run_preflight(
     *,
     repo_root: Path,
@@ -522,7 +613,12 @@ def run_preflight(
     extra_bin_dirs: Sequence[Path],
     git_ref: str,
     runtime_stopper: Any,
+    keep_failed_namespaces: bool = True,
 ) -> dict[str, Any]:
+    summary = output_dir / "preflight-summary.json"
+    summary.unlink(missing_ok=True)
+    published = output_dir / "preflight.xml"
+    published.unlink(missing_ok=True)
     changed = git_changed_paths_since(repo_root, git_ref)
     selected = select_preflight_tests(changed, repo_root=repo_root)
     receipt: dict[str, Any] = {
@@ -533,40 +629,32 @@ def run_preflight(
         "wall_seconds": 0.0,
     }
     if not selected:
-        (output_dir / "preflight-summary.json").write_text(
-            json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
-        )
+        summary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         return receipt
-    root = Path(tempfile.mkdtemp(prefix="lxq-preflight-", dir=_shard_temp_base_dir())).resolve()
-    env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
-    cmd = [
-        str(python_bin),
-        "-m",
-        "pytest",
-        "-q",
-        "-o",
-        "tmp_path_retention_policy=failed",
-        "-o",
-        f"cache_dir={root / 'pytest-cache'}",
-        "--junitxml=" + str(output_dir / "preflight.xml"),
-        *selected,
-    ]
-    start = time.perf_counter()
-    try:
-        with (output_dir / "preflight.log").open("w", encoding="utf-8") as stream:
-            result = subprocess.run(
-                cmd, cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
-            )
-    finally:
-        if runtime_stopper is not None:
-            runtime_stopper(root)
-    receipt["wall_seconds"] = time.perf_counter() - start
-    receipt["exit_code"] = result.returncode
-    if result.returncode == 0:
-        _remove_tree_tolerant(root)
-    (output_dir / "preflight-summary.json").write_text(
-        json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
-    )
+    with _PytestNamespace("lxq-preflight-", keep_failed=keep_failed_namespaces) as attempt:
+        root = attempt.root
+        env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
+        cmd = attempt.command(python_bin)
+        cmd.extend(["--junitxml=" + str(root / "report.xml"), *selected])
+        start = time.perf_counter()
+        try:
+            with (output_dir / "preflight.log").open("w", encoding="utf-8") as stream:
+                result = subprocess.run(
+                    cmd, cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
+                )
+        finally:
+            attempt.shutdown(runtime_stopper)
+        report = _junit_report(root / "report.xml", publish_to=published)
+        exit_code = result.returncode
+        if exit_code == 0 and (report is None or report[1]["failed_count"]):
+            reason = "is missing or invalid" if report is None else "contains failures or errors"
+            print(f"Release preflight JUnit report {reason}. See preflight.log.", file=sys.stderr)
+            exit_code = 1
+        if exit_code == 0:
+            attempt.remove = True
+        receipt["wall_seconds"] = time.perf_counter() - start
+        receipt["exit_code"] = exit_code
+    summary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return receipt
 
 
@@ -580,100 +668,97 @@ def _run_shard(
     extra_bin_dirs: Sequence[Path],
     source: Mapping[str, Any],
     selection_fingerprint: str,
-    durations_path: Path | None,
+    split_algorithm: str | None,
+    seed: bytes | None,
     store_durations: bool,
-    use_pytest_split: bool,
     extra_pytest_args: Sequence[str],
     keep_failed_namespaces: bool,
     runtime_stopper: Any,
     resume: bool,
-) -> tuple[dict[str, Any], Path | None]:
+) -> tuple[dict[str, Any], bytes | None]:
     name = f"pytest-shard-{group}"
     summary_path = output_dir / f"{name}-process-summary.json"
     xml_path = output_dir / f"{name}.xml"
-    if resume and can_reuse_shard_receipt(
-        summary_path,
-        xml_path,
-        expected_source=source,
-        expected_groups=shards,
-        expected_selection_fingerprint=selection_fingerprint,
-    ):
-        cached = dict(json.loads(summary_path.read_text(encoding="utf-8")))
-        cached["resumed"] = True
-        return cached, None
-
-    root = Path(tempfile.mkdtemp(prefix=f"lxq-{group}-", dir=_shard_temp_base_dir())).resolve()
-    env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
-    shard_durations_file: Path | None = None
-    cmd = [
-        str(python_bin),
-        "-m",
-        "pytest",
-        "-q",
-        "-o",
-        "tmp_path_retention_policy=failed",
-        "-o",
-        f"cache_dir={root / 'pytest-cache'}",
-    ]
-    if (repo_root / "scripts" / "ci" / "pytest_timing.py").is_file():
-        cmd.extend(["-p", "scripts.ci.pytest_timing", "--ci-stall-after", "120"])
-    if use_pytest_split:
-        cmd.extend(["--splits", str(shards), "--group", str(group)])
-        if store_durations:
-            shard_durations_file = output_dir / f".shard-{group}-durations.json"
-            if durations_path is not None and durations_path.is_file():
-                shutil.copyfile(durations_path, shard_durations_file)
-                cmd.extend(["--splitting-algorithm", "least_duration"])
-            cmd.extend(
-                [
-                    "--clean-durations",
-                    "--store-durations",
-                    f"--durations-path={shard_durations_file}",
-                ]
-            )
-        elif durations_path is not None and durations_path.is_file():
-            cmd.extend(
-                [
-                    "--splitting-algorithm",
-                    "least_duration",
-                    f"--durations-path={durations_path}",
-                ]
-            )
-    elif shards > 1:
-        cmd.extend(
-            [
-                "-p",
-                "scripts.ci.module_shard",
-                "--ci-module-shards",
-                str(shards),
-                "--ci-module-shard",
-                str(group),
-            ]
+    timing_cache = output_dir / f"{name}-durations.json"
+    if resume:
+        cached = _reusable_shard(
+            summary_path, xml_path, expected_source=source, group=group, groups=shards,
+            selection_fingerprint=selection_fingerprint,
         )
-    cmd.extend(["--junitxml=" + str(xml_path), *extra_pytest_args])
-    start = time.perf_counter()
-    try:
-        with (output_dir / f"{name}.log").open("w", encoding="utf-8") as stream:
-            result = subprocess.run(
-                cmd, cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
+        if cached is not None:
+            if not store_durations:
+                return cached, None
+            # Only reuse measurements from this exact successful attempt.
+            try:
+                raw = timing_cache.read_bytes()
+            except OSError:
+                pass
+            else:
+                if hashlib.sha256(raw).hexdigest() == cached.get("timings_sha256"):
+                    return cached, raw
+
+    # A failed or interrupted rerun must never adopt the previous attempt's files.
+    summary_path.unlink(missing_ok=True)
+    xml_path.unlink(missing_ok=True)
+    with _PytestNamespace(f"lxq-{group}-", keep_failed=keep_failed_namespaces) as attempt:
+        root = attempt.root
+        env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
+        timings = root / "durations.json"
+        cmd = attempt.command(python_bin)
+        if (repo_root / "scripts" / "ci" / "pytest_timing.py").is_file():
+            cmd.extend(["-p", "scripts.ci.pytest_timing", "--ci-stall-after", "120"])
+        # A child may outlive its runner. Only the parent holding the output
+        # lock can publish evidence from this attempt's private directory.
+        attempt_xml = root / "report.xml"
+        cmd.extend([*extra_pytest_args, "--junitxml=" + str(attempt_xml)])
+        if split_algorithm is not None:
+            # Always specify a private path, even when no seed existed at wave start.
+            if store_durations:
+                cmd.extend(["--clean-durations", "--store-durations"])
+            if seed is not None:
+                timings.write_bytes(seed)
+            cmd.extend([
+                # Load this test-extra entry point even with ambient plugin discovery off.
+                "-p", "pytest-split", "--splits", str(shards), "--group", str(group),
+                "--splitting-algorithm", split_algorithm, f"--durations-path={timings}",
+            ])
+        elif shards > 1:
+            cmd.extend(
+                [
+                    "-p",
+                    "scripts.ci.module_shard",
+                    "--ci-module-shards",
+                    str(shards),
+                    "--ci-module-shard",
+                    str(group),
+                ]
             )
-        wall_seconds = time.perf_counter() - start
-        completed_at_unix = time.time()
-        current_source = collect_release_source_identity(repo_root)
-        if current_source != dict(source):
-            raise RuntimeError(f"candidate source mutated during shard {group}")
-    finally:
-        if runtime_stopper is not None:
-            runtime_stopper(root)
-    if result.returncode == 0 or not keep_failed_namespaces:
-        _remove_tree_tolerant(root)
-        cleanup = "removed_after_runtime_shutdown"
-    else:
-        cleanup = "retained_for_diagnosis"
+        start = time.perf_counter()
+        try:
+            with (output_dir / f"{name}.log").open("w", encoding="utf-8") as stream:
+                result = subprocess.run(
+                    cmd, cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
+                )
+            wall_seconds = time.perf_counter() - start
+            completed_at_unix = time.time()
+            current_source = collect_release_source_identity(repo_root)
+            if current_source != dict(source):
+                raise RuntimeError(f"candidate source mutated during shard {group}")
+        finally:
+            attempt.shutdown(runtime_stopper)
+        report = _junit_report(attempt_xml, publish_to=xml_path)
+        measured = timings.read_bytes() if result.returncode == 0 and store_durations else None
+        if measured is not None:
+            write_bytes_atomic(timing_cache, measured)
+        # Keep the originals until the shard's evidence has been published.
+        if result.returncode == 0 and report is not None and not report[1]["failed_count"]:
+            attempt.remove = True
+        cleanup = "removed_after_runtime_shutdown" if attempt.remove else "retained_for_diagnosis"
     receipt: dict[str, Any] = {
         "source": dict(source),
         "current_source": current_source,
         "selection_fingerprint": selection_fingerprint,
+        "junit_sha256": report[0] if report else None,
         "group": group,
         "groups": shards,
         "exit_code": result.returncode,
@@ -684,14 +769,14 @@ def _run_shard(
         "resumed": False,
         "operator_state_used": False,
     }
-    summary_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    return receipt, shard_durations_file
+    if measured is not None:
+        receipt["timings_sha256"] = hashlib.sha256(measured).hexdigest()
+    write_bytes_atomic(summary_path, (json.dumps(receipt, indent=2) + "\n").encode())
+    return {**receipt, "counts": report[1] if report else {}}, measured
 
 
-def _load_durations_mapping(file_path: Path) -> dict[str, float]:
-    if not file_path.is_file():
-        return {}
-    data = json.loads(file_path.read_text(encoding="utf-8"))
+def _load_durations_mapping(raw: bytes) -> dict[str, float]:
+    data = json.loads(raw)
     if not isinstance(data, Mapping):
         return {}
     return {
@@ -702,21 +787,24 @@ def _load_durations_mapping(file_path: Path) -> dict[str, float]:
 
 
 def _merge_shard_durations(
-    duration_files: Sequence[Path],
+    measurements: Mapping[int, tuple[bool, bytes]],
     out_path: Path,
     *,
-    seed_durations_path: Path | None = None,
-    preserve_seed: bool = False,
+    seed: bytes | None,
 ) -> None:
+    baseline = _load_durations_mapping(seed) if seed is not None else {}
     merged: dict[str, float] = {}
-    if preserve_seed and seed_durations_path is not None:
-        merged.update(_load_durations_mapping(seed_durations_path))
-    for file_path in sorted(duration_files):
-        merged.update(_load_durations_mapping(file_path))
-        file_path.unlink(missing_ok=True)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(
-        json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    for group in sorted(measurements):
+        resumed, raw = measurements[group]
+        current = _load_durations_mapping(raw)
+        # Retain explicit seed values only for tests actually reused. Deleted
+        # tests stay deleted and previously unseeded tests keep their timings.
+        if resumed and baseline:
+            current = {key: baseline.get(key, value) for key, value in current.items()}
+        merged.update(current)
+    write_bytes_atomic(
+        out_path, (json.dumps(merged, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        preserve_mode=True,
     )
 
 
@@ -727,16 +815,30 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--shards", type=int, default=default_pytest_parallelism())
-    parser.add_argument("--max-workers", type=int, default=None)
+    parser.add_argument(
+        "--shards", type=int,
+        help="Fix the partition count for retries. Defaults to one wave within the worker limit.",
+    )
+    parser.add_argument(
+        "--max-workers", type=int,
+        help="Limit simultaneous pytest processes. Defaults to the host limit even with --shards.",
+    )
     parser.add_argument("--preflight-since", type=str, default=None)
     parser.add_argument("--only-preflight", action="store_true")
+    parser.add_argument("--verify-tree-repo", type=Path,
+                        help="Run the full offline release profile from this trusted, clean Git checkout.")
+    parser.add_argument("--verify-tree-revision", help="Required with --verify-tree-repo. Supply the reviewed full commit SHA.")
+    parser.add_argument("--only-verify-tree", action="store_true",
+                        help="Write only the required VerifyTree release receipt, without running pytest shards.")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--durations-path", type=Path, default=None)
     parser.add_argument("--durations-out", type=Path, default=None)
     parser.add_argument("--no-pytest-split", action="store_true")
     parser.add_argument("--extra-bin-dir", type=Path, action="append", default=[])
-    parser.add_argument("--pytest-arg", type=str, action="append", default=[])
+    parser.add_argument(
+        "--pytest-arg", type=str, action="append", default=[],
+        help="Forward a reporting option such as --tb=short, -ra or --durations=20. Run custom selections directly with pytest.",
+    )
     parser.add_argument("--no-keep-failed-namespaces", action="store_true")
     parser.add_argument(
         "--ensure-chat-bundle",
@@ -750,14 +852,47 @@ def main(argv: Sequence[str] | None = None) -> int:
     os.umask(0o022)
     parser = _parser()
     args = parser.parse_args(argv)
-    if args.only_preflight and not args.preflight_since:
-        parser.error("--only-preflight requires --preflight-since")
-    if args.shards < 1:
-        raise ValueError("--shards must be at least 1")
-    workers = args.shards if args.max_workers is None else max(1, min(args.shards, args.max_workers))
-    repo_root = args.repo_root.expanduser().resolve()
     output_dir = args.output_dir.expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(exclusive_file_lock(
+                output_dir / ".qualification", timeout_seconds=0, operation="release-qualification",
+            ))
+        except LockAcquireTimeoutError:
+            parser.error("release output directory is busy. Wait for that run or use another directory.")
+        return _qualify(parser, args, output_dir)
+
+
+def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_dir: Path) -> int:
+    # A full retry supersedes its aggregate even if preparation or preflight fails.
+    # Keep individual shard evidence for validated resume and standalone checks.
+    pytest_receipt = output_dir / "receipt-pytest.json"
+    if not args.only_preflight and not args.only_verify_tree:
+        pytest_receipt.unlink(missing_ok=True)
+    receipt_path = output_dir / "receipt-verify-tree.json"
+    reviewed_revision = args.verify_tree_revision or ""
+    if args.only_verify_tree or args.verify_tree_repo or args.verify_tree_revision is not None:
+        # Even an omitted release pin must invalidate an older success.
+        receipt_path.unlink(missing_ok=True)
+        if not args.verify_tree_repo or not reviewed_revision:
+            parser.error("VerifyTree requires --verify-tree-repo and a reviewed --verify-tree-revision")
+    if args.verify_tree_repo and args.only_preflight:
+        parser.error("--only-preflight cannot qualify release packs")
+    if args.only_preflight and not args.preflight_since:
+        parser.error("--only-preflight requires --preflight-since")
+    # Hashing arbitrary argv cannot freeze response files, external ini
+    # options, selectors or plugins. Only standalone reporting options are
+    # meaningful for a full-suite receipt. Validate before launching any lane.
+    for arg in args.pytest_arg:
+        if not re.fullmatch(
+            r"-q+|-v+|-s|-l|-r[a-zA-Z]+|--quiet|--verbose|--showlocals|--disable-warnings|--no-header"
+            r"|--no-summary|--tb=(?:auto|long|short|line|native|no)|--color=(?:yes|no|auto)"
+            r"|--durations=[0-9]+|--durations-min=[0-9]+(?:[.][0-9]+)?", arg,
+        ):
+            parser.error("release --pytest-arg accepts reporting options only. Run custom selections with pytest.")
+    shards, workers = _pytest_layout(args.shards, args.max_workers)
+    repo_root = args.repo_root.expanduser().resolve()
     python_bin = Path(os.path.abspath(os.fspath(args.python.expanduser())))
     extra_bins = [path.expanduser().resolve() for path in args.extra_bin_dir]
 
@@ -774,6 +909,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     (output_dir / "source-identity.json").write_text(
         json.dumps(source, indent=2) + "\n", encoding="utf-8"
     )
+    if args.verify_tree_repo:
+        from scripts.qualify_release_verify_tree import run_release_verify_tree
+
+        try:
+            summary = run_release_verify_tree(
+                core=repo_root, source=source, pack_repo=args.verify_tree_repo,
+                expected_revision=reviewed_revision,
+            )
+            digest = _canonical_sha256(summary)
+            issues = validate_release_verify_tree(summary, commit=source["git_commit"], digest=digest)
+            if issues:
+                raise ValueError("incomplete VerifyTree release evidence")
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        evidence = {
+            "schema_version": EXACT_RELEASE_CHECK_RECEIPT_SCHEMA_VERSION,
+            "source": source, "status": "passed",
+            "result_schema_version": EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["verify_tree"],
+            "result_digest": digest, "completed_at": datetime.now(timezone.utc).isoformat(),
+            "summary": summary,
+        }
+        with tempfile.NamedTemporaryFile("w", dir=output_dir, delete=False, encoding="utf-8") as tmp:
+            json.dump(evidence, tmp, indent=2)
+        os.replace(tmp.name, receipt_path)
+        if args.only_verify_tree:
+            print(json.dumps(evidence, indent=2))
+            return 0
     stopper = _load_runtime_stopper(repo_root)
 
     if args.preflight_since:
@@ -783,6 +946,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             python_bin=python_bin,
             extra_bin_dirs=extra_bins,
             git_ref=args.preflight_since,
+            keep_failed_namespaces=not args.no_keep_failed_namespaces,
             runtime_stopper=stopper,
         )
         if preflight["exit_code"] != 0 or args.only_preflight:
@@ -791,16 +955,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     started = time.perf_counter()
     results: list[dict[str, Any]] = []
-    duration_files: list[Path] = []
-    use_pytest_split = not args.no_pytest_split
-    store_durations = use_pytest_split and args.durations_out is not None
-    resolved_durations = (
-        args.durations_path.expanduser().resolve() if args.durations_path else None
-    )
+    measurements: dict[int, tuple[bool, bytes]] = {}
+    store_durations = not args.no_pytest_split and args.durations_out is not None
+    split_algorithm = seed = None
+    if not args.no_pytest_split:
+        split_algorithm, seed = _split_inputs(
+            repo_root, args.durations_path.expanduser() if args.durations_path else None,
+            store_durations=store_durations,
+        )
     selection_fp = shard_selection_fingerprint(
-        shards=args.shards,
-        use_pytest_split=use_pytest_split,
-        durations_path=resolved_durations,
+        shards=shards,
+        split_algorithm=split_algorithm,
+        seed=seed,
         extra_pytest_args=args.pytest_arg,
     )
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -808,48 +974,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             pool.submit(
                 _run_shard,
                 group=group,
-                shards=args.shards,
+                shards=shards,
                 repo_root=repo_root,
                 output_dir=output_dir,
                 python_bin=python_bin,
                 extra_bin_dirs=extra_bins,
                 source=source,
                 selection_fingerprint=selection_fp,
-                durations_path=resolved_durations,
+                split_algorithm=split_algorithm,
+                seed=seed,
                 store_durations=store_durations,
-                use_pytest_split=use_pytest_split,
                 extra_pytest_args=args.pytest_arg,
                 keep_failed_namespaces=not args.no_keep_failed_namespaces,
                 runtime_stopper=stopper,
                 resume=args.resume,
             ): group
-            for group in range(1, args.shards + 1)
+            for group in range(1, shards + 1)
         }
         for future in concurrent.futures.as_completed(futures):
-            receipt, dur_file = future.result()
+            receipt, measured = future.result()
             results.append(receipt)
-            if dur_file is not None:
-                duration_files.append(dur_file)
-
-    if store_durations and args.durations_out is not None:
-        _merge_shard_durations(
-            duration_files,
-            args.durations_out.expanduser().resolve(),
-            seed_durations_path=resolved_durations,
-            preserve_seed=any(bool(row.get("resumed")) for row in results),
-        )
+            if measured is not None:
+                measurements[receipt["group"]] = (receipt["resumed"], measured)
 
     final_source = _require_clean_source(repo_root)
     if final_source != source:
         raise RuntimeError("candidate source changed during qualification")
 
-    xml_paths = [output_dir / f"pytest-shard-{g}.xml" for g in range(1, args.shards + 1)]
-    counts = summarize_junit_xml_files(xml_paths)
-    all_ok = (
-        all(path.is_file() for path in xml_paths)
-        and all(row["exit_code"] == 0 for row in results)
-        and counts["failed_count"] == 0
-    )
+    counts, all_ok = _reduce_shards(output_dir, results)
+    passed = all_ok and counts["passed_count"] > 0
+    if passed and store_durations and args.durations_out is not None:
+        _merge_shard_durations(measurements, args.durations_out.expanduser().resolve(), seed=seed)
     completed_at = datetime.now(timezone.utc).isoformat()
     (output_dir / "pytest-summary.json").write_text(
         json.dumps(counts, indent=2) + "\n", encoding="utf-8"
@@ -857,15 +1012,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     receipt_payload = {
         "schema_version": EXACT_RELEASE_CHECK_RECEIPT_SCHEMA_VERSION,
         "source": source,
-        "status": "passed" if (all_ok and counts["passed_count"] > 0) else "failed",
+        "status": "passed" if passed else "failed",
         "result_schema_version": PYTEST_SUMMARY_SCHEMA_VERSION,
         "result_digest": _canonical_sha256(counts),
         "completed_at": completed_at,
         "summary": counts,
     }
-    (output_dir / "receipt-pytest.json").write_text(
-        json.dumps(receipt_payload, indent=2) + "\n", encoding="utf-8"
-    )
     shards_summary = {
         "source": source,
         "shards": sorted(results, key=lambda row: int(row["group"])),
@@ -877,6 +1029,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     (output_dir / "pytest-shards-process-summary.json").write_text(
         json.dumps(shards_summary, indent=2) + "\n", encoding="utf-8"
     )
+    write_bytes_atomic(pytest_receipt, (json.dumps(receipt_payload, indent=2) + "\n").encode())
     print(json.dumps(receipt_payload, indent=2))
     return 0 if receipt_payload["status"] == "passed" else 1
 

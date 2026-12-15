@@ -621,3 +621,230 @@ def test_lifecycle_fully_observed_goal_still_needs_an_acceptance_verdict():
     assert transition["target_phase"] == "closing"
     assert transition["reason_codes"] == ["no_open_agent_work", "acceptance_unverified"]
     assert "could not observe" not in transition["precondition"]
+
+
+def test_tree_guidance_observations_preserve_budget_dispositions_and_noise_abba():
+    from loopx.control_plane.goals.acceptance_observation import (
+        build_goal_acceptance_observation,
+    )
+
+    def _observe(turn_guidance: dict[str, object]) -> dict[str, object]:
+        return build_goal_acceptance_observation(
+            {"id": "quant-demo", "status": "active", "latest_runs": []},
+            {
+                "goal_id": "quant-demo",
+                "goal_acceptance_contract": {
+                    "acceptance_tree": {
+                        "schema_version": "loopx_goal_acceptance_tree_v0",
+                        "turn_guidance": turn_guidance,
+                    }
+                },
+            },
+        )
+
+    # 1. Ample budget (probe_then_decide -> probe_counterfactual_mechanism_before_switching):
+    # recommends reversible diagnostic probe before full switch, with zero legacy "<1.5%" wording.
+    ample_obs = _observe(
+        {
+            "schema_version": "acceptance_tree_turn_guidance_v0",
+            "kind": "stalled_l4_branching",
+            "recommended_action": "probe_counterfactual_mechanism_before_switching",
+            "failing_gates": [],
+            "stalled_metrics": [
+                {
+                    "id": "metric.score",
+                    "metric": "score",
+                    "unit": "pts",
+                    "best_value": 265.0,
+                    "best_candidate_ref": "cand-burn-2",
+                    "consecutive_stall_count": 2,
+                    "plateau_reason": "token_roi_collapsed",
+                    "dead_end_exclusions": ["cand-dead-regress", "cand-burn-1"],
+                    "budget_feasibility": {
+                        "status": "feasible",
+                        "remaining_work_window_minutes": 40,
+                        "switch_mechanism_disposition": "probe_then_decide",
+                        "bounded_probe_status": "feasible",
+                        "bounded_probe_disposition": "probe_then_decide",
+                        "reversible_probe_feasible": True,
+                        "recommended_action": "probe_counterfactual_mechanism_before_switching",
+                    },
+                }
+            ],
+            "pending_owner_gate": None,
+        }
+    )
+    ample_gap = ample_obs["acceptance_gaps"][0]
+    assert ample_gap["kind"] == "acceptance_tree_l4_stall"
+    assert ample_gap["reason_code"] == "l4_bounded_probe_recommended"
+    assert "Token-ROI" in ample_gap["reason"]
+    assert "1.5%" not in ample_gap["reason"]
+    assert "reversible diagnostic probe from verified checkpoint cand-burn-2" in ample_gap["resolution_hint"]
+    assert "cand-dead-regress, cand-burn-1" in ample_gap["resolution_hint"]
+    assert "budget feasibility: feasible" in ample_gap["resolution_hint"]
+
+    # 2. Tight infeasible budget (6m wall, 5m eval -> 1m work window, deadline_infeasible, probe=False):
+    # preserves L4 plateau evidence AND stops unconfirmable mechanism branching (even if a legacy
+    # caller serialized recommended_action="branch_counterfactual_architecture_from_best_checkpoint").
+    for rec_action in (
+        "retain_verified_checkpoint_budget_exhausted",
+        "branch_counterfactual_architecture_from_best_checkpoint",
+    ):
+        tight_obs = _observe(
+            {
+                "schema_version": "acceptance_tree_turn_guidance_v0",
+                "kind": "stalled_l4_branching",
+                "recommended_action": rec_action,
+                "failing_gates": [],
+                "stalled_metrics": [
+                    {
+                        "id": "metric.score",
+                        "metric": "score",
+                        "unit": "pts",
+                        "best_value": 265.0,
+                        "best_candidate_ref": "cand-burn-2",
+                        "consecutive_stall_count": 2,
+                        "plateau_reason": "step_decay_or_non_advancing",
+                        "dead_end_exclusions": ["cand-dead-regress", "cand-burn-1"],
+                        "budget_feasibility": {
+                            "status": "deadline_infeasible",
+                            "remaining_work_window_minutes": 1,
+                            "switch_mechanism_disposition": "reject_infeasible",
+                            "bounded_probe_status": "deadline_infeasible",
+                            "bounded_probe_disposition": "reject_infeasible",
+                            "reversible_probe_feasible": False,
+                            "recommended_action": "retain_verified_checkpoint_budget_exhausted",
+                        },
+                    }
+                ],
+                "pending_owner_gate": None,
+            }
+        )
+        tight_gap = tight_obs["acceptance_gaps"][0]
+        assert tight_gap["kind"] == "acceptance_tree_l4_stall"
+        assert tight_gap["reason_code"] == "l4_branching_budget_infeasible"
+        assert "Retain verified checkpoint cand-burn-2" in tight_gap["resolution_hint"]
+        assert "deadline_infeasible" in tight_gap["resolution_hint"]
+        assert "remaining work window: 1m" in tight_gap["resolution_hint"]
+        assert "Branch a counterfactual" not in tight_gap["resolution_hint"]
+
+    # 3. Unknown budget bounds: recommends standard counterfactual architecture branching without budget noise.
+    unknown_obs = _observe(
+        {
+            "schema_version": "acceptance_tree_turn_guidance_v0",
+            "kind": "stalled_l4_branching",
+            "recommended_action": "branch_counterfactual_architecture_from_best_checkpoint",
+            "failing_gates": [],
+            "stalled_metrics": [
+                {
+                    "id": "metric.tps",
+                    "metric": "throughput",
+                    "unit": "ops/s",
+                    "best_value": 1200.0,
+                    "best_candidate_ref": "cand-best",
+                    "consecutive_stall_count": 2,
+                    "dead_end_exclusions": ["cand-flat-1"],
+                    "budget_feasibility": {
+                        "status": "unknown_budget_bounds",
+                        "remaining_work_window_minutes": None,
+                        "switch_mechanism_disposition": None,
+                        "bounded_probe_status": "unknown_budget_bounds",
+                        "bounded_probe_disposition": None,
+                        "reversible_probe_feasible": None,
+                        "recommended_action": "branch_counterfactual_architecture_from_best_checkpoint",
+                    },
+                }
+            ],
+            "pending_owner_gate": None,
+        }
+    )
+    unknown_gap = unknown_obs["acceptance_gaps"][0]
+    assert unknown_gap["reason_code"] == "l4_counterfactual_branching_recommended"
+    assert "Branch a counterfactual architecture family from verified checkpoint cand-best" in unknown_gap["resolution_hint"]
+    assert "unknown_budget_bounds" not in unknown_gap["resolution_hint"]
+
+    # 4. Noise-limited micro-gain: recommends paired_abba repeat verification without L4 stall.
+    noise_obs = _observe(
+        {
+            "schema_version": "acceptance_tree_turn_guidance_v0",
+            "kind": "noise_limited_micro_gains",
+            "recommended_action": "verify_micro_gain_with_paired_abba",
+            "failing_gates": [],
+            "stalled_metrics": [],
+            "noise_limited_metrics": [
+                {
+                    "id": "metric.tps",
+                    "metric": "throughput",
+                    "unit": "ops/s",
+                    "incumbent_value": 120.0,
+                    "incumbent_candidate_ref": "cand-n1",
+                    "probe_candidate_ref": "cand-n2",
+                    "runner_strategy": "paired_abba",
+                }
+            ],
+            "pending_owner_gate": None,
+        }
+    )
+    noise_gap = noise_obs["acceptance_gaps"][0]
+    assert noise_gap["kind"] == "acceptance_tree_noise_limited_gain"
+    assert noise_gap["reason_code"] == "paired_abba_repeat_verification_recommended"
+    assert "cand-n2" in noise_gap["reason"]
+    assert "paired_abba" in noise_gap["resolution_hint"]
+
+    # 5. Multi-metric L4-ROUTE-SCOPE permutation control ([A, B] vs [B, A]):
+    # Metric A (sample-1) has token_infeasible + bounded_probe reject_infeasible, while Metric B (sample-2)
+    # has a feasible probe. Regardless of stalled_metrics ordering, observation MUST bind sample-2 (never sample-1)!
+    metric_a = {
+        "id": "metric.a",
+        "metric": "heavy_eval_score",
+        "unit": "pts",
+        "primary": True,
+        "best_value": 200.0,
+        "best_candidate_ref": "sample-1",
+        "consecutive_stall_count": 2,
+        "dead_end_exclusions": ["a-flat-1", "a-flat-2"],
+        "budget_feasibility": {
+            "status": "token_infeasible",
+            "remaining_work_window_minutes": 40,
+            "switch_mechanism_disposition": "reject_infeasible",
+            "bounded_probe_status": "token_infeasible",
+            "bounded_probe_disposition": "reject_infeasible",
+            "reversible_probe_feasible": False,
+            "recommended_action": "retain_verified_checkpoint_budget_exhausted",
+        },
+    }
+    metric_b = {
+        "id": "metric.b",
+        "metric": "light_eval_score",
+        "unit": "pts",
+        "primary": False,
+        "best_value": 200.0,
+        "best_candidate_ref": "sample-2",
+        "consecutive_stall_count": 2,
+        "dead_end_exclusions": ["b-flat-1", "b-flat-2"],
+        "budget_feasibility": {
+            "status": "feasible",
+            "remaining_work_window_minutes": 40,
+            "switch_mechanism_disposition": "probe_then_decide",
+            "bounded_probe_status": "feasible",
+            "bounded_probe_disposition": "probe_then_decide",
+            "reversible_probe_feasible": True,
+            "recommended_action": "probe_counterfactual_mechanism_before_switching",
+        },
+    }
+    for rows in ([metric_a, metric_b], [metric_b, metric_a]):
+        mixed_obs = _observe(
+            {
+                "schema_version": "acceptance_tree_turn_guidance_v0",
+                "kind": "stalled_l4_branching",
+                "recommended_action": "probe_counterfactual_mechanism_before_switching",
+                "failing_gates": [],
+                "stalled_metrics": rows,
+                "pending_owner_gate": None,
+            }
+        )
+        mixed_gap = mixed_obs["acceptance_gaps"][0]
+        assert mixed_gap["reason_code"] == "l4_bounded_probe_recommended"
+        assert "sample-2" in mixed_gap["resolution_hint"]
+        assert "b-flat-1, b-flat-2" in mixed_gap["resolution_hint"]
+        assert "sample-1" not in mixed_gap["resolution_hint"]

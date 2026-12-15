@@ -13,19 +13,15 @@ validator and live BYOC guard.
 
 ## Build from public source
 
-For the initial proposal, the two prerequisites are the public sample commit
-[`112a944074c8`](https://github.com/loopx-project/loopx/pull/10709) and the
-Core runner commit
-[`4f8d80d63cbb`](https://github.com/loopx-project/loopx/pull/10711).
-Use a local wheelhouse that contains a Core wheel built from that runner
-revision, together with its dependencies. The preparation command uses a
-sample commit already present in the local repository and records the
-source hash in the wheel. After the sample files land in the default branch,
-omit `--sample-ref` to use the checked-out commit.
+Build Core and the reference wheel from the same checkout. The provider
+requires Core's `loopx.domain_packs.operator_runtime` interface. A Core wheel
+without it reports `reference_core_runner_missing` during the provider doctor,
+including older source builds of Core 2.4.2. The preparation command records
+the checked-out sample commit and digest. Use `--sample-ref` to select a
+different local commit explicitly.
 
 ```sh
 python packages/loopx-domain-pack-reference/prepare.py \
-  --sample-ref 112a944074c8fea32167ab169a1e87e16bacd95b \
   --output "$reference_source"
 uv build --wheel "$reference_source" --out-dir "$wheelhouse"
 ```
