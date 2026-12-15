@@ -85,15 +85,15 @@ function dueMonitorAllowed(
   return facts.reason_codes.has("due_monitor_context") && registryAllowed;
 }
 
-function independentReplanPoll(request: MonitorRequest, facts: MonitorLaneFacts): boolean {
+function leasedReplanObservation(request: MonitorRequest, facts: MonitorLaneFacts): boolean {
   const { decision, observation } = request;
   const monitor = decision.registry_due_monitor;
-  // The heartbeat owns replan. A separate leased observation must match both
+  // The heartbeat owns replan. A leased observation must match both
   // agent-scoped due work and the current explicit registry target.
   return decision.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED &&
     decision.should_run && !decision.requires_user_action && !facts.has_work_lane &&
     !!observation.lease_proof &&
-    observation.settlement_todo_id === null && !!observation.todo_id && !!observation.target_key &&
+    !!observation.todo_id && !!observation.target_key &&
     !!decision.agent_id && decision.agent_id === observation.actor_agent_id &&
     monitor.due === true && monitor.todo_id_explicit === true && monitor.claimed_by === decision.agent_id &&
     candidateMatches(monitor, observation) &&
@@ -140,6 +140,7 @@ async function readMonitorTurn(request: MonitorRequest) {
 
 async function auxiliaryMonitorAllowed(
   request: MonitorRequest,
+  facts: MonitorLaneFacts,
   historicalAdmission: boolean,
 ): Promise<boolean | null> {
   const { decision, observation } = request;
@@ -181,10 +182,13 @@ async function auxiliaryMonitorAllowed(
     if (todo.status === "blocked" && progress.state !== "settled") throw conflict();
   }
   const monitor = decision.registry_due_monitor;
+  // Replan hides the monitor lane after completion. The exact settlement above
+  // still owns this Turn, and the auxiliary monitor needs its own due lease.
+  if (todo.status === "done" && leasedReplanObservation(request, facts)) return true;
   // Retain ordinary quota/due-work admission and capability/gate projections;
   // lifecycle lookup must not become a second should-run bypass.
   return monitorGateAllowsObservation(decision) &&
-    dueMonitorAllowed(decision, observation, monitorLaneFacts(decision), historicalAdmission) &&
+    dueMonitorAllowed(decision, observation, facts, historicalAdmission) &&
     monitor.due === true && candidateMatches(monitor, observation) &&
     (monitor.claimed_by == null || monitor.claimed_by === decision.agent_id);
 }
@@ -217,9 +221,9 @@ export async function admission(
   const laneFacts = monitorLaneFacts(request.decision);
   const blocked = blockedSuccessorAllowed(request.decision);
   const external = externalMonitorAllowed(request.decision, laneFacts);
-  const auxiliary = await auxiliaryMonitorAllowed(request, historicalAdmission);
+  const auxiliary = await auxiliaryMonitorAllowed(request, laneFacts, historicalAdmission);
   const due = auxiliary ?? (dueMonitorAllowed(request.decision, observation, laneFacts, historicalAdmission) ||
-    (independentTurn && independentReplanPoll(request, laneFacts)));
+    (independentTurn && observation.settlement_todo_id === null && leasedReplanObservation(request, laneFacts)));
   if (auxiliary === false) {
     throw new EffectRuntimeRequestError(
       "auxiliary monitor-poll requires its own due Monitor target", "monitor_poll_admission_rejected",

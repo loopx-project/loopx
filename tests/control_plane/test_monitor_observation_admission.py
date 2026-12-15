@@ -473,7 +473,9 @@ def test_completed_advancement_retains_auxiliary_monitor_admission(
         import shlex
 
         original_writeback = first["interaction_contract"]["cli_channel"]["settlement_plan"]["ordered_steps"][1]
-        assert "record quota monitor-poll" in original_writeback["precondition"]
+        # The original advancement was admitted before the auxiliary monitor was due.
+        assert "record quota monitor-poll" not in original_writeback["precondition"]
+        assert "The auxiliary Monitor poll is committed" not in original_writeback["precondition"]
         guidance = resume["next_step"]["precondition"]
         assert "The auxiliary Monitor poll is committed. Settle the original advancement" in guidance
         assert "record quota monitor-poll" not in guidance
