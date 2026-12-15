@@ -1257,13 +1257,16 @@ export class CodexAppServerAdapter implements AgentAdapter {
     return { configDir, sessionPath, ...(agentSessionId ? { resumeCommand: `env CODEX_HOME=${quoteArg(configDir)} codex resume ${quoteArg(agentSessionId)}` } : {}) };
   }
 
-  async observeSubagents(agentSessionId: string, cwd: string): Promise<ObservedHostSubagent[]> {
+  async observeSubagents(agentSessionId: string, cwd: string): Promise<ObservedHostSubagent[] | null> {
     const configDir = configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd);
     const [diskRows, liveRows] = await Promise.all([
       observeCodexSubagentsFromDisk(configDir, agentSessionId),
       this.liveSubagents.snapshot(agentSessionId),
     ]);
-    return mergeObservedCodexSubagents(diskRows, liveRows);
+    // A rollout can rotate during a read. Without positive evidence from
+    // the live adapter a missing snapshot cannot settle an asynchronous call.
+    if (diskRows === null && !liveRows.length) return null;
+    return mergeObservedCodexSubagents(diskRows ?? [], liveRows);
   }
 
   /** The rollout's first record names who started it: `originator` (Codex Desktop, codex_cli_rs, …) and `source`. */

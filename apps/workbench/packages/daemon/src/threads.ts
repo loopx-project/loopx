@@ -1624,7 +1624,7 @@ export class ThreadManager {
     if (!thread.agentSessionId) return [];
     const adapter = this.adapters.get(thread.agent);
     if (!adapter?.observeSubagents) return [];
-    return adapter.observeSubagents(thread.agentSessionId, thread.cwd);
+    return await adapter.observeSubagents(thread.agentSessionId, thread.cwd) ?? [];
   }
 
   // A sidebar poll must not queue a second scan behind a multi-GB native

@@ -307,6 +307,7 @@ function applyCodexCollabItem(rows: Map<string, ObservedHostSubagent>, parsed: N
           setStatus(row, phase === 'started' ? 'running' : parsed.failed ? 'failed' : parsed.explicitStatus ?? 'running', timestamp);
           if (timestamp && !row.startedAt) row.startedAt = timestamp;
           rows.set(id, row);
+          boundRows(rows);
         }
         continue;
       }
@@ -710,15 +711,15 @@ let rolloutParseCount = 0;
 let rolloutBytes = 0;
 
 /** Read-only observation of Codex's native rollout; it never reads or opens hub.db. */
-export async function observeCodexSubagentsFromDisk(configDir: string, sessionId: string): Promise<ObservedHostSubagent[]> {
-  if (typeof sessionId !== 'string' || sessionId === '.' || sessionId === '..' || !CODEX_SESSION_ID.test(sessionId)) return [];
+export async function observeCodexSubagentsFromDisk(configDir: string, sessionId: string): Promise<ObservedHostSubagent[] | null> {
+  if (typeof sessionId !== 'string' || sessionId === '.' || sessionId === '..' || !CODEX_SESSION_ID.test(sessionId)) return null;
   const matches = (name: string, id: string) => name.startsWith('rollout-') && name.endsWith(`-${id}.jsonl`);
   const rolloutPath = await findSessionFile(join(configDir, 'sessions'), sessionId, 3, matches)
     ?? await findSessionFile(join(configDir, 'archived_sessions'), sessionId, 3, matches);
-  if (!rolloutPath) return [];
+  if (!rolloutPath) return null;
   try {
     const stat = await lstat(rolloutPath);
-    if (!stat.isFile()) return [];
+    if (!stat.isFile()) return null;
     const scope = `${sessionId}\0${rolloutPath}`;
     let cached = rolloutCache.get(scope);
     if (!cached || !sameFile(cached.file, stat) || cached.file.mtimeMs !== stat.mtimeMs || cached.file.size !== stat.size) {
@@ -728,7 +729,7 @@ export async function observeCodexSubagentsFromDisk(configDir: string, sessionId
       let result;
       try { result = await pending; }
       finally { if (inFlight.get(key) === pending) inFlight.delete(key); }
-      if (!result) return [];
+      if (!result) return null;
       if (rolloutCache.get(scope) !== cached) return redactedRows([...result.rows.values()]);
       cached = result;
     }
@@ -737,7 +738,7 @@ export async function observeCodexSubagentsFromDisk(configDir: string, sessionId
     while (rolloutCache.size > MAX_CACHE_ENTRIES) rolloutCache.delete(rolloutCache.keys().next().value!);
     return redactedRows([...cached.rows.values()]);
   } catch {
-    return [];
+    return null;
   }
 }
 

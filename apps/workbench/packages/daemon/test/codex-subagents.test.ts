@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -149,26 +149,27 @@ test('live Codex stdio notifications preserve child state across parent turns an
     { timestamp: new Date(Date.now() - 60_000).toISOString(), type: 'response_item', payload: { type: 'collab_tool_call', phase: 'completed', ...collab('collab_tool_call', 'spawn_agent', { callId: 'call_synthetic_spawn_001' }) } },
   ]);
   const afterSpawn = await adapter.observeSubagents(parentId, f.workdir);
+  assert.ok(afterSpawn);
   assert.equal(afterSpawn.length, 1);
   assert.equal(afterSpawn[0]?.conversationId, childId);
   assert.equal(afterSpawn[0]?.status, 'running');
   assert.ok(typeof afterSpawn[0]?.updatedAt === 'string' && afterSpawn[0].updatedAt.length > 0);
   const wrongEvents = await run('wrong-sender');
   assert.ok(!wrongEvents.some(event => event.data.id === 'call_wrong_sender_001'));
-  assert.equal((await adapter.observeSubagents(parentId, f.workdir)).length, 1);
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir))?.length, 1);
 
   await run('wait-completed');
-  assert.equal((await adapter.observeSubagents(parentId, f.workdir))[0]?.status, 'completed');
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir))?.[0]?.status, 'completed');
   await run('send-input');
-  assert.equal((await adapter.observeSubagents(parentId, f.workdir))[0]?.status, 'running');
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir))?.[0]?.status, 'running');
   await run('resume-agent');
-  assert.equal((await adapter.observeSubagents(parentId, f.workdir))[0]?.status, 'running');
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir))?.[0]?.status, 'running');
   await run('wait-errored');
-  assert.equal((await adapter.observeSubagents(parentId, f.workdir))[0]?.status, 'failed');
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir))?.[0]?.status, 'failed');
   await run('close-shutdown');
-  assert.equal((await adapter.observeSubagents(parentId, f.workdir))[0]?.status, 'cancelled');
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir))?.[0]?.status, 'cancelled');
   await run('failed-spawn');
-  assert.ok((await adapter.observeSubagents(parentId, f.workdir)).some(row => row.callId === 'call_synthetic_failed_spawn_001' && row.status === 'failed'));
+  assert.ok((await adapter.observeSubagents(parentId, f.workdir))?.some(row => row.callId === 'call_synthetic_failed_spawn_001' && row.status === 'failed'));
   assert.doesNotMatch(JSON.stringify({ allEvents, rows: await adapter.observeSubagents(parentId, f.workdir) }), /SYNTHETIC_.*SECRET/);
 });
 
@@ -232,11 +233,12 @@ test('Codex rollout observer merges collab items, tool call pairs, wait states, 
       clearCodexSubagentObserverCache();
       writeRollout(path, records.slice(0, endIndex + 1));
       const snap = await observeCodexSubagentsFromDisk(f.configDir, parentId);
-      assert.equal(snap.find(row => row.conversationId === childId2)?.status, expected, `rollout step ${endIndex}`);
+      assert.equal(snap?.find(row => row.conversationId === childId2)?.status, expected, `rollout step ${endIndex}`);
     }
     clearCodexSubagentObserverCache();
     writeRollout(path, records);
     const rows = await observeCodexSubagentsFromDisk(f.configDir, parentId);
+    assert.ok(rows);
     assert.deepEqual(rows.map(row => [row.conversationId ?? row.callId, row.status]).sort(),
       [[childId, 'completed'], [childId2, 'cancelled'], [childId3, 'cancelled'], ['call_failed_spawn_rollout_001', 'failed']].sort());
     assert.equal(rows.find(row => row.conversationId === childId2)?.role, 'Synthetic Analyst');
@@ -255,21 +257,21 @@ test('Codex rollout observer rejects traversal, symlinks, wrong sessions, and fo
   clearCodexSubagentObserverCache();
   try {
     for (const id of ['../escape', '.', '..', 'nested/id', 'nested\\id']) {
-      assert.deepEqual(await observeCodexSubagentsFromDisk(f.configDir, id), []);
+      assert.deepEqual(await observeCodexSubagentsFromDisk(f.configDir, id), null);
     }
     const wrongSession = rolloutFile(f.configDir, 'synthetic-wrong-session-001');
     writeRollout(wrongSession, [
       { type: 'session_meta', payload: { id: 'synthetic-other-session-001' } },
       { type: 'response_item', payload: { type: 'collab_tool_call', phase: 'started', ...collab('collab_tool_call') } },
     ]);
-    assert.deepEqual(await observeCodexSubagentsFromDisk(f.configDir, 'synthetic-wrong-session-001'), []);
+    assert.deepEqual(await observeCodexSubagentsFromDisk(f.configDir, 'synthetic-wrong-session-001'), null);
 
     const parentDir = join(f.configDir, 'sessions', '2026', '12', '15');
     const symlinkId = 'synthetic-symlink-session-001';
     const target = join(parentDir, 'rollout-target.jsonl');
     writeRollout(target, [{ type: 'session_meta', payload: { id: symlinkId } }]);
     symlinkSync(target, join(parentDir, `rollout-link-${symlinkId}.jsonl`));
-    assert.deepEqual(await observeCodexSubagentsFromDisk(f.configDir, symlinkId), []);
+    assert.deepEqual(await observeCodexSubagentsFromDisk(f.configDir, symlinkId), null);
 
     const archivedId = 'synthetic-archived-session-001';
     const archivedDir = join(f.configDir, 'archived_sessions', '2026', '12', '15');
@@ -279,7 +281,7 @@ test('Codex rollout observer rejects traversal, symlinks, wrong sessions, and fo
       { timestamp: stamp(1), type: 'response_item', payload: { type: 'collab_tool_call', phase: 'started',
         ...collab('collab_tool_call', 'spawn_agent', { senderThreadId: archivedId }) } },
     ]);
-    assert.equal((await observeCodexSubagentsFromDisk(f.configDir, archivedId))[0]?.status, 'running');
+    assert.equal((await observeCodexSubagentsFromDisk(f.configDir, archivedId))?.[0]?.status, 'running');
 
     const foreignId = 'synthetic-foreign-session-001';
     const foreignFile = rolloutFile(f.configDir, foreignId);
@@ -376,7 +378,7 @@ test('a growing Codex rollout reads only new complete records and retains pendin
   const [one, two] = await Promise.all([read(), read()]);
   assert.equal(codexSubagentObserverCacheStats().bytes - before.bytes, Buffer.byteLength(output));
   assert.deepEqual(one, two);
-  assert.equal(one.find(row => row.conversationId === childId)?.role, 'Analyst');
+  assert.equal(one?.find(row => row.conversationId === childId)?.role, 'Analyst');
   assert.doesNotMatch(JSON.stringify(one), /SYNTHETIC_PROMPT_SECRET/);
   const end = JSON.stringify({ timestamp: stamp(3), type: 'event_msg', payload: {
     type: 'agent_message', message: `<subagent_notification>{"agent_id":"${childId}","status":"completed"}</subagent_notification>`,
@@ -385,7 +387,7 @@ test('a growing Codex rollout reads only new complete records and retains pendin
   await read();
   appendFileSync(path, end.slice(25) + '\n');
   const completed = await read();
-  assert.equal(completed.find(row => row.conversationId === childId)?.status, 'completed');
+  assert.equal(completed?.find(row => row.conversationId === childId)?.status, 'completed');
   clearCodexSubagentObserverCache();
   assert.deepEqual(await read(), completed);
   // Truncate and regrow on the same inode. The previous child must not survive.
@@ -394,7 +396,58 @@ test('a growing Codex rollout reads only new complete records and retains pendin
   writeRollout(path, [session]);
   assert.deepEqual(await read(), []);
   writeRollout(path, [{ type: 'session_meta', payload: { id: childId } }, pending]);
-  assert.deepEqual(await read(), []);
+  assert.equal(await read(), null);
+});
+
+test('a rollout changed during a poll cannot confirm no children; the next stable scan recovers', async t => {
+  const f = fixture();
+  const dir = join(f.root, 'data');
+  mkdirSync(dir);
+  const store = new Store(dir);
+  const adapter = new CodexAppServerAdapter(['never-launched'], { CODEX_HOME: f.configDir });
+  const manager = new ThreadManager(store, new Map([['codex', adapter]]),
+    new Workdirs([f.workdir], join(dir, 'workdirs.json'), join(dir, 'scratch')), new AttachmentStore(dir));
+  t.after(async () => { await manager.shutdown(); store.close(); clearCodexSubagentObserverCache(); f.close(); });
+  store.createThread({ id: 'owner', agent: 'codex', cwd: f.workdir, title: 'Owner', permissionMode: 'full_access', model: null, effort: null });
+  store.updateThread('owner', { agentSessionId: parentId });
+  const path = rolloutFile(f.configDir);
+  const stable = [{ type: 'session_meta', payload: { id: parentId } },
+    { type: 'response_item', payload: { ...collab('collab_tool_call'), phase: 'started' } }];
+  for (const replace of [true, false]) {
+    clearCodexSubagentObserverCache();
+    writeRollout(path, [...stable, ...Array(48).fill({ type: 'padding', value: 'y'.repeat(32_768) })]);
+    const reading = manager.listThreadSubagents(['owner']);
+    const until = Date.now() + 2000;
+    while (!codexSubagentObserverCacheStats().parses && Date.now() < until) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    assert.equal(codexSubagentObserverCacheStats().parses, 1);
+    if (replace) {
+      writeRollout(path + '.new', stable);
+      renameSync(path + '.new', path);
+    } else writeRollout(path, stable);
+    assert.deepEqual(await reading, { byThread: {}, observedThreadIds: [] });
+    const next = await manager.listThreadSubagents(['owner']);
+    assert.deepEqual(next.observedThreadIds, ['owner']);
+    assert.equal(next.byThread.owner[0].status, 'running');
+  }
+});
+
+test('pending spawn observations keep a bounded window across appends', async t => {
+  const f = fixture();
+  clearCodexSubagentObserverCache();
+  t.after(() => { clearCodexSubagentObserverCache(); f.close(); });
+  const path = rolloutFile(f.configDir);
+  const pending = (i: number) => ({ type: 'response_item', payload: {
+    type: 'function_call', name: 'functions.spawn_agent', call_id: 'call_fixture_' + i, arguments: '{}',
+  } });
+  writeRollout(path, Array.from({ length: 2048 }, (_, i) => pending(i)));
+  assert.equal((await observeCodexSubagentsFromDisk(f.configDir, parentId))?.length, 2048);
+  appendFileSync(path, JSON.stringify(pending(2048)) + '\n');
+  const rows = await observeCodexSubagentsFromDisk(f.configDir, parentId);
+  assert.equal(rows?.length, 2048);
+  assert.ok(rows.some(row => row.callId === 'call_fixture_2048'));
+  assert.ok(!rows.some(row => row.callId === 'call_fixture_0'));
 });
 
 test('slow observations share a scan across reordered batches without inventing completion', async t => {
