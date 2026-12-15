@@ -175,7 +175,9 @@ def absent_base_profiles(
     """Prove missing profiles in batches. Never use GraphQL to load policy."""
     from .repository_profile import REPOSITORY_REVIEW_PROFILE_PATH
 
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+    from ..issue_fix.github_public import _REPO_PATTERN
+
+    if not _REPO_PATTERN.fullmatch(repository):
         return set()
     owner, name = repository.split("/")
     refs = [ref for ref in refs if re.fullmatch(r"[0-9a-f]{40}", ref)]
