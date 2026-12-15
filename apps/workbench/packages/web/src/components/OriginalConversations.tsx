@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { originalLocation, VisibleOriginal } from '../update-conversation';
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { formatDateTime, t } from '../i18n';
 import {
@@ -414,10 +415,11 @@ type ReceiverAccess = {
 const isLinked = (access?: ReceiverAccess) => Boolean(access?.readOnly || access?.operatorLinkId);
 
 function AgentConversations({
-  handoffs, initial, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null,
+  handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null,
 }: {
   handoffs?: AgentHandoff[];
   initial?: OriginalConversation;
+  restoreKey?: string;
   onOpened?: () => void;
   source?: { cadence: HandoffCadence | null; onSource?: () => void };
   directReader?: boolean;
@@ -438,6 +440,16 @@ function AgentConversations({
   useEffect(() => {
     if (active && (view.kind === 'history' || view.kind === 'error')) onOpened?.();
   }, [active, view.kind, onOpened]);
+  const visible = useContext(VisibleOriginal)?.visible;
+  // A section can stay mounted while hidden. Returning to it must not revive
+  // an unfinished automatic selection after the user has navigated away.
+  const restoring = useRef(Boolean(restoreKey));
+  useLayoutEffect(() => { if (!active) restoring.current = false; }, [active]);
+  useLayoutEffect(() => {
+    if (!visible || !active || view.kind !== 'history') return;
+    visible.current = selected;
+    return () => { visible.current = null; };
+  }, [visible, active, view.kind, selected]);
   const [refreshError, setRefreshError] = useState(false);
   const [showList, setShowList] = useState(Boolean(matchedLaunch?.launchError));
   const recoveryInstance = directReader && binding?.managedLaunch && !initial ? binding.goalInstanceId ?? null : undefined;
@@ -582,7 +594,11 @@ function AgentConversations({
               && (!recoveryInstance || !rows.length || rows.some(row => row.instance !== recoveryInstance))) {
               throw new OriginalSessionUnavailableError('Original launch unavailable');
             }
-            if (directReader && recoveryInstance === undefined && !showList && rows.length === 1) select(rows[0]);
+            const matches = restoring.current && !showList ? rows.filter(row =>
+              row.status !== 'archived' && originalLocation(row).key === restoreKey) : [];
+            restoring.current = false;
+            if (matches.length === 1) select(matches[0]);
+            else if (!restoreKey && directReader && recoveryInstance === undefined && !showList && rows.length === 1) select(rows[0]);
             else setView({ kind: 'list', rows, instance });
           }
         }
@@ -643,7 +659,7 @@ function AgentConversations({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance, stoppedDirectory, linked]);
+  }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance, stoppedDirectory, linked, restoreKey]);
 
   // Live SSE streaming effect while an active Core turn is running.
   useEffect(() => {
@@ -1195,9 +1211,24 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
 
 export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void }) {
   const [selection, setSelection] = useState<{ original?: OriginalConversation; id: string } | null>(null);
-  const choose = (id: string) => setSelection({ original, id });
+  const navigation = useContext(VisibleOriginal);
+  const [restore, setRestore] = useState(() => directReader && active && !original && navigation?.pending.current
+    && navigation.restore?.goalId === goalId ? navigation.restore : undefined);
+  useLayoutEffect(() => {
+    if (!restore) return;
+    if (navigation) navigation.pending.current = false;
+    if (original) setRestore(undefined);
+    else if (restore.agentId && agents && !agents.includes(restore.agentId)) {
+      // A removed member cannot be replaced by the sole remaining sibling.
+      setRestore({ ...restore, agentId: undefined });
+    }
+  }, [restore, navigation, agents, original]);
+  const choose = (id: string) => {
+    setRestore(undefined);
+    setSelection({ original, id });
+  };
   const chosen = selection && selection.original === original ? selection.id
-    : original?.goalId === goalId ? original.agentId : null;
+    : original?.goalId === goalId ? original.agentId : restore?.agentId ?? null;
   const host = getLoopxHostId();
   // A verified write bridges only the current snapshot. The next read owns the full list.
   const [receipt, setReceipt] = useState<{ before: string[]; members: string[] } | null>(null);
@@ -1419,7 +1450,7 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
   );
 
   // Only a directory visit may implicitly select the sole remaining member.
-  const missingOriginal = original && (!chosen || !mergedAgents.includes(chosen));
+  const missingOriginal = (original || restore) && (!chosen || !mergedAgents.includes(chosen));
   const unavailable = missingOriginal && <p role="alert" className="goal-failure">{t('loopx.original.memberUnavailable')}</p>;
   if (!mergedAgents.length) {
     return <>
@@ -1441,7 +1472,7 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
   }
 
   const agent = chosen && mergedAgents.includes(chosen) ? chosen
-    : !original && mergedAgents.length === 1 ? mergedAgents[0]! : null;
+    : !original && !restore && mergedAgents.length === 1 ? mergedAgents[0]! : null;
   // A poll may publish the new member before the registration request returns.
   // Mount its conversation once the launch receipt can seed the session or retry.
   const registering = registerBusy !== null && agent === normalizeAgentIdDraft(draftAgentId);
@@ -1466,6 +1497,7 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
     {registerPanel}
     {agent && !registering && <AgentConversations
       initial={original?.goalId === goalId && original.agentId === agent ? original : undefined}
+      restoreKey={!selection && !original ? restore?.key : undefined}
       key={JSON.stringify([host, goalId, binding?.goalInstanceId, agent, token, original?.sessionId])}
       handoffs={handoffs} directReader={directReader} goalStopped={goalStopped} active={active} binding={binding}
       goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}

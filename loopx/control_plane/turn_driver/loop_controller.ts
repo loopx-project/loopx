@@ -12,7 +12,9 @@ import { stripPythonWhitespace } from "../coordination/todo_agents.ts";
 import { pythonFieldText } from "../todos/read_codec.ts";
 import { reviewedPathTodos } from "../work_items/replan_context.ts";
 import { interpretTurnJournal } from "./turn_journal.ts";
-import { preparedSpend, preparedWriteback } from "./turn_journal_effect_readback.ts";
+import {
+  interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, selectedOriginalTask,
+} from "./turn_journal_effect_readback.ts";
 import { normalizeHostFailure } from "./host_failure.ts";
 import { taskValidationFailure } from "./task_validation_failure.ts";
 import { TURN_CONTROLLER_CONTRACT, TURN_RESULT_KINDS,
@@ -452,9 +454,9 @@ function repairedInvocation(run: JsonObject, original: JsonObject, actor: JsonOb
       || original.ok !== false || !text(receipt.turn_key) || original.resume_turn_key !== receipt.turn_key) return false;
   // Selection precedes execution. Its host invocation and any interval reservation
   // survive even when the following settlement lost its response.
-  const selected = has(original, "agent_selection"), choice = object(original.agent_selection);
-  if (selected && (run.result_kind !== "validated_progress" || choice.host_invoked !== true
-      || !text(choice.todo_id) || choice.todo_id !== object(receipt.lineage).todo_id)) return false;
+  const selected = has(original, "agent_selection");
+  if (selected && (run.result_kind !== "validated_progress"
+      || !selectedOriginalTask(object(receipt.lineage).todo_id, original))) return false;
   if (original.status === "failed") {
     const failure = object(original.receipt), written = original.result_kind === "quota_spend_failed";
     return originalScheduledExecution(original, actor, false)
@@ -474,7 +476,7 @@ function repairedInvocation(run: JsonObject, original: JsonObject, actor: JsonOb
     && (effects.state_written === null || (selected && effects.state_written === true))
     && effects.quota_spent === null && effects.scheduler_acknowledged === null
     && observed.scope === "original_turn" && observed.status === "observed"
-    && (preparedSpend(observed) || preparedWriteback(observed));
+    && (preparedSpend(observed) || preparedWriteback(observed) || interruptedSchedulerRead(original));
 }
 
 function reviewedWork(params: JsonObject): JsonObject {
@@ -732,6 +734,11 @@ export function controllerRequest(params: JsonObject): JsonObject {
     switch (params.operation) {
       case "receipt": {
         const value = qualifyExecution(params.execution, object(params.integer_facts), params.request_identity);
+        if (has(params, "original_task")) {
+          const task = object(params.original_task);
+          requireThat(matchesOriginalTask(object(value.lineage).todo_id, object(task.request), task, task.automatic),
+            "Turn settlement does not match the original task selection");
+        }
         if (has(params, "interrupted")) requireThat(
           repairedInvocation(object(params.execution), object(params.interrupted), object(value.lineage)),
           "interrupted Turn does not match this settlement",
