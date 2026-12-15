@@ -139,14 +139,19 @@ def test_jev_uses_the_installed_review_api_or_fails(monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.parametrize("owner", ["loopx", "loopx-core"])
-def test_jev_rejects_missing_recorded_review_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str) -> None:
+@pytest.mark.parametrize("prefix", ["", "./", "loopx/../", "absolute"])
+def test_jev_rejects_missing_recorded_review_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str, prefix: str
+) -> None:
     from loopx import extensions
 
     adapter = PACKAGES_ROOT / "loopx-jev" / "src" / "loopx_jev" / "_review.py"
     info = tmp_path / f"{owner.replace('-', '_')}-1.0.dist-info"
     info.mkdir()
     (info / "METADATA").write_text(f"Name: {owner}\nVersion: 1.0\n", encoding="utf-8")
-    (info / "RECORD").write_text("loopx/extensions/progress_review.py,,\n", encoding="utf-8")
+    sdk = "loopx/extensions/progress_review.py"
+    recorded = (tmp_path / sdk).as_posix() if prefix == "absolute" else prefix + sdk
+    (info / "RECORD").write_text(f'"{recorded}",,\n', encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.delitem(sys.modules, "loopx.extensions.progress_review", raising=False)
     # Metadata from a second installation must not disable legacy support.

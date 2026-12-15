@@ -11,11 +11,13 @@ def _require_legacy_core() -> None:
     """A missing wheel file must not silently select private Core imports."""
     import csv
     from importlib.metadata import distributions
+    from io import StringIO
 
     package = find_spec("loopx.extensions")
     if package is None or not package.submodule_search_locations:
         raise ImportError("Cannot locate the active loopx.extensions package")
     roots = {Path(path).resolve() for path in package.submodule_search_locations}
+    targets = {root / "progress_review.py" for root in roots}
     for owner in ("loopx-core", "loopx"):
         # The first metadata match need not own the imported package.
         for installed in distributions(name=owner):
@@ -23,8 +25,12 @@ def _require_legacy_core() -> None:
                 continue
             # Distribution.files can omit deleted paths on newer Python versions.
             record = installed.read_text("RECORD") or ""
-            if any(row and row[0] == "loopx/extensions/progress_review.py" for row in csv.reader(record.splitlines())):
-                raise ImportError(f"{owner} is missing its recorded loopx.extensions.progress_review API")
+            # RECORD may use absolute or relative paths. Resolve only SDK candidates.
+            for row in csv.reader(StringIO(record, newline="")):
+                if not row or not Path(row[0]).match("progress_review.py"):
+                    continue
+                if Path(installed.locate_file(row[0])).resolve() in targets:
+                    raise ImportError(f"{owner} is missing its recorded loopx.extensions.progress_review API")
 
 
 if find_spec("loopx.extensions.progress_review") is not None:
