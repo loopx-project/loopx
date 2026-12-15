@@ -302,7 +302,9 @@ test("buildSupervisorObservationPacket and prompt markdown enforce O(1) bounds a
   assert.equal(fleet.distressed_peer_count, 3);
   assert.equal(fleet.active_execution_peer_count, 1);
   assert.equal(fleet.managed_session_active_count, 1);
-  assert.equal(fleet.safe_for_host_restart, false);
+  assert.equal(fleet.no_active_execution_observed, false);
+  assert.equal(fleet.observation_consistency, "best_effort_per_peer_scan");
+  assert.equal("safe_for_host_restart" in fleet, false);
   assert.equal(fleet.truncated, true);
   const peer30 = visiblePeers.find((row) => row.agent_id === "peer-30");
   assert.deepEqual(peer30?.execution, {lane: "released", active: true, managed_session_active: true});
@@ -334,7 +336,9 @@ test("buildSupervisorObservationPacket and prompt markdown enforce O(1) bounds a
   const missingFleet = missingAll.peer_fleet_summary as Record<string, unknown>;
   assert.equal(missingFleet.active_execution_peer_count, 0);
   assert.equal(missingFleet.unknown_liveness_peer_count, 50);
-  assert.equal(missingFleet.safe_for_host_restart, false);
+  assert.equal(missingFleet.no_active_execution_observed, false);
+  assert.equal(missingFleet.observation_consistency, "best_effort_per_peer_scan");
+  assert.equal("safe_for_host_restart" in missingFleet, false);
 });
 
 test("buildSupervisorObservationPacket preserves observed peers and separates off-page rows from truly missing peers on paginated projections", () => {
@@ -426,7 +430,8 @@ test("buildSupervisorObservationPacket counts live lane and delegation_worker_ac
   const fleet = packet.peer_fleet_summary as Record<string, unknown>;
   assert.equal(fleet.active_execution_peer_count, 2);
   assert.equal(fleet.managed_session_active_count, 0);
-  assert.equal(fleet.safe_for_host_restart, false);
+  assert.equal(fleet.no_active_execution_observed, false);
+  assert.equal("safe_for_host_restart" in fleet, false);
   const peers = packet.peers as Array<Record<string, unknown>>;
   assert.deepEqual(peers.find((r) => r.agent_id === "peer-live")?.execution, {
     lane: "live",
@@ -441,7 +446,7 @@ test("buildSupervisorObservationPacket counts live lane and delegation_worker_ac
   });
 
   // Unknown liveness (unreadable / foreign_host lane) keeps active_execution_peer_count factual (0)
-  // while failing closed on safe_for_host_restart.
+  // while keeping no_active_execution_observed false and withholding host restart advice.
   const unknownPkt = buildSupervisorObservationPacket(
     "goal-liveness-unknown",
     {agent_id: "supervisor-0", supervised_agents: ["peer-unreadable", "peer-idle"]},
@@ -464,7 +469,8 @@ test("buildSupervisorObservationPacket counts live lane and delegation_worker_ac
   const unknownFleet = unknownPkt.peer_fleet_summary as Record<string, unknown>;
   assert.equal(unknownFleet.active_execution_peer_count, 0);
   assert.equal(unknownFleet.unknown_liveness_peer_count, 1);
-  assert.equal(unknownFleet.safe_for_host_restart, false);
+  assert.equal(unknownFleet.no_active_execution_observed, false);
+  assert.equal("safe_for_host_restart" in unknownFleet, false);
 
   // Unobserved execution (missing, null, or empty object without lane) must count as unknown
   // before applying display defaults, while an explicit observed idle lane remains safe.
@@ -494,7 +500,8 @@ test("buildSupervisorObservationPacket counts live lane and delegation_worker_ac
   const unobservedFleet = unobservedPkt.peer_fleet_summary as Record<string, unknown>;
   assert.equal(unobservedFleet.active_execution_peer_count, 0);
   assert.equal(unobservedFleet.unknown_liveness_peer_count, 3);
-  assert.equal(unobservedFleet.safe_for_host_restart, false);
+  assert.equal(unobservedFleet.no_active_execution_observed, false);
+  assert.equal("safe_for_host_restart" in unobservedFleet, false);
 
   const idleOnlyPkt = buildSupervisorObservationPacket(
     "goal-liveness-idle",
@@ -512,5 +519,7 @@ test("buildSupervisorObservationPacket counts live lane and delegation_worker_ac
   const idleOnlyFleet = idleOnlyPkt.peer_fleet_summary as Record<string, unknown>;
   assert.equal(idleOnlyFleet.active_execution_peer_count, 0);
   assert.equal(idleOnlyFleet.unknown_liveness_peer_count, 0);
-  assert.equal(idleOnlyFleet.safe_for_host_restart, true);
+  assert.equal(idleOnlyFleet.no_active_execution_observed, true);
+  assert.equal(idleOnlyFleet.observation_consistency, "best_effort_per_peer_scan");
+  assert.equal("safe_for_host_restart" in idleOnlyFleet, false);
 });

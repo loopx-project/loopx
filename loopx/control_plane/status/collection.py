@@ -96,7 +96,6 @@ def collect_status(
     include_presentation_projections: bool = True,
     tolerate_malformed_settlement_history: bool = False,
     include_global_member_ids: bool = False,
-    execution_facts_out: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Collect the status read model.
 
@@ -394,9 +393,6 @@ def collect_status(
         execution_facts = collect_agent_execution_facts(
             runtime_root=runtime_root, status_payload=payload
         )
-        if execution_facts_out is not None and isinstance(execution_facts, dict):
-            execution_facts_out.clear()
-            execution_facts_out.update(execution_facts)
         agent_management_projection = context.build_agent_management_projection(
             payload,
             available_capabilities=available_capabilities,

@@ -527,9 +527,10 @@ export function buildSupervisorObservationPacket(
     active_execution_peer_count: activeExecutionPeerCount,
     managed_session_active_count: managedSessionActiveCount,
     unknown_liveness_peer_count: unknownLivenessPeerCount,
-    safe_for_host_restart: activeExecutionPeerCount === 0
+    no_active_execution_observed: activeExecutionPeerCount === 0
       && unknownLivenessPeerCount === 0
       && unloadedPeerCount === 0,
+    observation_consistency: "best_effort_per_peer_scan",
     unloaded_peer_count: unloadedPeerCount,
     ...(unloadedPeerCount > 0 && lastLoadedAgentId !== null ? {next_cursor: lastLoadedAgentId} : {}),
     counts_by_state: orderedStateCounts,

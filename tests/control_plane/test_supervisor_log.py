@@ -230,7 +230,9 @@ def test_supervisor_observe_50_peers_hydrates_paginated_sqlite_projection_and_re
     ]
     before_lock = _run_json(observe_argv)
     assert before_lock["peer_fleet_summary"]["active_execution_peer_count"] == 0
-    assert before_lock["peer_fleet_summary"]["safe_for_host_restart"] is True
+    assert before_lock["peer_fleet_summary"]["no_active_execution_observed"] is True
+    assert before_lock["peer_fleet_summary"]["observation_consistency"] == "best_effort_per_peer_scan"
+    assert "safe_for_host_restart" not in before_lock["peer_fleet_summary"]
 
     with agent_lane_lock(runtime_root=runtime_root, goal_id="goal-fifty", agent_id="agent-49") as (_target, lock_path):
         assert lock_path is not None
@@ -238,7 +240,8 @@ def test_supervisor_observe_50_peers_hydrates_paginated_sqlite_projection_and_re
         fleet_during = during_lock["peer_fleet_summary"]
         assert fleet_during["active_execution_peer_count"] == 1, fleet_during
         assert fleet_during["unknown_liveness_peer_count"] == 0, fleet_during
-        assert fleet_during["safe_for_host_restart"] is False, fleet_during
+        assert fleet_during["no_active_execution_observed"] is False, fleet_during
+        assert "safe_for_host_restart" not in fleet_during
         locked_rows = [row for row in during_lock["peers"] if row["agent_id"] == "agent-49"]
         assert len(locked_rows) == 1
         assert locked_rows[0]["execution"]["lane"] == "live"
@@ -253,19 +256,21 @@ def test_supervisor_observe_50_peers_hydrates_paginated_sqlite_projection_and_re
             fleet_corrupted = corrupted["peer_fleet_summary"]
             assert fleet_corrupted["active_execution_peer_count"] == 0, fleet_corrupted
             assert fleet_corrupted["unknown_liveness_peer_count"] == 1, fleet_corrupted
-            assert fleet_corrupted["safe_for_host_restart"] is False, fleet_corrupted
+            assert fleet_corrupted["no_active_execution_observed"] is False, fleet_corrupted
+            assert "safe_for_host_restart" not in fleet_corrupted
             corrupted_rows = [row for row in corrupted["peers"] if row["agent_id"] == "agent-49"]
             assert len(corrupted_rows) == 1
             assert corrupted_rows[0]["execution"]["lane"] == "unreadable"
         finally:
             lock_path.write_bytes(original_holder_bytes)
 
-        # Restoring holder metadata while still locked returns to active=1, safe_for_host_restart=False.
+        # Restoring holder metadata while still locked returns to active=1, no_active_execution_observed=False.
         repaired = _run_json(observe_argv)
         fleet_repaired = repaired["peer_fleet_summary"]
         assert fleet_repaired["active_execution_peer_count"] == 1, fleet_repaired
         assert fleet_repaired["unknown_liveness_peer_count"] == 0, fleet_repaired
-        assert fleet_repaired["safe_for_host_restart"] is False, fleet_repaired
+        assert fleet_repaired["no_active_execution_observed"] is False, fleet_repaired
+        assert "safe_for_host_restart" not in fleet_repaired
 
         # Transient missing supplemental execution facts while the later-page lane remains held:
         # active stays factual (0), unknown liveness rises (>0), and restart stays forbidden.
@@ -277,224 +282,30 @@ def test_supervisor_observe_50_peers_hydrates_paginated_sqlite_projection_and_re
             fleet_unobserved = unobserved["peer_fleet_summary"]
             assert fleet_unobserved["active_execution_peer_count"] == 0, fleet_unobserved
             assert fleet_unobserved["unknown_liveness_peer_count"] >= 1, fleet_unobserved
-            assert fleet_unobserved["safe_for_host_restart"] is False, fleet_unobserved
+            assert fleet_unobserved["no_active_execution_observed"] is False, fleet_unobserved
+            assert "safe_for_host_restart" not in fleet_unobserved
 
         recovered = _run_json(observe_argv)
         fleet_recovered = recovered["peer_fleet_summary"]
         assert fleet_recovered["active_execution_peer_count"] == 1, fleet_recovered
         assert fleet_recovered["unknown_liveness_peer_count"] == 0, fleet_recovered
-        assert fleet_recovered["safe_for_host_restart"] is False, fleet_recovered
+        assert fleet_recovered["no_active_execution_observed"] is False, fleet_recovered
+        assert "safe_for_host_restart" not in fleet_recovered
 
     after_lock = _run_json(observe_argv)
     assert after_lock["peer_fleet_summary"]["active_execution_peer_count"] == 0
     assert after_lock["peer_fleet_summary"]["unknown_liveness_peer_count"] == 0
-    assert after_lock["peer_fleet_summary"]["safe_for_host_restart"] is True
+    assert after_lock["peer_fleet_summary"]["no_active_execution_observed"] is True
+    assert after_lock["peer_fleet_summary"]["observation_consistency"] == "best_effort_per_peer_scan"
+    assert "safe_for_host_restart" not in after_lock["peer_fleet_summary"]
 
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_supervisor_observe_cross_page_handoff_preserves_live_owner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
-) -> None:
-    """An overlapping lock handoff across pagination boundaries must never drop the live owner."""
-    import io
-    from contextlib import redirect_stdout
-    from loopx.cli_commands import support_control_supervisor
-    from loopx.cli_runtime import main as loopx_main
-    from loopx.control_plane.turn_driver.lane_fence import agent_lane_lock
-    from tests.control_plane.canonical_authority_fixture import (
-        isolate_sqlite_runtime,
-        promoted_create_fixture,
-    )
-
-    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-    peers = [f"agent-{index:02d}" for index in range(1, 51)]
-    registry_path, runtime_root, _ = promoted_create_fixture(
-        tmp_path,
-        provider=provider,
-        goal_id=f"goal-handoff-{provider}",
-        registered_agents=["agent-00", *peers],
-    )
-    registry_doc = json.loads(registry_path.read_text(encoding="utf-8"))
-    registry_doc["goals"][0]["coordination"]["supervisor"] = {
-        "agent_id": "agent-00",
-        "mode": "proposal_only",
-        "supervised_agents": peers,
-    }
-    registry_path.write_text(json.dumps(registry_doc, indent=2), encoding="utf-8")
-
-    goal_id = f"goal-handoff-{provider}"
-    observe_argv = [
-        "--format", "json",
-        "--registry", str(registry_path),
-        "--runtime-root", str(runtime_root),
-        "supervisor-observe",
-        "--goal-id", goal_id,
-        "--agent-id", "agent-00",
-    ]
-
-    def _run_json(argv: list[str]) -> dict:
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            code = loopx_main(argv)
-        assert code == 0, buf.getvalue()
-        return json.loads(buf.getvalue())
-
-    # Control 1: all released -> active=0, safe_for_host_restart=True.
-    idle = _run_json(observe_argv)
-    assert idle["peer_fleet_summary"]["active_execution_peer_count"] == 0
-    assert idle["peer_fleet_summary"]["safe_for_host_restart"] is True
-
-    # Control 2: single lock held on page 1 (agent-01) and page 3 (agent-49).
-    for holder in ("agent-01", "agent-49"):
-        with agent_lane_lock(runtime_root=runtime_root, goal_id=goal_id, agent_id=holder):
-            single = _run_json(observe_argv)
-            assert single["peer_fleet_summary"]["active_execution_peer_count"] == 1
-            assert single["peer_fleet_summary"]["safe_for_host_restart"] is False
-
-    # Overlapping cross-page handoff in BOTH directions:
-    # first_holder holds during collect_status (page 1), then second_holder acquires
-    # before first_holder releases prior to _hydrate_supervised_agent_projection.
-    real_collect_status = support_control_supervisor.collect_status
-    for first_holder, second_holder in (("agent-49", "agent-01"), ("agent-01", "agent-49")):
-        first_cm = agent_lane_lock(runtime_root=runtime_root, goal_id=goal_id, agent_id=first_holder)
-        second_cm = agent_lane_lock(runtime_root=runtime_root, goal_id=goal_id, agent_id=second_holder)
-        first_entered = False
-        second_entered = False
-
-        def _handoff_collect_status(*args: object, **kwargs: object) -> dict:
-            nonlocal first_entered, second_entered
-            payload = real_collect_status(*args, **kwargs)
-            # Acquire second_holder while first_holder is still held, then release first_holder.
-            second_cm.__enter__()
-            second_entered = True
-            first_cm.__exit__(None, None, None)
-            first_entered = False
-            return payload
-
-        try:
-            first_cm.__enter__()
-            first_entered = True
-            with monkeypatch.context() as patch:
-                patch.setattr(support_control_supervisor, "collect_status", _handoff_collect_status)
-                observed = _run_json(observe_argv)
-            fleet = observed["peer_fleet_summary"]
-            assert fleet["active_execution_peer_count"] >= 1, (provider, first_holder, second_holder, fleet)
-            assert fleet["unknown_liveness_peer_count"] == 0, (provider, first_holder, second_holder, fleet)
-            assert fleet["safe_for_host_restart"] is False, (provider, first_holder, second_holder, fleet)
-        finally:
-            if second_entered:
-                second_cm.__exit__(None, None, None)
-            if first_entered:
-                first_cm.__exit__(None, None, None)
-
-    # Overlapping same-page handoff mid-rescan (agent-08 -> agent-01):
-    # Overlapping mid-rescan handoff from BOTH page-1 (agent-08) and off-page (agent-49)
-    # holders to agent-01: pass 1 sees initial_owner live; during the rescan, right after
-    # agent-01 is read idle, agent-01 acquires its lock and initial_owner releases before
-    # initial_owner is read.
-    from loopx.control_plane.agents import execution_facts as exec_facts_mod
-
-    real_lane_fact = exec_facts_mod._lane_fact
-    for initial_owner in ("agent-08", "agent-49"):
-        cm_initial = agent_lane_lock(runtime_root=runtime_root, goal_id=goal_id, agent_id=initial_owner)
-        cm01 = agent_lane_lock(runtime_root=runtime_root, goal_id=goal_id, agent_id="agent-01")
-        initial_held = False
-        cm01_held = False
-        seen_01_count = {"n": 0}
-
-        def _handoff_lane_fact(root: Path, *, goal_id: str, agent_id: str) -> dict:
-            nonlocal initial_held, cm01_held
-            result = real_lane_fact(root, goal_id=goal_id, agent_id=agent_id)
-            if agent_id == "agent-01":
-                seen_01_count["n"] += 1
-                # Trigger handoff on the SECOND scan (inside _hydrate_supervised_agent_projection)
-                # right after agent-01 was observed idle.
-                if seen_01_count["n"] == 2 and initial_held and not cm01_held:
-                    cm01.__enter__()
-                    cm01_held = True
-                    cm_initial.__exit__(None, None, None)
-                    initial_held = False
-            return result
-
-        try:
-            cm_initial.__enter__()
-            initial_held = True
-            with monkeypatch.context() as patch:
-                patch.setattr(exec_facts_mod, "_lane_fact", _handoff_lane_fact)
-                mid_rescan = _run_json(observe_argv)
-            fleet_mid = mid_rescan["peer_fleet_summary"]
-            assert fleet_mid["safe_for_host_restart"] is False, (provider, initial_owner, fleet_mid)
-            assert (
-                fleet_mid["active_execution_peer_count"] >= 1
-                or fleet_mid["unknown_liveness_peer_count"] >= 1
-            ), (provider, initial_owner, fleet_mid)
-            assert real_lane_fact(runtime_root, goal_id=goal_id, agent_id="agent-01")["lane"] == "live"
-            steady_held = _run_json(observe_argv)
-            assert steady_held["peer_fleet_summary"]["active_execution_peer_count"] == 1
-            assert steady_held["peer_fleet_summary"]["safe_for_host_restart"] is False
-        finally:
-            if cm01_held:
-                cm01.__exit__(None, None, None)
-            if initial_held:
-                cm_initial.__exit__(None, None, None)
-
-    # Control 3: all released after handoffs -> active=0, safe_for_host_restart=True.
-    after = _run_json(observe_argv)
-    assert after["peer_fleet_summary"]["active_execution_peer_count"] == 0
-    assert after["peer_fleet_summary"]["unknown_liveness_peer_count"] == 0
-    assert after["peer_fleet_summary"]["safe_for_host_restart"] is True
-
-    # Unreadable first-pass holder (agent-08 and agent-49) handing off to agent-01 mid-rescan must still fail closed.
-    for initial_owner in ("agent-08", "agent-49"):
-        cm_initial = agent_lane_lock(runtime_root=runtime_root, goal_id=goal_id, agent_id=initial_owner)
-        cm01 = agent_lane_lock(runtime_root=runtime_root, goal_id=goal_id, agent_id="agent-01")
-        initial_held = False
-        cm01_held = False
-        seen_counts = {"01": 0, "owner": 0}
-
-        def _unreadable_handoff_lane_fact(root: Path, *, goal_id: str, agent_id: str) -> dict:
-            nonlocal initial_held, cm01_held
-            result = real_lane_fact(root, goal_id=goal_id, agent_id=agent_id)
-            if agent_id == initial_owner:
-                seen_counts["owner"] += 1
-                if seen_counts["owner"] == 1:
-                    return {"lane": "unreadable"}
-            if agent_id == "agent-01":
-                seen_counts["01"] += 1
-                if seen_counts["01"] == 2 and initial_held and not cm01_held:
-                    cm01.__enter__()
-                    cm01_held = True
-                    cm_initial.__exit__(None, None, None)
-                    initial_held = False
-            return result
-
-        try:
-            cm_initial.__enter__()
-            initial_held = True
-            with monkeypatch.context() as patch:
-                patch.setattr(exec_facts_mod, "_lane_fact", _unreadable_handoff_lane_fact)
-                unreadable_mid = _run_json(observe_argv)
-            fleet_u = unreadable_mid["peer_fleet_summary"]
-            assert fleet_u["safe_for_host_restart"] is False, (provider, initial_owner, fleet_u)
-            assert (
-                fleet_u["active_execution_peer_count"] >= 1
-                or fleet_u["unknown_liveness_peer_count"] >= 1
-            ), (provider, initial_owner, fleet_u)
-            assert real_lane_fact(runtime_root, goal_id=goal_id, agent_id="agent-01")["lane"] == "live"
-        finally:
-            if cm01_held:
-                cm01.__exit__(None, None, None)
-            if initial_held:
-                cm_initial.__exit__(None, None, None)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_supervisor_observe_single_page_handoff_withholds_restart(
+def test_supervisor_observe_withholds_host_restart_advice_under_overlapping_handoffs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
-    """An overlapping lock handoff within an 8-peer single-page fleet must never report safe_for_host_restart=True."""
+    """Per-peer scans cannot certify point-in-time quiescence; withhold safe_for_host_restart even when handoffs hide a live lock."""
     import io
     from contextlib import redirect_stdout
     from loopx.cli_runtime import main as loopx_main
@@ -509,7 +320,7 @@ def test_supervisor_observe_single_page_handoff_withholds_restart(
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
     peers = [f"agent-{index:02d}" for index in range(1, 9)]
-    goal_id = f"goal-single-page-handoff-{provider}"
+    goal_id = f"goal-handoff-honest-{provider}"
     registry_path, runtime_root, _ = promoted_create_fixture(
         tmp_path,
         provider=provider,
@@ -519,10 +330,16 @@ def test_supervisor_observe_single_page_handoff_withholds_restart(
     registry_doc = json.loads(registry_path.read_text(encoding="utf-8"))
     registry_doc["goals"][0]["coordination"]["supervisor"] = {
         "agent_id": "agent-00",
-        "mode": "proposal_only",
         "supervised_agents": peers,
     }
-    registry_path.write_text(json.dumps(registry_doc, indent=2), encoding="utf-8")
+    registry_path.write_text(json.dumps(registry_doc, indent=2) + "\n", encoding="utf-8")
+
+    def _run_json(argv: list[str]) -> dict:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = loopx_main(argv)
+        assert rc == 0, buf.getvalue()
+        return json.loads(buf.getvalue())
 
     observe_argv = [
         "--format", "json",
@@ -533,49 +350,54 @@ def test_supervisor_observe_single_page_handoff_withholds_restart(
         "--agent-id", "agent-00",
     ]
 
-    def _run_json(argv: list[str]) -> dict:
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            code = loopx_main(argv)
-        assert code == 0, buf.getvalue()
-        return json.loads(buf.getvalue())
-
     real_lane_fact = exec_facts_mod._lane_fact
     cm08 = agent_lane_lock(runtime_root=runtime_root, goal_id=goal_id, agent_id="agent-08")
+    cm04 = agent_lane_lock(runtime_root=runtime_root, goal_id=goal_id, agent_id="agent-04")
     cm01 = agent_lane_lock(runtime_root=runtime_root, goal_id=goal_id, agent_id="agent-01")
-    cm08_held = False
-    cm01_held = False
-    seen_01 = {"n": 0}
+    held = {"08": False, "04": False, "01": False}
 
-    def _handoff_first_pass(root: Path, *, goal_id: str, agent_id: str) -> dict:
-        nonlocal cm08_held, cm01_held
+    def _overlapping_handoff_lane_fact(root: Path, *, goal_id: str, agent_id: str) -> dict:
         result = real_lane_fact(root, goal_id=goal_id, agent_id=agent_id)
-        if agent_id == "agent-01":
-            seen_01["n"] += 1
-            if seen_01["n"] == 1 and cm08_held and not cm01_held:
-                cm01.__enter__()
-                cm01_held = True
-                cm08.__exit__(None, None, None)
-                cm08_held = False
+        if agent_id == "agent-04" and held["08"] and not held["04"]:
+            cm04.__enter__()
+            held["04"] = True
+            cm08.__exit__(None, None, None)
+            held["08"] = False
+        elif agent_id == "agent-01" and held["04"] and not held["01"]:
+            cm01.__enter__()
+            held["01"] = True
+            cm04.__exit__(None, None, None)
+            held["04"] = False
         return result
 
     try:
         cm08.__enter__()
-        cm08_held = True
+        held["08"] = True
         with monkeypatch.context() as patch:
-            patch.setattr(exec_facts_mod, "_lane_fact", _handoff_first_pass)
-            observed = _run_json(observe_argv)
-        fleet = observed["peer_fleet_summary"]
-        assert fleet["safe_for_host_restart"] is False, (provider, fleet)
-        assert fleet["active_execution_peer_count"] >= 1, (provider, fleet)
-        assert real_lane_fact(runtime_root, goal_id=goal_id, agent_id="agent-01")["lane"] == "live"
+            patch.setattr(exec_facts_mod, "_lane_fact", _overlapping_handoff_lane_fact)
+            during_handoff = _run_json(observe_argv)
+        fleet_handoff = during_handoff["peer_fleet_summary"]
+        assert "safe_for_host_restart" not in fleet_handoff
+        assert fleet_handoff["observation_consistency"] == "best_effort_per_peer_scan"
+
+        # Independent readback shows agent-04 or agent-01 still live; steady-state scan reports active=1.
+        live_holder = "agent-01" if held["01"] else "agent-04"
+        assert real_lane_fact(runtime_root, goal_id=goal_id, agent_id=live_holder)["lane"] == "live"
+        steady_held = _run_json(observe_argv)["peer_fleet_summary"]
+        assert steady_held["active_execution_peer_count"] == 1
+        assert steady_held["no_active_execution_observed"] is False
+        assert "safe_for_host_restart" not in steady_held
     finally:
-        if cm01_held:
+        if held["01"]:
             cm01.__exit__(None, None, None)
-        if cm08_held:
+        if held["04"]:
+            cm04.__exit__(None, None, None)
+        if held["08"]:
             cm08.__exit__(None, None, None)
 
-    steady = _run_json(observe_argv)
-    assert steady["peer_fleet_summary"]["active_execution_peer_count"] == 0
-    assert steady["peer_fleet_summary"]["unknown_liveness_peer_count"] == 0
-    assert steady["peer_fleet_summary"]["safe_for_host_restart"] is True
+    after_release = _run_json(observe_argv)["peer_fleet_summary"]
+    assert after_release["active_execution_peer_count"] == 0
+    assert after_release["unknown_liveness_peer_count"] == 0
+    assert after_release["no_active_execution_observed"] is True
+    assert after_release["observation_consistency"] == "best_effort_per_peer_scan"
+    assert "safe_for_host_restart" not in after_release
