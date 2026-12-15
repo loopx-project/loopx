@@ -147,8 +147,8 @@ def _matching_registry_inbox_bindings(
     *,
     target_collector_path: Path,
     goal_id: str | None = None,
-) -> list[tuple[dict[str, Any], Path, str]]:
-    """Collect enabled registry inbox bindings pointing to the exact collector file."""
+) -> tuple[list[tuple[dict[str, Any], Path, str]], list[tuple[dict[str, Any], Path, str]]]:
+    """Collect in-scope and out-of-scope registry inbox bindings pointing to the exact collector file."""
 
     resolved_target = target_collector_path.expanduser().resolve()
     normalized_goal_id = str(goal_id or "").strip()
@@ -156,14 +156,15 @@ def _matching_registry_inbox_bindings(
     if not isinstance(goals, list):
         raise ValueError("registry file is missing a valid goals list")
     matched_goal = False
-    matches: list[tuple[dict[str, Any], Path, str]] = []
+    in_scope: list[tuple[dict[str, Any], Path, str]] = []
+    out_of_scope: list[tuple[dict[str, Any], Path, str]] = []
     for goal in goals:
         if not isinstance(goal, Mapping):
             continue
         current_goal_id = str(goal.get("id") or "").strip()
-        if normalized_goal_id and current_goal_id != normalized_goal_id:
-            continue
-        matched_goal = True
+        is_in_scope = not normalized_goal_id or current_goal_id == normalized_goal_id
+        if is_in_scope:
+            matched_goal = True
         repo_raw = str(goal.get("repo") or "").strip()
         if not repo_raw:
             continue
@@ -185,10 +186,26 @@ def _matching_registry_inbox_bindings(
                 continue
             if not str(binding.get("config_digest") or "").strip():
                 continue
-            matches.append((binding, repo_root, config_ref))
+            entry = (binding, repo_root, config_ref)
+            if is_in_scope:
+                in_scope.append(entry)
+            else:
+                out_of_scope.append(entry)
     if normalized_goal_id and not matched_goal:
         raise ValueError("registry goal_id was not found for binding sync")
-    return matches
+    return in_scope, out_of_scope
+
+
+def _assert_no_out_of_scope_shared_bindings(
+    out_of_scope: list[tuple[dict[str, Any], Path, str]],
+) -> None:
+    """Fail closed before mutating a collector file shared by bindings outside --goal-id."""
+
+    if out_of_scope:
+        raise ValueError(
+            "collector config is shared by registry inbox bindings outside the requested goal_id; "
+            "omit --goal-id to sync all matching bindings"
+        )
 
 
 def _assert_pre_sync_chain_of_custody(
@@ -360,12 +377,14 @@ def _reconcile_lark_event_collector_route_once(
             registry_payload,
             operation="Collector route registry binding sync",
         )
-        pre_matches = _matching_registry_inbox_bindings(
+        pre_matches, pre_out_of_scope = _matching_registry_inbox_bindings(
             registry_payload,
             target_collector_path=path,
             goal_id=goal_id,
         )
         _assert_pre_sync_chain_of_custody(pre_matches)
+        if not exact_present:
+            _assert_no_out_of_scope_shared_bindings(pre_out_of_scope)
         if exact_present:
             preview_sync = _registry_sync_summary(
                 requested=True,
@@ -524,12 +543,13 @@ def _apply_route_reconcile_with_registry_sync(
             tx_payload,
             operation="Collector route registry binding sync",
         )
-        tx_matches = _matching_registry_inbox_bindings(
+        tx_matches, tx_out_of_scope = _matching_registry_inbox_bindings(
             tx_payload,
             target_collector_path=path,
             goal_id=goal_id,
         )
         _assert_pre_sync_chain_of_custody(tx_matches)
+        _assert_no_out_of_scope_shared_bindings(tx_out_of_scope)
         readback = _apply_collector_route_write(
             project=project,
             path=path,
@@ -561,9 +581,10 @@ def _apply_route_reconcile_with_registry_sync(
                     verified=True,
                 ),
             )
+        original_registry_bytes: bytes | None = None
+        registry_committed = False
         try:
             original_registry_bytes = registry_path.read_bytes()
-            registry_committed = False
             for binding, repo_root, config_ref in tx_matches:
                 post_digest = local_private_config_digest(
                     project=repo_root,
@@ -578,7 +599,7 @@ def _apply_route_reconcile_with_registry_sync(
             transaction.commit(tx_payload)
             registry_committed = True
             readback_registry = load_project_registry(registry_path)
-            verified_matches = _matching_registry_inbox_bindings(
+            verified_matches, _ = _matching_registry_inbox_bindings(
                 readback_registry,
                 target_collector_path=path,
                 goal_id=goal_id,
@@ -594,7 +615,7 @@ def _apply_route_reconcile_with_registry_sync(
                     expected_digest=before_digest,
                     original_bytes=original_bytes,
                 )
-                if registry_committed:
+                if registry_committed and original_registry_bytes is not None:
                     _atomic_write_bytes(registry_path, original_registry_bytes)
                     if registry_path.read_bytes() != original_registry_bytes:
                         raise ValueError("registry rollback byte readback mismatch")

@@ -1864,3 +1864,127 @@ def test_cli_collector_route_reconcile_sync_registry_binding_end_to_end(
         )["binding_verified"]
         is True
     )
+
+
+def test_collector_route_reconcile_rejects_narrow_goal_sync_when_collector_shared_by_other_goal(
+    tmp_path: Path,
+) -> None:
+    from loopx.control_plane.operator_inbox_binding import (
+        local_private_config_digest,
+        operator_inbox_binding,
+    )
+
+    project, collector, _, _ = _two_route_config(tmp_path)
+    collector_rel = str(collector.relative_to(project))
+    initial_digest = local_private_config_digest(project=project, config_path=collector_rel)
+    assert initial_digest is not None
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "goals": [
+                    {
+                        "id": "goal-alpha",
+                        "name": "Goal Alpha",
+                        "repo": str(project),
+                        "status": "active",
+                        "registered_agents": ["agent-alpha"],
+                        "control_plane": {
+                            "lark_event_inboxes": {
+                                "agent-alpha": {
+                                    "enabled": True,
+                                    "config_path": collector_rel,
+                                    "config_digest": initial_digest,
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "id": "goal-beta",
+                        "name": "Goal Beta",
+                        "repo": str(project),
+                        "status": "active",
+                        "registered_agents": ["agent-beta"],
+                        "control_plane": {
+                            "lark_event_inboxes": {
+                                "agent-beta": {
+                                    "enabled": True,
+                                    "config_path": collector_rel,
+                                    "config_digest": initial_digest,
+                                }
+                            }
+                        },
+                    },
+                ],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    before_collector = collector.read_bytes()
+    before_registry = registry_path.read_bytes()
+    third_chat = "oc_public_fixture_shared_goals"
+    third_inbox = _write_inbox(project, name="requirements-shared-goals", chat_id=third_chat)
+
+    # Both preview and execute fail closed when --goal-id excludes another bound Goal.
+    for execute in (False, True):
+        with pytest.raises(ValueError, match="outside the requested goal_id"):
+            reconcile_lark_event_collector_route(
+                project=project,
+                config_path=collector,
+                route_key="requirements-shared-goals",
+                chat_id=third_chat,
+                event_inbox_config=third_inbox,
+                execute=execute,
+                registry_path=registry_path,
+                sync_registry_binding=True,
+                goal_id="goal-alpha",
+            )
+    assert collector.read_bytes() == before_collector
+    assert registry_path.read_bytes() == before_registry
+
+    # Omitting --goal-id updates both Goals cleanly and preserves verified bindings for both.
+    applied = reconcile_lark_event_collector_route(
+        project=project,
+        config_path=collector,
+        route_key="requirements-shared-goals",
+        chat_id=third_chat,
+        event_inbox_config=third_inbox,
+        execute=True,
+        registry_path=registry_path,
+        sync_registry_binding=True,
+    )
+    assert applied["registry_binding_sync"] == {
+        "requested": True,
+        "status": "synced",
+        "matched_binding_count": 2,
+        "updated_binding_count": 2,
+        "verified": True,
+    }
+    updated = json.loads(registry_path.read_text(encoding="utf-8"))
+    for goal_row, agent_id in ((updated["goals"][0], "agent-alpha"), (updated["goals"][1], "agent-beta")):
+        digest = goal_row["control_plane"]["lark_event_inboxes"][agent_id]["config_digest"]
+        assert (
+            operator_inbox_binding(
+                project=project,
+                config_path=collector_rel,
+                expected_digest=digest,
+            )["binding_verified"]
+            is True
+        )
+    # Idempotent replay with --goal-id still succeeds without mutation when route is already present.
+    replayed = reconcile_lark_event_collector_route(
+        project=project,
+        config_path=collector,
+        route_key="requirements-shared-goals",
+        chat_id=third_chat,
+        event_inbox_config=third_inbox,
+        execute=True,
+        registry_path=registry_path,
+        sync_registry_binding=True,
+        goal_id="goal-alpha",
+    )
+    assert replayed["status"] == "already_applied"
+    assert replayed["registry_binding_sync"]["status"] == "unchanged"
