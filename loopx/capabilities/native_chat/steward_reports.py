@@ -1043,10 +1043,7 @@ class ManagedSessionReports(_StewardReportsBase):
         import hashlib
 
         from ...control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission, capture_first_party_host_goal_ref
-        from ...extensions.lark.managed_session_reports import (
-            deliver_managed_session_report_to_lark,
-            resolve_managed_session_report_lark_target,
-        )
+        from ...extensions.managed_delivery import managed_report_delivery
         from ..periodic_report.cadence_journal import cadence_journal_path
         from ..periodic_report.incremental import commit_periodic_report_publication_cursor
         from ..periodic_report.private_generation import validate_private_generation
@@ -1109,7 +1106,7 @@ class ManagedSessionReports(_StewardReportsBase):
                         raise ValueError("the complete original report message did not verify")
                     delivered_at = str(readback[0]["created_at"])
                     session_row = store.load_session(session_id)
-                    lark_target = resolve_managed_session_report_lark_target(
+                    lark_target = managed_report_delivery().resolve_managed_session_report_lark_target(
                         registry_path=reg_path,
                         runtime_root=root,
                         goal_id=actor_goal_id,
@@ -1117,7 +1114,7 @@ class ManagedSessionReports(_StewardReportsBase):
                         session=session_row,
                     )
                 if lark_target is not None:
-                    lark_delivery = deliver_managed_session_report_to_lark(
+                    lark_delivery = managed_report_delivery().deliver_managed_session_report_to_lark(
                         folder=folder,
                         target=lark_target,
                         window_id=window_id,
@@ -1165,9 +1162,9 @@ class ManagedSessionReports(_StewardReportsBase):
                 ]
             verified = published and len(returned) == 1
             schedule_cfg, next_due = self._build_health_schedule(config)
-            from ...extensions.lark.managed_session_reports import read_managed_session_report_lark_receipt
+            from ...extensions.managed_delivery import managed_report_delivery
 
-            lark_receipt = read_managed_session_report_lark_receipt(folder) if folder else None
+            lark_receipt = managed_report_delivery().read_managed_session_report_lark_receipt(folder) if folder else None
             return {
                 "available": True, "configured": True, "enabled": bool(self.subscription(session_id)),
                 "scheduled": bool(schedule_cfg), "schedule": schedule_cfg, "next_due_at": next_due,

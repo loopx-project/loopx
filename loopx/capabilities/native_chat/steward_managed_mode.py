@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from ...extensions.managed_delivery import authorized_continuation_reply_routes
 from .turn_release import guard_submission, session_owner
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
 from ...chat_store import _atomic_write_json, public_chat_turn
@@ -634,8 +635,6 @@ class ManagedSessionTurn:
     def prepare_continuation(self, session_id: str, *, agent_id: str) -> dict[str, Any]:
         """Check the receiver before the owner retires an old wake source."""
         from .managed_goal_continuation import check_continuation, continuation_status
-        from ...extensions.lark.conversation_interaction import authorized_continuation_reply_routes
-
         request = self._request(session_id, agent_id, "preview")
         self.admit(request)
         row = self.store.load_session(session_id)
@@ -669,10 +668,6 @@ class ManagedSessionTurn:
         reply_routes: Sequence[str] | None = None,
         if_session_updated_at: str | None = None,
     ) -> dict[str, Any]:
-        from ...extensions.lark.conversation_interaction import (
-            authorized_continuation_reply_routes,
-        )
-
         if type(continue_goal) is not bool:
             raise ValueError("continue_goal must be a boolean")
         route_pattern = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
@@ -730,10 +725,6 @@ class ManagedSessionTurn:
     def inspect(self, session_id: str, *, agent_id: str | None = None,
                 operation_id: str | None = None, include_calendar_task_sources: bool = False,
                 include_original_task: bool = False) -> dict[str, Any]:
-        from ...extensions.lark.conversation_interaction import (
-            authorized_continuation_reply_routes,
-        )
-
         session = self.store.load_session(session_id)
         if not session:
             raise KeyError("chat session was not found")

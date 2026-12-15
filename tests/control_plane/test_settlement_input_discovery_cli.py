@@ -212,9 +212,13 @@ def test_todoless_periodic_review_uses_default_authoring_and_settles_once(tmp_pa
     assert "evidence" in rejected["error"].lower(), rejected
     vision["path_delta"]["evidence_refs"] = ["validation:no-runnable-fixture"]
     path.write_text(json.dumps(vision))
+    rc, hold = run(*command)
+    assert rc != 0 and "runnable" in hold["error"] and _spend_run_count(runtime) == 1, hold
+    command.extend(["--progress-result-class", "blocked", "--progress-blocker-id", "fixture-needs-input",
+                    "--progress-evidence-id", "validation:no-runnable-fixture"])
     rc, accepted = run(*command)
     assert rc == 0 and accepted["settlement_identity"] == identity, json.dumps(accepted)
-    assert accepted["autonomous_replan_ack"]["semantic_delta"]["satisfying_outcomes"] == ["fresh_vision_path_outcome"]
+    assert accepted["autonomous_replan_ack"]["semantic_delta"]["satisfying_outcomes"] == ["new_concrete_blocker"]
     for replay in (False, True):
         rc, spent = _run_generated_cli(accepted["settlement_owed"]["command"], registry_path=registry)
         assert rc == 0 and spent["appended"] is not replay, spent
