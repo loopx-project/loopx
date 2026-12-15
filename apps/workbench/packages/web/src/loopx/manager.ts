@@ -36,6 +36,7 @@ export interface ManagerDelegation {
   decision: string;
   returnStatus: string | null;
   hasRemainingWork?: boolean;
+  requestRevision?: number;
   requestCancelled?: boolean;
   awaitingReconciliation?: boolean;
 }
@@ -55,9 +56,10 @@ function readDelegations(message: Record<string, unknown>, goalId?: string): Man
       || typeof row.goal_id !== 'string' || !row.goal_id || (goalId && row.goal_id !== goalId)) continue;
     const purpose = objectRow(row.brief).purpose;
     const control = objectRow(row.request_control);
+    const revision = typeof row.request_revision === 'number' && Number.isSafeInteger(row.request_revision)
+      && row.request_revision > 0 ? row.request_revision : undefined;
     const cancelled = control.control_state === 'cancelled' && control.request_id === row.request_id
-      && typeof row.request_revision === 'number' && Number.isSafeInteger(row.request_revision)
-      && row.request_revision > 0 && control.revision === row.request_revision;
+      && revision !== undefined && control.revision === revision;
     const returns = Array.isArray(row.returns) ? row.returns.map(objectRow) : [];
     const conclusion = returns.filter(reply => reply.phase === 'conclusion'
       && (row.request_revision === undefined
@@ -68,6 +70,7 @@ function readDelegations(message: Record<string, unknown>, goalId?: string): Man
       purpose: typeof purpose === 'string' ? purpose : '',
       readStatus: typeof row.read_status === 'string' ? row.read_status : 'unavailable',
       decision: typeof row.decision === 'string' ? row.decision : 'unavailable',
+      ...(revision !== undefined ? { requestRevision: revision } : {}),
       ...(cancelled ? { requestCancelled: true } : {}),
       // These delivery states can still settle. Preserve any error in the visible status.
       ...(conclusion?.status === 'admitted' || conclusion?.status === 'retry_pending'
@@ -529,6 +532,12 @@ export function mergeManagerMessages(
   return [...preservedOlder, ...latest];
 }
 
+function newerControl(candidate: ManagerDelegation, current: ManagerDelegation): boolean {
+  const revision = current.requestRevision ?? 1;
+  return !!candidate.requestRevision && (candidate.requestRevision > revision
+    || (candidate.requestRevision === revision && !!candidate.requestCancelled && !current.requestCancelled));
+}
+
 /** Prepend an older history page ahead of currently displayed messages without duplicates. */
 export function prependOlderManagerMessages(
   older: readonly ManagerMessage[],
@@ -538,7 +547,28 @@ export function prependOlderManagerMessages(
   if (older.length === 0) return [...current];
   const currentIds = new Set(current.map(item => item.id).filter(Boolean));
   const uniqueOlder = older.filter(item => !item.id || !currentIds.has(item.id));
-  return [...uniqueOlder, ...current];
+  const joined = [...uniqueOlder, ...current];
+  // Page order does not imply control freshness. Keep the highest revision
+  // and its cancellation on both the original and any cached return.
+  if (!joined.some(message => message.origin === 'manager_followup')) return joined;
+  const controls = new Map<string, ManagerDelegation>();
+  for (const message of joined) {
+    for (const item of message.delegations ?? []) {
+      if (!message.turnId || !item.requestRevision) continue;
+      const key = delegationKey(message, item);
+      const prior = controls.get(key);
+      if (!prior || newerControl(item, prior)) controls.set(key, item);
+    }
+  }
+  if (!controls.size) return joined;
+  return joined.map(message => {
+    if (!message.delegations) return message;
+    const delegations = message.delegations.map(item => {
+      const control = controls.get(delegationKey(message, item));
+      return control && newerControl(control, item) ? control : item;
+    });
+    return { ...message, delegations };
+  });
 }
 
 function appendUniqueMessages(
@@ -813,19 +843,22 @@ function chatImages(raw: unknown): ChatImage[] {
   });
 }
 
+function delegationKey(message: ManagerMessage, item: ManagerDelegation): string {
+  return JSON.stringify([message.turnId, item.goalId, item.requestId, item.agentId]);
+}
+
 /** Keep the visible card on the original message when expanding history across a returned result. */
 export function managerCardMessages(messages: ManagerMessage[]): ManagerMessage[] {
   const updates = new Map<string, ManagerDelegation>();
-  const key = (item: ManagerDelegation) => JSON.stringify([item.goalId, item.requestId, item.agentId]);
   for (const message of messages) {
     if (message.origin !== 'manager_followup') continue;
-    for (const item of message.delegations ?? []) updates.set(key(item), item);
+    for (const item of message.delegations ?? []) updates.set(delegationKey(message, item), item);
   }
   if (!updates.size) return messages;
   return messages.map(message => {
     if (!message.delegations) return message;
     if (message.origin === 'manager_followup') return { ...message, delegations: [] };
-    return { ...message, delegations: message.delegations.map(item => updates.get(key(item)) ?? item) };
+    return { ...message, delegations: message.delegations.map(item => updates.get(delegationKey(message, item)) ?? item) };
   });
 }
 

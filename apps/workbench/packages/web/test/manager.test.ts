@@ -461,6 +461,33 @@ test('returned status updates the original card across pages without duplicating
   assert.equal(parseManagerHistory([{ ...reply, origin: 'native_loopx' }])[0]?.delegations, undefined);
 });
 
+test('expanding history keeps newer request controls across a cached partial return', () => {
+  const card = { schema_version: 'collaboration_request_readback_v0', request_id: 'a', goal_id: 'preview',
+    agent_id: 'writer', read_status: 'supplied', decision: 'adopt', request_revision: 2,
+    returns: [{ phase: 'conclusion', status: 'delivered', request_revision: 2, has_remaining_work: true }] };
+  const cancelled = { ...card, request_control: { request_id: 'a', revision: 2, control_state: 'cancelled' } };
+  const original = (collaboration: object, turn_id = 't') => parseManagerHistory([
+    { role: 'agent', message_id: 'source', turn_id, collaboration },
+  ]);
+  const tail = (collaboration: object) => parseManagerHistory([
+    { role: 'agent', message_id: 'reply', turn_id: 't', origin: 'manager_followup', text: 'Started',
+      return_delivery: { schema_version: 'manager_return_delivery_status_v0', collaboration } },
+  ]);
+  const cached = tail(card);
+  const joined = prependOlderManagerMessages(original(cancelled), cached);
+  assert.equal(managerCardMessages(joined)[0]?.delegations?.[0]?.requestCancelled, true);
+  assert.equal(hasPendingGoalReturns(joined, 'preview'), false);
+  assert.equal(hasPendingGoalReturns(cached, 'preview'), true);
+  assert.equal(hasPendingGoalReturns(prependOlderManagerMessages(original(cancelled, 'other'), cached), 'preview'), true);
+  assert.equal(hasPendingGoalReturns(prependOlderManagerMessages(original(card), tail(cancelled)), 'preview'), false);
+  const revised = { ...card, request_revision: 3, decision: 'pending', returns: [] };
+  for (const messages of [prependOlderManagerMessages(original(revised), cached),
+    prependOlderManagerMessages(original(card), tail(revised))]) {
+    assert.equal(managerCardMessages(messages)[0]?.delegations?.[0]?.decision, 'pending');
+    assert.equal(hasPendingGoalReturns(messages, 'preview'), true);
+  }
+});
+
 test('only outstanding receipts in the same Goal and current history page need refreshing', () => {
   const receipt = { schema_version: 'collaboration_request_readback_v0', request_id: 'r1',
     agent_id: 'layout', goal_id: 'preview', read_status: 'supplied', decision: 'adopt' };
