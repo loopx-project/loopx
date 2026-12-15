@@ -46,6 +46,41 @@ def test_refresh_reopens_only_an_unwritten_typed_source_conflict(tmp_path, monke
     assert cli._classification_count(runtime, "quota_slot_spent") == 0
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("conflict", [False, True])
+def test_relative_refresh_uses_the_registry_root_through_settlement(tmp_path, monkeypatch, provider, conflict):
+    from loopx.cli_commands import project_lifecycle_refresh_state as command
+    from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+    project, runtime, registry, _, _ = _source(tmp_path, provider=provider)
+    code, guard = _guard(project, runtime, registry)
+    assert code == 0 and guard["normal_delivery_allowed"]
+    original = guard["heartbeat_receipt"]["settlement_identity"]
+    outside = tmp_path / "outside" / "nested"
+    outside.mkdir(parents=True)
+    refresh = command.refresh_state_run
+    attempts = []
+
+    def refresh_once(**kwargs):
+        attempts.append(kwargs["turn_instance_id"])
+        if conflict and len(attempts) == 1:
+            raise StaleCanonicalQuotaSourceError("Updated during refresh.")
+        return refresh(**kwargs)
+
+    monkeypatch.setattr(command, "refresh_state_run", refresh_once)
+    args = ("--vision-state", "vision_on_track", "--vision-summary", "Retain the original task.",
+            "--vision-acceptance", "Write back once.", "--delivery-workspace-path", str(project),
+            "--settle-turn", "--settlement-receipt")
+    code, result = _refresh(outside, Path("../runtime"), registry, *args)
+    assert code == 0 and result["settlement_progress"]["state"] == "settled", result
+    assert attempts == [cli.TURN_ID] * (2 if conflict else 1)
+    assert result["settlement_identity"] == original
+    code, replay = _refresh(project, runtime, registry, *args)
+    assert code == 0 and replay["idempotent_replay"] and replay["settlement_identity"] == original
+    assert cli._classification_count(runtime, "validated_progress") == cli._spend_run_count(runtime) == 1
+    assert not (outside.parent / "runtime").exists()
+
+
 def _write_preview_race_hook(tmp_path, runtime, registry):
     # A separate CLI process makes a real canonical change between the two
     # spend projections. The app never uses this timing hook in production.
