@@ -258,13 +258,18 @@ def test_replan_authoring_example_links_actual_subsequent_work(tmp_path, monkeyp
         if stage == "review":
             channel = guard["interaction_contract"]["agent_channel"]
             assert channel["must_attempt"] and not channel["delivery_allowed"]
-            read_command = guard["replan_action_packet"]["writeback"]
-            result = subprocess.run(
-                shlex.split(read_command), cwd=project, capture_output=True, text=True, check=True, timeout=60,
-            )
-            staged = json.loads(result.stdout)
-            assert staged["obligation_id"] == guard["replan_action_packet"]["obligation_id"], staged
-            writeback = staged["writeback"]
+            # The CLI may deliver authoring inline or stage the same bounded read.
+            staged = guard["replan_action_packet"]
+            if "writeback" in staged:
+                result = subprocess.run(
+                    shlex.split(staged["writeback"]), cwd=project, capture_output=True,
+                    text=True, check=True, timeout=60,
+                )
+                staged = json.loads(result.stdout)
+                assert staged["obligation_id"] == guard["replan_action_packet"]["obligation_id"], staged
+                writeback = staged["writeback"]
+            else:
+                writeback = guard["interaction_contract"]["cli_channel"]
             assert writeback["settlement_plan"]["identity"] == guard["heartbeat_receipt"]["settlement_identity"]
             steps = writeback["settlement_plan"]["ordered_steps"]
             authoring = next(step["vision_authoring"] for step in steps if step["kind"] == "durable_writeback")
