@@ -1,6 +1,7 @@
 /** Presentation of immutable quota, Turn and work-context captures. No admission or state writes.
  * Confirmed final input and explicit native-hook continuity assumptions remain
  * distinct; successful capture handoff alone is never retained-input proof. */
+import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 import {canonicalAuthorityJson, canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
@@ -656,7 +657,7 @@ export function prepareContextDelivery(request: JsonObject, legacyQuotaFields: r
     const details = jsonObject(task?.context_details);
     const source = details && supportingIndexSource(details);
     if (details && source && source.path && source.path === details.path && source.sha256 === details.sha256
-        && typeof source.sha256 === "string" && /^[0-9a-f]{64}$/.test(source.sha256)) {
+        && typeof source.sha256 === "string" && BARE_SHA256_PATTERN.test(source.sha256)) {
       delivery.initial_read_plan = {supporting_pointer_list:
         "/" + ["request", "task_context", ...UNREAD_INDEX_PATH, "pointers"].join("/")};
     }

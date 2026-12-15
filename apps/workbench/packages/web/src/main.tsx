@@ -13,6 +13,7 @@ import './liquid-glass.css';
 import './markdown-html.css';
 import './workbench-surface.css';
 import './components/goal-surface.css';
+import './components/ConversationSkeleton.css';
 import './components/goal-home.css';
 import './components/goal-loop-turn.css';
 

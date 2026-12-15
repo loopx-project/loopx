@@ -159,25 +159,27 @@ function legacyRuntime(facts: JsonObject): FirstPartyHostRuntimeDecision {
   }
   if (current.activation_state === "stopped") return {kind: "reject", code: "goal_stopped"};
   if (current.activation_state !== "active") return {kind: "reject", code: "goal_authority_unavailable"};
-  if (facts.operation === "require_current") {
-    const planned = facts.planned_running_authority_sha256;
-    const observed = current.running_authority_sha256;
-    if (typeof planned !== "string" || !BARE_SHA256_PATTERN.test(planned)
-      || typeof observed !== "string" || !BARE_SHA256_PATTERN.test(observed)) {
+  const launch = facts.operation === "launch";
+  if (launch) {
+    const planned = registryWitness(facts.planned_registry_witness);
+    const observed = registryWitness(facts.registry_witness);
+    if (!planned || !observed || planned.path !== facts.registry_path) {
       return {kind: "reject", code: "goal_authority_unavailable"};
     }
-    return planned === observed ? {kind: "legacy"} : {kind: "reject", code: "stale_goal_authority"};
+    if (planned.path !== observed.path) return {kind: "reject", code: "stale_goal_authority"};
+    if (planned.sha256 === observed.sha256) return launchDecisionRejection(facts) ?? {kind: "legacy"};
+    if (!("launch_decision" in facts)) return {kind: "reject", code: "stale_goal_authority"};
   }
-  const planned = registryWitness(facts.planned_registry_witness);
-  const observed = registryWitness(facts.registry_witness);
-  if (!planned || !observed || planned.path !== facts.registry_path) {
+  // A changed file alone cannot invalidate unrelated work. Reuse the running
+  // authority check and still require Quota's current decision on both routes.
+  const planned = facts.planned_running_authority_sha256;
+  const observed = current.running_authority_sha256;
+  if (typeof planned !== "string" || !BARE_SHA256_PATTERN.test(planned)
+    || typeof observed !== "string" || !BARE_SHA256_PATTERN.test(observed)) {
     return {kind: "reject", code: "goal_authority_unavailable"};
   }
-  if (planned.path !== observed.path || planned.sha256 !== observed.sha256) {
-    return {kind: "reject", code: "stale_goal_authority"};
-  }
-  const rejected = launchDecisionRejection(facts);
-  if (rejected) return rejected;
+  if (planned !== observed) return {kind: "reject", code: "stale_goal_authority"};
+  if (launch) return launchDecisionRejection(facts) ?? {kind: "legacy"};
   return {kind: "legacy"};
 }
 
@@ -198,8 +200,8 @@ function launchDecisionRejection(facts: JsonObject): FirstPartyHostRuntimeDecisi
 /**
  * Decide whether one first-party Host may select state or accept a result.
  *
- * Non-source state I/O retains its historical behavior. Host launch requires
- * the captured registry witness, and a running Turn checks its own authority. The source-session
+ * Non-source state I/O retains its historical behavior. Launch and running
+ * Turns share the same Goal and member authority. The source-session
  * profile is exact-only: neither an alias-only plan nor alias-only Host state
  * can be upgraded by inference.
  */

@@ -140,6 +140,7 @@ import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal }
 import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
 import { useManagedSidebar } from './loopx/use-managed-sidebar';
+import { ManagedHandoffOwner } from './components/ManagedExecutorHandoff';
 import { ContinuationSwitch, LaunchedConversation, ManagedConversation, OriginalConversations } from './components/OriginalConversations';
 import { AttachedHistory } from './components/AttachedHistory';
 import { AgentHandoffDialog } from './components/AgentHandoffDialog';
@@ -4266,6 +4267,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   );
 
   return (
+    <ManagedHandoffOwner.Provider value={ownerView}>
     <GoalItemActions.Provider value={readerGoalId ? (joinAgent ? { discuss: openReaderChat } : goalItemActions(readerGoalId, readerGoalBoundThread))
       : goalItemActions(conversationGoalId, selected)}>
     <QuotaNavigation.Provider value={() => openSettings('quota')}><div
@@ -5857,5 +5859,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       />
     </div></QuotaNavigation.Provider>
     </GoalItemActions.Provider>
+    </ManagedHandoffOwner.Provider>
   );
 }
