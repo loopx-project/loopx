@@ -89,3 +89,88 @@ test('the update hint belongs only to the immediate reload of this history entry
   reloadForUpdate(original);
   assert.equal(location.reload.mock.callCount(), 6);
 });
+
+test('the Goal reader restores a bound member from its own directory and respects later choices', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  const { VisibleOriginal } = await import('../src/update-conversation');
+  Object.assign(globalThis, { React });
+  const member = source.agentId;
+  const sibling = 'designer';
+  const roster = [sibling, member];
+  const reads: string[] = [];
+  const sessions = (agent: string, id: string) => ({
+    session_id: id, goal_id: row.goalId, managed_agent_id: agent, agent_id: 'codex', goal_instance_id: row.instance,
+    channel_id: 'agent.' + agent, session_mode: 'managed_runtime', status: 'active',
+  });
+  const target = sessions(member, row.sessionId);
+  const other = sessions(sibling, 'layout');
+  const directory = (agent: string, rows: typeof target[]) => Response.json({
+    ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: row.goalId,
+    managed_agent_id: agent, goal_instance_id: row.instance, sessions: rows,
+  });
+  let release: (() => void) | undefined;
+  let offered = [sessions(member, 'older'), target];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    assert.equal(init?.method ?? 'GET', 'GET');
+    const params = new URL(url, 'http://localhost').searchParams;
+    const agent = params.get('managed_agent_id');
+    if (agent === member) {
+      if (params.has('session_id')) return directory(member, offered);
+      reads.push('directory');
+      return new Promise<Response>(resolve => { release = () => resolve(directory(member, offered)); });
+    }
+    if (agent === sibling) return directory(sibling, [other]);
+    for (const session of [...offered, other]) {
+      if (!url.endsWith('/' + session.session_id)) continue;
+      reads.push(session.session_id);
+      return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session, messages: [] });
+    }
+    return new Response('', { status: 404 });
+  });
+
+  const pending = { current: true };
+  const render = (key: string, agents?: string[], active = true) => React.createElement(VisibleOriginal.Provider, {
+    value: { visible: { current: null }, pending, restore: originalLocation(row) },
+  }, React.createElement(OriginalConversations, { key, goalId: row.goalId, agents, token: 'test', active, directReader: true }));
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render('late roster')); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.deepEqual(reads, []);
+  await act(async () => ui.update(render('late roster', roster)));
+  assert.equal(pending.current, false);
+  assert.deepEqual(reads, ['directory']);
+  await act(async () => release!());
+  assert.deepEqual(reads, ['directory', row.sessionId]);
+  await act(async () => ui.update(render('back', roster)));
+  assert.deepEqual(reads, ['directory', row.sessionId], 'not replayed on a return visit');
+
+  let generation = 0;
+  async function start(agents: string[]) {
+    pending.current = true;
+    release = undefined;
+    reads.length = 0;
+    await act(async () => ui.update(render(String(++generation), agents)));
+  }
+  await start(roster);
+  await act(async () => ui.root.findByProps({ 'aria-pressed': false }).props.onClick());
+  await act(async () => release!());
+  assert.deepEqual(reads, ['directory', 'layout'], 'a late read cannot replace the manual selection');
+
+  pending.current = true;
+  reads.length = 0;
+  await act(async () => ui.update(render('hidden', roster)));
+  await act(async () => ui.update(render('hidden', roster, false)));
+  await act(async () => ui.update(render('hidden', roster)));
+  await act(async () => release!());
+  assert.deepEqual(reads, ['directory'], 'no history opened after leaving the section');
+
+  await start([sibling]);
+  assert.deepEqual(reads, [], 'a removed member cannot drift to the sole sibling');
+  for (offered of [[{ ...target, status: 'archived' }], [sessions(member, 'replacement')], [target, target]]) {
+    await start(roster);
+    await act(async () => release!());
+    assert.deepEqual(reads, ['directory'], 'an archived, replacement or ambiguous session cannot open automatically');
+  }
+});
