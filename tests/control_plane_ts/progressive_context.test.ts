@@ -847,6 +847,11 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
     makeOutcome("o-sug", "todo-sug"),
     ...Array.from({length: 5}, (_, idx) => makeOutcome(`o-hist-${idx}`, `todo-hist-${idx}`)),
   ];
+  Object.assign(outcomes[0], {owner_registration_missing: true});
+  Object.assign(outcomes[3], {owner_registration_missing: true});
+  Object.assign(outcomes[4], {owner_registration_missing: "true"});
+  Object.assign(outcomes[5], {owner_registration_missing: false});
+  Object.assign(outcomes[6], {future_owner_gate: true});
   const fallback = {reason: "blocked by open prerequisite", priority_todo_id: "todo-cur", guidance: "Inspect dependency first. ".repeat(20)};
   const payload = {
     ok: true, goal_id: "goal-unscoped", agent_id: "a1",
@@ -886,6 +891,9 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
     .filter(item => item.path[0] === "interaction_contract")
     .map(item => item.path.slice(-2).join("/"));
   assert.ok(wcDeferredPaths.includes("3/requirements"), "historical non-active outcomes defer requirements");
+  for (const index of [4, 5, 6]) {
+    assert.ok(!wcDeferredPaths.some(path => path.startsWith(index + "/")), "unknown owner facts stay inline");
+  }
   assert.ok(wcDeferredPaths.includes("7/requirements"));
   assert.ok(!wcDeferredPaths.includes("0/requirements"), "selected_todo outcome keeps requirements inline");
   assert.ok(!wcDeferredPaths.includes("1/requirements"), "gap outcome keeps requirements inline");
