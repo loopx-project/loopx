@@ -151,10 +151,10 @@ def test_manager_discovery_projection_ships_with_its_skill(checkout, tmp_path):
         assert packaged[name] == (ROOT / name).read_bytes()
 
 
-def test_handoff_fragments_policy_ships_in_root_wheel_and_restores_via_cli(
+def test_root_wheel_ships_status_and_handoff_policies_and_restores_via_cli(
     checkout, tmp_path
 ):
-    """Root wheel package-data must ship handoff_fragments_policy.ts for installed CLI restore."""
+    """The root wheel must include the TS owners used by status and handoff restore."""
     from loopx.control_plane.handoff.handoff_fragments import (
         render_handoff_transport,
         split_handoff_text,
@@ -187,9 +187,12 @@ def test_handoff_fragments_policy_ships_in_root_wheel_and_restores_via_cli(
 
     wheel_dir = tmp_path / "handoff-wheel"
     packaged = wheel(checkout, wheel_dir)
-    policy_rel = "loopx/control_plane/handoff/handoff_fragments_policy.ts"
-    assert policy_rel in packaged, f"root wheel missing packaged TS owner: {policy_rel}"
-    assert packaged[policy_rel] == (ROOT / policy_rel).read_bytes()
+    for policy_rel in (
+        "loopx/control_plane/handoff/handoff_fragments_policy.ts",
+        "loopx/control_plane/status/agent_lane_projection_policy.ts",
+    ):
+        assert policy_rel in packaged, f"root wheel missing packaged TS owner: {policy_rel}"
+        assert packaged[policy_rel] == (ROOT / policy_rel).read_bytes()
 
     destination = tmp_path / "installed-handoff"
     venv.EnvBuilder(with_pip=True).create(destination)
