@@ -1469,6 +1469,52 @@ def test_prequota_real_authority_observation_and_zero_quota(
     assert len(calls) == (0 if observation == "off" else 1)
 
 
+def test_split_unknown_command_keeps_full_diagnostic_without_importing_providers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import base64
+    from importlib.metadata import PathDistribution
+
+    from loopx import cli_runtime, python_install_owner
+    from loopx.cli import build_parser
+
+    parser = build_parser()
+    commands = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    content = json.dumps(list(commands.choices)).encode()
+    index = tmp_path / "loopx/cli-command-order.json"
+    index.parent.mkdir()
+    index.write_bytes(content)
+    info = tmp_path / "loopx_cli_compat-1.dist-info"
+    info.mkdir()
+    digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=").decode()
+    (info / "RECORD").write_text(f"loopx/cli-command-order.json,sha256={digest},{len(content)}\n")
+    monkeypatch.setattr(python_install_owner, "distribution", lambda name: PathDistribution(info))
+    monkeypatch.setattr(python_install_owner, "inspect_cli_compatibility_distribution", lambda: {"ready": True})
+    monkeypatch.setattr(cli_runtime, "_standalone_core", lambda: True)
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+
+    def rejected(parse, argv):
+        with pytest.raises(SystemExit) as error:
+            parse(argv)
+        assert error.value.code == 2
+        return capsys.readouterr()
+
+    with monkeypatch.context() as blocked:
+        blocked.setitem(sys.modules, "loopx.cli", None)
+        for prefix in ([], ["--format=json"], ["--format", "bad"]):
+            argv = [*prefix, "no-such-command", "--help"]
+            assert rejected(cli_runtime.main, argv) == rejected(parser.parse_args, argv)
+        # A rejected global option can reach compatibility parsing without
+        # a command. Keep the full usage text without loading its handlers.
+        for argv in (["--registry"], ["--unknown"], ["--", "no-such-command"]):
+            assert rejected(cli_runtime._run_full_cli, argv) == rejected(parser.parse_args, argv)
+
+    # A truncated but valid JSON list must not hide a real command.
+    index.write_bytes(b'["version"]')
+    assert cli_runtime.main(["preset", "list", "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["presets"]
+
+
 def test_cli_runtime_version_skips_effect_runtime() -> None:
     result = run_cli_main(
         "loopx.cli_runtime", ["version", "--format", "json"],
@@ -1507,49 +1553,3 @@ def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
             cli_runtime.main(arguments)
         assert refused.value.code == 2
         assert "unavailable in the standalone core" in capsys.readouterr().err
-
-
-def test_split_unknown_command_keeps_full_diagnostic_without_importing_providers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
-    import base64
-    from importlib.metadata import PathDistribution
-
-    from loopx import cli_runtime, python_install_owner
-    from loopx.cli import build_parser
-
-    parser = build_parser()
-    commands = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
-    content = json.dumps(list(commands.choices)).encode()
-    index = tmp_path / "loopx/cli-command-order.json"
-    index.parent.mkdir()
-    index.write_bytes(content)
-    info = tmp_path / "loopx_cli_compat-1.dist-info"
-    info.mkdir()
-    digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=").decode()
-    (info / "RECORD").write_text(f"loopx/cli-command-order.json,sha256={digest},{len(content)}\n")
-    monkeypatch.setattr(python_install_owner, "distribution", lambda name: PathDistribution(info))
-    monkeypatch.setattr(python_install_owner, "split_cli_compatibility_ready", lambda: True)
-    monkeypatch.setattr(cli_runtime, "_standalone_core", lambda: True)
-    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
-
-    def rejected(parse, argv):
-        with pytest.raises(SystemExit) as error:
-            parse(argv)
-        assert error.value.code == 2
-        return capsys.readouterr()
-
-    with monkeypatch.context() as blocked:
-        blocked.setitem(sys.modules, "loopx.cli", None)
-        for prefix in ([], ["--format=json"], ["--format", "bad"]):
-            argv = [*prefix, "no-such-command", "--help"]
-            assert rejected(cli_runtime.main, argv) == rejected(parser.parse_args, argv)
-        # A rejected global option can reach compatibility parsing without
-        # a command. Keep the full usage text without loading its handlers.
-        for argv in (["--registry"], ["--unknown"], ["--", "no-such-command"]):
-            assert rejected(cli_runtime._run_full_cli, argv) == rejected(parser.parse_args, argv)
-
-    # A truncated but valid JSON list must not hide a real command.
-    index.write_bytes(b'["version"]')
-    assert cli_runtime.main(["preset", "list", "--format", "json"]) == 0
-    assert json.loads(capsys.readouterr().out)["presets"]

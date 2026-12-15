@@ -1385,14 +1385,13 @@ def _wants_attached_worker_bridge(raw_argv: list[str]) -> bool:
 def _run_full_cli(raw_argv: list[str]) -> int:
     from .python_install_owner import split_cli_compatibility_ready
 
-    standalone = _standalone_core()
-    if standalone and not split_cli_compatibility_ready():
+    if _standalone_core() and not split_cli_compatibility_ready():
         parser, _ = build_cli_parser()
         parser.error(
             "this command or argument is unavailable in the standalone core; "
             "use its supported CLI options or the ordinary LoopX installation"
         )
-    if standalone:
+    if _standalone_core():
         from .python_install_owner import split_cli_command_order
 
         command = _top_level_command(raw_argv)
