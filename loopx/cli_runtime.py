@@ -1397,11 +1397,11 @@ def _run_full_cli(raw_argv: list[str]) -> int:
         command = _top_level_command(raw_argv)
         order = split_cli_command_order()
         if order and command not in order:
-            # Only reject. Known commands still belong to the full parser.
+            # Validate the ordered choices only. A global option can mask a
+            # known command, whose remaining arguments need the full parser.
             parser, subparsers = build_cli_parser()
-            for name in order:
-                subparsers.add_parser(name, add_help=False)
-            parser.parse_args(raw_argv)
+            subparsers.add_parser(order[0], aliases=order[1:], add_help=False)
+            parser.parse_known_args(raw_argv)
     from .cli import main as cli_main
 
     return cli_main(raw_argv)

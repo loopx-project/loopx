@@ -1508,21 +1508,27 @@ def test_split_unknown_command_keeps_full_diagnostic_without_importing_providers
     monkeypatch.setattr(cli_runtime, "_standalone_core", lambda: True)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
 
-    def rejected(parse, argv):
+    def parsed_exit(parse, argv, code=2):
         with pytest.raises(SystemExit) as error:
             parse(argv)
-        assert error.value.code == 2
+        assert error.value.code == code
         return capsys.readouterr()
 
     with monkeypatch.context() as blocked:
         blocked.setitem(sys.modules, "loopx.cli", None)
         for prefix in ([], ["--format=json"], ["--format", "bad"]):
             argv = [*prefix, "no-such-command", "--help"]
-            assert rejected(cli_runtime.main, argv) == rejected(parser.parse_args, argv)
+            assert parsed_exit(cli_runtime.main, argv) == parsed_exit(parser.parse_args, argv)
         # A rejected global option can reach compatibility parsing without
         # a command. Keep the full usage text without loading its handlers.
         for argv in (["--registry"], ["--unknown"], ["--", "no-such-command"]):
-            assert rejected(cli_runtime._run_full_cli, argv) == rejected(parser.parse_args, argv)
+            assert parsed_exit(cli_runtime._run_full_cli, argv) == parsed_exit(parser.parse_args, argv)
+
+    # An unknown option can hide a known command from the initial route scan.
+    # Its argument errors and help still belong to the complete parser.
+    for tail, code in [(["list", "--format", "json"], 2), (["--help"], 0)]:
+        argv = ["--bad", "preset", *tail]
+        assert parsed_exit(cli_runtime._run_full_cli, argv, code) == parsed_exit(parser.parse_args, argv, code)
 
     # A truncated but valid JSON list must not hide a real command.
     index.write_bytes(b'["version"]')
