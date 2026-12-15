@@ -1269,6 +1269,32 @@ test('a new worker Turn cannot inherit an outstanding review of its predecessor'
   }
 });
 
+test('socket review binds an explicit decision to the listed task Turn', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  try {
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Report', objective: 'prepare report', cwd: h.workdir, doneWhen: ['verified'] }],
+    });
+    const { id, threadId } = plan.tasks[0]!;
+    await waitFor(() => h.ledger.dispatch.getTask(id)?.status === 'idle');
+    const turn = h.ledger.dispatch.getTask(id)!.lastTurnId!;
+    assert.ok(turn);
+    const review = (expected: unknown, verdict = 'accepted') => callUnixSocket(h.cred.socketPath, {
+      method: 'steward_task_review', params: { task_id: id, expected_last_turn_id: expected, verdict },
+    }, h.cred.token);
+    for (const expected of ['obsolete', null, '']) {
+      for (const verdict of ['accepted', 'rework']) {
+        assert.equal((await review(expected, verdict)).status, 409);
+      }
+    }
+    assert.equal(h.store.listTurns(threadId!).length, 1);
+    assert.deepEqual(h.ledger.supervision.listTaskReviews(id), []);
+    assert.equal(h.ledger.supervision.memory.list({ projectRoot: h.workdir }).length, 0);
+    assert.equal((await review(turn)).status, 200);
+    assert.deepEqual(h.ledger.supervision.listTaskReviews(id).map(row => row.turnId), [turn]);
+  } finally { await h.cleanup(); }
+});
+
 test('an owner verdict cannot settle a replacement Turn while evidence is being read', async () => {
   const h = await createSupervisionHarness({ autoReviewOnIdle: false });
   let release!: () => void;
