@@ -27,6 +27,7 @@ Covers these Turn Driver & Executor invariants:
 - VT-TURN-DRIVER-08: Selection respects an owner interval and distinguishes
   its reservation from task writeback. Quota keeps waiting Todos open and
   automatic selection admits independent work or a revised Todo without a debit.
+  Fresh delegations reach the same member without replaying held work.
 
 - VT-TURN-DRIVER-09: A bounded progress segment hands off to read-only
   review even when a recent review reset the periodic interval.
@@ -74,6 +75,7 @@ def _isolated_env(
         "LOOPX_REGISTRY",
         "LOOPX_RUNTIME_ROOT",
         "CODEX_HOME",
+        "LOOPX_CHAT_CODEX_HOME",
         "CODEX_THREAD_ID",
         "CODEX_ROLLOUT_TRACE_ROOT",
         "ANTIGRAVITY_CONVERSATION_ID",
@@ -1368,6 +1370,20 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
             "--execute",
         )
 
+        # Neither occupied execution is a fresh choice. The two explicit
+        # continuations below must still use their original lease proofs.
+        scope = ("--goal-id", goal_id, "--agent-id", agent_id, "--available-capability", "filesystem_read")
+        for entry in (("turn", "plan", "--host", "codex-cli", "--execution-mode", "isolated-headless"),
+                      ("quota", "should-run", "--runtime-profile", "antigravity_app", "--context-delivery", "off", "--dry-run")):
+            code, decision, proc = _run_json(*base_args, *entry, *scope, cwd=project_dir, home_dir=home_dir)
+            assert code == 0, (decision, proc.stderr)
+            if entry[0] == "turn":
+                assert not decision["route"]["would_invoke_host"] and not any(decision["effects"].values())
+                assert decision["route"]["effective_action"] == "quota_skip"
+            else:
+                assert not decision["should_run"] and not decision.get("selected_todo")
+                assert not decision.get("action_portfolio")
+
         # Step 1: Complete todo_1 -> commits FoldToReceipt and advances continuation.
         fold_step1 = {
             "enabled": True,
@@ -1823,12 +1839,12 @@ for line in sys.stdin:
         incoming = Path(__file__).with_suffix(".request")
         expected = incoming.with_suffix(".return")
         segment = Path(__file__).with_suffix(".progress")
-        if expected.exists() or segment.exists():
+        if incoming.exists() or expected.exists() or segment.exists():
             import hashlib
             import shlex
 
-            def selected(template, pointer, sha):
-                args = shlex.split(template.replace("<pointer>", pointer))
+            def read(command, sha, *, complete=True):
+                args = shlex.split(command)
                 cli = json.loads(expected.with_suffix(".cli").read_text())
                 body = ""
                 for _ in range(16):
@@ -1836,11 +1852,19 @@ for line in sys.stdin:
                         [*cli, "--format", "json", *args[args.index("quota"):]], timeout=15))
                     assert part["sha256"] == sha and part["offset"] == len(body.encode())
                     body += part["content"]
+                    end = len(body.encode())
                     if part["eof"]:
+                        assert end == part["total_bytes"]
                         break
+                    assert end == part["next_offset"] > part["offset"]
                     args = shlex.split(part["next_command"])
                 assert part["eof"]
-                selection = json.loads(body)
+                if complete:
+                    assert hashlib.sha256(body.encode()).hexdigest() == sha
+                return json.loads(body)
+
+            def selected(template, pointer, sha):
+                selection = read(template.replace("<pointer>", pointer), sha, complete=False)
                 entry, = selection["selections"]
                 if selection["schema_version"] == "context_capture_selection_v2":
                     prefix, suffix, received, *_ = entry
@@ -1853,22 +1877,12 @@ for line in sys.stdin:
             message, = [x["text"] for x in params["input"] if "# Manager Inbox" in x.get("text", "")]
             packet = json.loads(message.split("# Manager Inbox", 1)[1].split("\n```json\n")[1].split("\n```")[0])
             if packet.get("read_complete") is False:
-                command = shlex.split(packet["command"])
-                if "--reference-file" in command:
-                    reference = Path(command[command.index("--reference-file") + 1])
-                    path = Path(json.loads(reference.read_text())["path"])
-                else:
-                    path = Path(command[command.index("--capture-file") + 1])
-                source = path.read_bytes()
-                assert hashlib.sha256(source).hexdigest() == packet["sha256"]
-                packet = json.loads(source)
+                packet = read(packet["command"], packet["sha256"])
+            warm = packet.get("continuity_basis") == "captured_file"
+            if warm:
+                recovery = packet["recovery"]
+                packet = read(recovery["command"], recovery["sha256"])
             if segment.exists():
-                warm = packet.get("continuity_basis") == "captured_file"
-                if warm:
-                    command = shlex.split(packet["recovery"]["command"])
-                    source = Path(command[command.index("--capture-file") + 1]).read_bytes()
-                    assert hashlib.sha256(source).hexdigest() == packet["recovery"]["sha256"]
-                    packet = json.loads(source)
                 log = segment.with_suffix(".continuity")
                 turn_number = 1 + (len(log.read_text().splitlines()) if log.exists() else 0)
                 if turn_number == 10:
@@ -1892,8 +1906,8 @@ for line in sys.stdin:
                     for change in ("item/started", "item/completed"):
                         send(method=change, params={"threadId": thread, "turnId": key,
                             "item": {"type": "contextCompaction", "id": "compact"}})
-        if expected.exists():
             pages = packet.get("pages", [packet])
+        if expected.exists():
             received, = [r for page in pages for r in page.get("peer_returns", {}).get("items", [])]
             assert received["request_id"] == expected.read_text()
             assert received["text"] == "The original introduction needs the checked line."
@@ -1908,10 +1922,12 @@ for line in sys.stdin:
                 assert received["brief"]["context"].endswith("Check the closing line.")
         if incoming.exists():
             rid = incoming.read_text()
-            prompt = json.dumps(packet if expected.exists() else params["input"])
-            assert rid in prompt and "Return the introduction check" in prompt
+            # A request may be delivered by reference even without a peer return.
+            item, = [row for page in pages for row in page["items"] if row["request_id"] == rid]
+            assert item["brief"]["context"] == "Return the introduction check"
             if policy.get("type") == "readOnly":
-                assert "Check the follow-up." in prompt and "latest_result_key" in prompt
+                assert item["remaining_work"]["summary"] == "Check the follow-up."
+                assert item["latest_result_key"] == "conclusion"
                 outcome["inbox_actions"] = [{"request_id": rid, "phase": "conclusion",
                     "reply_text": "Confirmed the follow-up."}]
             else:
@@ -2035,9 +2051,9 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             )
             assert code == 0 and receipt["ok"], receipt
             trace.with_suffix(".request").write_text(receipt["request_id"])
+            trace.with_suffix(".cli").write_text(json.dumps(_cli_executable()))
         if scope in ("repository", "dirty"):
             if scope == "repository":
-                trace.with_suffix(".cli").write_text(json.dumps(_cli_executable()))
                 brief.write_text(json.dumps({**json.loads(brief.read_text()),
                     "context": "Read the introduction and review the evidence. " * 114 + "Check the closing line."}))
             code, asked, _ = _run_json(
@@ -2071,7 +2087,8 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
         assert not replay["created"] and replay["turn"]["turn_id"] == turn_id
         record, = [json.loads(line) for line in trace.read_text().splitlines()]
         checkout = Path(record["cwd"])
-        assert checkout != project and source.read_text() == "local change\n"
+        assert checkout.is_relative_to(root) and checkout != project
+        assert source.read_text() == "local change\n"
         assert record["thread"] == "verify-session" and record["approval"] == "never"
         assert record["note"] is (scope in {"repository", "dirty", "replan"})
         result = turn["response"]["native_loopx"]
@@ -2180,6 +2197,21 @@ def _check_managed_replan_wake(request, route, owner, trace):
     assert not request(route, {**settings, "continue_goal": False})["continue_goal"]
 
 
+def _request_handbook_review(root, base, project, home, goal, worker):
+    brief = root / "brief.json"
+    brief.write_text(json.dumps({
+        "schema_version": "collaboration_brief_v0", "purpose": "Check the handbook",
+        "context": "Review the printed section. " * 180 + "Check the final appendix.",
+        "inputs": [], "constraints": [], "acceptance": ["Check retained sections"],
+        "return_requirement": "Report verified differences",
+    }))
+    code, sent, _ = _run_json(*base, "manager-inbox", "request", "--goal-id", goal, "--agent-id", "peer",
+        "--peer-agent-id", worker, "--operation-id", "verify", "--brief-file", str(brief),
+        cwd=project, home_dir=home)
+    assert code == 0 and sent["ok"], sent
+    return sent["request_id"]
+
+
 @pytest.mark.skipif(os.name == "nt", reason="executable script fixture needs a POSIX shebang")
 @pytest.mark.parametrize("provider", ["sqlite", "file"])
 def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, provider: str) -> None:
@@ -2187,8 +2219,12 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
     goal, worker = "selection-reentry", "vt-worker"
     root = tmp_path.resolve()
     project, home, _, runtime, base = _bootstrap_goal(
-        root, goal_id=goal, agents=(worker,), init_git=True, provider=provider, write_scopes=("**",),
+        root, goal_id=goal, agents=(worker, "peer"), init_git=True, provider=provider, write_scopes=("**",),
     )
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=project, check=True)
+
+    attached = root / "attached"
+    subprocess.run(["git", "worktree", "add", "--quiet", "--detach", str(attached)], cwd=project, check=True)
 
     def add_task(part):
         code, added, _ = _run_json(
@@ -2202,7 +2238,7 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
     def preview():
         code, guard, _ = _run_json(
             *base, "quota", "should-run", "--goal-id", goal, "--agent-id", worker,
-            "--dry-run", "--context-delivery", "off", cwd=project, home_dir=home,
+            "--dry-run", "--context-delivery", "off", cwd=attached, home_dir=home,
         )
         assert code == 0 and guard["should_run"] and guard["effective_action"] == "normal_run", guard
         return guard["selected_todo"]["todo_id"]
@@ -2289,6 +2325,17 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
         assert revised[-1]["policy"]["type"] == "workspaceWrite"
         assert wake(7, retained=True) == revised
         assert_waits(*tasks, glossary, other)
+        # A new request can open one review while Quota still sees the held tasks.
+        sent = _request_handbook_review(root, base, project, home, goal, worker)
+        assert preview() in [*tasks, glossary]
+        review = wake(8)
+        assert review[-1]["policy"]["type"] == "readOnly" and not review[-1]["offered"]
+        assert review[-1]["thread"] == revised[-1]["thread"]
+        assert wake(8, retained=True) == review
+        receipts = [json.loads(p.read_text()) for p in (runtime / "goals" / goal / "turns").glob("*.json")]
+        reviewed, = [row for row in receipts if row["plan"]["route"]["kind"] == "replan_required"]
+        assert reviewed["result_kind"] == "wait" and sent + ":1" in json.dumps(reviewed)
+        assert len(receipts) == 6 and not _spend_run_rows(runtime, goal)
         assert not request(route, {**settings, "continue_goal": False})["continue_goal"]
 
 
@@ -2304,17 +2351,7 @@ def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, p
     # Multiple registered members use independent checkouts, including the
     # offline project whose synthetic origin has no remote tracking refs.
     subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=project, check=True)
-    brief = root / "brief.json"
-    brief.write_text(json.dumps({
-        "schema_version": "collaboration_brief_v0", "purpose": "Check the handbook",
-        "context": "Review the printed section. " * 180 + "Check the final appendix.",
-        "inputs": [], "constraints": [], "acceptance": ["Check retained sections"],
-        "return_requirement": "Report verified differences",
-    }))
-    code, sent, _ = _run_json(*base, "manager-inbox", "request", "--goal-id", goal, "--agent-id", "peer",
-        "--peer-agent-id", worker, "--operation-id", "verify", "--brief-file", str(brief),
-        cwd=project, home_dir=home)
-    assert code == 0 and sent["ok"], sent
+    _request_handbook_review(root, base, project, home, goal, worker)
     for args in (
         ["configure-goal", "--goal-id", goal, "--execution-replan-after-turns", "6"],
         ["todo", "add", "--goal-id", goal, "--role", "agent", "--claimed-by", worker,

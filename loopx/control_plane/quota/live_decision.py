@@ -432,7 +432,10 @@ def build_live_quota_should_run_decision(
             progress_review_context_reader=progress_review_context_reader,
         )
     )
-    planning_request = manager_planning_request(turn_start_hook_dispatch, agent_id)
+    planning_request = manager_planning_request(
+        turn_start_hook_dispatch, agent_id, root=runtime_root, goal_id=goal_id,
+        unbound=not (receipt_bound_todo_id or requested_action_todo_id or retained_action_selection_todo_id),
+    )
     if planning_request:
         decision_status_payload["delegation_planning_request"] = planning_request
     app_scheduler_state: dict[str, object] | None = None
