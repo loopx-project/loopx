@@ -68,6 +68,19 @@ def _execution_fact_is_active(raw_exec: Mapping[str, object]) -> bool:
     return False
 
 
+def _execution_fact_is_unknown(raw_exec: Mapping[str, object]) -> bool:
+    lane_val = str(raw_exec.get("lane") or "").strip().lower()
+    if lane_val in {"", "unreadable", "unknown", "foreign_host"}:
+        return True
+    lease = raw_exec.get("lease")
+    if isinstance(lease, Mapping) and (
+        lease.get("status") == "unavailable"
+        or (lease.get("status") == "active" and lease.get("expired") is True)
+    ):
+        return True
+    return False
+
+
 def _hydrate_supervised_agent_projection(
     status_payload: dict[str, object],
     *,
@@ -75,7 +88,7 @@ def _hydrate_supervised_agent_projection(
     supervised_agents: list[str],
     initial_execution_facts: Mapping[str, Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
-    """Walk agent_management_projection pages via after_agent_id until supervised peers are loaded."""
+    """Walk agent_management_projection pages and verify consistent execution liveness across supervised peers."""
 
     if not supervised_agents:
         return status_payload
@@ -86,41 +99,33 @@ def _hydrate_supervised_agent_projection(
     if not isinstance(raw_agents, list) or not raw_agents:
         return status_payload
     source_summary = raw_projection.get("source_summary")
-    registered_count = (
-        int(source_summary.get("registered_agent_count") or 0)
-        if isinstance(source_summary, dict)
-        else 0
-    )
-    if registered_count <= len(raw_agents):
-        return status_payload
     merged_agents: list[dict[str, object]] = [
         dict(row) for row in raw_agents if isinstance(row, dict)
     ]
-    seen_ids = {
-        str(row.get("agent_id") or "").strip()
-        for row in merged_agents
-        if str(row.get("agent_id") or "").strip()
-    }
     target_ids = {
         agent.strip()
         for agent in supervised_agents
         if isinstance(agent, str) and agent.strip()
     }
-    if target_ids.issubset(seen_ids):
+    if not target_ids:
         return status_payload
-    initial_active_target_ids: set[str] = set()
+    initial_non_idle_target_ids: set[str] = set()
     if isinstance(initial_execution_facts, Mapping):
         for aid in target_ids:
             raw_fact = initial_execution_facts.get(aid)
-            if isinstance(raw_fact, Mapping) and _execution_fact_is_active(raw_fact):
-                initial_active_target_ids.add(aid)
+            if isinstance(raw_fact, Mapping) and (
+                _execution_fact_is_active(raw_fact) or _execution_fact_is_unknown(raw_fact)
+            ):
+                initial_non_idle_target_ids.add(aid)
     for row in merged_agents:
         aid = str(row.get("agent_id") or "").strip()
         if aid not in target_ids:
             continue
         raw_exec = row.get("execution")
-        if isinstance(raw_exec, Mapping) and _execution_fact_is_active(raw_exec):
-            initial_active_target_ids.add(aid)
+        if isinstance(raw_exec, Mapping) and (
+            _execution_fact_is_active(raw_exec) or _execution_fact_is_unknown(raw_exec)
+        ):
+            initial_non_idle_target_ids.add(aid)
     execution_facts = collect_agent_execution_facts(
         runtime_root=runtime_root,
         status_payload=status_payload,
@@ -154,7 +159,7 @@ def _hydrate_supervised_agent_projection(
         if target_ids.issubset(seen_ids) or added == 0 or next_cursor == (cursor or ""):
             break
         cursor = next_cursor
-    if initial_active_target_ids:
+    if initial_non_idle_target_ids:
         rebuilt_active = False
         rebuilt_unknown = False
         for row in merged_agents:
@@ -165,18 +170,18 @@ def _hydrate_supervised_agent_projection(
             if not isinstance(raw_exec, dict):
                 rebuilt_unknown = True
                 continue
-            lane_val = str(raw_exec.get("lane") or "").strip().lower()
             if _execution_fact_is_active(raw_exec):
                 rebuilt_active = True
-            if lane_val in {"", "unreadable", "unknown"}:
+            if _execution_fact_is_unknown(raw_exec):
                 rebuilt_unknown = True
         if not rebuilt_active and not rebuilt_unknown:
-            # First-pass scan observed a live supervised peer (on any page), while the full rescan observed all idle.
+            # First-pass scan observed a live or unreadable supervised peer (on any page), while the second pass
+            # observed all idle.
             # An overlapping handoff can hide the new holder mid-scan; mark conflicting rows unreadable
             # so supervisor_policy withholds positive safe_for_host_restart until a consistent scan.
             for row in merged_agents:
                 aid = str(row.get("agent_id") or "").strip()
-                if aid in initial_active_target_ids:
+                if aid in initial_non_idle_target_ids:
                     raw_exec = row.get("execution")
                     updated_exec = dict(raw_exec) if isinstance(raw_exec, dict) else {}
                     updated_exec["lane"] = "unreadable"
