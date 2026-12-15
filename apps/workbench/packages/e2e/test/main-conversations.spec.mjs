@@ -872,6 +872,8 @@ test('the original Goal conversation keeps refreshing after a partial delivery',
   if (shotDir) {
     for (const width of [1280, 390]) {
       await page.setViewportSize({width, height: 844});
+      // The compact header can still cover the composer during a viewport transition.
+      await page.locator('.steward-composer textarea').click({trial: true});
       await snap('delegation-' + width);
     }
     await page.setViewportSize({width: 1280, height: 844});
