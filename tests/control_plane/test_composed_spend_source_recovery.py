@@ -12,6 +12,40 @@ from test_quota_authority_settlement_journey import _execute, _guard, _refresh, 
 from loopx.cli_commands import refresh_settlement
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("timing", ["before", "after", "untyped"])
+def test_refresh_reopens_only_an_unwritten_typed_source_conflict(tmp_path, monkeypatch, provider, timing):
+    from loopx.cli_commands import project_lifecycle_refresh_state as command
+    from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+    project, runtime, registry, _, _ = _source(tmp_path, provider=provider)
+    code, guard = _guard(project, runtime, registry)
+    assert code == 0 and guard["normal_delivery_allowed"]
+    original = guard["heartbeat_receipt"]["settlement_identity"]
+    refresh = command.refresh_state_run
+    attempts = []
+
+    def conflict(**kwargs):
+        attempts.append(kwargs["turn_instance_id"])
+        if len(attempts) > 1:
+            return refresh(**kwargs)
+        if timing == "after":
+            assert refresh(**kwargs)["appended"]
+        error = ValueError if timing == "untyped" else StaleCanonicalQuotaSourceError
+        raise error("quota canonical source changed; restart the complete guarded read")
+
+    monkeypatch.setattr(command, "refresh_state_run", conflict)
+    code, result = _refresh(project, runtime, registry, "--vision-state", "vision_on_track",
+                            "--vision-summary", "Keep the admitted delivery.", "--vision-acceptance", "Record it once.")
+    assert attempts == [cli.TURN_ID] * (2 if timing == "before" else 1)
+    if timing == "before":
+        assert code == 0 and result["appended"] and result["settlement_identity"] == original
+    else:
+        assert code == 1
+    assert cli._classification_count(runtime, "validated_progress") == int(timing != "untyped")
+    assert cli._classification_count(runtime, "quota_slot_spent") == 0
+
+
 def _write_preview_race_hook(tmp_path, runtime, registry):
     # A separate CLI process makes a real canonical change between the two
     # spend projections. The app never uses this timing hook in production.

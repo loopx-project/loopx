@@ -508,7 +508,8 @@ def _repair_failed_turn(registry, root, req, result, *, resolver=None):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_stale_writeback_recognizes_only_the_later_committed_original(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("conflicts", [1, 2])
+def test_stale_writeback_recognizes_only_the_later_committed_original(steward, tmp_path, monkeypatch, provider, conflicts):
     from loopx.capabilities.native_chat import managed_goal_continuation as continuation
     from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
     from loopx.cli_commands import turn_run_once
@@ -520,10 +521,13 @@ def test_stale_writeback_recognizes_only_the_later_committed_original(steward, t
     row = next(item for item in commands.native_agent_todos(runtime, actor) if item["todo_id"] == tid)
     base = continuation.advancement_turn_id(row)
     refresh = turn_run_once.refresh_state_run
+    attempts = []
 
     def stale(*args, **kwargs):
         if not kwargs.get("dry_run"):
-            raise StaleCanonicalQuotaSourceError("A peer wrote another result.")
+            attempts.append((kwargs["turn_instance_id"], capture.read_bytes()))
+            if len(attempts) <= conflicts:
+                raise StaleCanonicalQuotaSourceError("A peer wrote another result.")
         return refresh(*args, **kwargs)
 
     with monkeypatch.context() as patch:
@@ -532,6 +536,14 @@ def test_stale_writeback_recognizes_only_the_later_committed_original(steward, t
         assert created
         turn = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
     req, original = turn["loopx_request"], turn["response"]["native_loopx"]
+    assert attempts == [(req["turn_instance_id"], capture.read_bytes())] * 2
+    if conflicts == 1:
+        assert original["status"] == "committed" and original["result_kind"] == "validated_progress"
+        assert original["quota_slot_spend_count"] == 1
+        path = progress.turn_journal_path(root, goal_id=actor["goal_id"], turn_key=original["resume_turn_key"])
+        assert progress.load_turn_journal(path)["host_attempt_count"] == 1
+        assert not progress.settle_idle_progress(service, req["actor"])
+        return
     assert original["result_kind"] == "writeback_failed"
     assert not progress.settle_idle_progress(service, req["actor"])
     assert not progress.recovered_progress(store, turn, controller=runtime)
