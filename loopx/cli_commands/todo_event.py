@@ -204,11 +204,8 @@ def append_todo_rollout_event(
         or (payload.get("idempotent_replay") and not turn_instance_id)
     ):
         return
-    goal_ref = (
-        payload.get("goal_ref")
-        if isinstance(payload.get("goal_ref"), Mapping)
-        else None
-    )
+    raw_goal_ref = payload.get("goal_ref")
+    goal_ref = raw_goal_ref if isinstance(raw_goal_ref, Mapping) else None
     append_cli_rollout_event(
         payload,
         registry_path=registry_path,
