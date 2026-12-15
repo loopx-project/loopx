@@ -1498,6 +1498,21 @@ def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
     paths = {entry["command"] for group in reference["groups"] for entry in group["commands"]}
     assert ("loopx preset list" in paths) is ready
 
+    for argv, detail in [
+        (["--registry"], "expected one argument"),
+        (["performance-diagnosis", "unknown"], "invalid choice"),
+        (["performance-diagnosis", "inspect"], "--profile-json"),
+        (["performance-diagnosis", "inspect", "--profile-json", "missing", "--unknown"], "--unknown"),
+    ]:
+        with pytest.raises(SystemExit) as invalid:
+            cli_runtime.main(argv)
+        assert invalid.value.code == 2
+        error = capsys.readouterr().err
+        assert detail in error and "unavailable in the standalone core" not in error
+        if argv == ["--registry"]:
+            assert "{}" not in error
+            assert ("preset" in error) is ready
+
     arguments = ["preset", "list", "--format", "json"]
     if ready:
         assert cli_runtime.main(arguments) == 0

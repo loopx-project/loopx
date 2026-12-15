@@ -1382,11 +1382,13 @@ def _wants_attached_worker_bridge(raw_argv: list[str]) -> bool:
     return find_spec("loopx.cli") is None
 
 
-def _run_full_cli(raw_argv: list[str]) -> int:
+def _run_full_cli(raw_argv: list[str], *, rejection: _SelectedParseRejected | None = None) -> int:
     from .python_install_owner import split_cli_compatibility_ready
 
     if _standalone_core() and not split_cli_compatibility_ready():
         parser, _ = build_cli_parser()
+        if rejection is not None:
+            LoopXArgumentParser.error(rejection.parser, str(rejection))
         parser.error(
             "this command or argument is unavailable in the standalone core; "
             "use its supported CLI options or the ordinary LoopX installation"
@@ -1420,10 +1422,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"LoopX BYOC runtime blocked ({byoc['reason']}). Run loopx doctor for details.", file=sys.stderr)
             return 2
     if command is None and _standalone_core():
-        # The canonical global parser handles version and malformed/missing
-        # arguments without importing an intentionally omitted command facade.
-        parser, _ = build_cli_parser()
-        parser.parse_args(raw_argv)
+        # Keep version local. Only a complete installation can render the full command list.
+        parser, commands = build_cli_parser(parser_class=_SelectedArgumentParser)
+        commands.metavar = "COMMAND"
+        try:
+            parser.parse_args(raw_argv)
+        except _SelectedParseRejected as exc:
+            return _run_full_cli(raw_argv, rejection=exc)
         return 0
     from .usage_ping import begin, finish
 
@@ -1580,6 +1585,9 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
         except _SelectedParseRejected as exc:
             if command == "lark-inbox" and _standalone_core():
                 LoopXArgumentParser.error(exc.parser, str(exc))
+            # This registrar owns the complete grammar even without the compatibility wheel.
+            if command == "performance-diagnosis":
+                return _run_full_cli(raw_argv, rejection=exc)
             return _run_full_cli(raw_argv)
         if command == "capability" and args.capability_command == "inspect" and _standalone_core():
             return _dispatch_selected(args, raw_argv)
