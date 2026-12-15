@@ -1673,3 +1673,95 @@ def test_consume_one_shot_grant_serializes_on_policy_lock_preserving_concurrent_
     assert joined_chat_route_key(chat_b) in chats_by_route
     pending_ids = {req["request_id"] for req in final_status["pending_requests"]}
     assert req_b_id in pending_ids
+
+
+@pytest.mark.parametrize("fast_track_mode", ["owner_mention", "agent_created_chat"])
+def test_reply_on_mention_fast_track_settles_only_same_chat_pending_mention_requests(
+    tmp_path: Path, fast_track_mode: str
+) -> None:
+    """Fast-tracking a chat to reply_on_mention must settle pending mention requests in that chat only."""
+    from loopx.extensions.lark.joined_chat_speak_policy import (
+        evaluate_joined_chat_event,
+        joined_chat_route_key,
+        register_agent_created_chat,
+    )
+
+    store_path = tmp_path / "joined-chat-speak-policy.json"
+    chat_a = "oc_ft_chat_a0001"
+    chat_b = "oc_ft_chat_b0002"
+    owner_id = "ou_owner_ft00001"
+
+    ev_member_a = evaluate_joined_chat_event(
+        store_path,
+        chat_id=chat_a,
+        message_id="om_ft_mention_a1",
+        sender_id="ou_member_fta1",
+        addressed_to_bot=True,
+        owner_open_ids=[owner_id],
+    )
+    assert ev_member_a["authorized"] is False
+    mention_req_a = ev_member_a["request_id"]
+    assert mention_req_a
+
+    ambient_a = request_speak_grant(
+        store_path,
+        chat_id=chat_a,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id="om_ft_ambient_a2",
+        proposed_intent="Ambient follow-up in chat A",
+        execute=True,
+    )
+    ambient_req_a = ambient_a["request"]["request_id"]
+
+    ev_member_b = evaluate_joined_chat_event(
+        store_path,
+        chat_id=chat_b,
+        message_id="om_ft_mention_b1",
+        sender_id="ou_member_ftb1",
+        addressed_to_bot=True,
+        owner_open_ids=[owner_id],
+    )
+    mention_req_b = ev_member_b["request_id"]
+    assert mention_req_b
+
+    if fast_track_mode == "owner_mention":
+        ft = evaluate_joined_chat_event(
+            store_path,
+            chat_id=chat_a,
+            message_id="om_ft_owner_a3",
+            sender_id=owner_id,
+            addressed_to_bot=True,
+            owner_open_ids=[owner_id],
+        )
+        assert ft["action"] == "fast_track_granted"
+    else:
+        reg = register_agent_created_chat(
+            store_path,
+            chat_id=chat_a,
+            agent_id="worker-ft-1",
+            reason="created collab group",
+            execute=True,
+        )
+        assert reg["speak_policy"] == SPEAK_POLICY_REPLY_ON_MENTION
+
+    status = inspect_joined_chat_speak_status(store_path)
+    pending_ids = {row["request_id"] for row in status["pending_requests"]}
+    assert mention_req_a not in pending_ids
+    assert ambient_req_a in pending_ids
+    assert mention_req_b in pending_ids
+
+    row_a = next(row for row in status["chats"] if row["route_key"] == joined_chat_route_key(chat_a))
+    assert row_a["approved_one_shot_count"] == 0
+
+    stale_decide = decide_speak_grant(
+        store_path,
+        request_id=mention_req_a,
+        decision=DECISION_APPROVE_ONCE,
+        actor_id=owner_id,
+        execute=True,
+    )
+    assert stale_decide["action"] == "already_decided"
+    assert stale_decide["replay_message_ids"] == []
+    status_after = inspect_joined_chat_speak_status(store_path)
+    row_a_after = next(row for row in status_after["chats"] if row["route_key"] == joined_chat_route_key(chat_a))
+    assert row_a_after["approved_one_shot_count"] == 0
