@@ -1846,3 +1846,41 @@ test('a slow member cannot erase a verified sibling or publish after a change of
   await act(async () => late());
   assert.deepEqual(rows(), []);
 });
+
+test('a verified executor may retry only an unsupported tail on an older Core', async t => {
+  const receiver = { ...target, executorId: 'codex' };
+  const registration = '/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer&session_id=second';
+  const detail = '/api/loopx/api/chat/sessions/second';
+  const tail = detail + '?message_limit=20&message_order=tail';
+  const reads: string[] = [];
+  let status = 400;
+  let changed = false;
+  let cancel = false;
+  const deadline = new AbortController();
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(init.signal, deadline.signal);
+    assert.equal(init.priority, 'high');
+    assert.equal(new Headers(init.headers).has('X-LoopX-Managed-History'), false);
+    reads.push(url);
+    if (url === registration) return Response.json(directory);
+    if (url === detail) return Response.json(changed ? { ...snapshot, session: { ...session, agent_id: 'other' } } : snapshot);
+    if (cancel) deadline.abort();
+    return new Response(null, { status });
+  });
+  const read = (cursor?: string) => readOriginalHistory(receiver, 'test', deadline.signal, null, undefined, { limit: 20, cursor });
+  assert.deepEqual((await read())?.messages.map(message => message.text), ['Only the selected history']);
+  assert.deepEqual(reads.splice(0), [registration, tail, detail]);
+  changed = true;
+  await assert.rejects(read(), OriginalSessionUnavailableError);
+  assert.deepEqual(reads.splice(0), [registration, tail, detail]);
+  await assert.rejects(read('earlier'), { status: 400 });
+  assert.deepEqual(reads.splice(0), [registration, tail + '&message_cursor=earlier']);
+  for (status of [401, 403, 404, 409, 503]) {
+    await assert.rejects(read(), { status });
+    assert.deepEqual(reads.splice(0), [registration, tail]);
+  }
+  cancel = true;
+  status = 400;
+  await assert.rejects(read(), { status });
+  assert.deepEqual(reads.splice(0), [registration, tail]);
+});

@@ -206,20 +206,30 @@ function requirePeerReturnAttention(value: unknown): {count: number; items: Json
   return {count, items};
 }
 
+// Use the same order within and across batches. Display truncation must never pick the work.
+function planningRank(item: JsonObject): number {
+  if (item.step !== "assess_request") return 2;
+  return item.unsupplied === true ? 0 : 1;
+}
+
 /** Input is already scope-checked by the existing inbox and result owners. */
 export function projectDelegationTurnItems(params: JsonObject): JsonObject {
   if (!Array.isArray(params.observations) || params.observations.length > 128) {
     throw new EffectRuntimeRequestError("delegation observation batch must contain at most 128 requests");
   }
-  const rows = params.observations.map(projectDelegationTurnItem).filter((value): value is JsonObject => value !== null);
-  // Pick from the full scoped source before either display limit is applied.
-  // A recorded remainder stays in the agenda, without prompting another intake decision.
-  const unlinked = rows.filter(row => row.direction === "incoming" && typeof row.agent_id === "string"
-    && row.todo_ids === undefined);
-  const pending = unlinked.find(row => row.step === "assess_request")
-    ?? unlinked.find(row => row.step === "review_request_work" && row.remaining_work === undefined);
-  const planning = pending && {request_id: pending.request_id, request_revision: pending.request_revision,
-    agent_id: pending.agent_id, step: pending.step};
+  const rows: JsonObject[] = [];
+  let planning: JsonObject | undefined;
+  for (const raw of params.observations) {
+    const item = projectDelegationTurnItem(raw);
+    if (!item) continue;
+    rows.push(item);
+    const {request_id, request_revision, agent_id, step} = item;
+    if (item.direction !== "incoming" || typeof agent_id !== "string" || item.todo_ids !== undefined
+        || !(step === "assess_request" || step === "review_request_work" && item.remaining_work === undefined)) continue;
+    const unsupplied = step === "assess_request" && item.receipt_state === "pending" && raw.unsupplied === true;
+    const candidate = {request_id, request_revision, agent_id, step, unsupplied};
+    if (!planning || planningRank(candidate) < planningRank(planning)) planning = candidate;
+  }
   return {...(planning ? {planning_request: planning} : {}), items: visibleRows(rows, params.prioritize_assessments === true),
     incoming_count: rows.filter(row => row.direction === "incoming").length,
     outgoing_count: rows.filter(row => row.direction === "outgoing").length,
@@ -255,9 +265,9 @@ export function projectDelegationTurnContext(params: JsonObject): JsonObject {
         || typeof request_revision !== "number" || !Number.isSafeInteger(request_revision) || request_revision < 1) {
       throw new EffectRuntimeRequestError("invalid delegation planning request");
     }
-    if (!planning || (planning.step === "review_request_work" && step === "assess_request")) {
-      planning = {agent_id, request_id, request_revision, step};
-    }
+    const candidate = {agent_id, request_id, request_revision, step,
+      unsupplied: step === "assess_request" && item.unsupplied === true};
+    if (!planning || planningRank(candidate) < planningRank(planning)) planning = candidate;
   }
   const incoming = total("incoming_count"), outgoing = total("outgoing_count");
   const visible = visibleRows(rows, params.prioritize_assessments === true);
@@ -272,7 +282,8 @@ export function projectDelegationTurnContext(params: JsonObject): JsonObject {
   const attentionItems = attention.flatMap(batch => batch.items).slice(0, RETURN_ATTENTION_LIMIT);
   return {ok: true, read_complete: false, unfinished_delegations: {
     ...(planning ? {planning_request: {agent_id: planning.agent_id,
-      request_id: planning.request_id, request_revision: planning.request_revision}} : {}),
+      request_id: planning.request_id, request_revision: planning.request_revision,
+      ...(planning.unsupplied && params.scan_complete === true && params.unavailable_count === 0 ? {unsupplied: true} : {})}} : {}),
     count_unit: "request", items: visible, incoming_count: incoming, outgoing_count: outgoing,
     omitted_count: incoming + outgoing - visible.length,
     incoming_attention: {count: incomingAttentionCount, items: incomingAttentionItems,

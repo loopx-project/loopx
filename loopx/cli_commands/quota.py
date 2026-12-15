@@ -558,12 +558,11 @@ def _execute_quota_command(
         heartbeat_turn_id = context.heartbeat_turn_id
         detail_sections = context.detail_sections
         runtime_root = context.runtime_root
-        status_limit = context.status_limit
-        status_goal_id = context.status_goal_id
         status_payload = context.status_payload
         cache_metadata = context.cache_metadata
         scheduler_context = context.scheduler_context
         operator_inbox_urgency_projector = context.operator_inbox_urgency_projector
+
         if args.quota_command == "should-run":
             from .quota_should_run import (
                 ShouldRunExecutionState,
@@ -601,14 +600,7 @@ def _execute_quota_command(
                 operator_inbox_urgency_projector=operator_inbox_urgency_projector,
                 goal_ref=goal_ref,
                 monitor_poll_recorder=_export("record_quota_monitor_poll"),
-                status_reloader=lambda: _export("collect_status")(
-                    registry_path=registry_path,
-                    runtime_root_override=runtime_root_arg,
-                    limit=status_limit,
-                    goal_id=status_goal_id,
-                    available_capabilities=args.available_capabilities,
-                    include_presentation_projections=False,
-                ),
+                status_reloader=context.reload_status,
             )
             if bool(args.execute) and payload.get("ok") and args.available_capabilities:
                 from ..control_plane.agents.capability_memory import (
@@ -631,6 +623,7 @@ def _execute_quota_command(
             payload = _export("build_scheduler_followup_payload")(
                 status_payload,
                 args,
+                status_reloader=context.reload_status,
                 registry_path=registry_path,
                 runtime_root=runtime_root,
                 turn_instance_id=heartbeat_turn_id,

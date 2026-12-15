@@ -538,7 +538,7 @@ export function MainConversationDock({
             disabled: busy,
             onSelect: () =>
               void runDetailApprovalAction(busyKey, () =>
-                api.stewardReviewTask(card.taskId, { action: 'accept' }),
+                api.stewardReviewTask(card.taskId, { expectedLastTurnId: card.turnId, action: 'accept' }),
               ),
           },
           {
@@ -548,7 +548,7 @@ export function MainConversationDock({
             disabled: busy,
             onSelect: () =>
               void runDetailApprovalAction(busyKey, () =>
-                api.stewardReviewTask(card.taskId, { action: 'rework' }),
+                api.stewardReviewTask(card.taskId, { expectedLastTurnId: card.turnId, action: 'rework' }),
               ),
           },
         ],
@@ -1148,7 +1148,7 @@ export function MainConversationDock({
                         disabled={approvalBusySet.has(`accept:${item.task.id}`)}
                         onClick={() =>
                           void runScopedApprovalAction(`accept:${item.task.id}`, () =>
-                            api.stewardReviewTask(item.task.id, { verdict: 'accepted' }),
+                            api.stewardReviewTask(item.task.id, { expectedLastTurnId: item.task.lastTurnId, verdict: 'accepted' }),
                           )
                         }
                       >

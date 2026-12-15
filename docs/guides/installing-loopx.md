@@ -351,14 +351,18 @@ A further version change during drain returns `chat_work_pending`. Retry
 after drain. Verify the selected revision at `/api/chat/readiness`. To roll
 back, select the previous snapshot. Set `LOOPX_CHAT_ROLLING=0` on activation
 to return to the single process. Changing interpreter or observer bindings
-still requires an idle window. Whole-service updates use the ordinary restart.
+still requires an idle window. A compatible full update keeps the listener.
+If Status needs a restart, LoopX verifies Status before switching Chat. A
+refused switch restores the previous Status launcher. Retry after drain.
 
 **macOS 按会话滚动升级（可选）。** 首次用上面的命令接入托管 Chat 时需要空闲窗口。
 之后选择同一 `releases` 目录里的兼容版本，保留入口版本和当前版本。正在执行的轮次
 仍由原进程处理追问和停止，后台调度交接后新轮次使用新版。旧轮次结束前再次更换
 版本会返回 `chat_work_pending`，稍后重试。可从 `/api/chat/readiness` 核对版本，
 用同一命令选回前一版本，或设 `LOOPX_CHAT_ROLLING=0` 恢复单进程。更换解释器、
-账号观察进程绑定或更新全部服务仍需空闲窗口。
+账号观察进程绑定仍需空闲窗口。更新全部服务时，兼容的版本会沿用现有 Chat 入口。
+如果 Status 需要重启，LoopX 会先验证 Status 再切换 Chat。切换被拒绝时会恢复原来的
+Status 启动配置，等上一版的轮次结束后可重试。
 
 **Isolated queue handoff check.** In a trusted source checkout, run
 `uv run --extra test python scripts/verify_chat_queue_rollover.py`. To check

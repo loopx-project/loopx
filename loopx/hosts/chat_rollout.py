@@ -44,21 +44,33 @@ def _launcher(releases: Path, identity: Message) -> Path:
     return launcher
 
 
-def request_roll(binding: str, pid: int, identity: Message) -> None:
+def _control(binding: str, request: Message) -> Message:
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(45)
         client.connect(str(directory(binding) / "control"))
-        send(client, {"pid": pid, "identity": identity})
+        send(client, request)
         try:
             response = receive(client)
             if response.get("deferred"):
                 raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"])
-            if response != {"ready": identity}:
-                raise RuntimeError("Chat generation not activated")
+            return response
         except TimeoutError as exc:
             raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"]) from exc
         except EOFError as exc:
             raise RuntimeError("Chat generation unavailable") from exc
+
+
+def check_roll(binding: str, pid: int, identity: Message) -> None:
+    # Advisory only. Never send the activation key to an older listener.
+    # Its unknown-request response still requires the full verified switch.
+    response = _control(binding, {"pid": pid, "check_identity": identity})
+    if response not in ({"checked": identity}, {"ready": None}):
+        raise RuntimeError("Chat generation check unavailable")
+
+
+def request_roll(binding: str, pid: int, identity: Message) -> None:
+    if _control(binding, {"pid": pid, "identity": identity}) != {"ready": identity}:
+        raise RuntimeError("Chat generation not activated")
 
 
 class _Generation:
@@ -189,11 +201,14 @@ class _Listener:
                 replacement.command(b"F" if self.previous else b"I")
                 self.active = replacement
 
+    def check(self, identity: Message) -> None:
+        if self.previous and identity != self.active.identity:
+            raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"])
+
     def switch(self, identity: Message) -> None:
+        self.check(identity)
         if identity == self.active.identity:
             return
-        if self.previous:
-            raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"])
         candidate = _Generation(self.releases, identity, self.args)
         try:
             # Continue serving on the old worker while scheduled callbacks
@@ -252,14 +267,21 @@ def serve_supervised(host: str, port: int, *, root: Path = Path(__file__).resolv
                     client.settimeout(3)
                     try:
                         request = receive(client)
-                        if request.get("pid") != os.getpid() or not isinstance(request.get("identity"), dict):
+                        probe = "check_identity" in request
+                        key = "check_identity" if probe else "identity"
+                        identity = request.get(key)
+                        if (request.get("pid") != os.getpid() or set(request) != {"pid", key}
+                                or not isinstance(identity, dict)):
                             raise ValueError("unexpected Chat owner")
                         try:
-                            router.switch(request["identity"])
+                            if probe:
+                                router.check(identity)
+                            else:
+                                router.switch(identity)
                         except RuntimeActivationDeferred:
                             send(client, {"deferred": True})
                         else:
-                            send(client, {"ready": router.active.identity})
+                            send(client, {"checked": identity} if probe else {"ready": router.active.identity})
                     except (OSError, EOFError, ValueError):
                         try:
                             send(client, {"ready": None})

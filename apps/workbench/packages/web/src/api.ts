@@ -377,6 +377,7 @@ export type StewardInlineCard =
       kind: 'review_escalated';
       taskId: string;
       threadId: string | null;
+      turnId?: string | null;
       title: string;
       reworkCount: number;
       maxReworkRounds: number;
@@ -539,6 +540,7 @@ export interface StewardSurfaceItem {
   kind: 'task' | 'thread';
   taskId: string | null;
   threadId: string | null;
+  turnId?: string | null;
   title: string;
   agent: string;
   cwd: string;
@@ -2046,12 +2048,12 @@ export class Api {
     return this.request('GET', `/api/threads${opts.archived ? '?archived=1' : ''}`);
   }
 
-  async threadSubagents(ids?: readonly string[]): Promise<{ byThread: Record<string, ObservedHostSubagent[]>; observedThreadIds: string[] }> {
+  async threadSubagents(ids?: readonly string[], signal?: AbortSignal): Promise<{ byThread: Record<string, ObservedHostSubagent[]>; observedThreadIds: string[] }> {
     const empty = { byThread: {}, observedThreadIds: [] };
     if (this.demo || ids && ids.length === 0) return empty;
     const suffix = ids ? `?ids=${encodeURIComponent(ids.slice(0, 64).join(','))}` : '';
     try {
-      return await this.request('GET', `/api/threads/subagents${suffix}`);
+      return await this.request('GET', `/api/threads/subagents${suffix}`, undefined, { signal });
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) return empty;
       throw error;
@@ -2181,7 +2183,7 @@ export class Api {
   }
   stewardReviewTask(
     taskId: string,
-    body: { action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
+    body: { expectedLastTurnId?: string | null; action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
   ): Promise<StewardTaskReviewResult> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
   }
@@ -2204,9 +2206,11 @@ export class Api {
     taskIds: readonly string[],
     action: StewardBatchReviewAction,
     reason?: string,
+    expectedLastTurnIds?: Record<string, string | null>,
   ): Promise<StewardBatchReviewResult> {
     return this.request('POST', '/api/steward/tasks/review/batch', {
       taskIds: [...taskIds],
+      expectedLastTurnIds,
       action,
       ...(reason ? { reason } : {}),
     });

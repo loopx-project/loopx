@@ -218,6 +218,41 @@ def test_repository_evaluation_ledger_closes_with_verified_git_tags() -> None:
     )
 
 
+def test_ledger_checks_each_tag_and_refreshes_between_audits(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    source = _init_candidate_repo(repo, "2.4.0")
+    dest = _copy_ledger_subset(tmp_path)
+    for version in ("2.3.0", "2.4.0"):
+        path = dest / "history" / f"v{version}.json"
+        doc = _load_json(path)
+        assert isinstance(doc["source"], dict)
+        doc["source"].update(git_commit=source["git_commit"], git_tree=source["git_tree"])
+        path.write_text(json.dumps(doc), encoding="utf-8")
+
+    def audit() -> object:
+        return validate_evaluation_ledger_tree(dest, repo_root=repo, verify_git_tags=True)["issues_by_file"]
+
+    # A missing earlier tag must not invalidate its annotated neighbor.
+    git = ["git", "-C", str(repo)]
+    subprocess.run([*git, "tag", "-a", "v2.4.0", "-m", "release"], check=True)
+    assert audit() == {"v2.3.0.json": ["git_tag_commit_mismatch:v2.3.0", "git_tag_tree_mismatch:v2.3.0"]}
+    subprocess.run([*git, "tag", "v2.3.0"], check=True)
+    assert audit() == {}
+
+    # Different commits can have identical trees. Verify each identity independently.
+    subprocess.run([*git, "commit", "--allow-empty", "-m", "same tree"], check=True, capture_output=True)
+    subprocess.run([*git, "tag", "-f", "v2.3.0"], check=True, capture_output=True)
+    path = dest / "history" / "v2.4.0.json"
+    doc = _load_json(path)
+    assert isinstance(doc["source"], dict)
+    doc["source"]["git_tree"] = "a" * 40
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    assert audit() == {
+        "v2.3.0.json": ["git_tag_commit_mismatch:v2.3.0"],
+        "v2.4.0.json": ["git_tag_tree_mismatch:v2.4.0"],
+    }
+
+
 def test_patch_transition_inherits_parent_evaluation_without_rescoring(tmp_path: Path) -> None:
     assert classify_semver_transition("2.4.1", "2.4.0") == "patch"
     assert classify_semver_transition("2.4.0", "2.4.0") == "same"
@@ -668,36 +703,7 @@ def test_release_commit_qualification_and_cli_integration_with_evaluations_dir(
 
     dest = _copy_ledger_subset(tmp_path)
     repo = tmp_path / "pkg-repo"
-    (repo / "loopx").mkdir(parents=True)
-    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True
-    )
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
-    (repo / "pyproject.toml").write_text(
-        '[project]\nname = "loopx"\nversion = "2.4.1"\n', encoding="utf-8"
-    )
-    (repo / "loopx" / "__init__.py").write_text('__version__ = "2.4.1"\n', encoding="utf-8")
-    subprocess.run(
-        ["git", "-C", str(repo), "add", "pyproject.toml", "loopx/__init__.py"], check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(repo), "commit", "-m", "patch 2.4.1"], check=True, capture_output=True
-    )
-    commit = subprocess.check_output(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
-    ).strip()
-    tree = subprocess.check_output(
-        ["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True
-    ).strip()
-
-    source = {
-        "git_commit": commit,
-        "git_tree": tree,
-        "git_dirty": False,
-        "package_version": "2.4.1",
-        "version_tag": "v2.4.1",
-    }
+    source = _init_candidate_repo(repo, "2.4.1")
     manifest = _valid_manifest_for_source(source)
     manifest_path = tmp_path / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -1449,16 +1455,7 @@ def test_held_out_verify_tree_attestation_and_b_cap_enforcement(tmp_path: Path) 
                     in doc_issues
                 )
 
-    # 6. Historical ledger tree remains 100% valid & passing
-    full_receipt = validate_evaluation_ledger_tree(
-        EVAL_DIR,
-        repo_root=REPO_ROOT,
-        verify_git_tags=True,
-    )
-    assert full_receipt["ready"] is True
-    assert full_receipt["issues_by_file"] == {}
-
-    # 7. Horizon roadmap covers cross-repo VerifyTree isolation & open_protocol_core criteria
+    # 6. Horizon roadmap covers cross-repo VerifyTree isolation & open_protocol_core criteria
     live_horizon = _load_json(EVAL_DIR / "horizon.json")
     by_id = {
         line["id"]: line
