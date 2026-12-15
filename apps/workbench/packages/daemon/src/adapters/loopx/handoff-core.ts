@@ -205,26 +205,39 @@ export class HandoffCore extends ManagedSessions {
       model: destination.model, effort: destination.effort ?? undefined };
   }
 
-  /** Retry the same guarded edge only if it is still the original paused reader.
-   * A lost response can instead be reconciled against the exact new route and last proof. */
-  async transfer(checkpoint: HandoffCheckpoint, preflight: () => Promise<void>): Promise<HandoffCheckpoint> {
+  /** A lost response can be reconciled without another POST. The original reader
+   * is reusable only while still paused at exactly the verified proof. */
+  async inspectTransfer(checkpoint: HandoffCheckpoint): Promise<HandoffCheckpoint> {
     const { source, sessionId, destination, transferFrom, turnId } = checkpoint;
     requireHandoff(checkpoint.phase === 'releasing' && checkpoint.guardLaunch && sessionId && turnId
-      && destination?.confirmUnrestricted === true && transferFrom && !checkpoint.transferredAt, 'receiver');
+      && destination?.confirmUnrestricted === true && transferFrom, 'receiver');
     const directory = await this.sessions(source.goalId, source.agentId, sessionId);
     requireHandoff(directory.goal_instance_id === source.goalInstanceId && directory.sessions.length === 1, 'receiver');
-    let session = directory.sessions[0];
-    if (session.agent_id === 'codex') {
-      const before = await this.verify(checkpoint, true);
-      const last = before.messages.at(-1);
-      requireHandoff(this.matchesReceiver(session, sessionId, checkpoint) && session.updated_at === transferFrom
-        && before.session.updated_at === transferFrom && last?.turn_id === turnId && last.role === 'agent'
-        && before.native.continue_goal === false && !before.native.continuation_paused, 'receiver');
-      await preflight();
-      const result = await this.request<{ session: ManagedSession }>(`/api/chat/sessions/${sessionId}/managed-handoff`,
-        transferRequest(source.goalId, source.goalInstanceId, source.agentId, 'codex', transferFrom, destination), 90_000);
-      session = result.session;
-    }
+    const session = directory.sessions[0];
+    if (session.agent_id !== 'codex') return this.confirmTransfer(checkpoint, session);
+    requireHandoff(!checkpoint.transferredAt && this.matchesReceiver(session, sessionId, checkpoint)
+      && session.updated_at === transferFrom, 'receiver');
+    const before = await this.verify(checkpoint, true);
+    const last = before.messages.at(-1);
+    requireHandoff(before.session.updated_at === transferFrom && last?.turn_id === turnId && last.role === 'agent'
+      && before.native.continue_goal === false && !before.native.continuation_paused, 'receiver');
+    return checkpoint;
+  }
+
+  async transfer(checkpoint: HandoffCheckpoint, preflight: () => Promise<void>): Promise<HandoffCheckpoint> {
+    const { source, sessionId, destination, transferFrom } = checkpoint;
+    requireHandoff(sessionId && destination && transferFrom && !checkpoint.transferredAt, 'receiver');
+    const current = await this.inspectTransfer(checkpoint);
+    if (current.transferredAt) return current;
+    await preflight();
+    const result = await this.request<{ session: ManagedSession }>(`/api/chat/sessions/${sessionId}/managed-handoff`,
+      transferRequest(source.goalId, source.goalInstanceId, source.agentId, 'codex', transferFrom, destination), 90_000);
+    return this.confirmTransfer(checkpoint, result.session);
+  }
+
+  private async confirmTransfer(checkpoint: HandoffCheckpoint, session: ManagedSession) {
+    const { sessionId, transferFrom, turnId } = checkpoint;
+    requireHandoff(sessionId && transferFrom && turnId, 'receiver');
     const stamp = session?.updated_at;
     requireHandoff(stamp?.trim() && stamp !== transferFrom && session.status === 'ready' && !session.active_turn_id
       && !session.continue_goal, 'receiver');
@@ -235,6 +248,7 @@ export class HandoffCore extends ManagedSessions {
     const after = await this.verify(ready, true);
     const last = after.messages.at(-1);
     requireHandoff(authorized.updated_at === stamp && after.session.updated_at === stamp
+      && (!checkpoint.transferredAt || checkpoint.transferredAt === stamp || after.native.continuation_paused)
       && after.native.continue_goal === false && last?.role === 'agent' && last.turn_id === turnId, 'receiver');
     return ready;
   }

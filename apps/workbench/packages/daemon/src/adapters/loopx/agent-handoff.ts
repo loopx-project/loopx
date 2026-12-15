@@ -73,12 +73,12 @@ export class AgentHandoff {
   }
 
   /** Re-read the adapter after slow Core operations, including recovery after a restart. */
-  private async verifyPause(manager: ThreadManager, id: string, { source, revision }: HandoffCheckpoint) {
+  private async verifyPause(manager: ThreadManager, id: string, { source, revision }: HandoffCheckpoint, observedRevision = revision) {
     if (source.host !== 'pi') return;
     const { pi, sessionId, path } = await locateSession(this.deps, manager, this.bindings.get(id), id);
     requireHandoff(manager.handoffIdle(id) && sessionId === source.sessionId && pi && pi.agentId === source.agentId
       && pi.goalId === source.goalId && pi.sessionKey === source.pi?.sessionKey && pi.generation === source.pi.generation
-      && (await nativeSource(source, path)).revision === revision, 'changed');
+      && (await nativeSource(source, path)).revision === observedRevision, 'changed');
   }
 
   private async preflight(manager: ThreadManager, destinations: HandoffDestination[], choice: TransferSelection) {
@@ -97,8 +97,13 @@ export class AgentHandoff {
       if (previous?.phase === 'activating') previous = await this.core.recoverActivation(previous);
       if (previous?.phase === 'completed') return { handoff: previous, cadence: await this.core.cadence(previous.source) };
       if (previous?.phase === 'activating' || previous?.transferFrom) {
-        return { handoff: previous, agentId: previous.source.agentId, goalId: previous.source.goalId,
-          revision: previous.revision, updatedAt: previous.sourceUpdatedAt, cadence: await this.core.cadence(previous.source),
+        const { revision, updatedAt } = previous.phase === 'activating'
+          ? { revision: previous.revision, updatedAt: previous.sourceUpdatedAt }
+          : (await this.source(manager, id, previous)).native;
+        const moved = revision !== previous.revision && (await this.core.inspectTransfer(previous)).transferredAt;
+        return { handoff: moved ? { ...previous, autoContinue: false } : previous,
+          agentId: previous.source.agentId, goalId: previous.source.goalId,
+          revision, updatedAt, cadence: await this.core.cadence(previous.source),
           models: [{ id: previous.model, label: previous.model, efforts: [previous.effort] }] };
       }
       const { origin, native, hostWake } = await this.source(manager, id, previous);
@@ -137,9 +142,10 @@ export class AgentHandoff {
         && checkpoint.model === model && checkpoint.effort === effort, 'selection');
       if (checkpoint?.phase === 'completed') return { handoff: checkpoint };
       const autoContinue = input.autoContinue ?? checkpoint?.autoContinue ?? true;
-      requireHandoff(checkpoint?.autoContinue == null || autoContinue === checkpoint.autoContinue, 'selection');
-      const finish = async (ready: HandoffCheckpoint) => {
-        const { source } = ready;
+      const sameIntent = checkpoint?.autoContinue == null || autoContinue === checkpoint.autoContinue;
+      requireHandoff(sameIntent || (!autoContinue && checkpoint?.transferFrom && checkpoint.revision !== revision), 'selection');
+      const finish = async (ready: HandoffCheckpoint, observedRevision = ready.revision) => {
+        const { source, autoContinue } = ready;
         const { parked, schedules, resume, autoHandover } = manager.handoffContinuation(id);
         requireHandoff(!parked && !schedules && !resume && !autoHandover, 'continuation');
         if (destination && !ready.transferredAt) {
@@ -162,7 +168,7 @@ export class AgentHandoff {
           manager.observeActivity(id, session.last_activity_at ?? session.updated_at);
           return { handoff: save({ ...ready, phase: 'completed', autoContinue: running }) };
         }
-        await this.verifyPause(manager, id, ready);
+        await this.verifyPause(manager, id, ready, observedRevision);
         return { handoff: save({ ...ready, phase: 'completed', autoContinue }) };
       };
       if (checkpoint?.phase === 'activating') checkpoint = await this.core.recoverActivation(checkpoint);
@@ -179,9 +185,18 @@ export class AgentHandoff {
       const { origin, native } = await this.source(manager, id, checkpoint);
       requireHandoff(revision === native.revision, 'changed');
       if (checkpoint?.transferFrom) {
-        requireHandoff(checkpoint.revision === revision && checkpoint.phase === 'releasing' && destination, 'changed');
+        requireHandoff(checkpoint.phase === 'releasing' && destination, 'changed');
         await this.core.unbind(origin, 'verify');
-        return await finish(checkpoint);
+        if (checkpoint.revision === revision) return await finish(checkpoint);
+        const current = await this.core.inspectTransfer(checkpoint);
+        if (current.transferredAt) {
+          // Only the read-only reader may renew proof. Keep the original proof pinned
+          // and expose the already switched session paused for the owner to inspect.
+          manager.observeActivity(id, current.transferredAt);
+          return await finish({ ...current, autoContinue: false }, revision);
+        }
+        requireHandoff(sameIntent, 'selection');
+        checkpoint = { ...current, transferFrom: undefined };
       }
       const [{ models, destinations }] = await Promise.all([this.core.options(origin.goalId), this.core.cadence(origin)]);
       requireHandoff(models.some(m => m.id === model && m.efforts.includes(effort)), 'selection');
