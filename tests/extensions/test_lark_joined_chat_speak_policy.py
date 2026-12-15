@@ -1545,3 +1545,131 @@ def test_deferred_verify_lark_inbox_reply_retires_one_shot_grant_and_frees_capac
     )
     assert approved_65["ok"] is True
     assert approved_65["replay_message_ids"] == ["om_defmsg_065"]
+
+
+def test_consume_one_shot_grant_serializes_on_policy_lock_preserving_concurrent_other_chat_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retiring a one-shot grant in chat A must share _policy_lock_path so a concurrent chat B request is never lost."""
+    import threading
+    from loopx.extensions.lark import joined_chat_speak_policy as policy_mod
+    from loopx.extensions.lark.event_inbox import load_lark_event_inbox_config
+    from loopx.extensions.lark.joined_chat_speak_policy import (
+        consume_dynamic_joined_inbox_one_shot_grant,
+        joined_chat_route_key,
+    )
+
+    project = _init_git_project(tmp_path)
+    chat_a = "oc_lockrace_chA1"
+    chat_b = "oc_lockrace_chB2"
+    inbox_root_ref = ".loopx/inbox/joined-lockrace"
+    cfg_path = _write_collector_fixture(
+        project,
+        joined_chats_policy={
+            "enabled": True,
+            "mode": "observe_all_joined",
+            "owner_open_ids": ["ou_owner_lr0001"],
+            "inbox_root": inbox_root_ref,
+            "allow_proactive_speak_requests": True,
+            "reply_template": {
+                "bot_app_id": "cli_syn_lr001",
+                "bot_open_id": "ou_bot_lr0001",
+                "bot_display_name": "SyntheticBot",
+                "sender_profile": "synthetic-bot",
+                "sender_identity": "bot",
+            },
+        },
+    )
+    events = [
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_lr_a1",
+            "message_id": "om_lr_msg_a1",
+            "create_time": "1734000021000",
+            "chat_id": chat_a,
+            "sender_type": "user",
+            "sender_id": "ou_member_lra1",
+            "content": json.dumps({"text": "Chat A ambient"}),
+            "mentions": [],
+        }
+    ]
+    fake_cli = tmp_path / "fake_lark_lr.py"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "args = ' '.join(sys.argv[1:])\n"
+        "if 'event' in args and 'consume' in args:\n"
+        f"    for row in {events!r}:\n"
+        "        print(json.dumps(row, ensure_ascii=False), flush=True)\n"
+        "elif 'auth' in args:\n"
+        "    print(json.dumps({'app_id': 'cli_syn_lr001'}))\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+    run_lark_event_collector(
+        project=project,
+        config_path=cfg_path,
+        lark_cli_executable=str(fake_cli),
+    )
+    store_path = joined_chat_policy_store_path(project, inbox_root_ref)
+    req_a = request_speak_grant(
+        store_path,
+        chat_id=chat_a,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id="om_lr_msg_a1",
+        proposed_intent="Reply in chat A",
+        execute=True,
+    )
+    decide_speak_grant(
+        store_path,
+        request_id=req_a["request"]["request_id"],
+        decision=DECISION_APPROVE_ONCE,
+        actor_id="ou_owner_lr0001",
+        execute=True,
+    )
+    dyn_cfg_a = project / inbox_root_ref / joined_chat_route_key(chat_a) / "inbox.json"
+    loaded_a = load_lark_event_inbox_config(project=project, config_path=dyn_cfg_a)
+
+    real_save = policy_mod._save_store
+    consumer_paused = threading.Event()
+    release_consumer = threading.Event()
+    paused_once = {"done": False}
+
+    def _pausing_save(path: Path, state: dict[str, Any]) -> None:
+        if path == store_path and not paused_once["done"] and threading.current_thread() is threading.main_thread():
+            paused_once["done"] = True
+            consumer_paused.set()
+            release_consumer.wait(timeout=1.5)
+        real_save(path, state)
+
+    monkeypatch.setattr(policy_mod, "_save_store", _pausing_save)
+
+    other_outcome: dict[str, Any] = {}
+
+    def _writer_b() -> None:
+        assert consumer_paused.wait(timeout=2.0)
+        other_outcome["res"] = request_speak_grant(
+            store_path,
+            chat_id=chat_b,
+            trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+            message_id="om_lr_msg_b1",
+            proposed_intent="Proactive request in chat B",
+            execute=True,
+        )
+        release_consumer.set()
+
+    t_b = threading.Thread(target=_writer_b, daemon=True)
+    t_b.start()
+    try:
+        assert consume_dynamic_joined_inbox_one_shot_grant(loaded_a, source_message_id="om_lr_msg_a1") is True
+    finally:
+        release_consumer.set()
+        t_b.join(timeout=5.0)
+    assert not t_b.is_alive()
+    req_b_id = other_outcome["res"]["request"]["request_id"]
+    final_status = inspect_joined_chat_speak_status(store_path)
+    chats_by_route = {row["route_key"]: row for row in final_status["chats"]}
+    assert chats_by_route[joined_chat_route_key(chat_a)]["approved_one_shot_count"] == 0
+    assert joined_chat_route_key(chat_b) in chats_by_route
+    pending_ids = {req["request_id"] for req in final_status["pending_requests"]}
+    assert req_b_id in pending_ids
