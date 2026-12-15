@@ -475,6 +475,53 @@ export async function fetchReviewedModels(
   return choices;
 }
 
+/** Only a reviewed native destination can replace an existing managed executor. */
+export async function managedHandoffDestination(token: string, signal: AbortSignal) {
+  if (getLoopxHostId()) return null;
+  const result = await get(capabilitiesPath, token, signal, null);
+  const rows = Array.isArray(result.adapters)
+    ? result.adapters.filter((row): row is Row => object(row) && row.agent_id === 'agy-cli') : [];
+  const row = rows[0];
+  if (getLoopxHostId() || rows.length !== 1 || row.managed_handoff_supported !== true
+    || row.source !== 'builtin_oar' || row.adapter_kind !== 'oar_runtime' || row.trust_scope !== 'unrestricted_native') return null;
+  const supported = row.managed_session_supported === true && row.tool_calls === true;
+  const available = supported && row.managed_unrestricted_available === true
+    && (row.available === true || (row.available === false && row.unavailable_reason === 'oar_read_only_unavailable'));
+  return { id: 'agy-cli', label: modelValue(row.display_name) ? row.display_name : 'agy-cli', available, supported };
+}
+
+export function managedHandoffSource(row: OriginalConversation) {
+  return !getLoopxHostId() && row.executorId === 'codex' && row.status === 'ready' && !row.activeTurnId
+    && !!row.updatedAt && Number.isFinite(Date.parse(row.updatedAt));
+}
+
+export async function handoffManagedSession(
+  row: OriginalConversation, choice: ManagedLaunchOption, token: string, signal: AbortSignal,
+): Promise<OriginalConversation> {
+  signal.throwIfAborted();
+  if (!managedHandoffSource(row) || !modelValue(choice.value) || !modelValue(choice.effort)) throw new ManagedDirectoryChanged();
+  const response = await fetch(`${base}/${encodeURIComponent(row.sessionId)}/managed-handoff`, {
+    method: 'POST', signal, redirect: 'error',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      goal_id: row.goalId, goal_instance_id: row.instance, managed_agent_id: row.agentId,
+      if_session_updated_at: row.updatedAt, from_executor: row.executorId, executor: 'agy-cli',
+      agent_model_id: choice.value, agent_reasoning_effort: choice.effort, confirm_unrestricted: true,
+    }),
+  });
+  if (!response.ok) throw new OriginalConversationReadError(response.status);
+  const result: unknown = await response.json();
+  signal.throwIfAborted();
+  if (getLoopxHostId() || !object(result) || result.ok !== true
+    || !matches(result.session, row.goalId, row.agentId, row.instance)
+    || result.session.session_id !== row.sessionId || result.session.agent_id !== 'agy-cli'
+    || result.session.executor_endpoint_id !== 'agy-cli' || result.session.subscription_slot != null
+    || result.session.agent_model_id !== choice.value || result.session.agent_reasoning_effort !== choice.effort) {
+    throw new ManagedDirectoryChanged();
+  }
+  return parseOriginalRow(result.session, row.goalId, row.agentId, row.instance);
+}
+
 /** Discovery may open a temporary adapter. Only request it for an explicit picker action. */
 export async function fetchManagedModels(
   goalId: string, executorId: string, token: string | undefined, signal: AbortSignal,

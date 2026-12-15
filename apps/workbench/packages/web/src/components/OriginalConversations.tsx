@@ -44,6 +44,7 @@ import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
 import { ConversationImages, OriginalConversationComposer, type SteeringUpdate } from './OriginalConversationComposer';
 import { Popover } from './Popover';
+import { ManagedExecutorHandoff } from './ManagedExecutorHandoff';
 import { IconChevron, IconCheck } from './icons';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
@@ -435,6 +436,8 @@ function AgentConversations({
 }) {
   const matchedLaunch = initialLaunch && initialLaunch.agentId === agentId ? initialLaunch : null;
   const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
+  const handedOff = useRef<OriginalConversation | null>(null);
+  const [handoffPending, setHandoffPending] = useState(false);
   const [observed, setObserved] = useState<OriginalConversation | null>(null);
   const [view, setView] = useState<View>({ kind: 'loading' });
   useEffect(() => {
@@ -475,7 +478,7 @@ function AgentConversations({
   const actionGenRef = useRef(0);
   const controlBusy = Boolean(selected && controlBusyOp && controlBusyOp.sessionId === selected.sessionId);
   // Older hosts only acknowledge configuration writes. Do not replace their receipt with a stale read.
-  const suspendObservation = controlBusy && !!(initial || control?.canPrepare || control?.continuation);
+  const suspendObservation = handoffPending || (controlBusy && !!(initial || control?.canPrepare || control?.continuation));
   const activeControlError = selected && controlError && controlError.sessionId === selected.sessionId
     ? controlError.message
     : null;
@@ -519,20 +522,32 @@ function AgentConversations({
 
   // Main directory & idle-history polling effect (pauses automatically while SSE streams an active turn).
   useEffect(() => {
+    // Abort the old executor's reads during confirmation. The directory may
+    // reflect the switch before the POST returns its verified replacement.
+    if (handoffPending) {
+      handedOff.current = selected;
+      return;
+    }
     const controller = new AbortController();
     const seededTurn = selected && pendingTurnRef.current?.sessionId === selected.sessionId
       ? pendingTurnRef.current.turn
       : null;
     pendingTurnRef.current = null;
-    setView({ kind: 'loading' });
+    // A verified handoff changes the pinned executor, not the conversation.
+    // Keep its mounted editor and history while reading the new capabilities.
+    const retained = selected !== null && handedOff.current === selected;
+    handedOff.current = null;
+    if (!retained) {
+      setView({ kind: 'loading' });
+      setObserved(null);
+    }
     setRefreshError(false);
-    setObserved(null);
     activeTurnRef.current = seededTurn;
     setActiveTurn(seededTurn);
     setLiveTurn(null);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let lastRevision: string | null = null;
-    let loadedHistory = false;
+    let loadedHistory = retained;
     let consecutiveFailures = 0;
     let inFlight = false;
     let stopped = false;
@@ -659,7 +674,7 @@ function AgentConversations({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance, stoppedDirectory, linked, restoreKey]);
+  }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance, stoppedDirectory, linked, restoreKey, handoffPending]);
 
   // Live SSE streaming effect while an active Core turn is running.
   useEffect(() => {
@@ -990,11 +1005,14 @@ function AgentConversations({
     {canManage && notice.retry && <button type="button" className="ghost" disabled={controlBusy}
       onClick={() => void handleToggleContinue(true)}>{t('loopx.handoff.recheck')}</button>}
   </div>;
+  // The attachment records the original transfer. Core owns subsequent executor changes.
+  const currentRoute = observed && observed.sessionId === selected?.sessionId ? observed : undefined;
+  const routeSlot = currentRoute ? currentRoute.subscriptionSlot : handoff?.subscriptionSlot;
   const sourceTools = handoff && source && (
     <>
       <span className="managed-route">
-        <span>{handoff.model} · {handoff.effort}</span>
-        {!linked && handoff.subscriptionSlot && <span>{t('loopx.handoff.subscription')} {handoff.subscriptionSlot}</span>}
+        <span>{currentRoute?.modelId ?? handoff.model} · {currentRoute?.effort ?? handoff.effort}</span>
+        {!linked && routeSlot && <span>{t('loopx.handoff.subscription')} {routeSlot}</span>}
         {source.cadence && source.cadence.minIntervalMinutes > 0 &&
           <span className="agent-handoff-cadence">{cadenceLabel(source.cadence, { showNext: showCadenceTime })}</span>}
       </span>
@@ -1015,6 +1033,15 @@ function AgentConversations({
         {(initial || handoff) && activeTurn && <span role="status">{t('status.running')}</span>}
         {initial && statusNote}
         {runAction}
+        {active && token && currentRoute && <ManagedExecutorHandoff key={currentRoute.sessionId}
+          token={token} source={currentRoute} onPending={setHandoffPending}
+          blocked={controlBusy || !!activeTurn || refreshError} onRead={row => {
+            handedOff.current = row;
+            setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false } : prev);
+            select(row);
+            setObserved(row);
+            setControl(null);
+          }} />}
         {!initial && continuationSwitch}
         {control.replyRoutes.length > 0 && (
           <span className="original-route-tags" data-managed-routes="true">
