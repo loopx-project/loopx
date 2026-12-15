@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -1034,6 +1035,15 @@ def codex_settings(
         model_catalog is None or not model_catalog_destination.is_absolute()
     ):
         raise ValueError("catalog destination requires a validated catalog and an absolute guest path")
+    # Bind treatments that otherwise render identical Codex options. A TOML
+    # comment travels with the sealed config without changing the host surface.
+    # Per-wake time remaining and provider credentials are deliberately absent.
+    treatment = json.dumps([
+        execution.mode, execution.context, execution.task_entry,
+        execution.official_stop_hook_mode, execution.context_strategy_mode,
+        execution.semantic_unit_fold_json, execution.validation_command,
+        execution.codex_controller_worker_preview,
+    ], separators=(",", ":")).encode()
     return "\n".join(
         [
             f"model = {json.dumps(model)}",
@@ -1090,7 +1100,7 @@ def codex_settings(
             if base_url
             else []
         )
-        + [""]
+        + [f"# trial treatment sha256={hashlib.sha256(treatment).hexdigest()}", ""]
     )
 
 
@@ -1149,11 +1159,21 @@ def prepare_codex_home(
     )
     home.mkdir(parents=True, exist_ok=True)
     config = home / "config.toml"
-    if config.exists() and config.read_text(encoding="utf-8") != settings:
-        raise ValueError("Codex settings changed within a trial; use a new trial")
     if not config.exists():
-        config.write_text(settings, encoding="utf-8")
-        config.chmod(0o444)
+        if any((home / name).exists() for name in ("sessions", "archived_sessions", "memories")):
+            raise ValueError("Codex history without trial settings; use a new trial")
+        # Publish complete bytes once. Concurrent first wakes must compare
+        # against the winner before installing skills or starting the host.
+        with tempfile.TemporaryDirectory(dir=home) as directory:
+            staged = Path(directory) / config.name
+            staged.write_text(settings, encoding="utf-8")
+            staged.chmod(0o444)
+            try:
+                os.link(staged, config)
+            except FileExistsError:
+                pass
+    if config.is_symlink() or config.read_bytes() != settings.encode("utf-8"):
+        raise ValueError("Codex settings changed within a trial; use a new trial")
     skills_link = home / "skills"
     if execution.uses_loopx:
         if skills is None or not skills.is_dir():

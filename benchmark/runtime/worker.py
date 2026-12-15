@@ -832,6 +832,7 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
     hook_prepare_seconds = 0.0
     work_wall_seconds = 0.0
     wake_context = ExitStack()
+    home_verified = False
     pending_path = (
         Path(env.get("LOOPX_RUNTIME_ROOT", str(home))) / "benchmark-pending-turn.json"
     )
@@ -865,6 +866,17 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                 execution, timeout_seconds=(remaining - reserve if initial_turn_timeout is None
                                              else min(initial_turn_timeout, remaining - reserve))
             )
+        # Validate a pending recovery under its lock before the more general
+        # home check. Never create a new Turn until the home is verified.
+        recovery = None
+        if execution.mode == "turn" and stage == "execute":
+            from loopx.file_lock import try_exclusive_file_lock
+
+            lock = wake_context.enter_context(try_exclusive_file_lock(pending_path))
+            if lock is None:
+                raise RuntimeError("Another benchmark wake owns the pending Turn")
+            if pending_path.exists():
+                recovery = pending_turn(pending_path, turn_id, execution, env=env)
         claim_ttl_seconds = claim_ttl_seconds_from_env(env)
         prepare_codex_home(
             home,
@@ -883,6 +895,7 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
             claim_ttl_seconds=claim_ttl_seconds,
             env=env,
         )
+        home_verified = True
         native_hook_args = ()
         if execution.official_stop_hook:
             from benchmark.runtime.native_hooks import prepare_official_stop_hook
@@ -997,20 +1010,17 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                 pending = {}
                 created_new_pending = False
                 if execution.mode == "turn" and stage == "execute":
-                    from loopx.file_lock import try_exclusive_file_lock
-
-                    lock = wake_context.enter_context(try_exclusive_file_lock(pending_path))
-                    if lock is None:
-                        raise RuntimeError("Another benchmark wake owns the pending Turn")
-                    if turn_phase_deadline is not None and _turn_phase_work_budget_exhausted(
-                        turn_phase_deadline - time.time(), turn_phase_reserve
-                    ):
-                        receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
-                        return receipt
-                    had_existing_pending = pending_path.exists()
-                    pending = pending_turn(pending_path, turn_id, execution, env=env)
+                    if recovery is not None:
+                        pending = recovery
+                    else:
+                        if turn_phase_deadline is not None and _turn_phase_work_budget_exhausted(
+                            turn_phase_deadline - time.time(), turn_phase_reserve
+                        ):
+                            receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
+                            return receipt
+                        pending = pending_turn(pending_path, turn_id, execution, env=env)
+                        created_new_pending = True
                     receipt["turn_instance_id"] = pending["turn_instance_id"]
-                    created_new_pending = not had_existing_pending
 
                 def _abort_turn_launch_on_budget() -> dict:
                     if created_new_pending:
@@ -1326,7 +1336,7 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                 from benchmark.runtime.checkpoint import capture_after_wake
 
                 capture_after_wake(env, receipt)
-            if (home / "sessions").is_dir():
+            if home_verified and (home / "sessions").is_dir():
                 # One authoritative copy; resumed prefixes are never double counted.
                 shutil.copytree(
                     home / "sessions", log_root.parent / "sessions", dirs_exist_ok=True

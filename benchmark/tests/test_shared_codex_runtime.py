@@ -79,6 +79,37 @@ def test_mode_default_context_preserves_explicit_fresh_and_transport_opt_ins(tmp
     assert agent._worker_env(cwd="/task")["LOOPX_ITERATION_CONTEXT"] == expected
 
 
+@pytest.mark.parametrize(("first", "second"), [
+    (Execution(mode="plain"), Execution(mode="turn", validation_command=("true",))),
+    (Execution(mode="native-goal"), Execution(mode="loopx-goal")),
+    (Execution(context_delivery="off"), Execution(mode="turn", validation_command=("true",))),
+    (Execution(), Execution(context="fresh")),
+    (Execution(mode="turn", validation_command=("true",)),
+     Execution(mode="turn", validation_command=("true",), context_strategy_mode="auto")),
+])
+def test_trial_home_rejects_cross_arm_history_before_changing_skills(tmp_path, first, second):
+    args = settings(tmp_path, execution=first)
+    prepare_codex_home(**args)
+    home = args["home"]
+    (home / "sessions").mkdir()
+    history = home / "sessions" / "old.jsonl"
+    history.write_text("history\n")
+    with pytest.raises(ValueError, match="settings changed"):
+        prepare_codex_home(**(args | {"execution": second}))
+    assert (home / "skills").exists() == first.uses_loopx
+    prepare_codex_home(**(args | {"api_key": "rotated"}))
+    assert history.read_text() == "history\n"
+
+
+def test_trial_home_cannot_adopt_sessions_without_settings(tmp_path):
+    args = settings(tmp_path)
+    (args["home"] / "sessions").mkdir(parents=True)
+    (args["home"] / "sessions" / "old.jsonl").write_text("history\n")
+    with pytest.raises(ValueError, match="settings"):
+        prepare_codex_home(**args)
+    assert not (args["home"] / "config.toml").exists()
+
+
 def test_trial_home_preserves_sessions_and_fixes_nonconversation_inputs(tmp_path):
     args = settings(tmp_path)
     prepare_codex_home(**args)
@@ -296,6 +327,22 @@ def test_native_goal_rounds_graceful_deadline_and_opt_in_continuation():
     # A non-complete terminal status stops without continuation.
     clock[0] = 0
     assert native_goal_rounds(lambda s, t: "cancelled", budget_seconds=1000, continue_after_complete=True, clock=lambda: clock[0]) == (1, "cancelled")
+
+
+def test_rejected_arm_does_not_export_previous_sessions(tmp_path):
+    env = worker_env(tmp_path)
+    assert run_once(env)["ok"]
+    second = env | {
+        "LOOPX_EXECUTION_MODE": "turn",
+        "LOOPX_VALIDATION_COMMAND_JSON": '["true"]',
+        "LOOPX_SHARED_SKILLS": str(tmp_path / "installed-skills"),
+        "LOOPX_WAKE_LOG_DIR": str(tmp_path / "second" / "wakes"),
+    }
+    (tmp_path / "installed-skills").mkdir()
+    with pytest.raises(ValueError, match="settings changed"):
+        run_once(second)
+    assert not (tmp_path / "second" / "sessions").exists()
+    assert (tmp_path / "logs" / "sessions" / "session-0.jsonl").is_file()
 
 
 def test_fresh_wakes_share_environment_without_resuming_or_duplicate_session_copies(
