@@ -1396,7 +1396,8 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                     transaction = prepare_context_delivery(payload, scope=scope, capture_id=capture_id,
                         surface=surface, baseline=request.get("baseline"),
                         retained=request.get("retained"), continuity=request.get("continuity"),
-                        include_initial_read_plan=include_initial_read_plan and progressive, native_projection={
+                        include_initial_read_plan=include_initial_read_plan and (progressive or surface == "managed_model_input"),
+                        native_projection={
                             "path": recovery["path"], "sha256": recovery["sha256"],
                             "source_path": recovery["path"],
                             **preview,
@@ -1429,7 +1430,8 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                         max_page_output_bytes=max_page_output_bytes)
                 if check_saved_source:
                     state.pop("candidate", None)
-                result: dict[str, Any] = transaction["delivery"] if presentation else transaction
+                result: dict[str, Any] = transaction["delivery"] if presentation else dict(transaction)
+                result.pop("initial_read_plan", None)  # Invocation-only, never part of a captured baseline.
                 result["recovery"] = recovery
                 with publication_guard():
                     if check_saved_source or projected:
