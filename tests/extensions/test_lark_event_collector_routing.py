@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -2100,3 +2101,119 @@ def test_collector_route_reconcile_rejects_explicit_blank_goal_id_without_mutati
     assert json.loads(buf.getvalue())["ok"] is False
     assert collector.read_bytes() == collector_before
     assert registry_path.read_bytes() == registry_before
+
+
+def test_collector_route_reconcile_detects_samefile_case_alias_without_false_positive_on_distinct_files(
+    tmp_path: Path,
+) -> None:
+    from loopx.control_plane.operator_inbox_binding import local_private_config_digest
+
+    project, collector_lower, _, _ = _two_route_config(tmp_path)
+    inbox_b = _write_inbox(project, name="route-alias-b", chat_id="oc_alias0002")
+    collector_upper = collector_lower.parent / "Collector.json"
+    os.link(collector_lower, collector_upper)
+
+    lower_rel = str(collector_lower.relative_to(project))
+    upper_rel = str(collector_upper.relative_to(project))
+    digest_lower = local_private_config_digest(project=project, config_path=lower_rel)
+    digest_upper = local_private_config_digest(project=project, config_path=upper_rel)
+    assert digest_lower is not None and digest_lower == digest_upper
+
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "goals": [
+                    {
+                        "id": "goal-alpha",
+                        "repo": str(project),
+                        "control_plane": {
+                            "lark_event_inboxes": {
+                                "agent-alpha": {
+                                    "enabled": True,
+                                    "config_path": lower_rel,
+                                    "config_digest": digest_lower,
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "id": "goal-beta",
+                        "repo": str(project),
+                        "control_plane": {
+                            "lark_event_inboxes": {
+                                "agent-beta": {
+                                    "enabled": True,
+                                    "config_path": upper_rel,
+                                    "config_digest": digest_upper,
+                                }
+                            }
+                        },
+                    },
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    lower_before = collector_lower.read_bytes()
+    upper_before = collector_upper.read_bytes()
+    registry_before = registry_path.read_bytes()
+
+    for execute in (False, True):
+        with pytest.raises(ValueError, match="outside the requested goal_id"):
+            reconcile_lark_event_collector_route(
+                project=project,
+                config_path=collector_lower,
+                route_key="route-b",
+                chat_id="oc_alias0002",
+                event_inbox_config=inbox_b,
+                execute=execute,
+                registry_path=registry_path,
+                sync_registry_binding=True,
+                goal_id="goal-alpha",
+            )
+        with pytest.raises(ValueError, match="hardlinked path alias"):
+            reconcile_lark_event_collector_route(
+                project=project,
+                config_path=collector_lower,
+                route_key="route-b",
+                chat_id="oc_alias0002",
+                event_inbox_config=inbox_b,
+                execute=execute,
+                registry_path=registry_path,
+                sync_registry_binding=True,
+            )
+    assert collector_lower.read_bytes() == lower_before
+    assert collector_upper.read_bytes() == upper_before
+    assert registry_path.read_bytes() == registry_before
+
+    # Replacing Collector.json with a distinct file on a case-sensitive volume must allow narrow alpha sync.
+    collector_upper.unlink()
+    collector_upper.write_bytes(upper_before)
+    assert not os.path.samefile(collector_lower, collector_upper)
+
+    result = reconcile_lark_event_collector_route(
+        project=project,
+        config_path=collector_lower,
+        route_key="route-b",
+        chat_id="oc_alias0002",
+        event_inbox_config=inbox_b,
+        execute=True,
+        registry_path=registry_path,
+        sync_registry_binding=True,
+        goal_id="goal-alpha",
+    )
+    assert result["status"] == "applied"
+    assert result["registry_binding_sync"]["updated_binding_count"] == 1
+    assert collector_upper.read_bytes() == upper_before
+    updated_registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    alpha_binding = updated_registry["goals"][0]["control_plane"]["lark_event_inboxes"]["agent-alpha"]
+    beta_binding = updated_registry["goals"][1]["control_plane"]["lark_event_inboxes"]["agent-beta"]
+    assert alpha_binding["config_digest"] == local_private_config_digest(
+        project=project,
+        config_path=lower_rel,
+    )
+    assert alpha_binding["config_digest"] != digest_lower
+    assert beta_binding["config_digest"] == digest_upper

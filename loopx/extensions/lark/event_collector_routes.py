@@ -142,6 +142,39 @@ def _resolve_relative_config_path(project: Path, config_path: str) -> Path | Non
     return candidate
 
 
+def _paths_refer_to_same_file(candidate: Path | None, target: Path) -> bool:
+    """Match canonical collector paths including filesystem aliases such as case-insensitive spellings."""
+    if candidate is None:
+        return False
+    if candidate == target:
+        return True
+    try:
+        return os.path.samefile(candidate, target)
+    except OSError:
+        return False
+
+
+def _assert_no_hardlinked_alias_bindings(
+    matches: list[tuple[dict[str, Any], Path, str]],
+    *,
+    target_collector_path: Path,
+) -> None:
+    """Fail closed before replacing a file referenced through a distinct hardlinked path alias."""
+    resolved_target = target_collector_path.expanduser().resolve()
+    try:
+        link_count = resolved_target.stat().st_nlink
+    except OSError:
+        return
+    if link_count <= 1:
+        return
+    for _, repo_root, config_ref in matches:
+        resolved_ref = _resolve_relative_config_path(repo_root, config_ref)
+        if resolved_ref is not None and resolved_ref != resolved_target:
+            raise ValueError(
+                "collector config is referenced by a hardlinked path alias that atomic replacement cannot update safely"
+            )
+
+
 def _matching_registry_inbox_bindings(
     registry_payload: Mapping[str, Any],
     *,
@@ -187,7 +220,7 @@ def _matching_registry_inbox_bindings(
             if not config_ref:
                 continue
             resolved_ref = _resolve_relative_config_path(repo_root, config_ref)
-            if resolved_ref != resolved_target:
+            if not _paths_refer_to_same_file(resolved_ref, resolved_target):
                 continue
             if not str(binding.get("config_digest") or "").strip():
                 continue
@@ -390,6 +423,7 @@ def _reconcile_lark_event_collector_route_once(
         _assert_pre_sync_chain_of_custody(pre_matches)
         if not exact_present:
             _assert_no_out_of_scope_shared_bindings(pre_out_of_scope)
+            _assert_no_hardlinked_alias_bindings(pre_matches, target_collector_path=path)
         if exact_present:
             preview_sync = _registry_sync_summary(
                 requested=True,
@@ -555,6 +589,7 @@ def _apply_route_reconcile_with_registry_sync(
         )
         _assert_pre_sync_chain_of_custody(tx_matches)
         _assert_no_out_of_scope_shared_bindings(tx_out_of_scope)
+        _assert_no_hardlinked_alias_bindings(tx_matches, target_collector_path=path)
         readback = _apply_collector_route_write(
             project=project,
             path=path,
