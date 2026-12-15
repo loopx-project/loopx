@@ -8,7 +8,6 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 
 import pytest
@@ -32,9 +31,11 @@ def until(condition):
 
 @pytest.mark.parametrize("late_failure", [False, True])
 def test_rolling_http(ordinary, tmp_path, monkeypatch, late_failure):
-    with tempfile.TemporaryDirectory(dir="/tmp") as home:
-        monkeypatch.setenv("HOME", home)
-        run_roll(ordinary, tmp_path, late_failure)
+    # The supervisor and workers inherit this directory. A relative HOME keeps
+    # the Unix control socket short even under a deeply nested pytest root.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", "home")
+    run_roll(ordinary, tmp_path, late_failure)
 
 
 def run_roll(ordinary, tmp_path, late_failure):
