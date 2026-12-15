@@ -4899,6 +4899,7 @@
 .goals-row:has(.goals-row-actions) .goals-row-head:last-child { margin-bottom: 35px; }
 .goals-row-meta[data-dispatch] { flex-wrap: wrap; row-gap: 4px; }
 .goals-row-meta[data-dispatch] .goals-meta-summary { white-space: normal; text-wrap: balance; }
+.goals-meta-dispatch { flex: 1 1 100%; min-width: 0; color: var(--goal-dim); font-size: 12px; line-height: 1.4; white-space: normal; overflow-wrap: anywhere; }
 .goals-row-meta > span:first-child { overflow: hidden; text-overflow: ellipsis; }
 .goals-meta-progress { flex: none; }
 .goals-micro { display: flex; gap: 3px; width: 45px; }
