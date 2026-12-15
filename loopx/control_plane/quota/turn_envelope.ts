@@ -960,9 +960,9 @@ function pickTyped(source: JsonObject, spec: Record<string, "string" | "number" 
  * thin view plus exact RFC 6901 pointers and sha256_16 digests for every
  * offloaded section. When no verified capture reader exists, callers skip this
  * helper and retain the full inline view. */
-function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject, request: JsonObject,
-    precision?: ReplanReadPrecision): {
+function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject, request: JsonObject): {
   view: JsonObject;
+  sourceValues: ReplanReadPrecision["values"] | undefined;
   offloaded_pointers: string[];
   section_digests: Record<string, string>;
 } {
@@ -983,6 +983,8 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   // 1. Offload heavy work_context.sources (keeping metadata + per-source index/digests).
   // Replan turns retain work_context.sources inline so Explore guidance & material readers remain directly readable.
   const isReplanTurn = decision.replan_action_packet != null || decision.autonomous_replan_obligation != null;
+  const precision = decision.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
+    ? replanReadPrecision(decision, request.source_number_tokens) : undefined;
   const replanIndex = isReplanTurn && stagedHostReplanIndex(decision, view, request, precision);
   if (replanIndex) {
     const {stride_control, ...packet} = object(view.replan_action_packet);
@@ -1147,7 +1149,7 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
 
   const offloaded_pointers = [...digests.keys()].sort();
   const section_digests = Object.fromEntries(offloaded_pointers.map(pointer => [pointer, digests.get(pointer)!]));
-  return {view: thin, offloaded_pointers, section_digests};
+  return {view: thin, sourceValues: precision?.values, offloaded_pointers, section_digests};
 }
 
 function hostModelContextChanges(
@@ -1238,11 +1240,9 @@ function hostModelContextChanges(
   const ordinary = decision.effective_action === EffectiveAction.NORMAL_RUN && decision.normal_delivery_allowed === true;
   const baseView = ordinary ? omitEmptyTaskTodoLanes(context) : context;
   if (canReadOriginal) {
-    const precision = decision.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
-      ? replanReadPrecision(decision, request.source_number_tokens) : undefined;
-    const thin = projectThinCapturedModelContext(decision, baseView, request, precision);
+    const thin = projectThinCapturedModelContext(decision, baseView, request);
     return {
-      projection: contextProjectionChanges(decision, thin.view, precision?.values),
+      projection: contextProjectionChanges(decision, thin.view, thin.sourceValues),
       offloaded_pointers: thin.offloaded_pointers,
       section_digests: thin.section_digests,
     };
