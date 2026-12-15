@@ -785,6 +785,7 @@ def test_deliver_managed_session_report_degrades_unresolved_literal_mentions_wit
     }
     raw_body = (
         "# Periodic Summary\\n- Waiting on @reviewer and <at broken> tag\n"
+        "- CJK adjacent malformed tags: 本周请 <at张三> 与 <at 李四> 以及 <at>王五</at> 跟进\n"
         '- Verified owner: <at user_id="member_demo_1">Demo Owner</at>\n'
         "```text\n@inside_code\n```\n"
     )
@@ -821,8 +822,23 @@ def test_deliver_managed_session_report_degrades_unresolved_literal_mentions_wit
     assert "＠reviewer" in sent
     assert "@reviewer" not in sent
     assert "‹at broken>" in sent
+    assert "‹at张三>" in sent
+    assert "‹at 李四>" in sent
+    assert "‹at>王五‹/at>" in sent
     assert '<at user_id="member_demo_1">Demo Owner</at>' in sent
     assert "```text\n@inside_code\n```" in sent
+
+    # Idempotent replay reuses verified receipt with zero duplicate sends.
+    replay = deliver_managed_session_report_to_lark(
+        folder=folder,
+        target=target,
+        window_id="win-2026-12-15",
+        generation_id="gen-mention",
+        body=raw_body,
+        sender=validating_sender,
+    )
+    assert replay["ok"] is True and replay["reused"] is True
+    assert len(delivered_texts) == 1
 
     # Clean report bodies remain unchanged aside from standard outbound normalization.
     clean_folder = tmp_path / "attempt-clean"

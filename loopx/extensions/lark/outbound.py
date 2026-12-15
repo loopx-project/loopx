@@ -297,7 +297,7 @@ def safe_lark_plain_text_fallback(value: Any) -> str:
         for mention in AT_MENTION_PATTERN.finditer(fragment):
             plain = fragment[cursor : mention.start()].replace(r"\n", "\n")
             plain = re.sub(
-                r"</?at\b",
+                r"<at|</at>",
                 lambda match: match.group(0).replace("<", "‹"),
                 plain,
                 flags=re.IGNORECASE,
@@ -309,7 +309,7 @@ def safe_lark_plain_text_fallback(value: Any) -> str:
             cursor = mention.end()
         plain = fragment[cursor:].replace(r"\n", "\n")
         plain = re.sub(
-            r"</?at\b",
+            r"<at|</at>",
             lambda match: match.group(0).replace("<", "‹"),
             plain,
             flags=re.IGNORECASE,
