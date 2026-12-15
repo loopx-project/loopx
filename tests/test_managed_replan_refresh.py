@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -90,7 +91,34 @@ def test_replan_hints_stay_with_the_original_member_and_obligation(monkeypatch):
     assert governance_replan_context(host, {**actor, "agent_id": " "}, authority) == {}
 
 
-def _assert_review_boundaries(runtime, actor, done, previous, current):
+def _native_replan_guard(runtime, actor, session, packet):
+    """Ask the native Quota entrypoint with the same host and workspace."""
+    from loopx.capabilities.native_chat.steward_commands import native_command
+    from loopx.capabilities.native_chat.steward_managed_mode import managed_session_host_for_session
+
+    decision = native_command(
+        runtime, ["quota", "should-run", "--goal-id", actor["goal_id"], "--agent-id", actor["agent_id"],
+                  "--context-delivery", "off", "--dry-run"],
+        guard_workspace=Path(actor["workspace_path"]), guard_turn_host=managed_session_host_for_session(session),
+    )
+    assert decision["should_run"] and decision["effective_action"] == "autonomous_replan_required"
+    assert decision["scheduler_hint"]["action"] == "run_now"
+    native = decision["replan_action_packet"]
+    assert native["obligation_id"] == packet["obligation_id"]
+    assert native["stride_control"]["reference_context_id"] == packet["stride_control"]["reference_context_id"]
+    return decision
+
+
+def _native_replan_followup(runtime, actor, session, turn, packet):
+    guard = _native_replan_guard(runtime, actor, session, packet)
+    execution = turn["response"]["native_loopx"]
+    proof = _journal_observation(runtime, actor, turn, execution, review=True)
+    assert proof
+    check = ScheduledTurnCheck(execution, review_observation=proof)
+    return scheduled_turn_followups(guard, [check], actor=actor, obligation=packet["obligation_id"], wait_count=1)
+
+
+def _assert_replan_boundaries(runtime, actor, done, previous, current):
     failed = done["response"]["native_loopx"]
     obligation = previous["replan_action_packet"]["obligation_id"]
     proof = _journal_observation(runtime, actor, done, failed, review=True)
@@ -181,6 +209,11 @@ def test_automatic_review_refreshes_changed_evidence_once(
     finalize = steward_turn_execution._finalize_candidate_and_build_result
     calls = []
 
+    def change_basis():
+        add("Recheck an overdue dependency.", "--status", "deferred", "--resume-when", "resume_at:2000-01-01T00:00:00Z")
+
+    defer_change = contract and first_refusal is None
+
     def answer(host, **kwargs):
         assert kwargs["governance_work"]
         starts = [c["params"] for c in map(json.loads, capture.read_bytes().splitlines()) if c["method"] == "turn/start"]
@@ -207,7 +240,8 @@ def test_automatic_review_refreshes_changed_evidence_once(
                 vision = json.loads(response["agent_vision_json"])
                 vision["path_delta"]["outcome"] = "continue"
                 response["agent_vision_json"] = json.dumps(vision)
-            add("Recheck an overdue dependency.", "--status", "deferred", "--resume-when", "resume_at:2000-01-01T00:00:00Z")
+            if not defer_change:
+                change_basis()
         return finalize(host, **{**kwargs, "response": {"message": json.dumps(response)}})
 
     monkeypatch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", answer)
@@ -257,19 +291,26 @@ def test_automatic_review_refreshes_changed_evidence_once(
     else:
         assert failure["validation"]["recovery_kind"] == "replan_required"
     before = capture.stat().st_size
+    end = int(parse_timestamp(done["completed_at"]).timestamp() * 1000)
+    if defer_change:
+        # A fresh guard alone cannot prove that a rejected attempt is retryable.
+        assert _native_replan_followup(runtime, actor, store.load_session(sid), done, previous) == [{}]
+        assert next_replan_attempt(service, actor, current(), previous["obligation_id"],
+                                   now_ms=end + 7_200_000) == (None, None)
+        assert continuation.advance_idle_session(service, actor) is None
+        assert capture.stat().st_size == before
+        change_basis()
     snapshot = current()
     fresh = snapshot["replan_action_packet"]
     assert fresh["obligation_id"] == previous["obligation_id"]
     assert fresh["stride_control"]["reference_context_id"] != previous["stride_control"]["reference_context_id"]
-    _assert_review_boundaries(runtime, actor, done, guard, snapshot)
-    end = int(parse_timestamp(done["completed_at"]).timestamp() * 1000)
-    now_ms = end + 59_999
-    monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: now_ms * 1_000_000))
-    assert continuation.advance_idle_session(service, actor) is None
-    assert capture.stat().st_size == before
-    assert continuation.continuation_status(runtime, store.load_session(sid))["next_eligible_at_ms"] == end + 60_000
-    now_ms += 1
+    _assert_replan_boundaries(runtime, actor, done, guard, snapshot)
     expected_attempt = base + ".review.1"
+    assert _native_replan_followup(runtime, actor, store.load_session(sid), done, fresh) == [
+        {"recheck_after_seconds": 0}]
+    assert next_replan_attempt(service, actor, snapshot, fresh["obligation_id"], now_ms=end) == (
+        expected_attempt.removeprefix("managed."), None)
+    assert capture.stat().st_size == before
     if auth:
         refuse_auth()
         refused = store.turn_for_client(sid, expected_attempt)

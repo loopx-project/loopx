@@ -256,6 +256,19 @@ an outer caller still owns repeated execution. A completed-Todo threshold, a
 per-Turn path declaration, and a same-Todo continuation budget are different
 controls.
 
+For a rejected autonomous replan, the Turn controller first verifies the
+original execution, journal and absence of committed effects. Quota compares
+the delivered context with the current context for the same obligation.
+An unchanged basis or an uncertain outcome blocks a new attempt. On the first
+confirmed rejection with changed evidence, the managed host honors a fresh
+`run_now` without adding a minute. Quiet waits and repeated attempts retain
+their backoff. The configured minimum interval and compute window still apply.
+
+自主重规划被拒后，Turn Controller 先核对原执行记录和日志，确认没有已提交的效果。
+Quota 比较同一义务下已交付的依据和当前依据。依据未变或执行结果未知时，不能
+重新派发。首次明确被拒且依据变化时，托管宿主按新的 `run_now` 执行，不再额外
+等待一分钟。普通等待与连续尝试仍保留退避，最小执行间隔和算力窗口继续生效。
+
 ### Receipt-backed settlement progress
 
 Turn-scoped `refresh-state` and `quota spend-slot` expose
