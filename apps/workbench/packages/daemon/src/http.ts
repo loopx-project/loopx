@@ -42,7 +42,7 @@ import type { VoiceService } from './voice-service.js';
 import { sendToolArtifact } from './borrowing-server.js';
 import { PetService } from './pets.js';
 import { CoreError, coreJson } from './adapters/loopx/core.js';
-import { corePath, coreUrl, proxyToCore } from './adapters/loopx/proxy.js';
+import { corePath, coreUrl, isManagedHandoff, proxyToCore } from './adapters/loopx/proxy.js';
 import { isLoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { isLinkTokenScope, linkTokenDenial, LinkTokens, type LinkTokenScope } from './link-tokens.js';
@@ -724,6 +724,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (core !== null) {
       const allowedWorkdirs = Array.isArray(manager.allowedWorkdirs) ? manager.allowedWorkdirs : [];
       return proxyToCore(req, res, core, url.search, deps.coreUrl ?? deps.loopx?.coreEndpoint, {
+        localOwner: authCtx.isPermanentToken && !trusted,
         allowedWorkdirs, onGoalTitle: deps.loopx?.syncGoalTitle.bind(deps.loopx),
       });
     }
@@ -950,7 +951,9 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (parts[2] && parts[3] === 'proxy' && parts[4]) {
         if (parts[4] === 'hosts') throw new HttpError(400, 'a machine does not pass requests on to others');
         const rest = path.slice(`/api/hosts/${parts[2]}/proxy/`.length);
-        return hosts.proxy(decodeURIComponent(parts[2]), `/api/${rest}${url.search}`, req, res);
+        const target = `/api/${rest}`;
+        if (isManagedHandoff(corePath(target))) throw new HttpError(403, 'Local owner access required');
+        return hosts.proxy(decodeURIComponent(parts[2]), target + url.search, req, res);
       }
     }
 
