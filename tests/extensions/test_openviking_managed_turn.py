@@ -470,6 +470,32 @@ def test_openviking_plugin_unifies_turn_context_post_settlement_and_quota_spend(
         registry_path.write_text(json.dumps({"goals": {}}), encoding="utf-8")
 
         # 1. Quota spend syncs into the shared quota:<goal>:<agent> OpenViking session.
+        # Missing external_delivery must fail closed with zero OpenViking session/message writes.
+        missing_delivery_payload: dict[str, Any] = {"ok": True}
+        readback_missing_delivery = SimpleNamespace(
+            identity=SimpleNamespace(
+                value=SimpleNamespace(
+                    goal_id="g-uni",
+                    agent_id="a-uni",
+                    todo_id="todo_1",
+                    turn_instance_id="turn_q1",
+                    effect_id="eff_q1",
+                )
+            ),
+            writeback_event={"summary": "Finished attached quota milestone.", "details": {}},
+            writeback=SimpleNamespace(failure=None),
+            spend=SimpleNamespace(failure=None),
+        )
+        attach_reward_memory_ingest_after_spend(
+            missing_delivery_payload,
+            execute=True,
+            runtime_root=tmp_path,
+            registry_path=registry_path,
+            readback=readback_missing_delivery,  # type: ignore[arg-type]
+        )
+        assert "openviking_memory_sync" not in missing_delivery_payload
+        assert seen_sessions == []
+
         spend_payload: dict[str, Any] = {"ok": True}
         readback = SimpleNamespace(
             identity=SimpleNamespace(
@@ -484,6 +510,12 @@ def test_openviking_plugin_unifies_turn_context_post_settlement_and_quota_spend(
             writeback_event={"summary": "Finished attached quota milestone.", "details": {}},
             writeback=SimpleNamespace(failure=None),
             spend=SimpleNamespace(failure=None),
+            external_delivery={
+                "schema_version": "refresh_external_delivery_v0",
+                "authorized": True,
+                "reason": "legacy_per_call",
+                "error_code": None,
+            },
         )
         attach_reward_memory_ingest_after_spend(
             spend_payload,
