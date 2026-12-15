@@ -4,9 +4,11 @@ import { t } from '../i18n';
 import { originalConversations, type OriginalConversation } from './original-conversations';
 
 export type GoalInlineTurnSource = 'auto_turn' | 'co_create';
-export type GoalInlineTurnStatus = 'running' | 'verified' | 'needs_user' | 'paused' | 'failed' | 'queued' | 'cancelled' | 'idle' | 'user_intervened';
+export type GoalInlineTurnStatus = 'running' | 'completed' | 'verified' | 'needs_user' | 'paused' | 'failed' | 'queued' | 'cancelled' | 'idle' | 'user_intervened';
 
 interface GoalPermissions {
+  threadId?: string;
+  goalInstanceId?: string | null;
   permission: GoalPermission;
   availablePermissions: GoalPermission[];
 }
@@ -62,15 +64,27 @@ export interface GoalInlineTurnItem {
   verifyNodeLabel?: string | null;
   gate?: GoalInlineTurnGate | null;
   threadId?: string | null;
+  parentThreadId?: string | null;
   runId?: string | null;
+}
+
+export interface GoalInlineTurnsCoverage {
+  scope: 'goal' | 'conversation';
+  bounded: boolean;
+  sessionsInspected: number;
+  sessionsTotal: number;
+  turnsReturned: number;
+  truncated: boolean;
 }
 
 export interface GoalInlineTurnsResponse {
   ok: true;
   goalId: string;
+  parentThreadId?: string | null;
   permissions?: GoalPermissions;
   budget: GoalQuotaBudgetSnapshot;
   turns: GoalInlineTurnItem[];
+  coverage?: GoalInlineTurnsCoverage;
 }
 
 export type GateDecision = 'approve' | 'defer' | 'reject' | 'answer' | 'cancel';
@@ -127,7 +141,7 @@ interface TurnState {
 
 // One feed for the conversation and its Goal reader. Switching host or Goal replaces the
 // entire owner, so neither late reads nor an in-flight write can update the new scope.
-export function goalTurnFeed(api: Api, goalId: string, token?: string) {
+export function goalTurnFeed(api: Api, goalId: string, token?: string, parentThreadId?: string | null) {
   let state: TurnState = {};
   const listeners = new Set<() => void>();
   let read: AbortController | undefined;
@@ -144,14 +158,17 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string) {
     read = new AbortController();
     const { signal } = read;
     try {
-      const result = await api.goalInlineTurns(goalId, signal);
+      const result = await api.goalInlineTurns(goalId, { parentThreadId, signal });
       if (signal.aborted) return;
       if (!result?.ok || result.goalId !== goalId
+        || (parentThreadId && result.parentThreadId !== parentThreadId)
         || !result.budget || !Array.isArray(result.turns)) throw new Error();
       // Older daemons expose the stored cancellation only in phase.
-      const turns = result.turns.map(item => item.status === 'paused' && item.phase === 'cancelled'
+      const turns = result.turns.filter(item => !parentThreadId || item.source !== 'co_create'
+        || item.parentThreadId === parentThreadId).map(item => item.status === 'paused' && item.phase === 'cancelled'
         ? { ...item, status: 'cancelled' as const } : item);
-      accept({ ...result, turns });
+      const permissions = parentThreadId && result.permissions?.threadId !== parentThreadId ? undefined : result.permissions;
+      accept({ ...result, permissions, turns });
     } catch (cause) {
       if (signal.aborted) return;
       if (!(cause instanceof ApiError && cause.status === 404)) {
@@ -160,11 +177,14 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string) {
       }
       const [detail, tasks, sessions] = await Promise.all([
         api.getGoalDetail(goalId, signal).catch(() => null),
-        api.stewardTasks({ goalId }, signal).then(res => Array.isArray(res.tasks) ? res.tasks : []).catch(() => []),
-        Promise.all(agents.map(agent => originalConversations(goalId, agent, token, signal, api.host).catch(() => []))),
+        api.stewardTasks({ goalId, ...(parentThreadId ? { parentThreadId } : {}) }, signal)
+          .then(res => Array.isArray(res.tasks) ? res.tasks : []).catch(() => []),
+        parentThreadId ? [] : Promise.all(agents.map(agent => originalConversations(goalId, agent, token, signal, api.host).catch(() => []))),
       ]);
       if (!signal.aborted) {
-        const scoped = tasks.filter(task => task?.returnRoute?.goalId === goalId && task.createdAt);
+        const scoped = tasks.filter(task => task?.returnRoute?.goalId === goalId && task.createdAt
+          && (!parentThreadId || (task.returnRoute?.parentThreadId
+            ?? (task.returnRoute?.channel === 'main_conversation' ? task.returnRoute.originId : null)) === parentThreadId));
         accept(legacySnapshot(detail, scoped, sessions.flat()));
       }
     }
@@ -184,7 +204,13 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string) {
         const code = cause instanceof ApiError && cause.details?.code;
         const error = code === 'full_access_unavailable' ? t('loopx.goal.perm.full_access.unavailable')
           : code === 'read_only_unavailable' ? t('loopx.goal.perm.read_only.unavailable')
+          : code === 'goal_permission_changed' ? t('loopx.goal.permissionUnconfirmed')
           : t(status === 400 || status === 409 ? 'turns.permissionDenied' : 'loopx.goal.permissionUnconfirmed');
+        if (code === 'goal_permission_changed') {
+          await refresh();
+          update({ error });
+          return;
+        }
         update({ error });
       } else update({ error: t('turns.actionFailed') });
     } finally {
@@ -192,7 +218,7 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string) {
     }
   };
   return {
-    api, goalId,
+    api, goalId, parentThreadId: parentThreadId ?? null,
     subscribe(notify: () => void) {
       listeners.add(notify);
       return () => { listeners.delete(notify); if (!listeners.size) read?.abort(); };
@@ -211,17 +237,27 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string) {
       const current = state.snapshot?.permissions;
       if (!current || state.permissionUnavailable || !current.permission
         || current.permission === permission || !current.availablePermissions?.includes(permission)) return;
+      const targetThreadId = current.threadId;
+      if (!targetThreadId) {
+        update({ error: t('loopx.goal.permissionUnconfirmed') });
+        return;
+      }
       await write('permission', async () => {
-        const result = await api.setGoalPermission(goalId, permission);
-        if (!result.ok || result.goalId !== goalId || result.permission !== permission) throw new Error();
+        const result = await api.setGoalPermission(goalId, {
+          permission, threadId: targetThreadId, expectedPermission: current.permission,
+          goalInstanceId: current.goalInstanceId ?? null,
+        });
+        if (!result.ok || result.goalId !== goalId || result.threadId !== targetThreadId
+          || (result.goalInstanceId ?? null) !== (current.goalInstanceId ?? null) || result.permission !== permission) throw new Error();
         if (state.snapshot) accept({ ...state.snapshot, permissions: { ...current, permission } });
       });
     },
     resolve: async (gateId: string, decision: GateDecision, answers?: Record<string, string[]>) => {
-      const gate = state.snapshot?.turns.find(t => t.gate?.gateId === gateId)?.gate;
+      const item = state.snapshot?.turns.find(t => t.gate?.gateId === gateId);
+      const gate = item?.gate;
       if (!gate || state.receipt?.gateId === gateId || (gate.supportedActions && !gate.supportedActions.includes(decision))) return;
       return write(decision, async () => {
-        const result = await api.resolveGoalGate(goalId, gateId, decision, answers);
+        const result = await api.resolveGoalGate(goalId, gateId, decision, answers, parentThreadId ?? item?.parentThreadId);
         if (!result.ok || result.gateId !== gateId || result.decision !== decision) throw new Error();
         const outcome = result.outcome ?? (!gate.supportedActions &&
           (decision === 'approve' ? 'approved' : decision === 'defer' && gate.kind === 'task' ? 'deferred' : undefined));

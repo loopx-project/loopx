@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,6 +11,7 @@ import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { HttpError } from '../src/errors.js';
 import { GoalSurfaceGenerator } from '../src/goal-surface-generator.js';
+import { readReactiveGovernance, REACTIVE_HOURLY_LIMIT, REACTIVE_MIN_INTERVAL_MS } from '../src/goal-surface-store.js';
 import { ProductLoopsService } from '../src/product-loops.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
@@ -50,6 +51,32 @@ function harness(timeoutMs?: number) {
   const off = loops.subscribeSurface(event => events.push(event), generator);
   return { generator, manager, loops, bindings, threads, store: loops.surfaceStore, dataDir, personal, discovery, agents, calls, events, off, env };
 }
+
+test('governance reports the local reactive budget before authorization and after an attempt reservation', async () => {
+  const { generator, loops, dataDir } = harness();
+  const file = join(dataDir, 'goal-surfaces', 'reactive.db');
+  assert.equal(existsSync(file), false);
+  assert.deepEqual(readReactiveGovernance(dataDir, 'g', 0), { hourlyUsed: 0, authorizedPair: null });
+  assert.equal(existsSync(file), false, 'read-only governance does not create reactive.db');
+  const before = generator.statusOf('g', 'explore').governance!;
+  assert.deepEqual(before, { owner: 'workbench_local_budget', hourlyUsed: 0, hourlyLimit: REACTIVE_HOURLY_LIMIT,
+    minIntervalMs: REACTIVE_MIN_INTERVAL_MS, reactiveAuthorized: false, authorizedPair: null });
+
+  const loop = await loops.create({ goalId: 'g', template: 'custom', runInitialProbe: false });
+  await generator.generate('g', { reactive: true });
+  const authorized = generator.statusOf('g', 'explore').governance!;
+  assert.deepEqual(authorized, { ...before, reactiveAuthorized: true, authorizedPair: { agent: 'personal', model: 'personal-model' } });
+  assert.equal(authorized.hourlyUsed, 0, 'manual authorization does not reserve a reactive attempt');
+
+  await loops.ingestSignal(loop.id, { title: 'Synthetic change' });
+  await generator.maybeGenerateReactive('g');
+  const reserved = generator.statusOf('g', 'explore').governance!;
+  assert.equal(reserved.hourlyUsed, 1);
+  assert.equal(reserved.hourlyLimit, 6);
+  assert.equal(reserved.minIntervalMs, 60_000);
+  assert.equal(reserved.reactiveAuthorized, true);
+  assert.deepEqual(reserved.authorizedPair, { agent: 'personal', model: 'personal-model' });
+});
 
 test('raw and fenced replies persist normalized layouts, metadata, and a bounded instruction-isolated prompt', async () => {
   const { generator, loops, store, dataDir, calls, events, env, off } = harness();
@@ -157,7 +184,7 @@ test('resolution preserves agent/model pairs and falls back through visible avai
   ]);
 });
 
-test('the latest bound conversation supplies its instance and model without a loop, subject to visibility', async () => {
+test('a uniquely bound conversation supplies its instance and model without a loop, subject to visibility', async () => {
   const { generator, loops, bindings, threads, agents, calls, personal } = harness();
   assert.equal(loops.latestLoopForGoal('g'), null);
   for (const id of ['old', 'latest']) {
@@ -165,6 +192,10 @@ test('the latest bound conversation supplies its instance and model without a lo
       workspace: '.', permission: 'read_only' });
   }
   agents.push({ id: 'codex-team', available: true });
+  threads.set('latest', { agent: 'codex-team', model: 'thread-model' });
+  await generator.generate('g');
+  assert.equal(calls.shift()![0], 'personal');
+  bindings.delete('old');
   for (const agent of ['codex-team', 'hidden', 'missing', 'unregistered']) {
     threads.set('latest', { agent, model: 'thread-model' });
     await generator.generate('g');
@@ -584,7 +615,7 @@ test('the default layout request exposes live Goal pointers and never renews on 
   assert.equal(calls.length, 1);
 });
 
-test('generation alone sees eight indexed, redacted assistant highlights scoped to the latest binding', async t => {
+test('generation alone sees eight indexed, redacted assistant highlights scoped to a unique binding', async t => {
   const { dataDir, manager, bindings } = harness();
   const store = new Store(dataDir);
   t.after(() => store.close());
@@ -605,6 +636,11 @@ test('generation alone sees eight indexed, redacted assistant highlights scoped 
       agentTodos: { items: [{ id: 't', text: 'Review release', status: 'open' }] } }));
     return JSON.parse(prompt.split('\nData: ')[1]);
   };
+  const ambiguous = await read();
+  assert.equal(ambiguous.recentTurns, undefined);
+  assert.equal(ambiguous.latestProgress, undefined);
+  assert.doesNotMatch(prompt, /foreign|user-only|CPU 36%/);
+  bindings.delete('old');
   const data = await read();
   assert.equal(data.recentTurns.length, 8);
   assert.ok(Buffer.byteLength(JSON.stringify({ recentTurns: data.recentTurns })) <= 4096);

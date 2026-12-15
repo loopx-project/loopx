@@ -203,6 +203,15 @@ export interface GoalLoopRef {
   cycleStage: string | null;
 }
 
+export interface GoalSurfaceGovernance {
+  owner: 'workbench_local_budget';
+  hourlyUsed: number;
+  hourlyLimit: number;
+  minIntervalMs: number;
+  reactiveAuthorized: boolean;
+  authorizedPair: { agent: string; model: string } | null;
+}
+
 /** The authoritative, backend-owned model every `$bind` pointer addresses. */
 export interface GoalSurfaceDataModel extends GoalSurfaceProgress {
   goal: {

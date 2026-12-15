@@ -566,7 +566,8 @@ def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_data
             offline.rename(database)
 
 
-def test_goal_conversation_keeps_partial_reply_open_until_final_delivery(flow):
+def test_goal_conversation_keeps_partial_reply_open_until_final_delivery(flow, monkeypatch):
+    from loopx.control_plane.collaboration import inbox
     from loopx.capabilities.manager_context.presentation import project_collaboration
 
     root, registry, store, create = flow
@@ -593,8 +594,21 @@ def test_goal_conversation_keeps_partial_reply_open_until_final_delivery(flow):
            remaining_work={"summary": "Private verification", "resume_when": "Build available"})
     assert drain(root, registry, store, local_only) == 1
     assert replies() == [("delivered", True)]
-    report(root, "research", "worker", rid, "conclusion", "Verified.", update_id="final")
-    assert replies() == [("delivered", None), ("queued", None)]
+    # A final result may arrive as the card requests its receipt snapshot.
+    read = inbox.read_inbox_transaction
+    published = False
+
+    def publish_before_snapshot(runtime_root, request, **kwargs):
+        nonlocal published
+        if request["operation"] == "receipt_states" and not published:
+            published = True
+            report(root, "research", "worker", rid, "conclusion", "Verified.", update_id="final")
+        return read(runtime_root, request, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inbox, "read_inbox_transaction", publish_before_snapshot)
+        assert replies() == [("delivered", None), ("queued", None)]
+    assert published
     assert drain(root, registry, store, local_only) == 1
     assert replies() == [("delivered", None), ("delivered", None)]
 

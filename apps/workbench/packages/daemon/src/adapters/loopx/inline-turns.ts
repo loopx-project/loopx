@@ -27,6 +27,15 @@ export function approvalReason(kind: unknown, fallback: GoalGateReasonCode = 'to
 }
 
 export type GateDecision = 'approve' | 'defer' | 'reject' | 'answer' | 'cancel';
+export interface GoalInlineTurnsCoverage {
+  scope: 'goal' | 'conversation';
+  bounded: boolean;
+  sessionsInspected: number;
+  sessionsTotal: number;
+  turnsReturned: number;
+  truncated: boolean;
+}
+
 export interface GoalInlineTurnGate {
   gateId: string;
   prompt: string;
@@ -43,7 +52,7 @@ export interface GoalInlineTurnItem {
   turnNumber: number;
   source: 'co_create' | 'auto_turn';
   title: string;
-  status: 'running' | 'queued' | 'verified' | 'needs_user' | 'paused' | 'idle' | 'user_intervened' | 'cancelled' | 'failed';
+  status: 'running' | 'queued' | 'completed' | 'verified' | 'needs_user' | 'paused' | 'idle' | 'user_intervened' | 'cancelled' | 'failed';
   startedAt: string;
   updatedAt: string;
   elapsedMs: number | null;
@@ -57,6 +66,7 @@ export interface GoalInlineTurnItem {
   verifyNodeLabel?: string | null;
   gate?: GoalInlineTurnGate | null;
   threadId?: string | null;
+  parentThreadId?: string | null;
   runId?: string | null;
 }
 
@@ -115,11 +125,14 @@ export function workbenchTurn(task: StewardTaskRecord, manager: ThreadManager, t
   return {
     id: 'co_create:' + task.id, turnNumber: 0, source: 'co_create', title: task.title,
     status: gate || status === 'awaiting_approval' ? 'needs_user' : status === 'queued_workspace' ? 'queued'
-      : status === 'completed' ? 'verified' : status,
+      : status,
     phase: status, startedAt, updatedAt: task.updatedAt,
     elapsedMs: task.startedAt ? elapsed(startedAt, task.settledAt ?? new Date().toISOString()) : null,
     executorLabel: task.agent, objective: task.objective, evidenceSummary: task.resultSummary ?? task.errorMessage,
-    tokensUsed, threadId: task.threadId, runId: task.lastTurnId, gate,
+    tokensUsed, threadId: task.threadId,
+    parentThreadId: task.returnRoute?.parentThreadId
+      ?? (task.returnRoute?.channel === 'main_conversation' ? task.returnRoute.originId ?? null : null),
+    runId: task.lastTurnId, gate,
   };
 }
 

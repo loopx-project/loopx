@@ -74,7 +74,7 @@ def read_inbox_transaction(root: Path, request: dict, *, scope=None, protect_rec
     # Full source pages may exceed the ordinary wire even when every record is legal.
     snapshot = request["operation"] in {"pending", "turn_start", "receiver_read", "returns"}
     snapshot = snapshot or len(request.get("rows", [])) > 1 or any(
-        request.get(option) is True for option in ("include_agenda", "return_statuses_only")
+        request.get(option) is True for option in ("include_agenda", "include_return_statuses", "return_statuses_only")
     )
     try:
         result = effect_runtime_result("collaboration.inbox.read", facts, large_local_snapshot=snapshot)
@@ -378,9 +378,12 @@ def _pending_result(root, snapshot, scope, operation_cursor):
 
 
 
-def request_receipt_state(root: Path, row: dict[str, Any]) -> dict[str, Any]:
-    """Use the Inbox's validated result chain for both original and revised requests."""
-    return read_inbox_transaction(root, {"operation": "receipt_states", "rows": [row]})["items"][0]
+def request_receipt_snapshot(root: Path, row: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Read the validated result chain and delivery statuses for the same result keys."""
+    snapshot = read_inbox_transaction(root, {
+        "operation": "receipt_states", "rows": [row], "include_return_statuses": True,
+    })
+    return snapshot["items"][0], snapshot["return_items"][0]
 
 
 @effect_runtime_request_scope()

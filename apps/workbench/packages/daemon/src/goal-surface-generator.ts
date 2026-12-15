@@ -4,11 +4,11 @@ import {
   A2UI_CATALOG_ID, A2UI_COMPONENT_TYPES, A2UI_VERSION, ALLOWED_SURFACE_ACTION_IDS,
   computeSurfaceStateHash, GoalSurfaceValidationError, MAX_SURFACE_JSON_BYTES,
   includeBriefingChecks, validateA2UISurface,
-  type A2UISurfaceSpec, type GoalSurfaceDataModel, type GoalSurfaceStage, type SurfaceListener,
+  type A2UISurfaceSpec, type GoalSurfaceDataModel, type GoalSurfaceGovernance, type GoalSurfaceStage, type SurfaceListener,
 } from './a2ui-goal-surface.js';
 import type { LoopxBindings } from './adapters/loopx/binding.js';
 import { HttpError } from './errors.js';
-import { authorizeReactivePair, reserveReactiveAttempt } from './goal-surface-store.js';
+import { authorizeReactivePair, readReactiveGovernance, REACTIVE_HOURLY_LIMIT, REACTIVE_MIN_INTERVAL_MS, reserveReactiveAttempt } from './goal-surface-store.js';
 import { maskSecrets } from './mask-secrets.js';
 import type { ProductLoopsService } from './product-loops.js';
 import type { GoalDetailLoader } from './stitch-loop-routes.js';
@@ -49,13 +49,14 @@ export interface GenerationStatus {
   error?: string;
   code?: string;
   detail?: string;
+  governance?: GoalSurfaceGovernance;
 }
 
 interface GeneratorOptions {
   loops: ProductLoopsService;
   manager: Pick<ThreadManager, 'askOnce' | 'listAgents' | 'listModels' | 'personal'>;
   store?: Pick<Store, 'hubSetting'> & { getThread(id: string): Candidate | null };
-  bindings?: Pick<LoopxBindings, 'latest'>;
+  bindings?: Pick<LoopxBindings, 'only'>;
   ask?: ThreadManager['askOnce'];
   timeoutMs?: number;
   activeStreamClients?: (goalId: string) => number;
@@ -215,9 +216,16 @@ export class GoalSurfaceGenerator {
 
   statusOf(goalId: string, stage: GoalSurfaceStage, revision?: number): GenerationStatus {
     const entry = this.statuses.get(keyOf(goalId, stage));
-    if (!entry) return { status: 'idle' };
+    if (!entry) return { status: 'idle', governance: this.governanceOf(goalId) };
     const current = revision ?? this.options.loops.surfaceStore.readOverride(goalId, stage).revision ?? 0;
-    return entry.revision === current ? entry.value : { status: 'idle' };
+    return { ...(entry.revision === current ? entry.value : { status: 'idle' as const }), governance: this.governanceOf(goalId) };
+  }
+
+  governanceOf(goalId: string): GoalSurfaceGovernance {
+    const { hourlyUsed, authorizedPair } = readReactiveGovernance(this.options.loops.dataDir, goalId, this.now());
+    const reactiveEnabled = this.options.loops.surfaceStore.getReactiveEnabled(goalId);
+    return { owner: 'workbench_local_budget', hourlyUsed, hourlyLimit: REACTIVE_HOURLY_LIMIT,
+      minIntervalMs: REACTIVE_MIN_INTERVAL_MS, reactiveAuthorized: Boolean(reactiveEnabled && authorizedPair), authorizedPair };
   }
 
   private async effectiveModel(candidate: Candidate, reactive: boolean): Promise<string | null> {
@@ -245,7 +253,7 @@ export class GoalSurfaceGenerator {
       if (agent && candidates.length < limit && available.delete(agent)) candidates.push({ agent, model: model ?? null });
     };
     const loop = loops.latestLoopForGoal(goalId);
-    const binding = bindings?.latest(goalId);
+    const binding = bindings?.only(goalId);
     const thread = binding && !binding.binding.goalMissing ? store?.getThread(binding.threadId) : null;
     if (explicit) {
       add(explicit, [loop, thread].find(item => item?.agent === explicit)?.model);

@@ -7,7 +7,6 @@ from threading import Lock
 
 from . import _read, _root, _hash
 from .tracking import _entry, _receipt
-from .roundtrip import reply_status
 from ...control_plane.collaboration.source_chat_observation import (
     original_delivery_facts,
     is_source_chat_host,
@@ -18,7 +17,7 @@ from ...control_plane.collaboration.goal_instance_scope import (
     collaboration_goal_scope,
     decide_collaboration_lifecycle,
 )
-from ...control_plane.collaboration.inbox import request_receipt_state
+from ...control_plane.collaboration.inbox import request_receipt_snapshot
 
 _TERMINAL_STATUSES = frozenset({"completed", "interrupted", "timed_out", "failed"})
 _PLAIN_TURN_CACHE_MAX = 16384
@@ -258,6 +257,7 @@ def _project_receipt(
             return {key: safe(item) for key, item in value.items()}
         return value
 
+    controlled, returns = request_receipt_snapshot(root, row)
     collaboration = {
         "schema_version": "collaboration_request_readback_v0",
         "request_id": row["request_id"],
@@ -271,7 +271,7 @@ def _project_receipt(
         else "pending",
         "decision": "unavailable" if error else decision.get("decision", "pending"),
         "decision_reason": safe(decision.get("reason", "")) if not error else "",
-        "returns": reply_status(root, row),
+        "returns": returns,
     }
     if scope.exact:
         collaboration["control_route"] = {
@@ -283,11 +283,6 @@ def _project_receipt(
             "session_id": session_id,
             "turn_id": tid,
         }
-    if "request_control" not in row and not any(
-        reply["phase"] == "conclusion" for reply in collaboration["returns"]
-    ):
-        return collaboration
-    controlled = request_receipt_state(root, row)
     # Delivery closes one message, not necessarily the request. Expose only
     # the validated latest result's marker, never its private work details.
     if controlled["kind"] == "awaiting_conclusion" and controlled.get("remaining_work"):

@@ -1122,24 +1122,37 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
     if (params.return_statuses_only === true) {
       return {return_items: rows.map(row => replyStatuses(root, row))};
     }
-    const items = rows.map(row => receiptState(root, row));
-    if (params.include_agenda !== true) return {items};
+    if (params.include_agenda !== true && params.include_return_statuses !== true) {
+      return {items: rows.map(row => receiptState(root, row))};
+    }
+    // A result published after enumeration belongs to the next observation.
+    // Keep only one request's immutable results in memory while joining delivery.
+    const items: JsonObject[] = [];
     const returnItems: JsonObject[][] = [];
-    const agendaItems = rows.map((request, index) => {
+    const agendaItems: (JsonObject | null)[] = [];
+    for (const request of rows) {
+      const reads: ResultReads = {replies: new Map()};
+      const receipt = receiptState(root, request, reads);
+      items.push(receipt);
+      if (params.include_agenda !== true) {
+        returnItems.push(replyStatuses(root, request, false, reads));
+        continue;
+      }
       const links = linksReceipt(root, request);
       let returns: JsonObject[] = [], results: JsonObject[] = [], unavailable = links.unavailable;
       try {
-        returns = replyStatuses(root, request);
-        results = agendaResults(root, request, returns);
+        returns = replyStatuses(root, request, false, reads);
+        results = agendaResults(root, request, returns, reads);
       } catch (error) {
         if (!recordFailure(error)) throw error;
         unavailable = true;
       }
       returnItems.push(returns);
-      return projectDelegationTurnItem({direction: "outgoing", request: {...request,
-        purpose: jsonObject(request.brief)?.purpose ?? ""}, receipt: items[index],
-      todo_ids: links.value.todo_ids ?? [], evidence_unavailable: unavailable, results});
-    });
+      agendaItems.push(projectDelegationTurnItem({direction: "outgoing", request: {...request,
+        purpose: jsonObject(request.brief)?.purpose ?? ""}, receipt,
+      todo_ids: links.value.todo_ids ?? [], evidence_unavailable: unavailable, results}));
+    }
+    if (params.include_agenda !== true) return {items, return_items: returnItems};
     return {items, agenda_items: agendaItems, return_items: returnItems};
   }
   let source = fileSource ?? inboxSource(root, params);

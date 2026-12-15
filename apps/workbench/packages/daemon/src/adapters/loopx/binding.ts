@@ -87,9 +87,24 @@ export class LoopxBindings {
     return [...this.map].filter(([, b]) => b.goalId === goalId).map(([id]) => id);
   }
 
-  latest(goalId: string) {
-    const threadId = this.threadsOf(goalId).at(-1);
-    return threadId ? { threadId, binding: this.map.get(threadId)! } : undefined;
+  /** An unscoped reader must not borrow a sibling's transcript or model. */
+  only(goalId: string) {
+    const ids = this.threadsOf(goalId);
+    return ids.length === 1 ? { threadId: ids[0], binding: this.map.get(ids[0])! } : undefined;
+  }
+
+  /** Never let insertion order pick a new conversation's authority or receiver. */
+  joinDefaults(goalId: string) {
+    const matches = [...this.map.values()].filter(b => b.goalId === goalId && !b.goalMissing);
+    const first = matches[0];
+    if (!first || matches.some(b => b.goalInstanceId !== first.goalInstanceId || b.workspace !== first.workspace)) {
+      return undefined;
+    }
+    const permission = matches.reduce((level, b) =>
+      exceedsGoalPermission(level, b.permission) ? b.permission : level, first.permission);
+    const sameAgent = matches.every(b => b.goalAgentId === first.goalAgentId && b.managedAgentId === first.managedAgentId);
+    return { goalInstanceId: first.goalInstanceId, permission, goalAgentId: first.goalAgentId,
+      managedAgentId: sameAgent ? first.managedAgentId : null };
   }
 
   byProposal(proposalId: string): string | null {
