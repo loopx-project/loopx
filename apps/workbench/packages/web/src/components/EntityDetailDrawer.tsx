@@ -18,6 +18,7 @@ import {
   cleanReviewingSummary,
   formatScopeFolderTail,
   isTaskSupervisable,
+  matchesReviewTurn,
   redactRawPathsInText,
 } from '../loopx/supervision';
 import { formatSupervisionActionsLocalized } from '../loopx/steward-board';
@@ -42,7 +43,6 @@ export interface EntityDetailDrawerProps {
   tasks: readonly StewardTaskRecord[];
   goals: readonly LoopxGoal[];
   attention: readonly LoopxAttention[];
-  reviewingTaskIds?: ReadonlySet<string>;
   /** Optional StewardSurfaceItem fallback when opened from StewardBoard. */
   surfaceItem?: StewardSurfaceItem | null;
   /** Whether global steward supervision is currently enabled (for status hint). */
@@ -91,7 +91,6 @@ export function EntityDetailDrawer({
   tasks,
   goals,
   attention,
-  reviewingTaskIds,
   surfaceItem = null,
   supervisionEnabled,
   backLabel,
@@ -272,14 +271,15 @@ export function EntityDetailDrawer({
   }, [token, target.kind, target.id, reloadNonce]);
 
   const task = target.kind === 'task' ? (localTask ?? fetchedTask) : null;
-  const matchedSurfaceItem =
+  const surfaceRow =
     target.kind === 'task' && surfaceItem && (surfaceItem.taskId === target.id || surfaceItem.id === target.id)
       ? surfaceItem
       : null;
+  const matchedSurfaceItem = task && surfaceRow?.status === 'steward_reviewing' &&
+    !matchesReviewTurn(surfaceRow, task) ? null : surfaceRow;
   const isTaskReviewing = Boolean(
-    target.kind === 'task' &&
-      reviewingTaskIds?.has(target.id) &&
-      (task ? task.status === 'idle' : Boolean(matchedSurfaceItem)),
+    matchedSurfaceItem?.status === 'steward_reviewing' && matchedSurfaceItem.taskId === target.id &&
+      matchedSurfaceItem.threadId && matchedSurfaceItem.turnId && (!task || task.status === 'idle'),
   );
   const expectedLastTurnId = task ? task.lastTurnId : matchedSurfaceItem?.turnId;
   const reviewRecord = loadedReview?.taskId === target.id &&

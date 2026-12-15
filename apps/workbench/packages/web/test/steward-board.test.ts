@@ -795,7 +795,7 @@ test('EntityDetailDrawer renders structured verification evidence, supports acce
           tasks: [sampleTask],
           goals: [],
           attention: [],
-          reviewingTaskIds: new Set(['task_verify_1']),
+          surfaceItem: makeSurfaceItem({ id: 'task_verify_1', turnId: 'turn_w1', threadId: 'th_worker_1' }),
           supervisionEnabled: true,
           backLabel: '返回事项看板',
           fullScreenOnMobile: true,
@@ -850,6 +850,20 @@ test('EntityDetailDrawer renders structured verification evidence, supports acce
     });
     assert.ok(!textOf(renderer!.root).includes('npm test 962/962 passed'));
     assert.ok(!textOf(renderer!.root).includes('mobile.overflow'));
+
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'entity-drawer-review-actions' }).length, 0,
+      'a stale review row must not authorize actions on a later task Turn');
+
+    await act(async () => {
+      const props = renderer!.root.findByType(EntityDetailDrawer).props as Parameters<typeof EntityDetailDrawer>[0];
+      renderer!.update(createElement(EntityDetailDrawer, {
+        ...props,
+        surfaceItem: makeSurfaceItem({ id: 'task_verify_1', turnId: 'turn_w2', threadId: 'th_worker_1' }),
+      }));
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'entity-drawer-review-actions' }).length, 1);
+    assert.ok(!textOf(renderer!.root).includes('npm test 962/962 passed'));
 
     // Back to StewardBoard button returns cleanly.
     await act(async () => {
