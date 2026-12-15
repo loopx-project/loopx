@@ -42,6 +42,27 @@ export function preparedSpend(observation: JsonObject): boolean {
     && object(observation.recorded_effects).quota_spent === null;
 }
 
+/** Only the read-only scheduler projection may remain after the original debit. */
+export function awaitingScheduler(observation: JsonObject): boolean {
+  const decision = object(observation.recovery_decision);
+  const recorded = object(observation.recorded_effects);
+  return observation.journal_status === "in_progress" && observation.journal_consistent === true
+    && decision.action === "continue" && decision.can_continue === true && decision.reinvoke_host === false
+    && decision.resume_from === "scheduler_apply" && decision.reason === "resume_in_progress"
+    && isDeepStrictEqual(observation.completed_phases, [
+      "host_execute", "typed_result", "validation", "durable_writeback", "quota_spend",
+    ])
+    && recorded.host_invoked === true && recorded.state_written === true
+    && recorded.quota_spent === true && recorded.scheduler_acknowledged === null;
+}
+
+export function interruptedSchedulerRead(failure: JsonObject): boolean {
+  const observed = object(failure.journal_observation);
+  return failure.error_code === "quota_canonical_source_changed"
+    && failure.status === undefined && failure.result_kind === undefined
+    && observed.scope === "original_turn" && observed.status === "observed" && awaitingScheduler(observed);
+}
+
 export function recordedTurnEffects(
   journal: JsonObject,
   completedPhases: readonly string[],

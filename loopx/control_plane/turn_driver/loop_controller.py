@@ -237,7 +237,7 @@ def _interrupted_facts(failure: Mapping[str, Any] | None) -> dict[str, Any]:
         return {}
     facts = _execution_facts(failure)
     facts.update((key, failure[key]) for key in (
-        "resume_turn_key", "mode", "effects_scope", "journal_observation",
+        "resume_turn_key", "mode", "effects_scope", "journal_observation", "error_code",
     ) if key in failure)
     return {"interrupted": facts}
 

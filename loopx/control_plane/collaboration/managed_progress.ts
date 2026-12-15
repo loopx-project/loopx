@@ -6,7 +6,9 @@ import {settlementIdentity, settlementIdentityFromPlan} from "../effect_program.
 import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
-import {preparedSpend, preparedWriteback, reachedSpend} from "../turn_driver/turn_journal_effect_readback.ts";
+import {
+  awaitingScheduler, interruptedSchedulerRead, preparedSpend, preparedWriteback, reachedSpend,
+} from "../turn_driver/turn_journal_effect_readback.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 
 function observedTime(value: unknown): Date | null {
@@ -106,9 +108,10 @@ export function recoverableProgress(
   const observed = original?.scope === "original_turn" && original.status === "observed";
   const contended = failure.error_code === "lock_acquire_timeout" && failure.status === undefined
     && failure.result_kind === undefined && observed && preparedWriteback(original);
+  const schedulerRead = interruptedSchedulerRead(failure);
   // A definitive rejection is never authority to retry a debit here. An
   // explicit repair can leave a committed journal behind the original reply.
-  if (!leaseFailure && !contended && !(observed
+  if (!leaseFailure && !contended && !schedulerRead && !(observed
       && (preparedSpend(original) || (journal.status === "committed" && rejectedSpend(failure, original))))) return null;
 
   const displaced = facts.later !== undefined;
@@ -118,6 +121,15 @@ export function recoverableProgress(
   if (journal.status === "committed") {
     return recovery.action === "return_existing" && inspection.replay_legal === true
       && recorded.state_written === true && recorded.quota_spent === true ? {} : null;
+  }
+  if (schedulerRead || awaitingScheduler(inspection)) {
+    // A fresh scheduler read may never move the journal backwards to a debit.
+    const bound = settlementIdentityFromPlan({settlement_plan: {identity}}).value;
+    const run = jsonObject(facts.spend_run);
+    return schedulerRead && awaitingScheduler(inspection) && facts.settled === true && bound?.binding_kind === "todo"
+      && journal.scheduler === undefined && journal.effect_attempts === undefined
+      && run?.classification === "quota_slot_spent" && run.effect_ref === bound.effect_id + "#quota_spend"
+      && run.goal_id === actor.goal_id && run.agent_id === actor.agent_id ? {} : null;
   }
   if (preparedSpend(inspection)) {
     // A lost reply can also interrupt the spend after lease recovery.

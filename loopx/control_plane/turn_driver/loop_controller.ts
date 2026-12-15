@@ -12,7 +12,7 @@ import { stripPythonWhitespace } from "../coordination/todo_agents.ts";
 import { pythonFieldText } from "../todos/read_codec.ts";
 import { reviewedPathTodos } from "../work_items/replan_context.ts";
 import { interpretTurnJournal } from "./turn_journal.ts";
-import { preparedSpend, preparedWriteback } from "./turn_journal_effect_readback.ts";
+import { interruptedSchedulerRead, preparedSpend, preparedWriteback } from "./turn_journal_effect_readback.ts";
 import { normalizeHostFailure } from "./host_failure.ts";
 import { taskValidationFailure } from "./task_validation_failure.ts";
 import { TURN_CONTROLLER_CONTRACT, TURN_RESULT_KINDS,
@@ -474,7 +474,7 @@ function repairedInvocation(run: JsonObject, original: JsonObject, actor: JsonOb
     && (effects.state_written === null || (selected && effects.state_written === true))
     && effects.quota_spent === null && effects.scheduler_acknowledged === null
     && observed.scope === "original_turn" && observed.status === "observed"
-    && (preparedSpend(observed) || preparedWriteback(observed));
+    && (preparedSpend(observed) || preparedWriteback(observed) || interruptedSchedulerRead(original));
 }
 
 function reviewedWork(params: JsonObject): JsonObject {

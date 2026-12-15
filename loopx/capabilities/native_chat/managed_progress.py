@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from ...control_plane.effect_program import ReceiptBoundReplayPhase, SettlementIdentity
+from ...control_plane.quota.settlement import QuotaSettlementReadback
+from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, exclusive_file_lock
@@ -34,7 +36,16 @@ def _failure(turn: Mapping[str, Any], *, read_committed: bool = False) -> dict[s
         read_committed or result.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
     ):
         return result
+    if recovery.get("resume_from") == "scheduler_apply" and result.get("error_code") == StaleCanonicalQuotaSourceError.code:
+        return result
     return result if recovery.get("resume_from") == "quota_spend" else None
+
+
+def _settled(evidence: QuotaSettlementReadback, identity: SettlementIdentity) -> bool:
+    return (evidence.replay_phase == ReceiptBoundReplayPhase.SETTLED and evidence.identity.value == identity
+            and evidence.delivery.failure is None and evidence.spend.failure is None and evidence.writeback.failure is None
+            and all(isinstance(row, Mapping) and row.get("settlement_identity") == identity.as_dict()
+                    for row in (evidence.writeback_run, evidence.spend_run)))
 
 
 def _committed_progress(controller: Any, turn: Mapping[str, Any], failure: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -87,10 +98,7 @@ def _committed_progress(controller: Any, turn: Mapping[str, Any], failure: Mappi
     evidence = read_original_settlement(
         runtime_root=root, registry_path=registry, goal_ref=goal_ref, settlement_identity=identity,
     )
-    if (evidence.replay_phase == ReceiptBoundReplayPhase.SETTLED and evidence.delivery.failure is None
-            and evidence.spend.failure is None and evidence.writeback.failure is None
-            and all(isinstance(row, Mapping) and row.get("settlement_identity") == identity.as_dict()
-                    for row in (evidence.writeback_run, evidence.spend_run))):
+    if _settled(evidence, identity):
         return result
     return None
 
@@ -187,19 +195,25 @@ def _settlement_facts(
         return basis
     decision = inspection.get("recovery_decision")
     spend = isinstance(decision, Mapping) and decision.get("resume_from") == "quota_spend"
-    if spend or later is not None or failure.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE:
+    scheduler = isinstance(decision, Mapping) and decision.get("resume_from") == "scheduler_apply"
+    if spend or scheduler or later is not None or failure.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE:
         # Observe only the original bound Quota execution. The Turn rechecks
         # its effects under the journal lock before any provider can run.
         from ...cli_commands.turn_settlement_probes import read_original_settlement
         registry, _ = native_goal_source(service.controller, goal)
+        bound = SettlementIdentity(goal, agent, tid, request["turn_instance_id"])
         readback = read_original_settlement(
             runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"),
-            settlement_identity=SettlementIdentity(goal, agent, tid, request["turn_instance_id"]),
+            settlement_identity=bound,
         )
         attempts = journal.get("effect_attempts") or {}
-        if spend:
-            basis["attempt"] = attempts.get("quota_spend")
-            basis["writeback_confirmed"] = readback.delivery.failure is None
+        if spend or scheduler:
+            if scheduler:
+                basis["journal"].update(_fields(journal, "scheduler", "effect_attempts"))
+                basis["settled"] = _settled(readback, bound)
+            else:
+                basis["attempt"] = attempts.get("quota_spend")
+                basis["writeback_confirmed"] = readback.delivery.failure is None
             basis["spend_run"] = _fields(readback.spend_run or {}, "goal_id", "agent_id", "classification", "effect_ref")
             return basis
         basis["writeback_attempt"] = attempts.get("durable_writeback")
@@ -377,8 +391,8 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
         saved = load_turn_journal(turn_journal_path(root, goal_id=actor["goal_id"], turn_key=key))
         if not saved or saved.get("status") != "committed":
             raise ValueError("the original progress journal is not committed")
-        if "attempt" in facts:
-            # This invocation only resolved a debit. Publish the complete
+        if "spend_run" in facts:
+            # This invocation only confirmed a debit or schedule. Publish the complete
             # committed journal so consumers see the complete receipt chain.
             from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
             from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
