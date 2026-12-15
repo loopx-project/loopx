@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import http.client
 import json
 import os
@@ -28,6 +29,7 @@ DEFAULT_ARK_MA_DEFAULT_API_KEY_ENV = "ARK_API_KEY"
 DEFAULT_ARK_MA_BETA_HEADER = "agentic-2026-06-01"
 DEFAULT_ARK_MA_MODEL_AUTH_HEADER = "X-User-Model-Header-Authorization"
 _SAFE_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
+_SUBSECOND_TRUNCATE_RE = re.compile(r"(\.\d{6})\d+")
 _TERMINAL_TURN_EVENT_TYPES = frozenset({
     "session.status_idle",
     "session.thread_status_idle",
@@ -200,11 +202,40 @@ def _next_events_page_cursor(
     return "page", None
 
 
+def _parse_event_created_at_utc(raw_value: Any) -> datetime | None:
+    if not isinstance(raw_value, str):
+        return None
+    text = raw_value.strip()
+    if not text:
+        return None
+    normalized = _SUBSECOND_TRUNCATE_RE.sub(r"\1", text)
+    if normalized.endswith(("Z", "z")):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _timestamp_order_is_descending(events: Sequence[Mapping[str, Any]]) -> bool | None:
+    if len(events) < 2:
+        return None
+    first_instant = _parse_event_created_at_utc(events[0].get("created_at"))
+    last_instant = _parse_event_created_at_utc(events[-1].get("created_at"))
+    if first_instant is None or last_instant is None:
+        return None
+    if first_instant == last_instant:
+        return None
+    return first_instant > last_instant
+
+
 def _is_descending_by_timestamp(events: Sequence[Mapping[str, Any]], *, default: bool) -> bool:
-    first_ts = str(events[0].get("created_at") or "")
-    last_ts = str(events[-1].get("created_at") or "")
-    if first_ts and last_ts and first_ts != last_ts:
-        return first_ts > last_ts
+    ts_desc = _timestamp_order_is_descending(events)
+    if ts_desc is not None:
+        return ts_desc
     return default
 
 
@@ -233,10 +264,9 @@ def _anchor_page_is_descending(
 ) -> bool:
     if idx_s is not None:
         return idx_a < idx_s
-    first_ts = str(events[0].get("created_at") or "")
-    last_ts = str(events[-1].get("created_at") or "")
-    if first_ts and last_ts and first_ts != last_ts:
-        return first_ts > last_ts
+    ts_desc = _timestamp_order_is_descending(events)
+    if ts_desc is not None:
+        return ts_desc
     before = events[:idx_a]
     after = events[idx_a + 1 :]
     after_has_user = any(str(item.get("type") or "") == "user.message" for item in after)
@@ -615,9 +645,12 @@ class ArkMaHttpClient:
     def _latest_event_needs_pre_interrupt(events: Sequence[Mapping[str, Any]]) -> bool:
         if not events:
             return False
-        first_ts = str(events[0].get("created_at") or "")
-        last_ts = str(events[-1].get("created_at") or "")
-        latest = events[-1] if (len(events) >= 2 and first_ts and last_ts and first_ts <= last_ts) else events[0]
+        ts_desc = _timestamp_order_is_descending(events)
+        if ts_desc is None and len(events) >= 2:
+            first_instant = _parse_event_created_at_utc(events[0].get("created_at"))
+            last_instant = _parse_event_created_at_utc(events[-1].get("created_at"))
+            ts_desc = False if (first_instant is not None and last_instant is not None and _segment_order_hint(events) is not True) else True
+        latest = events[-1] if (len(events) >= 2 and ts_desc is False) else events[0]
         ev_type = str(latest.get("type") or "").strip()
         if ev_type in {
             "session.status_running",
@@ -702,11 +735,14 @@ class ArkMaHttpClient:
         }
         latest_prior_id: str | None = None
         if prior_events:
-            first_ts = str(prior_events[0].get("created_at") or "")
-            last_ts = str(prior_events[-1].get("created_at") or "")
+            ts_desc = _timestamp_order_is_descending(prior_events)
+            if ts_desc is None and len(prior_events) >= 2:
+                first_instant = _parse_event_created_at_utc(prior_events[0].get("created_at"))
+                last_instant = _parse_event_created_at_utc(prior_events[-1].get("created_at"))
+                ts_desc = False if (first_instant is not None and last_instant is not None and _segment_order_hint(prior_events) is not True) else True
             raw_latest = (
                 prior_events[-1].get("id")
-                if len(prior_events) >= 2 and first_ts and last_ts and first_ts <= last_ts
+                if len(prior_events) >= 2 and ts_desc is False
                 else prior_events[0].get("id")
             )
             if isinstance(raw_latest, str) and raw_latest.strip():

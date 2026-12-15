@@ -1565,8 +1565,46 @@ def test_ark_ma_reattach_uses_registered_independent_worktree_for_self_hosted_to
         server.server_close()
 
 
+@pytest.mark.parametrize(
+    "timestamps",
+    [
+        None,
+        {
+            "evt-u-1": "2026-12-15T10:30:01.000Z",
+            "evt-msg-1": "2026-12-15T10:30:01.100Z",
+            "evt-idle-1": "2026-12-15T10:30:01.200Z",
+            "evt-u-2": "2026-12-15T10:30:01.300Z",
+            "evt-msg-2": "2026-12-15T10:30:01.400Z",
+            "evt-idle-2": "2026-12-15T10:30:01.500Z",
+        },
+        {
+            "evt-u-1": "2026-12-15T10:30:01Z",
+            "evt-msg-1": "2026-12-15T10:30:01.100Z",
+            "evt-idle-1": "2026-12-15T10:30:01.200Z",
+            "evt-u-2": "2026-12-15T10:30:01.300Z",
+            "evt-msg-2": "2026-12-15T10:30:01.400Z",
+            "evt-idle-2": "2026-12-15T10:30:01.500Z",
+        },
+        {
+            "evt-u-1": "2026-12-15T10:30:01Z",
+            "evt-msg-1": "2026-12-15T10:30:01.000Z",
+            "evt-idle-1": "2026-12-15T10:30:01+00:00",
+            "evt-u-2": "2026-12-15T10:30:01.000000Z",
+            "evt-msg-2": "2026-12-15T10:30:01.000Z",
+            "evt-idle-2": "2026-12-15T10:30:01Z",
+        },
+    ],
+    ids=[
+        "no-timestamps",
+        "uniform-millis",
+        "mixed-whole-second-and-millis",
+        "same-instant-different-representations",
+    ],
+)
 def test_ark_ma_reattach_descending_page_anchor_at_index_zero_waits_for_new_answer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timestamps: dict[str, str] | None,
 ) -> None:
     """Regression: descending /events page with anchor at index 0 must never complete with prior turn answer."""
     from loopx.capabilities.native_chat.steward_managed_mode import (
@@ -1630,17 +1668,24 @@ def test_ark_ma_reattach_descending_page_anchor_at_index_zero_waits_for_new_answ
             path = self.path.split("?", 1)[0]
             if path.endswith("/events"):
                 poll_state["event_polls"] += 1
+
+                def _with_ts(item: dict[str, Any]) -> dict[str, Any]:
+                    if not timestamps:
+                        return item
+                    ts_val = timestamps.get(str(item["id"]))
+                    return {**item, "created_at": ts_val} if ts_val else item
+
                 # Descending order (newest first): anchor is at index 0 on polls 1-2!
                 prior_desc = [
-                    {"id": "evt-u-2", "type": "user.message", "content": [{"type": "text", "text": "question two"}]},
-                    {"id": "evt-idle-1", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
-                    {"id": "evt-msg-1", "type": "agent.message", "content": [{"type": "text", "text": "ANSWER_ONE"}]},
-                    {"id": "evt-u-1", "type": "user.message", "content": [{"type": "text", "text": "question one"}]},
+                    _with_ts({"id": "evt-u-2", "type": "user.message", "content": [{"type": "text", "text": "question two"}]}),
+                    _with_ts({"id": "evt-idle-1", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}}),
+                    _with_ts({"id": "evt-msg-1", "type": "agent.message", "content": [{"type": "text", "text": "ANSWER_ONE"}]}),
+                    _with_ts({"id": "evt-u-1", "type": "user.message", "content": [{"type": "text", "text": "question one"}]}),
                 ]
                 if poll_state["event_polls"] >= 3:
                     data = [
-                        {"id": "evt-idle-2", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
-                        {"id": "evt-msg-2", "type": "agent.message", "content": [{"type": "text", "text": "ANSWER_TWO"}]},
+                        _with_ts({"id": "evt-idle-2", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}}),
+                        _with_ts({"id": "evt-msg-2", "type": "agent.message", "content": [{"type": "text", "text": "ANSWER_TWO"}]}),
                         *prior_desc,
                     ]
                 else:
