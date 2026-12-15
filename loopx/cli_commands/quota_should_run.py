@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..agent_registry import load_goal_from_registry
 from ..capabilities.progress_review.context import external_progress_review_context
-from ..control_plane.effect_runtime import EffectRuntimeRejected
+from ..control_plane.quota.live_decision import read_live_quota_snapshot
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.effect_program import SettlementIdentity
 from ..control_plane.quota.error_codes import HeartbeatReceiptIdentityConflictError
@@ -33,7 +33,6 @@ from ..control_plane.quota.semantic_replan_guard_merge import (
     has_orphaned_identity_upgrade_replan_guard,
     is_malformed_settlement_state_error,
 )
-from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.turn_driver.native_context_profile import context_delivery_for_arguments
 from ..file_lock import LockAcquireTimeoutError
 from ..rollout_event_log import (
@@ -558,32 +557,26 @@ def execute_quota_should_run(
     )
     if fresh_status and accepts_reuse:
         decision_kwargs["reuse_fresh_canonical_snapshot"] = True
-    try:
-        payload = decision_builder(status_payload, **decision_kwargs)
-    except (ValueError, EffectRuntimeRejected) as exc:
-        if not isinstance(exc, StaleCanonicalQuotaSourceError):
-            if not mutable_should_run or not is_malformed_settlement_state_error(exc):
-                raise
-            # Another guard can repair the receipt before this guard takes the lock.
-            repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent(
-                runtime_root,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-                goal_ref=goal_ref,
-            )
-        # A repair changes the canonical source. Check that source once with the same Turn.
-        status_payload = export("collect_status")(
-            registry_path=registry_path,
-            runtime_root_override=runtime_root_arg,
-            limit=context.status_limit,
-            goal_id=context.status_goal_id,
-            available_capabilities=args.available_capabilities,
-            agent_lane_id=args.agent_id,
-            include_presentation_projections=False,
+
+    def repair(exc: Exception) -> bool:
+        if not mutable_should_run or not is_malformed_settlement_state_error(exc):
+            return False
+        # Another guard can repair the receipt before this guard takes the lock.
+        repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent(
+            runtime_root, goal_id=args.goal_id, agent_id=args.agent_id, goal_ref=goal_ref,
         )
-        execution.status_payload = status_payload
-        decision_kwargs.pop("reuse_fresh_canonical_snapshot", None)
-        payload = decision_builder(status_payload, **decision_kwargs)
+        return True
+
+    def decide(status: dict[str, object]) -> dict[str, object]:
+        execution.status_payload = status
+        try:
+            return decision_builder(status, **decision_kwargs)
+        finally:
+            decision_kwargs.pop("reuse_fresh_canonical_snapshot", None)
+
+    status_payload, payload = read_live_quota_snapshot(
+        status_payload, decide, context.reload_status, repair=repair,
+    )
     execution.payload = payload
     action_selection_preflight = export("reconcile_requested_quota_action_selection")(
         payload,

@@ -701,7 +701,10 @@ def test_vt_turn_driver_01_full_lifecycle_admission_writeback_settlement_and_rep
     assert turn_key.startswith("sha256:")
     assert len(json.loads(host_log.read_text(encoding="utf-8"))) == 1
     assert len(json.loads(val_log.read_text(encoding="utf-8"))) == 1
-    assert len(_spend_run_rows(runtime_root, goal_id)) == 1
+    spent = _spend_run_rows(runtime_root, goal_id)
+    assert len(spent) == 1
+    assert spent[0]["effect_ref"] == executed["receipt"]["settlement_effect_id"] + "#quota_spend"
+    assert executed["scheduler"]["completed"] is True
 
     journal_path = _turn_journal_path(runtime_root, goal_id, turn_key)
     assert journal_path.is_file(), f"missing durable turn journal at {journal_path}"
@@ -721,9 +724,26 @@ def test_vt_turn_driver_01_full_lifecycle_admission_writeback_settlement_and_rep
     assert rc_rep == 0, (replayed, p_rep.stderr)
     assert replayed["status"] == "committed"
     assert replayed["replayed"] is True
+    assert not any(replayed["effects"].values())
+    assert replayed["receipt"]["settlement_effect_id"] == executed["receipt"]["settlement_effect_id"]
+    assert replayed["scheduler"] == executed["scheduler"]
+
+    # 5. Return to the same Turn through Quota. The first progress update
+    # paid its slot but supplied no initial vision. Only a supplement is due.
+    code, guard, process = _run_json(
+        *base_args, "quota", "should-run", "--goal-id", goal_id, "--agent-id", agent_id,
+        "--turn-instance-id", "vt-td-01-turn-1", "--runtime-profile", "generic_cli",
+        "--context-delivery", "off", cwd=project_dir, home_dir=home_dir,
+    )
+    assert code == 0 and guard["ok"], (guard, process.stderr)
+    assert guard["heartbeat_receipt"]["settlement_identity"]["effect_id"] == executed["receipt"]["settlement_effect_id"]
+    assert guard["quota"]["spent_slots"] == 1
+    assert guard["settlement_progress"]["checkpoint_recovery_required"] is True
+    assert guard["unsettled_host_turn_recovery"]["binding_id"] == todo_id
+    assert guard["recovery_delivery_allowed"] is False and guard["execution_obligation"]["delivery_allowed"] is False
     assert len(json.loads(host_log.read_text(encoding="utf-8"))) == 1
     assert len(json.loads(val_log.read_text(encoding="utf-8"))) == 1
-    assert len(_spend_run_rows(runtime_root, goal_id)) == 1
+    assert _spend_run_rows(runtime_root, goal_id) == spent
 
 
 def test_vt_turn_driver_02_oar_session_credential_redaction_prefix_and_tool_scope(

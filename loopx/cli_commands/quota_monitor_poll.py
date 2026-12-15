@@ -65,7 +65,7 @@ def record_quota_monitor_poll_for_cli(
         Mapping[str, object] | SchedulerExecutionContextResolution | None
     ),
     operator_inbox_urgency_projector: Callable[..., dict[str, object]],
-    status_reloader: Callable[[], dict[str, object]],
+    status_reloader: Callable[[], dict[str, object]] | None,
     monitor_poll_recorder: Callable[..., dict[str, object]],
     goal_ref: Mapping[str, object] | None = None,
     original_receipt_only: bool = False,

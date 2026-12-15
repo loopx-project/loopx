@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from ..control_plane.coordination.local_authority import (
@@ -63,6 +64,7 @@ class QuotaCommandContext:
     operator_inbox_urgency_projector: Callable[..., dict[str, object]]
     detail_sections: frozenset[str]
     heartbeat_turn_id: str | None
+    reload_status: Callable[[], dict[str, object]] | None = field(default=None, compare=False, repr=False)
 
 
 def scheduler_execution_context_from_args(
@@ -394,23 +396,21 @@ def prepare_quota_command_context(
                 status_payload = None
                 cache_metadata["hit"] = False
                 cache_metadata["miss_reason"] = cache_miss_reason
+    # Bind the same lane and history policy for the initial read and any
+    # fresh read, including a rejected cache hit. Only ACKs tolerate damaged history.
+    reload_status = partial(
+        status_collector or collect_status,
+        registry_path=registry_path,
+        runtime_root_override=runtime_root_arg,
+        limit=status_limit,
+        goal_id=status_goal_id,
+        available_capabilities=args.available_capabilities,
+        agent_lane_id=args.agent_id,
+        include_presentation_projections=False,
+        tolerate_malformed_settlement_history=command in QUOTA_SCHEDULER_FOLLOWUP_COMMANDS,
+    )
     if status_payload is None:
-        collector = status_collector or collect_status
-        status_payload = collector(
-            registry_path=registry_path,
-            runtime_root_override=runtime_root_arg,
-            limit=status_limit,
-            goal_id=status_goal_id,
-            available_capabilities=args.available_capabilities,
-            agent_lane_id=args.agent_id,
-            include_presentation_projections=False,
-            # A scheduler ACK/failure return writes cadence, not settlement
-            # facts. One damaged audit row must not fail the whole status read
-            # before the tolerant native fence can answer it.
-            tolerate_malformed_settlement_history=(
-                command in QUOTA_SCHEDULER_FOLLOWUP_COMMANDS
-            ),
-        )
+        status_payload = reload_status()
         preview = command == "should-run" and getattr(args, "dry_run", False)
         if not preview and bool(getattr(args, "write_projection_cache", False)):
             if command in QUOTA_SCHEDULER_FOLLOWUP_COMMANDS:
@@ -451,6 +451,7 @@ def prepare_quota_command_context(
         cache_metadata = dict(status_payload["projection_cache"])
 
     return QuotaCommandContext(
+        reload_status=reload_status,
         runtime_root=runtime_root,
         status_limit=status_limit,
         status_goal_id=status_goal_id,
