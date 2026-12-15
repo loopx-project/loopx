@@ -14,7 +14,7 @@ from typing import Any
 
 from ...hosts.capabilities import host_supports_capability
 from ..content_digest import BARE_SHA256_PATTERN
-from ..runtime.file_paths import open_regular_capture
+from ..runtime.file_paths import open_regular_capture as open_regular_capture
 from ..quota.error_codes import QuotaCommandValidationError
 from ..quota.turn_envelope import COMPLETE_TURN_DECISION_VERSION, bind_turn_decision_capture
 from .native_context_profile import (

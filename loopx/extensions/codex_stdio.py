@@ -8,7 +8,7 @@ import threading
 import time
 from contextlib import contextmanager
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Self, TextIO
 
 
@@ -124,7 +124,7 @@ class StdioNativeGoalTransport:
         self._send({"id": request_id, "method": method, "params": dict(params)})
         response_deadline = time.monotonic() + self.response_timeout_sec
         caller_limited = deadline is not None and deadline <= response_deadline
-        if caller_limited:
+        if deadline is not None and caller_limited:
             response_deadline = deadline
         while True:
             remaining = response_deadline - time.monotonic()
@@ -180,7 +180,7 @@ class StdioNativeGoalTransport:
 @contextmanager
 def native_checkpoint_reader(
     env: dict[str, str], *, timeout: float, deadline: float | None = None,
-):
+) -> Iterator[StdioNativeGoalTransport]:
     """Keep one native inspection process open across a sealed capture window.
 
     Startup observers may supply their existing monotonic deadline so spawning
