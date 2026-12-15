@@ -178,6 +178,52 @@ def _capture_ack(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
     return calls
 
 
+@pytest.mark.parametrize("fault", ["once", "twice", "untyped", "during-ack"])
+def test_scheduler_refresh_is_before_the_single_bound_ack(tmp_path, monkeypatch, fault):
+    from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+    root = tmp_path / "runtime"
+    _append(root, event_kind="quota_should_run", run_id="turn-1")
+    first, second = {"generation": 1}, {"generation": 2}
+    reads, acks = [], []
+
+    def decide(status, **kwargs):
+        reads.append(status)
+        assert kwargs["turn_instance_id"] == "turn-1"
+        if fault == "untyped":
+            raise ValueError(StaleCanonicalQuotaSourceError.code)
+        if fault == "twice" or (fault == "once" and len(reads) == 1):
+            raise StaleCanonicalQuotaSourceError("canonical source moved")
+        return {"effective_action": "execute_todo", "generation": status["generation"]}
+
+    def acknowledge(status, **kwargs):
+        acks.append(status)
+        assert kwargs["turn_instance_id"] == "turn-1"
+        assert kwargs["before_decision"]["generation"] == status["generation"]
+        if fault == "during-ack":
+            raise StaleCanonicalQuotaSourceError("after read")
+        return {"ok": True}
+
+    monkeypatch.setattr(quota_scheduler_followup, "build_live_quota_should_run_decision", decide)
+    monkeypatch.setattr(quota_scheduler_followup, "record_quota_scheduler_ack", acknowledge)
+
+    def follow():
+        return quota_scheduler_followup.build_scheduler_followup_payload(
+            first, _followup_args(), registry_path=tmp_path / "registry.json", runtime_root=root,
+            status_reloader=lambda: second, turn_instance_id="turn-1", scheduler_context=None,
+            operator_inbox_urgency_projector=lambda **_: {},
+        )
+
+    if fault == "once":
+        assert follow() == {"ok": True}
+        assert reads == [first, second] and acks == [second]
+    else:
+        with pytest.raises(ValueError if fault == "untyped" else StaleCanonicalQuotaSourceError):
+            follow()
+        assert reads == ([first, second] if fault == "twice" else [first])
+        assert acks == ([first] if fault == "during-ack" else [])
+
+
 def test_superseded_receipt_is_decided_by_the_native_fence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

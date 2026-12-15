@@ -1,3 +1,4 @@
+import { delegationState } from '../loopx/goal-dispatch-activity';
 import React, { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { useIsNarrow, useIsTouch } from '../hooks';
@@ -19,11 +20,8 @@ import {
   StewardInlineCards,
   type EscalationResolvedReceipt,
 } from './StewardInlineCards';
-import type {
-  StewardBoardLaneId,
-  StewardBoardModel,
-} from '../loopx/steward-board';
-import { formatScopeFolderTail } from '../loopx/supervision';
+import { useStewardSurface, type StewardBoardLaneId, type StewardBoardModel } from '../loopx/steward-board';
+import { formatScopeFolderTail, redactRawPathsInText } from '../loopx/scope-paths';
 import { StewardWorkSteps } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
 import {
@@ -61,26 +59,14 @@ const FOREGROUND_SYNC_THROTTLE_MS = 1000;
 const SUPPORTS_FIELD_SIZING =
   typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
 
-function delegationState(row: ManagerDelegation): string {
-  if (row.returnStatus === 'delivered') return t('loopx.delegation.returned');
-  if (row.returnStatus === 'queued') return t('loopx.delegation.returning');
-  if (row.returnStatus || row.decision === 'unavailable') return t('loopx.delegation.unknown');
-  if (row.decision === 'adopt') return t('loopx.delegation.adopted');
-  if (row.decision === 'defer') return t('loopx.delegation.deferred');
-  if (row.decision === 'reject') return t('loopx.delegation.rejected');
-  if (row.decision !== 'pending' && row.decision !== 'not_recorded') return t('loopx.delegation.unknown');
-  if (row.readStatus === 'supplied') return t('loopx.delegation.read');
-  return row.readStatus === 'pending' ? t('loopx.delegation.delivered') : t('loopx.delegation.unknown');
-}
-
 function Delegations({ message, inGoal }: { message: ManagerMessage; inGoal: boolean }) {
   if (!message.delegations?.length) return null;
   return <ul className="steward-delegations" aria-label={t('loopx.delegation.title')}>
     {message.delegations.map(item => (
       <li key={item.requestId}>
         <div><strong>{!inGoal && <span>{item.goalId} / </span>}{item.agentId}</strong>
-          {item.purpose && <span>{item.purpose}</span>}</div>
-        <span className="steward-delegation-status">{delegationState(item)}</span>
+          {item.purpose && <span>{redactRawPathsInText(item.purpose)}</span>}</div>
+        <span className="steward-delegation-status">{t(`loopx.delegation.${delegationState(item)}`)}</span>
       </li>
     ))}
   </ul>;
@@ -194,6 +180,7 @@ export function useStewardDraft(token: string | undefined, initialDraft = '') {
  */
 export function StewardConversation({
   goalScope,
+  onDelegationsObserved,
   editor: { draft, setDraft, notes, setNotes, noteSeqRef, unconfirmedPost },
   token,
   failure,
@@ -217,6 +204,7 @@ export function StewardConversation({
   token: string | undefined;
   failure: LoopxStatusFailure | null;
   editor: ReturnType<typeof useStewardDraft>;
+  onDelegationsObserved?: (delegations: ManagerDelegation[]) => void;
   goalScope?: { goalId: string; registeredAgents?: readonly string[] };
   deferSessionOpen?: boolean;
   api?: Api;
@@ -245,6 +233,16 @@ export function StewardConversation({
   const isTouch = useIsTouch();
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ManagerMessage[] | null>(() => deferSessionOpen ? [] : null);
+  const relay = useRef(onDelegationsObserved);
+  relay.current = onDelegationsObserved;
+  useEffect(() => {
+    if (!relay.current || !messages) return;
+    const seen = new Map<string, ManagerDelegation>();
+    for (const message of messages) {
+      for (const item of message.delegations ?? []) seen.set(JSON.stringify([item.goalId, item.requestId]), item);
+    }
+    if (seen.size) relay.current([...seen.values()]);
+  }, [messages]);
   const [error, setError] = useState<string | null>(null);
   const [capabilities, setCapabilities] = useState<ManagerCapabilities | null>(null);
   const [switchingAgent, setSwitchingAgent] = useState<string | null>(null);
@@ -330,9 +328,9 @@ export function StewardConversation({
       endBoxPress();
     };
   }, []);
-  const [localSurface, setLocalSurface] = useState<StewardSurfaceSnapshot | null>(null);
-  const surfaceControlled = controlledSurface !== undefined;
-  const surface = surfaceControlled ? controlledSurface : localSurface;
+  const local = useStewardSurface(api ?? null, controlledSurface === undefined && !onRefreshSurface, 0);
+  const surface = controlledSurface === undefined ? local.surface : controlledSurface;
+  const refreshSurface = onRefreshSurface ?? local.reload;
   const [escalationReceipts, setEscalationReceipts] = useState<EscalationResolvedReceipt[]>([]);
   const [historyPage, setHistoryPage] = useState<ManagerHistoryPage | null>(null);
   const historyPageRef = useRef<ManagerHistoryPage | null>(null);
@@ -355,29 +353,6 @@ export function StewardConversation({
     setSessionOpening(false);
     return () => { openingSession.current?.abort(); openingSession.current = null; };
   }, [token]);
-  const refreshSurface = React.useCallback((signal?: AbortSignal) => {
-    if (onRefreshSurface) {
-      onRefreshSurface();
-      return;
-    }
-    if (!api?.stewardSurface) return;
-    api
-      .stewardSurface(signal)
-      .then((snap) => {
-        if (!signal?.aborted) setLocalSurface(snap);
-      })
-      .catch(() => undefined);
-  }, [api, onRefreshSurface]);
-  useEffect(() => {
-    if (surfaceControlled || !api?.stewardSurface) return;
-    const controller = new AbortController();
-    refreshSurface(controller.signal);
-    const timer = setInterval(() => refreshSurface(controller.signal), 4000);
-    return () => {
-      controller.abort();
-      clearInterval(timer);
-    };
-  }, [api, refreshSurface, surfaceControlled]);
   const canLookupSessions = Boolean(!goalScope && api && ledgerCapture !== false);
   const mentionActive = canLookupSessions && (mentionRange !== null || pickerOpen);
   const hasComposerContent = draft.trim() !== '' || notes.length > 0;

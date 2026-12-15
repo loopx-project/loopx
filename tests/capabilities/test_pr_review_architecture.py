@@ -26,11 +26,15 @@ def _architecture_review(decision="retain"):
              "owning_boundary": "Existing commit owner; keep its fence and receipt authority.",
              "activation_and_default": "Required within admitted commit scope; no blanket new trigger.",
              "failure_and_recovery": "Reject stale new writes; replay original committed receipt first.",
+             "effect_check": {"verdict": "aligned", "comparison": "First commit vs retry after a lost reply",
+                              "evidence": "Commit replay fixture returns the original receipt without another write."},
              "placement_basis": "Accepted commit contract, not the existence of a helper."},
             {"mechanism": "independent direction review", "responsibility": "policy",
              "owning_boundary": "Optional outcome capability; Host provider computes only.",
              "activation_and_default": "Explicit opt-in, separate from base integrity.",
              "failure_and_recovery": "When selected for a required checkpoint, retain result and recover original Turn.",
+             "effect_check": {"verdict": "aligned", "comparison": "Observer disabled vs enabled",
+                              "evidence": "Both observer paths leave final admission with the commit owner."},
              "placement_basis": "Current maintainer direction; existing observer hook remains isolated."},
         ],
     }
@@ -50,6 +54,56 @@ def test_real_packet_exposes_architecture_in_the_existing_proportionality_owner(
     assert assessment["publication"]["fields"] == ["reason", "current_pr_boundary"]
     assert "activation_and_default" in assessment["mechanism_fields"]
     assert "failure_and_recovery" in assessment["mechanism_fields"]
+    effect = assessment["effect_check"]
+    assert effect["fields"] == ["verdict", "comparison", "evidence"]
+    for probe in ("with and without", "receipt", "executor", "restart"):
+        assert probe in effect["rule"]
+
+
+@pytest.mark.parametrize("role,comparison,evidence,verdict", [
+    ("projection", "Same dispatch before and after opening the timeline", "Read alone changed allow to deny", "violated"),
+    ("provider_io", "Pause vs queue receipt", "Pending item was cancelled", "violated"),
+    ("invariant", "Defer vs tool receipt", "Recorded rejection", "violated"),
+    ("policy", "Refresh after restart", "Executor and budget could not be verified", "not_yet_proven"),
+])
+def test_later_mechanism_can_block_an_otherwise_green_review(role, comparison, evidence, verdict):
+    packet, result = _architecture_review()
+    row = result["evidence"]["change_proportionality"]["architecture_assessment"]["mechanisms"][1]
+    row.update(responsibility=role, effect_check=dict(verdict=verdict, comparison=comparison, evidence=evidence))
+    checked = check_review_result(packet, result)
+    assert f"{KEY}:mechanisms[1]:effect_check:blocking_verdict" in checked["approval_blockers"]
+    assert "approval_contradicts_evidence" in checked["errors"]
+    result["verdict"] = "REQUEST_CHANGES"
+    result["review_body"] = result["review_body"].replace("English verdict: APPROVE", "English verdict: REQUEST_CHANGES")
+    assert check_review_result(packet, result)["ok"]
+
+
+@pytest.mark.parametrize("bad", [None, [], "passed", {"verdict": []}, {"verdict": "not_applicable"},
+                                  {"comparison": " "}, {"evidence": True}])
+def test_projection_needs_an_effect_comparison_even_when_declared_read_only(bad):
+    packet, result = _architecture_review()
+    assessment = result["evidence"]["change_proportionality"]["architecture_assessment"]
+    row = assessment["mechanisms"][0]
+    row.update(responsibility="projection", effect_check={
+        "verdict": "aligned", "comparison": "Cold vs warm display cache",
+        "evidence": "Both paths check the same source permissions and leave work admission unchanged."})
+    assert check_review_result(packet, result)["approval_consistent"]
+    if bad is None:
+        row.pop("effect_check")
+    elif isinstance(bad, dict):
+        row["effect_check"].update(bad)
+    else:
+        row["effect_check"] = bad
+    checked = check_review_result(packet, result)
+    assert any(b.startswith(f"{KEY}:mechanisms[0]:effect_check:") for b in checked["approval_blockers"])
+    assert not checked["approval_consistent"]
+
+
+def test_local_exemption_cannot_hide_declared_mechanisms():
+    packet, result = _review()
+    assert check_review_result(packet, result)["approval_consistent"]
+    packet, result = _architecture_review("not_applicable")
+    assert not check_review_result(packet, result)["approval_consistent"]
 
 
 @pytest.mark.parametrize("decision", ["simplify_now", "not_yet_proven"])

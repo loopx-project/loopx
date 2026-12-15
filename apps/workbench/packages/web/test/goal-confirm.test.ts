@@ -226,3 +226,101 @@ test('selectableGoalWorkspaces keeps only Core-granted directories when granted 
   ];
   assert.deepEqual(selectableGoalWorkspaces(legacy).map(w => w.ref), ['ws-a']);
 });
+
+test('initial member requires explicit opt-in, a matching model review and compatible edits', async ctx => {
+  installMinimalDom(ctx);
+  const calls: any[] = [];
+  const applies: any[] = [];
+  let mismatch = true;
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith('/capabilities')) return Response.json({ agents: [
+      { agent: 'runtime', available: true, permissions: [{ id: 'workspace_auto', available: true }],
+        reviewedLaunch: { executorId: 'native-runtime', maxLength: 64, detailOverhead: 10 } },
+    ] });
+    if (path.endsWith('/workspaces')) return Response.json({ workspaces: [] });
+    const body = JSON.parse(String(init?.body));
+    if (path.endsWith('/preview')) {
+      calls.push(body);
+      return Response.json({ ...body, goalId: 'cart', goalAgent: 'native-runtime', title: 'Review', proposalId: 'review-' + calls.length,
+        ...(body.unrestrictedExecutor && mismatch ? { model: 'another-model' } : {}) });
+    }
+    assert.ok(path.endsWith('/apply'));
+    applies.push(body);
+    return Response.json({ goalId: 'cart', threadId: 'initial', managedAgentId: body.managedAgentId, delivery: 'uncertain' });
+  });
+  const { api } = makeStubApi({ runtime: [{ id: 'chosen', label: 'Chosen' }] });
+  let ui!: ReturnType<typeof create>;
+  let uncertain = false;
+  await act(async () => {
+    ui = create(React.createElement(GoalConfirm, {
+      api, token: 'fixture', agent: 'runtime', agentLabel: id => id, cwd: '/workspace/example',
+      permission: 'workspace_auto', text: 'Review', model: 'chosen', effort: null, continueGoal: true,
+      onCreated: (_, __, value) => { uncertain = Boolean(value); }, onCancel: () => {},
+    }));
+    await flush();
+  });
+  ctx.after(() => act(() => ui.unmount()));
+  const toggle = () => ui.root.findByProps({ role: 'switch' });
+  const button = () => ui.root.findByProps({ className: 'primary' });
+  const edit = async (value: string) => act(async () => {
+    ui.root.findAllByType('textarea')[0]!.props.onChange({ target: { value } });
+  });
+  const settle = async () => act(async () => { await new Promise(r => setTimeout(r, 260)); await flush(); });
+  assert.equal(toggle().props['aria-checked'], false);
+  assert.equal(calls[0].executionOwner, undefined);
+  assert.ok(JSON.stringify(ui.toJSON()).includes('native-runtime'));
+  await act(async () => toggle().props.onClick());
+  assert.equal(button().props.disabled, true);
+  await settle();
+  assert.equal(calls[1].model, 'chosen');
+  assert.equal(calls[1].unrestrictedExecutor, 'native-runtime');
+  assert.equal(button().props.disabled, true);
+  assert.ok(ui.root.findAllByProps({ role: 'alert' }).length);
+  mismatch = false;
+  await edit('X'.repeat(65));
+  await settle();
+  assert.equal(button().props.disabled, true);
+  assert.equal(calls.length, 2);
+  await edit('Review cart');
+  await settle();
+  assert.equal(button().props.disabled, false);
+  const name = async (value: string) => act(async () => {
+    ui.root.findByProps({ id: 'goal-initial-member' }).props.onChange({ target: { value } });
+  });
+  await name('bad/id');
+  assert.equal(button().props.disabled, true);
+  await name('Cart Reviewer');
+  assert.equal(button().props.disabled, true);
+  await act(async () => toggle().props.onClick());
+  await settle();
+  assert.equal(button().props.disabled, true);
+  assert.equal(calls.length, 3, 'do not drop the reviewed member and fall back to a local chat');
+  await act(async () => toggle().props.onClick());
+  await settle();
+  assert.equal(calls.at(-1).managedAgentId, 'cart-reviewer');
+  assert.equal(button().props.disabled, false);
+  await act(async () => { button().props.onClick(); await flush(); });
+  assert.equal(applies.length, 1);
+  assert.equal(applies[0].executionOwner, 'core_turn');
+  assert.equal(applies[0].unrestrictedExecutor, 'native-runtime');
+  assert.equal(applies[0].model, 'chosen');
+  assert.equal(applies[0].proposalId, 'review-4');
+  assert.equal(applies[0].managedAgentId, 'cart-reviewer');
+  assert.equal(uncertain, true);
+});
+
+test('a local initial member never follows a host switch or accepts an incomplete receipt', async ctx => {
+  const { setLoopxHostId } = await import('../src/loopx/host-url');
+  const { applyGoal, previewGoal } = await import('../src/loopx/launch');
+  ctx.after(() => setLoopxHostId(null));
+  const input = { agent: 'runtime', permission: 'workspace_auto', executionOwner: 'core_turn',
+    unrestrictedExecutor: 'native-runtime', proposalId: 'current', cwd: '/workspace/example', objective: 'Review' } as const;
+  const fetch = ctx.mock.method(globalThis, 'fetch', async () => Response.json({ threadId: 'unverified' }));
+  setLoopxHostId('other-host');
+  await assert.rejects(previewGoal('fixture', input), { code: 'launch_owner_mismatch' });
+  await assert.rejects(applyGoal('fixture', input), { code: 'launch_owner_mismatch' });
+  assert.equal(fetch.mock.callCount(), 0);
+  setLoopxHostId(null);
+  await assert.rejects(applyGoal('fixture', input), { code: 'managed_launch_unconfirmed' });
+});

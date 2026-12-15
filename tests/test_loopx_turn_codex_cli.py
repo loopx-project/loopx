@@ -419,13 +419,14 @@ result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))
 if selecting:
     # Preserve the exact host message, including ambiguous or invalid JSON.
     supplement = os.environ["FAKE_CODEX_SELECTION"]
+final_text = supplement or os.environ.get("FAKE_CODEX_RAW_FINAL", json.dumps(result))
 
 _send({
     "method": "item/completed",
     "params": {
         "threadId": thread_id,
         "turnId": "turn-1",
-        "item": {"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": supplement or json.dumps(result)},
+        "item": {"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": final_text},
     },
 })
 _send({

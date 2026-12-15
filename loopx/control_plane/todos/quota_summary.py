@@ -553,6 +553,7 @@ def select_quota_todo_contexts(
     user_canonical: object, user_asset: object, agent_canonical: object, agent_asset: object,
     *, agent_identity: PayloadView | None, available_capabilities: object,
     reuse_fresh_canonical_snapshot: bool = False, consume_vision_wait_basis: bool = True,
+    include_execution_holds: bool = False,
     consume_backlog_hygiene: bool = False, hygiene_ack_sources: Sequence[PayloadView] = (),
     backlog_hygiene_out: Payload | None = None,
 ) -> tuple[Payload | None, Payload | None, dict[str, list[Payload]], list[Payload]]:
@@ -577,6 +578,8 @@ def select_quota_todo_contexts(
             hygiene_ack_sources=hygiene_ack_sources,
         )
         if summary_req is not None:
+            if role == "agent" and include_execution_holds and (authority_checks or "source_reference" in summary_req):
+                summary_req["include_execution_holds"] = True
             summary_req["consume_source_summary"] = role == "user"
             summary_req["consume_vision_wait_basis"] = role == "agent" and consume_vision_wait_basis
         requests.append(request)

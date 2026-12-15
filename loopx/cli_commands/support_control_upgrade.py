@@ -13,9 +13,11 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 import uuid
@@ -208,15 +210,53 @@ def _restart_app(
     )
 
 
-def _upgrade_desktop(plan: dict[str, Any], timeout_seconds: int) -> dict[str, Any]:
+_DESKTOP_RECEIPT_PROGRESS_STAGES: dict[str, str] = {
+    "checking": "Checking LoopX Desktop App update",
+    "checking_update": "Checking LoopX Desktop App update",
+    "downloading": "Downloading LoopX Desktop App update",
+    "installing": "Installing LoopX Desktop App update",
+    "applying": "Installing LoopX Desktop App update",
+    "starting_services": "Verifying LoopX Desktop App services",
+    "verifying_services": "Verifying LoopX Desktop App services",
+}
+
+
+def _upgrade_desktop(
+    plan: dict[str, Any],
+    timeout_seconds: int,
+    progress: Callable[[str], None] = lambda _stage: None,
+) -> dict[str, Any]:
     app = Path(plan["application"])
     request_id = uuid.uuid4().hex
     receipt = _receipt_directory() / f"{request_id}.json"
     started = time.monotonic()
     last = None
+    last_stage: str | None = None
+    post_restart = False
+    progress_error: OSError | None = None
+
+    def emit_stage(stage: str) -> None:
+        nonlocal last_stage, progress_error
+        if stage != last_stage:
+            last_stage = stage
+            if post_restart:
+                try:
+                    progress(stage)
+                except OSError as exc:
+                    if progress_error is None:
+                        progress_error = exc
+            else:
+                progress(stage)
+
+    def with_progress_error(result: dict[str, Any]) -> dict[str, Any]:
+        if progress_error is None:
+            return result
+        return {**result, "progress_error": type(progress_error).__name__}
+
     try:
         target = None
         if plan.get("preparation_supported"):
+            emit_stage("Preparing LoopX Desktop App update")
             info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
             executable = info.get("CFBundleExecutable", "")
             if (not isinstance(executable, str) or not executable or executable in {".", ".."}
@@ -240,10 +280,13 @@ def _upgrade_desktop(plan: dict[str, Any], timeout_seconds: int) -> dict[str, An
         remaining = timeout_seconds - (time.monotonic() - started)
         if remaining <= 0:
             raise subprocess.TimeoutExpired("native upgrade preparation", timeout_seconds)
+        emit_stage("Restarting LoopX Desktop App")
         if target is None:
             _restart_app(app, request_id, plan["channel"], remaining)
         else:
             _restart_app(app, request_id, plan["channel"], remaining, target=target)
+        post_restart = True
+        emit_stage("Verifying LoopX Desktop App services")
         while time.monotonic() - started < timeout_seconds:
             try:
                 if receipt.stat().st_size <= 16 * 1024:
@@ -257,20 +300,23 @@ def _upgrade_desktop(plan: dict[str, Any], timeout_seconds: int) -> dict[str, An
             except (OSError, ValueError):
                 pass
             if last:
-                if last.get("phase") in {
+                phase = last.get("phase")
+                if isinstance(phase, str) and phase in _DESKTOP_RECEIPT_PROGRESS_STAGES:
+                    emit_stage(_DESKTOP_RECEIPT_PROGRESS_STAGES[phase])
+                if phase in {
                     "error",
                     "service_error",
                     "runtime_required",
                     "runtime_pairing_required",
                 }:
-                    return {
+                    return with_progress_error({
                         **plan,
                         "ok": False,
                         "status": "failed",
                         "readback": last,
                         "changes_applied": last.get("app_version")
                         != plan["app_version"],
-                    }
+                    })
                 if (
                     last.get("phase") == "ready"
                     and (target is None or last.get("app_version") == target)
@@ -287,22 +333,22 @@ def _upgrade_desktop(plan: dict[str, Any], timeout_seconds: int) -> dict[str, An
                         and observed[0]["bundled_source_revision"]
                         == last.get("bundled_source_revision")
                     ):
-                        return {
+                        return with_progress_error({
                             **plan,
                             "ok": True,
                             "status": "ready",
                             "readback": last,
                             "changes_applied": last["app_version"]
                             != plan["app_version"],
-                        }
+                        })
             time.sleep(0.5)
-        return {
+        return with_progress_error({
             **plan,
             "ok": False,
             "status": "readback_timeout",
             "readback": last,
             "reason": "App update/readiness could not be verified. Older Apps need a build with upgrade readback; inspect Recovery & updates.",
-        }
+        })
     finally:
         receipt.unlink(missing_ok=True)
         # Only this request's disposable, signed archive; never another
@@ -350,6 +396,153 @@ def _installed_release_root(payload: dict[str, Any]) -> Path | None:
         if candidate.is_dir():
             return candidate
     return None
+
+
+def _workbench_installer_progress_stage(line: str) -> str | None:
+    """Map raw Workbench installer output to public-safe milestone labels."""
+    stripped = line.strip()
+    if not stripped:
+        return None
+    if stripped == "==> Checking what LoopX Workbench needs":
+        return "Checking LoopX Workbench prerequisites"
+    if stripped.startswith("==> Getting "):
+        return "Fetching LoopX Workbench source"
+    if stripped == "==> Installing dependencies and building":
+        return "Installing LoopX Workbench dependencies"
+    if stripped.startswith("==> Building") or (
+        stripped.startswith("> ") and "build" in stripped.lower()
+    ):
+        return "Building LoopX Workbench"
+    if stripped.startswith("==> Settings in "):
+        return "Finalizing LoopX Workbench configuration"
+    return None
+
+
+def _run_workbench_installer(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    timeout_seconds: int,
+    progress: Callable[[str], None],
+) -> int:
+    """Run apps/workbench/install.sh while forwarding sanitized milestone stages."""
+    import codecs
+
+    popen_kwargs: dict[str, Any] = {"start_new_session": True} if os.name != "nt" else {}
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        **popen_kwargs,
+    )
+    last_stage: str | None = None
+
+    def _emit_line(line: str) -> None:
+        nonlocal last_stage
+        stage = _workbench_installer_progress_stage(line)
+        if stage and stage != last_stage:
+            last_stage = stage
+            progress(stage)
+
+    def _terminate_child() -> None:
+        try:
+            if os.name != "nt":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+
+    deadline = time.monotonic() + timeout_seconds
+    timed_out = False
+    returncode: int | None = None
+    timer: threading.Timer | None = None
+    win_timed_out = threading.Event()
+    selector = None
+    try:
+        if os.name != "nt" and proc.stdout is not None:
+            import selectors
+
+            fd = proc.stdout.fileno()
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            pending = ""
+            selector = selectors.DefaultSelector()
+            selector.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                if not selector.select(timeout=remaining):
+                    timed_out = True
+                    break
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    pending += decoder.decode(b"", final=True)
+                    if pending:
+                        _emit_line(pending)
+                    break
+                pending += decoder.decode(chunk, final=False)
+                while "\n" in pending:
+                    line, pending = pending.split("\n", 1)
+                    _emit_line(line)
+        else:
+            def _kill_on_timeout() -> None:
+                win_timed_out.set()
+                _terminate_child()
+
+            timer = threading.Timer(timeout_seconds, _kill_on_timeout)
+            timer.daemon = True
+            timer.start()
+            if proc.stdout is not None:
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                pending = ""
+                while True:
+                    chunk = proc.stdout.read(4096)
+                    if not chunk:
+                        pending += decoder.decode(b"", final=True)
+                        if pending:
+                            _emit_line(pending)
+                        break
+                    pending += decoder.decode(chunk, final=False)
+                    while "\n" in pending:
+                        line, pending = pending.split("\n", 1)
+                        _emit_line(line)
+            if win_timed_out.is_set():
+                timed_out = True
+        if not timed_out:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+            else:
+                try:
+                    returncode = proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if selector is not None:
+            try:
+                selector.close()
+            except OSError:
+                pass
+        if timed_out or proc.poll() is None:
+            _terminate_child()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+    if timed_out or returncode is None:
+        raise subprocess.TimeoutExpired(cmd, timeout_seconds)
+    return returncode
 
 
 def _sync_workbench_for_upgrade(
@@ -440,12 +633,13 @@ def _sync_workbench_for_upgrade(
             "LOOPX_WORKBENCH_REF": revision,
             "LOOPX_WORKBENCH_RELEASE_BUILD": "1",
         }
-        result = subprocess.run(
+        returncode = _run_workbench_installer(
             ["bash", str(installer_path), "--no-service"],
-            env=env, capture_output=True, text=True, encoding="utf-8",
-            timeout=timeout_seconds,
+            env=env,
+            timeout_seconds=timeout_seconds,
+            progress=progress,
         )
-    if (result.returncode != 0 or not _workbench_ready(app_dir)
+    if (returncode != 0 or not _workbench_ready(app_dir)
             or not (home / ".git").is_dir() or _checkout_revision(home) != revision):
         return {
             "ok": False,
@@ -453,7 +647,7 @@ def _sync_workbench_for_upgrade(
             "revision": revision,
             "workbench_dir": str(app_dir),
             "changes_applied": False,
-            "returncode": result.returncode,
+            "returncode": returncode,
         }
     # The installer records the checkout revision before npm runs to protect
     # local commits. Only a completed build can supply a reusable receipt.
@@ -524,7 +718,7 @@ def finish_upgrade(
         progress(
             "Preparing App update before restart; then verifying native service readiness"
         )
-        desktop = _upgrade_desktop(desktop, timeout_seconds)
+        desktop = _upgrade_desktop(desktop, timeout_seconds, progress)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         desktop = {
             **desktop,

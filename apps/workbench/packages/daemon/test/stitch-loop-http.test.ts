@@ -2,16 +2,26 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Server } from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
+import { createServer, type Server } from 'node:http';
+import { LoopxService } from '../src/adapters/loopx/service.js';
+import { LoopxBindings } from '../src/adapters/loopx/binding.js';
+import { Store } from '../src/store.js';
+import { StewardSupervisionService } from '../src/steward-supervision.js';
+import { StewardDispatchService } from '../src/steward-dispatch.js';
+import { Workdirs } from '../src/workdirs.js';
+import type { GoalDetailLoader } from '../src/stitch-loop-routes.js';
 import { createHttpServer } from '../src/http.js';
+import { GoalSurfaceGenerator } from '../src/goal-surface-generator.js';
+import type { SurfaceChange } from '../src/a2ui-goal-surface.js';
 import { ProductLoopsService, type ProbeResult } from '../src/product-loops.js';
 import type { ThreadManager } from '../src/threads.js';
 
-const scratch = mkdtempSync(join(tmpdir(), 'loopx-stitch-http-test-'));
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'loopx-stitch-http-test-')));
 writeFileSync(join(scratch, 'gitconfig'), '');
 process.env.GIT_CONFIG_GLOBAL = join(scratch, 'gitconfig');
 process.env.GIT_CONFIG_NOSYSTEM = '1';
@@ -69,11 +79,11 @@ const surface = {
   components: [{ id: 'root', type: 'Stack', children: ['status'] }, { id: 'status', type: 'StatusBanner', title: 'Custom' }],
 };
 
-async function startApi(probeValue = { current: 3 }) {
+async function startApi(probeValue = { current: 3 }, askOnce?: ThreadManager['askOnce'], goalDetailLoader?: GoalDetailLoader,
+  dataDir = join(scratch, `data-${++count}`), hub?: { store: Store; bindings: LoopxBindings }) {
   const repo = makeRepo();
-  const dataDir = join(scratch, `data-${++count}`);
   const service = new ProductLoopsService({
-    dataDir,
+    dataDir, ...hub,
     probeRunner: async () => probe(probeValue.current),
     buildRunner: async context => {
       writeFileSync(join(context.sandbox.root, 'fix.ts'), 'export const fixed = true;\n');
@@ -85,12 +95,22 @@ async function startApi(probeValue = { current: 3 }) {
     },
   });
   services.push(service);
-  // No LoopX Core service, URL, or proxy is configured. Goal-detail loading also fails explicitly:
-  // all local Goal-surface and loop routes must still complete with local evidence.
+  // Unless a test supplies Core detail, routes must still work with local evidence alone.
+  const closed = Promise.withResolvers<void>();
+  const clock = { now: 0 };
+  const alpha = { id: 'alpha', available: true };
+  const models = [{ id: 'a', label: 'A', isDefault: true }];
+  const manager = {
+    askOnce, subscribe: () => () => closed.resolve(),
+    personal: { settings: () => ({ agent: 'local', model: 'b' }) },
+    listAgents: async () => [alpha, ...['local', 'custom', 'beta'].map(id => ({ id, available: true }))],
+    listModels: async (agent: string) => agent === 'alpha' ? models : [{ id: 'b', label: 'B', isDefault: true }],
+  } as unknown as ThreadManager;
+  const generator = askOnce ? new GoalSurfaceGenerator({ loops: service, manager, now: () => clock.now }) : undefined;
   const server = createHttpServer({
-    manager: {} as ThreadManager,
+    manager, generator,
     loops: service,
-    goalDetailLoader: async () => { throw new Error('Core unavailable in test'); },
+    goalDetailLoader: goalDetailLoader ?? (async () => { throw new Error('Core unavailable in test'); }),
     trusted: true,
     token: '',
     webDir: null,
@@ -112,8 +132,96 @@ async function startApi(probeValue = { current: 3 }) {
     return payload;
   }
 
-  return { service, api, base, dataDir, repo, values: probeValue };
+  return { service, api, base, dataDir, repo, values: probeValue, closed: closed.promise, clock, alpha, models, generator };
 }
+
+test('live progress reads scoped dispatches and the bound answer with no Core acceptance writes', async t => {
+  const dataDir = join(scratch, 'progress');
+  const store = new Store(dataDir);
+  const manager = { subscribe: () => () => {} } as unknown as ThreadManager;
+  const dispatch = new StewardDispatchService({ store, manager });
+  const supervision = new StewardSupervisionService({ store, manager, dispatch, dataDir, enabled: false });
+  t.after(() => { supervision.dispose(); dispatch.dispose(); store.close(); });
+  const bindings = new LoopxBindings(join(dataDir, 'loopx-threads.json'));
+  store.createThread({ id: 'main', agent: 'test', title: 'Main', cwd: scratch, permissionMode: 'ask', model: null, effort: null });
+  bindings.set('main', { goalId: 'g', goalAgentId: 'test', managedAgentId: null, goalInstanceId: null, workspace: scratch, permission: 'read_only' });
+  const answer = store.db.prepare("INSERT INTO turn_text VALUES ('main', ?, ?, ?, ?)");
+  answer.run('z', 'assistant', '01', 'obsolete');
+  answer.run('a', 'assistant', '02', 'details\n[进度] 已验证 /data00/example/private/file，等待复核。\nmore');
+  answer.run('b', 'user', '03', 'not an answer');
+  const write = store.db.prepare(`INSERT INTO steward_tasks
+    (id, title, objective, done_when_json, agent, model, source_cwd, resolved_cwd, workspace_policy, workspace_resolved_json,
+     parent_goal_id, parent_thread_id, status, result_summary, error_message, created_at, updated_at)
+    VALUES (?, ?, '', '[]', 'test', 'model', '', '', 'none', '{}', ?, ?, ?, ?, ?, '00', ?)`);
+  const add = (id: string, status: string, goal: string | null, thread: string | null, result: string | null = null) =>
+    write.run(id, 'Work ' + id, goal, thread, status, result, status === 'failed' ? 'timeout '.repeat(40) : null, id);
+  add('01', 'completed', 'g', 'main', 'passed');
+  add('02', 'idle', null, 'main', 'ready '.repeat(60));
+  add('03', 'idle', 'g', null);
+  add('04', 'running', 'g', null);
+  add('05', 'failed', 'g', null);
+  add('06', 'failed', 'other', 'main');
+  let prompt = '';
+  const { api, service } = await startApi(undefined, async (_agent, input) => {
+    prompt = String(input);
+    return JSON.stringify(surface);
+  }, () => ({ title: 'Demo', agentTodos: { items: [{ id: 't', text: 'Sign off', status: 'open' }] } }),
+  dataDir, { store, bindings });
+  const path = '/api/loopx/goal-surfaces';
+  const { dataModel: model, surface: layout } = await api(path + '/g');
+  assert.ok(model.executionTasks);
+  const { items, ...counts } = model.executionTasks;
+  assert.deepEqual(counts, { total: 5, completed: 1, failed: 1, running: 1, awaitingReview: 1, updatedAt: '05' });
+  assert.deepEqual(items.map((item: { id: string }) => item.id), ['05', '04', '03', '02', '01']);
+  assert.equal(items[0].errorMessage.length, 180);
+  assert.equal(items[3].resultSummary.length, 240);
+  assert.match(model.latestProgress, /已验证.*等待复核/);
+  assert.doesNotMatch(JSON.stringify(model), /obsolete|private|data00|not an answer|more/);
+  assert.equal(model.deliveryChecks.length, 6);
+  assert.equal(model.deliveryChecks.find((row: { id: string }) => row.id === '03').group, 'other');
+  assert.equal(model.verifySummary.packStatus, 'unavailable');
+  assert.equal(model.mountedVerifyTree, undefined);
+  assert.ok(layout.components.some((c: { type: string }) => c.type === 'DeliveryChecks'));
+  const summaries = await api(path + '?goal_id=g&goal_id=other');
+  assert.deepEqual(summaries.goals[0].executionTasks, counts);
+  assert.equal(summaries.goals[1].executionTasks.failed, 1);
+  assert.equal(summaries.goals[1].latestProgress, undefined);
+  assert.doesNotMatch(JSON.stringify(summaries), /resultSummary|errorMessage/);
+  await api(path + '/g/generate', { body: { stage: 'explore' } });
+  assert.match(prompt, /Work 05/);
+  assert.match(prompt, /等待复核/);
+  store.db.exec("INSERT INTO steward_task_supervision (task_id, review_status, updated_at) VALUES ('03', 'pending_verification', '07')");
+  const live = (await api(path + '/g')).dataModel;
+  assert.equal(live.executionTasks.awaitingReview, 2);
+  assert.equal(live.executionTasks.items.find((row: { id: string }) => row.id === '03').awaitingReview, true);
+  assert.equal(live.deliveryChecks.find((row: { id: string }) => row.id === '03').group, 'awaitingReview');
+  await api(path + '?' + Array.from({ length: 41 }, (_, i) => 'goal_id=' + i).join('&'), { status: 400 });
+  for (let i = 10; i < 34; i++) add(String(i), 'completed', 'g', null);
+  answer.run('c', 'assistant', '04', 'First sentence. Second sentence. Third.');
+  const next = service.buildGoalSurfaceDataModel('g');
+  assert.equal(next.executionTasks?.total, 29);
+  assert.equal(next.executionTasks?.running, 1);
+  assert.equal(next.executionTasks?.items.length, 20);
+  assert.equal(next.executionTasks?.focus?.id, '05', 'an older failure still supplies the next action');
+  assert.equal(next.latestProgress, 'First sentence. Second sentence.');
+  for (let i = 0; i < 8; i++) answer.run('long-' + i, 'assistant', '05', 'PR #' + i + ' ' + '证据'.repeat(200));
+  store.db.prepare('UPDATE steward_tasks SET title = ?, result_summary = ? WHERE parent_goal_id = ?')
+    .run('任务'.repeat(90), '验证'.repeat(120), 'g');
+  await api(path + '/g/generate', { body: { stage: 'explore' } });
+  const json = prompt.split('\nData: ')[1];
+  assert.ok(Buffer.byteLength(json) <= 32 * 1024);
+  const compact = JSON.parse(json);
+  assert.equal(compact.executionTasks.items.length, 20);
+  assert.match(compact.executionTasks.items[19].resultSummary, /^验证/);
+  assert.equal(compact.recentTurns.length, 8);
+  assert.match(compact.recentTurns[0], /^PR #7/);
+  assert.equal(compact.recentTurns[7].length, compact.recentTurns[0].length);
+  assert.ok(!('recentTurns' in (await api(path + '/g')).dataModel));
+  bindings.delete('main');
+  const detached = service.buildGoalSurfaceDataModel('g');
+  assert.equal(detached.executionTasks?.total, 28);
+  assert.equal(detached.latestProgress, undefined);
+});
 
 test('Goal surface HTTP roundtrip: synthesized, PUT/GET, actions, validation errors, and DELETE', async () => {
   const { service, api } = await startApi();
@@ -488,7 +596,7 @@ test('HTTP watch binds current reflection to matching memory instead of latest l
   assert.equal(current.dataModel.metric.after, 2);
   assert.deepEqual(current.dataModel.metric.watchHistory, [3, 2]);
   assert.deepEqual(current.surface.components.find((c: any) => c.type === 'MetricCard').freshness, { $bind: '/metric/watch/freshness' });
-  assert.equal(current.surface.components.find((c: any) => c.type === 'StatusBanner').tone, 'positive');
+  assert.equal(current.surface.components.find((c: any) => c.type === 'StatusBanner').tone, 'success');
   const modifiers: Array<(record: any) => void> = [
     record => { record.memory[0].cycleId = 'another-cycle'; },
     record => { record.memory[0].afterValue = 0; },
@@ -735,4 +843,716 @@ test('Stateless MCP JSON-RPC exposes the seven tools over HTTP and stdio and kee
   assert.equal(byId.get(22)?.result.structuredContent.loops[0].goalId, 'goal-mcp');
   assert.equal(byId.get(23)?.result.isError, true);
   assert.match(byId.get(23)?.result.content[0].text, /write-gated/);
+});
+
+test('generate and regenerate share validation, metadata and stage-scoped reset; GET never asks', async () => {
+  let calls = 0;
+  const { api } = await startApi(undefined, async () => { calls++; return JSON.stringify(surface); });
+  const path = '/api/loopx/goal-surfaces/live';
+  const initial = await api(path);
+  assert.equal(initial.source, 'synthesized');
+  assert.equal(initial.generation.status, 'idle');
+  assert.equal(initial.reactive, false);
+  assert.deepEqual(initial.governance, { owner: 'workbench_local_budget', hourlyUsed: 0, hourlyLimit: 6,
+    minIntervalMs: 60_000, reactiveAuthorized: false, authorizedPair: null });
+  assert.deepEqual(initial.generation.governance, initial.governance);
+  assert.equal(initial.revision, 0);
+  assert.equal(initial.overrideStateHash, null);
+  for (const body of [{ instruction: 'x'.repeat(501) }, { agent: 1 }, { reactive: 'yes' }, { stage: 'unknown' }]) {
+    await api(path + '/generate', { body, status: 400 });
+  }
+  assert.equal(calls, 0);
+  const first = await api(path + '/generate', { body: { agent: 'custom', model: 'm', reactive: true, instruction: 'x'.repeat(500) } });
+  assert.equal(first.source, 'agent_override');
+  assert.equal(first.deduped, false);
+  assert.equal(first.revision, 1);
+  assert.equal(first.authoredBy, 'custom');
+  assert.equal(first.generation.status, 'ready');
+  assert.equal(first.generation.model, 'm');
+  assert.equal(first.reactive, true);
+  assert.deepEqual(first.governance, { owner: 'workbench_local_budget', hourlyUsed: 0, hourlyLimit: 6,
+    minIntervalMs: 60_000, reactiveAuthorized: true, authorizedPair: { agent: 'custom', model: 'm' } });
+  const status = await api(path + '?stage=explore&generation=1');
+  assert.deepEqual(status.governance, first.governance);
+  assert.deepEqual(status.generation.governance, first.governance);
+  assert.equal(first.stateHash, initial.stateHash);
+  assert.equal(first.overrideStateHash, first.stateHash);
+  const saved = await api(path);
+  for (const key of ['revision', 'authoredBy', 'stateHash', 'overrideStateHash', 'reactive', 'generation', 'surface']) {
+    assert.deepEqual(saved[key], first[key]);
+  }
+  const other = await api(path + '/action', {
+    body: { actionId: 'regenerate_surface', payload: { stage: 'review', reactive: false } },
+  });
+  assert.equal(other.stage, 'review');
+  assert.equal(other.source, 'agent_override');
+  assert.equal(other.reactive, false);
+  assert.equal(other.authoredBy, 'local');
+  assert.equal(other.generation.status, 'ready');
+  assert.equal(other.deduped, false);
+  assert.notEqual(other.stateHash, first.stateHash);
+  await api(path + '/action', { body: { actionId: 'reset_surface', payload: { stage: 'invalid' } }, status: 400 });
+  assert.equal((await api(path + '?stage=review')).source, 'agent_override');
+  const reset = await api(path + '/action', { body: { actionId: 'reset_surface', payload: { stage: 'review' } } });
+  assert.equal(reset.stage, 'review');
+  assert.equal(reset.source, 'synthesized');
+  assert.equal(reset.generation.status, 'idle');
+  assert.equal((await api(path + '?stage=explore')).source, 'agent_override');
+  await api(path + '/action', { body: { actionId: 'reset_surface' } });
+  assert.equal((await api(path + '?stage=explore')).source, 'synthesized');
+  assert.equal(calls, 2);
+});
+
+test('HTTP governance readback reflects reactive authorization and the reserved hourly attempt', async () => {
+  const h = await startApi(undefined, async () => JSON.stringify(surface));
+  const path = '/api/loopx/goal-surfaces/live';
+  const before = await h.api(path);
+  assert.deepEqual(before.governance, { owner: 'workbench_local_budget', hourlyUsed: 0, hourlyLimit: 6,
+    minIntervalMs: 60_000, reactiveAuthorized: false, authorizedPair: null });
+  const loop = await h.service.create({ goalId: 'live', template: 'custom', runInitialProbe: false });
+  const authorized = await h.api(path + '/generate', { body: { agent: 'alpha', model: 'a', reactive: true } });
+  assert.deepEqual(authorized.governance, { owner: 'workbench_local_budget', hourlyUsed: 0, hourlyLimit: 6,
+    minIntervalMs: 60_000, reactiveAuthorized: true, authorizedPair: { agent: 'alpha', model: 'a' } });
+  await h.service.ingestSignal(loop.id, { title: 'Synthetic signal' });
+  await h.generator!.maybeGenerateReactive('live', () => 1);
+  const reserved = await h.api(path);
+  assert.deepEqual(reserved.governance, { owner: 'workbench_local_budget', hourlyUsed: 1, hourlyLimit: 6,
+    minIntervalMs: 60_000, reactiveAuthorized: true, authorizedPair: { agent: 'alpha', model: 'a' } });
+});
+
+for (const change of [{ agent: 'beta' }, { model: 'b' }, { reactive: false }, { instruction: '' }]) {
+  test(`concurrent generate joins equal options and rejects a different ${Object.keys(change)[0]} before the first reply`, async t => {
+    const started = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<string>();
+    const calls: Parameters<ThreadManager['askOnce']>[] = [];
+    const { api, service, generator } = await startApi(undefined, async (...args) => {
+      calls.push(args);
+      started.resolve();
+      return reply.promise;
+    });
+    const path = '/api/loopx/goal-surfaces/concurrent';
+    const body = { instruction: 'wide', agent: 'alpha', model: 'a', reactive: true };
+    const first = api(path + '/generate', { body });
+    await started.promise;
+    const entered = Promise.withResolvers<void>();
+    const generate = generator!.generate.bind(generator);
+    t.mock.method(generator!, 'generate', (...args: Parameters<typeof generate>) => {
+      entered.resolve();
+      return generate(...args);
+    });
+    const same = api(path + '/generate', { body });
+    await entered.promise;
+    try {
+      const conflict = await Promise.race([
+        api(path + '/generate', { body: { ...body, ...change }, status: 409 }),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('conflict waited for the model')), 2000).unref()),
+      ]);
+      assert.equal(conflict.code, 'generation_conflict');
+    } finally {
+      reply.resolve(JSON.stringify(surface));
+    }
+    assert.equal((await first).deduped, false);
+    assert.equal((await same).deduped, true);
+    const saved = await api(path);
+    assert.deepEqual([saved.revision, saved.reactive, saved.generation.agent, saved.generation.model], [1, true, 'alpha', 'a']);
+    const record = service.surfaceStore.readOverride('concurrent', 'explore');
+    assert.deepEqual([record.revision, record.generatorAgent, record.generatorModel], [1, 'alpha', 'a']);
+    assert.deepEqual(calls.map(([agent, , opts]) => [agent, opts?.model]), [['alpha', 'a']]);
+  });
+}
+
+async function readSurfaces(base: string, goalId?: string, scoped = false) {
+  const path = scoped ? '/api/loopx/goals/' + encodeURIComponent(goalId!) + '/surface/events'
+    : '/api/stream' + (goalId ? '?goalId=' + encodeURIComponent(goalId) : '');
+  const response = await fetch(base + path, { signal: AbortSignal.timeout(10_000) });
+  assert.equal(response.status, 200);
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  return {
+    close: () => reader.cancel(),
+    async next(): Promise<SurfaceChange> {
+      for (;;) {
+        const end = buffer.indexOf('\n\n');
+        if (end === -1) {
+          const { value, done } = await reader.read();
+          if (done) throw new Error('SSE closed before expected event');
+          buffer += value;
+          continue;
+        }
+        const frame = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        if (scoped && frame.startsWith('event: ')) {
+          const change = JSON.parse(frame.split('data: ')[1]);
+          const name = ['ready', 'reset'].includes(change.status) ? 'surface_updated' : 'generation';
+          assert.ok(frame.startsWith('event: ' + name + '\n'));
+          return change;
+        }
+        if (!frame.includes('event: goal_surface.changed\n')) continue;
+        const event = JSON.parse(frame.split('data: ')[1]);
+        assert.equal(event.type, 'goal_surface.changed');
+        return event.data;
+      }
+    },
+  };
+}
+
+test('async admission precedes Core and Agent, dedupes and rejects conflicts before broadcasting the saved revision', { timeout: 5000 }, async t => {
+  const detail = Promise.withResolvers<object>();
+  const reply = Promise.withResolvers<string>();
+  const asked = Promise.withResolvers<void>();
+  let calls = 0;
+  const { api, base, service } = await startApi(undefined, async () => {
+    calls++;
+    asked.resolve();
+    return reply.promise;
+  }, () => detail.promise);
+  t.after(() => { detail.resolve({}); reply.resolve(JSON.stringify(surface)); });
+  const stream = await readSurfaces(base);
+  t.after(() => stream.close());
+  const path = '/api/loopx/goal-surfaces/g';
+  const body = { async: true, stage: 'review', instruction: 'wide', agent: 'alpha', model: 'a', reactive: true };
+  const start = performance.now();
+  const first = await api(path + '/generate', { body, status: 202 });
+  t.diagnostic('async POST ms: ' + (performance.now() - start).toFixed(2));
+  assert.deepEqual([first.accepted, first.deduped, first.source, first.generation.status, first.generation.agent, first.generation.model],
+    [true, false, 'synthesized', 'generating', 'alpha', 'a']);
+  assert.equal((await stream.next()).status, 'generating');
+  assert.equal(calls, 0);
+  const progress = await api(path + '?stage=review&generation=1');
+  assert.deepEqual(progress, { goalId: 'g', stage: 'review', generation: first.generation, governance: first.governance });
+  const same = await api('/api/loopx/goals/g/surface/generate', { body, status: 202 });
+  assert.deepEqual([same.accepted, same.deduped, same.generation.status], [true, true, 'generating']);
+  detail.resolve({ title: 'Current Goal' });
+  await asked.promise;
+  for (const change of [{ agent: 'beta' }, { model: 'b' }, { instruction: '' }, { reactive: false }]) {
+    const conflict = await api(path + '/generate', { body: { ...body, ...change }, status: 409 });
+    assert.equal(conflict.code, 'generation_conflict');
+  }
+  assert.equal(service.surfaceStore.readOverride('g', 'review').surface, null);
+  reply.resolve(JSON.stringify(surface));
+  const ready = await stream.next();
+  assert.deepEqual([ready.goalId, ready.stage, ready.status, ready.source, ready.revision, ready.authoredBy],
+    ['g', 'review', 'ready', 'agent_override', 1, 'alpha']);
+  assert.equal((await api(path + '?stage=review')).generation.status, 'ready');
+  assert.equal(service.surfaceStore.readOverride('g', 'review').revision, 1);
+  assert.equal(calls, 1);
+});
+
+test('async validation rejects bad options and unavailable selections before acceptance, wait keeps the final response', async () => {
+  let calls = 0;
+  const { api, models, generator } = await startApi(undefined, async () => { calls++; return JSON.stringify(surface); });
+  const path = '/api/loopx/goals/g/surface/generate';
+  for (const body of [{ async: 1 }, { async: true, wait: 'no' }, { async: true, instruction: 1 }]) {
+    await api(path, { body, status: 400 });
+  }
+  models.length = 0;
+  assert.equal((await api(path, { body: { async: true, agent: 'missing' }, status: 409 })).code, 'no_surface_agent');
+  assert.equal((await api(path, { body: { async: true, agent: 'alpha', reactive: true }, status: 409 })).code, 'no_surface_model');
+  assert.equal(calls, 0);
+  assert.equal(generator!.statusOf('g', 'explore').status, 'idle');
+  const result = await api(path, { body: { wait: true, async: true } });
+  assert.equal(result.generation.status, 'ready');
+  assert.equal(calls, 1);
+});
+
+test('scoped SSE broadcasts safe background failure and keeps the previous layout', async t => {
+  const { api, base } = await startApi(undefined, async () => { throw new Error('adapter exited code=1 /private/script'); });
+  const path = '/api/loopx/goal-surfaces/g';
+  const before = await api(path, { method: 'PUT', body: { surface } });
+  const stream = await readSurfaces(base, 'g', true);
+  t.after(() => stream.close());
+  await api(path + '2', { method: 'PUT', body: { surface } });
+  const result = await api(path + '/generate', { body: { async: true, agent: 'alpha' }, status: 202 });
+  assert.equal(result.generation.status, 'generating');
+  assert.equal((await stream.next()).status, 'generating');
+  const failed = await stream.next();
+  assert.deepEqual([failed.status, failed.error, failed.detail, failed.revision], ['failed', 'generation_failed', 'alpha: exit 1', before.revision]);
+  const after = await api(path);
+  assert.deepEqual(after.surface, before.surface);
+  assert.equal(after.revision, before.revision);
+  assert.deepEqual([after.generation.status, after.generation.agent, after.generation.model, after.generation.detail],
+    ['failed', 'alpha', 'a', failed.detail]);
+  await api(path, { method: 'PUT', body: { surface } });
+  assert.equal((await stream.next()).status, 'ready');
+});
+
+test('POST, live SSE and the next read expose the same safe generation failure', async t => {
+  const { api, base } = await startApi(undefined, async () => { throw new Error('adapter exited code=1 /private/script'); });
+  const path = '/api/loopx/goal-surfaces/live';
+  const stream = await readSurfaces(base);
+  t.after(() => stream.close());
+  const failure = await api(path + '/generate', { body: { agent: 'alpha' }, status: 502 });
+  assert.equal(failure.code, 'generation_failed');
+  assert.equal(failure.detail, 'alpha: exit 1');
+  assert.equal((await stream.next()).status, 'generating');
+  assert.equal((await stream.next()).detail, failure.detail);
+  assert.equal((await api(path)).generation.detail, failure.detail);
+});
+
+test('live SSE carries generation, failure, MCP, inspector and reset through the same stream', async t => {
+  let reply = JSON.stringify(surface);
+  const { api, base, service } = await startApi(undefined, async () => reply);
+  const path = '/api/loopx/goal-surfaces/live';
+  const stream = await readSurfaces(base);
+  t.after(() => stream.close());
+  const generated = await api(path + '/generate', { body: {} });
+  const start = await stream.next();
+  assert.equal(start.status, 'generating');
+  assert.equal(start.source, 'synthesized');
+  assert.equal(start.goalId, 'live');
+  const ready = await stream.next();
+  assert.equal(ready.status, 'ready');
+  assert.equal(ready.stage, 'explore');
+  assert.equal(ready.source, 'agent_override');
+  assert.equal(ready.revision, generated.revision);
+  assert.equal(ready.stateHash, generated.overrideStateHash);
+  reply = 'invalid';
+  const rejected = await api(path + '/generate', { body: {}, status: 422 });
+  assert.equal(rejected.code, 'invalid_generated_surface');
+  assert.ok(rejected.errors.length);
+  assert.equal((await stream.next()).status, 'generating');
+  assert.equal((await stream.next()).status, 'failed');
+  const retained = await api(path);
+  assert.equal(retained.revision, generated.revision);
+  assert.equal(retained.generation.status, 'failed');
+  const result = await api('/api/loopx/stitch-mcp?goalId=live&write=1', {
+    body: { jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'goal_surface_put', arguments: { goalId: 'live', stage: 'explore', surface } } },
+  });
+  assert.equal(result.result.isError, false);
+  const mcp = await stream.next();
+  assert.equal(mcp.status, 'ready');
+  assert.equal(mcp.authoredBy, 'mcp');
+  assert.equal(mcp.revision, generated.revision + 1);
+  assert.equal(service.surfaceStore.readOverride('live', 'explore').trigger, 'mcp');
+  assert.equal((await api(path)).generation.status, 'idle');
+  const put = await api(path, { method: 'PUT', body: { surface, authoredBy: 'inspector' } });
+  const event = await stream.next();
+  assert.equal(event.status, 'ready');
+  assert.equal(event.revision, put.revision);
+  assert.equal(event.authoredBy, 'inspector');
+  await api(path + '/action', { body: { actionId: 'reset_surface' } });
+  const reset = await stream.next();
+  assert.equal(reset.status, 'reset');
+  assert.equal(reset.source, 'synthesized');
+});
+
+test('only a live subscription to the changed Goal permits refresh, even with other pages connected', async t => {
+  let calls = 0;
+  const { service, api, base, closed, clock } = await startApi(undefined, async () => { calls++; return JSON.stringify(surface); });
+  const goal = 'watching/a & b';
+  const first = await service.create({ goalId: goal, template: 'custom', runInitialProbe: false });
+  await api('/api/loopx/goal-surfaces/' + encodeURIComponent(goal) + '/generate', { body: { reactive: true } });
+  const other = await readSurfaces(base, 'other');
+  t.after(() => other.close());
+  const ingest = (title: string) => api(`/api/loopx/stitch-loops/${first.id}/ingest`, { body: { title } });
+  await ingest('only another Goal is open');
+  assert.equal(calls, 1);
+  const general = await readSurfaces(base);
+  t.after(() => general.close());
+  await ingest('general stream');
+  assert.equal(calls, 1);
+  const stream = await readSurfaces(base, goal);
+  try {
+    await ingest('new');
+    let event = await stream.next();
+    while (event.status === 'ready') event = await stream.next();
+    assert.equal(event.status, 'generating');
+    assert.equal((await stream.next()).status, 'ready');
+    assert.equal(calls, 2);
+  } finally {
+    await stream.close();
+  }
+  await closed;
+  clock.now += 60_000;
+  await ingest('unwatched again');
+  assert.equal(calls, 2);
+});
+
+for (const missing of ['agent', 'model']) {
+  test(`reactive HTTP generation pins the chosen pair and stops for an unavailable ${missing}`, async t => {
+    const calls: unknown[] = [];
+    const { api, base, service, clock, alpha, models } = await startApi(undefined, async (agent, _, opts) => {
+      calls.push([agent, opts?.model]);
+      return JSON.stringify(surface);
+    });
+    const loop = await service.create({ goalId: 'pinned', template: 'custom', runInitialProbe: false });
+    const path = '/api/loopx/goal-surfaces/pinned';
+    await api(path + '/generate', { body: { agent: 'alpha', model: 'a', reactive: true } });
+    const stream = await readSurfaces(base, 'pinned');
+    t.after(() => stream.close());
+    for (let i = 1; i <= 3; i++) {
+      clock.now += 60_000;
+      if (i === 3) {
+        if (missing === 'agent') alpha.available = false;
+        else models[0].id = 'replacement';
+      }
+      await api(`/api/loopx/stitch-loops/${loop.id}/ingest`, { body: { title: 'change ' + i } });
+      const saved = await api(path);
+      assert.equal(saved.revision, Math.min(i + 1, 3));
+      if (i === 3) {
+        assert.equal(saved.generation.status, 'failed');
+        assert.equal(saved.generation.error, `reactive_${missing}_unavailable`);
+      }
+    }
+    assert.deepEqual(calls, Array(3).fill(['alpha', 'a']));
+  });
+}
+
+test('six rolling HTTP refreshes still block the seventh after reopening the same storage', async t => {
+  const calls: unknown[] = [];
+  const ask: ThreadManager['askOnce'] = async (agent, _, opts) => {
+    calls.push([agent, opts?.model]);
+    return JSON.stringify(surface);
+  };
+  const first = await startApi(undefined, ask);
+  const loop = await first.service.create({ goalId: 'budget', template: 'custom', runInitialProbe: false });
+  const path = '/api/loopx/goal-surfaces/budget';
+  const ingest = `/api/loopx/stitch-loops/${loop.id}/ingest`;
+  await first.api(path + '/generate', { body: { agent: 'alpha', model: 'a', reactive: true } });
+  const stream = await readSurfaces(first.base, 'budget');
+  t.after(() => stream.close());
+  for (let i = 0; i < 6; i++) {
+    first.clock.now = i * 60_000;
+    await first.api(ingest, { body: { title: 'change ' + i } });
+    assert.equal(calls.length, i + 2);
+  }
+  first.clock.now += 60_000;
+  await first.api(ingest, { body: { title: 'limited' } });
+  assert.equal(calls.length, 7);
+  const reopened = await startApi(undefined, ask, undefined, first.dataDir);
+  reopened.clock.now = first.clock.now;
+  const next = await readSurfaces(reopened.base, 'budget');
+  t.after(() => next.close());
+  await reopened.api(ingest, { body: { title: 'still limited' } });
+  assert.equal((await reopened.api(path)).revision, 7);
+  assert.equal(calls.length, 7);
+  reopened.clock.now = 3_600_000;
+  await reopened.api(ingest, { body: { title: 'one slot freed' } });
+  assert.equal((await reopened.api(path)).revision, 8);
+  assert.deepEqual(calls, Array(8).fill(['alpha', 'a']));
+});
+
+test('Goal surfaces read scoped Core trees independently of status and never forward tree writes', async t => {
+  const goalId = 'tree/a & b';
+  const path = '/api/loopx/goal-surfaces/' + encodeURIComponent(goalId);
+  const reads: string[] = [];
+  let mode = 'normal';
+  let revision = 3;
+  const core = createServer((req, res) => {
+    reads.push(req.method + ' ' + req.url);
+    if (mode === 'unavailable') return req.socket.destroy();
+    if (mode === 'slow') return;
+    res.end(JSON.stringify({
+      ok: mode !== 'error', goal_id: mode === 'foreign' ? 'different' : goalId, provider_revision: 'private-revision',
+      goal_acceptance_contract: { acceptance_tree: {
+        schema_version: 'loopx_goal_acceptance_tree_v0', goal_id: goalId, revision, objective: 'Test quality',
+        capability_profile: { active_tier: 'owner_gated', paired_abba_active: true, out_of_tree_seal_active: true, l4_stall_branching_active: true },
+        gates: [{ id: 'quality', verdict: 'failed', check_argv: ['private-check'], counterexample_ref: '/private/example' }],
+        pending_owner_gate: { gate_id: 'quality', reason: 'Needs review' },
+        turn_guidance: { kind: 'blocked_m1_prerequisite', failing_gates: [{ id: 'quality' }] },
+        metrics: [{ id: 'score', ratchet: { best_value: 9 }, history: [{ value: 9, status: 'promoted' }] }],
+      } },
+      mounted_verify_tree: { schema_version: 'mounted_verify_tree_explorer_v0',
+        public_pack: { pack_id: 'public', suites: [{ id: 'one', path: 'checks/one' }] },
+        external_packs: [{ pack_id: 'extra', repository: '/private/repo', local_path: '/private/location',
+          description: 'source C:\\private\\repo', suites: [{ id: 'two', path: '/private/suite', domain: 'search' }] }],
+        total_external_packs: 1, total_external_suites: 1, unbound_external_pack_ids: ['extra'] },
+    }));
+  });
+  servers.push(core);
+  await new Promise<void>(resolve => core.listen(0, '127.0.0.1', resolve));
+  const cliData = { goal_filter: goalId, run_history: { goals: [{ id: goalId, acceptance_observation: {
+    goal_id: goalId, guards: [{ reason: 'Need independent check', evidence_required: 'Replay', todo_id: 'check' }],
+  } }] }, attention_queue: { items: [{ goal_id: goalId, goal_channel_projection: { display_name: 'Full title' } }] } };
+  const makeService = (status: object) => new LoopxService({
+    dataDir: scratch, dirs: new Workdirs([]), adapters: new Map(),
+    core: new URL(`http://127.0.0.1:${(core.address() as AddressInfo).port}`),
+    cli: { command: [process.execPath, '-e', `console.log(JSON.stringify(${JSON.stringify(status)}))`, '--'] },
+  });
+  let service = makeService(cliData);
+  const { api, base } = await startApi(undefined, async () => JSON.stringify({
+    ...surface, components: [{ id: 'root', type: 'Stack', children: ['packs', 'tree'] },
+      { id: 'tree', type: 'AcceptanceTreeCard', tree: { $bind: '/acceptanceTree' } },
+      { id: 'packs', type: 'VerifyTreeExplorer', mounted: { $bind: '/mountedVerifyTree' } }],
+  }), id => service.goalSurfaceDetail(id));
+  const review = () => api(path + '?stage=review');
+  const result = await review();
+  assert.deepEqual(reads, ['GET /api/chat/goal-acceptance?goal_id=tree%2Fa%20%26%20b']);
+  const { goal, acceptanceTree: tree, mountedVerifyTree: mounted } = result.dataModel;
+  assert.equal(goal.title, 'Full title');
+  assert.deepEqual(result.dataModel.verifySummary, { packStatus: 'attached', passedGates: 0, totalGates: 1,
+    guards: [{ reason: 'Need independent check', evidenceRequired: 'Replay', todoId: 'check' }] });
+  assert.equal(mounted.publicPack.verifiedSuiteCount, 0, 'no SHA receipt cannot count as verified');
+  assert.equal(tree.revision, revision);
+  assert.equal(tree.objective, 'Test quality');
+  assert.equal(tree.activeTier, 'owner_gated');
+  assert.equal(tree.firstScreenMode, 'climbing_curve');
+  assert.ok(tree.pairedAbbaActive && tree.outOfTreeSealActive && tree.l4BranchingActive);
+  assert.equal(tree.pendingOwnerGate.gateId, 'quality');
+  assert.deepEqual(tree.turnGuidance.failingGateIds, ['quality']);
+  assert.equal(tree.metrics[0].history[0].value, 9);
+  assert.equal(mounted.publicPack.suites[0].path, 'checks/one');
+  assert.equal(mounted.externalPacks[0].suites[0].path, 'two');
+  assert.deepEqual(mounted.unboundExternalPackIds, ['extra']);
+  assert.doesNotMatch(JSON.stringify(result), /private|check_argv|local_path/);
+  for (const actionId of ['resolve-tree-gate', 'bind-mounted-packs', 'run-tree']) {
+    const error = await api(path + '/action', { status: 400, body: { actionId } });
+    assert.match(error.error, /disallowed actionId/);
+  }
+  assert.equal(reads.length, 1);
+  for (mode of ['unavailable', 'slow', 'foreign', 'error']) {
+    const degraded = await review();
+    assert.equal(degraded.dataModel.goal.title, 'Full title', mode);
+    assert.equal(degraded.dataModel.acceptanceTree, undefined);
+    assert.equal(degraded.dataModel.mountedVerifyTree, undefined);
+    assert.ok(!degraded.surface.components.some((c: { type: string }) => c.type.includes('Tree')));
+  }
+  mode = 'normal';
+  service = makeService({});
+  const watch = () => api(path + '?stage=watch');
+  assert.equal((await watch()).stage, 'watch');
+  const watchReads = reads.length;
+  await watch();
+  assert.equal(reads.length, watchReads);
+  revision++;
+  const stream = await readSurfaces(base);
+  t.after(() => stream.close());
+  const generated = await api(path + '/generate', { body: { stage: 'review' } });
+  assert.equal((await stream.next()).status, 'generating');
+  const ready = await stream.next();
+  assert.equal(ready.status, 'ready');
+  assert.equal(ready.stateHash, generated.stateHash);
+  assert.equal(generated.dataModel.goal.title, goalId);
+  assert.equal(generated.dataModel.acceptanceTree.revision, revision);
+  revision++;
+  const updated = await review();
+  assert.deepEqual(updated.surface.components[0].children, ['packs', 'tree']);
+  assert.equal(updated.overrideStateHash, ready.stateHash);
+  assert.notEqual(updated.stateHash, ready.stateHash);
+  assert.equal(updated.dataModel.acceptanceTree.revision, revision);
+  assert.ok(reads.every(request => request.startsWith('GET ')));
+});
+
+test('HTTP POST /generate rejects conflicting reactive write-intent with 409 instead of 202 deduped and verifies SQLite grants + SSE refresh', async t => {
+  const readGrant = (dataDir: string, goalId: string) => {
+    const db = new DatabaseSync(join(dataDir, 'goal-surfaces', 'reactive.db'), { readOnly: true });
+    try {
+      const row = db.prepare('SELECT agent, model FROM grants WHERE goal = ?').get(goalId) as
+        | { agent: string; model: string }
+        | undefined;
+      return row ? { agent: row.agent, model: row.model } : null;
+    } finally {
+      db.close();
+    }
+  };
+
+  let gate: PromiseWithResolvers<string> | null = null;
+  let started: PromiseWithResolvers<void> | null = null;
+  const calls: Array<[string, string | null | undefined]> = [];
+  const { api, base, service, dataDir, clock } = await startApi(undefined, async (agent, _, opts) => {
+    calls.push([agent, opts?.model]);
+    if (gate) {
+      started?.resolve();
+      const answer = await gate.promise;
+      gate = null;
+      return answer;
+    }
+    return JSON.stringify(surface);
+  });
+  const loop = await service.create({ goalId: 'demo', template: 'custom', runInitialProbe: false });
+  const path = '/api/loopx/goal-surfaces/demo';
+  const ingest = `/api/loopx/stitch-loops/${loop.id}/ingest`;
+
+  // Seed persisted reactive grant alpha/a.
+  await api(path + '/generate', { body: { agent: 'alpha', model: 'a', instruction: 'wide', reactive: true } });
+  assert.deepEqual(readGrant(dataDir, 'demo'), { agent: 'alpha', model: 'a' });
+  const stream = await readSurfaces(base, 'demo');
+  t.after(() => stream.close());
+
+  // Order 1: omitted-reactive held in flight, concurrent explicit reactive:true + async:true gets 409 (not 202 deduped).
+  started = Promise.withResolvers<void>();
+  gate = Promise.withResolvers<string>();
+  const omittedFlight = api(path + '/generate', { body: { agent: 'beta', model: 'b', instruction: 'wide' } });
+  await started.promise;
+  const conflict1 = await api(path + '/generate', {
+    status: 409,
+    body: { agent: 'beta', model: 'b', instruction: 'wide', reactive: true, async: true },
+  });
+  assert.equal(conflict1.code, 'generation_conflict');
+  gate.resolve(JSON.stringify(surface));
+  await omittedFlight;
+  assert.deepEqual(readGrant(dataDir, 'demo'), { agent: 'alpha', model: 'a' });
+  clock.now += 60_000;
+  await api(ingest, { body: { title: 'after-omitted' } });
+  const afterOmitted = await api(path);
+  assert.equal(afterOmitted.generation.error, 'reactive_authorization_changed');
+  assert.equal(calls.length, 2);
+
+  // Order 2 + same-intent control: explicit reactive:true held in flight rejects omitted with 409, joins explicit async with 202 deduped,
+  // persists beta/b, and next viewer refresh succeeds (ready, call count increments).
+  started = Promise.withResolvers<void>();
+  gate = Promise.withResolvers<string>();
+  const explicitFlight = api(path + '/generate', { body: { agent: 'beta', model: 'b', instruction: 'wide', reactive: true } });
+  await started.promise;
+  const conflict2 = await api(path + '/generate', {
+    status: 409,
+    body: { agent: 'beta', model: 'b', instruction: 'wide', async: true },
+  });
+  assert.equal(conflict2.code, 'generation_conflict');
+  const joined = await api(path + '/generate', {
+    status: 202,
+    body: { agent: 'beta', model: 'b', instruction: 'wide', reactive: true, async: true },
+  });
+  assert.equal(joined.accepted, true);
+  assert.equal(joined.deduped, true);
+  gate.resolve(JSON.stringify(surface));
+  await explicitFlight;
+  assert.deepEqual(readGrant(dataDir, 'demo'), { agent: 'beta', model: 'b' });
+  clock.now += 60_000;
+  await api(ingest, { body: { title: 'after-explicit' } });
+  const afterExplicit = await api(path);
+  assert.equal(afterExplicit.generation.status, 'ready');
+  assert.equal(calls.length, 4);
+  assert.deepEqual(calls.at(-1), ['beta', 'b']);
+});
+
+test('HTTP POST /generate rejects explicit reactive:false onto an in-flight omitted request after cross-stage enable and dedupes matching explicit-off requests', async () => {
+  let gate: PromiseWithResolvers<string> | null = null;
+  let started: PromiseWithResolvers<void> | null = null;
+  const calls: Array<[string, string | null | undefined]> = [];
+  const { api, service } = await startApi(undefined, async (agent, prompt, opts) => {
+    calls.push([agent, opts?.model]);
+    if (gate && prompt.includes('explore')) {
+      started?.resolve();
+      const answer = await gate.promise;
+      gate = null;
+      return answer;
+    }
+    return JSON.stringify(surface);
+  });
+
+  const path = '/api/loopx/goal-surfaces/off-demo';
+  assert.equal(service.surfaceStore.getReactiveEnabled('off-demo'), false);
+
+  // Hold explore(omit) in flight, enable reactive via review(reactive:true), then verify explore(reactive:false, async:true) gets 409.
+  started = Promise.withResolvers<void>();
+  gate = Promise.withResolvers<string>();
+  const omittedExplore = api(path + '/generate', {
+    body: { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide' },
+  });
+  await started.promise;
+
+  await api(path + '/generate', {
+    body: { stage: 'review', agent: 'alpha', model: 'a', reactive: true },
+  });
+  assert.equal(service.surfaceStore.getReactiveEnabled('off-demo'), true);
+
+  const conflictOff = await api(path + '/generate', {
+    status: 409,
+    body: { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', reactive: false, async: true },
+  });
+  assert.equal(conflictOff.code, 'generation_conflict');
+
+  gate.resolve(JSON.stringify(surface));
+  await omittedExplore;
+  assert.equal(service.surfaceStore.getReactiveEnabled('off-demo'), true);
+
+  // Retrying explicit reactive:false succeeds and persists false.
+  await api(path + '/generate', {
+    body: { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', reactive: false },
+  });
+  assert.equal(service.surfaceStore.getReactiveEnabled('off-demo'), false);
+  assert.equal(calls.length, 3);
+
+  // Control: matching concurrent explicit reactive:false requests dedupe (202 accepted + deduped) and run the model once.
+  started = Promise.withResolvers<void>();
+  gate = Promise.withResolvers<string>();
+  const firstOff = api(path + '/generate', {
+    body: { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', reactive: false },
+  });
+  await started.promise;
+  const dedupedOff = await api(path + '/generate', {
+    status: 202,
+    body: { stage: 'explore', agent: 'alpha', model: 'a', instruction: 'wide', reactive: false, async: true },
+  });
+  assert.equal(dedupedOff.accepted, true);
+  assert.equal(dedupedOff.deduped, true);
+  gate.resolve(JSON.stringify(surface));
+  await firstOff;
+  assert.equal(calls.length, 4);
+  assert.equal(service.surfaceStore.getReactiveEnabled('off-demo'), false);
+});
+
+test('HTTP cross-stage A -> B -> A reactive re-authorization recovers on the same data hash without poisoning failedHash', async t => {
+  const readReactiveDb = (dataDir: string, goalId: string) => {
+    const db = new DatabaseSync(join(dataDir, 'goal-surfaces', 'reactive.db'), { readOnly: true });
+    try {
+      const grant = db.prepare('SELECT agent, model FROM grants WHERE goal = ?').get(goalId) as
+        | { agent: string; model: string }
+        | undefined;
+      const attempts = db.prepare('SELECT at FROM attempts WHERE goal = ? ORDER BY at').all(goalId) as
+        Array<{ at: number }>;
+      return { grant: grant ? { agent: grant.agent, model: grant.model } : null, attempts: attempts.length };
+    } finally {
+      db.close();
+    }
+  };
+
+  const calls: Array<[string, string | null | undefined]> = [];
+  const { api, base, service, dataDir, clock, generator } = await startApi(undefined, async (agent, _, opts) => {
+    calls.push([agent, opts?.model]);
+    return JSON.stringify(surface);
+  });
+  const loop = await service.create({ goalId: 'recover-demo', template: 'custom', runInitialProbe: false });
+  const path = '/api/loopx/goal-surfaces/recover-demo';
+  const ingest = `/api/loopx/stitch-loops/${loop.id}/ingest`;
+
+  // 1. Explore authorizes alpha/a (rev 1), review switches Goal grant to beta/b (rev 2).
+  const exploreV1 = await api(path + '/generate', {
+    body: { stage: 'explore', agent: 'alpha', model: 'a', reactive: true },
+  });
+  assert.equal(exploreV1.revision, 1);
+  assert.deepEqual(readReactiveDb(dataDir, 'recover-demo'), { grant: { agent: 'alpha', model: 'a' }, attempts: 0 });
+
+  const reviewB = await api(path + '/generate', {
+    body: { stage: 'review', agent: 'beta', model: 'b', reactive: true },
+  });
+  assert.equal(reviewB.revision, 2);
+  assert.deepEqual(readReactiveDb(dataDir, 'recover-demo'), { grant: { agent: 'beta', model: 'b' }, attempts: 0 });
+
+  // 2. Keep a live viewer on explore and emit a new signal -> pre-flight mismatch rejects with 0 reactive calls.
+  const stream = await readSurfaces(base, 'recover-demo');
+  t.after(() => stream.close());
+  await api(ingest, { body: { title: 'signal-mismatch' } });
+  const rejected = await api(path + '?stage=explore');
+  assert.equal(rejected.revision, 1);
+  assert.equal(rejected.generation.status, 'failed');
+  assert.equal(rejected.generation.error, 'reactive_authorization_changed');
+  assert.equal(calls.length, 2);
+  assert.deepEqual(readReactiveDb(dataDir, 'recover-demo'), { grant: { agent: 'beta', model: 'b' }, attempts: 0 });
+
+  // 3. Re-authorize alpha/a via review (rev 3), advance 1h + 1ms, and trigger reactive check on the same data hash.
+  const reviewA = await api(path + '/generate', {
+    body: { stage: 'review', agent: 'alpha', model: 'a', reactive: true },
+  });
+  assert.equal(reviewA.revision, 3);
+  assert.deepEqual(readReactiveDb(dataDir, 'recover-demo'), { grant: { agent: 'alpha', model: 'a' }, attempts: 0 });
+
+  clock.now += 3_600_001;
+  await generator!.maybeGenerateReactive('recover-demo', () => 1);
+  const recovered = await api(path + '?stage=explore');
+  assert.equal(recovered.revision, 4);
+  assert.equal(recovered.generation.status, 'ready');
+  assert.equal(recovered.generation.error, undefined);
+  assert.equal(calls.length, 4);
+  assert.deepEqual(calls.at(-1), ['alpha', 'a']);
+  assert.deepEqual(readReactiveDb(dataDir, 'recover-demo'), { grant: { agent: 'alpha', model: 'a' }, attempts: 1 });
+
+  // 4. Triggering again with the same unchanged data hash does not spend another model call.
+  clock.now += 60_000;
+  await generator!.maybeGenerateReactive('recover-demo', () => 1);
+  assert.equal((await api(path + '?stage=explore')).revision, 4);
+  assert.equal(calls.length, 4);
+  assert.deepEqual(readReactiveDb(dataDir, 'recover-demo'), { grant: { agent: 'alpha', model: 'a' }, attempts: 1 });
 });

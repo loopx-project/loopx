@@ -1,6 +1,6 @@
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
-import {requireBoolean, requireJsonObject} from "../runtime_decode.ts";
+import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
 import {boundVisionBaselineAdmission} from "./vision_baseline_admission.ts";
 
@@ -153,6 +153,31 @@ function quotaEffectiveAction(facts: RunFacts, decision: RunDecision): string {
   if (facts.state === "focus_wait" || facts.state === "waiting" || facts.quota_focus_wait)
     return EffectiveAction.BLOCKED_WAIT;
   return EffectiveAction.QUOTA_SKIP;
+}
+
+/** Narrow an already admitted Quota decision using a qualified prior attempt.
+ * A quiet wait has no rejected basis. Neither branch can grant a new Turn. */
+export function replanFollowup(decision: JsonObject, attempt: number | null, rejected: {
+  obligation: unknown; deliveredObligation: unknown; context: unknown; deliveredContext: unknown;
+} | null): JsonObject {
+  if (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1
+      || decision.should_run !== true || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
+      || jsonObject(decision.scheduler_hint)?.action !== "run_now") return {};
+  if (rejected !== null) {
+    const live = jsonObject(decision.autonomous_replan_obligation);
+    const packet = jsonObject(decision.replan_action_packet);
+    const obligation = packet?.obligation_id, context = jsonObject(live?.replan_context)?.context_id;
+    const stride = jsonObject(packet?.stride_control);
+    if (typeof obligation !== "string" || !obligation || obligation !== live?.obligation_id
+        || obligation !== stride?.reference_obligation_id || obligation !== rejected.obligation
+        || obligation !== rejected.deliveredObligation || typeof context !== "string" || !context
+        || context !== stride.reference_context_id || typeof rejected.context !== "string" || !rejected.context
+        || rejected.context !== rejected.deliveredContext || context === rejected.context) return {};
+    // Honor the fresh grant once. Further failures on the obligation still
+    // back off, even if its context keeps changing on each attempt.
+    if (attempt === 1) return {recheck_after_seconds: 0};
+  }
+  return {recheck_after_seconds: 60 * Math.min(60, 2 ** Math.min(attempt - 1, 6))};
 }
 
 function applyGoalOverrides(facts: RunFacts, decision: RunDecision): void {

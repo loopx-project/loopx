@@ -125,15 +125,16 @@ export class AgentHandoff {
         requireHandoff(!parked && !schedules && !resume && !autoHandover, 'continuation');
         if (autoContinue) {
           await this.core.cadence(source);
-          const session = await this.core.activate(ready, async () => {
+          const { session, autoContinue: running } = await this.core.activate(ready, async () => {
             // Preserve the release fence for fresh proof until an enable can actually be sent.
             await this.verifyPause(manager, id, ready);
             if (ready.phase !== 'activating') save({ ...ready, phase: 'activating', autoContinue });
           });
+          if (!running) await this.verifyPause(manager, id, ready);
           manager.observeActivity(id, session.last_activity_at ?? session.updated_at);
-        } else {
-          await this.verifyPause(manager, id, ready);
+          return { handoff: save({ ...ready, phase: 'completed', autoContinue: running }) };
         }
+        await this.verifyPause(manager, id, ready);
         return { handoff: save({ ...ready, phase: 'completed', autoContinue }) };
       };
       if (checkpoint?.phase === 'activating') checkpoint = await this.core.recoverActivation(checkpoint);
@@ -162,10 +163,11 @@ export class AgentHandoff {
           checkpoint = save({ ...checkpoint, phase: 'reading', sessionId });
         } catch (err) {
           // Only a definitive pre-creation refusal permits a fresh selection. Retain ambiguous outcomes.
-          if (subscriptionSlot && err instanceof CoreError && err.status === 424 && err.code === 'model_auth_unavailable') {
+          const conflict = err instanceof CoreError && err.status === 409 && err.code === 'managed_session_conflict';
+          if (conflict || (subscriptionSlot && err instanceof CoreError && err.status === 424 && err.code === 'model_auth_unavailable')) {
             this.bindings.update(id, { handoff: undefined });
             manager.announceLoopx(id);
-            requireHandoff(false, 'subscription');
+            requireHandoff(false, conflict ? 'conflict' : 'subscription');
           }
           throw err;
         }
@@ -194,7 +196,10 @@ export class AgentHandoff {
         if (!checkpoint.turnId) {
           requireHandoff(!view.active_turn && !view.session.active_turn_id || view.messages.some(m => m.role === 'user' && m.text === command), 'busy');
           const firstAttempt = checkpoint.promptDigest === undefined;
-          checkpoint = save({ ...checkpoint, promptDigest: promptDigest(command) });
+          // Only a fresh proof on the unchanged receiver may replace the previous proof's timestamp.
+          const renew = firstAttempt && checkpoint.receiverUpdatedAt && checkpoint.receiverUpdatedAt === view.session.updated_at;
+          checkpoint = save({ ...checkpoint, promptDigest: promptDigest(command),
+            ...(renew && { receiverUpdatedAt: undefined }) });
           let turnId: string;
           try {
             turnId = await this.core.submit(checkpoint, command);
@@ -210,7 +215,10 @@ export class AgentHandoff {
           }
           checkpoint = save({ ...checkpoint, turnId });
         }
-        await this.waitForReading(checkpoint);
+        const stamp = await this.waitForReading(checkpoint);
+        if (autoContinue && stamp?.trim() && !checkpoint.receiverUpdatedAt) {
+          checkpoint = save({ ...checkpoint, receiverUpdatedAt: stamp });
+        }
       }
       const { native: current, home } = await this.source(manager, id, checkpoint);
       requireHandoff(current.revision === revision, 'changed');
@@ -226,7 +234,15 @@ export class AgentHandoff {
         save(nextReading(checkpoint));
         requireHandoff(false, 'unread');
       }
-      if (autoContinue) await this.core.prepare(checkpoint);
+      if (autoContinue) {
+        const stamp = view.session.updated_at;
+        if (stamp?.trim() && !checkpoint.receiverUpdatedAt) checkpoint = save({ ...checkpoint, receiverUpdatedAt: stamp });
+        const guarded = await this.core.prepare(checkpoint);
+        if (guarded || checkpoint.guardLaunch) {
+          requireHandoff(guarded && stamp?.trim() && checkpoint.receiverUpdatedAt, 'receiver');
+          checkpoint = { ...checkpoint, guardLaunch: true };
+        }
+      }
       requireHandoff(manager.handoffIdle(id) && manager.getThread(id).agentSessionId === origin.sessionId, 'busy');
       requireHandoff((await nativeSource(origin, current.path)).revision === revision, 'changed');
       checkpoint = save({ ...checkpoint, phase: 'releasing', autoContinue, sourceUpdatedAt: native.updatedAt });
@@ -255,7 +271,7 @@ export class AgentHandoff {
     let interval = 1500;
     for (;;) {
       const view = await this.core.receiver(checkpoint);
-      if (!view.active_turn && !view.session.active_turn_id) return;
+      if (!view.active_turn && !view.session.active_turn_id) return view.session.updated_at;
       requireHandoff(view.session.active_turn_id === checkpoint.turnId, 'receiver');
       requireHandoff(Date.now() < until, 'pending');
       await delay(interval);

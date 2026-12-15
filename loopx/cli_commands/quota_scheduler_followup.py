@@ -3,6 +3,7 @@ from ..control_plane.quota.effective_action import EffectiveAction
 
 import argparse
 from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
 
 from ..capabilities.explore.composition_frontier import (
@@ -17,7 +18,7 @@ from ..control_plane.quota.heartbeat_receipt import (
     heartbeat_receipt_settlement_replan_obligation_id,
     heartbeat_receipt_settlement_todo_id,
 )
-from ..control_plane.quota.live_decision import build_live_quota_should_run_decision
+from ..control_plane.quota.live_decision import build_live_quota_should_run_decision, read_live_quota_snapshot
 from ..control_plane.quota.scheduler_ack import (
     record_quota_scheduler_failure_for_decision,
 )
@@ -90,6 +91,7 @@ def build_scheduler_followup_payload(
     status_payload: dict[str, object],
     args: argparse.Namespace,
     *,
+    status_reloader: Callable[[], dict[str, object]] | None = None,
     registry_path: Path,
     runtime_root: Path,
     turn_instance_id: str | None,
@@ -139,9 +141,9 @@ def build_scheduler_followup_payload(
             if host_observation.get("available") is True else ""
         )
 
-    before_decision = _build_scheduler_followup_decision(
-        status_payload,
-        args,
+    decide = partial(
+        _build_scheduler_followup_decision,
+        args=args,
         registry_path=registry_path,
         runtime_root=runtime_root,
         heartbeat_receipt=heartbeat_receipt,
@@ -155,6 +157,7 @@ def build_scheduler_followup_payload(
         operator_inbox_urgency_projector=operator_inbox_urgency_projector,
         goal_ref=goal_ref,
     )
+    status_payload, before_decision = read_live_quota_snapshot(status_payload, decide, status_reloader)
     receipt_todo_id = (
         heartbeat_receipt_settlement_todo_id(heartbeat_receipt)
         if heartbeat_receipt

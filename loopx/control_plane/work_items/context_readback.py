@@ -248,7 +248,9 @@ def attach_work_context(payload: dict[str, Any], *, registry_path: Path,
         selected["_context_text_sha256"] = selected_text_snapshot
     results = [dict(item) for item in (hook_dispatch or {}).get("contexts", [])]
     todo_id = plan.get("todo_id")
-    acceptance_navigation = context_navigation and (
+    # Both complete Turn callers need the same provider-scoped outcome map
+    # as progressive Quota. Request it once at their common read boundary.
+    acceptance_navigation = (context_navigation or inline_goal_source) and (
         todo_id is not None or payload.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
     )
     for read in reads:

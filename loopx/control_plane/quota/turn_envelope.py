@@ -609,8 +609,8 @@ def prepare_context_delivery(
         continuity=dict(continuity) if continuity is not None else None)
     if native_projection is not None:
         source["native_projection"] = dict(native_projection)
-        if include_initial_read_plan:
-            source["include_initial_read_plan"] = True
+    if include_initial_read_plan:
+        source["include_initial_read_plan"] = True
     if include_vision_detail:
         source["include_vision_detail"] = True
     if include_goal_acceptance_detail:
@@ -647,7 +647,7 @@ def selection_inbox(decision: Mapping[str, Any], agent_id: str) -> dict[str, Any
 
 
 def prepare_progressive_context(context: Mapping[str, Any], *, source_reference: Mapping[str, Any],
-                                surface: str = "quota_packet",
+                                surface: str = "quota_packet", scope: Mapping[str, Any] | None = None,
                                 include_initial_read_plan: bool = False,
                                 initial_read: bool = False,
                                 include_vision_detail: bool = False,
@@ -656,6 +656,7 @@ def prepare_progressive_context(context: Mapping[str, Any], *, source_reference:
     """Stateless IO adapter to the same typed presentation owner; no Delta identity."""
     source: dict[str, Any] = dict(
         context=dict(context), native_projection=dict(source_reference), surface=surface,
+        **({"scope": dict(scope)} if scope is not None else {}),
         **({"include_initial_read_plan": True} if include_initial_read_plan else {}),
         **({"initial_read": True} if initial_read else {}),
         **({"include_vision_detail": True} if include_vision_detail else {}),

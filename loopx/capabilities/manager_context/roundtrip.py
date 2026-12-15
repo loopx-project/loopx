@@ -230,6 +230,7 @@ def report(
     request_revision=None,
     remaining_work=None,
     private_return_only=False,
+    expected_previous_result_key=None,
 ):
     """Chat audience adapter; the shared Inbox owns result validation/persistence."""
     if scope is None and registry is not None:
@@ -257,6 +258,7 @@ def report(
                 request_revision=request_revision,
                 remaining_work=remaining_work,
                 private_return_only=private_return_only,
+                expected_previous_result_key=expected_previous_result_key,
             )
     original_route = _registered_chat_route(root, request_id)
     row = _entry(root, goal_id, agent_id, request_id, scope=scope, include_peer=original_route is None)
@@ -294,6 +296,8 @@ def report(
             attachments=attachments,
             request_revision=request_revision,
             remaining_work=remaining_work,
+            expected_previous_result_key=expected_previous_result_key,
+            include_replay=private_return_only,
         ),
         "status": (
             "queued_for_requester"
@@ -496,7 +500,7 @@ def _saved_answer_rows(messages, message_id, expected_turn_id):
 
 def project_chat_session_snapshot(root, store, session_id, *, registry,
                                   message_limit=None, message_cursor=None, message_order=None, turn_id=None, report_message_id=None,
-                                  resume_from=None, project_history_messages=None, include_turn_error=False):
+                                  resume_from=None, project_history_messages=None, include_turn_error=False, project_page=None):
     """Project return delivery state into one existing Chat snapshot."""
 
     turn = None
@@ -551,6 +555,8 @@ def project_chat_session_snapshot(root, store, session_id, *, registry,
         visible_ids = {row.get("message_id") for row in snapshot["messages"]}
         projected = [row for row in projected if row.get("message_id") in visible_ids]
     snapshot["messages"] = deepcopy(projected) if (page is not None or report_message_id is not None) else projected
+    if project_page is not None:
+        snapshot["messages"] = project_page(snapshot["messages"], context_messages)
     if page is not None:
         snapshot["message_page"] = page["message_page"]
     return snapshot
@@ -631,7 +637,7 @@ def _visible_history_page_digest(session_id, offset, messages):
 
 
 def read_chat_history_selection(root, store, session_id, *, registry, selection, project_provider,
-                                project_history_messages=None):
+                                project_history_messages=None, project_page=None):
     """Compose the same provider projections for page reads and suffix proof."""
     from .chat_history import MAX_KNOWN_HISTORY_MESSAGES
     basis = selection["known_history"]
@@ -641,7 +647,7 @@ def read_chat_history_selection(root, store, session_id, *, registry, selection,
             message_order=selection.get("message_order"),
             turn_id=selection["turn_id"], project_history_messages=project_history_messages,
             report_message_id=selection["report_message_id"],
-            include_turn_error=selection["task_scope"] is not None)
+            include_turn_error=selection["task_scope"] is not None, project_page=project_page)
         snapshot["messages"] = project_provider(snapshot["messages"])
         if selection["message_limit"] == 200 and selection["turn_id"] is None and selection.get("message_order") != "tail":
             page = snapshot["message_page"]
@@ -654,7 +660,7 @@ def read_chat_history_selection(root, store, session_id, *, registry, selection,
     resume = {"schema_version": "loopx_chat_history_resume_v1"}
     restart = {"ok": True, **resume, "status": "restart"}
     snapshot = project_chat_session_snapshot(root, store, session_id, registry=registry, resume_from=count,
-        project_history_messages=project_history_messages)
+        project_history_messages=project_history_messages, project_page=project_page)
     if snapshot is None or len(snapshot["messages"]) > MAX_KNOWN_HISTORY_MESSAGES:
         return restart
     messages = project_provider(snapshot["messages"])
