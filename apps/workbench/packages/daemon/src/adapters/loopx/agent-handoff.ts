@@ -10,6 +10,7 @@ import { codexWakeStopped, locateSession } from './attached-sessions.js';
 import type { LoopxBindings } from './binding.js';
 import { CoreError, registeredGoalRoot } from './core.js';
 import { HandoffCore, handoffFailure, requireHandoff, type HandoffCheckpoint, type HandoffTarget } from './handoff-core.js';
+import { modelValue, type HandoffDestination, type TransferSelection } from './handoff-destination.js';
 import { nativeSource, pinSession, prepareSession, readSession } from './session-reader.js';
 import type { LoopxDeps } from './service.js';
 import type { LoopxCli } from './status.js';
@@ -42,7 +43,8 @@ export class AgentHandoff {
   private readonly running = new Set<string>();
   private readonly core: HandoffCore;
 
-  constructor(private readonly deps: LoopxDeps, private readonly bindings: LoopxBindings, core: URL, private readonly cli: LoopxCli) {
+  constructor(private readonly deps: LoopxDeps, private readonly bindings: LoopxBindings, core: URL,
+    private readonly cli: LoopxCli, private readonly reviewedAgent: (executor: string) => string | undefined) {
     this.core = new HandoffCore(core, cli);
   }
 
@@ -79,22 +81,32 @@ export class AgentHandoff {
       && (await nativeSource(source, path)).revision === revision, 'changed');
   }
 
+  private async preflight(manager: ThreadManager, destinations: HandoffDestination[], choice: TransferSelection) {
+    const target = destinations.find(d => d.id === choice.executor);
+    const agent = this.reviewedAgent(choice.executor);
+    requireHandoff(choice.confirmUnrestricted === true && target?.available && target.unrestricted && agent, 'destination');
+    const models = (await manager.listModels(agent, true)).filter(m => m.id === choice.model);
+    const efforts: string[] = models[0]?.efforts ?? [];
+    requireHandoff(models.length === 1 && this.reviewedAgent(choice.executor) === agent
+      && (choice.effort === null ? !target.legacy && !efforts.length : efforts.includes(choice.effort)), 'destination');
+  }
+
   async preview(manager: ThreadManager, id: string) {
     try {
       let previous = this.bindings.get(id)?.handoff;
       if (previous?.phase === 'activating') previous = await this.core.recoverActivation(previous);
       if (previous?.phase === 'completed') return { handoff: previous, cadence: await this.core.cadence(previous.source) };
-      if (previous?.phase === 'activating') {
+      if (previous?.phase === 'activating' || previous?.transferFrom) {
         return { handoff: previous, agentId: previous.source.agentId, goalId: previous.source.goalId,
           revision: previous.revision, updatedAt: previous.sourceUpdatedAt, cadence: await this.core.cadence(previous.source),
           models: [{ id: previous.model, label: previous.model, efforts: [previous.effort] }] };
       }
       const { origin, native, hostWake } = await this.source(manager, id, previous);
-      const [models, cadence, subscriptionSlots] = await Promise.all([
+      const [{ models, destinations }, cadence, subscriptionSlots] = await Promise.all([
         this.core.options(origin.goalId), this.core.cadence(origin), this.core.subscriptions(),
       ]);
       return { agentId: origin.agentId, goalId: origin.goalId, revision: native.revision, updatedAt: native.updatedAt,
-        continuation: { hostWake, ...manager.handoffContinuation(id) }, models, cadence, subscriptionSlots, handoff: previous };
+        continuation: { hostWake, ...manager.handoffContinuation(id) }, models, destinations, cadence, subscriptionSlots, handoff: previous };
     } catch (err) { throw handoffFailure(err); }
   }
 
@@ -102,7 +114,12 @@ export class AgentHandoff {
     requireHandoff(input && typeof input.model === 'string' && typeof input.effort === 'string' && typeof input.revision === 'string'
       && (input.autoContinue === undefined || typeof input.autoContinue === 'boolean')
       && (input.subscriptionSlot === undefined || typeof input.subscriptionSlot === 'string' && !!input.subscriptionSlot)
-      && Object.keys(input).every(k => ['revision', 'model', 'effort', 'autoContinue', 'subscriptionSlot'].includes(k)), 'selection');
+      && Object.keys(input).every(k => ['revision', 'model', 'effort', 'autoContinue', 'subscriptionSlot', 'destination'].includes(k)), 'selection');
+    const { destination } = input;
+    requireHandoff(destination === undefined || (destination && destination.confirmUnrestricted === true
+      && modelValue(destination.executor) && modelValue(destination.model)
+      && (destination.effort === null || modelValue(destination.effort))
+      && Object.keys(destination).every(k => ['executor', 'model', 'effort', 'confirmUnrestricted'].includes(k))), 'destination');
     requireHandoff(!this.running.has(id), 'busy');
     this.running.add(id);
     const save = (handoff: HandoffCheckpoint) => {
@@ -115,7 +132,9 @@ export class AgentHandoff {
       let checkpoint = this.bindings.get(id)?.handoff;
       const { model, effort, revision, subscriptionSlot } = input;
       requireHandoff(!checkpoint || checkpoint.subscriptionSlot === subscriptionSlot, 'subscription');
-      requireHandoff(!checkpoint || checkpoint.model === model && checkpoint.effort === effort, 'selection');
+      requireHandoff(!checkpoint || checkpoint.destination?.executor === destination?.executor
+        && checkpoint.destination?.model === destination?.model && checkpoint.destination?.effort === destination?.effort
+        && checkpoint.model === model && checkpoint.effort === effort, 'selection');
       if (checkpoint?.phase === 'completed') return { handoff: checkpoint };
       const autoContinue = input.autoContinue ?? checkpoint?.autoContinue ?? true;
       requireHandoff(checkpoint?.autoContinue == null || autoContinue === checkpoint.autoContinue, 'selection');
@@ -123,6 +142,15 @@ export class AgentHandoff {
         const { source } = ready;
         const { parked, schedules, resume, autoHandover } = manager.handoffContinuation(id);
         requireHandoff(!parked && !schedules && !resume && !autoHandover, 'continuation');
+        if (destination && !ready.transferredAt) {
+          const pending = ready;
+          ready = save(await this.core.transfer(pending, async () => {
+            const { destinations } = await this.core.options(source.goalId);
+            await this.preflight(manager, destinations, destination);
+            await this.verifyPause(manager, id, pending);
+          }));
+          manager.observeActivity(id, ready.transferredAt);
+        }
         if (autoContinue) {
           await this.core.cadence(source);
           const { session, autoContinue: running } = await this.core.activate(ready, async () => {
@@ -150,14 +178,20 @@ export class AgentHandoff {
       }
       const { origin, native } = await this.source(manager, id, checkpoint);
       requireHandoff(revision === native.revision, 'changed');
-      const [models] = await Promise.all([this.core.options(origin.goalId), this.core.cadence(origin)]);
+      if (checkpoint?.transferFrom) {
+        requireHandoff(checkpoint.revision === revision && checkpoint.phase === 'releasing' && destination, 'changed');
+        await this.core.unbind(origin, 'verify');
+        return await finish(checkpoint);
+      }
+      const [{ models, destinations }] = await Promise.all([this.core.options(origin.goalId), this.core.cadence(origin)]);
       requireHandoff(models.some(m => m.id === model && m.efforts.includes(effort)), 'selection');
       requireHandoff(checkpoint?.phase !== 'creating', 'conflict');
       if (subscriptionSlot) requireHandoff((await this.core.subscriptions()).includes(subscriptionSlot), 'subscription');
+      if (destination) await this.preflight(manager, destinations, destination);
       const prepared = await prepareSession(native);
       if (!checkpoint) {
         // Persist before sending: an unknown creation outcome must never create a second receiver.
-        checkpoint = save({ phase: 'creating', source: origin, model, effort, revision, subscriptionSlot, autoContinue, sourceUpdatedAt: native.updatedAt, clientTurnId: randomUUID() });
+        checkpoint = save({ phase: 'creating', source: origin, model, effort, revision, subscriptionSlot, autoContinue, destination, sourceUpdatedAt: native.updatedAt, clientTurnId: randomUUID() });
         try {
           const sessionId = await this.core.create(checkpoint);
           checkpoint = save({ ...checkpoint, phase: 'reading', sessionId });
@@ -216,7 +250,7 @@ export class AgentHandoff {
           checkpoint = save({ ...checkpoint, turnId });
         }
         const stamp = await this.waitForReading(checkpoint);
-        if (autoContinue && stamp?.trim() && !checkpoint.receiverUpdatedAt) {
+        if ((autoContinue || destination) && stamp?.trim() && !checkpoint.receiverUpdatedAt) {
           checkpoint = save({ ...checkpoint, receiverUpdatedAt: stamp });
         }
       }
@@ -234,10 +268,14 @@ export class AgentHandoff {
         save(nextReading(checkpoint));
         requireHandoff(false, 'unread');
       }
-      if (autoContinue) {
+      if (autoContinue || destination) {
         const stamp = view.session.updated_at;
         if (stamp?.trim() && !checkpoint.receiverUpdatedAt) checkpoint = save({ ...checkpoint, receiverUpdatedAt: stamp });
         const guarded = await this.core.prepare(checkpoint);
+        if (destination) {
+          requireHandoff(guarded && !view.native.continuation_paused, 'prepare');
+          await this.preflight(manager, (await this.core.options(origin.goalId)).destinations, destination);
+        }
         if (guarded || checkpoint.guardLaunch) {
           requireHandoff(guarded && stamp?.trim() && checkpoint.receiverUpdatedAt, 'receiver');
           checkpoint = { ...checkpoint, guardLaunch: true };
@@ -255,7 +293,10 @@ export class AgentHandoff {
       await this.core.unbind(origin, 'verify');
       const { session } = await this.core.verify(checkpoint, true);
       requireHandoff(origin.host !== 'codex-app' || codexWakeStopped(home, origin.sessionId), 'host_wake');
-      if (!autoContinue) manager.observeActivity(id, session.last_activity_at ?? session.updated_at);
+      if (destination) {
+        requireHandoff(checkpoint.guardLaunch && session.updated_at && session.updated_at === checkpoint.receiverUpdatedAt, 'receiver');
+        checkpoint = save({ ...checkpoint, transferFrom: session.updated_at });
+      } else if (!autoContinue) manager.observeActivity(id, session.last_activity_at ?? session.updated_at);
       return await finish(checkpoint);
     } catch (err) {
       throw handoffFailure(err);

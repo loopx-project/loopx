@@ -15,7 +15,7 @@ import { AttachedSessions, handoffHost, nativeHost } from './attached-sessions.j
 import { ManagedSessions, localCore, type ManagedAddress } from './managed-sessions.js';
 import { AgentHandoff } from './agent-handoff.js';
 import { ManagedGoals } from './managed-goals.js';
-import { coreUrl } from './proxy.js';
+import { attachedHandoff, coreUrl } from './proxy.js';
 import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
 import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
 
@@ -175,7 +175,10 @@ export class LoopxService implements LoopxHooks {
     this.core = deps.core ?? coreUrl();
     this.sessions = new ManagedSessions(this.core);
     this.attached = new AttachedSessions(deps, this.bindings);
-    this.handoffs = new AgentHandoff(deps, this.bindings, this.core, cli);
+    this.handoffs = new AgentHandoff(deps, this.bindings, this.core, cli, executor => {
+      const matches = this.capabilities(true).filter(row => row.reviewedLaunch?.executorId === executor);
+      return matches.length === 1 ? matches[0].agent : undefined;
+    });
     this.inlineTurns = new ManagedGoals(this.core, cli, this.bindings);
   }
 
@@ -1505,12 +1508,16 @@ export class LoopxService implements LoopxHooks {
       send(res, 200, await this.attached.read(this.manager, decodeURIComponent(reader[1]), await body(req, 4096)));
       return true;
     }
-    const handoff = /^\/api\/loopx\/agent-handoff\/([^/]+)$/.exec(path);
+    const handoff = attachedHandoff(path);
     if (handoff && (method === 'GET' || method === 'POST')) {
       if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
       const id = decodeURIComponent(handoff[1]);
+      const input = method === 'POST' ? await body(req, 4096) : undefined;
+      if (Boolean(handoff[2]) !== (input?.destination !== undefined) || (handoff[2] && !owner)) {
+        throw new HttpError(403, 'Local owner handoff required', { code: 'handoff_owner' });
+      }
       send(res, 200, method === 'GET' ? await this.handoffs.preview(this.manager, id)
-        : await this.handoffs.apply(this.manager, id, await body(req, 2048)));
+        : await this.handoffs.apply(this.manager, id, input));
       return true;
     }
     if (path === '/api/loopx/health' && method === 'GET') { send(res, 200, await this.health()); return true; }
