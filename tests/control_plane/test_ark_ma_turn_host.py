@@ -266,7 +266,8 @@ def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_
     assert len(client.created_sessions) == 1
     turn1_prompt = client.sent_turns[0]["text"]
     assert "Turn request:" in turn1_prompt
-    assert "The private capture may be unreadable from sandboxed tools." in turn1_prompt
+    assert "not a prerequisite filesystem read for inline evidence" in turn1_prompt
+    assert "Missing or invalid evidence blocks dependent work and closure" in turn1_prompt
     assert "`loopx-project`" in turn1_prompt
     assert "Loaded LoopX workflow skills" not in turn1_prompt
     assert "local-only guidance" not in turn1_prompt

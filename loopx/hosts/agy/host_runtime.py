@@ -35,6 +35,7 @@ from ...command_invocation import loopx_cli_argv
 from ...control_plane.runtime.document_io import fsync_state_directory
 from ...entrypoint import pin_utf8_stdio
 from ...file_lock import exclusive_file_lock
+from ...public_safe_text import HOST_DIAGNOSTIC_CREDENTIAL_PATTERN
 from ..errors import CodexChatAgentError
 from . import AGY_HOST_CAPABILITIES as AGY_HOST_CAPABILITIES
 from . import AGY_STOP_HOOK_TIMEOUT_SECONDS
@@ -76,9 +77,6 @@ _TIMER_WAIT_STEP_TYPES = frozenset({
     "SWARM_WAIT",
 })
 _LOOPX_WAKE_PREFIX = "LoopX managed heartbeat bootstrap"
-_SECRET_TOKEN_RE = re.compile(
-    r"(?i)(?:\bBearer\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:sk|ghp|gho|ghu|ghs|ghr|xox[baprs])[-_][A-Za-z0-9_-]{8,}|\b(?:api[_-]?key|token|csrf[_-]?token|secret|password)\s*[=:]\s*[^\s,;\"']+)"
-)
 _LOCAL_HOME_PATH_RE = re.compile(r"(?:/Users/[^/\s\"']+|/home/[^/\s\"']+|[A-Za-z]:\\Users\\[^\\\s\"']+)")
 _CONVERSATION_RUN_STATE_TO_CASCADE_STATUS: dict[str, str] = {
     "RUN_STATE_IDLE": "CASCADE_RUN_STATUS_IDLE",
@@ -149,9 +147,10 @@ def _admitted(args: argparse.Namespace, *, deadline: float | None = None) -> boo
         env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
     )
     observation = json.loads(read.stdout)
-    if not isinstance(observation, dict) or type(observation.get("should_run")) is not bool:
+    should_run = observation.get("should_run") if isinstance(observation, dict) else None
+    if not isinstance(should_run, bool):
         raise ValueError("scheduler observation requires a boolean admission decision")
-    return observation["should_run"]
+    return should_run
 
 
 class _WatchdogRoute(NamedTuple):
@@ -281,7 +280,7 @@ def _sanitize_stop_error_summary(error: Any, *, max_chars: int = _STOP_ERROR_SUM
     elif error is not None:
         raw = str(error)
     compact = " ".join(raw.split())
-    redacted = _LOCAL_HOME_PATH_RE.sub("~", _SECRET_TOKEN_RE.sub("[REDACTED]", compact))
+    redacted = _LOCAL_HOME_PATH_RE.sub("~", HOST_DIAGNOSTIC_CREDENTIAL_PATTERN.sub("[REDACTED]", compact))
     if len(redacted) > max_chars:
         redacted = redacted[: max_chars - 3].rstrip() + "..."
     return error_type, redacted
@@ -980,8 +979,9 @@ def _step_user_input_text(step: Mapping[str, Any]) -> str | None:
         items = user_input.get("items")
         if isinstance(items, list):
             for entry in items:
-                if isinstance(entry, Mapping) and isinstance(entry.get("text"), str) and entry["text"]:
-                    return entry["text"]
+                item_text = entry.get("text") if isinstance(entry, Mapping) else None
+                if isinstance(item_text, str) and item_text:
+                    return item_text
     text = step.get("text")
     return text if isinstance(text, str) and text else None
 
@@ -1284,12 +1284,13 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         confirmed_unsent = _is_confirmed_unsent_error(exc)
         with _state(args) as state:
             current_inflight = state.get("inflight_inbox_wake")
-            inflight_matches = (
-                isinstance(current_inflight, dict)
-                and current_inflight.get("prompt_sha256") == prompt_sha256
+            matching_wake = (
+                current_inflight
+                if isinstance(current_inflight, dict) and current_inflight.get("prompt_sha256") == prompt_sha256
+                else None
             )
             if confirmed_unsent:
-                if inflight_matches:
+                if matching_wake is not None:
                     state.pop("inflight_inbox_wake", None)
                 if state.get("last_wake_reservation_id") == wake_reservation_id:
                     for key in wake_fields:
@@ -1297,8 +1298,8 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
                             state[key] = prior_snapshot[key]
                         else:
                             state.pop(key, None)
-            elif inflight_matches:
-                current_inflight["state"] = "ambiguous"
+            elif matching_wake is not None:
+                matching_wake["state"] = "ambiguous"
         return {
             "ok": False,
             "action": "send_failed",

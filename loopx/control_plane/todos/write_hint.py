@@ -14,11 +14,11 @@ STANDARD_TODO_WRITE_HINT_RULE = (
 # Non-command Worker disposition requirements preserved when standard Todo CLI
 # authoring rules remain with the outer executor.
 WORKER_OWNER_BLOCKER_DISPOSITION_RULE = (
-    "Verified owner-only blocker: report it for a user_gate even if noted in Next Action; "
-    "non-blocking requests belong in user_action. Split mixed work, isolate the smallest "
-    "blocked Todo, and give the owner the exact blocking action and verification check. "
-    "Before yielding, continue runnable independent work or identify a useful independent "
-    "successor from Goal acceptance; the outer executor records Todos, settles the Turn, "
+    "Verified owner-only blocker: report it for a user_gate even if in Next Action; "
+    "non-blocking → user_action. Split mixed work: isolate the smallest "
+    "blocked Todo with exact blocking action and verification check for the owner. "
+    "First continue runnable independent work or identify an independent "
+    "successor per Goal acceptance. Executor records Todos, settles "
     "and reruns admission."
 )
 

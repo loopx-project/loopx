@@ -17,6 +17,7 @@ from ..goals.activation import goal_is_stopped
 from ..goals.source_session_registry_state import exact_goal_ref, guard_path
 from ..projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
+    decode_registry_snapshot,
     load_project_registry,
 )
 from .peer_mailbox import retry_busy
@@ -53,6 +54,16 @@ class CollaborationGoalScope:
         if self.exact:
             result["goal_ref"] = dict(self.caller_goal_ref or {})
         return result
+
+
+def registered_request_root(registry: Path, supplied: Path | None) -> Path:
+    configured = load_project_registry(registry).get("common_runtime_root")
+    if not isinstance(configured, str) or not configured:
+        raise ValueError("request effect requires its registered runtime root")
+    root = Path(configured).expanduser().resolve()
+    if supplied is not None and supplied.expanduser().resolve() != root:
+        raise ValueError("request effect runtime differs from its source")
+    return root
 
 
 def goal_accepts_collaboration(goal: dict[str, Any]) -> bool:
@@ -138,37 +149,66 @@ def collaboration_goal_scope(
                     operation="collaboration_registry_snapshot",
                 )
             )
-        registry = load_project_registry(registry_path)
-        goal = _registered_goal(
-            registry,
-            goal_id=goal_id,
-            agents=agents,
-            require_active=require_active,
-        )
-        profile = registry.get("profile_id")
-        if profile != SOURCE_SESSION_PROFILE_ID:
-            yield CollaborationGoalScope(
-                registry_path=registry_path,
-                goal_id=goal_id,
-                goal=goal,
-                profile_id=None,
-                caller_goal_ref=None,
-                current_goal_ref=None,
-            )
-            return
-        current = _source_goal_ref(goal_id, goal)
-        yield CollaborationGoalScope(
+        yield _read_goal_scope(registry_path, goal_id, agents, caller_goal_ref, require_active)
+
+
+def _read_goal_scope(
+    registry_path: Path, goal_id: str, agents: tuple[str, ...],
+    caller_goal_ref: dict[str, str] | None, require_active: bool,
+    *, snapshot: bytes | None = None,
+) -> CollaborationGoalScope:
+    registry = (load_project_registry(registry_path) if snapshot is None
+                else decode_registry_snapshot(registry_path, snapshot))
+    goal = _registered_goal(
+        registry,
+        goal_id=goal_id,
+        agents=agents,
+        require_active=require_active,
+    )
+    profile = registry.get("profile_id")
+    if profile != SOURCE_SESSION_PROFILE_ID:
+        return CollaborationGoalScope(
             registry_path=registry_path,
             goal_id=goal_id,
             goal=goal,
-            profile_id=SOURCE_SESSION_PROFILE_ID,
-            caller_goal_ref=_caller_ref(
-                goal_id=goal_id,
-                requested=caller_goal_ref,
-                current=current,
-            ),
-            current_goal_ref=current,
+            profile_id=None,
+            caller_goal_ref=None,
+            current_goal_ref=None,
         )
+    current = _source_goal_ref(goal_id, goal)
+    return CollaborationGoalScope(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        goal=goal,
+        profile_id=SOURCE_SESSION_PROFILE_ID,
+        caller_goal_ref=_caller_ref(
+            goal_id=goal_id,
+            requested=caller_goal_ref,
+            current=current,
+        ),
+        current_goal_ref=current,
+    )
+
+
+@contextmanager
+def observe_collaboration_goal(
+    registry_path: Path, *, goal_id: str, agents: tuple[str, ...],
+) -> Iterator[CollaborationGoalScope]:
+    """Observe without creating lifecycle guards. Discard a racing observation."""
+    from ..hook_runtime.request_scope import current_hook_registry_snapshots
+
+    path = Path(registry_path).expanduser().resolve()
+    # Quota has already read the registry for this hook request. Only the
+    # opening observation can use those bytes. Always recheck against disk.
+    snapshots = current_hook_registry_snapshots()
+    if snapshots is not None and path in snapshots and snapshots[path] is None:
+        raise ValueError("collaboration registry missing at request start")
+    initial = _read_goal_scope(
+        path, goal_id, agents, None, False, snapshot=snapshots.get(path) if snapshots else None,
+    )
+    yield initial
+    if initial != _read_goal_scope(path, goal_id, agents, None, False):
+        raise ValueError("collaboration Goal changed during observation")
 
 
 _Result = TypeVar("_Result")

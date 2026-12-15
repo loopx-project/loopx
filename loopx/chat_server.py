@@ -110,7 +110,7 @@ from .extensions.runtime import (
     resolve_extension_activation,
 )
 from .chat.completed_todos import CompletedTodoPages, CompletedTodoRequestMixin
-from .chat.goal_agent_api import CHAT_GOAL_AGENTS_PATH, handle_list_goal_agent_sessions, handle_register_goal_agent
+from .chat.goal_agent_api import CHAT_GOAL_AGENTS_PATH, handle_list_goal_agent_sessions, handle_register_goal_agent, managed_history_query
 from .presentation.explore_results_api import ExploreResultsRequestMixin
 from .presentation.research_analysis_api import RESEARCH_ANALYSIS_PATH, ResearchAnalysisRequestMixin
 from .presentation.goal_source_routing import (
@@ -762,7 +762,7 @@ class ChatRequestHandler(
     def _session_snapshot(self, session_id: str, *, directory: dict[str, Any] | None = None) -> None:
         try:
             store = self.server.chat_store
-            query = {} if directory is not None else parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            query = managed_history_query(self) if directory is not None else parse_qs(urlparse(self.path).query, keep_blank_values=True)
             selection = parse_chat_history_selection(query, store=store, session_id=session_id)
             session = prepare_chat_history_session(store, session_id, selection,
                 recover_turn=self.server.runtime_controller.recover_exited_turn)

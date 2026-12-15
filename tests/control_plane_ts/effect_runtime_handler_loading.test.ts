@@ -309,8 +309,8 @@ test("runtime loads selected owners without importing unrelated methods", () => 
     const handlers = createEffectRuntimeHandlers({fingerprint: "loading-test",
       requestShutdown: () => { shutdowns++; }});
     const imported = (suffix) => [...loaded].some(url => url.endsWith(suffix));
-    for (const suffix of ["/task_lease_acquire_decision.ts", "/external_evidence.ts", "/performance_diagnosis.ts",
-      "/goal_agent_context.ts", "/goal_capability_organization.ts", "/peer_context.ts",
+    for (const suffix of ["/execution_preparation.ts", "/task_lease_acquire_decision.ts",
+      "/external_evidence.ts", "/performance_diagnosis.ts", "/goal_agent_context.ts", "/goal_capability_organization.ts", "/peer_context.ts",
       "/source_grants.ts", "/execution_identity.ts"]) {
       assert.equal(imported(suffix), false, suffix);
     }

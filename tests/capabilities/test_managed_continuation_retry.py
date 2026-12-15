@@ -51,6 +51,34 @@ def test_codex_idle_requires_original_rollout_no_start_in_failure_window(tmp_pat
         idle(past + ["{"])
 
 
+def test_long_codex_session_checks_the_whole_failure_window(tmp_path, monkeypatch):
+    path = tmp_path / "long.jsonl"
+    monkeypatch.setattr(codex_app_thread_activity, "indexed_active_codex_rollout", lambda *_: path)
+    now = datetime.now(timezone.utc)
+
+    def record(offset, kind, **payload):
+        return json.dumps({"timestamp": (now + timedelta(seconds=offset)).isoformat(),
+                           "type": kind, "payload": payload}) + "\n"
+
+    with path.open("w") as stream:
+        stream.write(record(-4, "session_meta", id="long"))
+        stream.write(record(-3, "event_msg", type="task_started", turn_id="previous"))
+        chunk = record(-2, "response_item", text="a" * (1 << 20))
+        for _ in range(32):
+            stream.write(chunk)
+        stream.write(record(-1, "event_msg", type="task_complete", turn_id="previous"))
+
+    def idle():
+        return codex_thread_idle_during(tmp_path, thread_id="long", started_at=now,
+                                        completed_at=now + timedelta(seconds=3))
+
+    assert idle()
+    with path.open("a") as stream:
+        stream.write(record(1, "event_msg", type="task_started", turn_id="unconfirmed"))
+        stream.write(record(4, "event_msg", type="task_complete", turn_id="unconfirmed"))
+    assert not idle()
+
+
 def _managed_poll(monkeypatch, members):
     store = Mock()
     rows = [{"goal_id": goal, "session_id": sid, "continue_goal": True, "managed_agent_id": "worker"}
@@ -400,8 +428,8 @@ def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_pa
 
     # The journal is a bounded record locator. It cannot qualify an incomplete settlement.
     assert located() == progress
-    # The operation token is caller-chosen, including the last automatic step suffix.
-    step = continuation.DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1
+    # The operation token is caller-chosen, including later progress suffixes.
+    step = 12
     token = f"advancement.manual.progress.{step}"
     answer.update(client_turn_id="managed." + token, _automatic_continuation=False,
                   loopx_request={**saved, "turn_instance_id": "managed-session." + token})
@@ -409,7 +437,7 @@ def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_pa
     assert continuation.should_wake_managed_continuation(answer)
     answer["_automatic_continuation"] = True
     assert located() is None
-    # A newly settled final slot wakes Quota for review, never for manual credit.
+    # A newly settled step wakes Quota for admission, never for manual credit.
     assert continuation.should_wake_managed_continuation(answer)
     del answer["_automatic_continuation"]
     assert located() is None
