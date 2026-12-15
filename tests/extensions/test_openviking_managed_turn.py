@@ -3827,3 +3827,116 @@ def test_refresh_state_suppress_external_sinks_skips_turn_memory_until_authorize
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("config_mode", ["unconfigured", "disabled"])
+def test_quota_spend_slot_does_not_scan_full_rollout_log_when_turn_memory_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    config_mode: str,
+) -> None:
+    """Default-off and enabled=false must never add unbounded load_rollout_events reads during quota spend-slot."""
+    import io
+    from contextlib import redirect_stdout
+    from loopx import rollout_event_log
+    from loopx.cli_runtime import main as loopx_main
+    from tests.control_plane import test_quota_settlement_cli as quota_cli_mod
+
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    project, runtime, registry = quota_cli_mod._write_fixture(tmp_path, provider=provider)
+    if config_mode == "disabled":
+        _write_machine_config(
+            runtime,
+            enabled=False,
+            auto_recall=False,
+            auto_sync=False,
+            commit_on_compaction=False,
+            goal_shared_memory=False,
+            sync_timeout_seconds=10,
+        )
+
+    def _run_json(argv: list[str]) -> dict[str, Any]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = loopx_main(argv)
+        assert rc == 0, buf.getvalue()
+        return json.loads(buf.getvalue())
+
+    turn_id = f"turn-no-scan-{provider}-{config_mode}"
+    decision = _run_json([
+        "--format", "json",
+        "--registry", str(registry),
+        "--runtime-root", str(runtime),
+        "quota", "should-run",
+        "--goal-id", quota_cli_mod.GOAL_ID,
+        "--agent-id", quota_cli_mod.AGENT_ID,
+        "--turn-instance-id", turn_id,
+        "--codex-app",
+        "--context-delivery", "off",
+    ])
+    todo_id = str((decision.get("selected_todo") or {}).get("todo_id") or "")
+    assert todo_id
+    refreshed = _run_json([
+        "--format", "json",
+        "--registry", str(registry),
+        "--runtime-root", str(runtime),
+        "refresh-state",
+        "--project", str(project),
+        "--goal-id", quota_cli_mod.GOAL_ID,
+        "--agent-id", quota_cli_mod.AGENT_ID,
+        "--todo-id", todo_id,
+        "--turn-instance-id", turn_id,
+        "--classification", "gitless_validated_progress",
+        "--delivery-batch-scale", "implementation",
+        "--delivery-outcome", "outcome_progress",
+        "--recommended-action", "Advance bounded validation",
+        "--no-global-sync",
+    ])
+    assert refreshed["ok"] is True
+
+    log_path = rollout_event_log.rollout_event_log_path(runtime, quota_cli_mod.GOAL_ID)
+    extra_lines = [
+        json.dumps(
+            rollout_event_log.build_rollout_event(
+                goal_id=quota_cli_mod.GOAL_ID,
+                agent_id=quota_cli_mod.AGENT_ID,
+                run_id=f"unrelated-val-{idx}",
+                event_kind="validation",
+                status="passed",
+                summary="unrelated validation noise",
+            ),
+            separators=(",", ":"),
+        )
+        for idx in range(3000)
+    ]
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write("\n".join(extra_lines) + "\n")
+
+    orig_load = rollout_event_log.load_rollout_events
+    observed_calls: list[tuple[int | None, int]] = []
+
+    def _tracking_load(path: Path, *, limit: int | None = None) -> list[dict[str, Any]]:
+        rows = orig_load(path, limit=limit)
+        observed_calls.append((limit, len(rows)))
+        return rows
+
+    monkeypatch.setattr(rollout_event_log, "load_rollout_events", _tracking_load)
+    spent = _run_json([
+        "--format", "json",
+        "--registry", str(registry),
+        "--runtime-root", str(runtime),
+        "quota", "spend-slot",
+        "--goal-id", quota_cli_mod.GOAL_ID,
+        "--agent-id", quota_cli_mod.AGENT_ID,
+        "--todo-id", todo_id,
+        "--turn-instance-id", turn_id,
+        "--slots", "1",
+        "--source", "heartbeat",
+        "--execute",
+    ])
+    assert spent["ok"] is True
+    assert "openviking_memory_sync" not in spent
+    unbounded_calls = [call for call in observed_calls if call[0] is None or call[1] > 1000]
+    assert unbounded_calls == [], f"unexpected unbounded rollout reads when turn memory disabled: {observed_calls}"

@@ -1906,10 +1906,12 @@ function readQuotaSettlementFromRequest(
     semantic_replan_guard: semanticReplanGuard,
     writeback_run: includeRecords ? writebackRun : null,
     refresh_recovery: recovery,
-    external_delivery: request.refresh_retry === null ? null : refreshExternalDelivery(
-      request.refresh_retry.external_delivery ?? null, identity, events,
-      recovery?.decision !== "reject" && recovery?.decision !== "repair_receipt",
-    ),
+    external_delivery: request.refresh_retry === null
+      ? refreshExternalDelivery({ suppress: false, resume_key: null }, identity, events, true)
+      : refreshExternalDelivery(
+          request.refresh_retry.external_delivery ?? null, identity, events,
+          recovery?.decision !== "reject" && recovery?.decision !== "repair_receipt",
+        ),
     spend_run: includeRecords ? spendRun : null,
     heartbeat_receipt: includeRecords ? heartbeatReceipt : null,
     ...(includeOriginalPreparedReceipt && originalPreparedReceipt &&
