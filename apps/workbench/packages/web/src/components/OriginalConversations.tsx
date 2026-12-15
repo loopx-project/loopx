@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { VisibleOriginal } from '../update-conversation';
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { formatDateTime, t } from '../i18n';
 import {
@@ -438,6 +439,12 @@ function AgentConversations({
   useEffect(() => {
     if (active && (view.kind === 'history' || view.kind === 'error')) onOpened?.();
   }, [active, view.kind, onOpened]);
+  const visible = useContext(VisibleOriginal);
+  useLayoutEffect(() => {
+    if (!visible || !active || view.kind !== 'history') return;
+    visible.current = selected;
+    return () => { visible.current = null; };
+  }, [visible, active, view.kind, selected]);
   const [refreshError, setRefreshError] = useState(false);
   const [showList, setShowList] = useState(Boolean(matchedLaunch?.launchError));
   const recoveryInstance = directReader && binding?.managedLaunch && !initial ? binding.goalInstanceId ?? null : undefined;
