@@ -1,3 +1,4 @@
+import {executionHolds} from "../work_items/execution_preparation.ts";
 import {COORDINATION_STATE_CONTRACT} from "../coordination/coordination_state_contract.generated.ts";
 import {decodeTodoReadSource, readAgent, readExcludedAgents, readCapabilities, readResume,
   pythonFieldText, pythonFieldIsInteger, pythonFieldIsList, pythonFieldInteger, writeScopes, readScope, readScopes, taskClass} from "./read_codec.ts";
@@ -138,7 +139,7 @@ function claimScope(source: readonly Row[], selected: readonly Row[], agent: str
 }
 
 export function projectQuotaSelection(value: unknown, observedAt: number | null = null,
-  includeGateItems = false): JsonObject {
+  includeGateItems = false, snapshot?: JsonObject): JsonObject {
   const request = requireJsonObject(value, "quota selection");
   const available = request.available === undefined ? undefined : requireStringArray(request.available, "available");
   const source = rows(request.items, available, observedAt), active = rows(request.active_items, available, observedAt), activeExecutable = rows(request.active_executable_items, available, observedAt);
@@ -165,6 +166,14 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
     a.priority - b.priority;
   if (agent && !userMode) open.sort((a, b) => executionRank(a, b) || a.index - b.index);
   const scope = agent && !userMode ? claimScope(blocking, open, agent, profile, diagnostic) : null;
+  // Only a choice can displace another task. For a single target keep the
+  // existing preparation proof or the precise conflict from the lease owner.
+  // Counts and visibility still describe all open work.
+  const advancement = open.filter(row => row.actionable && row.taskClass === "advancement_task");
+  const held = snapshot && advancement.length > 1 && !userMode && agent && observedAt !== null
+    ? new Set(executionHolds(snapshot, payloads(advancement), agent, new Date(observedAt * 1000))) : null;
+  const availableToStart = (row: Row) => !held?.has(String(row.payload.todo_id));
+  const executable = held?.size ? advancement.filter(availableToStart) : advancement;
   const monitors = open.filter(row => row.actionable && row.taskClass === "continuous_monitor");
   const due = supported ? monitors.filter(row => row.due && executableBy(row, agent)) : [];
   const admittedDue = due.filter(row => !row.missing.length);
@@ -206,7 +215,8 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
     user_action_open_items: payloads(actions), other_agent_bound_user_action_items: payloads(otherActions),
     user_action_agent_scope_filter: actionFilter, other_agent_scoped_items: payloads(otherGates),
     agent_scope_filter: gateFilter, open_items: payloads(open), claim_scope: scope,
-    executable_items: payloads(open.filter(row => row.actionable && row.taskClass === "advancement_task")),
+    executable_items: payloads(executable),
+    ...(held?.size && !executable.length ? {all_advancement_held: true} : {}),
     ...(includeGateItems ? {gate_items: payloads(open.filter(row => row.gate))} : {}),
     monitor_items: payloads(monitors), monitor_due_items: payloads(admittedDue),
     ...(observedAt === null ? {} : {monitor_schedule_gap_items: payloads(scheduleGaps)}),
@@ -217,7 +227,7 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
     claimed_open_items: payloads(blocking.filter(row => row.rawClaimed)),
     display_open_items: payloads(userMode ? [...open, ...actions] : open),
     active_next_action_items: active.filter(activeVisible).map(row => row.display),
-    active_next_action_executable_items: activeExecutable.filter(activeVisible).map(row => row.display),
+    active_next_action_executable_items: activeExecutable.filter(row => activeVisible(row) && availableToStart(row)).map(row => row.display),
     open_count: userMode ? open.length + actions.length : scope ? open.length : request.source_open_count,
   }, claim_visibility: claimVisibility};
 }
@@ -420,7 +430,7 @@ function quotaPlanningWire(planning: JsonObject): JsonObject {
 
 /** One quota read boundary composes scope/claim selection, resume, hint
  * visibility and the typed source closure rules. */
-export function projectTodoQuotaPlanning(value: unknown): JsonObject {
+export function projectTodoQuotaPlanning(value: unknown, snapshot?: JsonObject): JsonObject {
   let request = requireJsonObject(value, "quota planning");
   if (request.schema_version === "todo_profile_rank_request_v0") {
     return {rank: quotaProfileRank(requireJsonObject(request.facts, "profile rank facts"))};
@@ -462,7 +472,7 @@ export function projectTodoQuotaPlanning(value: unknown): JsonObject {
     throw new EffectRuntimeRequestError("quota planning clocks must match");
   }
   const resume = projectTodoResumePlanning(request.resume);
-  const selected = projectQuotaSelection(selection, observedAt, now !== null);
+  const selected = projectQuotaSelection(selection, observedAt, now !== null, snapshot);
   const agent = optionalNonEmptyString(selection.agent_id, "agent_id");
   const limit = requireInteger(selection.backlog_limit, "backlog_limit");
   const handoff = hasSourceContract ? handoffGateLanes(request.handoff_items, agent, limit) : {};
@@ -738,6 +748,7 @@ export function composeQuotaSummary(request: JsonObject, planning: JsonObject): 
     source_section: legacy ? truth(value.source_section) ? field("source_section") : "project_asset" : field("source_section"),
     total_count: field(legacy && Object.hasOwn(value, "total") ? "total" : "total_count"),
     open_count: count, work_counts: planning.work_counts,
+    ...(lanes.all_advancement_held === true ? {all_advancement_held: true} : {}),
     done_count: field(legacy && Object.hasOwn(value, "done") ? "done" : "done_count"),
     ...(!legacy ? {deferred_count: field("deferred_count"), source_completeness: planning.source_completeness} : {}),
     first_open_items: lane("display_open_items").slice(0, 3), first_executable_items: lane("executable_items").slice(0, 3),
