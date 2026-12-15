@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+import hashlib
+import json
 import re
 from typing import cast
 
@@ -200,6 +202,24 @@ def agent_scoped_selectable_advancement_todo_ids(
         )
         if (todo_id := normalize_todo_id(item.get("todo_id")))
     }
+
+
+def advancement_snapshot_digest(rows: Sequence[TodoMapping] | None, agent_id: str) -> str | None:
+    """Compare two full Todo sources, never the bounded list of suggested actions."""
+    if rows is None:
+        return None
+    revisions = {}
+    for row in rows:
+        if (row.get("status") != "open" or row.get("task_class") != TODO_TASK_CLASS_ADVANCEMENT
+                or row.get("claimed_by") not in (None, agent_id)):
+            continue
+        tid, content = normalize_todo_id(row.get("todo_id")), row.get("content_revision")
+        if not tid or tid in revisions or not isinstance(content, str) or not content:
+            return None
+        revisions[tid] = (content, row.get("updated_at"), row.get("claimed_by"), row.get("action_kind"))
+    if not revisions:
+        return None
+    return hashlib.sha256(json.dumps(revisions, sort_keys=True).encode()).hexdigest()
 
 
 def todo_scoped_runnable_advancement_count(

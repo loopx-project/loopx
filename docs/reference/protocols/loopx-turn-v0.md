@@ -1020,6 +1020,21 @@ A dangling prepared effect remains owned by the existing provider
 readback protocol; the recovery decision only records that the readback is the
 next required check and does not claim general exactly-once execution.
 
+For a rejected Codex CLI result, use `--resume-turn-key <original-key>`
+with `--retry-failed-turn`. The retry flag alone can plan another Turn.
+If the adapter saved a native session under the resume policy before
+`host_result_contract` failed, the journal records its digest. Recovery
+checks the current binding and rechecks the native session at launch.
+A missing or replaced binding blocks that retry. Older journals gain no
+session identity from the current binding. Explicit fresh iterations and
+independent task validation keep their existing behavior.
+
+中文：Codex CLI 回执校验失败后，使用原 Turn 的 `--resume-turn-key` 配合
+`--retry-failed-turn`。单独传重试标志可能规划新 Turn。续接模式下，如果适配器
+在回执被拒前已保存会话，日志会记录其摘要。恢复时核对当前绑定，派发前再次
+核对原生会话。绑定丢失或替换会阻止此次重试。旧日志不从当前绑定推断原会话，
+显式新建和独立任务校验的行为保持不变。
+
 An `in_progress` Journal without a saved typed result may invoke Host only when
 its durable `host_attempt_count` is exactly zero. A positive, missing or invalid
 counter means `host_outcome_unknown`: recovery is blocked even with

@@ -183,6 +183,117 @@ def restore_missing_worktree(service: Any, session: Mapping[str, Any]) -> None:
         service.store.bind_managed_worktree(row, target, registration, source=source, restored=True)
 
 
+def _repair_evidence(project: Path, guard: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "workspace_repair": {key: guard.get(key) for key in (
+            "should_run", "effective_action", "workspace_repair_allowed", "workspace_guard")},
+        "registered_repository": delivery_workspace_repository(capture_delivery_workspace(project)),
+    }
+
+
+def initial_agy_worktree(controller: Any, scope: Mapping[str, Any]) -> tuple[str, Path, str, str] | None:
+    """Resolve an admitted peer checkout before opening a directory-bound thread.
+
+    Called under the member creation lock only for a conditional new Session.
+    Neither a client-supplied directory nor a registered peer alone permits Git IO.
+    """
+    from uuid import uuid4
+
+    from ...agent_registry import load_goal_from_registry
+    from .steward_commands import native_goal_source
+    from .managed_goal_continuation import _should_run_guard, workspace_repair_decision
+    from .steward_managed_mode import ManagedSessionTurn, _registered_goal_identity, registered_managed_session_identity
+
+    gid, agent = scope["goal_id"], scope["managed_agent_id"]
+    registry, root = native_goal_source(controller, gid)
+    goal = _registered_goal_identity(load_goal_from_registry(registry, gid))
+    if not goal or len(goal["registered_agents"]) < 2:
+        return None
+    sid = uuid4().hex
+    project, target, branch = _location(controller.store, {**scope, "session_id": sid})
+    guard = _should_run_guard(controller, goal_id=gid, agent_id=agent, allowed_reply_routes=(),
+                              workspace=project, turn_host="oar")
+    repair = workspace_repair_decision(
+        ManagedSessionTurn(controller),
+        {"session_id": sid, "goal_id": gid, "agent_id": agent, "workspace_path": str(project)},
+        {**scope, "agent_id": "agy-cli", "executor_endpoint_id": "agy-cli", "adapter_kind": "oar_runtime"},
+        guard, (), first=True,
+    )
+    if not repair:
+        return None
+
+    def admit() -> None:
+        if (controller.closed.is_set() or controller.store.load_session(sid) is not None
+                or native_goal_source(controller, gid) != (registry, root)):
+            raise ValueError("the new managed Session is unavailable")
+        result = registered_managed_session_identity(
+            registry_path=registry, goal_id=gid, agent_id=agent, workspace=project,
+            opening_worktree={"executor": "agy-cli", "session_id": sid,
+                              "goal_instance_id": scope["goal_instance_id"], **_repair_evidence(project, repair)},
+        )
+        if result.get("prepare_worktree") is not True or result.get("channel_id") != scope["channel_id"]:
+            raise ValueError("the managed Goal did not admit the initial checkout")
+
+    admit()
+    # No previous checkout can belong to a freshly allocated identity.
+    registration = _add_checkout(project, target, branch)
+    admit()
+    tip = _git_command_output(target, "rev-parse", "HEAD")
+    if not tip or _registration(project, target, branch) != registration:
+        raise ValueError("the initial managed checkout changed")
+    return sid, target, registration, _branch_source(project, branch, tip)
+
+
+def rollback_unpublished_worktree(
+    store: Any, scope: Mapping[str, Any], sid: str, checkout: tuple[Path, str, str],
+) -> None:
+    """Only for a confirmed closed, fresh thread under the member creation lock.
+
+    Keep the branch. Never force removal or disturb an interrupted publication.
+    Git's normal worktree removal alone does not protect ignored files.
+    """
+    def git(root: Path, *args: str) -> bytes:
+        return subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(root), "-c", "core.fsmonitor=false",
+             "-c", "core.untrackedCache=false", *args],
+            env=workspace_git_environment(), check=True, timeout=10, creationflags=no_console_creationflags(),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        ).stdout
+
+    def unpublished() -> bool:
+        # A partial record also counts as publication. Propagate other IO errors.
+        try:
+            (store.sessions_root / sid).lstat()
+        except FileNotFoundError:
+            return True
+        return False
+
+    try:
+        project, target, branch = _location(store, {**scope, "session_id": sid})
+        original, registration, source = checkout
+        if target != original or _registration(project, target, branch) != registration:
+            return
+        if not unpublished():
+            return
+        tip = _git_command_output(target, "rev-parse", "--verify", "HEAD")
+        if not tip or _branch_source(project, branch, tip) != source or tip != _default_revision(project):
+            return
+        # Skip-worktree and assume-unchanged entries can conceal local changes.
+        if any(not row.startswith(b"H ") for row in git(target, "ls-files", "-v", "-z").split(b"\0") if row):
+            return
+        if git(target, "status", "--porcelain=v1", "-z", "--ignored", "--untracked-files=all", "--ignore-submodules=none"):
+            return
+        if (_registration(project, target, branch) != registration
+                or _git_command_output(target, "rev-parse", "--verify", "HEAD") != tip
+                or not unpublished()):
+            return
+        git(project, "worktree", "remove", "--", str(target))
+        target.parent.rmdir()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # A lock, concurrent edit or ambiguous probe preserves the original error.
+        return
+
+
 def prepare_worktree(service: Any, actor: dict[str, Any], guard: dict[str, Any], *, enrolling: bool = False) -> dict[str, Any]:
     """A dry repair decision permits one checkout and a fresh admission, never a Turn."""
     sid, agent = actor["session_id"], actor["agent_id"]
@@ -195,11 +306,7 @@ def prepare_worktree(service: Any, actor: dict[str, Any], guard: dict[str, Any],
         if request["actor"] != actor:
             raise ValueError("the managed Session changed during workspace admission")
         project, target, branch = _location(service.store, row)
-        evidence = {
-            "workspace_repair": {key: guard.get(key) for key in (
-                "should_run", "effective_action", "workspace_repair_allowed", "workspace_guard")},
-            "registered_repository": delivery_workspace_repository(capture_delivery_workspace(project)),
-        }
+        evidence = _repair_evidence(project, guard)
         if service.admit(request, repair=evidence).get("prepare_worktree") is not True:
             raise ValueError("the managed Session did not admit workspace repair")
         registration = _checkout(project, target, branch)

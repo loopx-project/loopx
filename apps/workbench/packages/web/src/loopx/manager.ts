@@ -1,4 +1,4 @@
-import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, type ManagerWorkStep } from './manager-steps';
+import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, workActions, type ManagerWorkStep } from './manager-steps';
 import { loopxApiPath } from './host-url';
 
 /**
@@ -941,11 +941,12 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
   });
   if (!completed || signal.aborted) throw new Error('Incomplete turn history');
   const steps = [...actions.values()];
+  const commandsAndTools = workActions(steps);
   if (steps.length || !summary?.count) summary = undefined;
   return {
     steps, partial: partial || workWindow.partial, startedAt, endedAt, outcomes: Boolean(summary),
-    count: summary?.count ?? steps.length,
-    failed: summary?.failed ?? steps.filter(step => step.state === 'failed').length,
+    count: summary?.count ?? commandsAndTools.length,
+    failed: summary?.failed ?? commandsAndTools.filter(step => step.state === 'failed').length,
   };
 }
 

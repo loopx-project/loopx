@@ -160,7 +160,7 @@ test('live progress reads scoped dispatches and the bound answer with no Core ac
   add('03', 'idle', 'g', null);
   add('04', 'running', 'g', null);
   add('05', 'failed', 'g', null);
-  add('06', 'failed', 'other', null);
+  add('06', 'failed', 'other', 'main');
   let prompt = '';
   const { api, service } = await startApi(undefined, async (_agent, input) => {
     prompt = String(input);
@@ -853,6 +853,9 @@ test('generate and regenerate share validation, metadata and stage-scoped reset;
   assert.equal(initial.source, 'synthesized');
   assert.equal(initial.generation.status, 'idle');
   assert.equal(initial.reactive, false);
+  assert.deepEqual(initial.governance, { owner: 'workbench_local_budget', hourlyUsed: 0, hourlyLimit: 6,
+    minIntervalMs: 60_000, reactiveAuthorized: false, authorizedPair: null });
+  assert.deepEqual(initial.generation.governance, initial.governance);
   assert.equal(initial.revision, 0);
   assert.equal(initial.overrideStateHash, null);
   for (const body of [{ instruction: 'x'.repeat(501) }, { agent: 1 }, { reactive: 'yes' }, { stage: 'unknown' }]) {
@@ -867,6 +870,11 @@ test('generate and regenerate share validation, metadata and stage-scoped reset;
   assert.equal(first.generation.status, 'ready');
   assert.equal(first.generation.model, 'm');
   assert.equal(first.reactive, true);
+  assert.deepEqual(first.governance, { owner: 'workbench_local_budget', hourlyUsed: 0, hourlyLimit: 6,
+    minIntervalMs: 60_000, reactiveAuthorized: true, authorizedPair: { agent: 'custom', model: 'm' } });
+  const status = await api(path + '?stage=explore&generation=1');
+  assert.deepEqual(status.governance, first.governance);
+  assert.deepEqual(status.generation.governance, first.governance);
   assert.equal(first.stateHash, initial.stateHash);
   assert.equal(first.overrideStateHash, first.stateHash);
   const saved = await api(path);
@@ -893,6 +901,23 @@ test('generate and regenerate share validation, metadata and stage-scoped reset;
   await api(path + '/action', { body: { actionId: 'reset_surface' } });
   assert.equal((await api(path + '?stage=explore')).source, 'synthesized');
   assert.equal(calls, 2);
+});
+
+test('HTTP governance readback reflects reactive authorization and the reserved hourly attempt', async () => {
+  const h = await startApi(undefined, async () => JSON.stringify(surface));
+  const path = '/api/loopx/goal-surfaces/live';
+  const before = await h.api(path);
+  assert.deepEqual(before.governance, { owner: 'workbench_local_budget', hourlyUsed: 0, hourlyLimit: 6,
+    minIntervalMs: 60_000, reactiveAuthorized: false, authorizedPair: null });
+  const loop = await h.service.create({ goalId: 'live', template: 'custom', runInitialProbe: false });
+  const authorized = await h.api(path + '/generate', { body: { agent: 'alpha', model: 'a', reactive: true } });
+  assert.deepEqual(authorized.governance, { owner: 'workbench_local_budget', hourlyUsed: 0, hourlyLimit: 6,
+    minIntervalMs: 60_000, reactiveAuthorized: true, authorizedPair: { agent: 'alpha', model: 'a' } });
+  await h.service.ingestSignal(loop.id, { title: 'Synthetic signal' });
+  await h.generator!.maybeGenerateReactive('live', () => 1);
+  const reserved = await h.api(path);
+  assert.deepEqual(reserved.governance, { owner: 'workbench_local_budget', hourlyUsed: 1, hourlyLimit: 6,
+    minIntervalMs: 60_000, reactiveAuthorized: true, authorizedPair: { agent: 'alpha', model: 'a' } });
 });
 
 for (const change of [{ agent: 'beta' }, { model: 'b' }, { reactive: false }, { instruction: '' }]) {
@@ -994,7 +1019,7 @@ test('async admission precedes Core and Agent, dedupes and rejects conflicts bef
   assert.equal((await stream.next()).status, 'generating');
   assert.equal(calls, 0);
   const progress = await api(path + '?stage=review&generation=1');
-  assert.deepEqual(progress, { goalId: 'g', stage: 'review', generation: first.generation });
+  assert.deepEqual(progress, { goalId: 'g', stage: 'review', generation: first.generation, governance: first.governance });
   const same = await api('/api/loopx/goals/g/surface/generate', { body, status: 202 });
   assert.deepEqual([same.accepted, same.deduped, same.generation.status], [true, true, 'generating']);
   detail.resolve({ title: 'Current Goal' });

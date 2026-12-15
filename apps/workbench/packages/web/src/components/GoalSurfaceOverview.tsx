@@ -1,4 +1,7 @@
+import { GoalDispatchOverview, type GoalDispatchProps } from './GoalDispatchedAgentsStrip';
 import { useContext, useState, type ReactNode } from 'react';
+import type { Thread } from '../api';
+import { GoalConversationsList, type GoalConversationActions } from './GoalConversationsList';
 import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
 import { formatNumber, t } from '../i18n';
 import type { AcceptanceTreeView } from '../loopx/acceptance';
@@ -14,7 +17,9 @@ import { GoalArtifact, GoalItemActions } from './GoalItemActions';
 import { Sparkline } from './GoalSurfaceCatalog';
 import { IconArrowRight, IconChevron, IconExternal, IconList, IconRefresh, IconTarget } from './icons';
 
-export interface GoalSurfaceReader {
+export interface GoalSurfaceReader extends GoalConversationActions, GoalDispatchProps {
+  conversations?: Thread[];
+  threads?: readonly Thread[];
   goal: LoopxGoal;
   workspace?: string | null;
   tree: AcceptanceTreeView | null;
@@ -67,10 +72,14 @@ export function GoalSurfaceOverview({ reader, token, detail, data, children }: {
   const decision = tree?.pendingOwnerGate;
   const tasks = data.executionTasks;
   const activity = executionSummary(tasks, true);
-  const checks = tree?.gates.length ? t('loopx.accept.tree.gatesSummary',
-    tree.gates.filter(row => row.verdict === 'passed').length, tree.gates.length) : null;
+  const acceptanceGates = tree?.gates.length ? {
+    passed: tree.gates.filter(row => row.verdict === 'passed').length,
+    total: tree.gates.length,
+  } : null;
+  const checks = acceptanceGates
+    ? t('loopx.accept.tree.gatesSummary', acceptanceGates.passed, acceptanceGates.total) : null;
   const active = !!(activity || data.latestProgress || checks);
-  const attention = tasks?.failed || tasks?.awaitingReview || decision || gate || scene === 'decision' ||
+  const attention = decision || gate || scene === 'decision' ||
     ['blocked', 'pending_approval', 'awaiting_approval', 'active_state_user_gate', 'active_state_user_todo'].includes(status);
   const stopped = goal.activationState === 'stopped' || status === 'stopped';
   const idle = finished || stopped || (!active && (status === 'connected_without_run' || status === 'idle'));
@@ -100,8 +109,12 @@ export function GoalSurfaceOverview({ reader, token, detail, data, children }: {
       <h1>{title}</h1>
       <p role="status">{[(!active || finished || stopped) && goalDisplayTitle(data.goal.status || t('loopx.goal.status.unknown')),
         active && (decision || gate || scene === 'decision') && t('loopx.goalsPage.filterNeedsYou'),
-        activity || checks || (data.latestProgress && t('loopx.delivery.progress'))].filter(Boolean).join(' · ')}</p>
-      {tasks && tasks.total >= 2 && <div className="gs-progress">
+        checks, activity, !checks && !activity && data.latestProgress && t('loopx.delivery.progress')].filter(Boolean).join(' · ')}</p>
+      {acceptanceGates && acceptanceGates.total >= 1 ? <div className="gs-progress" aria-label={checks!}>
+        <span>{`${acceptanceGates.passed}/${acceptanceGates.total}`}</span>
+        <span className="goals-micro" aria-hidden="true">{progressSegments(acceptanceGates.passed, acceptanceGates.total, 12).map((done, i) =>
+          <i key={i} data-done={done || undefined} />)}</span>
+      </div> : tasks && tasks.total >= 2 && <div className="gs-progress">
         <span>{t('loopx.delivery.ratio', tasks.completed, tasks.total)}</span>
         <span className="goals-micro" aria-hidden="true">{progressSegments(tasks.completed, tasks.total, 12).map((done, i) =>
           <i key={i} data-done={done || undefined} />)}</span>
@@ -112,6 +125,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, children }: {
         {workspace && <p>{t('loopx.goal.workspace')} · <code>{workspace}</code></p>}
       </div>}
     </header>
+    <GoalDispatchOverview {...reader} goalId={goal.goalId} detail={detail} />
     <section className="gs-focus">
       <div className="gs-between">
         <strong><IconList size={16} />{t('loopx.accept.next')}</strong>
@@ -136,6 +150,8 @@ export function GoalSurfaceOverview({ reader, token, detail, data, children }: {
         <h3 className="gs-title">{goalDisplayTitle(last.evidenceSummary || last.title)}</h3>
         {last.artifacts.map((item, i) => <GoalArtifact key={i} item={item} onOpenFile={actions?.openFile} />)}
       </section>}
+    <GoalConversationsList goalId={goal.goalId} goalTitle={goal.title} conversations={reader.conversations}
+      agents={reader.agents} onSelectConversation={reader.onSelectConversation} onNewConversation={reader.onNewConversation} />
     {children}
     {actions && ideas.length > 0 && <section className="gs-directions">
       <div className="gs-between">

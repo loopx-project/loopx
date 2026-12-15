@@ -4,9 +4,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from test_chat_ordinary_project import ordinary  # noqa: F401
 from test_lark_private_conversations import (  # noqa: F401
-    completed_group_stop, connect, connect_group,
+    completed_group_stop, connect, connect_group, fast_ordinary,
 )
 
 from loopx.extensions.lark.inbox_reply import reply_lark_event_inbox
@@ -50,8 +49,8 @@ def test_send_fences_preflight_and_effect_but_readback_needs_no_second_send(comp
 
 
 @pytest.mark.parametrize("private", [False, True])
-def test_ordinary_result_uses_the_same_fresh_app_proof_for_sender_and_source(ordinary, private):  # noqa: F811
-    _, runtime, provider, transport = connect(ordinary) if private else connect_group(ordinary)
+def test_ordinary_result_uses_the_same_fresh_app_proof_for_sender_and_source(fast_ordinary, private):  # noqa: F811
+    _, runtime, provider, transport = connect(fast_ordinary) if private else connect_group(fast_ordinary)
     try:
         root = provider.event("notes-app", "status-root", "/status") if private else provider.topic("status-root", "/status")
         assert transport.admit("notes-app", root)["status"] == "command_recorded"
@@ -66,8 +65,8 @@ def test_ordinary_result_uses_the_same_fresh_app_proof_for_sender_and_source(ord
 
 
 @pytest.mark.parametrize("private", [False, True])
-def test_recalled_message_with_retained_body_cannot_admit_a_turn(ordinary, private):  # noqa: F811
-    store, runtime, provider, transport = connect(ordinary) if private else connect_group(ordinary)
+def test_recalled_message_with_retained_body_cannot_admit_a_turn(fast_ordinary, private):  # noqa: F811
+    store, runtime, provider, transport = connect(fast_ordinary) if private else connect_group(fast_ordinary)
     try:
         text = "Explain the project result"
         event = provider.event("notes-app", "recalled-source", text) if private else provider.topic("recalled-source", text)
@@ -82,8 +81,8 @@ def test_recalled_message_with_retained_body_cannot_admit_a_turn(ordinary, priva
 
 
 @pytest.mark.parametrize("private", [False, True])
-def test_recall_during_preview_holds_reply_with_no_provider_attempt(ordinary, private, monkeypatch):  # noqa: F811
-    _, runtime, provider, transport = connect(ordinary) if private else connect_group(ordinary)
+def test_recall_during_preview_holds_reply_with_no_provider_attempt(fast_ordinary, private, monkeypatch):  # noqa: F811
+    _, runtime, provider, transport = connect(fast_ordinary) if private else connect_group(fast_ordinary)
     try:
         event = provider.event("notes-app", "late-recall", "/status") if private else provider.topic("late-recall", "/status")
         assert transport.admit("notes-app", event)["status"] == "command_recorded"
@@ -173,8 +172,8 @@ def test_current_source_denial_never_becomes_a_send_or_receipt_intent(completed_
         assert record["deliveries"]["admission"]["blocker"] == "lark_inbox_reply_sender_not_in_configured_chat"
 
 
-def test_ordinary_source_read_must_join_before_late_revocation_can_authorize_a_send(ordinary, monkeypatch):  # noqa: F811
-    _, runtime, provider, transport = connect_group(ordinary)
+def test_ordinary_source_read_must_join_before_late_revocation_can_authorize_a_send(fast_ordinary, monkeypatch):  # noqa: F811
+    _, runtime, provider, transport = connect_group(fast_ordinary)
     entered, release = threading.Event(), threading.Event()
     try:
         root = provider.topic("late-root", "/status")

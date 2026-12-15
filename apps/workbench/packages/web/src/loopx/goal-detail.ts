@@ -4,7 +4,7 @@
  * not only the counts the sidebar's global read has, so the work page can list them.
  */
 import { isTaskDone, parseReviewMaterials, type Task } from './tasks';
-import { LoopxStatusError, parseHostTurns, type HostTurnObservation, type LoopxTodoCounts } from './status';
+import { LoopxStatusError, parseGoalActivity, type HostTurnObservation, type GoalSubagentActivity, type GoalHostWorkerObservations, type LoopxTodoCounts } from './status';
 import { loopxApiPath } from './host-url';
 
 /** One todo row with its own identity, as the attention queue lists it. */
@@ -43,6 +43,8 @@ export interface GoalChannelSummary {
 
 export interface LoopxGoalDetail {
   hostTurns: HostTurnObservation | null;
+  subagentActivity?: GoalSubagentActivity | null;
+  hostWorkerObservations?: GoalHostWorkerObservations | null;
   monitors: GoalMonitorItem[];
   channel: GoalChannelSummary | null;
   goalId: string;
@@ -78,12 +80,6 @@ interface RawGroup {
   done_count?: number;
   total_count?: number;
   items?: RawItem[];
-}
-
-function readHostTurns(history: unknown, goalId: string): HostTurnObservation | null {
-  if (!history || typeof history !== 'object' || !('goals' in history) || !Array.isArray(history.goals)) return null;
-  const goal = history.goals.find(item => item?.id === goalId);
-  return parseHostTurns(goal?.host_thread_activity);
 }
 
 function readMonitors(raw: unknown): GoalMonitorItem[] {
@@ -130,10 +126,11 @@ export function parseGoalDetail(payload: unknown, goalId: string): LoopxGoalDeta
   const rows = Array.isArray(queue.items) ? (queue.items as Array<Record<string, unknown>>) : [];
   const row = rows.find(item => item.goal_id === goalId && item.status !== 'status_collection_failed');
   if (!row) throw new Error('this Goal is not in the attention queue');
+  const history = record.run_history as { goals?: unknown } | undefined;
   const channel = (row.goal_channel_projection ?? {}) as Record<string, unknown>;
   return {
     goalId,
-    hostTurns: readHostTurns(record.run_history, goalId),
+    ...parseGoalActivity(Array.isArray(history?.goals) ? history.goals.find(item => item?.id === goalId) : undefined),
     monitors: readMonitors(row.agent_todos),
     channel: readGoalChannel(record, goalId),
     title: typeof channel.display_name === 'string' && channel.display_name.trim() ? channel.display_name : goalId,

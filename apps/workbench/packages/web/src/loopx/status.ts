@@ -14,6 +14,9 @@ export interface HostTurnThread {
   host: string;
   state: 'turn_open' | 'idle' | 'archived' | 'unknown';
   lastEventAt: string | null;
+  reason?: string | null;
+  turnStartedAt?: string | null;
+  lastTurnEndedAt?: string | null;
 }
 
 export interface HostTurnObservation {
@@ -28,6 +31,44 @@ export function countHostTurnStates(hostTurns: HostTurnObservation | null | unde
     live: hostTurns.threads.filter(row => row.state === 'turn_open').length,
     idle: hostTurns.threads.filter(row => row.state === 'idle').length,
   };
+}
+
+export interface GoalSubagentRunItem {
+  runId: string | null;
+  goalId: string | null;
+  parentRunId: string | null;
+  spawnedByGoalId: string | null;
+  agentRole: string | null;
+  state: string | null;
+  claimId: string | null;
+  approvalState: string | null;
+  handoffSummary: string | null;
+  quotaSpendSlots: number;
+}
+
+export interface GoalSubagentActivity {
+  source: string;
+  parentGoalId: string;
+  childCount: number;
+  visibleChildCount: number;
+  completedCount: number;
+  activeCount: number;
+  quotaSpendSlots: number;
+  items: GoalSubagentRunItem[];
+}
+
+export interface GoalHostWorkerObservationRow {
+  agentId: string;
+  status: 'replan_paused' | 'replan_outcome_unknown';
+  obligationId: string;
+  turnInstanceId: string | null;
+  observedAt: string;
+}
+
+export interface GoalHostWorkerObservations {
+  goalId: string;
+  readStatus: 'read' | 'stale' | 'unreadable';
+  rows: GoalHostWorkerObservationRow[];
 }
 
 export interface MonitorQueueSummary {
@@ -57,6 +98,8 @@ export interface LoopxGoal extends GoalActivity {
   acceptance?: Observation | null;
   /** Observed host turns attached by Core (`host_thread_activity`). */
   hostTurns?: HostTurnObservation | null;
+  subagentActivity?: GoalSubagentActivity | null;
+  hostWorkerObservations?: GoalHostWorkerObservations | null;
 }
 
 /** One attention-queue row: what the core says is waiting, and on whom. */
@@ -237,6 +280,67 @@ interface RawGoal {
   zcode_goal_eligible_agent_ids?: unknown;
   acceptance_observation?: unknown;
   host_thread_activity?: unknown;
+  subagent_activity?: unknown;
+  host_worker_observations?: unknown;
+}
+
+function recordOf(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function count(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function timestamp(value: unknown): string | null {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null;
+}
+
+export function parseSubagentActivity(value: unknown): GoalSubagentActivity | null {
+  const { source, parent_goal_id, child_count, visible_child_count, completed_count, active_count, quota_spend_slots, items } = recordOf(value);
+  const parentGoalId = text(parent_goal_id);
+  if (source !== 'run_history' || !parentGoalId || !Array.isArray(items) || !items.length ||
+      !count(child_count) || !count(visible_child_count) || !count(completed_count) || !count(active_count) ||
+      !count(quota_spend_slots) || visible_child_count !== items.length || child_count < visible_child_count ||
+      active_count + completed_count > child_count) return null;
+  const runs: GoalSubagentRunItem[] = [];
+  for (const raw of items) {
+    const row = recordOf(raw);
+    const runId = text(row.run_id), agentRole = text(row.agent_role), state = text(row.state);
+    const slots = row.quota_spend_slots ?? 0;
+    if ((!runId && !agentRole && !state) || !count(slots)) return null;
+    runs.push({ runId, agentRole, state, goalId: text(row.goal_id), parentRunId: text(row.parent_run_id),
+      spawnedByGoalId: text(row.spawned_by_goal_id), claimId: text(row.claim_id), approvalState: text(row.approval_state),
+      handoffSummary: text(row.handoff_summary), quotaSpendSlots: slots });
+  }
+  return { source, parentGoalId, childCount: child_count, visibleChildCount: visible_child_count,
+    completedCount: completed_count, activeCount: active_count, quotaSpendSlots: quota_spend_slots, items: runs };
+}
+
+export function parseHostWorkerObservations(value: unknown): GoalHostWorkerObservations | null {
+  const raw = recordOf(value);
+  const goalId = text(raw.goal_id), readStatus = raw.read_status;
+  if (!goalId || !Array.isArray(raw.rows) ||
+      (readStatus !== 'read' && readStatus !== 'stale' && readStatus !== 'unreadable')) return null;
+  const rows: GoalHostWorkerObservationRow[] = [];
+  for (const item of raw.rows) {
+    const row = recordOf(item);
+    const agentId = text(row.agent_id), obligationId = text(row.obligation_id), observedAt = timestamp(row.observed_at);
+    if (!agentId || !obligationId || !observedAt || (row.turn_instance_id != null && typeof row.turn_instance_id !== 'string') ||
+        (row.status !== 'replan_paused' && row.status !== 'replan_outcome_unknown')) return null;
+    rows.push({ agentId, obligationId, observedAt, status: row.status, turnInstanceId: text(row.turn_instance_id) });
+  }
+  return { goalId, readStatus, rows };
+}
+
+export function parseGoalActivity(goal?: RawGoal) {
+  const children = parseSubagentActivity(goal?.subagent_activity);
+  const workers = parseHostWorkerObservations(goal?.host_worker_observations);
+  return {
+    hostTurns: parseHostTurns(goal?.host_thread_activity),
+    subagentActivity: children?.parentGoalId === goal?.id ? children : null,
+    hostWorkerObservations: workers?.goalId === goal?.id ? workers : null,
+  };
 }
 
 export function parseHostTurns(activityRaw: unknown): HostTurnObservation | null {
@@ -264,7 +368,10 @@ export function parseHostTurns(activityRaw: unknown): HostTurnObservation | null
       agent: row.agent_id,
       host: row.host_surface,
       state,
-      lastEventAt: typeof row.last_event_at === 'string' && Number.isFinite(Date.parse(row.last_event_at)) ? row.last_event_at : null,
+      lastEventAt: timestamp(row.last_event_at),
+      ...('reason' in row && { reason: text(row.reason) }),
+      ...('turn_started_at' in row && { turnStartedAt: timestamp(row.turn_started_at) }),
+      ...('last_turn_ended_at' in row && { lastTurnEndedAt: timestamp(row.last_turn_ended_at) }),
     });
   }
   return {
@@ -370,7 +477,7 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
       ? goal.zcode_goal_eligible_agent_ids.filter((id): id is string => typeof id === 'string' && id.trim() !== '')
       : [],
     acceptance: parseObservation(goal.acceptance_observation),
-    hostTurns: parseHostTurns(goal.host_thread_activity),
+    ...parseGoalActivity(goal),
   })).filter(goal => goal.goalId && goal.status !== 'legacy-runtime');
   const attentionQueue = (record.attention_queue ?? {}) as Record<string, unknown>;
   const rawAttention = Array.isArray(attentionQueue.items) ? (attentionQueue.items as RawAttention[]) : [];
@@ -428,7 +535,10 @@ async function addGoalActivity(goals: LoopxGoal[], host: string, headers: Record
 }
 
 /** Fetch and classify. 404 means the proxy is not serving the core yet; that is a state, not an error. */
-export async function fetchLoopxStatus(options: { url?: string; token?: string; hostId?: string | null; signal?: AbortSignal } = {}): Promise<LoopxStatus> {
+export async function fetchLoopxStatus(options: {
+  url?: string; token?: string; hostId?: string | null; signal?: AbortSignal;
+  onDirectory?: (status: LoopxStatus) => void;
+} = {}): Promise<LoopxStatus> {
   const headers: Record<string, string> = {};
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
   const activityPath = loopxApiPath('/api/loopx/goal-surfaces', options.hostId);
@@ -448,7 +558,13 @@ export async function fetchLoopxStatus(options: { url?: string; token?: string; 
     options.signal?.throwIfAborted();
     throw new LoopxStatusError('bad-data', error instanceof Error ? error.message : String(error));
   }
-  if (!options.url) {
+  if (!options.url && status.goals.length) {
+    options.signal?.throwIfAborted();
+    if (options.onDirectory) {
+      options.onDirectory(status);
+      // Activity enriches rows in place. Never mutate the snapshot already shown.
+      status = { ...status, goals: status.goals.map(goal => ({ ...goal })) };
+    }
     // Older hubs may not serve local activity. The scoped Core rows remain usable.
     await addGoalActivity(status.goals, activityPath, headers, options.signal).catch(() => {});
     options.signal?.throwIfAborted();

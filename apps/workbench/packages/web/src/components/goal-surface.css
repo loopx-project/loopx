@@ -164,6 +164,21 @@
 }
 .gs-title svg { color: var(--gs-ink-2); }
 .gs-card > .gs-title { margin-block-end: 8px; }
+.gs-card.gs-conversations { border: 1px solid var(--border); background: var(--surface); box-shadow: none; }
+.gs-conversations header, .gs-conversations button { display: flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; }
+.gs-conversations header { justify-content: space-between; margin-bottom: 4px; }
+.gs-conversations h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.gs-conversations button {
+  min-height: 32px; padding: 0 6px; border: 0; border-radius: var(--radius); background: transparent;
+  color: var(--muted); font: inherit; font-size: 13px; text-align: start;
+}
+.gs-conversations > button { width: 100%; }
+.gs-conversations button:hover { background: var(--hover); color: var(--text); }
+.gs-conversations [role=img] { display: inline-flex; }
+.gs-conversations h3, .gs-conversation-title { overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.gs-conversation-title { flex: 1; }
+.gs-conversations time { font-size: 12px; font-variant-numeric: tabular-nums; }
+.compact .gs-conversations button { min-height: 40px; }
 .gs-count { color: var(--gs-ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
 .gs-label { margin: 10px 0 4px; color: var(--gs-ink-2); font-size: 12px; font-weight: 600; }
 .gs-meta { margin-block-start: 4px; color: var(--gs-ink-2); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
@@ -732,3 +747,21 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .gs-between button:hover, .gs-caption button:hover, .gs-hero > button:hover { text-decoration: underline; }
 @container gs (min-width: 560px) { .gs-hero { padding: 25px 26px; } }
 @container gs (max-width: 325px) { .gs-ideas { grid-template-columns: 1fr; } }
+
+.gs-dispatched {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+  padding: 10px 12px;
+  border: 1px solid var(--goal-line);
+  border-radius: var(--goal-radius);
+  container: dispatch / inline-size;
+}
+.gs-dispatched h3 { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; font-size: 14px; }
+.gs-dispatched h3 span { padding: 1px 6px; background: var(--goal-wash); border-radius: var(--goal-radius); font-size: 12px; }
+.gs-dispatched .wb-dispatch-row + .wb-dispatch-row { border-top: 1px solid var(--goal-line); }
+@container dispatch (max-width: 380px) {
+  .gs-dispatched .wb-dispatch-row { flex-wrap: wrap; gap: 2px 5px; padding-block: 4px; }
+  .gs-dispatched .wb-dispatch-name { flex: 1 1 48px; }
+  .gs-dispatched .wb-dispatch-note { order: 1; flex-basis: 100%; padding-inline-start: 11px; }
+}

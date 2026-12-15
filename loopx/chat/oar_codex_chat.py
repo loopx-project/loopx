@@ -63,9 +63,9 @@ from ..hosts.oar_client import (
     default_oar_client,
     ensure_oar_execution_engine,
     is_oar_root_event,
-    oar_session_is_live,
     run_guarded_oar_turn,
 )
+from .oar_turn import oar_session_is_live
 
 OAR_CODEX_CHAT_ENV = "LOOPX_OAR_CODEX_CHAT"
 _OAR_PERMISSION_MODES = {"read-only": "read_only", "workspace-write": "workspace_write"}

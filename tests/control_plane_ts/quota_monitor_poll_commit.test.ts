@@ -293,6 +293,48 @@ test("admission revalidates due, external, and exact blocked-wait modes", async 
   );
 });
 
+test("replan permits only an independent leased observation of the agent's exact due monitor", async t => {
+  const runtime = await tempRuntime(t);
+  const target = {todo_id: "todo_public_monitor", target_key: "release-watch"};
+  const monitor = {...target, task_class: "continuous_monitor", due: true,
+    claimed_by: "codex-main-control", todo_id_explicit: true};
+  const proof = {idempotency_key: "poll-lease", expected_version: 2};
+  const poll = (facts = {}, observed = {}, extra = {}) => evaluateQuotaMonitorPollCommit(request({
+    schema_version: QUOTA_LEASED_MONITOR_POLL_COMMIT_REQUEST_SCHEMA,
+    runtime_root: runtime, turn_instance_id: "poll-turn",
+    decision: decision({effective_action: "autonomous_replan_required", should_run: true,
+      due_monitor_candidates: [monitor], registry_due_monitor: monitor, ...facts}),
+    observation: observation({...target, lease_proof: proof, result_hash: "unchanged", ...observed}),
+    ...extra,
+  }));
+  assert.equal((await poll()).record?.classification, "quota_monitor_poll");
+  const denied = (error: unknown) => error instanceof EffectRuntimeRequestError &&
+    error.code === "monitor_poll_admission_rejected";
+  for (const facts of [
+    {should_run: false}, {requires_user_action: true}, {due_monitor_candidates: []},
+    {registry_due_monitor: {...monitor, due: false}},
+    {registry_due_monitor: {...monitor, claimed_by: "other-agent"}},
+    {registry_due_monitor: {...monitor, todo_id_explicit: false}},
+    {work_lane_contract: {must_attempt_work: true, obligation: "attempt_advancement"}},
+  ]) await assert.rejects(poll(facts), denied);
+  for (const observed of [
+    {actor_agent_id: "other-agent"}, {target_key: "other-watch"}, {settlement_todo_id: target.todo_id},
+  ]) await assert.rejects(poll({}, observed), denied);
+  await assert.rejects(poll({}, {}, {turn_instance_id: null}), denied);
+  await assert.rejects(poll({}, {lease_proof: null},
+    {schema_version: QUOTA_MONITOR_POLL_COMMIT_REQUEST_SCHEMA}), denied);
+
+  const root = join(runtime, "goals", goalId);
+  await mkdir(root, {recursive: true});
+  await writeFile(join(root, "rollout-event-log.jsonl"), JSON.stringify({
+    schema_version: "loopx_rollout_event_v0", event_id: "guard", event_kind: "quota_should_run",
+    goal_id: goalId, agent_id: monitor.claimed_by, run_id: "poll-turn",
+    details: {replan_obligation_id: "review"},
+  }) + "\n");
+  await assert.rejects(poll(), denied);
+  assert.equal((await poll({}, {}, {turn_instance_id: "fresh-turn"})).status, "preview");
+});
+
 test("attempt_due_monitor admits an explicit secondary due Todo unless a user gate applies", async t => {
   const secondaryCandidate = {
     todo_id: "todo_secondary_monitor",

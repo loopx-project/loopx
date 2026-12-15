@@ -55,6 +55,7 @@ async function prepareChatImage(file: File): Promise<ChatImage> {
 
 export function OriginalConversationComposer({
   target,
+  operatorLinkId,
   token,
   activeTurn = null,
   messageReadOnly = false,
@@ -64,6 +65,7 @@ export function OriginalConversationComposer({
   onSteered,
 }: {
   target: OriginalConversation;
+  operatorLinkId?: string;
   token?: string;
   activeTurn?: ManagerActiveTurn | null;
   messageReadOnly?: boolean;
@@ -72,7 +74,9 @@ export function OriginalConversationComposer({
   onTurnStarted?: (turn: ManagerActiveTurn, input: ManagerMessage) => void;
   onSteered?: (turnId: string, update: SteeringUpdate) => void;
 }) {
-  const storageKey = JSON.stringify(['loopx.original.send', target.goalId, target.instance, target.agentId, target.sessionId]);
+  // Keep an owner's pending attempt private when the same browser opens a temporary link.
+  const storageKey = JSON.stringify(['loopx.original.send', target.goalId, target.instance, target.agentId, target.sessionId,
+    ...(operatorLinkId ? [operatorLinkId] : [])]);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

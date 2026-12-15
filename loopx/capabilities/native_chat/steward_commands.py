@@ -101,7 +101,7 @@ def native_goal_source(controller: _GoalSourceController, goal_id: str) -> tuple
 
 
 def native_agent_todos(
-    controller: _GoalSourceController, actor: Mapping[str, object],
+    controller: _GoalSourceController, actor: Mapping[str, object], execution_holds: set[str] | None = None,
 ) -> list[dict[str, object]]:
     """Read the agent's existing Todo view from its declared Goal source."""
     goal_id = str(actor["goal_id"])
@@ -111,7 +111,7 @@ def native_agent_todos(
         runtime_root_arg=str(root),
         goal_id=goal_id,
         agent_id=str(actor["agent_id"]),
-        role="agent",
+        role="agent", execution_holds=execution_holds,
     )
     raw_todos = result["todos"]
     if not isinstance(raw_todos, Sequence) or isinstance(raw_todos, (str, bytes)):
@@ -251,6 +251,10 @@ def _adopt_same_agent_claim_lease(
 _CLAIM_PREPARATION_LEASE_KEY_RE = re.compile(r"^claim-[0-9a-f]{64}$")
 
 
+def is_preparation_lease_key(key: object) -> bool:
+    return _CLAIM_PREPARATION_LEASE_KEY_RE.fullmatch(str(key or "").strip()) is not None
+
+
 def _is_adoptable_same_agent_claim_lease(
     request: Mapping[str, Any],
     observed: Mapping[str, Any],
@@ -265,9 +269,7 @@ def _is_adoptable_same_agent_claim_lease(
         return False
     if retained.get("owner") != owner:
         return False
-    return _CLAIM_PREPARATION_LEASE_KEY_RE.fullmatch(
-        str(retained.get("idempotency_key") or "").strip()
-    ) is not None
+    return is_preparation_lease_key(retained.get("idempotency_key"))
 
 
 def _has_active_unsettled_turn_for_claim(
@@ -321,9 +323,10 @@ def _try_adopt_claim_lease(
     with exclusive_cross_runtime_file_lock(log_path, operation="steward_adopt_claim_lease"):
         observed = native_command(controller, ["task-lease", "inspect", *todo_args])
         retained = observed.get("lease")
+        if not isinstance(retained, dict):
+            return None
         if (
             observed.get("active") is True
-            and isinstance(retained, dict)
             and retained.get("owner") == owner
             and retained.get("idempotency_key") == target_key
         ):
@@ -332,7 +335,6 @@ def _try_adopt_claim_lease(
             return None
         if (
             expected_claim_key is not None
-            and isinstance(retained, dict)
             and str(retained.get("idempotency_key") or "").strip() != expected_claim_key
         ):
             return None
@@ -368,7 +370,7 @@ def _bind_native_claim_lease(
         return claimed_lease
     if claim_key == target_key:
         return claimed_lease
-    if _CLAIM_PREPARATION_LEASE_KEY_RE.fullmatch(claim_key) is None:
+    if not is_preparation_lease_key(claim_key):
         raise NativeStewardCommandError({
             "ok": False,
             "error_code": "todo_lease_conflict",

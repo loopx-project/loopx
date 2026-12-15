@@ -142,6 +142,11 @@ function policy(value: unknown, root: RootIntent): Policy {
   requireValue(templates.length && new Set(templates.map(t => t.id)).size === templates.length, "template ids must be nonempty and unique");
   return {out_of_policy: "reject", eligible_agents: eligible, templates, max_created_todos: integer(raw.max_created_todos, "max_created_todos", 1, LIMITS.created)};
 }
+/** A validated intent can bind canonical work before the first acceptance transition. */
+export function sharedGoalIntentRef(head: JsonObject): GoalRef | null {
+  return readIntent(head)?.goal_ref ?? null;
+}
+
 function readIntent(head: JsonObject): IntentState | null {
   if (head.shared_goal_intent === undefined) return null;
   const raw = object(head.shared_goal_intent, "shared Goal intent");

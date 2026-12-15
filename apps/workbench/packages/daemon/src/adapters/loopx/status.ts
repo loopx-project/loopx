@@ -384,7 +384,7 @@ export function projectGoalState(payload: any, goalId: string): GoalState {
   const quota = goalQuota(row.quota ?? goal?.quota);
   return {
     goalId,
-    title: channel?.display_name || goalId,
+    title: channel?.display_name || goal?.display_name || goalId,
     ...(quota && { quota }),
     ...(goal?.acceptance_observation?.goal_id === goalId && { acceptanceObservation: goal.acceptance_observation }),
     status: typeof row.status === 'string' ? row.status : 'unknown',
@@ -411,14 +411,26 @@ export function readGoalState(goalId: string, cli: LoopxCli = cliFromEnv(), time
 
 /** One read at a time per goal, and a short memory: the bar and each turn ask in quick succession. */
 export class GoalStateCache {
-  private readonly entries = new Map<string, { at: number; value?: GoalState; pending?: Promise<GoalState> }>();
+  private readonly entries = new Map<string, { at: number; value?: GoalState; pending?: Promise<GoalState>; title?: string }>();
   constructor(private readonly read: (goalId: string) => Promise<GoalState>, private readonly ttlMs = 10000, private readonly now = Date.now) {}
+
+  syncTitle(goalId: string, title: string): void {
+    const entry = this.entries.get(goalId);
+    if (entry?.value) entry.value = { ...entry.value, title };
+    // A CLI read already in flight must not reinstall the pre-rename title.
+    if (entry?.pending) entry.title = title;
+  }
 
   get(goalId: string, fresh = false): Promise<GoalState> {
     const entry = this.entries.get(goalId);
     if (entry?.pending) return entry.pending;
     if (!fresh && entry?.value && this.now() - entry.at < this.ttlMs) return Promise.resolve(entry.value);
-    const pending = this.read(goalId).then((value) => { this.entries.set(goalId, { at: this.now(), value }); return value; },
+    const pending = this.read(goalId).then((result) => {
+      const title = this.entries.get(goalId)?.title;
+      const value = title ? { ...result, title } : result;
+      this.entries.set(goalId, { at: this.now(), value });
+      return value;
+    },
       (err) => { this.entries.delete(goalId); throw err; });
     this.entries.set(goalId, { at: entry?.at ?? 0, value: entry?.value, pending });
     return pending;

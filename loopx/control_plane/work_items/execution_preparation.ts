@@ -2,7 +2,8 @@ import {isDeepStrictEqual} from "node:util";
 import {HANDOFF_MODES} from "../coordination/handoff_mode_vocabulary.ts";
 import {HANDOFF_MODE_RETIRED_REASON, retiredHandoffModeRejection} from "../coordination/handoff_mode_policy.ts";
 import type {JsonObject} from "../effect_program.ts";
-import {leaseEpoch, LEASE_WORKSPACE_DIVERGENCE} from "./task_lease_record.ts";
+import {canonicalTaskLease} from "../coordination/task_lease_state.ts";
+import {leaseEpoch, leaseIsActive, LEASE_WORKSPACE_DIVERGENCE} from "./task_lease_record.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {
   jsonObject,
@@ -43,6 +44,30 @@ function leaseFact(value: unknown, label: string): JsonObject {
     ...(proof === undefined ? {} : {lease_proof: proof, lease_epoch: leaseEpoch(lease)}),
     ...(lease.workspace_matches === undefined ? {}
       : {workspace_matches: requireBoolean(lease.workspace_matches, `${label}.workspace_matches`)})};
+}
+
+/** Quota has no single execution preparation before an explicit choice.
+ * Observe all offered tasks at one revision. A same-owner claim can still
+ * enter normal adoption checks. An execution lease belongs to its Turn. */
+export function executionHolds(snapshot: JsonObject, offered: JsonObject[], actor: string, at: Date): string[] {
+  const goal = requireNonEmptyString(snapshot.goal_id, "goal_id");
+  const mode = requireStringLiteral(snapshot.handoff_mode, HANDOFF_MODES, "handoff_mode");
+  if (mode !== "hard_lease") return [];
+  if (!Array.isArray(snapshot.leases) || !Number.isFinite(at.valueOf())) {
+    throw new EffectRuntimeRequestError("execution holds require current lease observations");
+  }
+  const ids = new Set(offered.map(todo => todo.todo_id));
+  const held: string[] = [];
+  for (const raw of snapshot.leases) {
+    const row = requireJsonObject(raw, "task lease");
+    const todo = requireNonEmptyString(row.todo_id, "lease.todo_id");
+    if (!ids.has(todo)) continue;
+    const lease = canonicalTaskLease(row, goal, todo);
+    if (!leaseIsActive(lease, at)) continue;
+    if (lease.owner === actor && /^claim-[0-9a-f]{64}$/.test(String(lease.idempotency_key))) continue;
+    held.push(todo);
+  }
+  return held;
 }
 
 function claimAction(goalId: string, todoId: string, agentId: string): JsonObject {

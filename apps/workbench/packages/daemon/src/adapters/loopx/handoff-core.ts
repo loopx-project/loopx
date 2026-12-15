@@ -14,6 +14,9 @@ export interface HandoffCheckpoint extends HandoffTarget {
   phase: 'creating' | 'reading' | 'releasing' | 'activating' | 'completed';
   autoContinue?: boolean;
   sourceUpdatedAt?: string;
+  /** Anchor the first wake to the completed proof, including across retries. */
+  receiverUpdatedAt?: string;
+  guardLaunch?: true;
   sessionId?: string;
   clientTurnId: string;
   /** Binds a reply across restarts even when the installed reader's path has changed. */
@@ -200,10 +203,26 @@ export class HandoffCore extends ManagedSessions {
     const released: HandoffCheckpoint = { ...checkpoint, phase: 'releasing' };
     const view = await this.receiver(released);
     const last = view.messages.at(-1);
-    requireHandoff(view.session.status === 'ready' && !view.session.active_turn_id && !view.active_turn
-      && last?.role === 'agent' && last.turn_id === checkpoint.turnId, 'receiver');
+    // An explicit pause can follow either a failed write or a successful
+    // enable with later work. Never append a new proof to the latter.
+    const sameProof = last?.role === 'agent' && last.turn_id === checkpoint.turnId;
+    if (native.continuation_paused && !sameProof) return checkpoint;
+    requireHandoff(sameProof && view.session.status === 'ready' && !view.session.active_turn_id && !view.active_turn, 'receiver');
     await this.confirmDetached(released);
     return released;
+  }
+
+  private async confirmPaused(checkpoint: HandoffCheckpoint) {
+    // Public session summaries omit false. Only native-turn confirms a pause.
+    const { session, messages, native } = await this.verify(checkpoint, true);
+    const last = messages.at(-1);
+    const explicit = native.continuation_paused === true;
+    const legacyChange = native.continuation_paused === undefined && session.updated_at?.trim()
+      && session.updated_at !== checkpoint.receiverUpdatedAt;
+    requireHandoff(native.continue_goal === false && (explicit || legacyChange)
+      && ((explicit && checkpoint.phase === 'activating')
+        || (last?.role === 'agent' && last.turn_id === checkpoint.turnId)), 'receiver');
+    return { session, autoContinue: false };
   }
 
   /** No manual model kick. Native admission honors the existing clock, lease and budget. */
@@ -211,16 +230,33 @@ export class HandoffCore extends ManagedSessions {
     const { sessionId } = checkpoint;
     requireHandoff((checkpoint.phase === 'releasing' || checkpoint.phase === 'activating') && checkpoint.autoContinue && sessionId, 'receiver');
     requireHandoff(checkpoint.model && checkpoint.effort, 'receiver');
-    const { session, active_turn } = await this.receiver(checkpoint, checkpoint.phase === 'activating');
+    const { session, active_turn, messages } = await this.receiver(checkpoint, checkpoint.phase === 'activating');
     await this.confirmDetached(checkpoint);
-    if ((await this.continuation(checkpoint)).continue_goal) {
+    const native = await this.continuation(checkpoint);
+    if (native.continuation_paused) return this.confirmPaused(checkpoint);
+    if (native.continue_goal) {
       requireHandoff(checkpoint.phase === 'activating', 'receiver');
-      return session; // interrupted after a successful enable
+      requireHandoff(!checkpoint.guardLaunch || session.continue_goal === true, 'receiver');
+      return { session, autoContinue: true }; // interrupted after a successful enable
     }
     requireHandoff(checkpoint.phase === 'releasing' && session.status === 'ready' && !session.active_turn_id && !active_turn, 'receiver');
+    // Current Core distinguishes a restored idle receiver from an owner's pause.
+    // With earlier Core keep the first proof timestamp across all retries.
+    const stamp = native.continuation_paused === false ? session.updated_at : checkpoint.receiverUpdatedAt;
+    const last = messages.at(-1);
+    requireHandoff(!checkpoint.guardLaunch || (stamp?.trim() && native.continue_goal === false
+      && last?.role === 'agent' && last.turn_id === checkpoint.turnId), 'receiver');
+    if (stamp && stamp !== session.updated_at) return this.confirmPaused(checkpoint);
     await beforeEnable();
-    await this.enable(checkpoint);
-    return session;
+    try {
+      await this.enable(checkpoint, checkpoint.guardLaunch ? stamp : undefined);
+    } catch (err) {
+      // A competing edit wins. A plain refusal, missing proof or unknown outcome
+      // stays recoverable and can never cause a second, unconditional write.
+      if (!checkpoint.guardLaunch || !(err instanceof CoreError) || err.status !== 409) throw err;
+      return this.confirmPaused(checkpoint);
+    }
+    return { session, autoContinue: true };
   }
 
   private async confirmDetached(checkpoint: HandoffCheckpoint) {
@@ -232,7 +268,7 @@ export class HandoffCore extends ManagedSessions {
     const [view, native] = await Promise.all([this.receiver(checkpoint), this.continuation(checkpoint)]);
     requireHandoff(!native.continue_goal && view.session.status === 'ready' && !view.session.active_turn_id && !view.active_turn, 'receiver');
     if (retired) await this.confirmDetached(checkpoint);
-    return view;
+    return { ...view, native };
   }
 }
 

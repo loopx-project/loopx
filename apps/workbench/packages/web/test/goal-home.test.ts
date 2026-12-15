@@ -487,6 +487,7 @@ test('Explore binds observations without enabling solution writes and retires a 
   Object.assign(globalThis, { document: { addEventListener() {}, removeEventListener() {} } });
   const saved = globalThis.fetch;
   const calls: string[] = [];
+  const edits: string[][] = [];
   const observed = '2026-01-03T01:00:00Z';
   const finding = { source: 'walkthrough', severity: 'high', title: 'Missing link', detail: 'No trail', observedAt: observed };
   const surface = { version: 'a2ui/0.9', catalogId: 'loopx-workbench-v0', surfaceId: 'monitor', rootId: 'm',
@@ -510,7 +511,8 @@ test('Explore binds observations without enabling solution writes and retires a 
   };
   try {
     await act(async () => { renderer = create(React.createElement(GoalDetails, {
-      goalId: goal.goalId, goal, threads: [], directReader: true, section: 'overview', surfaceApi: new Api('test'), onBrowseFiles() {},
+      goalId: goal.goalId, goal, threads: [], directReader: true, section: 'overview',
+      token: 'test', onRenameGoal: (id, title) => edits.push([id, title]), surfaceApi: new Api('test'), onBrowseFiles() {},
     })); });
     const root = renderer!.root;
     const click = async (node: ReactTestInstance) => act(async () => { node.props.onClick(); });
@@ -526,6 +528,11 @@ test('Explore binds observations without enabling solution writes and retires a 
     const menu = root.findByProps({ 'data-testid': 'goal-reader-menu' });
     assert.equal(root.findAllByProps({ 'data-testid': 'managed-goal-surface' }).length, 0);
     assert.equal(root.findByProps({ className: 'goal-home-monitoring' }).props.hidden, true);
+    assert.equal(root.findAllByProps({ 'data-testid': 'goal-reader-rename' }).length, 0);
+    await click(menu);
+    await click(root.findByProps({ 'data-testid': 'goal-reader-rename' }));
+    assert.deepEqual(edits, [[goal.goalId, goal.title]]);
+    assert.equal(menu.props['aria-expanded'], false);
     await click(menu);
     assert.equal(root.findByProps({ 'data-testid': 'managed-goal-surface' }).props['aria-pressed'], true);
     await click(button(t('loopx.home.monitoring')));

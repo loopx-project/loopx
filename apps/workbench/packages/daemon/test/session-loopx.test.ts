@@ -122,6 +122,7 @@ function world(fixtures: Fixture[]) {
       return thread;
     },
     announceLoopx: () => {},
+    observeActivity: () => {},
     autoHandover: { setOverride: () => {} },
   } as never);
   const local: LocalSessions = new LocalSessions({
@@ -140,6 +141,25 @@ const four: Fixture[] = [
   { id: 's-gone', text: bootstrap('missing') },
   { id: 's-plain', text: 'fix the build', originator: 'codex_cli_rs' },
 ];
+
+test('Workbench thread ids stay out of the native lookup and cannot be re-imported from a stale scan', async () => {
+  const { service, imports } = world([]);
+  const goalId = 'g-core';
+  service.bindings.set('local', { goalId, goalAgentId: 'codex', managedAgentId: null,
+    goalInstanceId: null, workspace: goalRoot, permission: 'read_only', basis: 'workbench', source: 'join' });
+  coreBindings.push({ host_surface: 'workbench', session_id: 'local', goal_id: goalId, agent_id: 'codex' });
+  try {
+    assert.equal((await service.lookup().bindings()).has('local'), false);
+    const session = { agent: 'codex', updatedAt: null, cwd: goalRoot };
+    const info = { goalId, goalTitle: 'Goal', basis: 'core' as const };
+    await service.syncSessions([
+      { ...session, sessionId: 'local', loopx: { ...info, source: 'codex-app' } },
+      { ...session, sessionId: 'stale', loopx: { ...info, source: 'workbench' } },
+    ]);
+    assert.deepEqual(imports, []);
+    assert.deepEqual(service.bindings.threadsOf(goalId), ['local']);
+  } finally { coreBindings.pop(); }
+});
 
 test('a scan recognises core-bound, heartbeat-text, deleted-Goal and ordinary sessions', async () => {
   coreBindings.length = 0;
@@ -818,6 +838,7 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
       return thread;
     },
     announceLoopx: (id: string) => announced.push(id),
+    observeActivity: () => {},
     autoHandover: { setOverride: () => {} },
   } as never);
   const local = new LocalSessions({
