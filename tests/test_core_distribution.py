@@ -195,6 +195,8 @@ for name in (
     "loopx.cli_commands.update_artifact",
     "loopx.capabilities.reward_memory.cli",
     "loopx.capabilities.content_ops.cli",
+    "loopx.extensions.lark.conversation_identity",
+    "loopx.extensions.lark.private_topic_lanes",
     "loopx.extensions.lark.reviewer_notification",
     "loopx.capabilities.issue_fix.pr_lifecycle",
     "loopx.capabilities.native_chat.github_pr_evidence",
