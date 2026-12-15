@@ -97,6 +97,11 @@ def _stable_ov_session_id(
     return f"loopx-{user_space}-{digest}"
 
 
+_VALID_CREATE_STATUSES = frozenset({"pending", "uncertain", "committed", "failed_retryable"})
+_VALID_LEDGER_STEPS = frozenset({"user", "assistant", "commit"})
+_VALID_LEDGER_STATUSES = frozenset({"uncertain", "committed", "failed_retryable"})
+
+
 def _load_epoch_state(
     path: Path, *, expected_user_space: str
 ) -> tuple[str, dict[str, Any] | None]:
@@ -118,17 +123,29 @@ def _load_epoch_state(
     ov_session_id = raw.get("ov_session_id")
     if not isinstance(ov_session_id, str) or not ov_session_id.strip():
         return "unreadable", None
-    raw_synced = raw.get("synced_turn_keys")
-    if raw_synced is not None and (
-        not isinstance(raw_synced, list) or not all(isinstance(item, str) for item in raw_synced)
-    ):
-        return "unreadable", None
-    raw_ledger = raw.get("turn_ledger")
-    if raw_ledger is not None and (
-        not isinstance(raw_ledger, Mapping)
-        or not all(isinstance(val, Mapping) for val in raw_ledger.values())
-    ):
-        return "unreadable", None
+    if "create_status" in raw:
+        create_status = raw.get("create_status")
+        if not isinstance(create_status, str) or create_status not in _VALID_CREATE_STATUSES:
+            return "unreadable", None
+    if "synced_turn_keys" in raw:
+        raw_synced = raw.get("synced_turn_keys")
+        if not isinstance(raw_synced, list) or not all(isinstance(item, str) for item in raw_synced):
+            return "unreadable", None
+    if "turn_ledger" in raw:
+        raw_ledger = raw.get("turn_ledger")
+        if not isinstance(raw_ledger, Mapping):
+            return "unreadable", None
+        for turn_entry in raw_ledger.values():
+            if not isinstance(turn_entry, Mapping):
+                return "unreadable", None
+            for step_key, step_status in turn_entry.items():
+                if (
+                    not isinstance(step_key, str)
+                    or step_key not in _VALID_LEDGER_STEPS
+                    or not isinstance(step_status, str)
+                    or step_status not in _VALID_LEDGER_STATUSES
+                ):
+                    return "unreadable", None
     return "loaded", dict(raw)
 
 
@@ -812,6 +829,7 @@ def sync_managed_turn_memory(
                 getattr(ov_client, "memories_root_uri", None) or f"viking://user/{effective_user}/memories"
             )
             goal_shared_synced = False
+            shared_writes: bool | None = False
             shared_user = goal_shared_user_id(goal_id)
             if (
                 share_to_goal_scope
@@ -837,16 +855,29 @@ def sync_managed_turn_memory(
                     _deadline=deadline,
                 )
                 goal_shared_synced = shared_res.get("status") in {"synced", "deduped"}
+                raw_shared_writes = shared_res.get("external_writes_performed")
+                shared_writes = raw_shared_writes if isinstance(raw_shared_writes, bool) or raw_shared_writes is None else False
+            if confirmed.any_performed or shared_writes is True:
+                combined_writes: bool | None = True
+            elif shared_writes is None:
+                combined_writes = None
+            else:
+                combined_writes = False
+            overall_status = (
+                "deduped"
+                if already_synced and not confirmed.committed and combined_writes is False
+                else "synced"
+            )
             return {
                 "schema_version": "openviking_managed_turn_sync_v0",
-                "status": "deduped" if already_synced and not confirmed.committed else "synced",
+                "status": overall_status,
                 "ov_session_id": ov_session_id,
                 "user_id": effective_user,
                 "memories_root": memories_root,
                 "appended": confirmed.appended,
                 "committed": confirmed.committed,
                 "goal_shared_synced": goal_shared_synced,
-                "external_writes_performed": confirmed.any_performed,
+                "external_writes_performed": combined_writes,
                 "memory_types": list(OV_MANAGED_TURN_MEMORY_TYPES),
             }
     except (OpenVikingTransportError, OSError, ValueError):

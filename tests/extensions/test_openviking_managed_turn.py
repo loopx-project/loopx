@@ -2409,10 +2409,16 @@ def test_unreadable_and_malformed_epoch_ledger_preserves_file_and_skips_repost(
 
         # 2. Truncated JSON, unknown schema, and list turn_ledger -> all preserve bytes & skip POST.
         valid_doc = json.loads(original_bytes.decode("utf-8"))
+        bad_step_ledger = {
+            k: {**v, "user": "corrupt_unknown_status"} if isinstance(v, dict) else v
+            for k, v in (valid_doc.get("turn_ledger") or {}).items()
+        }
         malformed_payloads = [
             b'{"schema_version": "openviking_managed_turn_epoch_v0"',
             json.dumps({**valid_doc, "schema_version": "unknown_schema_v99"}).encode("utf-8"),
             json.dumps({**valid_doc, "turn_ledger": ["not-a-dict"]}).encode("utf-8"),
+            json.dumps({**valid_doc, "turn_ledger": None}).encode("utf-8"),
+            json.dumps({**valid_doc, "turn_ledger": bad_step_ledger}).encode("utf-8"),
         ]
         for bad_bytes in malformed_payloads:
             state_file.write_bytes(bad_bytes)
@@ -2604,6 +2610,94 @@ def test_recall_hydrates_uri_only_entries_for_personal_and_goal_shared(
         assert "Shared rule: explain sources plainly." in res["prompt_block"]
         assert "Personal note: keep summaries concise." in res["prompt_block"]
         assert search_bodies and all(b.get("query_expansion") == "off" for b in search_bodies)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_goal_shared_retry_merges_external_writes_performed_across_three_calls(
+    tmp_path: Path,
+) -> None:
+    """When personal sync is deduped and shared retry succeeds, external_writes_performed must be True."""
+    from loopx.capabilities.turn_memory import capture_quota_refresh_memory
+
+    fail_shared_once = {"remaining": 1}
+    post_counts: dict[str, int] = {}
+
+    class _RetrySharedHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            user = str(self.headers.get("X-OpenViking-User") or "default")
+            body = json.dumps({"status": "ok", "version": "0.5.8", "user_id": user}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(length) if length else b"{}"
+            user = str(self.headers.get("X-OpenViking-User") or "default")
+            if "/messages" in self.path and user == "goal-g-shared-retry" and fail_shared_once["remaining"] > 0:
+                fail_shared_once["remaining"] -= 1
+                self.send_response(503)
+                self.end_headers()
+                return
+            post_counts[user] = post_counts.get(user, 0) + 1
+            body = json.dumps({"status": "ok", "result": {"ok": True}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RetrySharedHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        clear_managed_turn_memory_cache()
+        _write_machine_config(
+            tmp_path,
+            enabled=True,
+            auto_recall=False,
+            auto_sync=True,
+            goal_shared_memory=True,
+            sync_timeout_seconds=4,
+        )
+        _write_credentials(tmp_path, service_url=f"http://127.0.0.1:{port}")
+        common = dict(
+            runtime_root=tmp_path,
+            goal_id="g-shared-retry",
+            agent_id="worker-retry",
+            turn_instance_id="eff-retry-1",
+            recommended_action="From now on always use plain language and cite concrete sources.",
+            payload={
+                "summary": "From now on always use plain language and cite concrete sources.",
+                "next_action": "Apply plain-language rule across future updates.",
+                "effect_id": "eff-retry-1",
+            },
+        )
+        first = capture_quota_refresh_memory(**common)
+        assert first is not None
+        assert first["status"] == "synced"
+        assert first["goal_shared_synced"] is False
+        assert first["external_writes_performed"] is True
+
+        second = capture_quota_refresh_memory(**common)
+        assert second is not None
+        assert second["status"] == "synced"
+        assert second["goal_shared_synced"] is True
+        assert second["external_writes_performed"] is True
+
+        third = capture_quota_refresh_memory(**common)
+        assert third is not None
+        assert third["status"] == "deduped"
+        assert third["goal_shared_synced"] is True
+        assert third["external_writes_performed"] is False
     finally:
         server.shutdown()
         server.server_close()
