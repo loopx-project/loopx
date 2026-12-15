@@ -446,9 +446,12 @@ up to four matching incoming summaries, including any linked Todo IDs. The
 selector only proposes an eligible Todo. The host supplies the full scoped
 Inbox read before work. A private Task answer can propose up to four
 `inbox_actions` for those briefs. Each names a `request_id`. Pending requests
-need a `decision` and `reason`. A receiver can link its current Todo to an
-adopted, unversioned request with `link_current_todo`, or propose a return
-with `phase` and `reply_text`. Use `phase=decision` once for a private
+need a `decision` and `reason`. For adopted, unversioned requests, use
+`link_current_todo` for the current Todo or `related_todo_ids` for 1–16
+distinct existing Todos you own. A committed replan can name existing work
+even without a current Todo. The same Core writer as `manager-inbox link`
+checks ownership and preserves earlier links. Linking grants no work access.
+Propose a return with `phase` and `reply_text`. Use `phase=decision` once for a private
 acknowledgement. For verified progress on adopted work use `phase=conclusion`
 with `remaining_work` containing `summary` and `resume_when` (1–600 characters
 each). The managed reader supplies the full brief again for that outstanding
@@ -461,7 +464,10 @@ private owner route. Check the delivery receipt separately. On interruption
 or an uncertain write, reconcile the original receipts at the next full read.
 
 托管 Codex 轮次选题时复用 Quota 的委派摘要，最多显示四条。选题不算已读或采纳。
-执行前读取完整委派，接收方可随本轮结果提出评估、关联当前任务和回报。宿主核对本轮
+执行前读取完整委派，接收方可随本轮结果提出评估、关联任务和回报。对已采纳且无修订号的
+委派，可用 `link_current_todo` 关联当前任务，或用 `related_todo_ids` 指定自己名下
+1–16 个不同的已有任务。复盘提交后即使没有当前任务，也可以指定已有任务。两种方式
+和 `manager-inbox link` 共用 Core 的归属校验，保留已有关系，不授予执行权限。宿主核对本轮
 结果、会话授权及委派版本后才写入。主动等待时可评估，不消耗额度或关联任务。
 私聊用 `phase=decision` 确认一次接单。同伴只收 `phase=conclusion`。已采纳的工作有
 阶段成果时，用 `phase=conclusion` 回报，并在 `remaining_work` 里写明剩余工作
