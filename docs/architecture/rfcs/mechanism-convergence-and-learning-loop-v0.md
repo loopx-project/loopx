@@ -696,6 +696,28 @@ comparison. Billing and study effort remain open.
 [Per-session reconciliation receipt](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750685001) and
 [request reconciliation contract](../../reference/trajectory-assessment.md#reconcile-request-and-compaction-coverage).
 
+**When did the extra requests occur?** We matched all 175 tool calls to
+their returns in the same 24 sessions. We counted the request that launched
+the first passing visible check through its tool return. All 51 visible
+checks and 45 file changes matched the saved task traces. Each session
+ended with one further model response after its last tool return.
+
+| Pairs | Requests through first pass, current / planning | Later requests including final response, current / planning | Later uncached input / cached input / output, planning minus current (tokens) |
+| --- | ---: | ---: | ---: |
+| Six from-start | 36 / 36 | 14 / 18 | +875 / +152,704 / +2,381 |
+| Two held-out | 13 / 12 | 4 / 9 | +1,430 / +176,768 / +484 |
+| Four selective | 20 / 21 | 7 / 9 | +162 / +77,568 / +742 |
+
+The later requests included four repeat visible checks under the current
+method and three under planning. Only one implementation edit followed a
+first pass. In the dependency and budget task, replaying the versions on
+either side of that edit gave 25/25 on both with the registered evaluator.
+Two additional probes exposed a difference. The earlier version selected a
+Todo when both Goal identifiers were absent and raised a type error on a
+nested list in the dependencies. The revision returned no selection in both
+cases. A visible pass alone would have missed that repair. The probes do
+not change the registered scores, and token counts do not establish charges.
+
 **Did both arms see the same tools at the same time?** All 24 sessions
 ended with the same tool list. In 19 sessions one deferred namespace appeared
 between the first and second tool calls. In the other five it was present
