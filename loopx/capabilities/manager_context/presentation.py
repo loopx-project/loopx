@@ -101,11 +101,21 @@ def project_collaboration(
         tid = message.get("turn_id")
         if tid and carriers.get(tid) == message.get("message_id") and tid not in turns:
             turns[tid] = _load_collaboration_turn(store, session_id, tid)
-    missing_clients = {
-        turn.get("client_turn_id")
-        for turn in turns.values()
-        if turn.get("response") is None
-    }
+    # A private managed Session also carries scheduler Turns. Use the
+    # original ingress scope before looking for a lost delegation across
+    # other Sessions. Preserve the historical fallback for missing origins.
+    private_origins = {}
+    missing_clients = set()
+    for turn in turns.values():
+        if turn.get("response") is not None:
+            continue
+        origin = turn.get("origin")
+        if session.get("managed_agent_id") and isinstance(origin, str) and origin:
+            if origin not in private_origins:
+                private_origins[origin] = conversation_scope(session, origin=origin)["private_conversation"]
+            if not private_origins[origin]:
+                continue
+        missing_clients.add(turn.get("client_turn_id"))
     recovered = {}
     # Existing route records contain only delivery identity. The original
     # request is read below only after matching this owner-private conversation.

@@ -759,6 +759,9 @@ def read_inbox(
     turn_instance_id=None,
     attention_only=False,
     summarize_assessed_requests=False,
+    include_remaining_briefs=False,
+    private_work_answer=False,
+    defer_request_receipts=False,
 ):
     """Read the Inbox. Only the host's invocation-bound reader supplies a Turn ID."""
     from .inbox import _pending_result
@@ -774,10 +777,18 @@ def read_inbox(
     read_command = delegation_read_command(root, registry, goal_id, agent_id)
     read_arguments = {"cursor": cursor, "operation_cursor": operation_cursor, "request_id": request_id,
         **({"turn_instance_id": turn_instance_id} if turn_instance_id else {})}
+    if private_work_answer:
+        if not turn_instance_id or not attention_only or request_id is not None:
+            raise ValueError("a private work answer requires a bound attention read")
+        read_arguments["private_work_answer"] = True
+    if defer_request_receipts:
+        read_arguments["defer_request_receipts"] = True
     if attention_only:
         read_arguments["attention_only"] = True
         if summarize_assessed_requests:
             read_arguments["summarize_assessed_requests"] = True
+        if include_remaining_briefs:
+            read_arguments["include_remaining_briefs"] = True
     # Resolve the observation and receipt runtime revision before taking the
     # Goal lock. Authority is still loaded and checked at each read stage.
     _runtime_fingerprint_for_request()
@@ -831,8 +842,10 @@ def read_inbox(
                     "operation": "record_read", "goal_id": goal_id, "agent_id": agent_id,
                     "items": result["items"],
                     "deliveries": snapshot["deliveries"], "work_observations": work,
+                    **({"defer_request_receipts": True} if defer_request_receipts else {}),
                     "native_child_result_ids": snapshot.get("native_child_result_ids", []),
                     **({"turn_instance_id": turn_instance_id} if turn_instance_id else {}),
+                    **({"private_work_answer": True} if private_work_answer else {}),
                     "include_context": include_context, "read_command": read_command,
                 }, scope=goal_scope, protect_receipt_write=True)
             except EffectRuntimeResponseAmbiguous as exc:
@@ -866,6 +879,11 @@ def read_inbox(
     if turn_instance_id:
         read_tokens = final.get("peer_read_tokens", {})
         for peer_result in result.get("peer_returns", {}).get("items", []):
+            read_token = read_tokens.get(f"{peer_result['request_id']}:{peer_result.get('result_key', 'conclusion')}")
+            if read_token is not None:
+                peer_result["read_token"] = read_token
+            if private_work_answer:
+                continue
             command = [*loopx_cli_argv(), "--registry", str(registry), "--runtime-root", str(root),
                 "--format", "json", "manager-inbox", "acknowledge-return", "--goal-id", goal_id,
                 "--agent-id", agent_id, "--request-id", peer_result["request_id"],
@@ -873,9 +891,7 @@ def read_inbox(
                 "--disposition", "<accepted|deferred|rejected>"]
             if peer_result.get("result_key"):
                 command.extend(["--result-key", peer_result["result_key"]])
-            read_token = read_tokens.get(f"{peer_result['request_id']}:{peer_result.get('result_key', 'conclusion')}")
             if read_token is not None:
-                peer_result["read_token"] = read_token
                 command.extend(["--read-token", read_token])
             peer_result["acknowledge_command"] = render_host_cli_command(command)
     if include_context:
@@ -895,7 +911,9 @@ def read_inbox(
     if snapshot.get("peer_return_continuation"):
         result["followthrough"] = "Review these peer results against the original work and actual evidence."
     if result.get("peer_returns", {}).get("items"):
-        if turn_instance_id:
+        if private_work_answer:
+            result["followthrough"] += " Evaluate each peer result before proposing its disposition in the private work answer."
+        elif turn_instance_id:
             result["followthrough"] += (
                 " Use the supplied acknowledgement command to record accepted, rejected or deferred. "
                 "Deferral keeps the same result visible on the next Turn."

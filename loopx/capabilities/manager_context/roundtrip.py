@@ -196,6 +196,23 @@ def _route(root, row, *, scope=None):
     return value
 
 
+def _check_private_return(root, route, row):
+    """Scope a host-mediated reply to the original owner or the registered peer."""
+    if route.get("kind") == "peer":
+        return
+    from ...control_plane.collaboration.source_chat_observation import observe_source_chat
+    from ...control_plane.collaboration.source_grant_observation import source_context_target_authority
+
+    session, turn = observe_source_chat(root, route)
+    scope = conversation_scope(session, origin=turn.get("origin", "unknown"))
+    if not (scope.get("private_conversation") or scope.get("bound_steward")):
+        raise ValueError("managed return requires a private requester")
+    target = {key: row[key] for key in ("goal_id", "agent_id")}
+    grant = source_context_target_authority(root, session, turn, target)
+    if grant.get("source_id") != row["source_id"] or target not in grant.get("targets", []):
+        raise ValueError("original requester no longer authorizes this recipient")
+
+
 def report(
     root,
     goal_id,
@@ -212,6 +229,8 @@ def report(
     workspace=None,
     request_revision=None,
     remaining_work=None,
+    private_return_only=False,
+    expected_previous_result_key=None,
 ):
     """Chat audience adapter; the shared Inbox owns result validation/persistence."""
     if scope is None and registry is not None:
@@ -238,12 +257,16 @@ def report(
                 workspace=workspace,
                 request_revision=request_revision,
                 remaining_work=remaining_work,
+                private_return_only=private_return_only,
+                expected_previous_result_key=expected_previous_result_key,
             )
     original_route = _registered_chat_route(root, request_id)
     row = _entry(root, goal_id, agent_id, request_id, scope=scope, include_peer=original_route is None)
     route = _route(root, row, scope=scope)
     if original_route is not None and route != original_route:
         raise ValueError("context return route changed during publication")
+    if private_return_only:
+        _check_private_return(root, route, row)
     if route.get("kind") == "peer" and phase != "conclusion":
         raise ValueError("peer replies require a conclusion; report a concrete result or blocker")
     audience_text = text + ("\n" + json.dumps(remaining_work, ensure_ascii=False) if remaining_work is not None else "")
@@ -273,6 +296,8 @@ def report(
             attachments=attachments,
             request_revision=request_revision,
             remaining_work=remaining_work,
+            expected_previous_result_key=expected_previous_result_key,
+            include_replay=private_return_only,
         ),
         "status": (
             "queued_for_requester"
@@ -475,7 +500,7 @@ def _saved_answer_rows(messages, message_id, expected_turn_id):
 
 def project_chat_session_snapshot(root, store, session_id, *, registry,
                                   message_limit=None, message_cursor=None, message_order=None, turn_id=None, report_message_id=None,
-                                  resume_from=None, project_history_messages=None, include_turn_error=False):
+                                  resume_from=None, project_history_messages=None, include_turn_error=False, project_page=None):
     """Project return delivery state into one existing Chat snapshot."""
 
     turn = None
@@ -530,18 +555,20 @@ def project_chat_session_snapshot(root, store, session_id, *, registry,
         visible_ids = {row.get("message_id") for row in snapshot["messages"]}
         projected = [row for row in projected if row.get("message_id") in visible_ids]
     snapshot["messages"] = deepcopy(projected) if (page is not None or report_message_id is not None) else projected
+    if project_page is not None:
+        snapshot["messages"] = project_page(snapshot["messages"], context_messages)
     if page is not None:
         snapshot["message_page"] = page["message_page"]
     return snapshot
 
 
 
-def parse_chat_history_selection(query):
+def parse_chat_history_selection(query, *, store=None, session_id=None):
     """Validate one HTTP history selection before any recovery observation."""
-    from .chat_history import MAX_KNOWN_HISTORY_MESSAGES
+    from .chat_history import MAX_KNOWN_HISTORY_MESSAGES, select_client_turn
     keys = set(query)
     report = "report_message_id" in keys
-    if (keys - {"message_limit", "message_cursor", "message_order", "turn_id", "known_history",
+    if (keys - {"message_limit", "message_cursor", "message_order", "turn_id", "client_turn_id", "known_history",
                       "task_goal_id", "task_todo_id", "report_message_id"}
             or any(len(values) != 1 or not values[0] for values in query.values())
             or (report and keys - {"report_message_id", "turn_id"})
@@ -555,6 +582,8 @@ def parse_chat_history_selection(query):
         raise ValueError("invalid history page order")
     if order == "tail" and "known_history" in keys:
         raise ValueError("invalid history resume arguments")
+    if "client_turn_id" in keys:
+        query = select_client_turn(query, store=store, session_id=session_id)
     task_scope = None
     if "task_goal_id" in query or "task_todo_id" in query:
         if not {"turn_id", "message_limit", "task_goal_id", "task_todo_id"} <= query.keys():
@@ -608,7 +637,7 @@ def _visible_history_page_digest(session_id, offset, messages):
 
 
 def read_chat_history_selection(root, store, session_id, *, registry, selection, project_provider,
-                                project_history_messages=None):
+                                project_history_messages=None, project_page=None):
     """Compose the same provider projections for page reads and suffix proof."""
     from .chat_history import MAX_KNOWN_HISTORY_MESSAGES
     basis = selection["known_history"]
@@ -618,7 +647,7 @@ def read_chat_history_selection(root, store, session_id, *, registry, selection,
             message_order=selection.get("message_order"),
             turn_id=selection["turn_id"], project_history_messages=project_history_messages,
             report_message_id=selection["report_message_id"],
-            include_turn_error=selection["task_scope"] is not None)
+            include_turn_error=selection["task_scope"] is not None, project_page=project_page)
         snapshot["messages"] = project_provider(snapshot["messages"])
         if selection["message_limit"] == 200 and selection["turn_id"] is None and selection.get("message_order") != "tail":
             page = snapshot["message_page"]
@@ -631,7 +660,7 @@ def read_chat_history_selection(root, store, session_id, *, registry, selection,
     resume = {"schema_version": "loopx_chat_history_resume_v1"}
     restart = {"ok": True, **resume, "status": "restart"}
     snapshot = project_chat_session_snapshot(root, store, session_id, registry=registry, resume_from=count,
-        project_history_messages=project_history_messages)
+        project_history_messages=project_history_messages, project_page=project_page)
     if snapshot is None or len(snapshot["messages"]) > MAX_KNOWN_HISTORY_MESSAGES:
         return restart
     messages = project_provider(snapshot["messages"])

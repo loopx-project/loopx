@@ -1,8 +1,10 @@
+import { planTaskSummary } from './LoopInlineTaskCards';
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import { normalizeUserQuestions } from '../user-questions';
 import {
   ApiError,
+  type AgentLogin,
   type Api,
   type StewardEscalationReason,
   type StewardGovernanceTier,
@@ -42,6 +44,7 @@ import {
   type StewardBoardLaneId,
   type StewardQuietPill,
 } from '../loopx/steward-board';
+import { AgentLoginPanel } from './AgentLoginPanel';
 import { IconChevronRight, IconClose } from './icons';
 
 export interface StewardWaitingGoalItem {
@@ -605,7 +608,7 @@ export function formatEscalationPermissionMode(mode: string | null | undefined):
     case 'danger_full_access':
     case 'bypass_permissions':
     case 'yolo':
-      return t('permission.full_access');
+      return t('loopx.goal.perm.full_access');
     default:
       return cleanCardDisplayText(normalized.replace(/_/g, ' ')) || normalized;
   }
@@ -1070,6 +1073,8 @@ export function StewardInlineCards({
   const [freeTextMap, setFreeTextMap] = useState<Record<string, string>>({});
   const [openReplyMap, setOpenReplyMap] = useState<Record<string, boolean>>({});
   const [openOriginalMap, setOpenOriginalMap] = useState<Record<string, boolean>>({});
+  const [reloginByCard, setReloginByCard] = useState<Record<string, AgentLogin>>({});
+  const [terminalLoginByCard, setTerminalLoginByCard] = useState<Record<string, boolean>>({});
   const [pageIndex, setPageIndex] = useState(0);
 
   useEffect(() => {
@@ -1188,10 +1193,7 @@ export function StewardInlineCards({
               <div className="steward-card-title">{card.title}</div>
               <ul className="steward-card-list">
                 {card.tasks.map((task) => (
-                  <li key={task.taskId}>
-                    <strong>{task.title}</strong>
-                    {task.doneWhen.length > 0 ? ` — ${task.doneWhen.join(' · ')}` : ''}
-                  </li>
+                  <li key={task.taskId} style={{ whiteSpace: 'pre-wrap' }}>{planTaskSummary(task)}</li>
                 ))}
               </ul>
               {err && <p className="steward-card-err" role="alert">{err}</p>}
@@ -1519,18 +1521,75 @@ export function StewardInlineCards({
         }
 
         if (card.kind === 'supervision_alert') {
+          const isAuthExpired = card.alertKind === 'auth_expired';
+          const canWizardRelogin = Boolean(
+            isAuthExpired && card.agentId && card.reloginMode === 'wizard' && typeof api.startAgentLogin === 'function',
+          );
+          const canTerminalRelogin = Boolean(
+            isAuthExpired && card.agentId && card.reloginMode === 'terminal' && typeof api.loginAgentTerminal === 'function',
+          );
+          const activeWizardLogin = reloginByCard[card.id] ?? null;
+          const terminalStarted = Boolean(terminalLoginByCard[card.id]);
+          const badgeLabel =
+            card.alertKind === 'no_progress'
+              ? t('loopx.stewardCard.noProgress')
+              : card.alertKind === 'auth_expired'
+                ? t('loopx.stewardCard.authExpired')
+                : card.alertKind === 'usage_limit'
+                  ? t('loopx.stewardCard.usageLimit')
+                  : t('loopx.stewardCard.supervisionAlert');
           return (
-            <section key={card.id} className="steward-card is-plan" data-card-kind="supervision_alert">
+            <section
+              key={card.id}
+              className="steward-card is-plan"
+              data-card-kind="supervision_alert"
+              data-alert-kind={card.alertKind}
+            >
               <div className="steward-card-head">
-                <span className="steward-card-badge is-warn">
-                  {card.alertKind === 'no_progress'
-                    ? t('loopx.stewardCard.noProgress')
-                    : t('loopx.stewardCard.supervisionAlert')}
-                </span>
+                <span className="steward-card-badge is-warn">{badgeLabel}</span>
                 <span className="steward-card-source">{redactRawPathsInText(card.threadTitle)}</span>
               </div>
               <div className="steward-card-title">{redactRawPathsInText(cleanCardDisplayText(card.summary))}</div>
               {card.detail && <p className="steward-card-meta">{redactRawPathsInText(cleanCardDisplayText(card.detail))}</p>}
+              {terminalStarted && (
+                <p className="steward-card-meta" role="status" data-testid="supervision-alert-relogin-terminal-hint">
+                  {t('loopx.stewardCard.reloginTerminalHint')}
+                </p>
+              )}
+              {activeWizardLogin && card.agentId && (
+                <AgentLoginPanel
+                  key={activeWizardLogin.id}
+                  api={api}
+                  agent={{ id: card.agentId, label: card.agentLabel || card.agentId }}
+                  initial={activeWizardLogin}
+                  onState={(next) => setReloginByCard((prev) => ({ ...prev, [card.id]: next }))}
+                  onReload={() => {}}
+                  onSuccess={() =>
+                    void runAction(card.id, async () => {
+                      setReloginByCard((prev) => {
+                        const next = { ...prev };
+                        delete next[card.id];
+                        return next;
+                      });
+                      await api.stewardDismissAlert(card.threadId, { resumeAuthFence: true });
+                    })
+                  }
+                  onCollapse={() =>
+                    setReloginByCard((prev) => {
+                      const next = { ...prev };
+                      delete next[card.id];
+                      return next;
+                    })
+                  }
+                  onDismiss={() =>
+                    setReloginByCard((prev) => {
+                      const next = { ...prev };
+                      delete next[card.id];
+                      return next;
+                    })
+                  }
+                />
+              )}
               {err && <p className="steward-card-err" role="alert">{err}</p>}
               <div className="steward-card-actions">
                 {card.alertKind === 'no_progress' && (
@@ -1546,6 +1605,82 @@ export function StewardInlineCards({
                     }
                   >
                     {t('loopx.stewardCard.stop')}
+                  </button>
+                )}
+                {canWizardRelogin && !activeWizardLogin && card.agentId && (
+                  <button
+                    type="button"
+                    className="steward-card-btn is-primary"
+                    data-testid="supervision-alert-relogin-btn"
+                    disabled={disabled}
+                    onClick={() =>
+                      void (async () => {
+                        setBusyId(card.id);
+                        setCardError((prev) => {
+                          const next = { ...prev };
+                          delete next[card.id];
+                          return next;
+                        });
+                        try {
+                          const login = await api.startAgentLogin(card.agentId!);
+                          setReloginByCard((prev) => ({ ...prev, [card.id]: login }));
+                        } catch (e) {
+                          setCardError((prev) => ({ ...prev, [card.id]: e instanceof Error ? e.message : String(e) }));
+                        } finally {
+                          setBusyId(null);
+                        }
+                      })()
+                    }
+                  >
+                    {t('loopx.stewardCard.relogin')}
+                  </button>
+                )}
+                {canTerminalRelogin && !terminalStarted && card.agentId && (
+                  <button
+                    type="button"
+                    className="steward-card-btn is-primary"
+                    data-testid="supervision-alert-relogin-btn"
+                    disabled={disabled}
+                    onClick={() =>
+                      void (async () => {
+                        setBusyId(card.id);
+                        setCardError((prev) => {
+                          const next = { ...prev };
+                          delete next[card.id];
+                          return next;
+                        });
+                        try {
+                          await api.loginAgentTerminal(card.agentId!);
+                          setTerminalLoginByCard((prev) => ({ ...prev, [card.id]: true }));
+                        } catch (e) {
+                          setCardError((prev) => ({ ...prev, [card.id]: e instanceof Error ? e.message : String(e) }));
+                        } finally {
+                          setBusyId(null);
+                        }
+                      })()
+                    }
+                  >
+                    {t('loopx.stewardCard.relogin')}
+                  </button>
+                )}
+                {canTerminalRelogin && terminalStarted && (
+                  <button
+                    type="button"
+                    className="steward-card-btn is-primary"
+                    data-testid="supervision-alert-relogin-resume-btn"
+                    disabled={disabled}
+                    onClick={() =>
+                      void runAction(card.id, async () => {
+                        setTerminalLoginByCard((prev) => {
+                          const next = { ...prev };
+                          delete next[card.id];
+                          return next;
+                        });
+                        await api.stewardDismissAlert(card.threadId, { resumeAuthFence: true });
+                      })
+                    }
+                  >
+                    {t('loopx.stewardCard.reloginDoneResume')}
                   </button>
                 )}
                 <button
@@ -1591,7 +1726,7 @@ export function StewardInlineCards({
                 type="button"
                 className="steward-card-btn is-primary"
                 disabled={disabled}
-                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { action: 'accept' }))}
+                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { expectedLastTurnId: card.turnId, action: 'accept' }))}
               >
                 {t('loopx.stewardCard.acceptReview')}
               </button>
@@ -1599,7 +1734,7 @@ export function StewardInlineCards({
                 type="button"
                 className="steward-card-btn"
                 disabled={disabled}
-                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { action: 'rework' }))}
+                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { expectedLastTurnId: card.turnId, action: 'rework' }))}
               >
                 {t('loopx.stewardCard.reworkAgain')}
               </button>
@@ -1758,7 +1893,7 @@ export function StewardStatusDock({
   const [expandedSupervision, setExpandedSupervision] = useState<Record<string, boolean>>({});
   const [reviewingExpanded, setReviewingExpanded] = useState(false);
   const [reviewFeedback, setReviewFeedback] = useState<
-    Record<string, { verdict: string; summary: string; updatedAt: string }>
+    Record<string, { verdict: string; summary: string; updatedAt: string; turnId?: string | null }>
   >({});
   const [monitorState, setMonitorState] = useState<{ goalId: string; items: Task[] } | null>(null);
   const [monitorsError, setMonitorsError] = useState<string | null>(null);
@@ -1868,8 +2003,7 @@ export function StewardStatusDock({
     busyKey === itemId || (busyKey !== null && busyKey.startsWith(`${itemId}:`));
 
   const runReviewAction = (
-    itemId: string,
-    updatedAt: string,
+    { id: itemId, updatedAt, turnId }: StewardSurfaceSnapshot['stewardReviewing'][number],
     actionKey: string,
     fn: () => Promise<StewardTaskReviewResult | unknown>,
   ) =>
@@ -1891,7 +2025,7 @@ export function StewardStatusDock({
           } else if (verdict || summary) {
             setReviewFeedback((prev) => ({
               ...prev,
-              [itemId]: { verdict: verdict ?? 'pending_verification', summary, updatedAt },
+              [itemId]: { verdict: verdict ?? 'pending_verification', summary, updatedAt, turnId },
             }));
           }
         }
@@ -1900,7 +2034,7 @@ export function StewardStatusDock({
     );
 
   const canShowTaskSupervision = (item: StewardSurfaceSnapshot['inProgress'][number]) =>
-    Boolean(item.taskId && api && (api.stewardGrantTaskSupervision || api.stewardRevokeTaskSupervision || item.supervisionGrant));
+    Boolean(item.taskId && api && (globalSupervisionOn || item.supervisionGrant?.revokedAt === null));
 
   const renderTaskSupervisionToggle = (item: StewardSurfaceSnapshot['inProgress'][number]) => {
     if (!canShowTaskSupervision(item)) return null;
@@ -1966,7 +2100,7 @@ export function StewardStatusDock({
             {t('loopx.stewardSupervision.revoke')}
           </button>
         )}
-        {!activeGrant && api?.stewardGrantTaskSupervision && (
+        {globalSupervisionOn && !activeGrant && api?.stewardGrantTaskSupervision && (
           <button
             type="button"
             className="steward-tray-stop"
@@ -1974,10 +2108,7 @@ export function StewardStatusDock({
             disabled={isBusy}
             onClick={() =>
               void runTrayAction(item.id, () =>
-                api.stewardGrantTaskSupervision(item.taskId!, {
-                  actions: ['retry', 'review', 'rework'],
-                  scopeCwd: item.cwd,
-                }),
+                api.stewardGrantTaskSupervision(item.taskId!, { scopeCwd: item.cwd }),
               )
             }
           >
@@ -2130,7 +2261,7 @@ export function StewardStatusDock({
           <ul className="steward-tray-list">
             {visibleReviewingItems.map((item) => {
               const rawFeedback = reviewFeedback[item.id];
-              const feedback = rawFeedback && rawFeedback.updatedAt === item.updatedAt ? rawFeedback : null;
+              const feedback = rawFeedback && rawFeedback.updatedAt === item.updatedAt && rawFeedback.turnId === item.turnId ? rawFeedback : null;
               const effectiveReviewStatus = feedback?.verdict ?? item.reviewStatus ?? null;
               const effectiveReviewSummary =
                 feedback?.summary ||
@@ -2173,8 +2304,8 @@ export function StewardStatusDock({
                               disabled={isBusy}
                               aria-busy={busyKey === acceptKey}
                               onClick={() =>
-                                void runReviewAction(item.id, item.updatedAt, acceptKey, () =>
-                                  api!.stewardReviewTask(item.taskId!, { verdict: 'accepted' }),
+                                void runReviewAction(item, acceptKey, () =>
+                                  api!.stewardReviewTask(item.taskId!, { expectedLastTurnId: item.turnId, verdict: 'accepted' }),
                                 )
                               }
                             >
@@ -2187,8 +2318,8 @@ export function StewardStatusDock({
                               disabled={isBusy}
                               aria-busy={busyKey === reworkKey}
                               onClick={() =>
-                                void runReviewAction(item.id, item.updatedAt, reworkKey, () =>
-                                  api!.stewardReviewTask(item.taskId!, { action: 'rework' }),
+                                void runReviewAction(item, reworkKey, () =>
+                                  api!.stewardReviewTask(item.taskId!, { expectedLastTurnId: item.turnId, action: 'rework' }),
                                 )
                               }
                             >
@@ -2203,8 +2334,8 @@ export function StewardStatusDock({
                             disabled={isBusy}
                             aria-busy={busyKey === reviewKey}
                             onClick={() =>
-                              void runReviewAction(item.id, item.updatedAt, reviewKey, () =>
-                                api!.stewardReviewTask(item.taskId!),
+                              void runReviewAction(item, reviewKey, () =>
+                                api!.stewardReviewTask(item.taskId!, { expectedLastTurnId: item.turnId }),
                               )
                             }
                           >

@@ -10,6 +10,7 @@ import {
   nextQuotaAccountingArtifactPaths,
   quotaAccountingIndexDigest,
   renderQuotaSlotMarkdown,
+  verifyCommittedQuotaAccountingArtifactTransaction,
 } from "./accounting_artifact_transaction.ts";
 import {
   jsonObject,
@@ -827,12 +828,83 @@ function result(
   };
 }
 
+async function evaluateQuotaSpendVerifyCommitted(
+  value: unknown,
+): Promise<QuotaSpendCommitResult> {
+  const request = requestObject(value);
+  const fingerprint = requestDigest(request);
+  const record = buildSpendRecord(request, fingerprint);
+  if (!request.runtime_root) {
+    throw new EffectRuntimeRequestError(
+      "verifying committed quota spend requires runtime_root",
+    );
+  }
+  const runsDir = join(request.runtime_root, "goals", request.goal_id, "runs");
+  const goalRef = quotaGoalRef(request.owner);
+  const outcome = await withQuotaAccountingOwner(
+    request.owner,
+    async (indexLockHeld) => await verifyCommittedQuotaAccountingArtifactTransaction({
+      kind: "spend",
+      runsDir,
+      effectId: request.effect_id,
+      requestDigest: fingerprint,
+      ...(goalRef === null ? {} : { goalRef }),
+      indexLockHeld,
+      matchesRetainedRequest: (retained) => matchesRetainedSettlementSpend(request, record, retained),
+      digestAtRuntimeRoot: (runtimeRoot) => requestDigest({ ...request, runtime_root: runtimeRoot }),
+    }),
+  );
+  if (outcome.status === "conflict") {
+    return result(
+      request,
+      fingerprint,
+      "conflict",
+      outcome.indexDigest,
+      outcome.reason,
+      null,
+      { ...request.preview, ok: false, appended: false, replay_found: true },
+      { reason_code: outcome.reasonCode },
+    );
+  }
+  if (outcome.status === "not_found") {
+    return result(
+      request,
+      fingerprint,
+      "preview",
+      outcome.indexDigest,
+      outcome.reason,
+      null,
+      { ...request.preview, ok: false, appended: false, replay_found: false },
+    );
+  }
+  const replayPayload = {
+    ...outcome.receipt.payload,
+    appended: false,
+    idempotent_replay: true,
+    transaction_repaired: false,
+    ...(outcome.receipt.record.settlement_identity ? { receipt_repair_required: true } : {}),
+    reason: "quota spend commit verified committed on read-only receipt readback",
+  };
+  return result(
+    request,
+    fingerprint,
+    "replayed",
+    outcome.indexDigest,
+    replayPayload.reason,
+    outcome.receipt.record,
+    replayPayload,
+  );
+}
+
 export async function evaluateQuotaSpendCommit(
   value: unknown,
 ): Promise<QuotaSpendCommitResult> {
   const rawRequest = requiredObject(value, "quota.spend.commit params");
   if (rawRequest.operation === "replay") {
     return await evaluateQuotaSpendReplay(rawRequest);
+  }
+  if (rawRequest.operation === "verify_committed") {
+    return await evaluateQuotaSpendVerifyCommitted(rawRequest);
   }
   const request = requestObject(value);
   const fingerprint = requestDigest(request);

@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
+from .capabilities.native_chat import managed_subscription
+from .chat.attachments import native_user_inputs
 from .control_plane.turn_driver.codex_worker_identity import CodexWorkerIdentity
 from .control_plane.turn_driver.native_context_profile import (
     NATIVE_CONTEXT_STDIO_CONFIG_KEY,
@@ -517,6 +519,7 @@ class CodexChatAgentSession:
     )
     _native_task_policy_used: bool = field(default=False, repr=False)
     _managed_goal_read_default: bool = field(default=False, repr=False)
+    bulk_context_reader: bool = field(default=False, repr=False)
     _oar_client: Any = field(default=None, repr=False)
     _oar_session_key: str | None = field(default=None, repr=False)
     _oar_runtime_id: str | None = field(default=None, repr=False)
@@ -575,6 +578,7 @@ class CodexChatAgentSession:
         launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
         account_runtime_root: Path | None = None,
         account_consumer: str = "worker",
+        subscription: managed_subscription.ModelSubscription | None = None,
         worker_identity: CodexWorkerIdentity | None = None,
         _compatibility_catalog_path: Path | None = None,
         has_history_import: bool = False,
@@ -634,9 +638,8 @@ class CodexChatAgentSession:
             # under the user's home must not require opening that directory.
             resolved = str(Path(resolved).resolve())
         if managed_context_reader:
-            from .control_plane.turn_driver.native_context_profile import native_context_stdio_config
-
-            host_config = native_context_stdio_config(host_config)
+            from .control_plane.turn_driver import native_context_profile
+            host_config = native_context_profile.native_context_stdio_config(host_config)
         owner_git_write = (project_context is not None and not permissions_profile
             and selected_sandbox == "workspace-write"
             and (root / ".git").is_dir() and not (root / ".git").is_symlink())
@@ -655,16 +658,14 @@ class CodexChatAgentSession:
         # Select an operator-defined native provider for ordinary Chat only.
         # Codex owns its configuration/authentication; never copy credentials
         # or replace a resumed thread to change its upstream transport.
-        provider_override = (
-            runtime_env.get("LOOPX_CHAT_CODEX_MODEL_PROVIDER", "").strip()
-            if not execution_mode else ""
-        )
+        provider_override = "" if execution_mode else runtime_env.get("LOOPX_CHAT_CODEX_MODEL_PROVIDER", "").strip()
         account_base_config = host_config
         from .capabilities.native_chat import codex_auth
         host_config, provider_override, api_transport, retain_transport = codex_auth.prepare_conversation_transport(
             account_runtime_root, base_home, runtime_home, existing_thread_id, current=host_config or {},
             provider=provider_override, eligible=not execution_mode, consumer=account_consumer,
-            model=model, environment=runtime_env)
+            model=model, environment=runtime_env, subscription=subscription,
+            managed=requires_native_turn_options and not (permissions_profile or worker_identity or read_only_review or project_context))
         from .chat.oar_codex_chat import (
             CodexChatSecurityShellRequirements,
             OarCodexChatBackend,
@@ -700,6 +701,9 @@ class CodexChatAgentSession:
             oar_client=oar_client,
             oar_scripted_turns=oar_scripted_turns,
         )
+        if backend_route.uses_oar and subscription is not None:
+            raise CodexChatAgentError("A selected subscription requires Codex app-server.",
+                                      error_code="model_auth_unavailable", gate=None)
         if backend_route.uses_oar:
             session = OarCodexChatBackend.open(
                 cls,
@@ -731,12 +735,8 @@ class CodexChatAgentSession:
         if requires_native_turn_options and private_capture_supported():
             # Managed shell tools read LoopX state inside a read-only sandbox.
             command.extend(["-c", f'{NATIVE_CONTEXT_STDIO_CONFIG_KEY}="stdio"'])
-        if permissions_profile or worker_identity is not None:
-            # Keep this native store independent even when the account's
-            # default credential backend is a shared OS keychain.
-            command.extend(["-c", 'cli_auth_credentials_store="file"'])
-        if api_transport is not None or retain_transport:
-            command.extend(codex_auth.transport_arguments(host_config))
+        command.extend(codex_auth.process_auth_arguments(host_config or {}, subscription=subscription,
+            isolated=bool(permissions_profile or worker_identity is not None), transport=bool(api_transport or retain_transport)))
         if _compatibility_catalog_path is not None:
             command.extend(
                 [
@@ -834,21 +834,15 @@ class CodexChatAgentSession:
             codex_auth.authenticate_api_transport(session, api_transport)
             if permissions_profile:
                 session._host_model_auth = codex_auth.authenticate_isolated(session, base_home, runtime_home, resolved, api_transport=api_transport)
-            read_project_defaults = project_context is not None and bool(resume_thread_id) and (
-                model is None or reasoning_effort is None
+            inherit_model = subscription is not None or (
+                project_context is not None and bool(resume_thread_id) and (model is None or reasoning_effort is None)
             )
-            # A resumed native thread can retain yesterday's API provider after
-            # the account owner has switched back to a subscription (or vice
-            # versa). Follow Codex's effective route without selecting accounts,
-            # copying auth, restarting clients or replacing the original thread.
+            # Resume on the current provider without copying auth or replacing the thread.
             follow_native_provider = bool(existing_thread_id and not execution_mode
                 and (not permissions_profile or metadata_review_context is not None) and not provider_override)
-            read_native_config = read_project_defaults or bool(permissions_profile) or owner_git_write or follow_native_provider or api_transport is not None or retain_transport
+            read_native_config = inherit_model or bool(permissions_profile) or owner_git_write or follow_native_provider or api_transport is not None or retain_transport
             if read_native_config:
-                # Resume otherwise inherits the old thread's model/effort, even
-                # when the owner's effective workspace configuration has changed.
-                # Let Codex resolve trusted layers; never copy sandbox or approval
-                # settings from project files over the existing Core grant.
+                # Inherit current model and reader limits. Preserve Core sandbox and approval policy.
                 config_result = session._request(
                     "config/read", {"cwd": str(root), "includeLayers": bool(api_transport or retain_transport)},
                     request_id=3,
@@ -895,19 +889,23 @@ class CodexChatAgentSession:
                                 "Native host ChatGPT transport conflicts with project configuration."
                             ) from None
                         provider_override = host_config["model_provider"]
+                if managed_context_reader and host_config is not None:
+                    session.bulk_context_reader = native_context_profile.managed_reader_profile(effective, host_config)
                 selected = {**effective, **(host_config or {})}
                 if follow_native_provider:
                     provider = selected.get("model_provider")
                     if provider is not None and (not isinstance(provider, str) or not provider.strip()):
                         raise session._runtime_error("Codex returned an invalid native provider.")
                     provider_override = provider or ""
-                if read_project_defaults and model is None:
+                if inherit_model and model is None:
                     model = selected.get("model")
-                if read_project_defaults and reasoning_effort is None:
+                if inherit_model and reasoning_effort is None:
                     reasoning_effort = selected.get("model_reasoning_effort")
                 if any(value is not None and (not isinstance(value, str) or not value.strip())
                        for value in (model, reasoning_effort)):
                     raise session._runtime_error("Codex returned invalid project model settings.")
+                if subscription is not None:
+                    catalog = managed_subscription.authenticate(session, subscription, config_result, model, reasoning_effort)
             if expected_native_provider and provider_override and provider_override != expected_native_provider:
                 raise session._runtime_error("Codex native history belongs to a different model provider.")
             thread_method = "thread/fork" if fork_thread_id else "thread/resume" if resume_thread_id else "thread/start"
@@ -969,6 +967,8 @@ class CodexChatAgentSession:
             session.resolved_model = thread_result.get("model")
             session.reasoning_effort = thread_result.get("reasoningEffort") or reasoning_effort
             session.resolved_reasoning_effort = thread_result.get("reasoningEffort")
+            if subscription is not None and (not model or not reasoning_effort):
+                managed_subscription.require_available(catalog, session.model, session.reasoning_effort)
             session.service_tier = thread_result.get("serviceTier")
             requested_tier = (host_config or {}).get("service_tier")
             # Native Fast mode may report its equivalent API tier, priority.
@@ -1027,7 +1027,7 @@ class CodexChatAgentSession:
                     host_config=account_base_config if api_transport is not None or retain_transport else host_config,
                     launch_guard=launch_guard,
                     account_runtime_root=account_runtime_root,
-                    account_consumer=account_consumer,
+                    account_consumer=account_consumer, subscription=subscription,
                     requires_native_turn_options=requires_native_turn_options,
                     managed_context_reader=managed_context_reader,
                     _compatibility_catalog_path=catalog_path,
@@ -1380,21 +1380,23 @@ class CodexChatAgentSession:
         return compact_native_history(self, check=check)
 
     def steer(self, user_message: str, *, expected_turn_id: str,
-              client_message_id: str | None = None) -> str:
+              client_message_id: str | None = None,
+              attachments: list[dict[str, Any]] | None = None) -> str:
         """Inject one user message into the exact active Codex Turn."""
         if (backend := self.oar_backend) is not None and self._oar_session_key is not None:
             return backend.steer(
                 user_message,
                 expected_turn_id=expected_turn_id,
                 client_message_id=client_message_id,
+                **({"attachments": attachments} if attachments else {}),
                 error_cls=CodexChatAgentError,
                 gate_fn=_host_tool_gate,
             )
 
         text = str(user_message or "").strip()
         selected_turn_id = str(expected_turn_id or "").strip()
-        if not text or not selected_turn_id:
-            raise ValueError("steering requires a message and expected active turn id")
+        if not (text or attachments) or not selected_turn_id:
+            raise ValueError("steering requires input and expected active turn id")
         result = self._request(
             "turn/steer",
             {
@@ -1403,7 +1405,7 @@ class CodexChatAgentSession:
                 **({"clientUserMessageId": client_message_id} if client_message_id is not None else {}),
                 # The native Turn already has its task and policy. Replaying
                 # the start prompt would reframe this update as a new task.
-                "input": [{"type": "text", "text": text}],
+                "input": native_user_inputs(text, attachments),
             },
         )
         turn_id = _extract_id(result, "turn", "turnId")
@@ -1645,6 +1647,7 @@ class CodexChatAgentSession:
         reply_documents: bool = False,
         envelope_intents: dict[str, bool] | None = None,
         _native_task: bool = False,
+        on_task_completed: Callable[[str, Mapping[str, object] | None], None] | None = None,
         sandbox_policy: dict[str, object] | None = None,
     ) -> dict[str, Any]:
         if not _native_task and (self._native_task_policy_used or self._managed_goal_read_default) and sandbox_policy is None:
@@ -1705,9 +1708,7 @@ class CodexChatAgentSession:
                 workspace_instructions_loaded=self.workspace_instructions_loaded and not self.read_only_review,
                 session_primed=is_primed,
             )
-        turn_input: list[dict[str, Any]] = [{"type": "text", "text": text}]
-        from .chat.attachments import native_attachment_inputs
-        turn_input.extend(native_attachment_inputs(attachments))
+        turn_input = native_user_inputs(text, attachments)
         from .control_plane.turn_driver.codex_resume_usage import CodexAppAttemptUsage
         usage = CodexAppAttemptUsage.open(self.work_dir, self.thread_id, self._native_home,
             on_usage_observed, text_only=len(turn_input) == 1, model=self.model,
@@ -1749,6 +1750,7 @@ class CodexChatAgentSession:
             **({"write_guard": turn_start_guard} if turn_start_guard is not None else {}),
         )
         turn_id = _extract_id(turn_result, "turn", "turnId")
+        task_usage: Mapping[str, object] | None = None
         self.current_turn_id = turn_id
         with self._command_items_lock:
             self._command_items = {turn_id: self._command_items.get(turn_id, set())}
@@ -1798,8 +1800,13 @@ class CodexChatAgentSession:
                 self.current_turn_id = turn_id
             method = str(message.get("method") or "")
             params = message.get("params")
-            if usage is not None and method == "thread/tokenUsage/updated":
-                usage.update(params, same_turn=event_thread_id == self.thread_id and event_turn_id == turn_id)
+            if method == "thread/tokenUsage/updated":
+                same_turn = event_thread_id == self.thread_id and event_turn_id == turn_id
+                if usage is not None:
+                    usage.update(params, same_turn=same_turn)
+                if on_task_completed is not None and same_turn:
+                    sample = params.get("tokenUsage") if isinstance(params, dict) else None
+                    task_usage = sample if isinstance(sample, dict) else None
             item = params.get("item") if isinstance(params, dict) else None
             if (method in {"item/started", "item/completed"} and isinstance(item, dict)
                     and item.get("type") == "contextCompaction" and not saw_context_compaction):
@@ -1933,6 +1940,8 @@ class CodexChatAgentSession:
             on_event("answer.final", {"response": response})
         if not saw_context_compaction and output_schema is None and not _native_task and not self.read_only_review:
             self._primed_turn_prompt_mode = prompt_mode
+        if _native_task and on_task_completed is not None and not saw_context_compaction:
+            on_task_completed(turn_id, task_usage)
         self.current_turn_id = ""
         return response
 

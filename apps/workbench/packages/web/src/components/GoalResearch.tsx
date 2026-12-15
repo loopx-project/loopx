@@ -1,3 +1,4 @@
+import { ResearchUsageComparison } from './ResearchUsageComparison';
 import { ResearchTurnCosts } from './ResearchTurnCosts';
 import { GoalResearchTimeline } from './GoalResearchTimeline';
 import { AcceptanceTreeAdaptiveCard } from './GoalAcceptance';
@@ -997,7 +998,7 @@ export function GoalResearch(props: Parameters<typeof ExploreResearch>[0] & { ma
         secondaryAction={
           props.machineAvailable === false
             ? null
-            : <ResearchTurnCosts key={`${props.goalId}:${props.token ?? ""}`} token={props.token} goalId={props.goalId} />
+            : <><ResearchUsageComparison token={props.token} goalId={props.goalId} /><ResearchTurnCosts key={`${props.goalId}:${props.token ?? ""}`} token={props.token} goalId={props.goalId} /></>
         }
       />
     </>

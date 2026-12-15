@@ -300,6 +300,7 @@ export function createEffectRuntimeHandlers(
     ["turn_journal.controller_input.project", lazyHandler(() => import("./turn_driver/controller_input.ts"), ({projectControllerInput}) => projectControllerInput)],
     ["turn_journal.find_settlement", lazyHandler(() => import("./turn_driver/turn_journal_query.ts"), ({findTurnJournalBySettlement}) => findTurnJournalBySettlement)],
     ["turn_journal.find_instance", lazyHandler(() => import("./turn_driver/turn_journal_query.ts"), ({findTurnJournalByInstance}) => findTurnJournalByInstance)],
+    ["turn_journal.find_instances", lazyHandler(() => import("./turn_driver/turn_journal_query.ts"), ({findTurnJournalsByInstance}) => findTurnJournalsByInstance)],
     ["turn_journal.observed_capabilities", lazyHandler(() => import("./turn_driver/turn_journal_query.ts"), ({readTurnJournalCapabilities}) => readTurnJournalCapabilities)],
     ["todo.priority.plan", lazyHandler(() => import("./todos/priority.ts"), ({evaluateTodoPriority}) => evaluateTodoPriority)],
     ["todo.read", lazyHandler(() => import("./todos/read_transport.ts"), ({readTodoRuntime}) => readTodoRuntime)],
@@ -438,6 +439,7 @@ export function createEffectRuntimeHandlers(
     ["quota.spend.commit", lazyHandler(() => import("./quota/spend_commit.ts"), ({evaluateQuotaSpendCommit}) => evaluateQuotaSpendCommit)],
     ["quota.void.commit", lazyHandler(() => import("./quota/void_commit.ts"), ({evaluateQuotaVoidCommit}) => evaluateQuotaVoidCommit)],
     ["quota.settlement.read", lazyHandler(() => import("./quota/settlement_readback.ts"), ({readQuotaSettlement}) => readQuotaSettlement)],
+    ["quota.causal_wait_lease.retire", lazyHandler(() => import("./quota/causal_wait_lease_retirement.ts"), ({retireSettledCausalWaitLease}) => retireSettledCausalWaitLease)],
     ["quota.execution_loss_closeout.commit", lazyHandler(() => import("./quota/execution_loss_closeout.ts"), ({commitExecutionLossCloseout}) => commitExecutionLossCloseout)],
     ["quota.side_effect_free_turn_archival.commit", lazyHandler(() => import("./quota/side_effect_free_turn_archival.ts"), ({commitSideEffectFreeTurnArchival}) => commitSideEffectFreeTurnArchival)],
     ["quota.heartbeat_receipt.select", lazyHandler(() => import("./quota/heartbeat_receipt_identity.ts"), ({projectHeartbeatReceiptSelection}) => projectHeartbeatReceiptSelection)],
@@ -496,6 +498,7 @@ export function createEffectRuntimeHandlers(
     ["coordination.local_authority.todo_read", lazyHandler(() => import("./coordination/local_authority_read.ts"), ({readLocalCoordinationTodo}) => readLocalCoordinationTodo)],
     ["coordination.local_authority.todo_commit_current", lazyHandler(() => import("./coordination/local_authority_read.ts"), ({readLocalCoordinationTodoCommitCurrent}) => readLocalCoordinationTodoCommitCurrent)],
     ["agent.directory.policy", lazyHandler(() => import("./agents/directory_policy.ts"), ({evaluateAgentDirectoryPolicy}) => evaluateAgentDirectoryPolicy)],
+    ["agents.scope.evaluate", lazyHandler(() => import("./agents/agent_scope_policy.ts"), ({evaluateAgentScopePolicy}) => evaluateAgentScopePolicy)],
     ["coordination.local_authority.operation_receipt", lazyHandler(() => import("./coordination/local_authority_read.ts"), ({readLocalCoordinationOperationReceipt}) => readLocalCoordinationOperationReceipt)],
     ["coordination.local_authority.todo_source", lazyHandler(() => import("./coordination/local_authority_read.ts"), ({readLocalCoordinationTodoSource}) => readLocalCoordinationTodoSource)],
     ["coordination.local_authority.ownership_observation", lazyHandler(() => import("./coordination/local_authority_runtime.ts"), ({observeLocalCoordinationOwnership}) => observeLocalCoordinationOwnership)],
@@ -506,6 +509,7 @@ export function createEffectRuntimeHandlers(
       "coordination.local_authority.legacy_write_check",
       lazyHandler(() => import("./coordination/legacy_writer_fence.ts"), ({checkLegacyCoordinationWriteAllowed}) => checkLegacyCoordinationWriteAllowed),
     ],
+    ["handoff.review_batch.policy", lazyHandler(() => import("./handoff/review_batch_policy.ts"), ({evaluateReviewBatchPolicy}) => evaluateReviewBatchPolicy)],
     ["task_lease.write_scopes.overlap", lazyHandler(() => import("./work_items/task_lease_acquire_decision.ts"), ({evaluateTaskLeaseWriteScopesOverlap}) => evaluateTaskLeaseWriteScopesOverlap)],
     ["quota.task_orchestration.admit", lazyHandler(() => import("./quota/adaptive_children.ts"), ({admitAdaptiveChildren}) => admitAdaptiveChildren)],
     ["quota.write_scope_coverage", lazyHandler(() => import("./work_items/task_lease_acquire_decision.ts"), ({evaluateWriteScopeCoverage}) => evaluateWriteScopeCoverage)],
@@ -672,6 +676,7 @@ export function createEffectRuntimeHandlers(
     ["collaboration.conversation.bot_loop_guard", lazyHandler(() => import("./collaboration/conversation_trigger.ts"), ({evaluateConversationBotLoopGuard}) => evaluateConversationBotLoopGuard)],
     ["collaboration.conversation.scope", lazyHandler(() => import("./collaboration/conversation_scope.ts"), ({resolveConversationScope}) => resolveConversationScope)],
     ["collaboration.project.context", lazyHandler(() => import("./collaboration/project_conversation.ts"), ({resolveProjectConversation}) => resolveProjectConversation)],
+    ["status.agent_lane_projection.compact", lazyHandler(() => import("./status/agent_lane_projection_policy.ts"), ({compactAgentLaneStatusPayload}) => compactAgentLaneStatusPayload)],
     ["collaboration.project.recipient", lazyHandler(() => import("./collaboration/project_conversation.ts"), ({resolveOriginalConversationRecipient}) => resolveOriginalConversationRecipient)],
     ["collaboration.project.response_schema", lazyHandler(() => import("./collaboration/project_conversation.ts"), ({originalConversationResponseSchema}) => originalConversationResponseSchema)],
     ["collaboration.project.return_route", lazyHandler(() => import("./collaboration/semantic_request.ts"), ({verifyOriginalConversationReturnRoute}) => verifyOriginalConversationReturnRoute)],
@@ -747,8 +752,10 @@ export function createEffectRuntimeHandlers(
     ["collaboration.request.assess", lazyHandler(() => import("./collaboration/request_control.ts"), ({recordControlledRequestAssessment}) => recordControlledRequestAssessment)],
     ["collaboration.request.amendment_readback", lazyHandler(() => import("./collaboration/request_control.ts"), ({requestAmendmentReadback}) => requestAmendmentReadback)],
     ["goal.amendment.request_receipt", lazyHandler(() => import("./goals/goal_amendment_authority.ts"), ({projectRequestAmendmentReceipt}) => projectRequestAmendmentReceipt)],
+    ["collaboration.inbox.attention", lazyHandler(() => import("./collaboration/inbox_attention.ts"), ({planInboxAttention}) => planInboxAttention)],
     ["collaboration.inbox.read", lazyHandler(() => import("./collaboration/inbox_read.ts"), ({readCollaborationInbox}) => readCollaborationInbox)],
     ["multi_subagent.native_result_inbox", lazyHandler(() => import("./capabilities/native_child_result_inbox.ts"), ({nativeChildResultInbox}) => nativeChildResultInbox)],
+    ["collaboration.result.plan_receiver_actions", lazyHandler(() => import("./collaboration/result_publication.ts"), ({planReceiverActions}) => planReceiverActions)],
     ["collaboration.result.plan_publication", lazyHandler(() => import("./collaboration/result_publication.ts"), ({planCollaborationResult}) => planCollaborationResult)],
     ["collaboration.result.attachment_refs", lazyHandler(() => import("./collaboration/result_publication.ts"), ({resultAttachmentRefs}) => resultAttachmentRefs)],
     ["collaboration.result.delivery_ready", lazyHandler(() => import("./collaboration/result_publication.ts"), ({collaborationResultDeliveryReady}) => collaborationResultDeliveryReady)],
@@ -878,6 +885,8 @@ export function createEffectRuntimeHandlers(
     ],
     ["settlement.turn_scoped_cli_plan", lazyHandler(() => import("./quota/settlement_plan.ts"),
       ({turnScopedCliSettlementPlanPayload}) => turnScopedCliSettlementPlanPayload)],
+    ["work_item.external_progress_review.evaluate", lazyHandler(() => import("./work_items/external_progress_review_policy.ts"),
+      ({evaluateExternalProgressReview}) => evaluateExternalProgressReview)],
     [
       "settlement.result_payload",
       (params) => settlementResultPayload(
@@ -950,6 +959,18 @@ export function createEffectRuntimeHandlers(
       lazyHandler(() => import("./work_items/replan_settlement.ts"), ({projectTodoLifecycleSettlementReentry}) => projectTodoLifecycleSettlementReentry),
     ],
     [
+      "work_item.autonomous_replan_policy.evaluate",
+      lazyHandler(() => import("./work_items/autonomous_replan_policy_rules.ts"), ({evaluateAutonomousReplanPolicy}) => evaluateAutonomousReplanPolicy),
+    ],
+    [
+      "work_item.progress_observation.evaluate",
+      lazyHandler(() => import("./work_items/progress_observation_policy.ts"), ({evaluateProgressObservationPolicy}) => evaluateProgressObservationPolicy),
+    ],
+    [
+      "verify_tree.release",
+      lazyHandler(() => import("./verify_tree/release.ts"), ({releaseVerifyTree}) => releaseVerifyTree),
+    ],
+    [
       "verify_tree.frontier.project",
       lazyHandler(() => import("./verify_tree/frontier.ts"), ({projectVerifyTreeFrontierFromRuntime}) => projectVerifyTreeFrontierFromRuntime),
     ],
@@ -964,6 +985,14 @@ export function createEffectRuntimeHandlers(
     [
       "domain_pack.external_event_ledger.verify",
       lazyHandler(() => import("./domain_pack/external_event_ledger.ts"), ({verifyExternalEventLedgerFromRuntime}) => verifyExternalEventLedgerFromRuntime),
+    ],
+    [
+      "handoff.fragments.evaluate",
+      lazyHandler(() => import("./handoff/handoff_fragments_policy.ts"), ({evaluateHandoffFragments}) => evaluateHandoffFragments),
+    ],
+    [
+      "heartbeat.task_body.evaluate",
+      lazyHandler(() => import("./heartbeat/task_body_policy.ts"), ({evaluateHeartbeatTaskBody}) => evaluateHeartbeatTaskBody),
     ],
   ]);
 }

@@ -664,6 +664,7 @@ def test_codex_chat_agent_session_ordinary_oar_streaming_steer_interrupt_and_clo
 
 def _write_fake_direct_codex_app_server(
     tmp_path: Path, log_path: Path, *, answer_items: list[dict[str, str]] | None = None,
+    image_reply_turn: str | None = None,
 ) -> Path:
     from loopx.capabilities.steward_memory.runtime import OPENVIKING_SCRUB_ENV_KEYS
 
@@ -675,6 +676,7 @@ def _write_fake_direct_codex_app_server(
         "import json, os, sys\n"
         f"LOG = {str(log_path)!r}\n"
         f"ITEMS = {answer_items!r}\n"
+        f"WAIT = {image_reply_turn!r}\n"
         f"private_keys = {(*OPENVIKING_SCRUB_ENV_KEYS, 'LOOPX_WORKBENCH_TOKEN', 'CALLI_HUB_TOKEN', 'LOOCHAT_TOKEN')!r}\n"
         "def record(method, params=None):\n"
         "    with open(LOG, 'a', encoding='utf-8') as fh:\n"
@@ -699,15 +701,25 @@ def _write_fake_direct_codex_app_server(
         "        result = {'thread': {'id': 'direct-thread-1'}, 'sandbox': {'type': 'readOnly'},\n"
         "                  'model': 'gpt-5.4', 'reasoningEffort': 'medium'}\n"
         "    elif method == 'turn/start':\n"
+        "        if WAIT:\n"
+        "            import time\n"
+        "            time.sleep(0.25)  # Hold native startup across the steering request.\n"
         "        result = {'turn': {'id': 'direct-turn-1'}}\n"
+        "    elif method == 'turn/steer' and WAIT:\n"
+        "        image, = msg['params']['input']\n"
+        "        with open(image['path'], 'rb') as f: record('readImage', f.read().hex())\n"
+        "        result = {'turnId': WAIT}\n"
         "    elif method in {'thread/name/set', 'thread/inject_items'}:\n"
         "        result = {}\n"
         "    else:\n"
         "        result = {}\n"
         "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req_id, 'result': result}) + '\\n')\n"
-        "    if method == 'turn/start':\n"
+        "    if WAIT and method == 'turn/start':\n"
+        "        print(json.dumps({'method': 'turn/started', 'params': {'threadId': 'direct-thread-1',\n"
+        "              'turn': {'id': 'direct-turn-1', 'status': 'inProgress', 'items': []}}}))\n"
+        "    elif method == ('turn/steer' if WAIT else 'turn/start'):\n"
         "        turn = {'id': 'direct-turn-1', 'status': 'inProgress', 'items': []}\n"
-        "        events = [('turn/started', {'turn': {**turn, 'items': []}})]\n"
+        "        events = [] if WAIT else [('turn/started', {'turn': {**turn, 'items': []}})]\n"
         "        for n, value in enumerate(ITEMS):\n"
         "            item = {'id': str(n), 'type': 'agentMessage', **value}\n"
         "            turn['items'].append(item)\n"
@@ -742,6 +754,49 @@ def test_oar_codex_chat_uses_completed_native_answer(tmp_path: Path, final_phase
             reply = session.send("Answer.")
             assert reply["message"] == ("" if final_phase == "commentary_only" else "Ready.")
             assert reply["proposals"] == []
+    finally:
+        client.shutdown()
+        client.close_transport()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses executable Codex fixture")
+@pytest.mark.parametrize("ack", ["direct-turn-1", "different-turn"])
+def test_oar_live_image_reaches_existing_native_turn_without_queuing(tmp_path: Path, ack: str) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from uuid import uuid4
+
+    input_id = str(uuid4())
+    log = tmp_path / "rpc.jsonl"
+    executable = _write_fake_direct_codex_app_server(tmp_path, log, image_reply_turn=ack)
+    client = OarSessionClient(runtime_dir=tmp_path / "oar")
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker, CodexChatAgentSession.start(
+            codex_bin=str(executable), work_dir=tmp_path, goal_id=None, objective="Chat", oar_client=client,
+        ) as session:
+            assert session._oar_session_key is not None
+            reply = worker.submit(session.send, "Check this diagram")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if log.exists() and '"turn/start"' in log.read_text():
+                    break
+                time.sleep(0.01)
+            assert '"turn/start"' in log.read_text()
+            target = session.current_turn_id
+            assert target
+            images = [{"data_url": "data:image/png;base64,AQID"}]
+            if ack == "direct-turn-1":
+                assert session.steer("", expected_turn_id=target, client_message_id=input_id, attachments=images) == target
+            else:
+                with pytest.raises(CodexChatAgentError) as mismatch:
+                    session.steer("", expected_turn_id=target, client_message_id=input_id, attachments=images)
+                assert mismatch.value.error_code == "steer_turn_mismatch"
+            assert reply.result(timeout=8)["message"] == "Ready."
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        assert len([r for r in rows if r["method"] == "turn/start"]) == 1
+        steer, = [r["params"] for r in rows if r["method"] == "turn/steer"]
+        assert steer["expectedTurnId"] == "direct-turn-1" and steer["clientUserMessageId"] == input_id
+        assert [r["params"] for r in rows if r["method"] == "readImage"] == ["010203"]
+        assert not Path(steer["input"][0]["path"]).exists()
     finally:
         client.shutdown()
         client.close_transport()

@@ -773,6 +773,7 @@ export class Store {
     `);
     if (!indexed) this.indexText();
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_turn_text_ts ON turn_text(ts)');
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_turn_text_assistant ON turn_text(thread_id, ts) WHERE role = 'assistant'");
     this.telemetry = new Telemetry(this.db);
     this.activity = new Activity(this.db);
     this.mcpEntries = new McpRegistry(this.db);
@@ -1282,11 +1283,13 @@ export class Store {
      * `touch` moves the thread to the top of "recent". Only conversation activity should do that;
      * renaming, pinning, filing or changing a setting must not reorder the list.
      */
-    opts: { touch?: boolean } = {},
+    opts: { touch?: boolean; activityAt?: string | null } = {},
   ): void {
     const current = this.getThread(id);
     if (!current) return;
-    const next = { ...current, ...patch, updatedAt: opts.touch ? new Date().toISOString() : current.updatedAt };
+    const at = Date.parse(opts.activityAt ?? '');
+    const updatedAt = opts.touch ? new Date().toISOString() : Number.isFinite(at) ? new Date(at).toISOString() : current.updatedAt;
+    const next = { ...current, ...patch, updatedAt };
     // Promoting a migrated legacy handoff out of its topic drawer durably detaches the legacy link so
     // future migration versions can never re-nest it, while forked_from preserves ancestor lineage.
     const nextHandover = 'forkGroup' in patch && patch.forkGroup === null && current.handover && !current.handover.detached
@@ -1383,6 +1386,12 @@ export class Store {
       '\n\n<loopx-context kind="personal-router">\n',
       '\n\n<loochat-personal-router>\n',
     );
+  }
+
+  /** A legacy import can have thousands of turns, all attributable to its host. */
+  hasLocalTurn(threadId: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM events WHERE thread_id = ? AND type = 'turn.started'
+      AND coalesce(json_extract(data, '$.imported'), 0) <> 1 LIMIT 1`).get(threadId);
   }
 
   isReviewThread(threadId: string): boolean {

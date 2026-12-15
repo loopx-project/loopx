@@ -184,10 +184,39 @@ def test_growing_and_cold_long_turns_recover_and_process_restart_reuses_verified
     assert converge(store) == result
 
 
+def test_legacy_cached_start_cannot_hide_a_completed_turn(store, monkeypatch):
+    from loopx.hosts import codex_rollout_cursor as cursor
+
+    write(
+        store[1],
+        encode(event("task_started"))
+        + encode(event("task_completed", T1))
+        + encode(item(timestamp=T2)),
+    )
+    activity = cursor.Fact.activity
+
+    def legacy_activity(fact, latest):
+        if fact.record.get("payload", {}).get("type") == "task_completed":
+            return None
+        return activity(fact, latest)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(cursor, "_CACHE_VERSION", 1)
+        legacy.setattr(cursor.Fact, "activity", legacy_activity)
+        assert observe(store, cached=True).state is HostThreadState.TURN_OPEN
+    assert list(store[2].glob("*.json"))
+    observer._rollout_cache.clear()
+    result = observe(store, cached=True)
+    assert result.state is HostThreadState.IDLE
+    assert result.last_turn_ended_at == T1
+    assert result.last_event_at == T2
+
+
 @pytest.mark.parametrize(
     "kind, expected",
     [
         ("task_complete", HostThreadState.IDLE),
+        ("task_completed", HostThreadState.IDLE),
         ("turn_aborted", HostThreadState.IDLE),
         ("task_started", HostThreadState.TURN_OPEN),
     ],
@@ -208,6 +237,7 @@ def test_latest_marker_interrupts_pending_historical_recovery(store, kind, expec
     [
         ("task_started", HostThreadState.TURN_OPEN),
         ("task_complete", HostThreadState.IDLE),
+        ("task_completed", HostThreadState.IDLE),
         ("turn_aborted", HostThreadState.IDLE),
     ],
 )
@@ -292,6 +322,7 @@ def test_small_appends_do_not_restart_cold_recovery(store):
         (None, HostThreadState.TURN_OPEN),
         ("task_started", HostThreadState.TURN_OPEN),
         ("task_complete", HostThreadState.IDLE),
+        ("task_completed", HostThreadState.IDLE),
         ("turn_aborted", HostThreadState.IDLE),
     ],
 )

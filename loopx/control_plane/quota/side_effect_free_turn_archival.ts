@@ -20,20 +20,15 @@ import {
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
-import {readDispatchJournalEvidence} from "../turn_driver/turn_journal_query.ts";
+import {archivalDispatchConflict} from "./prior_turn_closeout.ts";
 import {projectProgressDelta} from "../work_items/progress_delta.ts";
-import {DEFAULT_TASK_LEASE_TTL_SECONDS, leaseIsActive} from "../work_items/task_lease_record.ts";
+import {leaseIsActive} from "../work_items/task_lease_record.ts";
 import {runAdministrativeCloseoutTransaction} from "./execution_loss_closeout.ts";
-import {
-  heartbeatReceiptBinding,
-  heartbeatReceiptDetails,
-  heartbeatReceiptFactFromEvent,
-  optionalHeartbeatString,
-} from "./heartbeat_receipt_identity.ts";
 import {committedMonitorPollFromSnapshot, indexedEvents} from "./settlement_readback.ts";
 import {
   SIDE_EFFECT_FREE_TURN_ARCHIVAL_SCHEMA,
   SIDE_EFFECT_FREE_TURN_ARCHIVAL_TRIGGERS,
+  autoArchiveCooldownElapsed,
   isSideEffectFreeTurnArchival,
   type SideEffectFreeTurnArchivalTrigger,
 } from "./side_effect_free_turn_archival_record.ts";
@@ -41,7 +36,7 @@ import {parseQuotaAccountingOwner, quotaGoalRef, requireQuotaOwnerProjection} fr
 
 export const SIDE_EFFECT_FREE_ARCHIVAL_COMMIT_SCHEMA = "quota_side_effect_free_turn_archival_commit_v0";
 export const SIDE_EFFECT_FREE_ARCHIVAL_RESULT_SCHEMA = "quota_side_effect_free_turn_archival_result_v0";
-export const STALE_UNSETTLED_TURN_AUTO_ARCHIVE_SECONDS = DEFAULT_TASK_LEASE_TTL_SECONDS + 3600;
+export {STALE_UNSETTLED_TURN_AUTO_ARCHIVE_SECONDS} from "./side_effect_free_turn_archival_record.ts";
 
 const BLOCKER_ID = "side-effect-free-unsettled-turn-archived";
 
@@ -132,18 +127,8 @@ function assertZeroExternalSideEffects(
   if (committedMonitorPollFromSnapshot(snapshot, identity, owner) !== null) {
     rejectArchival("cannot archive a Turn with a committed monitor poll", "turn_has_side_effects");
   }
-  for (const event of eventsByTurn) {
-    if (event.event_kind !== "quota_should_run" || event.agent_id !== identity.agent_id) continue;
-    const fact = heartbeatReceiptFactFromEvent(event);
-    const bound = heartbeatReceiptBinding(identity.goal_id, identity.agent_id, fact);
-    if (!bound || bound.binding_kind !== identity.binding_kind || bound.binding_id !== identity.binding_id) continue;
-    const dispatchKey = optionalHeartbeatString(heartbeatReceiptDetails(event).host_dispatch_turn_key);
-    if (!dispatchKey) continue;
-    const journal = readDispatchJournalEvidence(root, dispatchKey, identity, event.goal_ref);
-    if (journal !== null && !journal.stopped) {
-      rejectArchival("cannot archive a Turn with an active unstopped dispatch journal", "active_dispatch_journal_present");
-    }
-  }
+  const conflict = archivalDispatchConflict(root, eventsByTurn, identity, owner);
+  if (conflict) throw conflict;
 }
 
 export async function commitSideEffectFreeTurnArchival(value: unknown): Promise<JsonObject> {
@@ -228,13 +213,8 @@ export async function commitSideEffectFreeTurnArchival(value: unknown): Promise<
         rejectArchival("cannot replace the original writeback", "committed_writeback_payload_conflict");
       }
 
-      if (trigger === "auto_stale_turn") {
-        const recordedAt = typeof receipt.recorded_at === "string" ? receipt.recorded_at : "";
-        const recordedMicros = parseTodoTimestampMicros(recordedAt, true);
-        const minAgeMicros = BigInt(STALE_UNSETTLED_TURN_AUTO_ARCHIVE_SECONDS) * 1_000_000n;
-        if (recordedMicros === null || observedMicros - recordedMicros < minAgeMicros) {
-          rejectArchival("cannot auto-archive a fresh Turn within the active cooldown window", "unsettled_turn_not_stale");
-        }
+      if (trigger === "auto_stale_turn" && !autoArchiveCooldownElapsed(receipt.recorded_at, observedMicros)) {
+        rejectArchival("cannot auto-archive a fresh Turn within the active cooldown window", "unsettled_turn_not_stale");
       }
       if (identity.binding_kind === "todo" && identity.todo_id) {
         let store: unknown = null;

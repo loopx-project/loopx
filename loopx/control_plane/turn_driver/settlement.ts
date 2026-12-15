@@ -1,3 +1,4 @@
+import { blockedCloseout, hasBlockedCloseout, isBlockedCandidate } from "./blocked_closeout.ts";
 import {
   commitStepPayload,
   requireMatchingEffectId,
@@ -76,6 +77,7 @@ interface TurnSettlementRequest {
   effect_attempts: Partial<Record<ProviderStepKind, PreparedEffectAttempt>>;
   provider_observations: Partial<Record<ProviderStepKind, ProviderObservation>>;
   turn_result_kind: TurnResultKind | null;
+  blocked_result: JsonObject | null;
 }
 
 export interface TurnSettlementState {
@@ -166,6 +168,7 @@ function decodeRequest(value: unknown): TurnSettlementRequest {
       "provider_observations",
       decodeProviderObservation,
     ),
+    blocked_result: optionalObject(request.blocked_result, "blocked_result"),
     turn_result_kind: request.turn_result_kind === null ||
       request.turn_result_kind === undefined
       ? null
@@ -272,6 +275,7 @@ function reductionWithTurnOutcome(
       completed_phases: [...state.completed_phases],
       failed_phase: null,
     };
+    if (request.blocked_result) outcome.closeout_kind = blockedCloseout;
     if (request.turn_result_kind === "validated_completion") {
       const completion = terminalPayload?.completion ?? state.writeback?.completion;
       if (completion !== undefined) outcome.completion = completion;
@@ -540,6 +544,13 @@ function providerExecution(
   // Admission precedes checkpoint: an invalid committed payload must leave the
   // prepared operation recoverable, never fabricate a committed journal prefix.
   if (next.effect.action === "checkpoint") {
+    if (firstStep === "durable_writeback" && request.blocked_result &&
+        !hasBlockedCloseout(identity, request.blocked_result, next.effect.payload)) {
+      return reduction(settlementFailed({
+        kind: "receipt_missing", step_kind: firstStep,
+        reason: "Blocked writeback needs its matching Quota closeout", receipts,
+      }));
+    }
     const validateCompletion = firstStep === "terminal_closeout" &&
         request.turn_result_kind !== null
       ? terminalCompletionError
@@ -622,9 +633,19 @@ function reduceTurnSettlementRequest(
   const terminalRequestFailure = terminalCloseoutRequestFailure(request);
   if (terminalRequestFailure !== null) return reduction(terminalRequestFailure);
 
+  const blocked = request.blocked_result;
+  if (blocked && (!isBlockedCandidate(identity, blocked) || blocked.result_kind !== request.turn_result_kind
+      || request.terminal_closeout_required || request.quota_spend_payload !== null
+      || request.completed_phases.includes("quota_spend")
+      || (request.writeback_payload && !hasBlockedCloseout(identity, blocked, request.writeback_payload)))) {
+    return reduction(settlementFailed({
+      kind: "identity_mismatch", step_kind: "durable_writeback",
+      reason: "Blocked result conflicts with this settlement", receipts: [],
+    }));
+  }
   const base = settlementNextAction({
     identity,
-    ordered_steps: BASE_SETTLEMENT_STEPS,
+    ordered_steps: blocked ? ["validation", "durable_writeback"] : BASE_SETTLEMENT_STEPS,
     committed_payloads: {
       validation: {},
       durable_writeback: request.writeback_payload,
@@ -723,7 +744,8 @@ function reduceTurnSettlementRequest(
   return reductionWithTurnOutcome(
     request,
     {
-      completed_phases: [...request.completed_phases],
+      completed_phases: blocked && !request.completed_phases.includes(blockedCloseout)
+        ? [...request.completed_phases, blockedCloseout] : [...request.completed_phases],
       writeback: request.writeback_payload,
       quota_spend: request.quota_spend_payload,
     },

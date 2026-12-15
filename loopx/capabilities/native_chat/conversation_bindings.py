@@ -173,6 +173,7 @@ class ChatConversationBindings:
         expected_operator_ref: str | None = None,
         executor_model: str | None = None,
         executor_reasoning_effort: str | None = None,
+        expected_binding: tuple[str, int] | None = None,
     ) -> BindingRowDict:
         return configure_binding_flow(
             bindings_path=self.path,
@@ -190,6 +191,7 @@ class ChatConversationBindings:
             expected_operator_ref=expected_operator_ref,
             executor_model=executor_model,
             executor_reasoning_effort=executor_reasoning_effort,
+            expected_binding=expected_binding,
             read_fn=self.read,
             observe_fn=self.observe,
             core_fn=self._core,

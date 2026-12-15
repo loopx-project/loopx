@@ -173,7 +173,7 @@ function splitContext(context: JsonObject, binding: JsonObject): Split {
 
 /** The projection surface is a transport binding, never a new admission mode.
  * Keep one exact codec for quota and Turn; source-only callers use the same codec. */
-const SURFACES = ["work_context", "quota_packet", "turn_envelope", "complete_turn", "managed_model_input"] as const;
+const SURFACES = ["work_context", "quota_packet", "turn_envelope", "complete_turn", "managed_model_input", "managed_inbox"] as const;
 type Surface = typeof SURFACES[number];
 type Delta = {value: unknown} | {from: Path; edit?: Delta} | {changed?: Record<string, Delta>; values?: Record<string, unknown>; removed?: string[]}
   | {items: Record<string, Delta>; values?: Record<string, unknown>; length?: number};
@@ -316,8 +316,9 @@ function freshPaths(context: JsonObject, surface: Surface, legacyQuotaFields: re
     for (const key of Object.keys(packet))
       if (!MANAGED_REUSABLE_REQUEST_KEYS.has(key)) paths.push(["request", key]);
     const detailRef = jsonObject(packet.detail_ref);
-    if (detailRef && Object.hasOwn(detailRef, "context_read"))
-      paths.push(["request", "detail_ref", "context_read"]);
+    // Every review must use this capture's reader pair, even when its
+    // commands compare equal to those of an earlier review.
+    if (detailRef) pushOwn(detailRef, ["request", "detail_ref"], ["context_read", "replan_action_packet"]);
     for (const key of Object.keys(taskContext))
       if (!MANAGED_REUSABLE_TASK_KEYS.has(key) && !legacyQuotaFields.includes(key))
         paths.push(["request", "task_context", key]);
@@ -645,7 +646,22 @@ function publish(request: JsonObject, result: JsonObject, values: ProjectionSour
  * hook delivery assumption. These bases are distinct; neither grants authority. */
 export function prepareContextDelivery(request: JsonObject, legacyQuotaFields: readonly string[] = []): JsonObject {
   const values: ProjectionSourceValues = new WeakMap();
-  return publish(request, encodeContextDelivery(request, legacyQuotaFields, values), values);
+  const delivery = encodeContextDelivery(request, legacyQuotaFields, values);
+  if (request.surface === "managed_model_input" && request.include_initial_read_plan === true
+      && delivery.mode === "full") {
+    // The saved request wraps an already projected Quota view. Keep the same
+    // source and obligations as its initial reader. Never edit the baseline.
+    const packet = jsonObject(jsonObject(delivery.context)?.request);
+    const task = jsonObject(packet?.task_context);
+    const details = jsonObject(task?.context_details);
+    const source = details && supportingIndexSource(details);
+    if (details && source && source.path && source.path === details.path && source.sha256 === details.sha256
+        && typeof source.sha256 === "string" && /^[0-9a-f]{64}$/.test(source.sha256)) {
+      delivery.initial_read_plan = {supporting_pointer_list:
+        "/" + ["request", "task_context", ...UNREAD_INDEX_PATH, "pointers"].join("/")};
+    }
+  }
+  return publish(request, delivery, values);
 }
 
 export function supportingIndexSource(details: JsonObject | undefined): JsonObject | undefined {
@@ -692,6 +708,7 @@ export function encodeContextDelivery(request: JsonObject, legacyQuotaFields: re
   // A Host must verify its immutable base within the current context epoch.
   const fileBacked = !retained && continuity?.basis === "captured_file"
     && continuity.capture_bytes_verified === true && equal(continuity.target, binding);
+  if (surface === "managed_inbox" && !fileBacked) return fullResult("source_not_reusable");
   if (!binding || !prior || (!confirmed && !assumed && !fileBacked) || !compatible(binding, target)
       || (fileBacked && binding.capture_id === target.capture_id)
       || binding.context_digest !== digest(prior)) return fullResult("baseline_unavailable");
@@ -758,6 +775,7 @@ export function restoreContextDelivery(request: JsonObject, legacyQuotaFields: r
     const delivery = requireJsonObject(request.delivery, "delivery"), baseline = requireJsonObject(request.baseline, "baseline");
     const base = requireJsonObject(baseline.target, "baseline target"), context = requireJsonObject(baseline.context, "baseline context");
     const fileBacked = delivery.continuity_basis === "captured_file";
+    if (surface === "managed_inbox" && !fileBacked) return fallback();
     if (delivery.schema_version !== VERSION || delivery.mode !== "delta" || !equal(delivery.target, target)
         || !equal(delivery.base, base) || !compatible(base, target) || base.context_digest !== digest(context)
         || (fileBacked && base.capture_id === target.capture_id)

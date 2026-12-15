@@ -250,6 +250,7 @@ def _store_codex_cli_session(
     host: str = "codex-cli",
     session_id: str,
     goal_ref: Mapping[str, Any] | None = None,
+    context_epoch: str | None = None,
     session_profile_digest: str | None = None,
     operation_profile_digest: str | None = None,
     operation_transport: str | None = None,
@@ -322,6 +323,7 @@ def _store_codex_cli_session(
             lineage=lineage,
             session_scope=session_scope,
             host=host,
+            context_epoch=context_epoch,
             session_profile_digest=session_profile_digest,
             session_id=session_id,
             goal_ref=goal_ref,
@@ -542,6 +544,7 @@ def _write_codex_cli_session(
     host: str = "codex-cli",
     session_id: str,
     goal_ref: Mapping[str, Any] | None = None,
+    context_epoch: str | None = None,
     session_profile_digest: str | None = None,
     operation_profile_digest: str | None = None,
     operation_transport: str | None = None,
@@ -582,6 +585,10 @@ def _write_codex_cli_session(
             }
             if session_scope != "todo":
                 payload["session_scope"] = session_scope
+            if context_epoch is not None:
+                if host != "oar" or not BARE_SHA256_PATTERN.fullmatch(context_epoch):
+                    raise ValueError("invalid OAR context epoch")
+                payload["context_epoch"] = context_epoch
             if session_profile_digest is not None:
                 payload["session_profile_digest"] = session_profile_digest
             if goal_ref is not None:
@@ -611,7 +618,7 @@ def _write_codex_cli_session(
                 sort_keys=True,
             )
             handle.write("\n")
-            if checkpoint_artifact_sha256 is not None:
+            if checkpoint_artifact_sha256 is not None or context_epoch is not None:
                 handle.flush()
                 os.fsync(handle.fileno())
         os.replace(temporary, path)

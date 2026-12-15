@@ -143,8 +143,28 @@ def test_scheduler_observation_leaves_lark_sync_to_the_turn(tmp_path, monkeypatc
                       "goal_id": GOAL_ID, "agent_id": AGENT_ID}]
 
 
+@pytest.fixture
+def scheduler_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    from loopx import paths
+
+    # These tests write both routes even when run without tests/conftest.py.
+    # The process may have imported paths before HOME changed.
+    home = tmp_path / "scheduler-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    for key in ("CODEX_HOME", "LOOPX_REGISTRY", "LOOPX_RUNTIME_ROOT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", home / ".loopx")
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", home / ".codex" / "loopx")
+    assert Path.home().resolve() == home.resolve()
+    return home.resolve()
+
+
 @pytest.mark.parametrize("mode", ["observation", "turn"])
-def test_quota_uses_explicit_runtime_for_unbound_project(tmp_path, monkeypatch, mode):
+def test_quota_uses_explicit_runtime_for_unbound_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, scheduler_home: Path,
+) -> None:
     from loopx import paths
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -157,7 +177,7 @@ def test_quota_uses_explicit_runtime_for_unbound_project(tmp_path, monkeypatch, 
         paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT,
     ))
     for default in default_registries:
-        assert default.is_relative_to(Path.home())
+        assert default.resolve().is_relative_to(scheduler_home)
         default.parent.mkdir(parents=True, exist_ok=True)
         default.write_text('{"goals": []}\n', encoding="utf-8")
     assert paths.default_runtime_route()["status"] == "conflict"
@@ -177,7 +197,7 @@ def test_quota_uses_explicit_runtime_for_unbound_project(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize("default_root_attr", ["DEFAULT_RUNTIME_ROOT", "LEGACY_RUNTIME_ROOT"])
 def test_legacy_default_global_registry_keeps_source_route_with_undeclared_runtime(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, default_root_attr: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, default_root_attr: str, scheduler_home: Path,
 ) -> None:
     from loopx import paths
     from loopx.control_plane.runtime.runtime_projection_route import (
@@ -195,7 +215,7 @@ def test_legacy_default_global_registry_keeps_source_route_with_undeclared_runti
 
     default_root = getattr(paths, default_root_attr)
     global_registry = paths.global_registry_path(default_root)
-    assert global_registry.is_relative_to(Path.home())
+    assert global_registry.resolve().is_relative_to(scheduler_home)
     global_registry.parent.mkdir(parents=True, exist_ok=True)
     global_registry.write_text(
         json.dumps({

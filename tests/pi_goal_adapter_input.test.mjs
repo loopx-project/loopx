@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire, registerHooks, syncBuiltinESMExports } from "node:module";
@@ -27,7 +28,7 @@ let cliReply;
 const childProcess = createRequire(import.meta.url)("node:child_process");
 childProcess.execFile = Object.assign(() => {}, {
   [Symbol.for("nodejs.util.promisify.custom")]: async (_binary, args) => ({
-    stdout: JSON.stringify(cliReply(args)),
+    stdout: JSON.stringify(await cliReply(args)),
   }),
 });
 syncBuiltinESMExports();
@@ -38,6 +39,7 @@ async function harness(t, { prime = true } = {}) {
   const file = path.join(directory, "session.jsonl");
   const commands = new Map(), tools = new Map(), events = new Map();
   const outgoing = [], notices = [];
+  const delivery = Promise.withResolvers();
   let idle = true, probes = 0;
   cliReply = args => {
     if (args.includes("should-run")) {
@@ -58,12 +60,12 @@ async function harness(t, { prime = true } = {}) {
     registerTool: tool => tools.set(tool.name, tool),
     registerEntryRenderer() {}, appendEntry() {},
     on: (name, handler) => events.set(name, handler),
-    sendUserMessage: text => outgoing.push(text),
+    sendUserMessage: text => { outgoing.push(text); if (text === "Synthetic task body") delivery.resolve(text); },
   };
   extension(pi);
   const ctx = {
     cwd: directory, isIdle: () => idle,
-    sessionManager: { getSessionFile: () => file },
+    sessionManager: { getSessionFile: () => file, getSessionId: () => "synthetic-session" },
     ui: { setWidget() {}, notify: (message, kind) => notices.push({message, kind}) },
   };
   const emit = (name, event = {}) => events.get(name)?.({type: name, ...event}, ctx);
@@ -90,87 +92,325 @@ async function harness(t, { prime = true } = {}) {
     assert.equal((await read()).autoResume, true);
   }
   notices.length = 0;
-  return {directory, emit, command, read, settle, outgoing, notices,
+  return {directory, ctx, delivery, emit, command, read, settle, outgoing, notices,
     restart: async () => { await emit("session_shutdown"); extension(pi); },
     busy: () => { idle = false; }, probes: () => probes};
 }
 
+async function saveCapture(directory, name, data) {
+  const file = path.join(directory, name);
+  const raw = JSON.stringify(data);
+  await fs.writeFile(file, raw, {mode: 0o600});
+  const ref = {path: file, sha256: createHash("sha256").update(raw).digest("hex")};
+  const reader = file + ".reader.json";
+  const reference = {schema_version: "context_capture_read_reference_v1", ...ref};
+  await fs.writeFile(reader, JSON.stringify(reference), {mode: 0o600});
+  return {ref, reader, reference};
+}
+
+const scope = {goal_id: "synthetic-goal", agent_id: "synthetic-agent"};
+const delta = {mode: "delta", continuity_basis: "captured_file"};
+
+for (const outcome of ["current", "stop", "foreign", "admitted", "stale", "tampered"]) {
+  test(`Pi uses only the pinned current quota decision after a file delta (${outcome})`, async t => {
+    const h = await harness(t, {prime: false});
+    const current = await saveCapture(h.directory, "current", {
+      ok: true, should_run: true, goal_id: scope.goal_id,
+      agent_identity: {agent_id: outcome === "foreign" ? "other" : scope.agent_id},
+      ...(outcome === "admitted" ? {heartbeat_receipt: {turn_instance_id: "prior"}} : {}),
+      ...(outcome === "stop" ? {scheduler_hint: {action: "stop_until_explicit_resume"}} : {}),
+    });
+    const wire = await saveCapture(h.directory, "delta", {schema_version: "context_delivery_v1", ...delta,
+      target: scope, recovery: current.ref, changes: {}});
+    if (outcome === "tampered") await fs.appendFile(current.ref.path, " ");
+    const stale = await saveCapture(h.directory, "baseline", {ok: true, should_run: true, ...scope});
+    let calls = 0;
+    cliReply = () => {
+      calls++;
+      return {schema_version: "context_capture_navigation_v1", ...delta, ok: true,
+        reference_file: wire.reader, baseline_reference: {reference_file: stale.reader},
+        recovery: {reference_file: outcome === "stale" ? stale.reader : current.reader}};
+    };
+    await h.settle();
+    assert.equal(calls, 1);
+    assert.deepEqual(h.outgoing, outcome === "current" ? ["Synthetic task body"] : []);
+  });
+}
+
+for (const transport of ["delta", "reference", "navigation", "direct", "nonzero"]) {
+  for (const [identity, target] of Object.entries({
+    current: scope, otherGoal: {...scope, goal_id: "other-goal"}, otherAgent: {...scope, agent_id: "other-agent"},
+  })) {
+    for (const terminal of [false, true]) {
+      test(`Pi stop ownership: ${transport} ${identity} ${terminal ? "terminal" : "pause"}`, async t => {
+        const h = await harness(t, {prime: false});
+        const before = await h.read();
+        const stop = terminal ? {
+          effective_action: "terminal_no_followup",
+          goal_frontier_projection: {
+            terminal_state: {schema_version: "goal_terminal_state_v0", kind: "no_followup",
+              derived: true, source: "validated_goal_closure"},
+            source_completeness: {schema_version: "goal_terminal_source_completeness_v0",
+              user_todos: "valid", agent_todos: "valid"},
+          },
+        } : {scheduler_hint: {action: "stop_until_explicit_resume"}};
+        let reply = {ok: true, should_run: false, ...target, ...stop};
+        if (["delta", "reference", "navigation"].includes(transport)) {
+          const current = await saveCapture(h.directory, "current", {
+            ok: true, should_run: false, goal_id: target.goal_id, agent_identity: {agent_id: target.agent_id}, ...stop,
+          });
+          reply = transport === "navigation"
+            ? {schema_version: "context_capture_navigation_v1", ok: true, reference_file: current.reader}
+            : current.reference;
+          if (transport === "delta") {
+            // Both files agree, even when the decision belongs to a different session.
+            const wire = await saveCapture(h.directory, "delta", {schema_version: "context_delivery_v1",
+              ...delta, target, recovery: current.ref, changes: {}});
+            reply = {schema_version: "context_capture_navigation_v1", ...delta, ok: true,
+              reference_file: wire.reader, recovery: {reference_file: current.reader}};
+          }
+        }
+        let calls = 0;
+        cliReply = () => {
+          calls++;
+          if (transport === "nonzero") throw Object.assign(new Error("denied"), {code: 1, stdout: JSON.stringify(reply)});
+          return reply;
+        };
+        await h.settle();
+        assert.equal(calls, 1);
+        assert.deepEqual(h.outgoing, []);
+        const after = await h.read();
+        assert.equal(after.autoResume, identity !== "current");
+        assert.equal(after.terminal, identity === "current" && terminal);
+        if (identity !== "current") assert.deepEqual(after, before);
+      });
+    }
+  }
+}
+
+function workbenchEnvironment(t) {
+  const keys = ["LOOPX_WORKBENCH_PI_PROCESS_OWNER", "LOOPX_WORKBENCH_PI_THREAD",
+    "LOOPX_WORKBENCH_PI_WAKE", "LOOPX_WORKBENCH_PI_PENDING_INPUT"];
+  const previous = keys.map(k => process.env[k]);
+  t.after(() => keys.forEach((k, i) => {
+    if (previous[i] == null) delete process.env[k];
+    else process.env[k] = previous[i];
+  }));
+  process.env.LOOPX_WORKBENCH_PI_PROCESS_OWNER = "hub";
+  process.env.LOOPX_WORKBENCH_PI_THREAD = "thread";
+  delete process.env.LOOPX_WORKBENCH_PI_WAKE;
+  delete process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT;
+}
+
+test("Workbench shutdown cancels a queue wait even if the pending check fires after withdrawal", async t => {
+  workbenchEnvironment(t);
+  const h = await harness(t, {prime: false});
+  const marker = path.join(h.directory, "queued");
+  process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT = marker;
+  await fs.writeFile(marker, "");
+  await h.restart();
+  h.ctx.mode = "rpc";
+  const check = Promise.withResolvers();
+  t.mock.method(globalThis, "setTimeout", callback => {
+    check.resolve(callback);
+    return {unref() {}};
+  });
+  await h.settle();
+  const retry = await check.promise;
+  assert.equal(h.probes(), 0);
+  await h.emit("session_shutdown");
+  await fs.unlink(marker);
+  await retry();
+  assert.equal(h.probes(), 0);
+  assert.deepEqual(h.outgoing, []);
+  assert.equal((await h.read()).autoResume, true);
+});
+
+test("Workbench restart restores only the original RPC session timer and calls Quota before the next message", async t => {
+  workbenchEnvironment(t);
+  const h = await harness(t, {prime: false});
+  const normal = cliReply;
+  cliReply = () => ({ should_run: false, scheduler_hint: {
+    action: "backoff_until_state_change", cold_path_detail: { local_scheduler: { recommended_interval_minutes: 3 } },
+  } });
+  await h.settle();
+  const state = await h.read();
+  assert.equal(state.pendingWake.threadId, "thread");
+  const wake = { ...state.pendingWake, sessionKey: state.sessionKey, sessionId: "synthetic-session" };
+  cliReply = normal;
+  const timers = [];
+  t.mock.method(globalThis, "setTimeout", (callback, ms) => {
+    timers.push({callback, ms});
+    return {unref() {}};
+  });
+  h.ctx.mode = "rpc";
+  for (const change of [{sessionKey: "wrong"}, {sessionId: "wrong"}, {generation: 999}, {agentId: "other"}, {dueAt: 42}]) {
+    process.env.LOOPX_WORKBENCH_PI_WAKE = JSON.stringify({...wake, ...change});
+    await h.restart();
+    await h.emit("session_start");
+    assert.equal(timers.length, 0);
+  }
+  process.env.LOOPX_WORKBENCH_PI_WAKE = JSON.stringify(wake);
+  await h.restart();
+  await h.emit("session_start");
+  await h.emit("session_start");
+  assert.equal(h.probes(), 0);
+  assert.equal(h.outgoing.length, 0);
+  assert.equal(timers.length, 1);
+  assert.ok(timers[0].ms > 0 && timers[0].ms <= 180_000);
+  await timers[0].callback();
+  assert.equal(h.probes(), 1);
+  assert.deepEqual(h.outgoing, ["Synthetic task body"]);
+  assert.equal((await h.read()).pendingWake, null);
+});
+
+test("RPC settlement releases the hub before a quota probe finishes and honors intervening input",
+  {timeout: 5000}, async t => {
+    const h = await harness(t, {prime: false});
+    h.ctx.mode = "rpc";
+    const admitted = Promise.withResolvers();
+    const checking = Promise.withResolvers();
+    const normal = cliReply;
+    cliReply = async args => {
+      checking.resolve();
+      await admitted.promise;
+      return normal(args);
+    };
+    const first = h.settle();
+    await checking.promise;
+    await first;
+    await h.emit("input", {source: "rpc", text: "Check sample B"});
+    cliReply = normal;
+    admitted.resolve();
+    await h.settle();
+    assert.equal(await h.delivery.promise, "Synthetic task body");
+    assert.equal(h.probes(), 2);
+    assert.equal(h.outgoing.length, 1);
+    assert.equal((await h.read()).autoResume, true);
+  });
+
 for (const source of ["interactive", "rpc"]) {
   for (const streamingBehavior of ["steer", "followUp"]) {
-    test(source + " " + streamingBehavior + " pauses subsequent dispatch across compaction", async t => {
+    test(source + " " + streamingBehavior + " keeps autoResume armed after normal stopReason=stop", async t => {
       const h = await harness(t);
       h.busy();
       const before = await h.read();
       const input = {source, streamingBehavior, text: "Inspect the synthetic result"};
       assert.deepEqual(await h.emit("input", input), {action: "continue"});
-      const paused = await h.read();
-      assert.equal(paused.autoResume, false);
-      assert.equal(paused.generation, before.generation + 1);
-      assert.equal(paused.pauseReason, "user_prompt");
-      assert.equal(h.notices.length, 1);
-      // Recovery inside the current run does not re-arm automatic dispatch.
+      const afterInput = await h.read();
+      assert.equal(afterInput.autoResume, true);
+      assert.equal(afterInput.generation, before.generation);
+      assert.equal(afterInput.pauseReason, "");
+      // Normal turn completion after compaction/in-band guidance keeps autoResume armed.
       await h.emit("session_compact", {reason: "overflow", willRetry: true});
       await h.emit("agent_end", {messages: [{role: "assistant", stopReason: "stop"}]});
       const probes = h.probes();
       await h.settle();
-      await h.settle();
-      assert.equal(h.probes(), probes);
-      assert.equal(h.outgoing.length, 0);
-      await h.command("resume");
       assert.equal(h.probes(), probes + 1);
       assert.equal(h.outgoing.length, 1);
     });
   }
 
-  test(source + " input identical to the injected body pauses exactly once", async t => {
+  test(source + " input identical to the injected body preserves autoResume without pause spam", async t => {
     const h = await harness(t);
     const before = await h.read();
     await h.emit("input", {source, text: before.lastInjectedPrompt});
-    assert.equal((await h.read()).autoResume, false);
     await h.emit("session_compact", {reason: "threshold", willRetry: false});
     await h.emit("before_agent_start", {messageType: "user", prompt: before.lastInjectedPrompt});
-    assert.equal((await h.read()).autoResume, false);
     await h.emit("before_agent_start", {messageType: "user", prompt: "Expanded input"});
-    const paused = await h.read();
-    assert.equal(paused.autoResume, false);
-    assert.equal(paused.generation, before.generation + 1);
-    assert.equal(h.notices.length, 1);
+    const state = await h.read();
+    assert.equal(state.autoResume, true);
+    assert.equal(state.pauseReason, "");
+    assert.equal(h.notices.length, 0);
     await h.settle();
-    assert.equal(h.outgoing.length, 0);
+    assert.equal(h.outgoing.length, 1);
   });
 }
 
-test("image-only input before the first injection pauses", async t => {
+test("image-only in-band guidance keeps autoResume armed after normal settle", async t => {
   const h = await harness(t, {prime: false});
   const images = [{type: "image", mimeType: "image/png", data: "synthetic"}];
   await h.emit("input", {source: "interactive", text: "", images});
   await h.emit("before_agent_start", {messageType: "user", prompt: "", images});
-  assert.equal((await h.read()).autoResume, false);
-  assert.equal(h.notices.length, 1);
-  await h.settle();
-  assert.equal(h.outgoing.length, 0);
-});
-
-test("own extension input continues; foreign extension starts retain the fallback", async t => {
-  const h = await harness(t);
-  await h.emit("session_compact", {reason: "manual", willRetry: false});
+  assert.equal((await h.read()).autoResume, true);
   await h.settle();
   assert.equal(h.outgoing.length, 1);
-  assert.equal((await h.read()).autoResume, true);
-  await h.emit("input", {source: "extension", text: "Foreign extension task"});
-  await h.emit("before_agent_start", {messageType: "user", prompt: "Foreign extension task"});
-  assert.equal((await h.read()).autoResume, false);
 });
 
-test("custom starts cannot match an empty lastInjectedPrompt", async t => {
+test("explicit /loopx pause and /loopx stop persist explicit_pause until /loopx resume", async t => {
+  for (const cmd of ["pause", "stop"]) {
+    const h = await harness(t);
+    const before = await h.read();
+    await h.command(cmd);
+    const paused = await h.read();
+    assert.equal(paused.autoResume, false);
+    assert.equal(paused.pauseReason, "explicit_pause");
+    assert.equal(paused.generation, before.generation + 1);
+    const probes = h.probes();
+    await h.settle();
+    assert.equal(h.probes(), probes);
+    assert.equal(h.outgoing.length, 0);
+    await h.restart();
+    await h.emit("input", {source: "rpc", text: "Review the sample"});
+    await h.settle();
+    assert.equal(h.probes(), probes);
+    assert.equal((await h.read()).pauseReason, "explicit_pause");
+    await h.command("resume");
+    assert.equal(h.probes(), probes + 1);
+    assert.equal(h.outgoing.shift(), "Synthetic task body");
+    const resumed = await h.read();
+    h.busy();
+    await h.emit("input", {source: "rpc", streamingBehavior: "followUp", text: "Compare the next sample"});
+    await h.emit("agent_end", {messages: [{role: "assistant", stopReason: "stop"}]});
+    await h.settle();
+    assert.equal(h.probes(), probes + 2);
+    assert.deepEqual(h.outgoing, ["Synthetic task body"]);
+    const current = await h.read();
+    assert.equal(current.autoResume, true);
+    assert.equal(current.generation, resumed.generation);
+    assert.equal(current.pauseReason, "");
+  }
+});
+
+test("only the final Pi outcome delays another automatic run", async t => {
   const h = await harness(t, {prime: false});
-  await h.emit("before_agent_start", {
-    messageType: "custom",
-    message: {role: "custom", customType: "synthetic", content: "", display: false, timestamp: 0},
+  const timers = [];
+  t.mock.method(globalThis, "setTimeout", (callback, ms) => {
+    timers.push({callback, ms});
+    return {unref() {}};
   });
-  assert.equal((await h.read()).autoResume, false);
+  await h.emit("agent_before_settle", {outcome: "error"});
   await h.settle();
+  assert.equal(h.probes(), 1);
+  assert.deepEqual(h.outgoing, []);
+  assert.equal(timers.length, 1);
+  assert.equal((await h.read()).autoResume, true);
+  await timers[0].callback();
+  assert.equal(h.probes(), 2);
+  assert.deepEqual(h.outgoing, ["Synthetic task body"]);
+  // Pi may recover internally before final settlement.
+  await h.emit("agent_before_settle", {outcome: "error", continue: true});
+  await h.emit("agent_before_settle", {outcome: "completed"});
+  await h.settle();
+  assert.equal(h.outgoing.length, 2);
+  assert.equal(timers.length, 1);
+});
+
+test("OAuth auth_expired assistant error pauses durably with auth_expired until /loopx resume", async t => {
+  const h = await harness(t);
+  await h.emit("agent_end", {
+    messages: [{role: "assistant", stopReason: "error", errorMessage: "OAuth token expired (invalid_grant); please re-login"}],
+  });
+  const paused = await h.read();
+  assert.equal(paused.autoResume, false);
+  assert.equal(paused.pauseReason, "auth_expired");
+  const probes = h.probes();
+  await h.settle();
+  assert.equal(h.probes(), probes);
   assert.equal(h.outgoing.length, 0);
+  await h.command("resume");
+  assert.equal(h.probes(), probes + 1);
+  assert.equal(h.outgoing.length, 1);
 });
 
 test("an input observed after abort preserves the existing pause reason", async t => {
@@ -208,56 +448,43 @@ test("busy resume waits for agent_settled before dispatching", async t => {
   assert.deepEqual(h.outgoing, ["Synthetic task body"]);
 });
 
-for (const kind of ["foreign extension", "own extension", "interactive", "rpc"]) {
-  test(kind + " start during a pending resume survives adapter restart", async t => {
-    const h = await harness(t);
-    h.busy();
-    await h.emit("agent_end", {messages: [{role: "assistant", stopReason: "aborted"}]});
-    const before = await h.read();
-    assert.equal(before.autoResume, false);
-    const entered = Promise.withResolvers(), release = Promise.withResolvers();
-    const rename = fs.rename;
-    let blocked = false;
-    // Delay the real atomic file commit, without replacing the store or CAS.
-    t.mock.method(fs, "rename", async (from, to) => {
-      if (!blocked && String(to).startsWith(h.directory + path.sep)) {
-        const value = JSON.parse(await fs.readFile(from, "utf8"));
-        if (value.autoResume) {
-          blocked = true;
-          entered.resolve();
-          await release.promise;
-        }
+test("explicit /loopx pause during a pending resume survives adapter restart", async t => {
+  const h = await harness(t);
+  h.busy();
+  await h.emit("agent_end", {messages: [{role: "assistant", stopReason: "aborted"}]});
+  const before = await h.read();
+  assert.equal(before.autoResume, false);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const rename = fs.rename;
+  let blocked = false;
+  t.mock.method(fs, "rename", async (from, to) => {
+    if (!blocked && String(to).startsWith(h.directory + path.sep)) {
+      const value = JSON.parse(await fs.readFile(from, "utf8"));
+      if (value.autoResume) {
+        blocked = true;
+        entered.resolve();
+        await release.promise;
       }
-      return rename(from, to);
-    });
-    t.after(() => release.resolve());
-    const resume = h.command("resume");
-    await entered.promise;
-    const own = kind === "own extension";
-    const source = kind.endsWith("extension") ? "extension" : kind;
-    const text = own ? before.lastInjectedPrompt : "Inspect the new result before continuing";
-    const input = h.emit("input", {source, text});
-    // Explicit input finishes before Pi starts its run; the extension input
-    // handler continues immediately and only its start supplies the fallback.
-    const start = source === "extension"
-      ? h.emit("before_agent_start", {messageType: "user", prompt: text})
-      : input.then(() => h.emit("before_agent_start", {messageType: "user", prompt: text}));
-    release.resolve();
-    await Promise.all([resume, input, start]);
-    assert.equal((await h.read()).autoResume, own);
-    assert.equal((await h.read()).pauseReason, own ? "" : "user_prompt");
-    for (const restart of [false, true]) {
-      if (restart) await h.restart();
-      const probes = h.probes(), messages = h.outgoing.length;
-      await h.settle();
-      assert.equal(h.probes() - probes, Number(own));
-      assert.equal(h.outgoing.length - messages, Number(own));
     }
-    if (!own) {
-      const probes = h.probes(), messages = h.outgoing.length;
-      await h.command("resume");
-      assert.equal(h.probes() - probes, 1, "later explicit resume obtains fresh admission");
-      assert.equal(h.outgoing.length - messages, 1);
-    }
+    return rename(from, to);
   });
-}
+  t.after(() => release.resolve());
+  const resume = h.command("resume");
+  await entered.promise;
+  const pause = h.command("pause");
+  release.resolve();
+  await Promise.all([resume, pause]);
+  assert.equal((await h.read()).autoResume, false);
+  assert.equal((await h.read()).pauseReason, "explicit_pause");
+  for (const restart of [false, true]) {
+    if (restart) await h.restart();
+    const probes = h.probes(), messages = h.outgoing.length;
+    await h.settle();
+    assert.equal(h.probes() - probes, 0);
+    assert.equal(h.outgoing.length - messages, 0);
+  }
+  const probes = h.probes(), messages = h.outgoing.length;
+  await h.command("resume");
+  assert.equal(h.probes() - probes, 1, "later explicit resume obtains fresh admission");
+  assert.equal(h.outgoing.length - messages, 1);
+});

@@ -54,6 +54,7 @@ test('formatLoopxErrorMessage translates Core bounded visible text errors in zh,
 test('formatLoopxErrorMessage leaves ordinary readable errors unchanged and previewGoal preserves LoopxError metadata', async (context) => {
   try {
     setLocale('zh');
+    assert.equal(formatLoopxErrorMessage('这个目录还没有授权', 'workspace_not_granted'), '这个目录还没有授权');
     for (const ordinary of ['Apply denied', 'loopx core unavailable', '这个目录还没有授权', '这份预览已失效，请重新预览', 'HTTP 503']) {
       assert.equal(formatLoopxErrorMessage(ordinary), ordinary);
     }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -330,10 +331,14 @@ def test_completed_advancement_retains_auxiliary_monitor_admission(
         "--available-capability",
         "external_evidence_poll",
     )
+    # Use an explicit launcher and the installation default across the two providers.
+    route = ("--cli-bin", "loopx shim") if provider == "file" and not writeback else ()
     guard = (
+        *route,
         "quota",
         "should-run",
         "--codex-app",
+        "--context-delivery", "off",
         *binding,
         *capabilities,
     )
@@ -434,7 +439,7 @@ def test_completed_advancement_retains_auxiliary_monitor_admission(
         )
         assert rc == 0, spent
         assert _spend_run_count(runtime) == 1
-    rc, poll = _run_cli(registry_path, runtime, *poll_args)
+    rc, poll = _run_cli(registry_path, runtime, *route, *poll_args)
     assert rc == 0, (poll.get("error_code"), poll.get("reason"), poll.get("error"))
     assert poll["todo_id"] == DUE_MONITOR_TODO_ID
     assert poll["settlement_todo_id"] == TODO_ID
@@ -469,11 +474,12 @@ def test_completed_advancement_retains_auxiliary_monitor_admission(
     if (resume["next_step"] or {}).get("kind") == "durable_writeback":
         # Recovery specializes the completed Task to semantic closeout. Keep
         # complete authoring bounds and every argument from the admitted path.
-        from loopx.cli import build_parser
-        import shlex
+        from loopx.cli_runtime import _build_selected_parser
 
         original_writeback = first["interaction_contract"]["cli_channel"]["settlement_plan"]["ordered_steps"][1]
-        assert "record quota monitor-poll" in original_writeback["precondition"]
+        # The original advancement was admitted before the auxiliary monitor was due.
+        assert "record quota monitor-poll" not in original_writeback["precondition"]
+        assert "The auxiliary Monitor poll is committed" not in original_writeback["precondition"]
         guidance = resume["next_step"]["precondition"]
         assert "The auxiliary Monitor poll is committed. Settle the original advancement" in guidance
         assert "record quota monitor-poll" not in guidance
@@ -483,7 +489,13 @@ def test_completed_advancement_retains_auxiliary_monitor_admission(
         def parsed_closeout(step):
             command = step["semantic_closeout_command_template"].replace(
                 "<scale>", "single_surface").replace("<outcome>", "outcome_progress")
-            return vars(build_parser().parse_args(shlex.split(command)[1:]))
+            # Core can project a module launcher instead of a console script.
+            tokens = shlex.split(command)
+            prefix = tokens[:tokens.index("refresh-state")]
+            if route:
+                assert prefix[:3] == ["loopx shim", *route]
+            args = _projected_cli_args(command, turn_instance_id=turn)
+            return prefix, vars(_build_selected_parser("refresh-state").parse_args(args))
 
         assert parsed_closeout(resume["next_step"]) == parsed_closeout(original_writeback)
     after_cli = poll["after"]["interaction_contract"]["cli_channel"]

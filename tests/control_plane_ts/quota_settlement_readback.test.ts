@@ -1236,6 +1236,12 @@ test("accepted semantic progress settles its Turn while the Todo stays open", as
   };
   const cases = [
     {name: "paid progress", spend: true, expected: "settled"},
+    ...["primary_goal_outcome", "outcome_gap", "surface_only"].map(delivery_outcome => ({
+      name: `matched semantic ${delivery_outcome}`, spend: true, patch: {delivery_outcome},
+      checkpoint: {...checkpoint, triggers: [{kind: "material_delivery_outcome", delivery_outcome}]},
+      expected: delivery_outcome === "primary_goal_outcome" ? "settled" : "open",
+    })),
+    {name: "wrong progress trigger", spend: true, patch: {delivery_outcome: "primary_goal_outcome"}, expected: "open"},
     {name: "spend still required", spend: false, expected: "settlement_pending"},
     {name: "missing writeback receipt", spend: true, remove: "refresh_state", expected: "settlement_pending"},
     {name: "missing spend receipt", spend: true, remove: "quota_spend", expected: "settlement_pending"},

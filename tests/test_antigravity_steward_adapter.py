@@ -1979,6 +1979,164 @@ def test_daemon_discovery_connects_standalone_hub_without_ps_token_and_rejects_u
     assert provider.discover_antigravity_language_server(env={"HOME": str(home_dir)}) is None
 
 
+def test_discover_falls_back_from_stale_ls_address_but_keeps_explicit_ls_url_fail_closed(
+    tmp_path, monkeypatch, language_server
+) -> None:
+    """Stale inherited ANTIGRAVITY_LS_ADDRESS falls back to live discovery; ANTIGRAVITY_LS_URL fails closed."""
+    import socket
+    from urllib.parse import urlsplit
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
+    from loopx.capabilities.native_chat import antigravity_discovery as discovery
+    from loopx.chat_agent import CodexChatAgentError
+
+    live_port = urlsplit(language_server["url"]).port
+    assert live_port is not None
+
+    # Reserve an ephemeral closed loopback port to simulate a dead prior LS instance.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        dead_port = probe_sock.getsockname()[1]
+
+    home_dir = tmp_path / "home"
+    daemon_dir = home_dir / ".gemini" / "antigravity" / "daemon"
+    daemon_dir.mkdir(parents=True)
+    (daemon_dir / f"hub_{live_port}.json").write_text(
+        json.dumps({"pid": 81415, "httpPort": live_port, "csrfToken": "synthetic-csrf-token"}),
+        encoding="utf-8",
+    )
+
+    ps_calls: list[list[str]] = []
+    ps_stdout = (
+        "81415 /Applications/Antigravity.app/Contents/Resources/bin/language_server "
+        "--standalone --override_ide_name antigravity --app_data_dir antigravity\n"
+    )
+
+    def fake_check_output(command, **kwargs):
+        ps_calls.append(list(command))
+        if command[0] == "ps":
+            return ps_stdout
+        raise AssertionError(f"unexpected subprocess {command}")
+
+    monkeypatch.setattr(provider.subprocess, "check_output", fake_check_output)
+
+    # 1. Live ANTIGRAVITY_LS_ADDRESS + CSRF token still resolves immediately without spawning ps.
+    live_env = {
+        "HOME": str(home_dir),
+        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{live_port}",
+        "ANTIGRAVITY_CSRF_TOKEN": "synthetic-csrf-token",
+    }
+    discovered_live = provider.discover_antigravity_language_server(env=live_env)
+    assert discovered_live == {
+        "url": f"http://127.0.0.1:{live_port}",
+        "csrf_token": "synthetic-csrf-token",
+        "pid": None,
+        "source": "environment",
+    }
+    assert ps_calls == []
+
+    # 2. Dead inherited ANTIGRAVITY_LS_ADDRESS falls back to daemon_discovery for the restarted LS.
+    stale_dead_env = {
+        "HOME": str(home_dir),
+        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{dead_port}",
+        "ANTIGRAVITY_CSRF_TOKEN": "stale-csrf-token",
+    }
+    discovered_from_dead = provider.discover_antigravity_language_server(env=stale_dead_env)
+    assert discovered_from_dead == {
+        "url": language_server["url"],
+        "csrf_token": "synthetic-csrf-token",
+        "pid": 81415,
+        "source": "daemon_discovery",
+    }
+    assert len(ps_calls) == 1
+
+    # 3. Rotated CSRF token on a live loopback port (HTTP 403) also falls back cleanly.
+    ps_calls.clear()
+    rotated_token_env = {
+        "HOME": str(home_dir),
+        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{live_port}",
+        "ANTIGRAVITY_CSRF_TOKEN": "rotated-old-token",
+    }
+
+    def rpc_rejecting_old_token(url, csrf_token, method, payload, *, timeout=15.0):
+        if csrf_token == "rotated-old-token":
+            raise CodexChatAgentError(
+                f"Antigravity LanguageServerService/{method} failed with HTTP 403",
+                gate=None,
+                error_code="antigravity_rpc_error",
+            )
+        return provider._rpc_post(url, csrf_token, method, payload, timeout=timeout)
+
+    discovered_from_rotated = discovery.discover_antigravity_language_server(
+        env=rotated_token_env,
+        rpc_post_fn=rpc_rejecting_old_token,
+        run_command_fn=lambda cmd, **_kw: fake_check_output(cmd),
+    )
+    assert discovered_from_rotated == {
+        "url": language_server["url"],
+        "csrf_token": "synthetic-csrf-token",
+        "pid": 81415,
+        "source": "daemon_discovery",
+    }
+    assert len(ps_calls) == 1
+
+    # 4. Readiness probe and endpoint refresh both recover from stale ANTIGRAVITY_LS_ADDRESS.
+    ps_calls.clear()
+    available, cmd_display, _detail = provider.probe_antigravity_endpoint(env=stale_dead_env)
+    assert available is True
+    assert cmd_display == "antigravity-ls"
+
+    current = [f"http://127.0.0.1:{dead_port}", "stale-csrf-token"]
+    refreshed = discovery.refresh_endpoint_binding(
+        current_fn=lambda: (current[0], current[1]),
+        apply_fn=lambda u, t: (current.__setitem__(0, u), current.__setitem__(1, t), True)[2],
+        failed_url=current[0],
+        failed_token=current[1],
+        env=stale_dead_env,
+        discover_fn=provider.discover_antigravity_language_server,
+    )
+    assert refreshed is True
+    assert current == [language_server["url"], "synthetic-csrf-token"]
+
+    # 5. Explicit ANTIGRAVITY_LS_URL pin must still fail closed and never invoke ps/daemon fallback.
+    ps_calls.clear()
+    pinned_dead_env = {
+        "HOME": str(home_dir),
+        "ANTIGRAVITY_LS_URL": f"http://127.0.0.1:{dead_port}",
+        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{live_port}",
+        "ANTIGRAVITY_CSRF_TOKEN": "synthetic-csrf-token",
+    }
+    assert provider.discover_antigravity_language_server(env=pinned_dead_env) is None
+    assert ps_calls == []
+
+    # 6. Non-loopback ANTIGRAVITY_LS_ADDRESS and token-only env both fail closed.
+    assert provider.discover_antigravity_language_server(env={
+        "HOME": str(home_dir),
+        "ANTIGRAVITY_LS_ADDRESS": "https://example.com:443",
+        "ANTIGRAVITY_CSRF_TOKEN": "stale-csrf-token",
+    }) is None
+    assert provider.discover_antigravity_language_server(env={
+        "HOME": str(home_dir),
+        "ANTIGRAVITY_CSRF_TOKEN": "stale-csrf-token",
+    }) is None
+    assert ps_calls == []
+
+    # 7. Exhausted deadline during stale ANTIGRAVITY_LS_ADDRESS probe stops before ps.
+    clock = [10.0]
+
+    def slow_fail_rpc(*_args, **_kwargs):
+        clock[0] += 3.0
+        raise CodexChatAgentError("timeout", gate=None, error_code="antigravity_transport_error")
+
+    assert discovery.discover_antigravity_language_server(
+        env=stale_dead_env,
+        deadline=12.0,
+        rpc_post_fn=slow_fail_rpc,
+        run_command_fn=lambda cmd, **_kw: fake_check_output(cmd),
+        monotonic_fn=lambda: clock[0],
+    ) is None
+    assert ps_calls == []
+
+
 def test_probe_cascade_idle_uses_summary_and_falls_back_on_rpc_error(monkeypatch) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
     from loopx.chat_agent import CodexChatAgentError

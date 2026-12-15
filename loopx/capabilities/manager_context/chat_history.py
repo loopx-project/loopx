@@ -5,6 +5,7 @@ import base64
 from collections import OrderedDict
 import hashlib
 import json
+import re
 from threading import Lock
 
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
@@ -13,6 +14,19 @@ MAX_KNOWN_HISTORY_MESSAGES = 50_000
 _SNAPSHOT_DIGEST_CACHE_MAX = 64
 _SNAPSHOT_DIGEST_LOCK = Lock()
 _SNAPSHOT_DIGEST_CACHE: OrderedDict[tuple[str, str | None, bytes, bytes, int], str] = OrderedDict()
+
+
+def select_client_turn(query, *, store, session_id):
+    """Resolve a lost POST acknowledgement within one Session before any recovery or paging."""
+    clients = query["client_turn_id"]
+    if (store is None or not session_id or set(query) - {"client_turn_id", "message_limit", "message_order"}
+            or "message_limit" not in query or len(clients) != 1 or not re.fullmatch(r"[A-Za-z0-9._:-]{1,160}", clients[0])):
+        raise ValueError("invalid client Turn selection")
+    turn = store.turn_for_client(session_id, clients[0])
+    if (not turn or turn.get("session_id") != session_id or turn.get("client_turn_id") != clients[0]
+            or not isinstance(turn.get("turn_id"), str) or not turn["turn_id"]):
+        raise ValueError("original Turn is unavailable from this Session")
+    return {**{k: v for k, v in query.items() if k != "client_turn_id"}, "turn_id": [turn["turn_id"]]}
 
 
 def _snapshot_prefix_digest(

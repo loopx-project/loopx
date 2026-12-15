@@ -1,3 +1,4 @@
+import {parseWireExactGoalRef, readGoalAcceptanceLifecycle, sameExactGoalRef} from "../goals/acceptance_lifecycle.ts";
 import {configuredGoalChecks} from "../goals/acceptance_contract.ts";
 /** Byte-bounded canonical reads. Continuations are positions in one immutable
  * provider revision, never permission to combine independently current heads. */
@@ -66,9 +67,10 @@ function decodePosition(value: unknown): Position | null {
 export async function readCanonicalSnapshotFromStore(value: unknown, store: AuthorityStore,
   completeBytes = 0): Promise<JsonObject> {
   const input = requireJsonObject(value, "canonical snapshot request");
+  const ref = Object.hasOwn(input, "goal_ref") ? parseWireExactGoalRef(input.goal_ref, "snapshot goal_ref") : null;
   const leaseOnly = Object.hasOwn(input, "lease_todo_ids");
   check(hasExactAuthorityKeys(input, ["schema_version", "runtime_root", "goal_id", "include_leases", "projection_readback", "after",
-    ...(leaseOnly ? ["lease_todo_ids"] : [])]) &&
+    ...(ref ? ["goal_ref"] : []), ...(leaseOnly ? ["lease_todo_ids"] : [])]) &&
     input.schema_version === CANONICAL_SNAPSHOT_PAGE_REQUEST && typeof input.include_leases === "boolean",
   "canonical_snapshot_request_invalid", "invalid canonical snapshot request");
   const selectedLeaseIds = input.lease_todo_ids;
@@ -77,6 +79,8 @@ export async function readCanonicalSnapshotFromStore(value: unknown, store: Auth
   const leaseSelection = Array.isArray(selectedLeaseIds)
     ? new Set(selectedLeaseIds.map(id => requireAuthorityStoreId(id, "lease Todo id"))) : null;
   const goal = requireAuthorityStoreId(input.goal_id, "goal id");
+  check(!ref || (ref.goal_id === goal && input.include_leases === false && input.projection_readback === null),
+    "canonical_snapshot_request_invalid", "exact Goal snapshots require a matching read-only Todo request");
   const after = decodePosition(input.after);
   const readback = input.projection_readback === null ? null : decodeProjectionReadback(input.projection_readback);
   const source = authorityStoreSourceAuthority(store);
@@ -94,7 +98,17 @@ export async function readCanonicalSnapshotFromStore(value: unknown, store: Auth
     return {...base, ...identity};
   }
   if (head.status !== "loaded") return {...base, ...head};
-  const query = canonicalAuthoritySha256({goal_id: goal, include_leases: input.include_leases, projection_readback: readback,
+  if (ref) {
+    const lifecycle = readGoalAcceptanceLifecycle(head.head, goal);
+    const intent = head.head.shared_goal_intent === undefined ? null :
+      (await import("../goals/goal_amendment_authority.ts")).sharedGoalIntentRef(head.head);
+    // Require positive lifetime evidence and reject disagreement between owners.
+    check((lifecycle !== null || intent !== null) &&
+      (!lifecycle || (lifecycle.state === "active" && sameExactGoalRef(lifecycle.goal_ref, ref))) &&
+      (!intent || sameExactGoalRef(intent, ref)),
+      "canonical_snapshot_changed", "canonical Todo lifetime is unavailable or has changed");
+  }
+  const query = canonicalAuthoritySha256({goal_id: goal, ...(ref ? {goal_ref: ref} : {}), include_leases: input.include_leases, projection_readback: readback,
     ...(leaseSelection === null ? {} : {lease_todo_ids: [...leaseSelection].sort()})});
   // Fail before expensive projection work when a continuation is already stale.
   if (after !== null) check(after.snapshot.goal_id === goal && after.snapshot.store_identity === identity.store_identity &&

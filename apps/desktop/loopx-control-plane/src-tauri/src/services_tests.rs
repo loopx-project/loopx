@@ -2300,6 +2300,7 @@ fn a_failed_service_set_stops_owned_children() {
                 kind: ServiceKind::Chat,
             }),
             healed: false,
+            scan_roots_notice: None,
             result: Err(ServiceError("LoopX chat did not become ready".into())),
         }],
         SelectedRuntime {
@@ -2484,6 +2485,7 @@ fn private_recovery_cannot_start_an_unowned_or_development_service() {
         SERVICE_KINDS.map(|_| ServiceOutcome {
             owned: None,
             healed: false,
+            scan_roots_notice: None,
             result: Ok(()),
         }),
         SelectedRuntime {
@@ -2584,12 +2586,113 @@ fn runtime_alignment_requires_exact_identity_and_keeps_recovery_codes() {
             reason
         );
     }
+    payload["reason"] = "chat_work_pending".into();
+    for (ok, status) in [(true, "deferred"), (false, "failed")] {
+        payload["ok"] = ok.into();
+        payload["status"] = status.into();
+        assert_ne!(
+            managed_runtime_alignment_result(output(payload.clone(), 1), Some(&identity))
+                .unwrap_err()
+                .to_string(),
+            "chat_work_pending"
+        );
+    }
     assert_eq!(
         managed_runtime_alignment_result(None, Some(&identity))
             .unwrap_err()
             .to_string(),
         "service_runtime_alignment_unavailable"
     );
+}
+
+fn serve_chat_probe(
+    endpoints: &ServiceEndpoints,
+    responses: impl IntoIterator<Item = serde_json::Value> + Send + 'static,
+) -> thread::JoinHandle<()> {
+    let listener =
+        std::net::TcpListener::bind(("127.0.0.1", endpoints.port(ServiceKind::Chat))).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    thread::spawn(move || {
+        for payload in responses {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    let mut request = [0; 1024];
+                    let _ = stream.read(&mut request);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{payload}"
+                    );
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    })
+}
+
+#[test]
+fn busy_chat_opens_only_the_shared_workbench_without_claiming_the_target_runtime() {
+    let runtime = SelectedRuntime {
+        executable: "unused".into(),
+        identity: Some(serde_json::json!({"release_id":"new"})),
+    };
+    let mut endpoints = ServiceEndpoints::allocate(true).unwrap();
+    endpoints.isolated = false;
+    let busy = || Err(ServiceError("chat_work_pending".into()));
+    let ready = serde_json::json!({"ok":true,"schema_version":"loopx_chat_readiness_v1",
+        "state":"ready","runtime_identity":{"release_id":"old"}});
+    let server = serve_chat_probe(
+        &endpoints,
+        [ready.clone(), ready, serde_json::json!({"ok":true})],
+    );
+    let no_launch = || panic!("cannot admit the workspace");
+    for code in [
+        "chat_state_unverified",
+        "chat_service_unverified",
+        "service_runtime_route_unverified",
+        "native_account_work_pending",
+    ] {
+        assert!(ServiceSet::open_workspace(
+            &runtime,
+            &endpoints,
+            Err(ServiceError(code.into())),
+            no_launch
+        )
+        .is_err());
+    }
+    endpoints.isolated = true;
+    assert!(ServiceSet::open_workspace(&runtime, &endpoints, busy(), no_launch).is_err());
+    endpoints.isolated = false;
+    endpoints.surface = WorkspaceSurface::LegacyDashboard;
+    assert!(ServiceSet::open_workspace(&runtime, &endpoints, busy(), no_launch).is_err());
+    endpoints.surface = WorkspaceSurface::Workbench;
+    let url: tauri::Url = endpoints.workspace_origin().parse().unwrap();
+    let pending =
+        ServiceSet::open_workspace(&runtime, &endpoints, busy(), || Ok((url.clone(), None)))
+            .unwrap();
+    assert_eq!(pending.workspace_launch_url(), Some(&url));
+    assert!(pending.chat_deferred());
+    assert!(pending.runtime_identity().is_none());
+    assert!(pending.owned.is_empty() && !pending.healed);
+
+    let failed = ServiceSet::open_workspace(&runtime, &endpoints, busy(), || {
+        Err(ServiceError("workbench_build_required".into()))
+    });
+    assert_eq!(
+        failed.err().unwrap().to_string(),
+        "workbench_build_required"
+    );
+
+    assert!(ServiceSet::open_workspace(&runtime, &endpoints, busy(), no_launch).is_err());
+    server.join().unwrap();
+
 }
 
 #[test]
@@ -2607,32 +2710,13 @@ fn connected_runtime_requires_healthy_exact_identity_listener() {
         let endpoints =
             ServiceEndpoints::allocate_for_surface(true, WorkspaceSurface::LegacyDashboard)
                 .unwrap();
-        let listener =
-            std::net::TcpListener::bind(("127.0.0.1", endpoints.port(ServiceKind::Chat))).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let payload = serde_json::json!({"ok":true,"schema_version":"loopx_chat_readiness_v1",
-            "state":"ready","runtime_identity":chat_identity});
-        let server = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(1)))
-                        .unwrap();
-                    let mut request = [0; 1024];
-                    let _ = stream.read(&mut request);
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{payload}"
-                    );
-                    return;
-                }
-                if Instant::now() >= deadline {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-        });
+        let server = serve_chat_probe(
+            &endpoints,
+            [
+                serde_json::json!({"ok":true,"schema_version":"loopx_chat_readiness_v1",
+            "state":"ready","runtime_identity":chat_identity}),
+            ],
+        );
         assert_eq!(runtime_ready(&runtime, &endpoints), expected);
         server.join().unwrap();
     }

@@ -639,8 +639,11 @@ function staleClaimHint(
   todo: JsonObject | null,
   agentId: string,
   nowUtcMs: number,
+  currentGoalActive: boolean,
 ): JsonObject | null {
   if (!todo || isDone(todo) || todo.task_class === "continuous_monitor") return null;
+  // Working on a different Goal is not evidence of progress on this claim.
+  if (currentGoalActive) return null;
   const claimedBy = todoAgentId(todo) ?? agentId;
   if (!claimedBy) return null;
   const activitySource = isPythonTruthy(todo.updated_at) ? todo.updated_at : todo.latest_event_at;
@@ -726,7 +729,11 @@ function deriveAgentState(
 
   const facts = execution ?? {};
   const lane = pythonStrOrEmpty(facts.lane);
-  if (lane === EXECUTION_LANE_LIVE || facts.delegation_worker_active === true) {
+  if (
+    lane === EXECUTION_LANE_LIVE
+    || facts.delegation_worker_active === true
+    || facts.managed_session_active === true
+  ) {
     return WORKER_LIFECYCLE_STATE_EXECUTING;
   }
   const lease = asDict(facts.lease);
@@ -750,7 +757,7 @@ function deriveAgentState(
   return WORKER_LIFECYCLE_STATE_REGISTERED;
 }
 
-function buildExecutionRow(facts: unknown): JsonObject | null {
+function buildExecutionRow(facts: unknown, current: JsonObject | null): JsonObject | null {
   if (!isPlainObject(facts)) return null;
   const row: JsonObject = {};
   const lane = compact(facts.lane, 40);
@@ -769,6 +776,24 @@ function buildExecutionRow(facts: unknown): JsonObject | null {
   if (facts.delegation_worker_active === true) {
     row.delegation_worker_active = true;
   }
+  const activeGoals = asList(facts.managed_session_active_goal_ids)
+    .filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+  if (activeGoals.length > 0 || facts.managed_session_active === true) {
+    row.managed_session_active = true;
+    // The directory reuses this row. Carry only the current Todo's visible
+    // Goal through that round trip. Aggregate activity alone cannot clear a claim.
+    if (typeof current?.goal_id === "string" && activeGoals.includes(current.goal_id)) {
+      row.managed_session_active_goal_ids = [current.goal_id];
+    }
+  }
+  const managedSessionId = compact(facts.managed_session_id, 80);
+  if (managedSessionId) {
+    row.managed_session_id = managedSessionId;
+  }
+  const managedActivity = compact(facts.managed_session_activity_at, 80);
+  if (managedActivity) {
+    row.managed_session_activity_at = managedActivity;
+  }
   const lease = asDict(facts.lease);
   const leaseStatus = compact(lease.status, 40);
   if (leaseStatus) {
@@ -781,13 +806,24 @@ function buildExecutionRow(facts: unknown): JsonObject | null {
   return Object.keys(row).length > 0 ? row : null;
 }
 
-function lastActivityAt(todos: readonly JsonObject[]): string | null {
+function lastActivityAt(todos: readonly JsonObject[], execution: JsonObject | null = null): string | null {
   let best: string | null = null;
   for (const todo of todos) {
     const source = isPythonTruthy(todo.updated_at) ? todo.updated_at : todo.latest_event_at;
     const item = compact(source, 80);
     if (item && (best === null || item > best)) {
       best = item;
+    }
+  }
+  if (execution) {
+    const candidates = [
+      compact(execution.managed_session_activity_at, 80),
+      compact(asDict(execution.lane_holder).acquired_at, 80),
+    ];
+    for (const item of candidates) {
+      if (item && (best === null || item > best)) {
+        best = item;
+      }
     }
   }
   return best;
@@ -847,7 +883,7 @@ function buildAgentRow(
     for (const ref of todoHandoffs) appendUnique(handoffRefs, ref);
   }
 
-  const execution = buildExecutionRow(factsByAgent[agentId]);
+  const execution = buildExecutionRow(factsByAgent[agentId], current);
   const bindingCandidates = sessionBindingCandidates.get(agentId);
   const agentRow: Record<string, JsonValue | undefined> = {
     agent_id: agentId,
@@ -855,7 +891,7 @@ function buildAgentRow(
     state: deriveAgentState(allTodos, current, Boolean(bindingCandidates && bindingCandidates.length > 0), execution),
     current_todo: current ? buildTodoRow(current) : null,
     next_action: safeNextAction(current),
-    last_activity_at: lastActivityAt(todos),
+    last_activity_at: lastActivityAt(todos, execution),
     execution,
     evidence_refs: evidenceRefs.slice(0, MAX_REFS),
     handoff_refs: handoffRefs.slice(0, MAX_REFS),
@@ -884,7 +920,9 @@ function buildAgentRow(
     agentRow.blocked_on = buildTodoRow(blocked);
   }
 
-  const staleHint = staleClaimHint(current, agentId, nowUtcMs);
+  const staleHint = staleClaimHint(
+    current, agentId, nowUtcMs, asList(execution?.managed_session_active_goal_ids).length > 0,
+  );
   if (staleHint) agentRow.stale_claim_hint = staleHint;
 
   return nonemptyDict(agentRow);

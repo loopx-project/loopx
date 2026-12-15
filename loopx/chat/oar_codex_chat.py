@@ -63,9 +63,9 @@ from ..hosts.oar_client import (
     default_oar_client,
     ensure_oar_execution_engine,
     is_oar_root_event,
-    oar_session_is_live,
     run_guarded_oar_turn,
 )
+from .oar_turn import oar_session_is_live
 
 OAR_CODEX_CHAT_ENV = "LOOPX_OAR_CODEX_CHAT"
 _OAR_PERMISSION_MODES = {"read-only": "read_only", "workspace-write": "workspace_write"}
@@ -690,13 +690,14 @@ def steer_oar_codex_chat(
     *,
     expected_turn_id: str,
     client_message_id: str | None,
+    attachments: list[dict[str, Any]] | None = None,
     error_cls: Callable[..., Exception],
     gate_fn: Callable[[str, str], dict[str, str]],
 ) -> str:
     text = str(user_message or "").strip()
     selected = str(expected_turn_id or "").strip()
-    if not text or not selected:
-        raise ValueError("steering requires a message and expected active turn id")
+    if not (text or attachments) or not selected:
+        raise ValueError("steering requires input and expected active turn id")
     current = str(getattr(session, "current_turn_id", "") or "").strip()
     if not current or current != selected:
         raise error_cls(
@@ -709,13 +710,18 @@ def steer_oar_codex_chat(
         )
     client: OarSessionClient = session._oar_client
     try:
-        response = client.steer_or_queue(
-            session._oar_session_key,
-            text,
-            input_id=client_message_id,
-            expected_turn_id=selected,
-            require_steer=True,
-        )
+        with tempfile.TemporaryDirectory(prefix="loopx-oar-attach-") if attachments else nullcontext() as folder:
+            documents, images = _materialize_oar_attachments(attachments, Path(folder)) if folder else ([], [])
+            if documents:
+                raise ValueError("live steering accepts image attachments only")
+            response = client.steer_or_queue(
+                session._oar_session_key,
+                text,
+                input_id=client_message_id,
+                expected_turn_id=selected,
+                require_steer=True,
+                **({"images": images} if images else {}),
+            )
     except OarHostError as exc:
         raise error_cls(
             f"Codex Chat steering was not delivered to turn '{selected}': {exc}",
@@ -925,6 +931,7 @@ class OarCodexChatBackend:
         *,
         expected_turn_id: str,
         client_message_id: str | None,
+        attachments: list[dict[str, Any]] | None = None,
         error_cls: Callable[..., Exception],
         gate_fn: Callable[[str, str], dict[str, str]],
     ) -> str:
@@ -933,6 +940,7 @@ class OarCodexChatBackend:
             user_message,
             expected_turn_id=expected_turn_id,
             client_message_id=client_message_id,
+            attachments=attachments,
             error_cls=error_cls,
             gate_fn=gate_fn,
         )

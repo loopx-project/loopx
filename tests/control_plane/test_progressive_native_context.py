@@ -454,7 +454,7 @@ def test_public_quota_cli_delivers_required_view_and_original_evidence(acceptanc
             {"id": "first", "description": "Retain the original content."},
             {"id": "duration", "description": "Continue useful work for at least 120 seconds while feasible; respect Stop and genuine blockers."},
             {"id": "last", "description": "Stop before publication."}],
-        "source": {"ref": "message:original", "summary": ("Original supporting material. " * 16).strip()}}
+        "source": {"ref": "message:original", "summary": "原始支持材料。" * 70}}
     sources = []
     # Enough valid history to outweigh the complete digest-bound read command;
     # the small-material counterexample above deliberately keeps full delivery.
@@ -474,7 +474,23 @@ def test_public_quota_cli_delivers_required_view_and_original_evidence(acceptanc
         "--expected-provider-revision", cli("inspect")[1]["provider_revision"],
         "--operation-id", "unrelated-outcome", "--execute")
     assert code == 0, refined
+    # More than six outcomes exercise scoping. These current constraints
+    # share the original work reference and have no individual Todo binding.
+    constraints = [f"Stop before publishing item {i} without consent." for i in range(6)]
+    for index, text in enumerate(constraints):
+        key = f"current-{index}"
+        document.write_text(json.dumps({**unrelated, "outcome_id": key, "source": sources[index],
+            "requirements": [{"id": "consent", "description": text}]}))
+        code, result = cli("refine", "--agent-id", "agent-a", "--document", str(document),
+            "--expected-provider-revision", cli("inspect")[1]["provider_revision"],
+            "--operation-id", key, "--execute")
+        assert code == 0, result
     before = cli("inspect")[1]
+    # Prepare a read-only Turn plan before Quota issues its own live admission.
+    code, plan = run("turn", "plan", "--goal-id", "goal-acceptance", "--agent-id", "agent-a",
+        "--todo-id", "todo_export", "--turn-instance-id", "same-input", "--host", "generic-cli",
+        "--iteration-context", "fresh", "--execution-mode", "isolated-headless", "--include-transaction-detail")
+    assert code == 0, json.dumps(plan)[:1000]
     lifecycle = tmp_path / "native"
     lifecycle.mkdir(mode=0o700)
     (tmp_path / "captures").mkdir(mode=0o700)
@@ -528,4 +544,141 @@ def test_public_quota_cli_delivers_required_view_and_original_evidence(acceptanc
     assert code == 0 and evidence["eof"], evidence
     assert json.loads(evidence["content"])["selections"][0]["value"] == [unrelated_source]
     assert "candidate" not in context._state(lifecycle)
+    navigation = source["content"]["outcome_context"]
+    assert navigation["coverage_complete"] is False
+    assert "outcome_work_unavailable" in navigation["limitations"]
+    _check_captured_turn_sources(run, tmp_path, outcomes, unrelated, plan, navigation, constraints)
     assert cli("inspect")[1] == before, "presentation must not rewrite canonical acceptance"
+
+
+def _check_captured_turn_sources(run, tmp_path, expected, archived, plan, navigation, constraints):
+    from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decision_capture
+    from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
+    from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
+    from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
+
+    captured = prepare_turn_decision_capture(copy.deepcopy(plan), journal_path=tmp_path / "turn" / "journal.json",
+        decision=plan["work_contract"], existing_journal=False)
+    request = build_loopx_turn_host_request(captured)
+    authority = extract_turn_authority(request)
+    model = authority["_model_input"]
+    view = model["task_context"]
+    work = view["interaction_contract"]["agent_channel"]["work_context"]
+    assert "sources" in work, work.keys()
+    selected = next(row for row in work["sources"] if row["source"] == "goal_acceptance")
+    rows = selected["content"]["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
+    assert rows == expected
+    assert selected["content"]["outcome_context"] == navigation
+    old = next(row for row in rows if row["id"] == "archive")
+    assert "sources" not in old
+    pointer = old["supporting_material_pointer"] + "/sources/0/summary"
+    recipe = shlex.split(view["context_details"]["command_template"].replace("<pointer>", pointer))
+    code, page = run(*recipe[recipe.index("quota"):])
+    assert code == 0 and page["eof"] and page["sha256"] == model["detail_ref"]["captured_decision"]["sha256"]
+    assert json.loads(page["content"])["selections"][0]["value"] == archived["source"]["summary"]
+
+    def render(capture_id, epoch):
+        return render_prompt(authority, deliver_model_input=managed_session_model_delivery(
+            root=tmp_path / "continuity", host="codex", native_session="thread", session_id="managed",
+            identity=authority["_work_identity"], policy={"type": "readOnly"}, capture_id=capture_id, epoch=epoch))
+
+    cold = render("first", "before")
+    assert cold == render_prompt(authority)
+    for text in constraints:
+        assert text in cold
+    warm = render("second", "before")
+    assert len(warm.encode()) < len(cold.encode()) / 2
+    assert json.loads(warm.split("\n", 1)[1])["mode"] == "delta"
+    assert render("third", "after-compaction") == cold
+
+
+def _choice_fixture():
+    decision = payload()
+    rows = decision["planning_horizon"]["core_goal"]["acceptance_contract"]["outcome_requirements"]["outcomes"]
+    for index in range(1, 10):
+        row = copy.deepcopy(rows[0])
+        rows.append({**row, "id": f"outcome-{index}", "todo_ids": [f"todo_{index}"]})
+    decision["planning_horizon"]["core_goal"]["objective"] = "Complete the repairs."
+    decision["action_portfolio"] = {"suggested_actions": [
+        {"todo_id": "todo_work", "text": "Verify current report."},
+        {"todo_id": "todo_9", "text": "Retained attempt."},
+    ]}
+    decision["active_state_next_action"] = "Check the latest evidence."
+    return decision
+
+
+def _choice_payload(root, decision, host="codex-app-server"):
+    from loopx.cli_commands.turn_action_selection import _choice_prompt
+
+    args = argparse.Namespace(goal_id=decision["goal_id"], agent_id="agent", turn_instance_id="choice", host=host)
+    ids = ("todo_work", "todo_8") if host != "codex-cli" else ()
+    prompt = _choice_prompt(args, decision, root / "registry.json", root, None, automatic_ids=ids)
+    return json.loads(prompt.split("\n", 1)[1])
+
+
+@pytest.mark.parametrize("host", ["codex-app-server", "codex-cli"])
+def test_turn_choice_shares_progressive_requirements_and_exact_filtered_readback(tmp_path, monkeypatch, host):
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+    decision = _choice_fixture()
+    before = copy.deepcopy(decision)
+    inline = _choice_payload(tmp_path, decision, host)
+    assert not (tmp_path / "context-delivery").exists()
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY")
+    view = _choice_payload(tmp_path, decision, host)
+    assert decision == before
+    assert len(json.dumps(view)) < len(json.dumps(inline)) // 2
+    assert {k: view[k] for k in inline if k != "planning_horizon"} == {
+        k: v for k, v in inline.items() if k != "planning_horizon"}
+    assert view["planning_horizon"]["core_goal"]["objective"] == "Complete the repairs."
+    rows = view["planning_horizon"]["core_goal"]["acceptance_contract"]["outcome_requirements"]["outcomes"]
+    if host == "codex-app-server":
+        assert view["automatic_todo_ids"] == ["todo_work", "todo_8"]
+        assert [row["todo_id"] for row in view["action_portfolio"]["suggested_actions"]] == ["todo_work"]
+        assert "requirements" not in rows[9]
+    for index in (0, 8 if host == "codex-app-server" else 9):
+        requirement = rows[index]["requirements"][0]
+        assert requirement["description"] == "Preserve this final requirement."
+        assert requirement["agent_review"]["conclusion"] == "unmet"
+    assert "requirements" not in rows[4]
+    detail = view["context_details"]
+    capture = Path(detail["path"])
+    assert capture.parent.parent == tmp_path.resolve() / "context-delivery"
+    assert json.loads(capture.read_bytes()) == {"ok": True, **inline}
+    assert not (capture.stat().st_mode & 0o077)
+    assert detail["sha256"] == hashlib.sha256(capture.read_bytes()).hexdigest()
+    assert "<pointer>" in shlex.split(detail["command_template"])
+    request = argparse.Namespace(capture_file=detail["path"], capture_sha256=detail["sha256"],
+        select=[rows[4]["supporting_material_pointer"]], offset=0,
+        page_bytes=16000, max_page_output_bytes=20000, format="json")
+    page = read_context_capture(request)
+    assert page["ok"] and page["eof"]
+    restored = json.loads(page["content"])["selections"][0]["value"]
+    assert restored == before["planning_horizon"]["core_goal"]["acceptance_contract"]["outcome_requirements"]["outcomes"][4]
+    assert not list(tmp_path.rglob("*journal*"))
+
+
+def test_choice_keeps_full_view_when_transport_is_unavailable_or_unnecessary(tmp_path, monkeypatch):
+    from loopx.control_plane.quota import turn_envelope
+
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    small = payload()
+    assert _choice_payload(tmp_path, small)["planning_horizon"] == small["planning_horizon"]
+    large = _choice_fixture()
+    assert _choice_payload(tmp_path, large, "oar")["planning_horizon"] == large["planning_horizon"]
+    assert _choice_payload(tmp_path, large, "ark-managed-agent")["planning_horizon"] == {
+        "objective": "Complete the repairs.", "work_items": None}
+    assert not (tmp_path / "context-delivery").exists()
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+    inline = _choice_payload(tmp_path, large)
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY")
+    unavailable = tmp_path / "context-delivery"
+    unavailable.write_text("unavailable")
+    assert _choice_payload(tmp_path, large) == inline
+    assert unavailable.read_text() == "unavailable"
+    unavailable.unlink()
+
+    def offline(*args, **kwargs):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(turn_envelope, "prepare_progressive_context", offline)
+    assert _choice_payload(tmp_path, large) == inline

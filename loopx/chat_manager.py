@@ -77,7 +77,11 @@ _PRIVATE_LOCAL_SESSION_INSTRUCTION = (
     "for non-Goal local Workbench or CLI sessions and unified open-work questions, also read steward_ledger_read, search via steward_sessions_find, or inspect a session via steward_session_read, and report unavailable source_health coverage honestly rather than treating unread local sessions as absent. "
 )
 _PRIVATE_WORKBENCH_DISPATCH_INSTRUCTION = (
-    "When trusted_owner Workbench dispatch tools are available, delegate ordinary non-Goal coding or research work via steward_task_plan (writable tasks require checkable done_when; set owner_step for money/outward/irreversible gates) or steward_session_handoff, steer running threads with steward_agent_send, steward_agent_interrupt, steward_task_list, steward_plan_approve, or steward_plan_reject, track owner reminders via steward_concern_* and steward_followup_*, and supervise/review completed work or record project pitfalls via steward_supervision_status, steward_task_review, and steward_memory_*. "
+    "For trusted_owner Workbench work, check steward_task_list before opening a session. Keep each result on its own request. "
+    "Use steward_agent_send for an existing local thread. For independent non-Goal work use steward_session_handoff or "
+    "steward_task_plan with checkable done_when for writes and owner_step for money, outward or irreversible decisions. "
+    "Treat worker reports as unverified. Use steward_task_review for an explicit review and steward_supervision_status for local recovery settings. "
+    "Use the original Goal handoff and its return for registered owners. "
 )
 MANAGER_AGENT_OBJECTIVE = (
     "Serve as the user's global LoopX manager, independent of the currently selected Goal or project. Answer the current user message in Chinese unless the user requests another language. "

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Thread } from '../src/api';
-import { goalConversation, goalDestination, goalOverviewHash, goalOverviewRequest, hasGoalConversations, goalsBoardTarget, legacyGoalRoute, resolveGoalDetailsExpanded, type GoalDetailsExpandedState, type GoalDetailFocusState } from '../src/loopx/goal-navigation';
+import { goalConversation, goalConversations, goalDestination, goalOverviewHash, goalOverviewRequest, hasGoalConversations, goalsBoardTarget, legacyGoalRoute, resolveGoalDetailsExpanded, type GoalDetailsExpandedState, type GoalDetailFocusState } from '../src/loopx/goal-navigation';
 import { extensionStorage } from '../src/extensions/host';
 import { parseFilters } from '@calli/ext-board/filters';
 
@@ -25,8 +25,35 @@ test('the Goal conversation shortcut opens the board with the persistent long-ho
 test('Goal navigation reuses a live conversation and never chooses deleted or archived bindings', () => {
   const bound = (id: string, patch: Partial<Thread> = {}) => ({ id, loopxInfo: { goalId: 'g', goalTitle: 'Proposal' }, ...patch } as Thread);
   const live = bound('live');
+  const handedOff = bound('source', { loopx: { goalId: 'g', handoff: { phase: 'completed' } } as Thread['loopx'] });
+  assert.equal(goalConversation('g', [handedOff, live]), live);
+  assert.equal(goalConversation('g', [handedOff]), null);
   assert.equal(goalConversation('g', [bound('gone', { loopxInfo: { goalId: 'g', goalTitle: 'Proposal', missing: true } as Thread['loopxInfo'] }), bound('archived', { archivedAt: 'date' }), live]), live);
   assert.equal(goalConversation('missing', [live]), null);
+  const sibling = bound('sibling');
+  assert.equal(goalConversation('g', [sibling, live], 'live'), live);
+  assert.equal(goalConversation('g', [sibling], 'live'), null);
+  assert.equal(goalConversation('g', [sibling, bound('live', { archivedAt: 'date' })], 'live'), null);
+  assert.equal(goalConversation('g', [sibling, bound('live', { loopxInfo: {goalId: 'other'} as Thread['loopxInfo'] })], 'live'), null);
+});
+
+test('eligible Goal chats are newest first, with stable ties and explicit thread selection', () => {
+  const old = { id: 'old', loopxInfo: { goalId: 'g' }, updatedAt: '2026-01-01T10:00:00+08:00' } as Thread;
+  const recent = { id: 'recent', loopx: { goalId: 'g' }, createdAt: '2026-01-01T03:00:00Z' } as Thread;
+  const tie = { ...old, id: 'tie', updatedAt: '2026-01-01T03:00:00Z' };
+  const threads = [old, recent, tie,
+    { ...recent, id: 'archived', archivedAt: 'yesterday' },
+    { ...old, id: 'missing', loopxInfo: { ...old.loopxInfo!, missing: true } },
+    { ...recent, id: 'handoff', loopx: { goalId: 'g', handoff: { phase: 'completed' } } } as Thread,
+    { ...old, id: 'other', loopx: { goalId: 'other' } } as Thread,
+  ];
+  assert.deepEqual(goalConversations('g', threads), [recent, tie, old]);
+  assert.equal(goalConversation('g', threads), recent);
+  assert.equal(goalConversation('g', threads, 'old'), old);
+  assert.equal(goalConversation('g', threads, 'archived'), null);
+  assert.equal(threads[0], old);
+  const invalid = [{ ...old, updatedAt: 'a' }, { ...tie, updatedAt: 'b' }];
+  assert.equal(goalConversation('g', invalid), invalid[1]);
 });
 
 test('bookmarks select a bound conversation, an unbound Core Goal reader, or the full inventory', () => {

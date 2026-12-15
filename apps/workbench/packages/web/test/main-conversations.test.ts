@@ -19,31 +19,77 @@ registerHooks({
 const { filterThreadsByKind, isLoopxRow, partitionSidebarStatusGroups } = await import('../src/sidebar.js');
 const { Sidebar } = await import('../src/components/Sidebar.js');
 const { MainConversationDock, filterMainDockApprovalCards } = await import('../src/components/MainConversationDock.js');
-const { LoopSupervisionBar } = await import('../src/components/LoopSupervisionBar.js');
 const { LoopInlineTaskCards } = await import('../src/components/LoopInlineTaskCards.js');
 const {
   classifyLoopTask,
   cleanCardDisplayText,
   cleanReadableSummary,
-  executeLoopSupervision,
-  parseLoopSupervisionIntent,
-  selectTasksForStandingSupervision,
   stripInlineMarkdown,
-  supervisionActionsForTask,
   useLoopMatterState,
-  EMPTY_SCOPED_SUPERVISION_STATE,
 } = await import('../src/loopx/supervision.js');
 import type {
   Api,
   AgentInfo,
-  StewardSupervisionGrant,
-  StewardSupervisionStatus,
   StewardSurfaceSnapshot,
   StewardTaskRecord,
   Thread,
 } from '../src/api.js';
 
+test('Goal picker offers the localized permission boundary and only enables supported choices', async () => {
+  const { GoalPermissionPicker } = await import('../src/components/LoopxGoal.js');
+  const { setLocale } = await import('../src/i18n/index.js');
+  const { defaultGoalPermission, permissionCopy } = await import('../src/loopx/launch.js');
+  const ids = ['read_only', 'workspace_auto', 'full_access'] as const;
+  const capability = { agent: 'example', available: true, permissions: ids.map(id => ({
+    id, available: id !== 'full_access', sandboxed: id === 'workspace_auto', isDefault: id === 'workspace_auto',
+  })) };
+  try {
+    for (const [locale, fullLabel] of [['zh', '完全访问（无沙盒）'], ['en', 'Full access (no sandbox)'], ['ja', '完全アクセス（サンドボックスなし）']] as const) {
+      setLocale(locale);
+      assert.equal(defaultGoalPermission(capability), 'workspace_auto');
+      assert.equal(permissionCopy('full_access', capability).label, fullLabel);
+      const picker = GoalPermissionPicker({ capability, value: 'workspace_auto', onChange() {} });
+      const choices = picker.props.children(() => {}).props.children[1];
+      assert.deepEqual(choices.map((item: React.ReactElement) => [item.key, item.props.disabled, item.props['aria-checked']]),
+        [['read_only', false, false], ['workspace_auto', false, true], ['full_access', true, false]]);
+    }
+  } finally { setLocale('zh'); }
+});
+
+test('Goal permission change requires an independent matching thread readback', async context => {
+  const { Api } = await import('../src/api.js');
+  const api = new Api('test-token');
+  let stored = 'read_only', reject = false, reads = 0;
+  context.mock.method(globalThis, 'fetch', async (_url: unknown, options: RequestInit) => {
+    if (options.method === 'POST') {
+      assert.deepEqual(JSON.parse(String(options.body)), { expectedPermission: 'read_only', permission: 'full_access', goalInstanceId: 'instance-1', goalId: 'g' });
+      return Response.json(reject ? { error: 'provider refused' } : {}, { status: reject ? 409 : 200 });
+    }
+    reads++;
+    return Response.json({ id: 'review', loopx: { permission: stored, goalInstanceId: 'instance-1', goalId: 'g' } });
+  });
+  const change = () => api.changeGoalPermission('review', 'read_only', 'full_access', 'instance-1', 'g');
+  await assert.rejects(change());
+  reject = true;
+  await assert.rejects(change(), /provider refused/);
+  assert.equal(reads, 1);
+  reject = false;
+  stored = 'full_access';
+  assert.equal((await change()).loopx?.permission, 'full_access');
+  assert.equal(reads, 2);
+});
+
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test('threadSubagents degrades to an empty observation with an older daemon', async context => {
+  const { Api } = await import('../src/api.js');
+  const api = new Api('synthetic-token');
+  context.mock.method(globalThis, 'fetch', async (url: string | URL | Request) => {
+    assert.equal(String(url), '/api/threads/subagents?ids=thread-one%2Cthread-two');
+    return Response.json({ error: 'not found' }, { status: 404 });
+  });
+  assert.deepEqual(await api.threadSubagents(['thread-one', 'thread-two']), { byThread: {}, observedThreadIds: [] });
+});
 
 function makeThread(overrides: Partial<Thread> & { id: string; title: string }): Thread {
   return {
@@ -178,19 +224,6 @@ test('filterThreadsByKind distinguishes Goal loop conversations (new, legacy, ex
   assert.deepEqual(filterThreadsByKind(all, 'ordinary').map((x) => x.id), ['th-ordinary']);
 });
 
-test('parseLoopSupervisionIntent matches only explicit standalone commands without fake NLU', () => {
-  assert.equal(parseLoopSupervisionIntent('帮我督办'), 'supervise');
-  assert.equal(parseLoopSupervisionIntent('  帮我督办！ '), 'supervise');
-  assert.equal(parseLoopSupervisionIntent('开始督办'), 'supervise');
-  assert.equal(parseLoopSupervisionIntent('/supervise'), 'supervise');
-  assert.equal(parseLoopSupervisionIntent('停止督办'), 'revoke');
-  assert.equal(parseLoopSupervisionIntent('取消督办。'), 'revoke');
-  assert.equal(parseLoopSupervisionIntent('/unsupervise'), 'revoke');
-  assert.equal(parseLoopSupervisionIntent('帮我督办一下并且先把测试拆成两个 PR'), null);
-  assert.equal(parseLoopSupervisionIntent('继续推进支付风控校验'), null);
-  assert.equal(parseLoopSupervisionIntent('   '), null);
-});
-
 test('cleanReadableSummary hides raw closeout templates and internal dispatch UUIDs while preserving readable summaries', () => {
   assert.equal(cleanReadableSummary('ked" merged="yes|no|n/a" deployed="yes|no|n/a"> did: <concise'), null);
   assert.equal(cleanReadableSummary('<closeout status="done">did: ok</closeout>'), null);
@@ -209,41 +242,19 @@ test('classifyLoopTask maps real backend states accurately without fabricating u
   const intervenedTask = makeTask({ id: 't-int', title: 'Intervened', threadId: 'c-int', status: 'user_intervened' });
   const doneTask = makeTask({ id: 't-done', title: 'Done', threadId: 'c-done', status: 'completed', resultSummary: 'ok' });
 
-  const grant: StewardSupervisionGrant = {
-    taskId: 't-run',
-    threadId: 'c-run',
-    scopeCwd: '/tmp/proj',
-    scopeRevision: 'rev1',
-    actions: ['retry', 'continue', 'review', 'rework'],
-    grantedAt: '2026-12-03T10:00:00Z',
-    revokedAt: null,
-    revokedReason: null,
-    updatedAt: '2026-12-03T10:00:00Z',
-  };
-  const staleCompletedGrant: StewardSupervisionGrant = { ...grant, taskId: 't-done', threadId: 'c-done' };
-
   const ctx = {
     approvalThreadIds: new Set(['c-wait']),
     threadById: new Map<string, Thread>(),
     reviewingTaskIds: new Set(['t-rev']),
-    activeGrantsByTaskId: new Map([
-      ['t-run', grant],
-      ['t-done', staleCompletedGrant],
-    ]),
   };
 
   assert.equal(classifyLoopTask(waitingTask, ctx).stateKey, 'waiting');
-  assert.equal(classifyLoopTask(runningTask, ctx).activeGrant?.taskId, 't-run');
+  assert.equal(classifyLoopTask(runningTask, ctx).stateKey, 'running');
   assert.equal(classifyLoopTask(queuedTask, ctx).stateKey, 'queued_workspace');
   assert.equal(classifyLoopTask(reviewingTask, ctx).stateKey, 'reviewing');
   assert.equal(classifyLoopTask(failedTask, ctx).stateKey, 'failed');
   assert.equal(classifyLoopTask(intervenedTask, ctx).stateKey, 'user_intervened');
   assert.equal(classifyLoopTask(doneTask, ctx).stateKey, 'completed');
-  assert.equal(classifyLoopTask(doneTask, ctx).activeGrant, null, 'completed task must not display active supervision badge');
-
-  const roTask = makeTask({ id: 't-ro', title: 'RO', readonly: true, permissionMode: 'read_only' });
-  assert.deepEqual(supervisionActionsForTask(roTask), ['retry', 'continue']);
-  assert.deepEqual(supervisionActionsForTask(runningTask), ['retry', 'continue', 'review', 'rework']);
 });
 
 test('filterMainDockApprovalCards keeps actionable items and excludes info-only concerns', () => {
@@ -284,173 +295,7 @@ test('filterMainDockApprovalCards keeps actionable items and excludes info-only 
   assert.deepEqual(filterMainDockApprovalCards(snapshot).map((c) => c.id), ['approval:ap-1', 'input:in-1']);
 });
 
-test('executeLoopSupervision uses ONLY per-task grants (never instance-wide tick), keeps activeGrantCount <= eligibleTaskCount, respects readonly & approvals, and isolates revoke', async () => {
-  const grantedCalls: Array<{ taskId: string; actions?: string[]; scopeCwd?: string }> = [];
-  const revokedCalls: string[] = [];
-  let unexpectedGlobalTickCalls = 0;
-  let globalEnabled = false;
-  let pendingApprovals = false;
-
-  // Include both an unowned other-loop grant AND a stale grant on a completed task in this loop!
-  const activeGrants = new Map<string, StewardSupervisionGrant>([
-    [
-      'other-loop-task',
-      {
-        taskId: 'other-loop-task',
-        threadId: 'other-child',
-        scopeCwd: '/tmp/other',
-        scopeRevision: 'other',
-        actions: ['retry', 'continue', 'review', 'rework'],
-        grantedAt: '2026-12-03T10:00:00Z',
-        revokedAt: null,
-        revokedReason: null,
-        updatedAt: '2026-12-03T10:00:00Z',
-      },
-    ],
-    [
-      't-done',
-      {
-        taskId: 't-done',
-        threadId: 'child-t-done',
-        scopeCwd: '/tmp/proj',
-        scopeRevision: 'stale',
-        actions: ['retry', 'continue', 'review', 'rework'],
-        grantedAt: '2026-12-03T10:00:00Z',
-        revokedAt: null,
-        revokedReason: null,
-        updatedAt: '2026-12-03T10:00:00Z',
-      },
-    ],
-  ]);
-
-  const tasks = [
-    makeTask({ id: 't-write', title: 'Write task', readonly: false, status: 'running' }),
-    makeTask({ id: 't-ro', title: 'Readonly task', readonly: true, permissionMode: 'read_only', status: 'running' }),
-    makeTask({ id: 't-fenced', title: 'Fenced task', supervisionFenced: true, status: 'running' }),
-    makeTask({ id: 't-done', title: 'Completed task', status: 'completed' }),
-  ];
-
-  const fakeApi = {
-    demo: false,
-    stewardSupervisionTick: async () => {
-      unexpectedGlobalTickCalls += 1;
-      throw new Error('local loop action must NEVER call instance-wide supervision tick');
-    },
-    stewardSupervisionStatus: async (): Promise<StewardSupervisionStatus> => ({
-      enabled: globalEnabled,
-      intervalMs: 30_000,
-      maxTransientRetries: 4,
-      maxReviewReworkRounds: 2,
-      noProgressThreshold: 5,
-      activeGrants: [...activeGrants.values()],
-      activeAlerts: [],
-      pendingQuestions: [],
-      escalatedReviews: [],
-      scheduledRetries: [],
-      recentEvents: [],
-    }),
-    stewardSupervisionGrants: async () => ({ grants: [...activeGrants.values()] }),
-    stewardSurface: async () =>
-      emptySurface({
-        supervisionEnabled: globalEnabled,
-        inlineCards: pendingApprovals
-          ? [
-              {
-                id: 'approval:ap-1',
-                kind: 'thread_approval',
-                approvalId: 'ap-1',
-                threadId: 'child-t-write',
-                threadTitle: 'Write task',
-                title: 'Run dangerous cmd',
-                options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
-              },
-            ]
-          : [],
-      }),
-    stewardTasks: async () => ({ tasks }),
-    stewardGrantTaskSupervision: async (taskId: string, body: { actions?: string[]; scopeCwd?: string }) => {
-      grantedCalls.push({ taskId, ...body });
-      const grant: StewardSupervisionGrant = {
-        taskId,
-        threadId: `child-${taskId}`,
-        scopeCwd: body.scopeCwd ?? '/tmp/proj',
-        scopeRevision: 'rev',
-        actions: (body.actions ?? ['retry', 'continue']) as StewardSupervisionGrant['actions'],
-        grantedAt: '2026-12-03T10:01:00Z',
-        revokedAt: null,
-        revokedReason: null,
-        updatedAt: '2026-12-03T10:01:00Z',
-      };
-      activeGrants.set(taskId, grant);
-      return grant;
-    },
-    stewardRevokeTaskSupervision: async (taskId: string) => {
-      revokedCalls.push(taskId);
-      const prev = activeGrants.get(taskId)!;
-      activeGrants.delete(taskId);
-      return { ...prev, revokedAt: '2026-12-03T10:02:00Z', revokedReason: 'owner_revoked_in_loop' };
-    },
-  } as unknown as Api;
-
-  // 1. Global OFF: numerator (2) and denominator (2) come from the exact same eligible task set (excludes t-done stale grant & other-loop-task!).
-  const r1 = await executeLoopSupervision({
-    api: fakeApi,
-    goalId: 'goal-a',
-    parentThreadId: 'th-a',
-    mode: 'supervise',
-    source: 'top_bar',
-  });
-  assert.equal(r1.globalEnabled, false);
-  assert.equal(r1.eligibleTaskCount, 2);
-  assert.equal(r1.activeGrantCount, 2, 'activeGrantCount must never exceed eligibleTaskCount');
-  assert.deepEqual(r1.grantedTaskIds, ['t-write', 't-ro']);
-  assert.deepEqual(grantedCalls.find((c) => c.taskId === 't-ro')?.actions, ['retry', 'continue']);
-  assert.equal(unexpectedGlobalTickCalls, 0);
-
-  // 2. Global ON via chat_input: idempotent, still NEVER triggers instance-wide tick!
-  globalEnabled = true;
-  const r2 = await executeLoopSupervision({
-    api: fakeApi,
-    goalId: 'goal-a',
-    parentThreadId: 'th-a',
-    mode: 'supervise',
-    source: 'chat_input',
-  });
-  assert.equal(r2.source, 'chat_input');
-  assert.equal(r2.globalEnabled, true);
-  assert.deepEqual(r2.grantedTaskIds, []);
-  assert.deepEqual(r2.alreadyGrantedTaskIds, ['t-write', 't-ro']);
-  assert.equal(r2.activeGrantCount, 2);
-  assert.equal(r2.eligibleTaskCount, 2);
-  assert.equal(unexpectedGlobalTickCalls, 0, 'local supervision must NEVER call global tick');
-
-  // 3. Pending approvals stop before advancement without auto-approving.
-  pendingApprovals = true;
-  const r3 = await executeLoopSupervision({
-    api: fakeApi,
-    goalId: 'goal-a',
-    parentThreadId: 'th-a',
-    mode: 'supervise',
-    source: 'chat_input',
-  });
-  assert.equal(r3.stoppedForApproval, true);
-  assert.equal(r3.pendingApprovalsCount, 1);
-
-  // 4. Revoke cleans up ALL grants owned by this loop (including stale t-done grant) and leaves other loops untouched.
-  pendingApprovals = false;
-  const r4 = await executeLoopSupervision({
-    api: fakeApi,
-    goalId: 'goal-a',
-    parentThreadId: 'th-a',
-    mode: 'revoke',
-    source: 'top_bar',
-  });
-  assert.deepEqual(r4.revokedTaskIds, ['t-write', 't-ro', 't-done']);
-  assert.deepEqual(revokedCalls, ['t-write', 't-ro', 't-done']);
-  assert.equal(activeGrants.has('other-loop-task'), true, 'must never revoke another loop task grant');
-});
-
-test('MainConversationDock isolates matters, dispatch errors and successful receipts per loop', async () => {
+test('MainConversationDock keeps stale approval results in the issuing conversation even on one Goal', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
   const surfaceCalls: Array<{ goalId?: string | null; parentThreadId?: string | null }> = [];
@@ -459,8 +304,7 @@ test('MainConversationDock isolates matters, dispatch errors and successful rece
   const openedThreads: string[] = [];
   let changedCount = 0;
 
-  let rejectHandoffA: ((err: Error) => void) | null = null;
-  let resolveHandoffA: (() => void) | null = null;
+  let rejectDecision!: (reason: Error) => void;
 
   const surfaceByGoal: Record<string, StewardSurfaceSnapshot> = {
     'goal-a': emptySurface({
@@ -493,272 +337,67 @@ test('MainConversationDock isolates matters, dispatch errors and successful rece
     demo: false,
     stewardSurface: async (opts?: { goalId?: string | null; parentThreadId?: string | null }) => {
       surfaceCalls.push({ goalId: opts?.goalId, parentThreadId: opts?.parentThreadId });
-      return surfaceByGoal[opts?.goalId ?? ''] ?? surfaceByGoal['goal-b']!;
+      return opts?.parentThreadId === 'th-a' ? surfaceByGoal['goal-a']! : surfaceByGoal['goal-b']!;
     },
     stewardTasks: async (opts?: { goalId?: string; parentThreadId?: string }) => {
       taskCalls.push({ goalId: opts?.goalId, parentThreadId: opts?.parentThreadId });
-      return { tasks: tasksByGoal[opts?.goalId ?? ''] ?? [] };
+      return { tasks: opts?.parentThreadId === 'th-a' ? tasksByGoal['goal-a']! : [] };
     },
-    stewardHandoff: () =>
-      new Promise<void>((resolve, reject) => {
-        resolveHandoffA = resolve;
-        rejectHandoffA = reject;
-      }),
     decide: async (approvalId: string, body: { optionId?: string }) => {
       decideCalls.push({ id: approvalId, optionId: body.optionId });
-      throw new ApiError('approval_not_found', {}, 404);
+      await new Promise<void>((_, reject) => { rejectDecision = reject; });
     },
   } as unknown as Api;
 
   const agents = makeAgents();
   const threadA = makeThread({ id: 'th-a', title: 'Loop A', loopxInfo: { goalId: 'goal-a', goalTitle: 'Loop A', basis: 'workbench', source: 'launch' } });
-  const threadB = makeThread({ id: 'th-b', title: 'Loop B', loopxInfo: { goalId: 'goal-b', goalTitle: 'Loop B', basis: 'workbench', source: 'launch' } });
+  const threadB = makeThread({ id: 'th-b', title: 'Loop B', loopxInfo: { goalId: 'goal-a', goalTitle: 'Loop A', basis: 'workbench', source: 'launch' } });
   const childA = makeThread({ id: 'child-a', title: 'Child A', waiting: true });
-  const dockProps = {
-    api: fakeApi, token: 'tok', agents, threads: [threadA, threadB, childA], refreshTick: 0,
-    goal: undefined, attention: undefined,
-    onOpenThread: (id: string) => openedThreads.push(id),
-    onChanged: () => { changedCount += 1; },
-  };
-
+  const threads = [threadA, threadB, childA];
+  const onChanged = () => { changedCount += 1; };
+  function Dock({ thread }: { thread: Thread }) {
+    const goalId = 'goal-a';
+    const sharedState = useLoopMatterState({
+      api: fakeApi, thread, goalId, threads, refreshTick: 0, onChanged,
+    });
+    return createElement(MainConversationDock, {
+      api: fakeApi, token: 'tok', agents, thread, goalId, sharedState, onChanged,
+      onOpenThread: (id: string) => openedThreads.push(id),
+    });
+  }
   let renderer!: ReactTestRenderer;
   await act(async () => {
-    renderer = create(
-      createElement(MainConversationDock, {
-        api: fakeApi,
-        token: 'tok',
-        thread: threadA,
-        goalId: 'goal-a',
-        agents,
-        threads: [threadA, threadB, childA],
-        goal: undefined,
-        attention: undefined,
-        refreshTick: 0,
-        onOpenThread: (id) => openedThreads.push(id),
-        onChanged: () => { changedCount += 1; },
-      }),
-    );
+    renderer = create(createElement(Dock, { thread: threadA }));
     await tick();
   });
-
   assert.deepEqual(surfaceCalls[0], { goalId: 'goal-a', parentThreadId: 'th-a' });
   assert.deepEqual(taskCalls[0], { goalId: 'goal-a', parentThreadId: 'th-a' });
-  assert.equal(renderer.root.findAllByProps({ className: 'main-dock-goal-tag' }).length, 0);
-
-  const banner = renderer.root.findByProps({ 'data-testid': 'main-dock-approval-banner' });
-  assert.equal(banner.findAllByType('button').length, 1);
-
+  const byId = (id: string) => renderer.root.findByProps({ 'data-testid': id });
+  await act(async () => { byId('wb-sup-row').props.onClick(); });
+  await act(async () => { byId('wb-decision-opt-1').props.onClick(); });
+  assert.deepEqual(decideCalls, [{ id: 'ap-a', optionId: 'allow' }]);
   await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'main-dock-tab-approvals' }).props.onClick();
+    renderer.update(createElement(Dock, { thread: threadB }));
     await tick();
   });
-  const allowBtn = renderer.root.findAllByType('button').find((b) => b.children.join('') === 'Allow');
-  assert.ok(allowBtn);
+  assert.deepEqual(surfaceCalls.at(-1), { goalId: 'goal-a', parentThreadId: 'th-b' });
+  assert.deepEqual(taskCalls.at(-1), { goalId: 'goal-a', parentThreadId: 'th-b' });
+  assert.equal(renderer.toJSON(), null);
   await act(async () => {
-    await allowBtn!.props.onClick();
+    rejectDecision(new ApiError('approval_not_found', {}, 404));
     await tick();
   });
-  assert.equal(decideCalls.length, 1);
+  assert.equal(renderer.toJSON(), null);
   assert.equal(changedCount, 1);
-
-  await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'main-dock-tab-dispatch' }).props.onClick();
-    await tick();
-  });
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'main-dock-dispatch-form' }).length, 0);
-
-  await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'main-dock-toggle-dispatch-form' }).props.onClick();
-    await tick();
-  });
-  const formA = renderer.root.findByProps({ 'data-testid': 'main-dock-dispatch-form' });
-  await act(async () => {
-    formA.findByProps({ className: 'main-dock-input' }).props.onChange({ target: { value: 'Loop A pending dispatch' } });
-    await tick();
-  });
-  await act(async () => {
-    formA.props.onSubmit({ preventDefault() {} });
-    await tick();
-  });
-  assert.equal(renderer.root.findByProps({ className: 'main-dock-input' }).props.disabled, true);
-
-  await act(async () => {
-    renderer.update(
-      createElement(MainConversationDock, {
-        api: fakeApi,
-        token: 'tok',
-        thread: threadB,
-        goalId: 'goal-b',
-        agents,
-        threads: [threadA, threadB, childA],
-        goal: undefined,
-        attention: undefined,
-        refreshTick: 0,
-        onOpenThread: (id) => openedThreads.push(id),
-        onChanged: () => { changedCount += 1; },
-      }),
-    );
-    await tick();
-  });
-
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'main-dock-approval-banner' }).length, 0);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'main-dock-dispatch-form' }).length, 0);
-  await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'main-dock-toggle-dispatch-form' }).props.onClick();
-    await tick();
-  });
-  assert.equal(renderer.root.findByProps({ className: 'main-dock-input' }).props.disabled, false);
-
-  assert.ok(rejectHandoffA);
-  await act(async () => {
-    rejectHandoffA!(new Error('loop A failed'));
-    await tick();
-  });
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'main-dock-dispatch-error' }).length, 0);
-
-  await act(async () => {
-    renderer.update(
-      createElement(MainConversationDock, {
-        api: fakeApi,
-        token: 'tok',
-        thread: threadA,
-        goalId: 'goal-a',
-        agents,
-        threads: [threadA, threadB, childA],
-        goal: undefined,
-        attention: undefined,
-        refreshTick: 0,
-        onOpenThread: (id) => openedThreads.push(id),
-        onChanged: () => { changedCount += 1; },
-      }),
-    );
-    await tick();
-  });
-  assert.equal(renderer.root.findByProps({ 'data-testid': 'main-dock-dispatch-error' }).children.join(''), 'loop A failed');
-  await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'main-dock-dispatch-form' }).props.onSubmit({ preventDefault() {} });
-    await tick();
-  });
-  await act(async () => {
-    renderer.update(createElement(MainConversationDock, {
-      ...dockProps, thread: threadB, goalId: 'goal-b',
-    }));
-    await tick();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ className: 'main-dock-input' }).props.onChange({ target: { value: 'Keep loop B draft' } });
-    await tick();
-  });
-  assert.ok(resolveHandoffA);
-  await act(async () => {
-    resolveHandoffA!();
-    await tick();
-  });
-  assert.equal(renderer.root.findByProps({ className: 'main-dock-input' }).props.value, 'Keep loop B draft');
-  assert.equal(renderer.root.findByProps({ className: 'main-dock-input' }).props.disabled, false);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'main-dock-dispatch-error' }).length, 0);
-  await act(async () => {
-    renderer.update(createElement(MainConversationDock, {
-      ...dockProps, thread: threadA, goalId: 'goal-a',
-    }));
-    await tick();
-  });
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'main-dock-dispatch-form' }).length, 0);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'main-dock-dispatch-error' }).length, 0);
-  renderer.unmount();
+  assert.deepEqual(openedThreads, []);
+  await act(async () => { renderer.unmount(); });
 });
 
-test('LoopSupervisionBar surfaces global OFF with settings link, replaces primary CTA once fully active, and LoopInlineTaskCards hides noisy protocol summaries', async () => {
+test('LoopInlineTaskCards hides noisy protocol summaries', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
-  let openedSettings = 0;
   let openedApprovals = 0;
-  const runCalls: Array<{ mode: string; source: string }> = [];
   const openedThreads: string[] = [];
-
-  const supOff = create(
-    createElement(LoopSupervisionBar, {
-      goalId: 'goal-a',
-      attention: undefined,
-      onOpenGeneralSettings: () => { openedSettings += 1; },
-      onOpenApprovals: () => { openedApprovals += 1; },
-      state: {
-        scopeKey: 'th-a:goal-a',
-        surface: emptySurface({ supervisionEnabled: false }),
-        tasks: [],
-        supervisionStatus: null,
-        globalSupervisionEnabled: false,
-        approvalCards: [],
-        approvalThreadIds: new Set<string>(),
-        classifiedTasks: [],
-        activeGrantsByTaskId: new Map<string, StewardSupervisionGrant>(),
-        hasAnyLoopGrant: false,
-        standingIntent: null,
-        eligibleTaskCount: 1,
-        loopRecentEvents: [],
-        supervisionUi: { ...EMPTY_SCOPED_SUPERVISION_STATE, panelOpen: true },
-        setSupervisionPanelOpen: () => {},
-        runSupervision: async (mode, source) => {
-          runCalls.push({ mode, source });
-          return null;
-        },
-        reloadNow: () => {},
-      },
-    }),
-  );
-
-  assert.ok(supOff.root.findByProps({ 'data-testid': 'loop-supervise-global-off-note' }));
-  await act(async () => {
-    supOff.root.findByProps({ 'data-testid': 'loop-supervise-open-settings' }).props.onClick();
-    supOff.root.findByProps({ 'data-testid': 'loop-supervise-btn' }).props.onClick();
-    await tick();
-  });
-  assert.equal(openedSettings, 1);
-  assert.deepEqual(runCalls, [{ mode: 'supervise', source: 'top_bar' }]);
-  supOff.unmount();
-
-  // When fully supervised (global ON + 1/1 eligible granted + 0 approvals), generic 帮我督办 CTA is replaced by active status button.
-  const grantA: StewardSupervisionGrant = {
-    taskId: 't1',
-    threadId: 'child-1',
-    scopeCwd: '/tmp/proj',
-    scopeRevision: 'rev1',
-    actions: ['retry', 'continue', 'review', 'rework'],
-    grantedAt: '2026-12-03T10:00:00Z',
-    revokedAt: null,
-    revokedReason: null,
-    updatedAt: '2026-12-03T10:00:00Z',
-  };
-  const supActive = create(
-    createElement(LoopSupervisionBar, {
-      goalId: 'goal-a',
-      attention: undefined,
-      onOpenGeneralSettings: () => {},
-      onOpenApprovals: () => {},
-      state: {
-        scopeKey: 'th-a:goal-a',
-        surface: emptySurface({ supervisionEnabled: true }),
-        tasks: [],
-        supervisionStatus: null,
-        globalSupervisionEnabled: true,
-        approvalCards: [],
-        approvalThreadIds: new Set<string>(),
-        classifiedTasks: [],
-        activeGrantsByTaskId: new Map([['t1', grantA]]),
-        hasAnyLoopGrant: true,
-        standingIntent: null,
-        eligibleTaskCount: 1,
-        loopRecentEvents: [],
-        supervisionUi: { ...EMPTY_SCOPED_SUPERVISION_STATE, panelOpen: true },
-        setSupervisionPanelOpen: () => {},
-        runSupervision: async () => null,
-        reloadNow: () => {},
-      },
-    }),
-  );
-  assert.equal(supActive.root.findAllByProps({ 'data-testid': 'loop-supervise-btn' }).length, 0);
-  assert.equal(supActive.root.findAllByProps({ 'data-testid': 'loop-supervise-active-btn' }).length, 1);
-  supActive.unmount();
 
   const inline = create(
     createElement(LoopInlineTaskCards, {
@@ -778,14 +417,12 @@ test('LoopSupervisionBar surfaces global OFF with settings link, replaces primar
             approvalThreadIds: new Set(),
             threadById: new Map(),
             reviewingTaskIds: new Set(['t1']),
-            activeGrantsByTaskId: new Map(),
           },
         ),
         classifyLoopTask(makeTask({ id: 't2', title: 'Plan wait', threadId: null, status: 'awaiting_approval' }), {
           approvalThreadIds: new Set(),
           threadById: new Map(),
           reviewingTaskIds: new Set(),
-          activeGrantsByTaskId: new Map(),
         }),
       ],
     }),
@@ -813,13 +450,11 @@ test('LoopSupervisionBar surfaces global OFF with settings link, replaces primar
           approvalThreadIds: new Set(),
           threadById: new Map(),
           reviewingTaskIds: new Set(['t1']),
-          activeGrantsByTaskId: new Map(),
         }),
         classifyLoopTask(makeTask({ id: 't2', title: 'Plan wait', threadId: 'child-2', status: 'completed' }), {
           approvalThreadIds: new Set(),
           threadById: new Map(),
           reviewingTaskIds: new Set(),
-          activeGrantsByTaskId: new Map(),
         }),
       ],
     }),
@@ -828,232 +463,6 @@ test('LoopSupervisionBar surfaces global OFF with settings link, replaces primar
   assert.equal(remaining.length, 1);
   assert.equal(remaining[0]!.props['data-task-id'], 't2');
   deduped.unmount();
-});
-
-test('selectTasksForStandingSupervision bridges eligible new tasks, respects post-arm revocations, and skips non-supervisable or attempted tasks', () => {
-  const armed = { armedAt: '2026-12-04T10:00:00.000Z', source: 'chat_input' as const };
-  const tasks = [
-    makeTask({ id: 't-new-ro', title: 'New readonly', status: 'running', readonly: true }),
-    makeTask({ id: 't-active', title: 'Already granted', status: 'running' }),
-    makeTask({ id: 't-revoked-after', title: 'Revoked after arm', status: 'running' }),
-    makeTask({ id: 't-revoked-before', title: 'Revoked before arm', status: 'idle' }),
-    makeTask({ id: 't-done', title: 'Completed', status: 'completed' }),
-    makeTask({ id: 't-wait', title: 'Approval wait', status: 'awaiting_approval' }),
-    makeTask({ id: 't-fenced', title: 'Fenced', status: 'running', supervisionFenced: true }),
-    makeTask({ id: 't-attempted', title: 'Already attempted', status: 'running' }),
-  ];
-  const grants: StewardSupervisionGrant[] = [
-    {
-      taskId: 't-active',
-      threadId: 'c1',
-      scopeCwd: '/tmp/proj',
-      scopeRevision: 'r1',
-      actions: ['retry', 'continue'],
-      grantedAt: '2026-12-04T09:50:00.000Z',
-      revokedAt: null,
-      revokedReason: null,
-      updatedAt: '2026-12-04T09:50:00.000Z',
-    },
-    {
-      taskId: 't-revoked-after',
-      threadId: 'c2',
-      scopeCwd: '/tmp/proj',
-      scopeRevision: 'r1',
-      actions: ['retry', 'continue'],
-      grantedAt: '2026-12-04T10:00:01.000Z',
-      revokedAt: '2026-12-04T10:01:00.000Z',
-      revokedReason: 'manual_revoke',
-      updatedAt: '2026-12-04T10:01:00.000Z',
-    },
-    {
-      taskId: 't-revoked-before',
-      threadId: 'c3',
-      scopeCwd: '/tmp/proj',
-      scopeRevision: 'r1',
-      actions: ['retry', 'continue'],
-      grantedAt: '2026-12-04T09:00:00.000Z',
-      revokedAt: '2026-12-04T09:30:00.000Z',
-      revokedReason: 'old_revoke',
-      updatedAt: '2026-12-04T09:30:00.000Z',
-    },
-  ];
-
-  assert.deepEqual(selectTasksForStandingSupervision(tasks, grants, null, new Set()), []);
-  const selected = selectTasksForStandingSupervision(tasks, grants, armed, new Set(['t-attempted']));
-  assert.deepEqual(
-    selected.map((task) => task.id),
-    ['t-new-ro', 't-revoked-before'],
-  );
-  assert.deepEqual(supervisionActionsForTask(selected[0]!), ['retry', 'continue']);
-});
-
-test('zero-subtask standing intent bridges subsequent same-loop tasks (respecting readonly), isolates Loop B, and stops after explicit revoke', async () => {
-  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-
-  const storageMap = new Map<string, string>();
-  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
-  Object.defineProperty(globalThis, 'localStorage', {
-    configurable: true,
-    value: {
-      getItem: (k: string) => storageMap.get(k) ?? null,
-      setItem: (k: string, v: string) => { storageMap.set(k, v); },
-      removeItem: (k: string) => { storageMap.delete(k); },
-    },
-  });
-
-  try {
-    const threadA = makeThread({ id: 'th-a', title: 'Loop A' });
-    const threadB = makeThread({ id: 'th-b', title: 'Loop B' });
-    const tasksByScope: Record<string, StewardTaskRecord[]> = {
-      'th-a:goal-a': [],
-      'th-b:goal-b': [makeTask({ id: 'tb-1', title: 'Loop B task', status: 'running' })],
-    };
-    const grants: StewardSupervisionGrant[] = [];
-    const grantedCalls: Array<{ taskId: string; actions: string[] }> = [];
-    const revokedCalls: string[] = [];
-
-    const fakeApi = {
-      demo: false,
-      stewardSurface: async () => emptySurface({ supervisionEnabled: true }),
-      stewardTasks: async (q?: { goalId?: string; parentThreadId?: string }) => ({
-        tasks: [...(tasksByScope[`${q?.parentThreadId}:${q?.goalId}`] ?? [])],
-      }),
-      stewardSupervisionStatus: async (): Promise<StewardSupervisionStatus> => ({
-        enabled: true,
-        intervalMs: 30_000,
-        maxTransientRetries: 1,
-        maxReviewReworkRounds: 1,
-        noProgressThreshold: 3,
-        activeGrants: grants.filter((g) => g.revokedAt === null),
-        activeAlerts: [],
-        pendingQuestions: [],
-        escalatedReviews: [],
-        scheduledRetries: [],
-        recentEvents: [],
-      }),
-      stewardSupervisionGrants: async (activeOnly?: boolean) => ({
-        grants: activeOnly ? grants.filter((g) => g.revokedAt === null) : [...grants],
-      }),
-      stewardGrantTaskSupervision: async (taskId: string, body?: { actions?: string[]; scopeCwd?: string }) => {
-        grantedCalls.push({ taskId, actions: body?.actions ?? [] });
-        const now = new Date().toISOString();
-        const grant: StewardSupervisionGrant = {
-          taskId,
-          threadId: `child-${taskId}`,
-          scopeCwd: body?.scopeCwd ?? '/tmp/proj',
-          scopeRevision: 'rev1',
-          actions: (body?.actions ?? ['retry', 'continue']) as StewardSupervisionGrant['actions'],
-          grantedAt: now,
-          revokedAt: null,
-          revokedReason: null,
-          updatedAt: now,
-        };
-        const idx = grants.findIndex((g) => g.taskId === taskId);
-        if (idx >= 0) grants[idx] = grant;
-        else grants.push(grant);
-        return grant;
-      },
-      stewardRevokeTaskSupervision: async (taskId: string) => {
-        revokedCalls.push(taskId);
-        const now = new Date().toISOString();
-        const idx = grants.findIndex((g) => g.taskId === taskId);
-        if (idx >= 0) grants[idx] = { ...grants[idx]!, revokedAt: now, updatedAt: now };
-        return { ok: true, taskId, grant: grants[idx] ?? null };
-      },
-    } as unknown as Api;
-
-    let latestState: ReturnType<typeof useLoopMatterState> | null = null;
-    function Harness(props: { thread: Thread; goalId: string; refreshTick: number }) {
-      const state = useLoopMatterState({
-        api: fakeApi,
-        thread: props.thread,
-        goalId: props.goalId,
-        threads: [threadA, threadB],
-        refreshTick: props.refreshTick,
-        onChanged: () => {},
-      });
-      latestState = state;
-      return createElement(LoopSupervisionBar, {
-        goalId: props.goalId,
-        state,
-        attention: undefined,
-        onOpenGeneralSettings: () => {},
-        onOpenApprovals: () => {},
-      });
-    }
-
-    let renderer!: ReactTestRenderer;
-    await act(async () => {
-      renderer = create(createElement(Harness, { thread: threadA, goalId: 'goal-a', refreshTick: 0 }));
-      await tick();
-      await tick();
-    });
-
-    // 1. Arm supervision on Loop A while it has 0 subtasks.
-    await act(async () => {
-      await latestState!.runSupervision('supervise', 'chat_input');
-      await tick();
-      await tick();
-    });
-    assert.ok(latestState!.standingIntent, 'standing intent should be armed at 0 subtasks');
-    assert.equal(grantedCalls.length, 0, 'no grants issued while 0 subtasks exist');
-    assert.equal(renderer.root.findByProps({ 'data-testid': 'loop-supervise-bar' }).props['data-standing-intent'], 'armed');
-    assert.ok(renderer.root.findByProps({ 'data-testid': 'loop-supervise-coverage-note' }));
-    assert.ok(renderer.root.findByProps({ 'data-testid': 'loop-supervise-active-btn' }));
-    assert.ok(renderer.root.findByProps({ 'data-testid': 'loop-supervise-revoke-btn' }));
-
-    // 2. Spawn a readonly task in Loop A -> standing intent automatically bridges per-task grant without expanding permissions.
-    tasksByScope['th-a:goal-a'] = [makeTask({ id: 'ta-ro', title: 'Readonly inspect', status: 'running', readonly: true })];
-    await act(async () => {
-      renderer.update(createElement(Harness, { thread: threadA, goalId: 'goal-a', refreshTick: 1 }));
-      await tick();
-      await tick();
-      await tick();
-    });
-    assert.deepEqual(grantedCalls, [{ taskId: 'ta-ro', actions: ['retry', 'continue'] }]);
-    assert.equal(latestState!.supervisionUi.autoGrantedCount, 1);
-
-    // 3. Switch to Loop B -> Loop B task MUST NOT receive any grant.
-    await act(async () => {
-      renderer.update(createElement(Harness, { thread: threadB, goalId: 'goal-b', refreshTick: 2 }));
-      await tick();
-      await tick();
-    });
-    assert.equal(latestState!.standingIntent, null);
-    assert.deepEqual(grantedCalls, [{ taskId: 'ta-ro', actions: ['retry', 'continue'] }]);
-
-    // 4. Switch back to Loop A, explicitly revoke -> clears standing intent + revokes ta-ro -> next task is NOT auto-granted.
-    await act(async () => {
-      renderer.update(createElement(Harness, { thread: threadA, goalId: 'goal-a', refreshTick: 3 }));
-      await tick();
-      await tick();
-    });
-    await act(async () => {
-      await latestState!.runSupervision('revoke', 'top_bar');
-      await tick();
-      await tick();
-    });
-    assert.equal(latestState!.standingIntent, null);
-    assert.deepEqual(revokedCalls, ['ta-ro']);
-
-    tasksByScope['th-a:goal-a'] = [
-      ...tasksByScope['th-a:goal-a']!,
-      makeTask({ id: 'ta-after-revoke', title: 'After revoke', status: 'running' }),
-    ];
-    await act(async () => {
-      renderer.update(createElement(Harness, { thread: threadA, goalId: 'goal-a', refreshTick: 4 }));
-      await tick();
-      await tick();
-    });
-    assert.deepEqual(grantedCalls, [{ taskId: 'ta-ro', actions: ['retry', 'continue'] }]);
-    renderer.unmount();
-  } finally {
-    if (prevStorage === undefined) {
-      delete (globalThis as { localStorage?: Storage }).localStorage;
-    } else {
-      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
-    }
-  }
 });
 
 test('partitionSidebarStatusGroups groups real waiting/running threads and keeps empty buckets empty', () => {
@@ -1354,7 +763,39 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
   }
 });
 
-test('useLoopMatterState synchronously isolates data on scope switch and drops stale out-of-order supervise resolution after revoke', async () => {
+test('main dock only offers review for the same worker thread and Turn as the report', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const thread = makeThread({ id: 'th-a', title: 'Loop A' });
+  const tasks = ['current', 'old', 'other', 'missing'].map(id =>
+    makeTask({ id, title: id, status: 'idle', lastTurnId: 'turn-2' }));
+  const surface = emptySurface({
+    stewardReviewing: tasks.map(task => ({
+      id: 'task:' + task.id, kind: 'task', taskId: task.id, title: task.title,
+      threadId: task.id === 'other' ? 'previous-worker' : task.threadId,
+      turnId: task.id === 'old' ? 'turn-1' : task.id === 'missing' ? null : task.lastTurnId,
+      status: 'steward_reviewing', agent: task.agent, cwd: task.resolvedCwd, summary: null,
+      doneWhen: [], queuedBehindTaskId: null, updatedAt: task.updatedAt,
+    })),
+  });
+  const api = {
+    demo: false, stewardSurface: async () => surface, stewardTasks: async () => ({ tasks }),
+  } as unknown as Api;
+  let reviewing: string[] = [];
+  function Probe() {
+    const state = useLoopMatterState({ api, thread, goalId: 'goal-a', threads: [thread], refreshTick: 0, onChanged: () => {} });
+    reviewing = state.classifiedTasks.filter(row => row.isReviewing).map(row => row.task.id);
+    return null;
+  }
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => { renderer = create(createElement(Probe)); await tick(); });
+    assert.deepEqual(reviewing, ['current']);
+  } finally {
+    await act(async () => renderer.unmount());
+  }
+});
+
+test('useLoopMatterState synchronously isolates data on scope switch and never infers or grants authority from old browser storage', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
   const storageMap = new Map<string, string>();
@@ -1373,7 +814,8 @@ test('useLoopMatterState synchronously isolates data on scope switch and drops s
     const threadB = makeThread({ id: 'th-b', title: 'Loop B' });
     const taskA = makeTask({ id: 'ta-1', title: 'Loop A task', status: 'running' });
 
-    let resolveSlowGrant: ((g: StewardSupervisionGrant) => void) | null = null;
+    let legacyCalls = 0;
+    storageMap.set('calli.loop.superviseIntent.v1:th-a:goal-a', JSON.stringify({ armedAt: '2026-12-01', source: 'top_bar' }));
     const observedOnRender: Array<{ goalId: string; taskCount: number; approvalCount: number }> = [];
     let latestState: ReturnType<typeof useLoopMatterState> | null = null;
 
@@ -1399,29 +841,16 @@ test('useLoopMatterState synchronously isolates data on scope switch and drops s
       stewardTasks: async (opts?: { goalId?: string }) => ({
         tasks: opts?.goalId === 'goal-a' ? [taskA] : [],
       }),
-      stewardSupervisionStatus: async (): Promise<StewardSupervisionStatus> => ({
-        enabled: true,
-        intervalMs: 30_000,
-        maxTransientRetries: 1,
-        maxReviewReworkRounds: 1,
-        noProgressThreshold: 3,
-        activeGrants: [],
-        activeAlerts: [],
-        pendingQuestions: [],
-        escalatedReviews: [],
-        scheduledRetries: [],
-        recentEvents: [],
-      }),
-      stewardSupervisionGrants: async () => ({ grants: [] }),
-      stewardGrantTaskSupervision: () =>
-        new Promise<StewardSupervisionGrant>((resolve) => {
-          resolveSlowGrant = resolve;
-        }),
-      stewardRevokeTaskSupervision: async (taskId: string) => ({ ok: true, taskId, grant: null }),
+      stewardSupervisionStatus: async () => { legacyCalls++; },
+      stewardSupervisionGrants: async () => { legacyCalls++; },
+      stewardGrantTaskSupervision: async () => { legacyCalls++; },
+      stewardRevokeTaskSupervision: async () => { legacyCalls++; },
+      revokeLoopRecovery: async () => { legacyCalls++; },
     } as unknown as Api;
 
-    function Probe(props: { thread: Thread; goalId: string }) {
+    function Probe(props: { thread: Thread; goalId: string; hostId?: string }) {
       const state = useLoopMatterState({
+        hostId: props.hostId,
         api: fakeApi,
         thread: props.thread,
         goalId: props.goalId,
@@ -1446,7 +875,14 @@ test('useLoopMatterState synchronously isolates data on scope switch and drops s
     });
     assert.equal(latestState!.tasks.length, 1);
     assert.equal(latestState!.approvalCards.length, 1);
-
+    // Same thread and Goal IDs on another machine cannot reuse the last snapshot.
+    observedOnRender.length = 0;
+    await act(async () => {
+      renderer.update(createElement(Probe, { thread: threadA, goalId: 'goal-a', hostId: 'another' }));
+      await tick();
+    });
+    assert.equal(observedOnRender[0]!.taskCount, 0);
+    assert.equal(observedOnRender[0]!.approvalCount, 0);
     // Switching directly from Loop A to Loop B must NEVER render Loop A's tasks/approvals under goal-b, even on the first synchronous render frame!
     observedOnRender.length = 0;
     await act(async () => {
@@ -1461,44 +897,13 @@ test('useLoopMatterState synchronously isolates data on scope switch and drops s
       assert.equal(snap.approvalCount, 0, 'Loop A approvals must never flash on Loop B render frame');
     }
 
-    // Switch back to Loop A, start slow supervise, then issue revoke BEFORE supervise finishes:
-    // the late supervise resolution must NOT re-arm standingIntent or overwrite the revoke receipt!
     await act(async () => {
       renderer.update(createElement(Probe, { thread: threadA, goalId: 'goal-a' }));
       await tick();
       await tick();
     });
-    let slowSupervisePromise!: Promise<unknown>;
-    await act(async () => {
-      slowSupervisePromise = latestState!.runSupervision('supervise', 'top_bar');
-      await tick();
-    });
-    assert.ok(resolveSlowGrant, 'slow supervise grant should be in flight');
-
-    await act(async () => {
-      await latestState!.runSupervision('revoke', 'chat_input');
-      await tick();
-    });
-    assert.equal(latestState!.standingIntent, null);
-    assert.equal(latestState!.supervisionUi.receipt?.mode, 'revoke');
-
-    await act(async () => {
-      resolveSlowGrant!({
-        taskId: 'ta-1',
-        threadId: 'child-ta-1',
-        scopeCwd: '/tmp/proj',
-        scopeRevision: 'r1',
-        actions: ['retry', 'continue', 'review', 'rework'],
-        grantedAt: '2026-12-04T10:00:00Z',
-        revokedAt: null,
-        revokedReason: null,
-        updatedAt: '2026-12-04T10:00:00Z',
-      });
-      await slowSupervisePromise;
-      await tick();
-    });
-    assert.equal(latestState!.standingIntent, null, 'stale supervise completion must not re-arm standingIntent after revoke');
-    assert.equal(latestState!.supervisionUi.receipt?.mode, 'revoke', 'stale supervise completion must not overwrite newer revoke receipt');
+    assert.equal(latestState!.tasks.length, 1);
+    assert.equal(legacyCalls, 0);
     renderer.unmount();
   } finally {
     if (prevStorage === undefined) {
@@ -1523,7 +928,7 @@ test('stripInlineMarkdown and cleanCardDisplayText strip raw Markdown markers wh
   assert.equal(cleanReadableSummary('<closeout status="done">**ok**</closeout>'), null);
 });
 
-test('filterMainDockApprovalCards excludes self-thread live prompts while preserving child cards and self supervision alerts', () => {
+test('filterMainDockApprovalCards excludes self-thread prompts and recovery alerts while preserving child questions', () => {
   const snapshot = emptySurface({
     inlineCards: [
       {
@@ -1584,11 +989,11 @@ test('filterMainDockApprovalCards excludes self-thread live prompts while preser
 
   assert.deepEqual(
     filterMainDockApprovalCards(snapshot, 'th-main').map((c) => c.id),
-    ['alert:main:t1', 'ftq:child:t2'],
+    ['ftq:child:t2'],
   );
 });
 
-test('MainConversationDock cleans Markdown, collapses panel when opening a child thread, and handles self-thread cards in-place without dead buttons', async () => {
+test('MainConversationDock leaves recovery diagnostics out of decisions while keeping pending questions actionable', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
   const mainThread = makeThread({
@@ -1627,26 +1032,15 @@ test('MainConversationDock cleans Markdown, collapses panel when opening a child
   const fakeApi = {
     demo: false,
     stewardDismissFreeTextQuestion: async () => ({ ok: true }),
-    stewardDismissAlert: async () => ({ ok: true }),
   } as unknown as Api;
 
   const sharedState = {
     scopeKey: 'th-main:goal-1',
     surface: emptySurface({ inlineCards: [childQuestionCard, selfAlertCard] }),
     tasks: [],
-    supervisionStatus: null,
-    globalSupervisionEnabled: false,
-    approvalCards: [childQuestionCard, selfAlertCard],
-    approvalThreadIds: new Set(['child-q', 'th-main']),
+    approvalCards: filterMainDockApprovalCards(emptySurface({ inlineCards: [childQuestionCard, selfAlertCard] }), 'th-main'),
+    approvalThreadIds: new Set(['child-q']),
     classifiedTasks: [],
-    activeGrantsByTaskId: new Map<string, StewardSupervisionGrant>(),
-    hasAnyLoopGrant: false,
-    standingIntent: null,
-    eligibleTaskCount: 0,
-    loopRecentEvents: [],
-    supervisionUi: { ...EMPTY_SCOPED_SUPERVISION_STATE },
-    setSupervisionPanelOpen: () => {},
-    runSupervision: async () => null,
     reloadNow: () => {},
   };
 
@@ -1659,12 +1053,7 @@ test('MainConversationDock cleans Markdown, collapses panel when opening a child
         thread: mainThread,
         goalId: 'goal-1',
         agents: makeAgents(),
-        threads: [mainThread, childThread],
-        goal: undefined,
-        attention: undefined,
-        refreshTick: 0,
         sharedState,
-        inlineDecision: true,
         onOpenThread: (id) => openedThreads.push(id),
         onFocusCurrentThread: (turnId) => focusedTurns.push(turnId),
         onChanged: () => {},
@@ -1673,13 +1062,10 @@ test('MainConversationDock cleans Markdown, collapses panel when opening a child
     await tick();
   });
 
-  // 1. List rows render cleaned plain text without raw `**` or backticks.
   const rows = renderer.root.findAllByProps({ 'data-testid': 'wb-sup-row' });
-  assert.equal(rows.length, 2);
-  const childRowTitle = rows[0]!.findByProps({ className: 'wb-sup-row-title' }).children.join('');
-  assert.equal(childRowTitle, '是否合并 PR #42 并运行 npm test？');
-  const selfRowTitle = rows[1]!.findByProps({ className: 'wb-sup-row-title' }).children.join('');
-  assert.equal(selfRowTitle, '工具 bash 连续重复调用 5 次');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.findByProps({ className: 'wb-sup-row-title' }).children.join(''), '是否合并 PR #42 并运行 npm test？');
+  assert.doesNotMatch(JSON.stringify(renderer.toJSON()), /scripts\/check|连续重复调用/);
 
   // 2. Open child question detail card -> click option 1 ("前往处理 ↗") -> collapses panel & calls onOpenThread('child-q').
   await act(async () => {
@@ -1714,33 +1100,172 @@ test('MainConversationDock cleans Markdown, collapses panel when opening a child
   assert.deepEqual(openedThreads, ['child-q', 'child-q']);
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-inline-decision-card' }).length, 0);
 
-  // 4. Reopen pill -> open self-thread alert detail -> no "打开子会话" button; option 1 closes card & focuses current thread instead of no-op onOpenThread.
-  await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'wb-pill-approvals' }).props.onClick();
-    await tick();
-  });
-  await act(async () => {
-    renderer.root.findAllByProps({ 'data-testid': 'wb-sup-row' })[1]!.props.onClick();
-    await tick();
-  });
-  const selfDetail = renderer.root.findByProps({ 'data-testid': 'wb-inline-decision-card' });
-  assert.equal(
-    selfDetail.findAllByProps({ 'data-testid': 'wb-decision-open-source' }).length,
-    0,
-    'self-thread card must never render misleading 打开子会话 header button',
-  );
-  const selfOpt1 = selfDetail.findByProps({ 'data-testid': 'wb-decision-opt-1' });
-  const selfOpt1Text = selfOpt1.findAllByType('span').map((s) => s.children.join('')).join(' ');
-  assert.ok(!selfOpt1Text.includes('↗'), 'self-thread primary action must not show external jump arrow');
-  assert.ok(!selfOpt1Text.includes('打开子会话'), 'self-thread primary action must not say 打开子会话');
-
-  await act(async () => {
-    selfOpt1.props.onClick();
-    await tick();
-  });
-  assert.deepEqual(openedThreads, ['child-q', 'child-q'], 'self-thread action must not call no-op onOpenThread');
-  assert.deepEqual(focusedTurns, ['turn-self'], 'self-thread action must focus current thread at the referenced turn');
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-inline-decision-card' }).length, 0, 'self-thread action must collapse card');
-
   renderer.unmount();
+});
+
+test('dispatch dock separates host calls from Core, discloses gaps, and opens only resolved targets', async () => {
+  const { parseLoopxStatus } = await import('../src/loopx/status');
+  const { t } = await import('../src/i18n');
+  const goalId = 'dispatch';
+  const ts = '2026-05-01T10:00:00Z';
+  const thread = makeThread({ id: 'main', title: 'Review' });
+  const child = makeThread({ id: 'child', title: 'Local', agentSessionId: 'session-01' });
+  const jumps: string[] = [];
+  const props = {
+    api: {} as Api, token: undefined, thread, goalId, agents: makeAgents(), localThreads: [thread, child],
+    sharedState: { scopeKey: goalId, surface: null, tasks: [], approvalCards: [], approvalThreadIds: new Set<string>(),
+      classifiedTasks: [], reloadNow() {} },
+    onOpenThread: (id: string) => jumps.push(id), onOpenGoalSteward: (id: string) => jumps.push(id),
+    onOpenOverview: () => jumps.push('overview'), onChanged() {},
+  };
+  const threadEvents = [{ threadId: 'main', ts, turnId: 't', type: 'history.work', seq: 1, data: { subagents: [
+    { callId: 'one', status: 'completed', role: 'Audit', conversationId: 'session-01' },
+    { callId: 'two', status: 'in_progress', typeName: 'Search' },
+  ] } }];
+  const goal = parseLoopxStatus({ run_history: { goals: [{ id: goalId, host_thread_activity: {
+    schema_version: 'loopx_host_thread_activity_v0', observed_at: ts, completeness: 'partial',
+    threads: [{ agent_id: 'remote', host_surface: 'acp', state: 'turn_open' }],
+  } }] } }).goals[0];
+  const delegations = [{ goalId, requestId: 'r', agentId: 'writer', purpose: 'Check /home/example/project',
+    readStatus: 'supplied', decision: 'pending', returnStatus: null }];
+  let view!: ReactTestRenderer;
+  await act(async () => { view = create(createElement(MainConversationDock, props)); });
+  assert.equal(view.toJSON(), null);
+  const byId = (id: string) => view.root.findByProps({ 'data-testid': id });
+  const rows = () => view.root.findAllByProps({ 'data-testid': 'wb-sup-dispatched-row' });
+  const click = (id: string) => act(() => byId(id).props.onClick());
+  await act(async () => view.update(createElement(MainConversationDock, { ...props, goal, delegations, threadEvents })));
+  assert.equal(rows().length, 0);
+  click('wb-pill-dispatched');
+  assert.equal(byId('wb-sup-dispatched-card').findByProps({ role: 'status' }).children.join(''), t('loopx.dispatch.partial'));
+  assert.equal(rows().length, 4);
+  const sources = rows().map(row => row.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join('')).sort();
+  assert.deepEqual(sources, ['Core', 'Core', t('loopx.dispatch.host'), t('loopx.dispatch.host')].sort());
+  const row = (state: string) => rows().find(item => item.props['data-dispatch-state'] === state)!;
+  assert.equal(row('read').findAllByProps({ className: 'sidebar-ws-dot is-running is-live' }).length, 0);
+  assert.equal(rows().find(item => item.props['data-dispatch-source'] === 'host_subagent' &&
+    item.props['data-dispatch-state'] === 'running')!.findAllByType('button').length, 0);
+  assert.doesNotMatch(JSON.stringify(view.toJSON()), /\/home\//);
+  row('dispatched').findByType('button').props.onClick();
+  row('read').findByType('button').props.onClick();
+  rows().find(item => item.props['data-dispatch-source'] === 'core_turn')!.findByType('button').props.onClick();
+  assert.deepEqual(jumps, ['child', goalId, 'overview']);
+  await act(async () => view.update(createElement(MainConversationDock, { ...props, threadEvents, coreFailure: 'offline' })));
+  assert.equal(byId('wb-sup-dispatched-card').findByProps({ role: 'status' }).children.join(''), t('loopx.dispatch.unavailable'));
+  assert.equal(rows().length, 2);
+  click('wb-sup-close');
+  assert.equal(rows().length, 0);
+  await act(async () => view.update(createElement(MainConversationDock, { ...props, delegations })));
+  assert.equal(byId('wb-pill-dispatched').findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 0);
+  await act(async () => view.update(createElement(MainConversationDock, { ...props,
+    threadEvents: [...threadEvents, { ...threadEvents[0], seq: 2, type: 'turn.done' }] })));
+  assert.equal(view.toJSON(), null);
+  view.unmount();
+});
+
+test('AGY observer keeps a post-turn async child visible in the dock and dispatched strip until its terminal readback', async () => {
+  const { extractHostSubagentsFromEvents, deriveGoalDispatchedAgents } = await import('../src/loopx/goal-dispatch-activity.js');
+  const { GoalDispatchedAgentsStrip } = await import('../src/components/GoalDispatchedAgentsStrip.js');
+  const { t } = await import('../src/i18n/index.js');
+  const goalId = 'agy-live-subagents';
+  const ts = '2026-12-14T02:00:00.000Z';
+  const parent = makeThread({ id: 'agy-parent', title: 'Synthetic parent', agent: 'agy', agentSessionId: 'synthetic-parent-session', status: 'idle', doneAt: null });
+  const events = [
+    { threadId: parent.id, ts, turnId: 'turn-1', seq: 1, type: 'tool.start', data: { id: 'call_synthetic_01', tool: 'invoke_subagent',
+      status: 'in_progress', input: { Role: 'P1/P2 Fixer', TypeName: 'self' } } },
+    { threadId: parent.id, ts, turnId: 'turn-1', seq: 2, type: 'tool.end', data: { id: 'call_synthetic_01', tool: 'invoke_subagent', status: 'completed' } },
+    { threadId: parent.id, ts, turnId: 'turn-1', seq: 3, type: 'turn.done', data: {} },
+  ];
+  const observedSubagents = { byThread: { [parent.id]: [{ callId: 'agy-step-4-0', conversationId: '00000000-0000-4000-8000-000000000002',
+    role: 'P1/P2 Fixer', typeName: 'self', status: 'running' as const, startedAt: ts, updatedAt: ts }] }, observedThreadIds: [parent.id] };
+  const hostSubagents = extractHostSubagentsFromEvents(events, goalId, [parent], observedSubagents, Date.parse('2026-12-14T02:05:00Z'));
+  assert.equal(hostSubagents.length, 1);
+  assert.deepEqual([hostSubagents[0]!.state, hostSubagents[0]!.live, hostSubagents[0]!.conversationId],
+    ['running', true, '00000000-0000-4000-8000-000000000002']);
+
+  const props = {
+    api: {} as Api, token: undefined, thread: parent, goalId, agents: makeAgents(), hostSubagents,
+    sharedState: { scopeKey: goalId, surface: null, tasks: [], approvalCards: [], approvalThreadIds: new Set<string>(),
+      classifiedTasks: [], reloadNow() {} }, onOpenThread() {}, onChanged() {},
+  };
+  let dock!: ReactTestRenderer;
+  await act(async () => { dock = create(createElement(MainConversationDock, props)); });
+  const byId = (id: string) => dock.root.findByProps({ 'data-testid': id });
+  await act(async () => { byId('wb-pill-dispatched').props.onClick(); });
+  const row = byId('wb-sup-dispatched-row');
+  assert.equal(row.props['data-dispatch-source'], 'host_subagent');
+  assert.equal(row.props['data-dispatch-state'], 'running');
+  assert.equal(row.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join(''), t('loopx.dispatch.host'));
+
+  const stripSummary = deriveGoalDispatchedAgents({ goalId, hostSubagents });
+  let strip!: ReactTestRenderer;
+  await act(async () => { strip = create(createElement(GoalDispatchedAgentsStrip, { summary: stripSummary })); });
+  const stripRow = strip.root.findByProps({ 'data-dispatch-source': 'host_subagent' });
+  assert.equal(stripRow.props['data-dispatch-state'], 'running');
+  assert.equal(stripRow.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join(''), t('loopx.dispatch.host'));
+
+  const completed = hostSubagents.map(item => ({ ...item, state: 'completed' as const, active: false, live: false }));
+  await act(async () => { dock.update(createElement(MainConversationDock, { ...props, hostSubagents: completed })); });
+  assert.equal(dock.toJSON(), null, 'a terminal native observation clears active dock rows');
+  strip.unmount();
+  dock.unmount();
+});
+
+test('Codex native subagent remains visible in the idle Goal dock and strip until completed or shutdown', async () => {
+  const { extractHostSubagentsFromEvents, deriveGoalDispatchedAgents } = await import('../src/loopx/goal-dispatch-activity.js');
+  const { GoalDispatchedAgentsStrip } = await import('../src/components/GoalDispatchedAgentsStrip.js');
+  const { t } = await import('../src/i18n/index.js');
+  const goalId = 'codex-native-subagent-goal';
+  const ts = '2026-12-15T02:00:00.000Z';
+  const parent = makeThread({ id: 'codex-parent-synthetic', title: 'Synthetic Codex parent', agent: 'codex',
+    agentSessionId: 'synthetic-codex-parent-001', status: 'idle', doneAt: null });
+  const events = [
+    { threadId: parent.id, ts, turnId: 'synthetic-codex-turn-001', seq: 1, type: 'tool.start',
+      data: { id: 'call_codex_spawn_synthetic_001', tool: 'spawn_agent', status: 'in_progress', input: { Role: 'Synthetic Worker' } } },
+    { threadId: parent.id, ts, turnId: 'synthetic-codex-turn-001', seq: 2, type: 'tool.end',
+      data: { id: 'call_codex_spawn_synthetic_001', tool: 'spawn_agent', status: 'completed', output: { receiverThreadIds: ['synthetic-codex-child-001'] } } },
+    { threadId: parent.id, ts, turnId: 'synthetic-codex-turn-001', seq: 3, type: 'tool.start',
+      data: { id: 'call_codex_wait_synthetic_001', tool: 'wait', status: 'in_progress' } },
+    { threadId: parent.id, ts, turnId: 'synthetic-codex-turn-001', seq: 4, type: 'tool.start',
+      data: { id: 'call_codex_close_synthetic_001', tool: 'close_agent', status: 'in_progress' } },
+    { threadId: parent.id, ts, turnId: 'synthetic-codex-turn-001', seq: 5, type: 'turn.done', data: {} },
+  ];
+  const observedSubagents = { byThread: { [parent.id]: [{ callId: 'call_codex_spawn_synthetic_001',
+    conversationId: 'synthetic-codex-child-001', role: 'Synthetic Worker', status: 'running' as const, startedAt: ts, updatedAt: ts }] },
+    observedThreadIds: [parent.id] };
+  const hostSubagents = extractHostSubagentsFromEvents(events, goalId, [parent], observedSubagents);
+  assert.equal(hostSubagents.length, 1);
+  const props = {
+    api: {} as Api, token: undefined, thread: parent, goalId, agents: makeAgents(), hostSubagents,
+    sharedState: { scopeKey: goalId, surface: null, tasks: [], approvalCards: [], approvalThreadIds: new Set<string>(),
+      classifiedTasks: [], reloadNow() {} }, onOpenThread() {}, onChanged() {},
+  };
+  let dock!: ReactTestRenderer;
+  await act(async () => { dock = create(createElement(MainConversationDock, props)); });
+  await act(async () => { dock.root.findByProps({ 'data-testid': 'wb-pill-dispatched' }).props.onClick(); });
+  const dockRow = dock.root.findByProps({ 'data-testid': 'wb-sup-dispatched-row' });
+  assert.equal(dockRow.props['data-dispatch-source'], 'host_subagent');
+  assert.equal(dockRow.props['data-dispatch-state'], 'running');
+  assert.equal(dockRow.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join(''), '子 Agent');
+  assert.equal(dockRow.findByProps({ className: 'wb-dispatch-state' }).children.join(''), t('status.running'));
+
+  let strip!: ReactTestRenderer;
+  await act(async () => { strip = create(createElement(GoalDispatchedAgentsStrip, {
+    summary: deriveGoalDispatchedAgents({ goalId, hostSubagents }),
+  })); });
+  const stripRow = strip.root.findByProps({ 'data-dispatch-source': 'host_subagent' });
+  assert.equal(stripRow.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join(''), '子 Agent');
+  assert.equal(stripRow.findByProps({ className: 'wb-dispatch-state' }).children.join(''), t('status.running'));
+
+  for (const status of ['completed', 'cancelled'] as const) {
+    const terminal = hostSubagents.map(item => ({ ...item, state: status, active: false, live: false }));
+    await act(async () => {
+      dock.update(createElement(MainConversationDock, { ...props, hostSubagents: terminal }));
+      strip.update(createElement(GoalDispatchedAgentsStrip, { summary: deriveGoalDispatchedAgents({ goalId, hostSubagents: terminal }) }));
+    });
+    assert.equal(dock.toJSON(), null, `${status} clears the active conversation dock`);
+    assert.equal(strip.toJSON(), null, `${status} clears the Goal dispatched strip`);
+  }
+  strip.unmount();
+  dock.unmount();
 });

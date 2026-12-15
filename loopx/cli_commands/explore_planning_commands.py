@@ -15,11 +15,25 @@ from ..capabilities.explore.quantitative_planning import (
     list_stage_methodology_operators,
 )
 
+ProjectionFor = Callable[..., dict[str, object]]
+GoalOrchestrationBoundary = Callable[..., dict[str, object] | None]
+
 STATELESS_EXPLORE_PLANNING_COMMANDS = frozenset(
     {
         "budgeted-plan",
         "counterfactual-eval",
         "methodology-operators",
+    }
+)
+
+STATEFUL_EXPLORE_PLANNING_COMMANDS = frozenset(
+    {
+        "todo-branch-plan",
+        "worker-branch-plan",
+        "yardstick-fidelity",
+        "evolutionary-plan",
+        "plateau-gate",
+        "checkpoint-ratchet",
     }
 )
 
@@ -380,3 +394,271 @@ def handle_stateless_explore_planning_command(args: argparse.Namespace) -> dict[
     if cmd == "methodology-operators":
         return list_stage_methodology_operators(stage=getattr(args, "stage", None))
     raise ValueError(f"unsupported stateless explore command: {cmd}")
+
+
+def handle_stateful_explore_planning_command(
+    args: argparse.Namespace,
+    *,
+    registry_path: Path,
+    registry: dict[str, Any],
+    source_registry: Path,
+    same_source: bool,
+    runtime_root: Path,
+    projection_for: ProjectionFor,
+    goal_orchestration_boundary: GoalOrchestrationBoundary,
+) -> dict[str, Any]:
+    cmd = str(args.explore_command)
+    if cmd == "todo-branch-plan":
+        from ..capabilities.explore.harness_gate import GATE_STATE_DISABLED
+        from ..capabilities.explore.resource_portfolio import parse_resource_counts
+        from ..capabilities.explore.todo_branch_plan import (
+            build_explore_todo_branch_plan,
+            resolve_todo_branch_plan_gate,
+        )
+        from ..control_plane.projects.registry_codec import load_registry
+        from ..control_plane.todos.list_readback import list_goal_todos
+
+        resource_capacities = parse_resource_counts(
+            args.resource_capacity,
+            flag_name="--resource-capacity",
+        )
+        resource_usage = parse_resource_counts(
+            args.resource_usage,
+            flag_name="--resource-usage",
+        )
+        orchestration = goal_orchestration_boundary(
+            registry if same_source else load_registry(source_registry),
+            goal_id=args.goal_id,
+            runtime_root=runtime_root,
+        )
+        gate = resolve_todo_branch_plan_gate(orchestration, requested_width=args.width)
+        if gate["state"] == GATE_STATE_DISABLED:
+            # Short-circuit before goal-state projection so disabled and
+            # unregistered goals both get the explicit opt-in packet
+            # instead of a state-file resolution error.
+            return build_explore_todo_branch_plan(
+                goal_id=args.goal_id,
+                todos=[],
+                agent_id=args.agent_id,
+                orchestration=orchestration,
+                width=args.width,
+                resource_capacities=resource_capacities,
+                resource_usage=resource_usage,
+            )
+        projection = projection_for(args, runtime_root=runtime_root)
+        todo_payload = list_goal_todos(
+            registry_path=registry_path,
+            goal_id=args.goal_id,
+            role="agent",
+            status="open",
+            agent_id=args.agent_id,
+            include_acceptance=False,
+        )
+        payload = build_explore_todo_branch_plan(
+            goal_id=args.goal_id,
+            todos=[item for item in todo_payload.get("todos") or [] if isinstance(item, dict)],
+            projection=projection,
+            agent_id=args.agent_id,
+            orchestration=orchestration,
+            width=args.width,
+            allow_unscoped_parallel=bool(args.allow_unscoped_parallel),
+            scheduler_strategy=args.scheduler_strategy,
+            scheduler_load=args.scheduler_load,
+            resource_capacities=resource_capacities,
+            resource_usage=resource_usage,
+        )
+        payload["todo_source"] = {
+            "source": todo_payload.get("source"),
+            "state_file": todo_payload.get("state_file"),
+            "todo_count": todo_payload.get("todo_count"),
+        }
+        return payload
+    if cmd == "worker-branch-plan":
+        from ..capabilities.explore.harness_gate import GATE_STATE_DISABLED
+        from ..capabilities.explore.resource_portfolio import parse_resource_counts
+        from ..capabilities.explore.worker_branch_plan import (
+            build_explore_worker_branch_plan,
+            resolve_explore_harness_gate,
+        )
+        from ..control_plane.projects.registry_codec import load_registry
+        from ..control_plane.todos.list_readback import list_goal_todos
+
+        resource_capacities = parse_resource_counts(
+            args.resource_capacity,
+            flag_name="--resource-capacity",
+        )
+        resource_usage = parse_resource_counts(
+            args.resource_usage,
+            flag_name="--resource-usage",
+        )
+        orchestration = goal_orchestration_boundary(
+            registry if same_source else load_registry(source_registry),
+            goal_id=args.goal_id,
+            runtime_root=runtime_root,
+        )
+        gate = resolve_explore_harness_gate(orchestration, requested_width=args.worker_width)
+        if gate["state"] == GATE_STATE_DISABLED:
+            # Short-circuit before goal-state projection so disabled and
+            # unregistered goals both get the explicit opt-in packet
+            # instead of a state-file resolution error.
+            return build_explore_worker_branch_plan(
+                goal_id=args.goal_id,
+                todos=[],
+                agent_id=args.agent_id,
+                orchestration=orchestration,
+                worker_width=args.worker_width,
+                resource_capacities=resource_capacities,
+                resource_usage=resource_usage,
+            )
+        projection = projection_for(args, runtime_root=runtime_root)
+        todo_payload = list_goal_todos(
+            registry_path=registry_path,
+            goal_id=args.goal_id,
+            role="agent",
+            status="open",
+            agent_id=args.agent_id,
+            include_acceptance=False,
+        )
+        router_state = None
+        if getattr(args, "router_state", None):
+            router_state = json.loads(Path(args.router_state).read_text(encoding="utf-8-sig"))
+        load_profile = None
+        if getattr(args, "load_profile", None):
+            load_profile = json.loads(Path(args.load_profile).read_text(encoding="utf-8-sig"))
+        payload = build_explore_worker_branch_plan(
+            goal_id=args.goal_id,
+            todos=[item for item in todo_payload.get("todos") or [] if isinstance(item, dict)],
+            projection=projection,
+            agent_id=args.agent_id,
+            orchestration=orchestration,
+            worker_width=args.worker_width,
+            max_todos_per_branch=args.max_todos_per_branch,
+            scheduler_load=args.scheduler_load,
+            allow_unscoped_parallel=bool(args.allow_unscoped_parallel),
+            harness_profile=args.harness_profile,
+            branch_fill_policy=args.branch_fill_policy,
+            marginal_score_floor=args.marginal_score_floor,
+            router_state=router_state,
+            load_profile=load_profile,
+            resource_capacities=resource_capacities,
+            resource_usage=resource_usage,
+        )
+        payload["todo_source"] = {
+            "source": todo_payload.get("source"),
+            "state_file": todo_payload.get("state_file"),
+            "todo_count": todo_payload.get("todo_count"),
+        }
+        return payload
+    if cmd == "yardstick-fidelity":
+        from ..capabilities.explore.quantitative_planning import build_goal_yardstick_fidelity
+
+        profiles_override = (
+            json.loads(Path(args.profiles_json).read_text(encoding="utf-8-sig"))
+            if getattr(args, "profiles_json", None)
+            else None
+        )
+        return build_goal_yardstick_fidelity(
+            runtime_root=runtime_root,
+            goal_id=args.goal_id,
+            node_id=getattr(args, "node_id", None),
+            todo_id=getattr(args, "todo_id", None),
+            agent_id=getattr(args, "agent_id", None),
+            frontier_k=getattr(args, "frontier_k", None),
+            profiles_override=profiles_override,
+        )
+    if cmd == "evolutionary-plan":
+        from ..capabilities.explore.quantitative_planning import build_goal_evolutionary_population
+
+        profiles_override = (
+            json.loads(Path(args.profiles_json).read_text(encoding="utf-8-sig"))
+            if getattr(args, "profiles_json", None)
+            else None
+        )
+        return build_goal_evolutionary_population(
+            runtime_root=runtime_root,
+            goal_id=args.goal_id,
+            node_id=getattr(args, "node_id", None),
+            todo_id=getattr(args, "todo_id", None),
+            agent_id=getattr(args, "agent_id", None),
+            elite_limit=getattr(args, "elite_limit", None),
+            crossover_limit=getattr(args, "crossover_limit", None),
+            mutation_limit=getattr(args, "mutation_limit", None),
+            profiles_override=profiles_override,
+        )
+    if cmd == "plateau-gate":
+        from ..capabilities.explore.quantitative_planning import build_goal_trajectory_plateau
+
+        profiles_override = (
+            json.loads(Path(args.profiles_json).read_text(encoding="utf-8-sig"))
+            if getattr(args, "profiles_json", None)
+            else None
+        )
+        return build_goal_trajectory_plateau(
+            runtime_root=runtime_root,
+            goal_id=args.goal_id,
+            node_id=getattr(args, "node_id", None),
+            todo_id=getattr(args, "todo_id", None),
+            agent_id=getattr(args, "agent_id", None),
+            min_stall_steps=getattr(args, "min_stall_steps", None),
+            theoretical_bound=getattr(args, "theoretical_bound", None),
+            profiles_override=profiles_override,
+        )
+    if cmd == "checkpoint-ratchet":
+        from ..capabilities.explore.checkpoint_ratchet import run_goal_checkpoint_ratchet
+        from ..control_plane.todos.list_readback import list_goal_todos
+
+        profiles_doc = json.loads(Path(args.profiles_json).read_text(encoding="utf-8-sig"))
+        if not isinstance(profiles_doc, dict):
+            raise ValueError("--profiles-json must contain a JSON object")
+        resolved_node = str(profiles_doc.get("node_id") or args.node_id or "node:checkpoint_ratchet").strip()
+        eval_cmd: list[str] | None = None
+        if getattr(args, "eval_cmd_json", None):
+            parsed_cmd = json.loads(args.eval_cmd_json)
+            if not isinstance(parsed_cmd, list) or not all(isinstance(x, str) for x in parsed_cmd):
+                raise ValueError("--eval-cmd-json must decode to a JSON list of strings")
+            eval_cmd = parsed_cmd
+        open_remaining = getattr(args, "open_todos_remaining", None)
+        if open_remaining is None:
+            todo_payload = list_goal_todos(
+                registry_path=registry_path,
+                goal_id=args.goal_id,
+                role="agent",
+                status="open",
+                agent_id=getattr(args, "agent_id", None),
+                include_acceptance=False,
+            )
+            open_remaining = len([t for t in todo_payload.get("todos") or [] if isinstance(t, dict)])
+        bound_val = (
+            args.theoretical_bound
+            if getattr(args, "theoretical_bound", None) is not None
+            else profiles_doc.get("theoretical_bound")
+        )
+        return run_goal_checkpoint_ratchet(
+            runtime_root=runtime_root,
+            workspace_dir=Path(args.workspace_dir),
+            goal_id=args.goal_id,
+            node_id=resolved_node,
+            authoritative=profiles_doc.get("authoritative"),  # type: ignore[arg-type]
+            proxy=profiles_doc.get("proxy"),
+            checkpoint_id=args.checkpoint_id,
+            candidate_ref=getattr(args, "candidate_ref", None),
+            todo_id=getattr(args, "todo_id", None),
+            verification_passed=getattr(args, "verification_passed", None),
+            authoritative_value=getattr(args, "authoritative_value", None),
+            repeat_authoritative_values=list(getattr(args, "repeat_authoritative_value", []) or []),
+            proxy_value=getattr(args, "proxy_value", None),
+            token_cost=getattr(args, "token_cost", None),
+            mechanism_family=getattr(args, "mechanism_family", None),
+            summary=getattr(args, "summary", None),
+            eval_cmd=eval_cmd,
+            eval_timeout_seconds=float(getattr(args, "eval_timeout_seconds", 60.0)),
+            open_todos_remaining=int(open_remaining),
+            is_terminal_boundary=getattr(args, "terminal_boundary", None),
+            min_stall_steps=getattr(args, "min_stall_steps", None),
+            theoretical_bound=float(bound_val) if bound_val is not None else None,
+            calibration_repeats=profiles_doc.get("calibration_repeats"),
+            fork_on_verification_failure=getattr(args, "fork_on_verification_failure", None),
+            fork_on_incumbent_regression=getattr(args, "fork_on_incumbent_regression", None),
+            execute=bool(getattr(args, "execute", False)),
+        )
+    raise ValueError(f"unsupported stateful explore planning command: {cmd}")

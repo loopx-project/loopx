@@ -599,15 +599,8 @@ def _oar_runtime_from_effect_readiness(
     typescript_control_plane: Mapping[str, object],
 ) -> dict[str, object]:
     """Derive OAR runtime readiness from the single Node observation made for Effect."""
-    from .control_plane.runtime.node_probe import (
-        MINIMUM_NODE_VERSION_TEXT,
-        _parse_node_version,
-        is_supported_node_version,
-    )
-    from .hosts.oar_client import (
-        legacy_execution_engine_env_error,
-        oar_package_manifest_path,
-    )
+    from .control_plane.runtime.node_probe import _parse_node_version, is_supported_node_version
+    from .hosts.oar_client import oar_runtime_readiness
 
     has_detected_key = "detected_node_version" in typescript_control_plane
     raw_detected = typescript_control_plane.get("detected_node_version")
@@ -638,34 +631,9 @@ def _oar_runtime_from_effect_readiness(
         node_status = "probe_failed" if raw_status else "missing"
         node_ready = False
 
-    pkg_path = oar_package_manifest_path()
-    oar_version: str | None = None
-    if pkg_path.is_file():
-        try:
-            oar_version = (
-                str(json.loads(pkg_path.read_text(encoding="utf-8")).get("version") or "")
-                or None
-            )
-        except (OSError, json.JSONDecodeError):
-            oar_version = None
-
-    legacy_error = legacy_execution_engine_env_error()
-    result: dict[str, object] = {
-        "schema_version": "loopx_oar_readiness_v0",
-        "ready": node_ready and oar_version is not None and legacy_error is None,
-        "engine_selected": True,
-        "node_status": node_status,
-        "detected_node_version": detected_node_version,
-        "minimum_node_version": MINIMUM_NODE_VERSION_TEXT,
-        "oar_package_installed": oar_version is not None,
-        "oar_version": oar_version,
-        "process_containment": (
-            "windows_job_object" if os.name == "nt" else "posix_process_group"
-        ),
-    }
-    if legacy_error is not None:
-        result["legacy_engine_error"] = legacy_error
-    return result
+    return oar_runtime_readiness(
+        node_ready=node_ready, node_status=node_status, version=detected_node_version,
+    )
 
 
 def _oar_runtime_doctor_check(
@@ -692,7 +660,10 @@ def _oar_runtime_doctor_check(
                 parts.append(f"node probe_failed ({code})" if code else "node probe_failed")
             else:
                 parts.append(f"node {node_status} (requires >={min_node})")
-        if not oar_runtime.get("oar_package_installed"):
+        dependency_error = oar_runtime.get("oar_dependency_error")
+        if isinstance(dependency_error, str) and dependency_error:
+            parts.append(dependency_error)
+        elif not oar_runtime.get("oar_package_installed"):
             parts.append("@botiverse/oar not installed")
         legacy_error = oar_runtime.get("legacy_engine_error")
         if isinstance(legacy_error, str) and legacy_error:
@@ -804,7 +775,7 @@ def collect_doctor(
     skill_roots: tuple[Path, ...]
     if canonical_agent_type == "zcode":
         from .slash_command_install import inspect_skill_facades
-        from .zcode_goal_mode import zcode_home
+        from .hosts.zcode_goal_mode import zcode_home
 
         selected_zcode_home = zcode_home()
         skill_roots = (selected_zcode_home / "skills",)
@@ -1357,7 +1328,7 @@ def collect_doctor(
     if companion_fix:
         payload["fix"] = f"{companion_fix}\n{payload['fix']}"
     if canonical_agent_type == "zcode":
-        from .zcode_goal_mode.diagnostics import collect_zcode_host_diagnostics
+        from .hosts.zcode_goal_mode.diagnostics import collect_zcode_host_diagnostics
 
         payload["zcode"] = collect_zcode_host_diagnostics(
             cli_path=zcode_cli, desktop_path=zcode_desktop, source_root=zcode_source,
@@ -1482,6 +1453,14 @@ def collect_doctor(
         )
     if deep_validation:
         payload["release_candidate"] = deep_validation
+    from .control_plane.agents.write_scope_doctor import build_autonomous_write_scope_doctor_check
+
+    write_scope_check = build_autonomous_write_scope_doctor_check(
+        registry_path=registry_path,
+        runtime_root=selected_runtime_root,
+    )
+    if write_scope_check is not None:
+        checks.append(write_scope_check)
     return payload
 
 
@@ -1738,7 +1717,7 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
             ])
         zcode = payload.get("zcode")
         if isinstance(zcode, dict):
-            from .zcode_goal_mode.diagnostics import render_zcode_diagnostics_markdown
+            from .hosts.zcode_goal_mode.diagnostics import render_zcode_diagnostics_markdown
 
             lines.extend(render_zcode_diagnostics_markdown(zcode))
     restart = payload.get("effect_runtime_restart")

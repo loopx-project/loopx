@@ -1,3 +1,4 @@
+import { goalQuota } from './goal-progress.js';
 import { execFile } from 'node:child_process';
 
 /** What the Goal bar and the per-turn context need from `loopx status`, never more than the core said. */
@@ -11,6 +12,8 @@ export interface GoalState {
   agentTodos: TodoGroup;
   userTodos: TodoGroup;
   updatedAt?: string;
+  quota?: ReturnType<typeof goalQuota>;
+  acceptanceObservation?: Record<string, unknown>;
 }
 export interface TodoGroup {
   total: number;
@@ -31,14 +34,29 @@ export class ControllerProfileContextConflict extends Error {
   static readonly code = 'codex_role_context_strategy_incompatible';
 }
 
+export const OAR_MANAGED_WORKBENCH_RUNTIMES = {
+  pi: 'pi',
+  opencode: 'opencode',
+  agy: 'antigravity',
+} as const;
+export type OarManagedWorkbenchRuntime =
+  (typeof OAR_MANAGED_WORKBENCH_RUNTIMES)[keyof typeof OAR_MANAGED_WORKBENCH_RUNTIMES];
+
+export function oarRuntimeForAdapter(adapterId: string): OarManagedWorkbenchRuntime | null {
+  return (OAR_MANAGED_WORKBENCH_RUNTIMES as Record<string, OarManagedWorkbenchRuntime | undefined>)[adapterId] ?? null;
+}
+
 export type ControllerProfileInput = {
   goalId: string; agentId: string; project: string; workspace: string; deadline: number; contextStrategy?: 'off';
+  oarRuntime?: OarManagedWorkbenchRuntime;
 } & ({ validator: string; todoId?: never; instance?: never } | { todoId: string; instance: string; validator?: never });
 
-function roleArguments(input: ControllerProfileInput) {
+export function roleArguments(input: ControllerProfileInput) {
+  const hostArgs = input.oarRuntime
+    ? ['--host', 'oar', '--oar-runtime', input.oarRuntime]
+    : ['--host', 'codex-cli', '--codex-controller-worker-preview', input.workspace, '--codex-sandbox', 'workspace-write'];
   return ['--goal-id', input.goalId, '--agent-id', input.agentId, '--project', input.project,
-    '--host', 'codex-cli', '--codex-controller-worker-preview', input.workspace,
-    '--codex-sandbox', 'workspace-write', '--timeout-seconds', String(input.deadline),
+    ...hostArgs, '--timeout-seconds', String(input.deadline),
     ...(input.todoId === undefined ? ['--validation-command-json', JSON.stringify([input.validator])]
       : ['--todo-id', input.todoId, '--turn-instance-id', input.instance, '--validation-from-task']),
     ...(input.contextStrategy === 'off' ? ['--context-strategy-mode', 'off'] : [])];
@@ -68,19 +86,39 @@ export function previewControllerProfile(
           return reject(new ControllerProfileContextConflict());
         }
         const config = preview.codex_role_configuration;
+        const oarManaged = Boolean(input.oarRuntime);
         if (err || preview.ok !== true
-          || preview.dry_run !== true || preview.status !== 'preview' || config?.host !== 'codex-cli'
+          || preview.dry_run !== true || preview.status !== 'preview'
+          || typeof preview.route?.would_invoke_host !== 'boolean') {
+          throw new Error('controller_profile_unavailable');
+        }
+        if (oarManaged) {
+          const previewHostKind = typeof preview.host === 'string' ? preview.host : preview.host?.kind;
+          if (preview.route?.host !== 'oar' && previewHostKind !== 'oar') {
+            throw new Error('controller_profile_unavailable');
+          }
+        } else if (
+          config?.host !== 'codex-cli'
           || config.execution_mode !== 'isolated-headless' || config.iteration_context !== 'fresh'
-          || typeof config.operator_input !== 'boolean' || typeof preview.route?.would_invoke_host !== 'boolean') {
+          || typeof config.operator_input !== 'boolean'
+        ) {
           throw new Error('controller_profile_unavailable');
         }
         const fingerprint = preview.role_launch_fingerprint;
-        if (input.todoId && preview.route.would_invoke_host && (preview.route.selected_todo_id !== input.todoId
-          || typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint))) {
-          throw new Error('controller_profile_unavailable');
+        if (input.todoId && preview.route.would_invoke_host) {
+          if (preview.route.selected_todo_id !== input.todoId) {
+            throw new Error('controller_profile_unavailable');
+          }
+          if (!oarManaged && (typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint))) {
+            throw new Error('controller_profile_unavailable');
+          }
         }
-        resolve({ iterationContext: config.iteration_context, operatorInput: config.operator_input,
-          workSelected: preview.route.would_invoke_host, ...(input.todoId && preview.route.would_invoke_host ? { fingerprint } : {}) });
+        resolve({
+          iterationContext: 'fresh',
+          operatorInput: oarManaged ? false : Boolean(config.operator_input),
+          workSelected: preview.route.would_invoke_host,
+          ...(input.todoId && preview.route.would_invoke_host && typeof fingerprint === 'string' ? { fingerprint } : {}),
+        });
       } catch {
         reject(new Error('controller_profile_unavailable'));
       }
@@ -94,7 +132,9 @@ export function startControllerRole(
   if (!cli.registry) return Promise.reject(new Error('controller_profile_unavailable'));
   const [exe, ...prefix] = cli.command;
   const args = [...prefix, '--registry', cli.registry, '--format', 'json', 'turn', 'run-once',
-    ...roleArguments(input), '--expect-role-launch-fingerprint', fingerprint, '--execute'];
+    ...roleArguments(input),
+    ...(fingerprint ? ['--expect-role-launch-fingerprint', fingerprint] : []),
+    '--execute'];
   return new Promise((resolve, reject) => {
     execFile(exe, args, { cwd: cli.cwd, maxBuffer: 512 * 1024,
       env: { ...process.env, ...(codexHome ? { CODEX_HOME: codexHome } : {}), LOOPX_USAGE_PING: '0' } },
@@ -341,9 +381,12 @@ export function projectGoalState(payload: any, goalId: string): GoalState {
     throw new Error('goal_not_found');
   }
   const channel = row.goal_channel_projection;
+  const quota = goalQuota(row.quota ?? goal?.quota);
   return {
     goalId,
-    title: channel?.display_name || goalId,
+    title: channel?.display_name || goal?.display_name || goalId,
+    ...(quota && { quota }),
+    ...(goal?.acceptance_observation?.goal_id === goalId && { acceptanceObservation: goal.acceptance_observation }),
     status: typeof row.status === 'string' ? row.status : 'unknown',
     ...(typeof row.recommended_action === 'string' ? { summary: row.recommended_action } : {}),
     ...(typeof row.waiting_on === 'string' ? { waitingOn: row.waiting_on } : {}),
@@ -368,14 +411,26 @@ export function readGoalState(goalId: string, cli: LoopxCli = cliFromEnv(), time
 
 /** One read at a time per goal, and a short memory: the bar and each turn ask in quick succession. */
 export class GoalStateCache {
-  private readonly entries = new Map<string, { at: number; value?: GoalState; pending?: Promise<GoalState> }>();
+  private readonly entries = new Map<string, { at: number; value?: GoalState; pending?: Promise<GoalState>; title?: string }>();
   constructor(private readonly read: (goalId: string) => Promise<GoalState>, private readonly ttlMs = 10000, private readonly now = Date.now) {}
+
+  syncTitle(goalId: string, title: string): void {
+    const entry = this.entries.get(goalId);
+    if (entry?.value) entry.value = { ...entry.value, title };
+    // A CLI read already in flight must not reinstall the pre-rename title.
+    if (entry?.pending) entry.title = title;
+  }
 
   get(goalId: string, fresh = false): Promise<GoalState> {
     const entry = this.entries.get(goalId);
     if (entry?.pending) return entry.pending;
     if (!fresh && entry?.value && this.now() - entry.at < this.ttlMs) return Promise.resolve(entry.value);
-    const pending = this.read(goalId).then((value) => { this.entries.set(goalId, { at: this.now(), value }); return value; },
+    const pending = this.read(goalId).then((result) => {
+      const title = this.entries.get(goalId)?.title;
+      const value = title ? { ...result, title } : result;
+      this.entries.set(goalId, { at: this.now(), value });
+      return value;
+    },
       (err) => { this.entries.delete(goalId); throw err; });
     this.entries.set(goalId, { at: entry?.at ?? 0, value: entry?.value, pending });
     return pending;

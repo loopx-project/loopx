@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { isFastSpeed, type AgentInfo, type Api, type ModelOption } from '../api';
+import { isFastSpeed, type AgentInfo, type Api, type DraftModelPreference, type ModelOption } from '../api';
 import { usageSummary, type Usage, type UsageSample } from '../timeline';
 import { compactTokens, ContextTotals, percentLabel } from './SessionStats';
 import { EFFORT_LABELS, PERMISSION_LABELS, PERMISSION_ORDER, permissionHint } from '../permissions';
@@ -128,6 +128,18 @@ export function resolveModel(models: ModelOption[], id: string | null): ModelOpt
       ?? models.find((m) => m.efforts?.some((e) => `${m.id}-${e}` === id));
   }
   return models.find((m) => m.id === AGENT_DEFAULT) ?? models.find((m) => m.isDefault);
+}
+
+export function fitDraftModelPreference(value: DraftModelPreference, models: ModelOption[], effortLevels: string[], canSpeed: boolean): DraftModelPreference {
+  const resolved = value.model && models.length > 0 ? resolveModel(models, value.model) : undefined;
+  const impliedEffort = value.model && resolved && resolved.id !== value.model ? value.model.slice(resolved.id.length + 1) : null;
+  const model = value.model && models.length > 0 ? (resolved?.id ?? null) : value.model;
+  const levels = effortsForModel(models, model, effortLevels);
+  const rawEffort = value.effort ?? impliedEffort;
+  const effort = rawEffort && (levels.includes(rawEffort) || (models.length === 0 && effortLevels.length === 0)) ? rawEffort : null;
+  const speeds = speedsForModel(models, model);
+  const speed = canSpeed && value.speed && (models.length === 0 || speeds.some((option) => option.id === value.speed)) ? value.speed : null;
+  return { model, effort, speed };
 }
 
 /** What the default currently points at, when the agent says. */

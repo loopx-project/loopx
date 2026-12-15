@@ -821,6 +821,53 @@ def test_rotated_vision_obligation_contains_all_three_acceptance_gaps() -> None:
     assert obligation["triggers"][2]["completed_todo_threshold"] == 5
 
 
+def _assert_guarded_vision_writeback(bound: dict, admitted: dict) -> None:
+    with pytest.raises(EffectRuntimeRejected, match="identity conflicts"):
+        qualify_replan_writeback(**{**bound, "guard_semantic_replan_obligation_id": "replan-1111111111111111"})
+    with pytest.raises(ReplanWritebackRejected, match="typed semantic delta"):
+        enforce_open_replan_writeback(**bound)
+    delta = enforce_open_replan_writeback(
+        **bound,
+        agent_vision={
+            "vision_patch": {"acceptance_summary": "An independent check supports continuing."},
+            "path_delta": {"outcome": "continue", "evidence_refs": ["evidence:checkpoint-review"]},
+            "stride_decision": _stride_decision_for_obligation(admitted),
+        },
+    )
+    assert delta is not None
+    assert delta["obligation_id"] == admitted["obligation_id"]
+    assert delta["satisfying_outcomes"] == ["fresh_vision_path_outcome"]
+
+
+def test_admitted_vision_review_survives_completing_the_last_advancement() -> None:
+    runs = [_open_vision_after_prior_ack()]
+    common = {"newest_first_runs": runs, "goal_id": GOAL_ID, "agent_id": AGENT_ID}
+    admitted, _ = qualify_replan_writeback(
+        **common,
+        state_text=f"""## Agent Todo
+
+- [ ] [P0] Work on a bounded advancement slice.
+  <!-- loopx:todo todo_id=todo_unsettled_completion status=open task_class=advancement_task claimed_by={AGENT_ID} -->
+""",
+    )
+    assert admitted is not None
+    assert "vision_outcome_checkpoint_required" in {t["kind"] for t in admitted["triggers"]}
+
+    after = {**common, "state_text": _completed_advancement_without_successor_state()}
+    live, _ = qualify_replan_writeback(**after)
+    assert live and live["resolution_mode"] == "todo_lifecycle_settlement"
+    assert live["obligation_id"] != admitted["obligation_id"]
+
+    bound = {
+        **after,
+        "guard_scoped": True,
+        "guard_semantic_replan_obligation_id": admitted["obligation_id"],
+        "receipt_bound_guard_recorded_at": "2026-08-13T11:28:00+08:00",
+        "receipt_bound_guard_turn_instance_id": "turn-unsettled",
+    }
+    _assert_guarded_vision_writeback(bound, admitted)
+
+
 def test_admitted_vision_checkpoint_survives_a_new_periodic_review() -> None:
     admission_runs = [_open_vision_after_prior_ack()]
     arguments = {"state_text": STATE_TEXT, "agent_id": AGENT_ID, "goal_id": GOAL_ID}
@@ -850,19 +897,7 @@ def test_admitted_vision_checkpoint_survives_a_new_periodic_review() -> None:
         "receipt_bound_guard_recorded_at": "2026-08-13T11:28:00+08:00",
         "receipt_bound_guard_turn_instance_id": "vision-before-periodic",
     }
-    with pytest.raises(ReplanWritebackRejected, match="typed semantic delta"):
-        enforce_open_replan_writeback(**bound)
-    delta = enforce_open_replan_writeback(
-        **bound,
-        agent_vision={
-            "vision_patch": {"acceptance_summary": "An independent check supports continuing."},
-            "path_delta": {"outcome": "continue", "evidence_refs": ["evidence:checkpoint-review"]},
-            "stride_decision": _stride_decision_for_obligation(admitted),
-        },
-    )
-    assert delta is not None
-    assert delta["obligation_id"] == admitted["obligation_id"]
-    assert delta["satisfying_outcomes"] == ["fresh_vision_path_outcome"]
+    _assert_guarded_vision_writeback(bound, admitted)
 
 
 def test_refresh_state_run_rejects_maintenance_after_vision_obligation_rotation(
@@ -1803,3 +1838,43 @@ def test_writeback_uses_configured_completion_cadence(threshold: int) -> None:
     )
     with pytest.raises(ReplanWritebackRejected):
         enforce_open_replan_writeback(**arguments, registry_goal=goal)
+
+
+def test_periodic_replan_accepts_compact_stride_decision_v3_from_action_packet() -> None:
+    from loopx.control_plane.work_items.progress_observation import (
+        build_replan_action_packet,
+    )
+
+    runs = _durable_runs(AUTONOMOUS_REPLAN_PERIODIC_RUN_THRESHOLD)
+    obligation, _ = qualify_replan_writeback(
+        newest_first_runs=runs,
+        state_text=STATE_TEXT,
+        agent_id=AGENT_ID,
+        goal_id=GOAL_ID,
+    )
+    assert obligation is not None
+    packet = build_replan_action_packet(obligation, goal_id=GOAL_ID, agent_id=AGENT_ID)
+    control = packet["stride_control"]
+    assert control["compact_schema"] == "stride_decision_v3"
+    compact_authoring = control["compact_authoring"]
+    assert compact_authoring["schema_version"] == "stride_decision_v3"
+    assert "strategy_version" not in compact_authoring["required_fields"]
+    assert compact_authoring["axis_limit"] == 160
+    assert compact_authoring["required_probe_fields"] == ["scope", "minimum_evidence"]
+    compact = dict(compact_authoring["minimal_example"])
+    assert compact["schema_version"] == "stride_decision_v3"
+    assert "strategy_version" not in compact
+
+    delta = enforce_open_replan_writeback(
+        newest_first_runs=runs,
+        state_text=STATE_TEXT,
+        agent_id=AGENT_ID,
+        goal_id=GOAL_ID,
+        agent_vision={
+            "vision_patch": {"acceptance_summary": "Compact default stride verifies continuation."},
+            "path_delta": {"outcome": "continue", "evidence_refs": ["evidence:compact-stride"]},
+            "stride_decision": compact,
+        },
+    )
+    assert delta is not None
+    assert delta["satisfying_outcomes"] == ["fresh_vision_path_outcome"]

@@ -93,6 +93,63 @@ function visibleRows(rows: JsonObject[], prioritizeAssessments: boolean): JsonOb
 }
 
 const RETURN_ATTENTION_LIMIT = 4;
+const INCOMING_ATTENTION_LIMIT = 4;
+const INCOMING_ATTENTION_STEP_RANK: Readonly<Record<string, number>> = {
+  assess_request: 0,
+  recover_evidence: 1,
+  reconcile_reservation: 2,
+  return_answer: 3,
+  review_request_work: 4,
+};
+const INCOMING_ATTENTION_DECISIONS = new Set(["adopt", "defer", "reject", "no_change"]);
+
+function incomingStepRank(step: unknown): number {
+  return typeof step === "string" && Object.prototype.hasOwnProperty.call(INCOMING_ATTENTION_STEP_RANK, step)
+    ? INCOMING_ATTENTION_STEP_RANK[step]! : -1;
+}
+
+function incomingRequestAttention(rows: JsonObject[]): JsonObject {
+  const incoming = rows
+    .filter(row => row.direction === "incoming" && incomingStepRank(row.step) >= 0)
+    .sort((left, right) => incomingStepRank(left.step) - incomingStepRank(right.step));
+  const items = incoming.slice(0, INCOMING_ATTENTION_LIMIT).map(row => {
+    const item: JsonObject = {
+      request_id: row.request_id,
+      request_revision: row.request_revision,
+      step: row.step,
+      decision: row.decision ?? null,
+    };
+    for (const field of ["source_agent_id", "agent_id", "goal_ref", "todo_ids"] as const) {
+      if (row[field] !== undefined) item[field] = row[field];
+    }
+    return item;
+  });
+  return {count: incoming.length, items, omitted_count: incoming.length - items.length};
+}
+
+function requireIncomingAttention(value: unknown): {count: number; items: JsonObject[]} {
+  if (value === undefined) return {count: 0, items: []};
+  const attention = requireJsonObject(value, "delegation incoming attention");
+  const count = attention.count, omitted = attention.omitted_count;
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0
+      || typeof omitted !== "number" || !Number.isSafeInteger(omitted) || omitted < 0
+      || !Array.isArray(attention.items) || attention.items.length > INCOMING_ATTENTION_LIMIT
+      || count !== attention.items.length + omitted) {
+    throw new EffectRuntimeRequestError("invalid delegation incoming attention");
+  }
+  const items = attention.items.map(raw => {
+    const item = requireJsonObject(raw, "delegation incoming attention item");
+    const decision = item.decision;
+    if (typeof item.request_id !== "string" || !BARE_SHA256_PATTERN.test(item.request_id)
+        || typeof item.request_revision !== "number" || !Number.isSafeInteger(item.request_revision)
+        || item.request_revision < 1 || incomingStepRank(item.step) < 0
+        || (decision !== null && (typeof decision !== "string" || !INCOMING_ATTENTION_DECISIONS.has(decision)))) {
+      throw new EffectRuntimeRequestError("invalid delegation incoming attention item");
+    }
+    return item;
+  });
+  return {count, items};
+}
 
 function peerReturnNeedsAttention(row: JsonObject): boolean {
   return canSurfacePeerReturns(row.direction, row.step)
@@ -149,23 +206,34 @@ function requirePeerReturnAttention(value: unknown): {count: number; items: Json
   return {count, items};
 }
 
+// Use the same order within and across batches. Display truncation must never pick the work.
+function planningRank(item: JsonObject): number {
+  if (item.step !== "assess_request") return 2;
+  return item.unsupplied === true ? 0 : 1;
+}
+
 /** Input is already scope-checked by the existing inbox and result owners. */
 export function projectDelegationTurnItems(params: JsonObject): JsonObject {
   if (!Array.isArray(params.observations) || params.observations.length > 128) {
     throw new EffectRuntimeRequestError("delegation observation batch must contain at most 128 requests");
   }
-  const rows = params.observations.map(projectDelegationTurnItem).filter((value): value is JsonObject => value !== null);
-  // Pick from the full scoped source before either display limit is applied.
-  // A recorded remainder stays in the agenda, without prompting another intake decision.
-  const unlinked = rows.filter(row => row.direction === "incoming" && typeof row.agent_id === "string"
-    && row.todo_ids === undefined);
-  const pending = unlinked.find(row => row.step === "assess_request")
-    ?? unlinked.find(row => row.step === "review_request_work" && row.remaining_work === undefined);
-  const planning = pending && {request_id: pending.request_id, request_revision: pending.request_revision,
-    agent_id: pending.agent_id, step: pending.step};
+  const rows: JsonObject[] = [];
+  let planning: JsonObject | undefined;
+  for (const raw of params.observations) {
+    const item = projectDelegationTurnItem(raw);
+    if (!item) continue;
+    rows.push(item);
+    const {request_id, request_revision, agent_id, step} = item;
+    if (item.direction !== "incoming" || typeof agent_id !== "string" || item.todo_ids !== undefined
+        || !(step === "assess_request" || step === "review_request_work" && item.remaining_work === undefined)) continue;
+    const unsupplied = step === "assess_request" && item.receipt_state === "pending" && raw.unsupplied === true;
+    const candidate = {request_id, request_revision, agent_id, step, unsupplied};
+    if (!planning || planningRank(candidate) < planningRank(planning)) planning = candidate;
+  }
   return {...(planning ? {planning_request: planning} : {}), items: visibleRows(rows, params.prioritize_assessments === true),
     incoming_count: rows.filter(row => row.direction === "incoming").length,
     outgoing_count: rows.filter(row => row.direction === "outgoing").length,
+    incoming_attention: incomingRequestAttention(rows),
     return_attention: peerReturnAttention(rows)};
 }
 
@@ -197,20 +265,29 @@ export function projectDelegationTurnContext(params: JsonObject): JsonObject {
         || typeof request_revision !== "number" || !Number.isSafeInteger(request_revision) || request_revision < 1) {
       throw new EffectRuntimeRequestError("invalid delegation planning request");
     }
-    if (!planning || (planning.step === "review_request_work" && step === "assess_request")) {
-      planning = {agent_id, request_id, request_revision, step};
-    }
+    const candidate = {agent_id, request_id, request_revision, step,
+      unsupplied: step === "assess_request" && item.unsupplied === true};
+    if (!planning || planningRank(candidate) < planningRank(planning)) planning = candidate;
   }
   const incoming = total("incoming_count"), outgoing = total("outgoing_count");
   const visible = visibleRows(rows, params.prioritize_assessments === true);
+  const incomingAttention = batches.map(batch => requireIncomingAttention(batch.incoming_attention));
+  const incomingAttentionCount = incomingAttention.reduce((sum, batch) => sum + batch.count, 0);
+  const incomingAttentionItems = incomingAttention
+    .flatMap(batch => batch.items)
+    .sort((left, right) => incomingStepRank(left.step) - incomingStepRank(right.step))
+    .slice(0, INCOMING_ATTENTION_LIMIT);
   const attention = batches.map(batch => requirePeerReturnAttention(batch.return_attention));
   const attentionCount = attention.reduce((sum, batch) => sum + batch.count, 0);
   const attentionItems = attention.flatMap(batch => batch.items).slice(0, RETURN_ATTENTION_LIMIT);
   return {ok: true, read_complete: false, unfinished_delegations: {
     ...(planning ? {planning_request: {agent_id: planning.agent_id,
-      request_id: planning.request_id, request_revision: planning.request_revision}} : {}),
+      request_id: planning.request_id, request_revision: planning.request_revision,
+      ...(planning.unsupplied && params.scan_complete === true && params.unavailable_count === 0 ? {unsupplied: true} : {})}} : {}),
     count_unit: "request", items: visible, incoming_count: incoming, outgoing_count: outgoing,
     omitted_count: incoming + outgoing - visible.length,
+    incoming_attention: {count: incomingAttentionCount, items: incomingAttentionItems,
+      omitted_count: incomingAttentionCount - incomingAttentionItems.length},
     return_attention: {count: attentionCount, items: attentionItems,
       omitted_count: attentionCount - attentionItems.length},
     scan_complete: params.scan_complete === true && params.unavailable_count === 0,

@@ -46,39 +46,41 @@ def _turn_phase_work_budget_exhausted(
     return remaining_seconds - reserve_seconds < TURN_NATIVE_HOST_MIN_TIMEOUT_SECONDS
 
 
-def _is_predispatch_superseded_turn_rejection(result: Mapping[str, object]) -> bool:
-    """Return True only when a pre-dispatch rejection proves zero effects."""
+def _predispatch_retirement(result: Mapping[str, object]) -> bool | None:
+    """For a verified pre-dispatch rejection, retire only with proof of zero effects."""
     if result.get("error_code") not in {
         "current_turn_work_changed",
         "current_turn_selection_changed",
         "goal_launch_not_allowed",
     }:
-        return False
+        return None
     effects = result.get("effects")
     if not isinstance(effects, Mapping) or "host_invoked" not in effects:
-        return False
+        return None
     # `build_turn_error_payload(..., execution_started=True)` emits `effects["host_invoked"] = None`
     # for `current_invocation` exceptions unless explicit `execution_effects` are attached,
     # while `journal_observation.recorded_effects` carries the authoritative original-turn proof.
     invoked = effects.get("host_invoked")
     if invoked is not False and invoked is not None:
-        return False
-    if effects.get("durable_writeback") or effects.get("quota_spent"):
-        return False
+        return None
+    # This invocation may write an audit. Only the original journal can
+    # prove the absence of a prior delivery.
+    if any(effects.get(field) for field in ("durable_writeback", "quota_spent", "scheduler_acknowledged")):
+        return None
     journal_obs = result.get("journal_observation")
     if not isinstance(journal_obs, Mapping):
-        return False
+        return None
     if journal_obs.get("available") is False:
-        return False
+        return None
     if journal_obs.get("status") != "observed" or journal_obs.get("scope") != "original_turn":
-        return False
+        return None
     if journal_obs.get("error") is not None or journal_obs.get("readback_error") is not None:
-        return False
+        return None
     if journal_obs.get("journal_consistent") is not True:
-        return False
+        return None
     recorded = journal_obs.get("recorded_effects")
     if not isinstance(recorded, Mapping):
-        return False
+        return None
     state_written = (
         recorded.get("state_written")
         if "state_written" in recorded
@@ -87,7 +89,7 @@ def _is_predispatch_superseded_turn_rejection(result: Mapping[str, object]) -> b
     if any(value is not False for value in (
         state_written, recorded.get("quota_spent"), recorded.get("scheduler_acknowledged"),
     )):
-        return False
+        return None
     host_recorded = recorded.get("host_invoked")
     if host_recorded is False:
         return True
@@ -126,7 +128,7 @@ def heartbeat_host_failure(wake: Path, receipt: dict) -> dict:
     A missing/truncated exchange or a harness/session error stays unknown; the
     shell supervisor must not replay it as a transient provider failure.
     """
-    from loopx.control_plane.turn_driver.codex_cli import CodexFailureObservation
+    from loopx.hosts.codex_exec import CodexFailureObservation
     from loopx.control_plane.turn_driver.host_failure import build_host_failure_record
     from loopx.control_plane.turn_driver.host_process_transport import HostOutputLines
 
@@ -661,48 +663,33 @@ def _plan_sandbox_args(env: dict[str, str], execution: Execution, stage: str) ->
 
 
 def native_command(env, execution, stage, wake, session_wake, *, native_hook_args=()):
-    if session_wake is None:
-        # Preserve the baseline/Goal-planning entrypoint and its transport inputs.
-        checklist_sandbox_args: list[str] = []
+    from loopx.hosts.codex_exec import codex_exec_command
+
+    # A native baseline uses its staged Codex home. A managed wake carries
+    # explicit model and context settings even on its first, unbound call.
+    managed = session_wake is not None
+    extra: list[str] = []
+    if managed and execution.context_delivery != "off":
+        extra.extend(json.loads(env.get("LOOPX_CODEX_CONTEXT_TRUST_ARGS", "[]")))
+        if env.get("LOOPX_CONTEXT_DELIVERY") == "off":
+            extra.extend(["-c", 'shell_environment_policy.set.LOOPX_CONTEXT_DELIVERY="off"'])
+    if stage == "plan":
+        extra.extend(["-c", "features.goals=false", *_plan_sandbox_args(env, execution, stage)])
+    if not managed:
         if execution.official_stop_hook_mode == "todo_checklist" and execution.sandbox == "workspace-write":
             from benchmark.runtime.native_hooks import baseline_todo_path
 
             checklist_dir = str(baseline_todo_path(Path(env["LOOPX_CODEX_HOME"])).parent.resolve())
-            checklist_sandbox_args = [
-                "-c",
-                f"sandbox_workspace_write.writable_roots={json.dumps([checklist_dir])}",
-            ]
-        return [
-            env["CODEX_BIN"], "exec", "--json", "--skip-git-repo-check",
-            "--sandbox", execution.sandbox, "--cd", env["LOOPX_PROJECT"],
-            *(["-c", "features.goals=false", *_plan_sandbox_args(env, execution, stage),
-               "--output-schema", str(wake / "planning-schema.json"),
-               "--output-last-message", str(wake / "planning-result.json")] if stage == "plan" else []),
-            *checklist_sandbox_args,
-            *native_hook_args,
-            "-",
-        ]
-    from loopx.control_plane.turn_driver.codex_cli import _codex_command
-
-    command = _codex_command(
+            extra.extend(["-c", f"sandbox_workspace_write.writable_roots={json.dumps([checklist_dir])}"])
+        extra.extend(native_hook_args)
+    return codex_exec_command(
         codex_bin=env["CODEX_BIN"], project=Path(env["LOOPX_PROJECT"]),
         schema_path=wake / "planning-schema.json" if stage == "plan" else None,
         output_path=wake / "planning-result.json" if stage == "plan" else None,
-        sandbox=execution.sandbox, model=env["MODEL_NAME"],
-        reasoning_effort=env["REASONING_EFFORT"],
-        session_id=session_wake.session_id if session_wake else None,
-        mcp_server=None,
-        mcp_turn_environment={},
+        sandbox=execution.sandbox, model=env["MODEL_NAME"] if managed else None,
+        reasoning_effort=env["REASONING_EFFORT"] if managed else None,
+        session_id=session_wake.session_id if managed else None, extra_arguments=extra,
     )
-    if execution.context_delivery != "off":
-        command[-1:-1] = json.loads(env.get("LOOPX_CODEX_CONTEXT_TRUST_ARGS", "[]"))
-        if env.get("LOOPX_CONTEXT_DELIVERY") == "off":
-            # Setup failure narrows this wake to full delivery, including the
-            # native shell whose frozen settings still record the requested on.
-            command[-1:-1] = ["-c", 'shell_environment_policy.set.LOOPX_CONTEXT_DELIVERY="off"']
-    if stage == "plan":
-        command[-1:-1] = ["-c", "features.goals=false", *_plan_sandbox_args(env, execution, stage)]
-    return command
 
 
 class _InertCheckpointWake:
@@ -1228,11 +1215,17 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                             and recovery_decision.get("reinvoke_host") is False
                         )
                     )
+                    retire = _predispatch_retirement(result)
                     if receipt["ok"]:
                         pending_path.unlink()
-                    elif _is_predispatch_superseded_turn_rejection(result):
+                    elif retire is True:
                         pending_path.unlink(missing_ok=True)
                         receipt["pending_turn_retired_reason"] = str(result["error_code"])
+                    elif retire is False and had_resume_key:
+                        # The original attempt may have run. A fresh Turn risks
+                        # duplication and this rejected resume cannot repair it.
+                        # Retain the original key verbatim for recovery.
+                        receipt["frozen_predispatch_paused"] = True
                     elif frozen_postcondition_failed:
                         if recovery_decision.get("can_continue") is False:
                             pending_path.unlink(missing_ok=True)
@@ -1385,11 +1378,12 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(receipt))
     if receipt.get("native_goal_outcome") == "cancelled":
         return 130
-    if ((receipt.get("budget_exhausted") or receipt.get("frozen_postcondition_paused"))
-            and receipt["mode"] in {"heartbeat", "turn"}):
-        from benchmark.runtime.scheduler import BUDGET_EXHAUSTED_EXIT_CODE
+    if receipt["mode"] in {"heartbeat", "turn"} and any(receipt.get(field) for field in (
+        "budget_exhausted", "frozen_postcondition_paused", "frozen_predispatch_paused",
+    )):
+        from benchmark.runtime.scheduler import WAKE_STOP_EXIT_CODE
 
-        return BUDGET_EXHAUSTED_EXIT_CODE
+        return WAKE_STOP_EXIT_CODE
     return 124 if receipt["timed_out"] else (0 if receipt["ok"] else 1)
 
 

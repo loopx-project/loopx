@@ -2,20 +2,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from enum import Enum, auto
 from pathlib import Path
 from time import monotonic, time
 from typing import Any
 
+from ...file_lock import exclusive_file_lock
+from ..external_connector_runtime import external_event_ref
 from .event_inbox import (
     MESSAGE_ID_PATTERN,
     _event_from_file,
+    _inspect_state_path,
+    _load_processed,
     load_lark_event_inbox_config,
+    read_captured_material_review_event,
 )
+from .private_json import write_private_json_atomic
 from .identity_shapes import LARK_APP_ID_PATTERN, LARK_OPEN_ID_PATTERN, reply_parent_observations
 from .inbox_reactions import complete_lark_event_inbox_reactions
 from .presentation.markdown_post import (
@@ -43,6 +51,154 @@ PublisherAttemptRecorder = Callable[[Mapping[str, str | None], Mapping[str, str]
 # Neither observation is reused by a later operation.
 SourceAuthorityVerifier = Callable[[str, str, str], tuple[str | None, bool]]
 BOT_IDENTITY_VERIFY_ATTEMPTS = 3
+REPLY_RECEIPT_LEDGER_SCHEMA_VERSION = "lark_event_inbox_reply_receipt_ledger_v0"
+_PROVIDER_RECEIPT_PATTERN = re.compile(r"^sha256:[0-9a-f]{16,64}$")
+
+
+def _reply_receipt_ledger(inbox: Path) -> tuple[Path, dict[str, Any]]:
+    path = inbox / "replies" / "receipts.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return path, {
+            "schema_version": REPLY_RECEIPT_LEDGER_SCHEMA_VERSION,
+            "receipts": {},
+        }
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema_version") != REPLY_RECEIPT_LEDGER_SCHEMA_VERSION
+        or not isinstance(payload.get("receipts"), dict)
+    ):
+        raise ValueError("lark reply receipt ledger is invalid")
+    return path, payload
+
+
+def material_review_event_receipt_enabled(config: Mapping[str, Any] | None) -> bool:
+    """Return True only when the route explicitly enables material_review."""
+    if not isinstance(config, Mapping):
+        return False
+    material_review = config.get("material_review")
+    return isinstance(material_review, Mapping) and material_review.get("enabled") is True
+
+
+def record_verified_reply_receipt(
+    config: Mapping[str, Any],
+    message_id: str,
+    *,
+    event_id: str,
+    provider_receipt: str,
+    reply_message_id: str | None,
+) -> bool:
+    """Persist an event-bound, content-free receipt for a verified inbox reply."""
+    message = str(message_id or "").strip()
+    if not config.get("enabled") or not MESSAGE_ID_PATTERN.fullmatch(message):
+        return False
+    if not event_id or not _PROVIDER_RECEIPT_PATTERN.fullmatch(str(provider_receipt or "")):
+        return False
+    inbox = config.get("inbox_path")
+    if not isinstance(inbox, Path) or not inbox.is_dir():
+        return False
+    event_ref = external_event_ref(event_id)
+    entry: dict[str, Any] = {
+        "event_ref": event_ref,
+        "provider_receipt": str(provider_receipt),
+        "status": "sent_verified",
+        **({"message_ref": str(reply_message_id)} if isinstance(reply_message_id, str) and reply_message_id else {}),
+    }
+    with exclusive_file_lock(inbox / ".state" / "settlement", operation="record_verified_reply_receipt"):
+        ledger_path, ledger = _reply_receipt_ledger(inbox)
+        receipts = dict(ledger["receipts"])
+        existing = receipts.get(message)
+        if isinstance(existing, dict) and existing.get("event_ref") == event_ref and existing.get("status") == "sent_verified":
+            return False
+        receipts[message] = entry
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(ledger_path.parent, 0o700)
+        write_private_json_atomic(
+            ledger_path,
+            {
+                "schema_version": REPLY_RECEIPT_LEDGER_SCHEMA_VERSION,
+                "receipts": receipts,
+                "updated_at": datetime.now(UTC).isoformat(),
+            },
+        )
+    return True
+
+
+def read_verified_reply_receipt(
+    config: Mapping[str, Any],
+    message: str,
+    *,
+    reviewed_event: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Observe a verified event-bound reply receipt; ledger commit and ACK are separate facts."""
+    if not MESSAGE_ID_PATTERN.fullmatch(message):
+        raise ValueError("reply receipt readback requires a valid Lark message id")
+    result = {
+        "ok": True,
+        "schema_version": "lark_reply_receipt_readback_v0",
+        "write_performed": False,
+    }
+    if not config.get("enabled"):
+        return {**result, "ok": False, "status": "inbox_unavailable"}
+    inbox = config["inbox_path"]
+    capture_state, event = read_captured_material_review_event(inbox / f"{message}.json", message)
+    if capture_state == "missing":
+        return {**result, "status": "not_captured"}
+    if capture_state == "unavailable" or event is None:
+        return {**result, "ok": False, "status": "readback_unavailable"}
+    if reviewed_event is not None and event != reviewed_event:
+        return {**result, "ok": False, "status": "source_changed"}
+    try:
+        processed_path = inbox / "processed.json"
+        processed_state = _inspect_state_path(processed_path)
+        if processed_state == "unavailable":
+            return {**result, "ok": False, "status": "readback_unavailable"}
+        processed = (
+            False
+            if processed_state == "missing"
+            else message in _load_processed(processed_path, strict=True)
+        )
+        ledger_path = inbox / "replies" / "receipts.json"
+        ledger_dir_state = _inspect_state_path(ledger_path.parent, directory=True)
+        if ledger_dir_state == "unavailable":
+            return {**result, "ok": False, "status": "readback_unavailable"}
+        ledger_state = "missing" if ledger_dir_state == "missing" else _inspect_state_path(ledger_path)
+        if ledger_state == "unavailable":
+            return {**result, "ok": False, "status": "readback_unavailable"}
+        if ledger_state == "missing":
+            return {**result, "status": "pending", "acknowledged": processed}
+        _, ledger = _reply_receipt_ledger(inbox)
+        receipt = ledger["receipts"].get(message)
+        if receipt is None:
+            return {**result, "status": "pending", "acknowledged": processed}
+        if not isinstance(receipt, dict):
+            raise ValueError("invalid reply receipt")
+        event_ref = external_event_ref(event["event_id"])
+        provider_receipt = receipt.get("provider_receipt")
+        if (
+            receipt.get("event_ref") != event_ref
+            or receipt.get("status") != "sent_verified"
+            or not isinstance(provider_receipt, str)
+            or not _PROVIDER_RECEIPT_PATTERN.fullmatch(provider_receipt)
+        ):
+            raise ValueError("invalid reply receipt reference")
+        return {
+            **result,
+            "status": "sent_verified",
+            "acknowledged": processed,
+            "receipt": {
+                "event_ref": event_ref,
+                "provider_receipt": provider_receipt,
+                **(
+                    {"message_ref": str(receipt["message_ref"])}
+                    if isinstance(receipt.get("message_ref"), str) and receipt["message_ref"]
+                    else {}
+                ),
+            },
+        }
+    except (OSError, ValueError, TypeError):
+        return {**result, "ok": False, "status": "readback_unavailable"}
 
 
 class BotIdentityVerification(str, Enum):
@@ -567,6 +723,7 @@ def _deliver_lark_inbox_outbound(
     publisher_attempt_recorder: PublisherAttemptRecorder | None = None,
     short_message_limit: int | None = DEFAULT_LARK_TEXT_LIMIT,
     finalize_reactions: bool = True,
+    record_event_receipt: bool = True,
     attachment_keys: tuple[str, ...] = (),
     attachment_names: tuple[str, ...] = (),
     image_keys: tuple[str, ...] = (),
@@ -1023,6 +1180,29 @@ def _deliver_lark_inbox_outbound(
             verified_bot_aliases=bot_aliases or {},
         ))
     )
+    receipt_persisted: bool | None = None
+    receipt_persist_error: str | None = None
+    if (
+        verified
+        and record_event_receipt
+        and material_review_event_receipt_enabled(config)
+        and source_message_id
+        and isinstance(source_event, Mapping)
+        and isinstance(source_event.get("event_id"), str)
+        and source_event["event_id"]
+    ):
+        try:
+            record_verified_reply_receipt(
+                config,
+                source_message_id,
+                event_id=source_event["event_id"],
+                provider_receipt=receipt,
+                reply_message_id=reply_message_id,
+            )
+            receipt_persisted = True
+        except (OSError, ValueError) as exc:
+            receipt_persisted = False
+            receipt_persist_error = str(exc) or exc.__class__.__name__
     reaction_cleanup = (
         complete_lark_event_inbox_reactions(
             project=project,
@@ -1039,11 +1219,17 @@ def _deliver_lark_inbox_outbound(
     reaction_cleanup_verified = bool(finalize_reactions and
         reaction_cleanup is not None and reaction_cleanup.get("ok") is True
     )
-    completed = bool(verified and (not finalize_reactions or reaction_cleanup_verified))
+    completed = bool(
+        verified
+        and receipt_persisted is not False
+        and (not finalize_reactions or reaction_cleanup_verified)
+    )
     result = _result(
         status=(
             "sent_verified"
             if completed
+            else "sent_verified_receipt_unrecorded"
+            if verified and receipt_persisted is False
             else "sent_verified_cleanup_pending"
             if verified
             else "sent_unverified"
@@ -1061,6 +1247,8 @@ def _deliver_lark_inbox_outbound(
         blocker=(
             None
             if completed
+            else "lark_inbox_reply_receipt_persistence_failed"
+            if verified and receipt_persisted is False
             else "lark_inbox_reply_reaction_cleanup_pending"
             if verified
             else "lark_inbox_reply_not_verified"
@@ -1069,6 +1257,14 @@ def _deliver_lark_inbox_outbound(
         provider_preview_performed=True,
         provider_preview_verified=True,
     )
+    if receipt_persisted is not None:
+        result["receipt_persisted"] = receipt_persisted
+    if verified and receipt_persisted is False:
+        result["error_code"] = "reply_receipt_persistence_failed"
+        result["error"] = (
+            f"provider reply verified ({reply_message_id or 'ok'}) but local reply receipt persistence failed "
+            f"({receipt_persist_error}); do NOT resend — persist/readback local receipt before ACK"
+        )
     if guidance is not None:
         result["outbound_guidance"] = dict(guidance)
     result["reaction_cleanup_deferred"] = not finalize_reactions
@@ -1097,6 +1293,7 @@ def reply_lark_event_inbox(
     publisher_attempt_recorder: PublisherAttemptRecorder | None = None,
     short_message_limit: int | None = DEFAULT_LARK_TEXT_LIMIT,
     finalize_reactions: bool = True,
+    record_event_receipt: bool = True,
     attachment_keys: tuple[str, ...] = (),
     attachment_names: tuple[str, ...] = (),
     image_keys: tuple[str, ...] = (),
@@ -1149,6 +1346,7 @@ def reply_lark_event_inbox(
         publisher_attempt_recorder=publisher_attempt_recorder,
         short_message_limit=short_message_limit,
         finalize_reactions=finalize_reactions,
+        record_event_receipt=record_event_receipt,
         attachment_keys=attachment_keys,
         attachment_names=attachment_names,
         image_keys=image_keys,
@@ -1173,6 +1371,7 @@ def verify_lark_inbox_reply(
     source_membership_verifier: Callable[[], bool] | None = None,
     source_authority_verifier: SourceAuthorityVerifier | None = None,
     finalize_reactions: bool = True,
+    record_event_receipt: bool = True,
     attachment_keys: tuple[str, ...] = (),
     attachment_names: tuple[str, ...] = (),
     image_keys: tuple[str, ...] = (),
@@ -1341,7 +1540,7 @@ def verify_lark_inbox_reply(
             "blocker": "provider_delivery_mismatch",
         }
     source_message_id = str(message_id or "").strip()
-    source_event = _captured_source_event(config, source_message_id) if reply_placement is not None else None
+    source_event = _captured_source_event(config, source_message_id) if source_message_id else None
     placement_ok = _verify_explicit_placement_readback(
         _read_placement_message(message, reply_placement, runner, base),
         chat_id=chat_id,
@@ -1364,13 +1563,43 @@ def verify_lark_inbox_reply(
             "reply_verified": False,
             "blocker": "provider_verification_unavailable",
         }
-    return _verified_reply_result(project=project, config_path=config_path, message_id=message_id,
-                                  runner=runner, finalize_reactions=finalize_reactions)
+    return _verified_reply_result(
+        project=project, config_path=config_path, config=config,
+        message_id=source_message_id, source_event=source_event,
+        provider_receipt=str(attempt.get("idempotency_key") or preview.get("idempotency_key") or provider_message_id),
+        reply_message_id=provider_message_id, runner=runner, finalize_reactions=finalize_reactions,
+        record_event_receipt=record_event_receipt,
+    )
 
 
-def _verified_reply_result(*, project: str | Path, config_path: str | Path, message_id: str,
-                           runner: CommandRunner, finalize_reactions: bool) -> dict[str, Any]:
+def _verified_reply_result(*, project: str | Path, config_path: str | Path,
+                           message_id: str | None, runner: CommandRunner, finalize_reactions: bool,
+                           config: Mapping[str, Any] | None = None,
+                           source_event: Mapping[str, Any] | None = None,
+                           provider_receipt: str | None = None,
+                           reply_message_id: str | None = None,
+                           record_event_receipt: bool = False) -> dict[str, Any]:
     """Completion still waits for the existing reaction-cleanup owner."""
+    receipt_persisted: bool | None = None
+    if (
+        record_event_receipt
+        and config is not None
+        and material_review_event_receipt_enabled(config)
+        and message_id
+        and isinstance(source_event, Mapping)
+        and isinstance(source_event.get("event_id"), str)
+        and source_event["event_id"]
+        and provider_receipt
+        and reply_message_id
+    ):
+        try:
+            record_verified_reply_receipt(
+                config, message_id, event_id=source_event["event_id"],
+                provider_receipt=provider_receipt, reply_message_id=reply_message_id,
+            )
+            receipt_persisted = True
+        except (OSError, ValueError):
+            receipt_persisted = False
     cleanup = complete_lark_event_inbox_reactions(
         project=project,
         config_path=config_path,
@@ -1378,10 +1607,13 @@ def _verified_reply_result(*, project: str | Path, config_path: str | Path, mess
         execute=True,
         runner=runner,
     ) if finalize_reactions else {"ok": True}
+    ok = cleanup.get("ok") is True and receipt_persisted is not False
     return {
-        "ok": cleanup.get("ok") is True,
+        "ok": ok,
         "verification_performed": True,
         "reply_verified": True,
+        **({"receipt_persisted": receipt_persisted} if receipt_persisted is not None else {}),
+        **({"blocker": "reply_receipt_persistence_failed"} if receipt_persisted is False else {}),
         "reaction_cleanup_verified": finalize_reactions and cleanup.get("ok") is True,
         "reaction_cleanup_deferred": not finalize_reactions,
     }

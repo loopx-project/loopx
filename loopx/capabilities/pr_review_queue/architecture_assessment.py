@@ -18,8 +18,26 @@ ARCHITECTURE_ASSESSMENT: dict[str, Any] = {
     "responsibility_values": ["invariant", "policy", "provider_io", "projection", "local_helper"],
     "mechanism_fields": [
         "mechanism", "responsibility", "owning_boundary", "activation_and_default",
-        "failure_and_recovery", "placement_basis",
+        "failure_and_recovery", "placement_basis", "effect_check",
     ],
+    "effect_check": {
+        "fields": ["verdict", "comparison", "evidence"],
+        "verdict_values": ["aligned", "violated", "not_yet_proven"],
+        "blocking_verdicts": ["violated", "not_yet_proven"],
+        "rule": (
+            "For each mechanisms[] row supply effect_check. Compare the accepted promise with "
+            "the actual effect at its owner. Cite the relevant walkthrough or validation row "
+            "and outcome or gap. Choose the material comparison for that path. For views, hold "
+            "source facts and permissions fixed and compare the same operation with and without "
+            "a read or refresh. Can a cache silently decide who may write? For controls, trace "
+            "each request kind from label to persisted receipt and readback (pause vs cancel, "
+            "defer vs reject). For automatic work, vary subject, executor or opt-in and check "
+            "deduplication, authorization and budget across restart or another entry point. "
+            "Distinguish scoped host guards from shared decisions. Use safe probes or source "
+            "evidence, never unauthorized effects. A material gap is not_yet_proven. Publish "
+            "the decisive difference in reason. Both blocking verdicts preclude APPROVE."
+        ),
+    },
     "publication": {
         "sections": ["改动思路", "我的整体评价"],
         "fields": ["reason", "current_pr_boundary"],
@@ -72,6 +90,8 @@ def check_architecture_assessment(value: object) -> list[str]:
     if decision in contract["blocking_decisions"]:
         blockers.append(f"{key}:blocking_decision")
     if decision == "not_applicable":
+        if value.get("mechanisms") not in (None, []):
+            blockers.append(f"{key}:unexpected_mechanisms")
         return blockers
     require(value, [field for field in contract["applicable_fields"] if field != "mechanisms"], key)
     mechanisms = value.get("mechanisms")
@@ -83,10 +103,22 @@ def check_architecture_assessment(value: object) -> list[str]:
         if not isinstance(mechanism, Mapping):
             blockers.append(f"{prefix}:not_object")
             continue
-        require(mechanism, contract["mechanism_fields"], prefix)
+        require(mechanism, [f for f in contract["mechanism_fields"] if f != "effect_check"], prefix)
         responsibility = mechanism.get("responsibility")
         if not isinstance(responsibility, str) or responsibility not in contract["responsibility_values"]:
             blockers.append(f"{prefix}:invalid_responsibility")
+        effect = mechanism.get("effect_check")
+        effect_key = f"{prefix}:effect_check"
+        if not isinstance(effect, Mapping):
+            blockers.append(f"{effect_key}:not_object")
+            continue
+        spec = contract["effect_check"]
+        require(effect, spec["fields"], effect_key)
+        verdict = effect.get("verdict")
+        if verdict not in spec["verdict_values"]:
+            blockers.append(f"{effect_key}:invalid_verdict")
+        elif verdict in spec["blocking_verdicts"]:
+            blockers.append(f"{effect_key}:blocking_verdict")
     return blockers
 
 

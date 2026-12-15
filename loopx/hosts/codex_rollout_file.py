@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import datetime
 import hashlib
 import json
@@ -9,7 +10,7 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 from ..control_plane.runtime.file_paths import open_binary_read_sharing_delete as open_rollout
 
@@ -18,7 +19,9 @@ _MAX_ROLLOUT_RECORD_BYTES = 16 * 1024 * 1024
 _ROLLOUT_TIMESTAMP = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.(\d{1,9}))?(?:Z|[+-]\d\d:\d\d)')
 
 
-def complete_rollout_records(stream: BinaryIO, *, deadline: float | None = None):
+def complete_rollout_records(
+    stream: BinaryIO, *, deadline: float | None = None,
+) -> Iterator[tuple[bytes, dict[str, Any], dict[str, Any]]]:
     while True:
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError('Failed native rollout readback window closed')
@@ -96,15 +99,14 @@ def read_failed_turn_cursor(path: Path, *, session_id: str, workspace: str,
         if (first.get('type') != 'session_meta' or meta.get('id') != session_id
                 or meta.get('cwd') != workspace):
             raise ValueError('Failed native rollout differs from the bound session')
-        markers = []
+        markers: list[tuple[bytes, str, float, dict[str, Any]]] = []
         for raw, row, payload in records:
             kind = payload.get('type')
-            if row.get('type') != 'event_msg' or kind not in (
+            if row.get('type') != 'event_msg' or not isinstance(kind, str) or kind not in (
                     'task_started', 'task_complete', 'task_completed', 'turn_aborted'):
                 continue
             timestamp = row.get('timestamp')
-            match = _ROLLOUT_TIMESTAMP.fullmatch(timestamp) if isinstance(timestamp, str) else None
-            if match is None:
+            if not isinstance(timestamp, str) or (match := _ROLLOUT_TIMESTAMP.fullmatch(timestamp)) is None:
                 raise ValueError('Failed native rollout requires precise turn timestamps')
             observed = datetime.fromisoformat(timestamp).timestamp()
             # A timestamp truncated to its recorded precision must fit entirely
@@ -127,3 +129,58 @@ def read_failed_turn_cursor(path: Path, *, session_id: str, workspace: str,
         raise ValueError('Native rollout did not record the exact failed turn')
     return {'turn_id': turn_id, 'started_at': started, 'completed_at': ended,
             'record_sha256': hashlib.sha256(started_raw + ended_raw).hexdigest()}
+
+
+def codex_thread_idle_during(
+    home: Path, *, thread_id: str, started_at: datetime, completed_at: datetime,
+) -> bool:
+    """Require a completed native turn before the gap and no records during it.
+
+    Absence of a Chat acknowledgement alone cannot rule out a lost turn/start
+    reply. An incomplete, moved, busy or unrecognized rollout is inconclusive.
+    """
+    from ..codex_app_thread_activity import indexed_active_codex_rollout
+    from ..control_plane.runtime.time import parse_timestamp
+
+    path = indexed_active_codex_rollout(home, thread_id)
+    if not path or started_at >= completed_at:
+        return False
+    with open_rollout(path) as stream:
+        before = os.fstat(stream.fileno())
+        if before.st_size > 32 * 1024 * 1024:
+            return False
+        records = complete_rollout_records(stream, deadline=time.monotonic() + 4)
+        header = next(records, None)
+        if header is None:
+            return False
+        _, first, meta = header
+        stamp = parse_timestamp(first.get("timestamp"))
+        if first.get("type") != "session_meta" or meta.get("id") != thread_id or not stamp or stamp >= started_at:
+            return False
+        idle_before = False
+        active = None
+        for _, row, payload in records:
+            current = parse_timestamp(row.get("timestamp"))
+            if not current or current < stamp or started_at <= current <= completed_at:
+                return False
+            stamp = current
+            if not row.get("type"):
+                return False
+            if row["type"] != "event_msg":
+                continue
+            if payload.get("type") == "task_started":
+                if active or not isinstance(payload.get("turn_id"), str) or not payload["turn_id"]:
+                    return False
+                active = payload["turn_id"]
+                if current < started_at:
+                    idle_before = False
+            elif payload.get("type") in ("task_complete", "task_completed", "turn_aborted"):
+                if not active or active != payload.get("turn_id") or (stamp > completed_at and not idle_before):
+                    return False
+                active = None
+                if current < started_at:
+                    idle_before = True
+        after = path.stat()
+        return (idle_before and active is None and os.path.samestat(before, after)
+                and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns
+                and indexed_active_codex_rollout(home, thread_id) == path)

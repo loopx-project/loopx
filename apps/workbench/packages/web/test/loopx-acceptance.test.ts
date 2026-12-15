@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from '../src/components/GoalAcceptance.js';
+import { AcceptanceTreeAdaptiveCard, GoalAcceptance, UnifiedVerifyTreeExplorer } from '../src/components/GoalAcceptance.js';
 import { GoalDetails } from '../src/components/GoalDetails.js';
-import { criterionStates, displayStatus, parseContract, parseObservation, pickPreparedPlan, resolveAcceptanceTreeView, type Checks } from '../src/loopx/acceptance.js';
+import { criterionStates, displayStatus, parseContract, parseMountedVerifyTree, parseObservation, pickPreparedPlan, resolveAcceptanceTreeView, type Checks } from '../src/loopx/acceptance.js';
+import { t } from '../src/i18n';
 import type { LoopxGoal } from '../src/loopx/status.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -2094,4 +2095,119 @@ test('GoalAcceptance honors L4 plateau budget dispositions across ample probe, f
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;
   }
+});
+
+test('UnifiedVerifyTreeExplorer keys suite rows by relative path and removes deleted colliding short-ID rows on live refresh', async () => {
+  let renderer: ReactTestRenderer | undefined;
+  const initialMounted = parseMountedVerifyTree({
+    schema_version: 'mounted_verify_tree_explorer_v0',
+    local_path_redacted: true,
+    public_pack: null,
+    external_packs: [
+      {
+        pack_id: 'v2-collision-pack',
+        repository: 'example-org/private-verify-trees',
+        tiers: ['L2_private_deep'],
+        access_mode: 'read_write_pr',
+        mount_status: 'mounted_verified',
+        git_head: '1234567890abcdef',
+        manifest_sha256: `sha256:${'a'.repeat(64)}`,
+        description: 'v2 discovery pack with colliding short IDs',
+        suite_count: 3,
+        verified_suite_count: 3,
+        bound_gate_id: 'gate.pack.v2_collision_pack',
+        bound_gate_verdict: 'passed',
+        suites: [
+          { id: 'other', domain: 'L2_private_deep', path: 'suites/test_other.py', sha256_short: 'cccc33333333', lines: 12, sha256_verified: true },
+          { id: 'parser', domain: 'L2_private_deep', path: 'suites/test_parser.py', sha256_short: 'aaaa11111111', lines: 20, sha256_verified: true },
+          { id: 'parser', domain: 'L2_private_deep', path: 'suites/test_parser_tree.py', sha256_short: 'bbbb22222222', lines: 35, sha256_verified: true },
+        ],
+      },
+    ],
+    total_external_packs: 1,
+    total_external_suites: 3,
+    unbound_external_pack_ids: [],
+  });
+  assert.ok(initialMounted);
+
+  const refreshedMounted = parseMountedVerifyTree({
+    schema_version: 'mounted_verify_tree_explorer_v0',
+    local_path_redacted: true,
+    public_pack: null,
+    external_packs: [
+      {
+        pack_id: 'v2-collision-pack',
+        repository: 'example-org/private-verify-trees',
+        tiers: ['L2_private_deep'],
+        access_mode: 'read_write_pr',
+        mount_status: 'mounted_verified',
+        git_head: '1234567890abcdef',
+        manifest_sha256: `sha256:${'b'.repeat(64)}`,
+        description: 'v2 discovery pack after suite refresh',
+        suite_count: 3,
+        verified_suite_count: 3,
+        bound_gate_id: 'gate.pack.v2_collision_pack',
+        bound_gate_verdict: 'passed',
+        suites: [
+          { id: 'a', domain: 'L2_private_deep', path: 'suites/test_a.py', sha256_short: 'dddd44444444', lines: 18, sha256_verified: true },
+          { id: 'other', domain: 'L2_private_deep', path: 'suites/test_other.py', sha256_short: 'cccc33333333', lines: 12, sha256_verified: true },
+          { id: 'parser', domain: 'L2_private_deep', path: 'suites/test_parser_tree.py', sha256_short: 'bbbb22222222', lines: 35, sha256_verified: true },
+        ],
+      },
+    ],
+    total_external_packs: 1,
+    total_external_suites: 3,
+    unbound_external_pack_ids: [],
+  });
+  assert.ok(refreshedMounted);
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(UnifiedVerifyTreeExplorer, { mounted: initialMounted! }));
+    });
+    const listBefore = renderer!.root.findByProps({ className: 'verify-tree-suite-list' });
+    const rowsBefore = listBefore.findAllByType('li');
+    assert.equal(rowsBefore.length, 3);
+    const beforeLabels = rowsBefore.map(li => li.findByType('code').children.join(''));
+    assert.deepEqual(beforeLabels, ['other', 'test_parser.py', 'test_parser_tree.py']);
+
+    await act(async () => {
+      renderer!.update(React.createElement(UnifiedVerifyTreeExplorer, { mounted: refreshedMounted! }));
+    });
+    const listAfter = renderer!.root.findByProps({ className: 'verify-tree-suite-list' });
+    const rowsAfter = listAfter.findAllByType('li');
+    assert.equal(rowsAfter.length, 3, 'live refresh must unmount removed colliding row instead of leaving 4 DOM rows');
+    const afterLabels = rowsAfter.map(li => li.findByType('code').children.join(''));
+    assert.deepEqual(afterLabels, ['a', 'other', 'parser']);
+    const afterJson = JSON.stringify(renderer!.toJSON());
+    assert.equal(afterJson.includes('aaaa11111111'), false, 'deleted test_parser.py digest must not remain after live refresh');
+    assert.equal(afterJson.includes('test_parser.py'), false);
+    assert.ok(afterJson.includes('dddd44444444'));
+    assert.ok(afterJson.includes('bbbb22222222'));
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('a failed plan read can be retried without treating the proposal as absent or executing checks', async context => {
+  let attempts = 0;
+  context.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    assert.notEqual(init?.method, 'POST');
+    if (path.includes('goal-acceptance')) return Response.json({
+      ok: true, goal_id: 'g', provider_revision: 'r', goal_acceptance_contract: { acceptance_tree: rawQuantitativeTree },
+    });
+    return ++attempts === 1 ? Response.json({}, { status: 502 }) : Response.json({ proposals: [proposal()] });
+  });
+  const goal: LoopxGoal = { goalId: 'g', title: 'Guide', status: 'active', activationState: 'active',
+    objective: 'Review the guide', parentId: null, agents: [], lifecyclePhase: null, updatedAt: null };
+  let renderer!: ReactTestRenderer;
+  await act(async () => { renderer = create(React.createElement(GoalAcceptance, { token: undefined, goal })); });
+  context.after(async () => { await act(async () => renderer.unmount()); });
+  assert.ok(renderer.root.findByProps({ 'data-testid': 'acceptance-tree-card' }));
+  const alert = renderer.root.findByProps({ role: 'alert' });
+  assert.ok(alert.children.includes(t('loopx.accept.plan.unavailable')));
+  await act(async () => alert.findByType('button').props.onClick());
+  assert.equal(renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+  assert.ok(renderer.root.find(n => n.type === 'button' && n.children.includes(t('loopx.accept.plan.adopt'))));
+  assert.equal(attempts, 2);
 });

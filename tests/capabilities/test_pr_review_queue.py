@@ -809,17 +809,95 @@ def test_model_queue_does_not_treat_unknown_approval_as_matching(author_only, de
     assert gpt.get("independent_review") == ordinary.get("independent_review")
 
 
-def test_matching_model_request_changes_does_not_count_as_approval():
-    gpt_dissent = _github_model_review(
-        10, login="independent", family="gpt-6.2-sol", state="CHANGES_REQUESTED",
-        source="runtime_reported",
+@pytest.mark.parametrize("author_owned", [False, True])
+def test_matching_model_request_changes_stays_blocking_without_repeating_work(author_owned):
+    from loopx.pr_review import build_pr_review_packet
+
+    dissent = _github_model_review(
+        10, login="shared-review-account" if author_owned else "independent",
+        family="gpt-6.2-sol", state="CHANGES_REQUESTED", source="runtime_reported",
     )
-    pr = _github_model_pr([gpt_dissent], reviewDecision="CHANGES_REQUESTED")
-    ordinary = _model_queue_row(pr, family=None)
-    gpt = _model_queue_row(pr)
-    assert gpt["review_action_kind"] == "rereview_pull_request_exact_head"
-    assert gpt["review_conclusion"] == ordinary["review_conclusion"]
-    assert gpt["review_conclusion"]["verdict"] == "REQUEST_CHANGES"
+    if author_owned:
+        dissent["state"] = "COMMENTED"
+        dissent["body"] = dissent["body"].replace(
+            "Approval conclusion (author-owned PR; GitHub blocks formal self-approval)",
+            "Request changes conclusion (author-owned PR; GitHub blocks formal self-review)",
+        )
+    pr = _github_model_pr([dissent], reviewDecision="CHANGES_REQUESTED")
+    row = _model_queue_row(pr)
+    assert row["review_conclusion"] == _model_queue_row(pr, family=None)["review_conclusion"]
+    assert row["review_conclusion"]["valid"] and row["review_conclusion"]["verdict"] == "REQUEST_CHANGES"
+    assert row["review_action_kind"] is None and row["review_plan"] is None
+    assert row["evidence_commands"] == []
+    assert _model_queue_row(pr, family="gemini")["review_action_kind"] == "rereview_pull_request_exact_head"
+    audit = build_pr_review_packet(
+        pull_requests=[pr], repository="example/project", reviewer_login="shared-review-account",
+        reviewer_model_family="gpt", source="fixture", limit=1,
+        fresh_audit_exact_heads=["1@" + "1" * 40],
+    )
+    assert audit["pull_requests"][0]["review_action_kind"] == "audit_pull_request_exact_head"
+
+    concern = _github_model_review(11, login="other", family="Gemini", state="CHANGES_REQUESTED")
+    reopened = _model_queue_row(_github_model_pr([dissent, concern]))
+    assert reopened["review_action_kind"] == "rereview_pull_request_exact_head"
+    assert reopened["review_conclusion"]["reviewer"] == "other"
+
+
+@pytest.mark.parametrize("boundary", ["bot", "association", "unknown", "dismissed", "old", "predates"])
+def test_unqualified_dissent_does_not_suppress_review(boundary):
+    review = _github_model_review(
+        10, login="peer", family="gpt-6.2-sol", state="CHANGES_REQUESTED", source="runtime_reported",
+    )
+    pr = _github_model_pr([review], reviewDecision="CHANGES_REQUESTED")
+    if boundary == "bot":
+        review["author"]["is_bot"] = True
+    elif boundary == "association":
+        review["authorAssociation"] = "NONE"
+    elif boundary == "unknown":
+        review["body"] = review["body"].split("\n\n", 1)[1]
+    elif boundary == "dismissed":
+        review["state"] = "DISMISSED"
+    elif boundary == "old":
+        pr["headRefOid"] = "2" * 40
+    else:
+        pr["commits"] = [{"oid": pr["headRefOid"], "committedDate": "2026-10-02T00:00:00Z"}]
+    assert _model_queue_row(pr)["review_action_kind"] == "rereview_pull_request_exact_head"
+
+
+@pytest.mark.parametrize("direction,expected", [("forward", [3, 4]), ("reverse", [4, 3])])
+@pytest.mark.parametrize("multi_repo", [False, True])
+def test_review_slots_skip_dissent_and_keep_readiness_as_fallback(direction, expected, multi_repo):
+    from loopx.pr_review import build_pr_review_packet
+
+    repos = ["example/first", "example/second"]
+    prs = []
+    for number, state in enumerate(["CHANGES_REQUESTED", "APPROVED", None, None], 1):
+        head = f"{number:040x}"
+        reviews = [_github_model_review(
+            10, login="peer", family="gpt-6.2-sol", state=state, sha=head, source="runtime_reported",
+        )] if state else []
+        prs.append(_github_model_pr(reviews, number=number, headRefOid=head,
+                                    repository=repos[int(multi_repo and number > 2)], createdAt=f"2026-09-0{number}T00:00:00Z"))
+    options = dict(repository=repos[0], repositories=repos if multi_repo else [], review_order=direction)
+
+    def packet(limit):
+        return build_pr_review_packet(
+            **options, pull_requests=prs, reviewer_login="shared-review-account",
+            reviewer_model_family="gpt", source="fixture", limit=limit, state_filter="open",
+        )
+
+    assert [item["number"] for item in packet(2)["review_sequence"]] == expected
+    full = packet(4)
+    assert [item["number"] for item in full["review_sequence"]] == [*expected, 2]
+    previous = None
+    for index, number in enumerate([*expected, 2]):
+        previous = build_pull_request_review_queue_observation(
+            **options, pull_requests=full["pull_requests"], result_completeness=full["result_completeness"],
+            previous_observation=previous, handled_exact_heads=[f"{n}@{n:040x}" for n in expected[:index]],
+        )
+        assert previous["candidate"]["number"] == number
+        assert previous["review_backlog"]["actionable_unhandled_count"] == 3 - index
+        assert not previous["write_authority_granted"]
 
 
 @pytest.mark.parametrize("shared_login", [True, False])

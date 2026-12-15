@@ -192,3 +192,44 @@ def test_independent_acceptance_replan_does_not_reopen_a_settled_monitor_streak(
     fresh = _guard(call, "turn-after-another-poll")["autonomous_replan_obligation"]
     assert fresh["triggers"][0]["kind"] == "monitor_no_change_streak"
     assert fresh["triggers"][0]["run_count"] == 6
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("progress_scope", ["normal", "dependency_observation"])
+def test_replan_with_due_monitor_only_advertises_the_bound_duty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, progress_scope: str,
+) -> None:
+    monitor = quota_todo_item(
+        todo_id="todo_watch", title="Observe an external change", archive_state="active",
+        task_class="continuous_monitor", claimed_by=AGENT, action_kind="monitor",
+        target_key="external-change", cadence="30m", next_due_at="2000-01-01T00:00:00Z",
+        watch_only="true",
+    )
+    call, _, index = _fixture(tmp_path, monkeypatch, provider, initial_todos=[monitor],
+                              later_vision=True, future_monitor=False)
+    if progress_scope == "dependency_observation":
+        rows = [json.loads(line) for line in index.read_text(encoding="utf-8").splitlines() if line.strip()]
+        for row in rows:
+            row["progress_scope"] = "dependency_observation"
+        index.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    first = _guard(call)
+    replay = _guard(call)
+    assert first["heartbeat_receipt"]["settlement_identity"] == replay["heartbeat_receipt"]["settlement_identity"]
+    for packet in (first, replay):
+        assert packet["heartbeat_receipt"]["settlement_identity"]["binding_kind"] == "autonomous_replan"
+        assert packet["execution_obligation"]["kind"] == "autonomous_replan_required"
+        assert packet["selected_todo"] is None
+        assert packet["agent_todo_summary"]["monitor_due_count"] == 1
+        lane = packet.get("work_lane_contract") or {}
+        assert not lane.get("must_attempt_work")
+        assert lane.get("obligation") != "attempt_due_monitor"
+
+    rejected = call("quota", "monitor-poll", "--goal-id", GOAL, "--agent-id", AGENT,
+                    "--turn-instance-id", TURN, "--todo-id", monitor["todo_id"],
+                    "--result-hash", "synthetic-observation", "--use-current-task-lease",
+                    "--execute", expected_code=1)
+    assert rejected["error_code"] == "heartbeat_receipt_identity_conflict"
+    saved = call("todo", "list", "--goal-id", GOAL, "--todo-id", monitor["todo_id"])["todo"]
+    assert saved["next_due_at"] == monitor["next_due_at"]
+    assert not saved.get("last_checked_at")

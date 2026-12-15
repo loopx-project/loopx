@@ -60,6 +60,16 @@ def compact_planning_candidate(value: Mapping[str, Any]) -> dict[str, Any] | Non
     return compacts[0] if compacts else None
 
 
+def actionable_advancement(item: Mapping[str, Any], agent_id: str) -> bool:
+    """Read the same Quota source facts for a planning packet and a full-lane wake."""
+    owner = normalize_todo_claimed_by(item.get("claimed_by"))
+    return (
+        (owner is None or owner == agent_id)
+        and todo_item_task_class(item) == TODO_TASK_CLASS_ADVANCEMENT
+        and todo_item_is_actionable_open(item)
+    )
+
+
 def _raw_runnable_action_candidates(
     *,
     agent_id: str,
@@ -95,12 +105,7 @@ def _raw_runnable_action_candidates(
             if not isinstance(item, Mapping):
                 continue
             candidate = dict(item)
-            claimed_by = normalize_todo_claimed_by(candidate.get("claimed_by"))
-            if (
-                not todo_item_is_actionable_open(candidate)
-                or todo_item_task_class(candidate) != TODO_TASK_CLASS_ADVANCEMENT
-                or (claimed_by is not None and claimed_by != agent_id)
-            ):
+            if not actionable_advancement(candidate, agent_id):
                 continue
             todo_id = normalize_todo_id(candidate.get("todo_id"))
             if not todo_id or not protocol_action_text(candidate.get("text"), limit=500) or todo_id in seen:

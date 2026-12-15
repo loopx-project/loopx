@@ -426,7 +426,10 @@ def test_ordinary_goal_replans_after_first_todo_and_delivers_the_missing_section
         assert result.returncode == 0, result.stdout + result.stderr
         return json.loads(read_cli_context_for_oracle(result.stdout)[0])
 
-    review = read_action(decision["replan_action_packet"]["review"])
+    # The full captured decision can carry the inline packet. Read its staged CLI view.
+    from loopx.control_plane.quota.turn_envelope import project_captured_replan_cli_view
+    entry = project_captured_replan_cli_view(decision)
+    review = read_action(entry["replan_action_packet"]["review"])
     writeback = read_action(review["next"]["writeback"])
     stride = {**writeback["stride_control"]["minimal_example"],
         "basis": "unexplained_gap", "action": "verify", "axes": {
@@ -507,3 +510,54 @@ def test_ordinary_goal_replans_after_first_todo_and_delivers_the_missing_section
         before = marker.read_bytes()
         assert worker.run_worker(args) == 0
         assert marker.read_bytes() == before, "the completed ordinary Goal must not dispatch the Host again"
+
+
+def test_host_creation_rejects_named_member_on_ordinary_chat_endpoint(environment, app):
+    _, _, _, project, _ = environment
+    _, request, _ = app
+    rejected = preview_goal(request, expected_status=400, open_session=False, agent_id="chat-only",
+                            managed_agent_id="cart-reviewer", permission="workspace_write_on_confirmation")
+    assert "managed" in rejected["error"]
+    assert not any(row["id"] == "report" for row in json.loads((project / ".loopx/registry.json").read_text())["goals"])
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_host_creation_binds_member_not_endpoint_after_lost_completion(environment, app, monkeypatch, provider):
+    from loopx.agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
+    from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
+    from loopx.control_plane.goals import acceptance
+
+    configure, _, _, project, runtime = environment
+    store, request, _ = app
+    configure(provider, mode="hard_lease")
+    proposal = preview_goal(request, open_session=False, managed_agent_id="cart-reviewer",
+                            permission="workspace_write_on_confirmation")
+    proposal_id = proposal["proposal_id"]
+    assert proposal["normalized_parameters"]["managed_agent_id"] == "cart-reviewer"
+    path = f"/api/actions/{proposal_id}/apply"
+    original = acceptance.refine_goal_outcome
+
+    def lose_receipt(**kwargs):
+        original(**kwargs)
+        raise OSError("response lost after commit")
+
+    with monkeypatch.context() as m:
+        m.setattr(acceptance, "refine_goal_outcome", lose_receipt)
+        assert request(path, {})[0] == 424
+    steps = store.load(proposal_id)["checkpoint"]["steps"]
+    assert steps["agent_bound"]["agent_id"] == "cart-reviewer"
+    authority = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="report", include_leases=True)
+    assert [item["claimed_by"] for item in authority["todos"]] == ["cart-reviewer"]
+    code, applied = request(path, {})
+    assert code == 200, applied
+    ids = applied["proposal"]["receipt"]["resource_ids"]
+    assert ids["managed_agent_id"] == "cart-reviewer" and ids["agent_id"] == "codex"
+    assert ids["channel_id"] == "agent.cart-reviewer" and "session_id" not in ids
+    assert ids["todo_ids"] == steps["todos_created"]["todo_ids"]
+    registry = project / ".loopx/registry.json"
+    assert list(registered_agent_ids_for_goal(load_goal_from_registry(registry, "report"))) == ["cart-reviewer"]
+    contract = inspect_goal_acceptance(registry_path=registry, runtime_root=str(runtime),
+                                       goal_id="report", agent_id="cart-reviewer")["goal_acceptance_contract"]
+    [outcome] = contract["outcome_requirements"]["outcomes"]
+    assert outcome["owner_agent_id"] == "cart-reviewer" and outcome["todo_ids"] == ids["todo_ids"]
+    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="report", include_leases=True) == authority

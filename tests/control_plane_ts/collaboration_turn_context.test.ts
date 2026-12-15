@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {selectionInbox} from "../../loopx/control_plane/quota/progressive_context.ts";
 import {projectDelegationTurnItems, projectDelegationTurnContext} from "../../loopx/control_plane/collaboration/turn_context.ts";
 const request = {request_id: "a".repeat(64), agent_id: "worker", purpose: "Qualify the current artifact"};
 const observation = (patch: object = {}) => ({direction: "incoming", request,
@@ -76,6 +77,28 @@ test("watchdog agenda retains an assessment from a later batch without changing 
   assert.equal(watchdog.items[0].step, "assess_request");
   assert.equal(watchdog.items.length, ordinary.items.length);
   assert.equal(watchdog.incoming_count, 151);
+});
+
+test("the read-only Turn selector sees Quota attention even when prior deliveries fill the page", () => {
+  const read = {kind: "operator_inbox", source: "turn_start_capability_hook", capability_id: "manager-context",
+    hook_id: "manager.context_inbox", ordering: "before_work", command: "loopx manager-inbox read --attention-only"};
+  const delivered = Array.from({length: 21}, (_, index) => observation({
+    request: {...request, source_kind: "peer", request_id: index.toString(16).padStart(64, "0"), purpose: "Already sent"},
+    receipt: {...settled, recorded_decision: "adopt"}, results: [{...conclusion, status: "delivered"}],
+  }));
+  const content = projectDelegationTurnContext({
+    batches: [projectDelegationTurnItems({observations: [...delivered, observation()]})],
+    scan_complete: true, unavailable_count: 0, read_command: read.command, observed_at: "2026-01-01T00:00:00Z",
+  });
+  const source = {...read, content};
+  const packet = {agent_id: "worker", required_reads: [read], sources: [source]};
+  assert.deepEqual(selectionInbox(packet), {incoming_delegations: {items: [
+    {request_id: request.request_id, request_revision: 1, step: "review_request_work"},
+  ], omitted_count: 0}});
+  assert.deepEqual(selectionInbox({...packet, required_reads: []}), {});
+  assert.deepEqual(selectionInbox({...packet, agent_id: "another"}), {});
+  assert.deepEqual(selectionInbox({...packet, sources: [source, source]}), {});
+  assert.deepEqual(selectionInbox({...packet, sources: [{...source, command: "different"}]}), {});
 });
 
 test("an original conversation retains its typed address instead of inventing a Goal receiver", () => {
@@ -203,6 +226,29 @@ test("only independent incoming work reaches planning, including beyond the visi
   assert.throws(() => projectDelegationTurnContext({batches: [{...batch, planning_request: {}}]}));
 });
 
+test("only a complete, current unsupplied intake may wake an otherwise retained lane", () => {
+  const prior = observation({todo_ids: [], receipt: {kind: "pending"}});
+  const newer = {...request, request_id: "b".repeat(64)};
+  const unsupplied = observation({request: newer, todo_ids: [], unsupplied: true, receipt: {kind: "pending",
+    request_control_view: {revision: 3, control_state: "active"}}});
+  const batch = (...observations: object[]) => projectDelegationTurnItems({observations});
+  const plan = (batches: object[], patch = {}) => {
+    const result = projectDelegationTurnContext({batches, scan_complete: true, unavailable_count: 0, ...patch});
+    return (result.unfinished_delegations as Record<string, unknown>).planning_request;
+  };
+  const expected = {agent_id: "worker", request_id: newer.request_id, request_revision: 3};
+  for (const batches of [[batch(prior, unsupplied)], [batch(unsupplied, prior)],
+    [batch(...Array.from({length: 128}, () => prior)), batch(unsupplied)]]) {
+    assert.deepEqual(plan(batches), {...expected, unsupplied: true});
+    assert.deepEqual(plan(batches, {unavailable_count: 1}), expected);
+    assert.deepEqual(plan(batches, {scan_complete: false}), expected);
+  }
+  for (const change of [{direction: "outgoing"}, {todo_ids: ["todo_artifact"]}, {evidence_unavailable: true}]) {
+    assert.equal(plan([batch({...unsupplied, ...change})]), undefined);
+  }
+  assert.deepEqual(plan([batch({...unsupplied, unsupplied: false})]), expected);
+});
+
 test("waiting requests remain visible while fresh intake takes precedence across batches", () => {
   const remainingWork = {summary: "Verify the second artifact", resume_when: "The requester sends it"};
   const waiting = observation({todo_ids: [], receipt: {kind: "awaiting_conclusion", recorded_decision: "adopt",
@@ -223,4 +269,54 @@ test("waiting requests remain visible while fresh intake takes precedence across
   assert.deepEqual(context([batch([fresh, adopted, waiting])]).planning_request, expected);
   assert.deepEqual(context([batch([waiting, adopted]), batch([fresh])]).planning_request, expected);
   assert.deepEqual(context([batch([fresh]), batch([adopted, waiting])]).planning_request, expected);
+});
+
+test("incoming_attention prioritizes assess_request across batches, stays bounded without prose, and rejects inconsistent counts", () => {
+  const mkId = (hex: string) => hex.padStart(64, "0");
+  const adoptedRows = Array.from({length: 4}, (_, i) => observation({
+    request: {...request, request_id: mkId(`a${i + 1}`), purpose: "Long private request body ".repeat(10)},
+    receipt: {kind: "awaiting_conclusion", recorded_decision: "adopt"},
+  }));
+  const freshRow = observation({
+    request: {...request, request_id: mkId("f1"), source_agent_id: "steward", purpose: "Fresh steward request"},
+    receipt: {kind: "pending", recorded_decision: null},
+    todo_ids: ["todo_1"],
+  });
+  const returnRow = observation({
+    request: {...request, request_id: mkId("e1")},
+    receipt: {kind: "awaiting_conclusion", recorded_decision: "defer"},
+  });
+  const batch1 = projectDelegationTurnItems({observations: adoptedRows}) as Record<string, any>;
+  const batch2 = projectDelegationTurnItems({observations: [returnRow, freshRow]}) as Record<string, any>;
+
+  assert.equal(batch1.incoming_attention.count, 4);
+  assert.equal(batch1.incoming_attention.omitted_count, 0);
+  assert.equal(batch1.incoming_attention.items[0].purpose, undefined, "incoming_attention must omit prose");
+
+  const merged = projectDelegationTurnContext({
+    batches: [batch1, batch2],
+    scan_complete: true,
+    unavailable_count: 0,
+  }).unfinished_delegations as Record<string, any>;
+
+  assert.equal(merged.incoming_attention.count, 6);
+  assert.equal(merged.incoming_attention.items.length, 4);
+  assert.equal(merged.incoming_attention.omitted_count, 2);
+  assert.equal(merged.incoming_attention.items[0].request_id, mkId("f1"));
+  assert.equal(merged.incoming_attention.items[0].step, "assess_request");
+  assert.equal(merged.incoming_attention.items[0].decision, null);
+  assert.equal(merged.incoming_attention.items[0].source_agent_id, "steward");
+  assert.deepEqual(merged.incoming_attention.items[0].todo_ids, ["todo_1"]);
+  assert.equal(merged.incoming_attention.items[1].request_id, mkId("e1"));
+  assert.equal(merged.incoming_attention.items[1].step, "return_answer");
+
+  assert.throws(() => projectDelegationTurnContext({
+    batches: [{
+      items: [], incoming_count: 2, outgoing_count: 0,
+      incoming_attention: {count: 2, items: [batch2.incoming_attention.items[0]], omitted_count: 0},
+      return_attention: {count: 0, items: [], omitted_count: 0},
+    }],
+    scan_complete: true,
+    unavailable_count: 0,
+  }), /invalid delegation incoming attention/);
 });

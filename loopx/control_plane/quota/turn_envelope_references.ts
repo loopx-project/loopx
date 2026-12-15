@@ -10,6 +10,7 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { jsonObject, requireJsonObject, requireStringLiteral, type JsonObject } from "../runtime_decode.ts";
 import { assertInteractionRequiredReads, decodeInteractionContract, selectedWorkTodoId } from "../work_items/interaction_contract.ts";
 import { REPLAN_SETTLEMENT_CONTRACT_SCHEMA } from "../work_items/replan_settlement.ts";
+import { LIVE_STRIDE_STRATEGY, strideControlContract } from "../work_items/stride_policy.ts";
 import {
   contextProjectionChanges, contextProjectionIdentity, contextProjectionRetainFields,
   contextSourceIdentity, resolveQuotaSummaryLanes, type ProjectionSourceValues,
@@ -18,7 +19,7 @@ import { EFFECTIVE_ACTIONS, EffectiveAction } from "./effective_action.generated
 import { scopedOrdinaryWorkYardstick, scopedReplanMetaGoalMeasurements, scopedReplanYardstickComparison } from "./progressive_context.ts";
 import { resolveSettlementWorkspaceRequirement } from "./settlement_workspace_causality.ts";
 import {
-  capturedSuggestedOutcomeIds, projectReplanSuccessorOutcomeUpdate, SCOPED_OUTCOME_THRESHOLD,
+  capturedHostReader, capturedSuggestedOutcomeIds, projectReplanSuccessorOutcomeUpdate, SCOPED_OUTCOME_THRESHOLD,
 } from "./turn_envelope_scoping.ts";
 import {
   CLI_VISION_AUDIT_REFERENCE, COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalValue,
@@ -811,16 +812,19 @@ export function replanGoalContext(payload: JsonObject, reads: JsonObject | null,
   }
   const outcomes = new Map<string, JsonObject>();
   for (const [outcome, ref] of refs) outcomes.set(ref, outcome);
-  function indexedGoal(core: JsonObject, captured: JsonObject[]): JsonObject {
+  function indexedGoal(core: JsonObject, captured: JsonObject[], field = "acceptance_contract", source = core): JsonObject {
     if (!captured.length) return core;
-    const originalAcceptance = jsonObject(core.acceptance_contract) ?? {};
-    const acceptance = retain({...originalAcceptance}, originalAcceptance);
+    const originalAcceptance = jsonObject(core[field]) ?? {};
+    // The progressive view can be a copy. Bind moved scalar metadata to the
+    // registered capture, just as the staged review reader does.
+    const donor = jsonObject(source[field]) ?? originalAcceptance;
+    const acceptance = retain({...originalAcceptance}, donor);
     const requirements = jsonObject(acceptance.outcome_requirements) ?? {};
     const {outcomes: _outcomes, ...metadata} = requirements;
     delete acceptance.outcome_requirements;
-    return retain({...core, acceptance_contract: acceptance,
+    return retain({...core, [field]: acceptance,
       outcome_requirements_index: retain({...metadata, outcome_refs: captured.map(outcome => refs.get(outcome)!)},
-        requirements)}, core);
+        jsonObject(donor.outcome_requirements) ?? requirements)}, source);
   }
   const core = indexedGoal(resolvedCore, coreOutcomes);
   if (resolvedHorizon) {
@@ -845,7 +849,24 @@ export function replanGoalContext(payload: JsonObject, reads: JsonObject | null,
         outcome, ["id", "objective", "revision"]);
     }),
   } : null;
-  return {core, horizon, outcomes, acceptanceIndex, ambiguous};
+  // A source can have the same outcome IDs but different ownership or
+  // revisions. Link only the very objects registered by the acceptance reader.
+  function indexInlineAcceptance(parent: JsonObject, field: string, source: JsonObject): JsonObject {
+    // Progressive presentation can already have replaced evidence with
+    // pointers. Resolve the registered carrier at the original path.
+    const contract = jsonObject(source[field]);
+    const requirements = jsonObject(contract?.outcome_requirements);
+    if (!contract || !requirements || !Array.isArray(requirements.outcomes)
+        || Object.hasOwn(source, field + "_ref") || Object.hasOwn(source, "outcome_requirements_index")
+        || Object.hasOwn(contract, "outcome_requirements_ref") || Object.hasOwn(requirements, "outcome_refs")
+        || !requirements.outcomes.every(row => refs.has(row))) return parent;
+    const visible = jsonObject(jsonObject(parent[field])?.outcome_requirements);
+    if (!Array.isArray(visible?.outcomes) || visible.outcomes.length !== requirements.outcomes.length
+        || Object.hasOwn(parent, "outcome_requirements_index") || Object.hasOwn(visible, "outcome_refs")) return parent;
+    const indexed = indexedGoal(parent, requirements.outcomes, field, source);
+    return Buffer.byteLength(JSON.stringify(indexed)) < Buffer.byteLength(JSON.stringify(parent)) ? indexed : parent;
+  }
+  return {core, horizon, outcomes, acceptanceIndex, ambiguous, indexInlineAcceptance};
 }
 
 /** Applicability of Explore's existing attachment owner, shared by complete
@@ -1297,6 +1318,43 @@ function projectReplanView(
     "evidence_read_action_template", "uncovered_frontier", "backlog_hygiene"]);
   retain(review, obligation, ["triggers"]);
   return retain(review, packet, ["planning_guidance"]);
+}
+
+/** Review carries decision_value_review and writeback carries the authoring
+ * fields. Keep planning guidance, followthrough and Explore data inline. */
+export function stagedHostReplanIndex(
+  decision: JsonObject, view: JsonObject, request: JsonObject, precision?: ReplanReadPrecision,
+): ((parent: JsonObject, field: string, source: JsonObject) => JsonObject) | null {
+  if (decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) return null;
+  const header = object(request.complete_host_request);
+  const reader = capturedHostReader(header, request.model_context_reader_argv);
+  if (!reader) return null;
+  const stages = object(object(header.detail_ref).replan_action_packet);
+  const reads = replanReadCommands(decision, reader.path, reader.argv);
+  if (!reads || stages.review !== reads.review || stages.writeback !== reads.writeback) return null;
+  const packet = object(view.replan_action_packet);
+  const obligation = object(view.autonomous_replan_obligation);
+  const context = object(obligation.replan_context);
+  if (packet.schema_version !== "replan_action_packet_v0" || obligation.schema_version !== "autonomous_replan_obligation_v0"
+      || context.schema_version !== "replan_context_v0" || context.stride_strategy !== LIVE_STRIDE_STRATEGY
+      || !packet.obligation_id || packet.obligation_id !== obligation.obligation_id
+      || packet.obligation_id !== context.obligation_id) return null;
+  // Older or extended instructions may have additional clauses. Never
+  // substitute freshly generated text for the recorded decision.
+  const stride = jsonObject(object(decision.replan_action_packet).stride_control);
+  if (!stride || !isDeepStrictEqual(packet.stride_control, stride)) return null;
+  const identity = precision?.identity ?? contextSourceIdentity(decision, request.source_number_tokens);
+  if (identity(stride, ["replan_action_packet", "stride_control"]) !==
+      identity(strideControlContract(context, packet.obligation_id), [])) return null;
+  // Preserve a shared inline donor if a retained Goal or work source still
+  // points at it. The summary and horizon are read from the original file.
+  const bound = (parent: JsonObject, key: string) => Object.hasOwn(parent, key + "_ref") ||
+    Object.hasOwn(object(parent[key]), "outcome_requirements_ref");
+  const sources = object(object(object(view.interaction_contract).agent_channel).work_context).sources;
+  if (bound(object(context.core_goal), "acceptance_contract") ||
+      (Array.isArray(sources) && sources.some(row => row?.source === "goal_acceptance"
+        && bound(object(row.content), "goal_acceptance_contract")))) return parent => parent;
+  return replanGoalContext(decision, reads, undefined, precision).indexInlineAcceptance;
 }
 
 export function replanActionPacket(payload: JsonObject, reads = replanReadCommands(payload)): JsonObject | null {

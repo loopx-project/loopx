@@ -7,7 +7,7 @@ import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
 
 let daemon, browser;
 before(async () => {
-  daemon = await startDaemon(); browser = await launchBrowser();
+  daemon = await startDaemon({ LOOPX_WORKBENCH_PREVIEW_ORIGINS: 'http://[::1]:5173' }); browser = await launchBrowser();
   writeFileSync(join(daemon.workdir, 'design.html'), '<!doctype html><html data-variant="one-slot"><head><meta name="viewport" content="width=device-width"><style>body{font:16px system-ui;padding:24px;color:#222;background:#eee}button{padding:12px}@media(prefers-color-scheme:dark){body{color:#eee;background:#222}}</style></head><body><h1>离线状态设计</h1><button id="target" onclick="this.textContent=\'should not execute\'">devbox ○</button><p>右侧只显示一个点</p></body></html>');
 });
 after(async () => { await browser?.close(); await daemon?.stop(); });
@@ -82,5 +82,22 @@ test('a standalone playground uses the same picker and Hub storage', { timeout: 
     await page.unroute(`**/api/threads/${thread.id}/preview-notes`);
     await page.getByRole('button', { name: '保存注释', exact: true }).click();
     await page.getByRole('button', { name: '发送批注 2', exact: true }).waitFor();
+
+    // An unapproved non-loopback origin renders an actionable alert instead of a CSP-blocked iframe,
+    // and the annotation bar exits Loading into the unavailable state instead of hanging indefinitely.
+    await page.goto(`${daemon.base}/#/thread/${thread.id}?preview=${encodeURIComponent('https://unapproved.example/app')}`);
+    const alert = page.locator('.preview .panel-error[role="alert"]');
+    await alert.waitFor();
+    assert.ok((await alert.innerText()).includes('https://unapproved.example'));
+    assert.equal(await page.locator('.preview-frame').count(), 0);
+    await page.locator('.preview-annotation-status').getByText('此页面暂不支持批注', { exact: true }).waitFor();
+
+    // Configured IPv6 bracketed origins cannot be represented in CSP3 frame-src and also fall back to New tab
+    // without leaving the annotation bar stuck on Loading.
+    await page.goto(`${daemon.base}/#/thread/${thread.id}?preview=${encodeURIComponent('http://[::1]:5173/app')}`);
+    await alert.waitFor();
+    assert.ok((await alert.innerText()).includes('http://[::1]:5173'));
+    assert.equal(await page.locator('.preview-frame').count(), 0);
+    await page.locator('.preview-annotation-status').getByText('此页面暂不支持批注', { exact: true }).waitFor();
   } finally { await context.close(); await new Promise(resolve => server.close(resolve)); }
 });

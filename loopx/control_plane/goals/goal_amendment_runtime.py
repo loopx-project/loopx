@@ -95,9 +95,22 @@ def _execute_goal_amendment(
             gate_path = source_turn_effect_gate_path(registry_path, goal_id)
             gate = json.loads(gate_path.read_text(encoding="utf-8")) if gate_path.exists() else None
             agents = registered_agent_ids_for_goal(goal)
-            derived = _derive_open_replan_obligation_inventory(runtime_root=root, goal_id=goal_id,
-                goal=goal, state_text="", goal_ref=goal_ref)
-            obligations = _open_replan_obligation_inventory(goal_id=goal_id, registered_agents=agents, status_item=derived)
+            if operation in {"receipt", "request_basis"} or goal_ref != lock_goal_ref:
+                derived = {}
+                obligations = []
+            else:
+                derived = _derive_open_replan_obligation_inventory(
+                    runtime_root=root,
+                    goal_id=goal_id,
+                    goal=goal,
+                    state_text="",
+                    goal_ref=goal_ref,
+                    registry_path=registry_path,
+                    source_admission=admission,
+                )
+                obligations = _open_replan_obligation_inventory(
+                    goal_id=goal_id, registered_agents=agents, status_item=derived,
+                )
             births = [row for row in registry.get("lifetime_receipts", [])
                 if row.get("schema_version") == "loopx_goal_creation_receipt_v1" and row.get("goal_ref") == goal_ref]
             commitments = births[0].get("root_commitments") if len(births) == 1 else None

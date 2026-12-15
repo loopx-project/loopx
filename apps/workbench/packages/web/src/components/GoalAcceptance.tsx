@@ -1,9 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useContext, useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
+import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
+import type { LoopxGoalDetail } from '../loopx/goal-detail';
+import { goalDisplayTitle, isRedundantGoalSummary } from '../loopx/goal-summary';
+import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
+import { IconChevron } from './icons';
 import {
   adoptPlan,
   bindMountedVerifyTreePacks,
   criterionStates,
+  gateCounts,
   displayStatus,
   operateAcceptance,
   PAIRED_ABBA_VARIANCE_THRESHOLD,
@@ -23,10 +29,93 @@ import {
   type PreparedPlan,
   type Readback,
 } from '../loopx/acceptance';
+import type { HomeTarget } from '../loopx/goal-home';
 import type { LoopxGoal } from '../loopx/status';
 import { Dialog } from './Dialog';
 
 const REFRESH_MS = 15000;
+
+interface ProgressProps {
+  data: GoalSurfaceDataModel;
+  detail?: LoopxGoalDetail;
+}
+
+/** Reader-owned, read-only evidence remains visible even under a saved custom layout. */
+export function GoalVerification({ data, detail, tree }: ProgressProps & { tree: AcceptanceTreeView | null }) {
+  return <>
+    {tree && <AcceptanceTreeAdaptiveCard tree={tree} editorial />}
+    {data.mountedVerifyTree && <UnifiedVerifyTreeExplorer mounted={data.mountedVerifyTree} />}
+    {data.deliveryChecks && <DeliveryChecks data={data} detail={detail} />}
+  </>;
+}
+
+export function DeliveryChecks({ data, detail }: ProgressProps) {
+  const actions = useContext(GoalItemActions);
+  const tasks = data.executionTasks;
+  const guards = data.verifySummary?.guards ?? [];
+  const todos = detail ? [...detail.userTodos.items, ...detail.agentTodos.items] : [];
+  const rows = (data.deliveryChecks ?? []).filter(row => row.source !== 'core' || !tasks
+    || row.group !== 'other' || !isRedundantGoalSummary(detail?.title ?? data.goal.title, row.title));
+  const core = rows.filter(row => row.source === 'core');
+  const total = core.length + (tasks?.total ?? 0);
+  const done = core.filter(row => row.group === 'completed').length + (tasks?.completed ?? 0);
+  const groups = [
+    ['failed', 'loopx.delivery.blocked'], ['awaitingReview', 'loopx.delivery.awaitingReview'],
+    ['running', 'loopx.delivery.inProgress'], ['other', 'loopx.delivery.remaining'], ['completed', 'loopx.tasks.state.done'],
+  ] as const;
+  if (data.mountedVerifyTree && !tasks && !guards.length) return null;
+  return <section className="gs-card gs-delivery" data-testid="goal-delivery">
+    <div className="gs-between">
+      <h3 className="gs-title">{t(data.mountedVerifyTree ? 'loopx.delivery.results' : 'loopx.delivery.title')}</h3>
+      {!!total && <span className="gs-meta">{t('loopx.delivery.ratio', done, total)}</span>}
+    </div>
+    {guards.map((guard, i) => <details className="gs-check-text" key={i}>
+      <summary><span>{guard.reason || guard.evidenceRequired}</span><IconChevron open size={15} /></summary>
+      <div className="gs-check-body">
+        {guard.reason && <p>{guard.evidenceRequired}</p>}
+        <DiscussItem inline next={guard.reason || guard.evidenceRequired} />
+      </div>
+    </details>)}
+    {tasks && tasks.total > tasks.items.length && <p className="gs-meta">{t('loopx.delivery.recent', tasks.items.length)}</p>}
+    {groups.map(([group, key]) => {
+      const items = rows.filter(row => row.group === group);
+      if (!items.length) return null;
+      const allOpen = group === 'other' && items.every(row =>
+        row.source === 'core' && todos.some(todo => todo.id === row.id && todo.status === 'open'));
+      const label = t(allOpen ? 'loopx.tasks.state.open' : key);
+      return <div key={group} data-group={group}>
+        <h4>{label} · {items.length}</h4>
+        <ul className="gs-checks">{items.map(row => {
+          const task = row.source === 'dispatch' && tasks?.items.find(item => item.id === row.id);
+          const todo = row.source === 'core' && todos.find(item => item.id === row.id);
+          const title = goalDisplayTitle(row.title);
+          const state = task && group === 'other' && (task.status === 'idle' ? t('status.idle')
+            : task.status === 'cancelled' || task.status === 'user_intervened' || task.status === 'queued_workspace' || task.status === 'awaiting_approval'
+              ? t(`mainConv.dock.status.${task.status}`) : null);
+          return <li className="gs-check" key={row.source + row.id}>
+            <details className="gs-check-text">
+              <summary><span>{state && state + ' · '}{title}</span><IconChevron open size={15} /></summary>
+              <div className="gs-check-body">
+                {task && <>
+                  <span className="gs-owner">{[task.agent, task.model].filter(Boolean).join(' · ')}</span>
+                  {task.errorMessage && <p>{task.errorMessage}</p>}
+                  {task.resultSummary && <p>{task.resultSummary}</p>}
+                </>}
+                {todo && <>
+                  {(todo.evidence || todo.note) && <p>{goalDisplayTitle(todo.evidence || todo.note || '')}</p>}
+                  {todo.reviewMaterials?.map((item, i) => <GoalArtifact key={i} item={item} onOpenFile={actions?.openFile} />)}
+                </>}
+                <DiscussItem inline delivery={title} status={state || label} />
+              </div>
+            </details>
+          </li>;
+        })}</ul>
+      </div>;
+    })}
+    {!data.mountedVerifyTree && <p className="gs-meta">{t(data.verifySummary?.packStatus === 'absent'
+      ? 'loopx.delivery.absent' : 'loopx.delivery.unavailable')}</p>}
+  </section>;
+}
 
 function formatTreeValue(value: number | null, unit: string): string {
   if (value === null) return t('loopx.accept.tree.unmeasured');
@@ -208,26 +297,37 @@ export function AcceptanceTreeAdaptiveCard({
   writable = false,
   busy = false,
   compact = false,
+  editorial,
+  focus,
+  summarized,
   onResolveOwnerGate,
   onOpenAcceptance,
+  onAskSteward,
   onRunTree,
 }: {
   tree: AcceptanceTreeView;
   writable?: boolean;
   busy?: boolean;
   compact?: boolean;
+  editorial?: boolean;
+  focus?: HomeTarget['acceptance'];
+  summarized?: string | null;
   onResolveOwnerGate?: (decision: 'approve' | 'reject') => void;
   onOpenAcceptance?: () => void;
+  onAskSteward?: (draft: string) => void;
   onRunTree?: () => void;
 }) {
-  const passedGates = tree.gates.filter(g => g.verdict === 'passed').length;
+  const { passed, failed, total } = gateCounts(tree);
+  const visibleGates = compact
+    ? [...tree.gates.filter(g => g.verdict !== 'passed'), ...tree.gates.filter(g => g.verdict === 'passed')].slice(0, 4)
+    : tree.gates;
   const hasRunnableNodes =
     tree.gates.some(g => g.hasCheckArgv || g.sealedHoldout || g.externalPackId !== null) ||
     tree.metrics.some(m => m.hasMeasureArgv);
   const gateSummaryStatus: AcceptanceStatus =
-    tree.gates.some(g => g.verdict === 'failed')
+    failed > 0
       ? 'failed'
-      : tree.gates.length > 0 && passedGates === tree.gates.length
+      : total > 0 && passed === total
         ? 'accepted'
         : 'unverified';
 
@@ -238,8 +338,9 @@ export function AcceptanceTreeAdaptiveCard({
       data-first-screen-mode={tree.firstScreenMode}
     >
       <div className="acceptance-tree-bar">
+        {editorial && <h3 className="gs-title">{t('loopx.accept.checks')}</h3>}
         <span className={`goal-accept-chip is-${gateSummaryStatus}`}>
-          {t('loopx.accept.tree.gatesSummary', passedGates, tree.gates.length)}
+          {t('loopx.accept.tree.gatesSummary', passed, total)}
         </span>
         <div className="acceptance-tree-escalations">
           {tree.pairedAbbaActive && <span className="goal-accept-chip">{t('loopx.accept.tree.badgeAbba')}</span>}
@@ -300,7 +401,8 @@ export function AcceptanceTreeAdaptiveCard({
       )}
 
       {tree.pendingOwnerGate && (
-        <div className="acceptance-tree-owner-gate" role="region" aria-label={t('loopx.accept.tree.ownerGateTitle')} data-testid="acceptance-owner-gate">
+        <div className="acceptance-tree-owner-gate" tabIndex={focus && 'ownerId' in focus && focus.ownerId === tree.pendingOwnerGate.gateId ? -1 : undefined}
+          role="region" aria-label={t('loopx.accept.tree.ownerGateTitle')} data-testid="acceptance-owner-gate">
           <strong>{t('loopx.accept.tree.ownerGateTitle')}</strong>
           <p className="goal-acceptance-note">
             {tree.pendingOwnerGate.requestedBy}: {tree.pendingOwnerGate.reason}
@@ -356,18 +458,39 @@ export function AcceptanceTreeAdaptiveCard({
       ))}
 
       <ul className="acceptance-tree-gates" data-testid="acceptance-tree-gates">
-        {(compact ? tree.gates.slice(0, 4) : tree.gates).map(gate => {
+        {visibleGates.map(gate => {
           const chipState: AcceptanceStatus =
             gate.verdict === 'passed' ? 'accepted' : gate.verdict === 'failed' ? 'failed' : 'unverified';
+          if (editorial) return <li key={gate.id}>
+            <details className="gs-check-text">
+              <summary>
+                <span className={`goal-accept-chip is-${chipState}`}>{t(`loopx.accept.status.${chipState}`)}</span>
+                <span>{gate.title}</span><IconChevron open size={15} />
+              </summary>
+              <div className="gs-check-body">
+                <p>{t(`loopx.accept.status.${chipState}`)} {gate.thresholdLabel && <code>{gate.thresholdLabel}</code>}</p>
+                {gate.addedBy === 'agent_tightening' && <span>{t('loopx.accept.tree.tightenedTag')}</span>}
+                {gate.counterexampleRef && <p>{gate.counterexampleRef}</p>}
+                <DiscussItem inline next={gate.title} />
+              </div>
+            </details>
+          </li>;
           return (
-            <li key={gate.id}>
+            <li key={gate.id} tabIndex={focus && 'gateId' in focus && focus.gateId === gate.id ? -1 : undefined}>
               <span className={`goal-accept-chip is-${chipState}`}>
                 {t(`loopx.accept.status.${chipState}`)}
               </span>
-              <span>{gate.title}</span>
+              <span>{compact && gate.id === 'completion' && summarized?.includes(gate.title) ? t('loopx.home.completion') : gate.title}</span>
               {gate.thresholdLabel && <code>{gate.thresholdLabel}</code>}
               {gate.addedBy === 'agent_tightening' && (
                 <span className="goal-accept-chip">{t('loopx.accept.tree.tightenedTag')}</span>
+              )}
+              {onAskSteward && gate.verdict !== 'passed' && gate.tier !== 'owner_gated' && !tree.pendingOwnerGate && (
+                <button type="button" className="text-btn gate-ask-steward" disabled={busy}
+                  aria-label={t('loopx.goalSteward.askAbout', gate.title)}
+                  onClick={() => onAskSteward(t('loopx.goalSteward.gateDraft', gate.title, gate.id, tree.revision))}>
+                  {t('loopx.goalSteward.askAction')}
+                </button>
               )}
               {gate.counterexampleRef && <small>{gate.counterexampleRef}</small>}
             </li>
@@ -409,7 +532,7 @@ function PackSuiteTreeBranch({
           <span className="goal-accept-chip">{pack.tiers.join(', ')}</span>
           {pack.gitHead && <code>{pack.gitHead.slice(0, 8)}</code>}
           {pack.suiteCount > 0 && (
-            <span className="goal-accept-chip is-accepted">
+            <span className={`goal-accept-chip is-${pack.verifiedSuiteCount === pack.suiteCount ? 'accepted' : 'unverified'}`}>
               {t('loopx.accept.tree.shaVerified', pack.verifiedSuiteCount, pack.suiteCount)}
             </span>
           )}
@@ -440,25 +563,43 @@ function PackSuiteTreeBranch({
       </summary>
       {domains.length > 0 && (
         <div className="verify-tree-domain-list">
-          {domains.map(([domain, suites]) => (
-            <details key={domain} className="verify-tree-domain-node" open={domains.length <= 3}>
-              <summary>
-                <code>{domain}</code>
-                <span>{suites.length}</span>
-              </summary>
-              <ul className="verify-tree-suite-list">
-                {suites.map(suite => (
-                  <li key={`${pack.packId}-${suite.id}`}>
-                    <span className={`goal-accept-chip is-${suite.sha256Verified ? 'accepted' : 'unverified'}`}>
-                      {suite.sha256Short ?? 'sha256'}
-                    </span>
-                    <code>{suite.id}</code>
-                    {suite.lines !== null && <span className="verify-tree-suite-lines">{suite.lines}L</span>}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          ))}
+          {domains.map(([domain, suites]) => {
+            const idCounts = new Map<string, number>();
+            const basenameCounts = new Map<string, number>();
+            for (const suite of suites) {
+              idCounts.set(suite.id, (idCounts.get(suite.id) ?? 0) + 1);
+              const base = suite.path.split('/').pop() || suite.path;
+              basenameCounts.set(base, (basenameCounts.get(base) ?? 0) + 1);
+            }
+            return (
+              <details key={domain} className="verify-tree-domain-node" open={domains.length <= 3}>
+                <summary>
+                  <code>{domain}</code>
+                  <span>{suites.length}</span>
+                </summary>
+                <ul className="verify-tree-suite-list">
+                  {suites.map(suite => {
+                    const base = suite.path.split('/').pop() || suite.path;
+                    const displayLabel =
+                      (idCounts.get(suite.id) ?? 0) <= 1
+                        ? suite.id
+                        : (basenameCounts.get(base) ?? 0) <= 1
+                          ? base
+                          : suite.path;
+                    return (
+                      <li key={`${pack.packId}:${suite.path}`}>
+                        <span className={`goal-accept-chip is-${suite.sha256Verified ? 'accepted' : 'unverified'}`}>
+                          {suite.sha256Short ?? 'sha256'}
+                        </span>
+                        <code>{displayLabel}</code>
+                        {suite.lines !== null && <span className="verify-tree-suite-lines">{suite.lines}L</span>}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </details>
+            );
+          })}
         </div>
       )}
     </details>
@@ -535,7 +676,7 @@ export function UnifiedVerifyTreeExplorer({
 
 /** The write basis and the prepared plan, read together and refreshed while the page is open. */
 function useAcceptance(token: string | undefined, goalId: string) {
-  const [state, setState] = useState<{ readback: Readback | null; plan: PreparedPlan | null; failed: boolean }>({ readback: null, plan: null, failed: false });
+  const [state, setState] = useState<{ readback: Readback | null; plan: PreparedPlan | null; planFailed?: boolean; failed: boolean }>({ readback: null, plan: null, failed: false });
   const [nonce, setNonce] = useState(0);
   useEffect(() => {
     let alive = true, timer: ReturnType<typeof setTimeout>;
@@ -544,9 +685,8 @@ function useAcceptance(token: string | undefined, goalId: string) {
     const once = async () => {
       try {
         const readback = await readAcceptance(token, goalId, controller.signal);
-        // A plan that cannot be read only hides the plan; the contract above it stays true.
-        const plan = await readPreparedPlan(token, goalId, controller.signal).catch(() => null);
-        if (alive) setState({ readback, plan, failed: false });
+        const plan = await readPreparedPlan(token, goalId, controller.signal).catch(() => undefined);
+        if (alive) setState({ readback, plan: plan ?? null, planFailed: plan === undefined, failed: false });
       } catch {
         if (!alive || controller.signal.aborted) return;
         setState(prev => ({ ...prev, failed: true }));
@@ -565,10 +705,12 @@ const statusWord = (status: AcceptanceStatus) => t(`loopx.accept.status.${status
 type Pending = { kind: 'verify' | 'clear-checks' } | { kind: 'adopt' };
 
 /** The Goal's unified AcceptanceTree & owner check surface. */
-export function GoalAcceptance({ token, goal, readOnly = false }: { token: string | undefined; goal: LoopxGoal; readOnly?: boolean }) {
-  const { readback, plan, failed, reload } = useAcceptance(token, goal.goalId);
+export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskSteward }: {
+  token: string | undefined; goal: LoopxGoal; readOnly?: boolean; focus?: HomeTarget['acceptance']; onAskSteward?: (draft: string) => void;
+}) {
+  const { readback, plan, planFailed, failed, reload } = useAcceptance(token, goal.goalId);
   const observation: Observation | null = goal.acceptance?.goalId === goal.goalId ? goal.acceptance : null;
-  const contract: Contract | null = readback?.contract ?? observation?.contract ?? null;
+  const contract: Contract | null = readback ? readback.contract : observation?.contract ?? null;
   const treeView = resolveAcceptanceTreeView(contract);
   const [pending, setPending] = useState<Pending | null>(null);
   const [busy, setBusy] = useState(false);
@@ -578,6 +720,8 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
   useEffect(() => { setPending(null); setError(''); setNotice(''); }, [goal.goalId, readOnly]);
   const active = (contract?.lifecycleState ?? 'active') === 'active' && goal.activationState === 'active';
   const writable = !readOnly && readback !== null && !failed && active;
+  // A poll must not transfer an open confirmation to another revision or proposal.
+  useEffect(() => setPending(null), [readback?.providerRevision, plan?.proposalId, writable]);
   const checks = contract?.checks ?? null;
   const outcomeReqs = (contract?.outcomes ?? []).flatMap(o => o.requirements);
   const ownCriteria = checks ? criterionStates(checks).filter(c => !outcomeReqs.some(r => r.id === c.id && r.description === c.description)) : [];
@@ -637,18 +781,29 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
   };
 
   const gaps = observation?.gaps ?? [], guards = observation?.guards ?? [];
+  const region = useRef<HTMLElement>(null);
+  const gateId = !contract?.acceptanceTree && focus && 'gateId' in focus ? focus.gateId : null;
+  const gapIndex = focus && 'gap' in focus ? gaps.findIndex(gap => JSON.stringify(gap) === JSON.stringify(focus.gap)) : -1;
+  useEffect(() => {
+    if (!focus) return;
+    const target = region.current?.querySelector<HTMLElement>('[tabindex="-1"]') ?? region.current;
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: 'nearest' });
+  }, [focus, !!readback]);
   const confirmText = pending?.kind === 'clear-checks' ? t('loopx.accept.clearConfirm') : t('loopx.accept.runConfirm');
-  return <section className="goal-acceptance" aria-label={t('loopx.accept.title')} aria-busy={busy}>
+  return <section ref={region} tabIndex={focus ? -1 : undefined} className="goal-acceptance" aria-label={t('loopx.accept.title')} aria-busy={busy}>
     <div className="goal-acceptance-head">
       <h2>{t('loopx.accept.title')}</h2>
       {checks ? <span className={`goal-accept-chip is-${displayStatus(checks)}`}>{statusWord(displayStatus(checks))}</span> : null}
     </div>
     <p className="goal-acceptance-note">{t('loopx.accept.note')}</p>
-    {failed ? <p className="goal-failure" role="alert">{t('loopx.accept.unavailable')} <button type="button" className="ghost" onClick={reload}>{t('common.retry')}</button></p> : null}
+    {failed || planFailed ? <p className="goal-failure" role="alert">{t(failed ? 'loopx.accept.unavailable' : 'loopx.accept.plan.unavailable')} <button type="button" className="ghost" onClick={reload}>{t('common.retry')}</button></p> : null}
 
     {contract?.acceptanceTree ? (
       <AcceptanceTreeAdaptiveCard
         tree={contract.acceptanceTree}
+        focus={focus}
+        onAskSteward={onAskSteward}
         writable={writable}
         busy={busy}
         onResolveOwnerGate={decision => void handleResolveOwnerGate(decision)}
@@ -668,7 +823,7 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
 
     {contract?.outcomes.map(outcome => <div className="goal-accept-outcome" key={outcome.id}>
       <p className="goal-accept-objective">{outcome.objective}</p>
-      <ul>{outcome.requirements.map(req => <li key={req.id}>
+      <ul>{outcome.requirements.map(req => <li key={req.id} tabIndex={req.id === gateId ? -1 : undefined}>
         <span className={`goal-accept-chip is-${checks ? (outcomeStates.get(req.id) ?? req.status) : req.status}`}>{statusWord(checks ? (outcomeStates.get(req.id) ?? req.status) : req.status)}</span>
         <span>{req.description}</span>
         {req.review ? <small>{t(`loopx.accept.review.${req.review.conclusion}`)}{req.review.note ? ` · ${req.review.note}` : ''}</small> : null}
@@ -690,7 +845,7 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
     {checks ? <div className="goal-accept-checks">
       <h3>{t('loopx.accept.checks')}</h3>
       {ownCriteria.length ? <><p>{checks.objective}</p>
-      <ul>{ownCriteria.map(c => <li key={c.id}>
+      <ul>{ownCriteria.map(c => <li key={c.id} tabIndex={c.id === gateId ? -1 : undefined}>
         <span className={`goal-accept-chip is-${c.state}`}>{statusWord(c.state)}</span><span>{c.description}</span>
       </li>)}</ul></> : null}
       <details><summary>{t('loopx.accept.receipt')}</summary>
@@ -716,7 +871,7 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
     {observation && observation.coverage !== 'unavailable' ? <div className="goal-accept-observation">
       {observation.nextAction ? <div><h3>{t('loopx.accept.next')}</h3><p>{observation.nextAction}</p></div> : null}
       <h3>{t('loopx.accept.gaps', gaps.length)}</h3>
-      {gaps.map((gap, i) => <div className="goal-accept-gap" key={i}>
+      {gaps.map((gap, i) => <div className="goal-accept-gap" key={i} tabIndex={i === gapIndex ? -1 : undefined}>
         <p>{gap.reason ?? t('loopx.accept.unknown')}</p>
         {gap.resolutionHint ? <p>{gap.resolutionHint}</p> : null}
         {gap.evidenceRequired ? <p className="goal-acceptance-note">{t('loopx.accept.required')}: {gap.evidenceRequired}</p> : null}
@@ -734,7 +889,7 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
       title={pending.kind === 'clear-checks' ? t('loopx.accept.clear') : pending.kind === 'adopt' ? t('loopx.accept.plan.adopt') : t('loopx.accept.verify')}
       confirmLabel={pending.kind === 'clear-checks' ? t('loopx.accept.clear') : pending.kind === 'adopt' ? t('loopx.accept.plan.adopt') : t('loopx.accept.verify')}
       danger={pending.kind === 'clear-checks'}
-      confirmDisabled={busy}
+      confirmDisabled={busy || !writable || (pending.kind === 'adopt' && !plan)}
       onConfirm={() => void run(pending.kind)}
       onCancel={() => setPending(null)}
     >

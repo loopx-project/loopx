@@ -35,6 +35,7 @@ const INBOX_PAGE_SIZE = 20;
 const INBOX_SCAN_SLICE_MS = 2;
 const PEER_RETURN_RECOVERY =
   "Recover the unavailable peer result histories from their original receipts. Reopen the result list without a cursor after recovery.";
+const FOLLOWUP_GUIDANCE = "The sender asks for a progress update through the original return route. Existing work and permissions are unchanged.";
 const ATTENTION_GUIDANCE = " Reconcile open_request_summaries together with items on every page, including pages with no full briefs. " +
   "Use the unfiltered read command with --request-id before using a summarized incoming request to assess, change work or return a result. " +
   "Use the existing scoped request status for sent requests and follow next_cursor to reach their summaries. " +
@@ -287,7 +288,21 @@ function receiptState(root: string, row: JsonObject, reads?: ResultReads): JsonO
     }
     catch (error) { if (!recordFailure(error)) throw error; return {unavailable: true}; }
   });
-  return (inspectCollaborationInboxReceipts({observations: [observation]}).items as JsonObject[])[0];
+  const state = (inspectCollaborationInboxReceipts({observations: [observation]}).items as JsonObject[])[0];
+  // The original inbox is the only delivery surface. A reminder cannot open a
+  // new request or revive a settled one, even after a revision or phase change.
+  if (row.source_kind !== "peer" && (state.kind === "pending" || state.kind === "awaiting_conclusion")) {
+    const revision = jsonObject(state.request_control_view)?.revision ?? 1;
+    const phase = state.recorded_decision === "adopt" ? "in_flight" : "unacknowledged";
+    const key = [id, revision, phase].join(".");
+    const marker = observe(join(root, "followups", key + ".json"));
+    const receipt = jsonObject(marker.value);
+    if (receipt && receipt.followup_key === key && ["request_id", "goal_id", "agent_id", "source_id", "goal_ref"]
+      .every(field => equal(receipt[field] ?? null, row[field] ?? null))) {
+      state.followup_key = key;
+    }
+  }
+  return state;
 }
 function inboxItem(row: JsonObject, state: JsonObject): JsonObject {
   const item: JsonObject = {...row, inbox_state: state.kind};
@@ -298,12 +313,17 @@ function inboxItem(row: JsonObject, state: JsonObject): JsonObject {
     source_request: {request_id: row.request_id, request_revision: view.revision, request_digest: view.revision_digest}});
   item.recorded_decision = state.recorded_decision;
   if (state.remaining_work) item.remaining_work = state.remaining_work;
+  if (state.latest_result_key) item.latest_result_key = state.latest_result_key;
   if (state.recorded_decision !== null) Object.assign(item, {receiver_decision_recorded: true,
     next_action: "Review this request's recorded decision and linked work before returning its actual result. A recorded adoption is not a completed task; preserve the current owner and do not reprioritize unrelated work."});
   if ((state.warnings as unknown[]).length) Object.assign(item, {warnings: state.warnings,
     next_action: "Receiver receipt readback is unavailable or conflicting; recover the original receipt before continuing this request. Do not repeat the decision, result or execution. Other requests can continue."});
   else if (state.kind === "settled") item.next_action = "Inspect the concluded request as historical source. Reading it does not reopen work, repeat its result or grant execution authority.";
   else if (view) item.next_action = view.receiver_instruction;
+  if (state.followup_key && !(state.warnings as unknown[]).length) {
+    item.followup_key = state.followup_key;
+    item.next_action = [item.next_action, FOLLOWUP_GUIDANCE].filter(Boolean).join(" ");
+  }
   return item;
 }
 function routineAttentionDelivery(delivery: JsonObject): boolean {
@@ -339,6 +359,15 @@ function settledAttentionItem(source: InboxSource, row: JsonObject, state: JsonO
     next_action: RETURN_RECONCILIATION_GUIDANCE + " The conclusion is recorded. Do not reopen the request or publish it again."};
 }
 
+// Supply to the receiver and confirmation of a complete read are distinct.
+// Reuse the scoped revision receipt for scheduling and the Inbox opening.
+function receiverSupply(source: InboxSource, row: JsonObject, control: JsonObject | null) {
+  if (control) return control.read_readback;
+  const read = observe(join(source.root, "reads", requestId(row.request_id) + ".json"));
+  if (read.state === "absent") return "not_recorded";
+  return legacyReceiverReadAt(jsonObject(read.value), row) !== null ? "recorded" : "unavailable";
+}
+
 function incomingAttentionEntry(source: InboxSource, row: JsonObject, state: JsonObject,
     boundReader: boolean, reads?: ResultReads): {item: JsonObject; summary: boolean} | null {
   if (state.kind === "settled") {
@@ -351,9 +380,7 @@ function incomingAttentionEntry(source: InboxSource, row: JsonObject, state: Jso
   if (control?.active_reservation != null || jsonObject(jsonObject(state.readback)?.read)?.status === "unavailable") {
     return full;
   }
-  const alreadyRead = boundReader && state.recorded_decision != null && (control
-    ? control.read_readback === "recorded"
-    : legacyReceiverReadAt(jsonObject(observe(join(source.root, "reads", requestId(row.request_id) + ".json")).value), row) !== null);
+  const alreadyRead = boundReader && state.recorded_decision != null && receiverSupply(source, row, control) === "recorded";
   if (!state.remaining_work && !alreadyRead) return full;
   const links = linksReceipt(source.root, row);
   try {
@@ -369,6 +396,10 @@ function incomingAttentionEntry(source: InboxSource, row: JsonObject, state: Jso
     const deliveredRemainder = state.remaining_work && latest?.status === "delivered";
     if (!deliveredRemainder && !(alreadyRead && results.every(routineAttentionDelivery))) return full;
     const summary = projectDelegationTurnItem(delegationObservation("incoming", row, state, links, results));
+    if (summary && full.item.followup_key) {
+      summary.followup_key = full.item.followup_key;
+      summary.next_action = FOLLOWUP_GUIDANCE;
+    }
     return summary ? {item: summary, summary: true} : full;
   } catch (error) {
     if (!recordFailure(error)) throw error;
@@ -419,7 +450,7 @@ async function pendingPage(source: InboxSource, params: JsonObject, boundReader:
   const includeSettled = source.recipient ? params.include_settled === true : attentionOnly && boundReader;
   // The replan reader can reuse incoming summaries without acquiring result
   // offers or changing which settled requests belong to its attention list.
-  const summarizeAssessed = boundReader || params.operation === "receiver_read"
+  const summarizeAssessed = (boundReader && params.include_remaining_briefs !== true) || params.operation === "receiver_read"
     && params.summarize_assessed_requests === true;
   const entries: {item: JsonObject; summary: boolean}[] = [];
   let nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
@@ -436,7 +467,11 @@ async function pendingPage(source: InboxSource, params: JsonObject, boundReader:
     const state = receiptState(source.root, row, reads);
     if (state.kind === "settled" && !includeSettled) continue;
     if (!lifecycle(source, "inbox_observe", row)) continue;
-    const projected = attentionOnly ? incomingAttentionEntry(source, row, state, summarizeAssessed, reads)
+    // The managed return path can act only on a complete, invocation-bound
+    // brief. Keep ordinary attention reads and the selector's summaries small.
+    const needsBrief = params.operation === "receiver_read" && !summarizeAssessed
+      && params.include_remaining_briefs === true && state.kind === "awaiting_conclusion" && state.remaining_work;
+    const projected = attentionOnly && !needsBrief ? incomingAttentionEntry(source, row, state, summarizeAssessed, reads)
       : {item: inboxItem(row, state), summary: false};
     if (!projected) continue;
     entries.push(projected);
@@ -860,7 +895,13 @@ function observeDelegation(source: InboxSource, direction: "incoming" | "outgoin
   let results: JsonObject[] = [], evidenceUnavailable = links.unavailable;
   try { results = agendaResults(source.root, row, undefined, reads); }
   catch (error) { if (!recordFailure(error)) throw error; evidenceUnavailable = true; }
-  return delegationObservation(direction, row, state, links, results, evidenceUnavailable);
+  const observation = delegationObservation(direction, row, state, links, results, evidenceUnavailable);
+  if (direction === "incoming" && state.kind === "pending" && !evidenceUnavailable
+      && Array.isArray(state.warnings) && !state.warnings.length
+      && Array.isArray(observation.todo_ids) && !observation.todo_ids.length) {
+    observation.unsupplied = receiverSupply(source, row, jsonObject(state.request_control_view)) === "not_recorded";
+  }
+  return observation;
 }
 
 async function outgoingSummaryPage(source: InboxSource, scope: string, after: string, limit: number) {
@@ -939,6 +980,12 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
     if (Object.entries(identity(source)).some(([key, value]) => !equal(row[key], value))) fail("context receipt scope mismatch");
     entry(source, id);
     lifecycle(source, "read_record", row);
+    // A host composing an opening has not yet supplied the requests. Keep
+    // the page and peer delivery contracts; admit these exact revisions later.
+    if (params.defer_request_receipts === true) {
+      receipts.push(null);
+      continue;
+    }
     const readPath = join(source.root, "reads", id + ".json");
     const lock = source.exact ? join(source.root, "request-locks", id) : readPath.slice(0, -5) + ".lock";
     receipts.push(await withFileMutationLock(lock, async () => {
@@ -983,7 +1030,7 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
       let plan: ReturnType<typeof planPeerDelivery>;
       try {
         plan = planPeerDelivery(stored, key, reply, present(path) ? readRecord(path) : null,
-          turn, params, params.operation === "returns");
+          turn, params, params.operation === "returns" || params.private_work_answer === true);
       } catch (error) {
         // Keep the invalid receipt for recovery. Storage, locking and
         // original-conversation failures still reject the read operation.
@@ -1137,19 +1184,28 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
     source = {...source, turnStartCandidates: {incoming, outgoing, returning}};
   }
   if (operation === "record_read") return recordReads(source, params);
-  const peerContinuation = operation === "receiver_read"
+  const readOnlyPeerContinuation = operation === "turn_start" && params.attention_only === true
+    && typeof params.cursor === "string" && PEER_RETURN_CURSOR.test(params.cursor);
+  const peerContinuation = (operation === "receiver_read" || readOnlyPeerContinuation)
     && typeof params.cursor === "string" && PEER_RETURN_CURSOR.test(params.cursor);
   if (peerContinuation && (conversation || params.request_id != null || params.operation_cursor != null)) {
     fail("peer result continuation requires the same Goal inbox without other selectors");
   }
   if (operation === "returns" || peerContinuation) {
-    const query = peerContinuation ? {...params, operation: "returns", mark_read: true} : params;
+    const query = peerContinuation
+      ? {...params, operation: "returns", mark_read: !readOnlyPeerContinuation}
+      : params;
     const scoped = peerContinuation || query.turn_instance_id != null || query.cursor != null;
     if (!peerContinuation && scoped && (query.turn_instance_id == null || query.mark_read !== true)) {
       fail("a bound peer result read is required");
     }
     const page = scoped ? peerReturnPage(source, query.cursor, query.turn_instance_id) : null;
-    const offered = await collectReturns(source, page, query.mark_read === true);
+    const offered = await collectReturns(source, page, query.mark_read === true || readOnlyPeerContinuation);
+    if (readOnlyPeerContinuation) {
+      return {result: {ok: true, items: [], next_cursor: null,
+        has_more: false, peer_returns: offered.view, instruction: TRIAGE},
+        completed: true, peer_return_continuation: true};
+    }
     if (query.mark_read === true) {
       const recorded = await recordReads(source, {...query, items: [], deliveries: offered.deliveries});
       omitUnavailablePeerReads(offered.view, recorded);
@@ -1187,8 +1243,10 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
   // are offered on the opening page and continued by their own cursor above.
   const includeReturns = params.request_id == null && !nativeCursor
     && (params.attention_only !== true || params.cursor == null);
+  const paginateReturns = !conversation && (operation === "receiver_read"
+    || (operation === "turn_start" && params.attention_only === true));
   const returns = includeReturns ? await collectReturns(source,
-    operation === "receiver_read" && !conversation ? peerReturnPage(source, null, params.turn_instance_id) : null,
+    paginateReturns ? peerReturnPage(source, null, params.turn_instance_id) : null,
     allowPartialReturns) : {view: {items: []}, deliveries: []};
   if ((returns.view.items as unknown[]).length || returns.view.unavailable_count) page.peer_returns = returns.view;
   const nativeResults = params.request_id == null && !conversation

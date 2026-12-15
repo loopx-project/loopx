@@ -687,7 +687,7 @@ test("bounded ready opening discloses omitted suggested outcome parents before d
               ...Array.from({length: 6}, (_, index) => ({
                 ...makeOutcome(`history-${index}`, "Keep historical criteria available."),
                 owner_agent_id: "peer",
-                todo_ids: [],
+                todo_ids: [`peer-work-${index}`],
               })),
             ],
           }},
@@ -847,6 +847,12 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
     makeOutcome("o-sug", "todo-sug"),
     ...Array.from({length: 5}, (_, idx) => makeOutcome(`o-hist-${idx}`, `todo-hist-${idx}`)),
   ];
+  Object.assign(outcomes[0], {owner_registration_missing: true});
+  Object.assign(outcomes[3], {owner_registration_missing: true});
+  Object.assign(outcomes[4], {owner_registration_missing: "true"});
+  Object.assign(outcomes[5], {owner_registration_missing: false});
+  Object.assign(outcomes[6], {future_owner_gate: true});
+  outcomes.push({...makeOutcome("o-unlinked", "no-link"), todo_ids: []});
   const fallback = {reason: "blocked by open prerequisite", priority_todo_id: "todo-cur", guidance: "Inspect dependency first. ".repeat(20)};
   const payload = {
     ok: true, goal_id: "goal-unscoped", agent_id: "a1",
@@ -866,7 +872,7 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
           reason: "Adopt goal objective. " + FULL_OUTCOME_READ_GUIDANCE,
           content: {
             status: "loaded", ok: true, read_complete: true,
-            outcome_context: {suggested_outcome_ids: ["o-sug"]},
+            outcome_context: {coverage_complete: true, suggested_outcome_ids: ["o-sug"]},
             goal_acceptance_contract: {outcome_requirements: {
               schema_version: "loopx_goal_outcomes_v0", outcomes: structuredClone(outcomes),
             }},
@@ -886,10 +892,15 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
     .filter(item => item.path[0] === "interaction_contract")
     .map(item => item.path.slice(-2).join("/"));
   assert.ok(wcDeferredPaths.includes("3/requirements"), "historical non-active outcomes defer requirements");
+  for (const index of [4, 5, 6]) {
+    assert.ok(!wcDeferredPaths.some(path => path.startsWith(index + "/")), "unknown owner facts stay inline");
+  }
   assert.ok(wcDeferredPaths.includes("7/requirements"));
   assert.ok(!wcDeferredPaths.includes("0/requirements"), "selected_todo outcome keeps requirements inline");
   assert.ok(!wcDeferredPaths.includes("1/requirements"), "gap outcome keeps requirements inline");
   assert.ok(!wcDeferredPaths.includes("2/requirements"), "suggested outcome keeps requirements inline");
+  assert.ok(!wcDeferredPaths.includes("8/requirements"), "unlinked work can still carry current constraints");
+  assert.ok(wcDeferredPaths.includes("8/sources"), "unlinked evidence remains selectable");
   const phDeferredPaths = plan.deferred
     .filter(item => item.path[0] === "planning_horizon")
     .map(item => item.path.slice(-2).join("/"));
@@ -1330,10 +1341,26 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
   assert.ok(cue >= 0 && cue < first.indexOf(agendaPath + "/incoming_count"));
   assert.ok(first.includes("/interaction_contract/agent_channel/required_reads") && !first.includes(agendaPath));
   assert.ok(opening(compact, null).includes(agendaPath));
+  const incomingAttention = {count: 2, omitted_count: 1, items: [{
+    request_id: "incoming-1", request_revision: 1, step: "assess_request", decision: null, source_agent_id: "steward",
+  }]};
+  const incomingOnly = opening({
+    ...summary, supporting_material_pointer: agendaPath,
+    incoming_attention: incomingAttention,
+    return_attention: {count: 0, items: [], omitted_count: 0},
+  });
+  const incomingCue = incomingOnly.indexOf(agendaPath + "/incoming_attention");
+  assert.ok(incomingCue >= 0 && incomingCue < incomingOnly.indexOf(agendaPath + "/incoming_count"));
+  assert.ok(!incomingOnly.includes(agendaPath + "/return_attention") && !incomingOnly.includes(agendaPath));
+  const bothCues = opening({...compact, incoming_attention: incomingAttention});
+  assert.ok(bothCues.indexOf(agendaPath + "/incoming_attention") >= 0);
+  assert.ok(bothCues.indexOf(agendaPath + "/return_attention") >= 0);
   for (const changed of [
     {...compact, supporting_material_pointer: agendaPath + "/other"},
     {...compact, incoming_count: -1}, {...compact, future_gate: true},
     {...compact, return_attention: {...attention, future_gate: true}},
+    {...compact, incoming_attention: {...incomingAttention, future_gate: true}},
+    {...compact, incoming_attention: {...incomingAttention, count: 99}},
   ]) assert.ok(opening(changed).includes(agendaPath));
   assert.ok(opening(compact, {...details, sha256: "other-source"}).includes(agendaPath));
   assert.ok(opening(compact, {...details, unread_context_index: {

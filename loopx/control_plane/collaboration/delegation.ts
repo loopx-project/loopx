@@ -8,7 +8,7 @@ import {acceptanceCriterionFailure} from "../goals/acceptance_contract.ts";
 import {canonicalTaskValidationPlan} from "../goals/task_validation_plan.ts";
 import {normalizeTodoCompletionValidationDeclaration} from "../todos/completion_validation_declaration.ts";
 import {readTurnSelectionRejection, turnSelectionRejectionState} from "../turn_driver/selection_rejection.ts";
-import { BARE_SHA256_PATTERN } from "../content_digest.ts";
+import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {PROJECTION_ENVELOPE_SEAL_REQUEST, sealProjectionEnvelope} from "../projection_envelope.ts";
 import {readRequestControl, requestOriginalDigest, requestRevisionDigest} from "./request_control.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
@@ -648,12 +648,20 @@ export function transitionDelegationObservation(params: JsonObject): JsonObject 
   const from = params.from as Observation, to = params.to as Observation;
   requireThat(Object.hasOwn(transitions, from) && Object.hasOwn(transitions, to), "invalid delegation observation");
   requireThat(from === to || transitions[from].includes(to), "invalid delegation observation transition");
-  // A native lane race or owner interval wait before this operation has a
-  // Turn retains its original intent. Partial/resumed/unknown Turns keep normal
-  // recovery; only an exact, effect-free native refusal can return to prepared.
-  if (from === "running" && to === "turn_returned" && params.unstarted_turn === true
+  // Contention while resuming an identified Turn describes this CLI call; the original
+  // executor may still be working. Keep its locator even if the caller cannot read the journal.
+  const resuming = params.unstarted_turn !== true && typeof params.resuming_turn_key === "string"
+    && ENVELOPED_SHA256_PATTERN.test(params.resuming_turn_key);
+  if (from === "running" && to === "turn_returned" && (resuming || params.unstarted_turn === true)
       && params.turn_execution !== undefined) {
     const result = requireJsonObject(params.turn_execution, "native Turn execution");
+    const nativeFailure = result.schema_version === "loopx_turn_execution_v0"
+      && result.mode === "run_once" && result.ok === false;
+    if (resuming && nativeFailure && result.error_code === "lock_acquire_timeout"
+        && result.effects_scope === "current_invocation"
+        && result.status == null && result.result_kind == null
+        && (result.resume_turn_key == null || result.resume_turn_key === params.resuming_turn_key)) return {status: "running"};
+    // The native lane fence can refuse a resume before the journal lock is attempted.
     const effects = result.effects as JsonObject | undefined;
     const host = result.host as JsonObject | undefined;
     const admission = result.admission as JsonObject | undefined;
@@ -667,14 +675,16 @@ export function transitionDelegationObservation(params: JsonObject): JsonObject 
       && admission.min_interval_minutes > 0
       && typeof admission.next_eligible_at_ms === "number" && Number.isSafeInteger(admission.next_eligible_at_ms)
       && admission.next_eligible_at_ms > 0;
-    if (result.schema_version === "loopx_turn_execution_v0" && result.mode === "run_once"
-        && result.ok === false && result.dry_run === false && result.replayed === false
+    if (nativeFailure && result.dry_run === false && result.replayed === false
         && (laneWait || intervalWait)
         && result.result_kind === null && result.quota_slot_spend_count === 0
         && effects !== undefined && effects !== null
         && ["host_invoked", "state_written", "quota_spent", "scheduler_acknowledged"]
           .every(key => effects[key] === false)
-        && Object.values(effects).every(value => value === false)) return {status: "prepared"};
+        && Object.values(effects).every(value => value === false)) {
+      if (params.unstarted_turn === true) return {status: "prepared"};
+      if (resuming && laneWait && result.resume_turn_key === params.resuming_turn_key) return {status: "running"};
+    }
   }
   if (to === "accepted") requireThat((params.canonical_done === true
     || params.request_validated === true && executionRequestSubject(params.request_subject) !== null)

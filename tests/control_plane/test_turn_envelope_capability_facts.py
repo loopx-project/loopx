@@ -260,7 +260,8 @@ def test_captured_vision_contract_preserves_closeout_and_original_observation(
     assert read == original
     assert_complete_turn_decision(json.loads(read))
     assert model_input["source_decision_hash"] == full["contract_binding"]["content_hash"]
-    assert "Do not write LoopX state" in prompt
+    assert "Do not write LoopX state" not in prompt
+    assert "aligned with loopx quota mode" in prompt
     for field, value in (
         ("required_before_closeout", list(reversed(projected["required_before_closeout"]))),
         ("vision_gap_judge", {**projected["vision_gap_judge"], "done": True}),

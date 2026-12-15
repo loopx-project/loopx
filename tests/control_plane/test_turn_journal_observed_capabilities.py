@@ -311,6 +311,17 @@ def test_transaction_settlement_turn_conflict_provides_no_evidence(
     assert inspection["decision"] == "replay_blocked"
     assert "settlement_turn_instance_mismatch" in inspection["violations"]
     assert _observed(tmp_path) is None
+    from loopx.capabilities.native_chat.steward_followup_reconcile import _inspect_turn_native_journals
+
+    for instance in (TURN_ID, OTHER_TURN):
+        with pytest.raises(ValueError, match="settlement_turn_instance_mismatch"):
+            journal_store.find_loopx_turn_key_by_instance(
+                tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=instance,
+            )
+        assert _inspect_turn_native_journals(
+            tmp_path, actor={"goal_id": GOAL_ID, "agent_id": AGENT_ID}, turn={},
+            attempt_turn_instance_id=instance, primary_resume_keys=[], replan_resume_keys=[],
+        ) == "unknown"
 
 
 def test_journal_without_settlement_plan_provides_no_evidence(
@@ -551,3 +562,49 @@ def test_instance_recovery_refuses_two_todos_at_the_same_wake(tmp_path: Path) ->
     assert journal_store.find_loopx_turn_key_by_settlement_identity(
         tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
         turn_instance_id=TURN_ID) == TURN_KEY
+
+
+def test_reconcile_wake_and_replan_uses_one_complete_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.capabilities.native_chat.steward_followup_reconcile import _inspect_turn_native_journals
+
+    actual = journal_store.effect_runtime_result
+    calls: list[list[str]] = []
+
+    def counted(method: str, params: dict[str, Any]) -> Any:
+        assert method == "turn_journal.find_instances"
+        calls.append(params["turn_instance_ids"])
+        return actual(method, params)
+
+    def inspect(*, exact: bool = False) -> str:
+        return _inspect_turn_native_journals(
+            tmp_path, actor={"goal_id": GOAL_ID, "agent_id": AGENT_ID},
+            turn={"loopx_request": {"turn_instance_id": TURN_ID}}, attempt_turn_instance_id=OTHER_TURN,
+            primary_resume_keys=[], replan_resume_keys=[], exact_attempt=exact,
+        )
+
+    monkeypatch.setattr(journal_store, "effect_runtime_result", counted)
+    assert inspect() == "absent"
+    assert calls == [[OTHER_TURN, OTHER_TURN + ".replan", TURN_ID, TURN_ID + ".replan"]]
+    sibling = _journal(settlement_turn_instance_id=TURN_ID + ".replan")
+    sibling["plan"]["transaction"]["turn_instance_id"] = TURN_ID + ".replan"
+    _write_journal(tmp_path, sibling)
+    assert inspect() == "committed"
+    assert inspect(exact=True) == "unknown"
+    assert len(calls) == 3
+    damaged = _write_journal(tmp_path, _journal(), digest="f" * 64)
+    damaged.write_text("{unreadable", encoding="utf-8")
+    assert inspect() == "unknown"
+
+
+def test_incomplete_instance_observations_never_establish_absence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = {"turn_instance_id": TURN_ID, "turn_key": TURN_KEY}
+    second = {"turn_instance_id": OTHER_TURN, "turn_key": None}
+    for rows in ([first], [second, first], [first, first], [first, {**second, "turn_key": "bad"}],
+                 [first, {**second, "turn_key": TURN_KEY}]):
+        monkeypatch.setattr(journal_store, "effect_runtime_result", lambda *args: {"instances": rows})
+        with pytest.raises(RuntimeError):
+            journal_store.find_loopx_turn_keys_by_instance(
+                tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_ids=[TURN_ID, OTHER_TURN],
+            )

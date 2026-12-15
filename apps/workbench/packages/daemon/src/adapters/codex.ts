@@ -18,12 +18,15 @@ import { basename, join } from 'node:path';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import type { EmittedEvent } from '../events.js';
 import { commandExists } from '../util.js';
+import { sanitizeSessionTitle } from '../session-title.js';
 import { titlePlan } from './plans.js';
 import { CODEX_ICON } from './icons.js';
 import { configDirectory, findSessionFile, quoteArg } from './session-location.js';
 import { codexSystemPromptMeta, scanJsonl } from './system-prompt.js';
 import { installTomlMcpServer, removeTomlMcpServer, tomlMcpServers } from '../mcp-format.js';
 import { JsonRpcPeer, RpcError } from './jsonrpc.js';
+import { CodexLiveSubagentStore, mergeObservedCodexSubagents, observeCodexSubagentsFromDisk, projectCodexCollabEnd, projectCodexCollabStart } from './codex-subagents.js';
+import type { ObservedHostSubagent } from '../subagent-tool.js';
 import type {
   AgentAdapter,
   AgentSession,
@@ -56,7 +59,7 @@ import type {
 
 type ApprovalsReviewer = 'user' | 'auto_review';
 /** Permission levels only a LoopX Goal conversation uses; never offered in the picker. */
-type LoopxPolicy = 'loopx_read_only' | 'loopx_workspace_auto';
+type LoopxPolicy = 'loopx_read_only' | 'loopx_workspace_auto' | 'loopx_full_access';
 
 /** One hub permission level, as the sandbox, approval policy and native reviewer Codex exposes. */
 const CODEX_MODES: Record<PermissionMode | LoopxPolicy, { sandbox: string; approvalPolicy: string; approvalsReviewer: ApprovalsReviewer }> = {
@@ -64,8 +67,8 @@ const CODEX_MODES: Record<PermissionMode | LoopxPolicy, { sandbox: string; appro
   ask: { sandbox: 'read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user' },
   auto_edit: { sandbox: 'workspace-write', approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' },
   full_access: { sandbox: 'danger-full-access', approvalPolicy: 'never', approvalsReviewer: 'user' },
-  // A LoopX Goal conversation never asks: the sandbox is the whole boundary (read-only, or the Goal's
-  // own directory), so what it does not allow is refused rather than put to the person.
+  // Goal modes apply the user's selected sandbox without approval prompts.
+  loopx_full_access: { sandbox: 'danger-full-access', approvalPolicy: 'never', approvalsReviewer: 'user' },
   loopx_read_only: { sandbox: 'read-only', approvalPolicy: 'never', approvalsReviewer: 'user' },
   loopx_workspace_auto: { sandbox: 'workspace-write', approvalPolicy: 'never', approvalsReviewer: 'user' },
 };
@@ -76,7 +79,7 @@ function codexSessionSummary(t: any): AgentSessionSummary {
   return {
     id: String(t?.id ?? ''),
     cwd: String(t?.cwd ?? ''),
-    title: (title ?? '').slice(0, 80),
+    title: sanitizeSessionTitle(title ?? ''),
     updatedAt: typeof t?.updatedAt === 'number' ? new Date(t.updatedAt * 1000).toISOString() : null,
   };
 }
@@ -151,6 +154,9 @@ function fileChangeTitle(item: any): string {
  */
 export function mapCodexItemStart(item: any): EmittedEvent | null {
   switch (item?.type) {
+    case 'collabAgentToolCall':
+    case 'collab_tool_call':
+      return projectCodexCollabStart(item);
     case 'contextCompaction':
       return { type: 'context.compaction', data: { id: item.id, status: 'in_progress' } };
     case 'commandExecution':
@@ -218,6 +224,9 @@ export function mapCodexItemStart(item: any): EmittedEvent | null {
 export function mapCodexItemEnd(item: any): EmittedEvent | null {
   const base = { id: item?.id };
   switch (item?.type) {
+    case 'collabAgentToolCall':
+    case 'collab_tool_call':
+      return projectCodexCollabEnd(item);
     case 'contextCompaction':
       return { type: 'context.compaction', data: { ...base, status: 'completed' } };
     case 'commandExecution': {
@@ -534,11 +543,18 @@ class CodexSession implements AgentSession {
     private readonly computer?: BrowserComputer,
     /** Send image bytes when this server's CDN upload references are unusable. */
     private readonly inlineImages = false,
+    private readonly onCollabItem?: (item: unknown, phase: 'started' | 'completed') => void,
   ) { this.defaultModel = initialModel ?? ''; this.defaultEffort = initialEffort ?? null; }
 
   /** Called by the peer for every notification. Ignores anything about another thread. */
   onNotification(method: string, params: any): void {
     if (params?.threadId !== undefined && params.threadId !== this.agentSessionId) return;
+    const collabItem = params?.item?.type === 'collabAgentToolCall' || params?.item?.type === 'collab_tool_call'
+      ? params.item : undefined;
+    if ((method === 'item/started' || method === 'item/completed') && collabItem) {
+      const sender = collabItem.senderThreadId ?? collabItem.sender_thread_id;
+      if (sender !== undefined && sender !== null && sender !== '' && sender !== this.agentSessionId) return;
+    }
     const nativeId = params?.turnId ?? (method === 'turn/started' || method === 'turn/completed' ? params?.turn?.id : undefined);
     if (nativeId && this.finishedTurns.has(String(nativeId))) return;
     if (method.startsWith('thread/realtime/')) {
@@ -602,6 +618,7 @@ class CodexSession implements AgentSession {
         this.finishGoalIfIdle();
         break;
       case 'item/started': {
+        if (collabItem) this.onCollabItem?.(collabItem, 'started');
         if (params?.item?.type === 'agentMessage' && typeof params.item.id === 'string') {
           this.messageSoFar.set(params.item.id, '');
         }
@@ -613,6 +630,7 @@ class CodexSession implements AgentSession {
         break;
       }
       case 'item/completed': {
+        if (collabItem) this.onCollabItem?.(collabItem, 'completed');
         if (params?.item?.type === 'agentMessage' && typeof params.item.text === 'string'
           && typeof params.item.id === 'string') {
           const id = params.item.id;
@@ -899,9 +917,7 @@ class CodexSession implements AgentSession {
         input: [
           ...(input.text ? [{ type: 'text', text: skill ? `$${skill.name}${args ? ` ${args}` : ''}` : input.text }] : []),
           ...(skill ? [{ type: 'skill', name: skill.name, path: skill.path }] : []),
-          ...(this.inlineImages
-            ? input.images.map((img) => ({ type: 'image', url: `data:${img.mimeType};base64,${img.data}` }))
-            : input.images.filter((img) => typeof img.path === 'string').map((img) => ({ type: 'localImage', path: img.path }))),
+          ...this.imageItems(input.images),
         ],
         ...this.turnOverrides(),
       });
@@ -967,6 +983,21 @@ class CodexSession implements AgentSession {
       turnId: this.turn.id, approvalsReviewer: codex.approvalsReviewer });
     if (this.turn?.goal) await this.peer.request('thread/settings/update', { threadId: this.agentSessionId, approvalPolicy: codex.approvalPolicy,
       approvalsReviewer: codex.approvalsReviewer, sandboxPolicy: this.overrides.sandboxPolicy });
+  }
+
+  private imageItems(images: TurnInput['images']) {
+    return this.inlineImages
+      ? images.map(img => ({ type: 'image', url: `data:${img.mimeType};base64,${img.data}` }))
+      : images.filter(img => typeof img.path === 'string').map(img => ({ type: 'localImage', path: img.path }));
+  }
+
+  steer({ text, images }: TurnInput): Promise<void> | undefined {
+    const turn = this.turn;
+    if (!turn?.id || turn.awaitingId || turn.compact || turn.cancelRequested) return;
+    return this.peer.request('turn/steer', {
+      threadId: this.agentSessionId, expectedTurnId: turn.id,
+      input: [...(text ? [{ type: 'text', text }] : []), ...this.imageItems(images)],
+    });
   }
 
   async cancel(): Promise<void> {
@@ -1095,6 +1126,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
   readonly icon = CODEX_METADATA.icon;
   readonly installGuide = CODEX_METADATA.installGuide;
   readonly capabilities = {
+    steering: true,
     memory: true,
     realtimeVoice: true,
     workModes: ['execute', 'plan'] as const,
@@ -1122,6 +1154,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
   };
 
   private modelProbe: Promise<ModelOption[]> | null = null;
+  private readonly liveSubagents = new CodexLiveSubagentStore();
 
   constructor(
     private readonly command: string[],
@@ -1222,6 +1255,15 @@ export class CodexAppServerAdapter implements AgentAdapter {
     const sessionPath = await findSessionFile(join(configDir, 'sessions'), agentSessionId, 3, matches)
       ?? await findSessionFile(join(configDir, 'archived_sessions'), agentSessionId, 3, matches);
     return { configDir, sessionPath, ...(agentSessionId ? { resumeCommand: `env CODEX_HOME=${quoteArg(configDir)} codex resume ${quoteArg(agentSessionId)}` } : {}) };
+  }
+
+  async observeSubagents(agentSessionId: string, cwd: string): Promise<ObservedHostSubagent[]> {
+    const configDir = configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd);
+    const [diskRows, liveRows] = await Promise.all([
+      observeCodexSubagentsFromDisk(configDir, agentSessionId),
+      this.liveSubagents.snapshot(agentSessionId),
+    ]);
+    return mergeObservedCodexSubagents(diskRows, liveRows);
   }
 
   /** The rollout's first record names who started it: `originator` (Codex Desktop, codex_cli_rs, …) and `source`. */
@@ -1459,7 +1501,8 @@ export class CodexAppServerAdapter implements AgentAdapter {
         }
       }
 
-      const session = new CodexSession(threadId, peer, opts.cwd, nativeModel, nativeEffort, this.name, computer, this.inlineImages);
+      const session = new CodexSession(threadId, peer, opts.cwd, nativeModel, nativeEffort, this.name, computer, this.inlineImages,
+        (item, phase) => this.liveSubagents.recordItem(threadId, item, phase));
       holder.session = session;
       session.onGoal = opts.onGoal;
       // An ordinary prompt can also continue a persisted native goal. Older servers omit it.

@@ -3,8 +3,8 @@ import test from 'node:test';
 
 import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
-  DEFAULT_MANAGER_HISTORY_LIMIT, loadOlderManagerHistory, mergeManagerMessages,
-  openManagerSession, parseManagerActiveTurn, parseManagerHistory, parseManagerHistoryPage,
+  DEFAULT_MANAGER_HISTORY_LIMIT, hasPendingGoalReturns, loadOlderManagerHistory, mergeManagerMessages,
+  openGoalStewardSession, openManagerSession, parseManagerActiveTurn, parseManagerHistory, parseManagerHistoryPage,
   parseSseFrame, prependOlderManagerMessages, proxyPathOfCorePath, readManagerSessionSnapshot,
   reconcileManagerSnapshot, streamManagerEvents, switchManagerAgent,
   type ManagerMessage, type ManagerTurn,
@@ -246,6 +246,7 @@ test('readManagerSessionSnapshot, openManagerSession and switchManagerAgent surf
   });
   const snap = await readManagerSessionSnapshot('tok', 'mgr-1');
   assert.equal(snap.messages.length, 1);
+  assert.equal(snap.historyPage, null, 'an unpaged snapshot always exposes a null page');
   assert.equal(snap.activeTurn?.turnId, 't-active');
   assert.equal(snap.activeTurn?.startedAt, '2026-12-08T01:10:00.000Z');
 
@@ -397,4 +398,65 @@ test('reconcileManagerSnapshot and applyOlderManagerHistoryPage bridge disjoint 
   assert.equal(step2.gap, null);
   assert.equal(step2.historyPage?.prevCursor, null);
   assert.deepEqual(step2.messages.map(m => m.id), makeRange(1, 115).map(m => m.id));
+});
+
+test('the Goal steward resumes only its own coordinator and never falls back to a worker or portfolio', async t => {
+  const coordinator = { session_id: 'a', goal_id: 'preview', channel_id: 'goal.preview' };
+  let current: Record<string, unknown> = coordinator;
+  let snapshot: Record<string, unknown> = coordinator;
+  let opens = 0;
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path === '/api/loopx/api/chat/sessions') {
+      assert.equal(init?.method, 'POST');
+      assert.deepEqual(JSON.parse(String(init?.body)), { context_kind: 'goal', goal_id: 'preview' });
+      opens++;
+      return Response.json({ ...coordinator, context_kind: 'goal', session: current });
+    }
+    assert.equal(path, '/api/loopx/api/chat/sessions/a');
+    return Response.json({ session: snapshot, messages: [] });
+  });
+  assert.equal((await openGoalStewardSession('tok', 'preview')).sessionId, 'a');
+  for (const changed of [{ channel_id: 'manager' }, { session_id: 'b' }, { goal_id: 'another' }, { managed_agent_id: 'worker' }]) {
+    current = { ...coordinator, ...changed };
+    await assert.rejects(openGoalStewardSession('tok', 'preview'));
+    snapshot = current;
+    current = coordinator;
+    await assert.rejects(openGoalStewardSession('tok', 'preview'));
+    snapshot = coordinator;
+  }
+  assert.equal(opens, 9);
+});
+
+test('each delegation is scoped to a Goal, recipient, original request and current revision', () => {
+  const a = { schema_version: 'collaboration_request_readback_v0', request_id: 'a', goal_id: 'preview',
+    agent_id: 'writer', request_revision: 2, read_status: 'supplied', decision: 'adopt',
+    returns: [{ phase: 'conclusion', status: 'delivered', request_revision: 1 }] };
+  const b = { ...a, request_id: 'b', agent_id: 'checker', returns: [{ phase: 'conclusion', status: 'delivered', request_revision: 2 }] };
+  const packet = [{ message_id: 'm1', role: 'user', text: 'Review', collaborations: [a, b, b,
+    { ...b, request_id: 'sibling', goal_id: 'another' }, { ...a, request_id: 'unknown', schema_version: 'unknown' }] }];
+  const rows = parseManagerHistory(packet, { goalId: 'preview' })[0]!.delegations!;
+  assert.deepEqual(rows.map(row => [row.agentId, row.decision, row.returnStatus]), [
+    ['writer', 'adopt', null], ['checker', 'adopt', 'delivered'],
+  ]);
+  assert.equal(parseManagerHistory(packet)[0]!.delegations?.length, 3);
+  assert.equal(parseManagerHistory([{ role: 'agent', collaboration: b }], { goalId: 'preview' })[0]!.delegations?.length, 1);
+});
+
+test('only outstanding receipts in the same Goal and current history page need refreshing', () => {
+  const receipt = { schema_version: 'collaboration_request_readback_v0', request_id: 'r1',
+    agent_id: 'layout', goal_id: 'preview', read_status: 'supplied', decision: 'adopt' };
+  const messages = (patch: Record<string, unknown> = {}) => parseManagerHistory([
+    { role: 'agent', text: 'Preview', collaboration: {...receipt, ...patch} },
+  ]);
+  assert.equal(hasPendingGoalReturns(null, 'preview'), false);
+  assert.equal(hasPendingGoalReturns(messages(), 'other'), false);
+  assert.equal(hasPendingGoalReturns(messages(), 'preview'), true);
+  assert.equal(hasPendingGoalReturns(messages({decision: 'reject'}), 'preview'), false);
+  assert.equal(hasPendingGoalReturns(messages({decision: 'unavailable'}), 'preview'), false);
+  const done = messages({returns: [{phase: 'conclusion', status: 'delivered'}]});
+  const queued = messages({returns: [{phase: 'conclusion', status: 'queued'}]});
+  assert.equal(hasPendingGoalReturns(done, 'preview'), false);
+  assert.equal(hasPendingGoalReturns([...queued, ...done], 'preview'), true);
+  assert.equal(hasPendingGoalReturns([...queued, ...Array(DEFAULT_MANAGER_HISTORY_LIMIT).fill(done[0])], 'preview'), false);
 });

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { UserQuestion } from './adapters/types.js';
 import { mergeQuestionCompanions } from './adapters/questions.js';
+import { approvalReason, gateReason } from './adapters/loopx/inline-turns.js';
 import { coreJson } from './adapters/loopx/core.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
@@ -203,6 +204,7 @@ function parseCoreActionCard(
   return {
     id: `core_action:${proposalId}`,
     kind: 'core_action_proposal',
+    ...approvalReason(rawGate?.kind ?? r.reason, 'user_decision'),
     proposalId,
     actionKind: actionKind as CoreActionKind,
     summary: typeof r.summary === 'string' && r.summary.trim() ? r.summary.trim() : actionKind,
@@ -258,7 +260,7 @@ export interface StewardFollowupRecord {
   updatedAt: string;
 }
 
-export type StewardInlineCard =
+export type StewardInlineCard = Partial<ReturnType<typeof gateReason>> & (
   | {
       kind: 'escalation_approval';
       id: string;
@@ -290,6 +292,9 @@ export type StewardInlineCard =
         doneWhen: string[];
         cwd: string;
         agent: string;
+        model?: string | null;
+        permissionMode?: StewardTaskRecord['permissionMode'];
+        readonly?: boolean;
         ownerStep: StewardOwnerStep | null;
       }>;
       createdAt: string;
@@ -348,7 +353,7 @@ export type StewardInlineCard =
   | {
       id: string;
       kind: 'supervision_alert';
-      alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+      alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit' | 'auth_expired';
       threadId: string;
       threadTitle: string;
       turnId: string | null;
@@ -356,12 +361,16 @@ export type StewardInlineCard =
       detail: string | null;
       retryCount: number;
       detectedAt: string;
+      agentId?: string | null;
+      agentLabel?: string | null;
+      reloginMode?: 'wizard' | 'terminal' | null;
     }
   | {
       id: string;
       kind: 'review_escalated';
       taskId: string;
       threadId: string | null;
+      turnId: string | null;
       title: string;
       reworkCount: number;
       maxReworkRounds: number;
@@ -392,13 +401,14 @@ export type StewardInlineCard =
       regeneratedFrom: string | null;
       createdAt: string | null;
       updatedAt: string | null;
-    };
+    });
 
 export interface StewardSurfaceItem {
   id: string;
   kind: 'task' | 'thread';
   taskId: string | null;
   threadId: string | null;
+  turnId?: string | null;
   title: string;
   agent: string;
   cwd: string;
@@ -424,6 +434,12 @@ export interface StewardSurfaceSnapshot {
   generatedAt: string;
   supervisionEnabled?: boolean;
   loopSupervisionPaused?: boolean;
+  loopSupervisionPausedReason?: string | null;
+  loopHasActiveGrants?: boolean;
+  loopStandingSupervision?: {
+    armedAt: string;
+    source: 'top_bar' | 'chat_input';
+  } | null;
   counts: {
     needsYou: number;
     coreActions: number;
@@ -1013,6 +1029,7 @@ export class StewardInboxService {
       status: 'pending', goalId: scopedGoalId, parentThreadId: scopedParentThreadId,
     }, nowIso) ?? []) {
       inlineCards.push({
+        ...approvalReason(proposal.reason),
         kind: 'escalation_approval', id: `escalation:${proposal.id}`, proposalId: proposal.id,
         goalId: proposal.goalId, parentThreadId: proposal.parentThreadId, reason: proposal.reason,
         title: proposal.title, goalWorkspace: proposal.goalWorkspace, requestedCwd: proposal.requestedCwd,
@@ -1036,16 +1053,13 @@ export class StewardInboxService {
       ? this.deps.dispatch.listTasks({ goalId: scopedGoalId, parentThreadId: scopedParentThreadId, limit: 200 })
       : this.deps.dispatch.listTasks({ limit: 200 });
     const visibleThreads = this.deps.manager.listThreads({ archived: false });
-    // Compute ownership sets from untruncated SQL + LoopX bindings (includes bound Goal thread(s) themselves + all owned child threads).
-    const scopedTaskIds = scoped
-      ? this.deps.dispatch.scopeTaskIds({ goalId: scopedGoalId, parentThreadId: scopedParentThreadId })
-      : new Set<string>(allTasks.map((t) => t.id));
-    const scopedThreadIds = scoped
-      ? this.deps.dispatch.scopeThreadIds({ goalId: scopedGoalId, parentThreadId: scopedParentThreadId })
-      : new Set<string>();
+    // Only the Goal overview includes sibling conversations. Resolve ownership before limiting rows.
+    const { taskIds: scopedTaskIds, threadIds: scopedThreadIds } = scoped
+      ? this.deps.dispatch.scopeChildren(scope)
+      : { taskIds: new Set(allTasks.map((t) => t.id)), threadIds: new Set<string>() };
     if (scoped) {
       if (scopedParentThreadId) scopedThreadIds.add(scopedParentThreadId);
-      if (scopedGoalId && this.deps.loopx) {
+      else if (scopedGoalId && this.deps.loopx) {
         for (const boundThreadId of this.deps.loopx.bindings.threadsOf(scopedGoalId)) {
           scopedThreadIds.add(boundThreadId);
         }
@@ -1085,6 +1099,7 @@ export class StewardInboxService {
         planId,
         title: tasks.length === 1 ? tasks[0]!.title : `${tasks[0]!.title} 等 ${tasks.length} 项任务`,
         ownerSteps: steps,
+        ...gateReason(steps.length ? `owner_step_${steps[0]}` : 'plan_confirmation'),
         tasks: tasks.map((t) => ({
           taskId: t.id,
           title: t.title,
@@ -1092,6 +1107,9 @@ export class StewardInboxService {
           doneWhen: t.doneWhen,
           cwd: t.sourceCwd,
           agent: t.agent,
+          model: t.model,
+          permissionMode: t.permissionMode,
+          readonly: t.readonly,
           ownerStep: t.ownerStep,
         })),
         createdAt: tasks[0]!.createdAt,
@@ -1107,6 +1125,7 @@ export class StewardInboxService {
       inlineCards.push({
         id: `approval:${approval.approvalId}`,
         kind: 'thread_approval',
+        ...approvalReason(approval.kind),
         approvalId: approval.approvalId,
         threadId: approval.threadId,
         threadTitle: thread?.title ?? approval.threadId,
@@ -1124,6 +1143,7 @@ export class StewardInboxService {
       inlineCards.push({
         id: `input:${pending.inputId}`,
         kind: 'thread_input',
+        ...gateReason(pending.request.kind === 'plan' ? 'plan_confirmation' : 'user_decision'),
         inputId: pending.inputId,
         threadId: pending.threadId,
         threadTitle: thread?.title ?? pending.threadId,
@@ -1195,8 +1215,10 @@ export class StewardInboxService {
           detectedAt: q.detectedAt,
         });
       }
-      for (const alert of this.deps.supervision.getActiveAlerts()) {
-        if (scoped && !scopedThreadIds.has(alert.threadId)) continue;
+      // A recovery diagnostic is not a pending approval. Keep it in the
+      // opt-in host inbox only. A conversation already has its task result.
+      const showHostAlerts = !scoped && this.deps.supervision.isEnabled();
+      for (const alert of showHostAlerts ? this.deps.supervision.getActiveAlerts() : []) {
         supervisionThreadsInNeedsYou.add(alert.threadId);
         inlineCards.push({
           id: alert.id,
@@ -1209,16 +1231,20 @@ export class StewardInboxService {
           detail: alert.detail,
           retryCount: alert.retryCount,
           detectedAt: alert.detectedAt,
+          ...(alert.agentId ? { agentId: alert.agentId } : {}),
+          ...(alert.agentLabel ? { agentLabel: alert.agentLabel } : {}),
+          ...(alert.reloginMode !== undefined ? { reloginMode: alert.reloginMode } : {}),
         });
       }
       for (const esc of this.deps.supervision.getEscalatedReviews()) {
-        if (scoped && !scopedTaskIds.has(esc.taskId) && !(esc.threadId && scopedThreadIds.has(esc.threadId))) continue;
+        if (scoped && !scopedTaskIds.has(esc.taskId)) continue;
         escalatedTaskIds.add(esc.taskId);
         if (esc.threadId) supervisionThreadsInNeedsYou.add(esc.threadId);
         inlineCards.push({
           id: esc.id,
           kind: 'review_escalated',
           taskId: esc.taskId,
+          turnId: esc.turnId,
           threadId: esc.threadId,
           title: esc.title,
           reworkCount: esc.reworkCount,
@@ -1229,7 +1255,7 @@ export class StewardInboxService {
           updatedAt: esc.updatedAt,
         });
       }
-      for (const retry of this.deps.supervision.status().scheduledRetries) {
+      for (const retry of this.deps.supervision.listScheduledRetries()) {
         if (scoped && !scopedThreadIds.has(retry.threadId)) continue;
         scheduledRetryByThread.set(retry.threadId, {
           retryCount: retry.retryCount,
@@ -1278,22 +1304,19 @@ export class StewardInboxService {
         task.promotedGoalId === null &&
         task.doneWhen.length > 0 &&
         !escalatedTaskIds.has(task.id) &&
+        this.deps.dispatch.isCurrentReviewTurn(task, task.lastTurnId) &&
         !(task.threadId && supervisionThreadsInNeedsYou.has(task.threadId))
       ) {
         const thread = task.threadId ? this.deps.store.getThread(task.threadId) : null;
         if (!thread?.doneAt && !thread?.archivedAt) {
           if (task.threadId) seenThreads.add(task.threadId);
-          const closeout = task.threadId ? this.deps.supervision?.getCloseoutForThread(task.threadId) : null;
-          const reviewState = this.deps.supervision?.getTaskReviewState(task.id) ?? null;
-          const latestTurnId = task.threadId
-            ? (this.deps.store.listTurns(task.threadId).at(-1)?.turnId ?? task.lastTurnId)
-            : task.lastTurnId;
-          const reviewMatchesTurn =
-            reviewState !== null &&
-            (!latestTurnId || !reviewState.lastReviewedTurnId || reviewState.lastReviewedTurnId === latestTurnId);
+          const evidence = this.deps.supervision?.currentTaskEvidence(task);
+          const closeout = evidence?.closeout;
+          const reviewState = evidence?.review;
           stewardReviewing.push({
             id: `task:${task.id}`,
             kind: 'task',
+            turnId: task.lastTurnId,
             taskId: task.id,
             threadId: task.threadId,
             title: task.title,
@@ -1303,13 +1326,13 @@ export class StewardInboxService {
             summary:
               closeout?.did[0]
                 ? closeout.did[0]
-                : thread?.report?.note || `待管家核验 ${task.doneWhen.length} 项验收标准`,
+                : thread?.report?.note || `待核验 ${task.doneWhen.length} 项验收标准`,
             summarySource: closeout?.did[0] ? 'worker_closeout' : thread?.report?.note ? 'thread_report' : 'criteria_count',
             reviewAgeBucket: reviewAgeBucket(task.settledAt ?? task.updatedAt, nowMs),
             doneWhen: task.doneWhen,
             queuedBehindTaskId: null,
             supervisionGrant: this.deps.supervision?.getTaskGrant(task.id) ?? null,
-            ...(reviewMatchesTurn && reviewState
+            ...(reviewState
               ? { reviewStatus: reviewState.reviewStatus, reviewSummary: reviewState.lastSummary }
               : {}),
             updatedAt: task.updatedAt,
@@ -1352,27 +1375,25 @@ export class StewardInboxService {
           updatedAt: thread.updatedAt,
         });
       } else if (thread.report?.stage === 'review' && !thread.doneAt && !thread.archivedAt) {
-        const reviewState = linked ? (this.deps.supervision?.getTaskReviewState(linked.id) ?? null) : null;
-        const latestTurnId = this.deps.store.listTurns(thread.id).at(-1)?.turnId ?? linked?.lastTurnId ?? null;
-        const reviewMatchesTurn =
-          reviewState !== null &&
-          (!latestTurnId || !reviewState.lastReviewedTurnId || reviewState.lastReviewedTurnId === latestTurnId);
+        if (linked && !this.deps.dispatch.isCurrentReviewTurn(linked, linked.lastTurnId)) continue;
+        const reviewState = linked ? this.deps.supervision?.currentTaskEvidence(linked)?.review : null;
         stewardReviewing.push({
           id: `thread:${thread.id}`,
           kind: 'thread',
+          turnId: linked?.lastTurnId ?? null,
           taskId: linked?.id ?? null,
           threadId: thread.id,
           title: thread.title,
           agent: thread.agent,
           cwd: thread.cwd,
           status: 'steward_reviewing',
-          summary: thread.report.note || '待管家验收',
+          summary: thread.report.note || '待验收',
           summarySource: 'thread_report',
           reviewAgeBucket: reviewAgeBucket(linked?.settledAt ?? linked?.updatedAt ?? thread.updatedAt, nowMs),
           doneWhen: linked?.doneWhen ?? [],
           queuedBehindTaskId: null,
           supervisionGrant: linked ? (this.deps.supervision?.getTaskGrant(linked.id) ?? null) : null,
-          ...(reviewMatchesTurn && reviewState
+          ...(reviewState
             ? { reviewStatus: reviewState.reviewStatus, reviewSummary: reviewState.lastSummary }
             : {}),
           updatedAt: thread.updatedAt,
@@ -1380,16 +1401,22 @@ export class StewardInboxService {
       }
     }
 
+    const loopPolicy = scope.scoped
+      ? this.deps.supervision?.getLoopSupervisionPolicy({
+          goalId: scope.goalId,
+          parentThreadId: scope.parentThreadId,
+        }) ?? null
+      : null;
+
     return {
       generatedAt: nowIso,
       supervisionEnabled: this.deps.supervision?.isEnabled() ?? false,
       ...(scope.scoped
         ? {
-            loopSupervisionPaused:
-              this.deps.supervision?.isLoopAutoSupervisionPaused({
-                goalId: scope.goalId,
-                parentThreadId: scope.parentThreadId,
-              }) ?? false,
+            loopSupervisionPaused: Boolean(loopPolicy?.pausedReason),
+            loopSupervisionPausedReason: loopPolicy?.pausedReason ?? null,
+            loopHasActiveGrants: this.deps.supervision?.hasActiveGrant(scopedTaskIds) ?? false,
+            loopStandingSupervision: loopPolicy?.standingIntent ?? null,
           }
         : {}),
       counts: {

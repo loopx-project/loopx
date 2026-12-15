@@ -293,6 +293,292 @@ def test_direction_preserves_unknown_and_identical_without_relaxing_metadata_lim
     assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == "unknown"
 
 
+def _install_stub_gh(tmp_path, monkeypatch, payload_path, *, exit_code: int = 0, record_path=None):
+    bin_dir = tmp_path / "stub-bin"
+    bin_dir.mkdir(exist_ok=True)
+    record_value = str(record_path) if record_path is not None else ""
+    body = (
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        f"record = {record_value!r}\n"
+        "if record:\n"
+        "    pathlib.Path(record).write_text(json.dumps({'argv': sys.argv[1:], 'prompt_disabled': os.environ.get('GH_PROMPT_DISABLED')}), encoding='utf-8')\n"
+        f"sys.stdout.buffer.write(pathlib.Path({str(payload_path)!r}).read_bytes())\n"
+        "sys.stdout.buffer.flush()\n"
+        f"raise SystemExit({exit_code})\n"
+    )
+    if os.name == "nt":
+        script = bin_dir / "gh_stub.py"
+        script.write_text(body, encoding="utf-8")
+        wrapper = bin_dir / "gh.cmd"
+        wrapper.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    else:
+        script = bin_dir / "gh"
+        script.write_text(body, encoding="utf-8")
+        script.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+    return script
+
+
+@pytest.mark.parametrize("cause_kind", ["http_403", "http_429", "http_503", "os_error"])
+def test_direction_falls_back_to_gh_api_on_rate_limit_or_transport_failure(tmp_path, monkeypatch, cause_kind):
+    from urllib.error import HTTPError
+
+    def fail_anonymous(url):
+        if cause_kind.startswith("http_"):
+            code = int(cause_kind.split("_")[1])
+            raise ValueError("Update metadata unavailable") from HTTPError(url, code, "rate limited", None, None)
+        raise ValueError("Update metadata unavailable") from OSError("temporary transport error")
+
+    payload = tmp_path / "gh-payload.bin"
+    payload.write_bytes(b'{"status":"ahead"}')
+    record = tmp_path / "gh-record.json"
+    _install_stub_gh(tmp_path, monkeypatch, payload, record_path=record)
+    monkeypatch.setattr(update, "read_json", fail_anonymous)
+    assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == "ahead"
+    recorded = json.loads(record.read_text(encoding="utf-8"))
+    assert recorded["argv"] == [
+        "api",
+        "--hostname", "github.com",
+        "--method", "GET",
+        "--header", "Accept: application/vnd.github+json",
+        f"repos/example/loopx/compare/{'a' * 40}...{'b' * 40}?per_page=1&page=2",
+    ]
+    assert recorded["prompt_disabled"] == "1"
+
+
+def test_direction_does_not_retry_gh_on_non_retryable_or_authoritative_results(monkeypatch):
+    from urllib.error import HTTPError
+
+    gh_calls = []
+
+    def fail_if_gh(*args, **kwargs):
+        gh_calls.append((args, kwargs))
+        raise AssertionError("gh api fallback must not run for this case")
+
+    monkeypatch.setattr(update.subprocess, "Popen", fail_if_gh)
+
+    # Authoritative non-forward answers never retry under another account.
+    for relation in ("behind", "diverged"):
+        monkeypatch.setattr(update, "read_json", lambda _url, rel=relation: {"status": rel})
+        assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == relation
+
+    # Unhashable/non-string status never raises TypeError.
+    monkeypatch.setattr(update, "read_json", lambda _url: {"status": ["ahead"]})
+    assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == "unknown"
+
+    # HTTP 404 and size-limit rejections do not bypass via gh.
+    def not_found(url):
+        raise ValueError("Update metadata unavailable") from HTTPError(url, 404, "not found", None, None)
+
+    monkeypatch.setattr(update, "read_json", not_found)
+    assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == "unknown"
+
+    def oversized(_url):
+        raise ValueError("Update metadata unavailable") from ValueError("Update resource exceeds its size limit")
+
+    monkeypatch.setattr(update, "read_json", oversized)
+    assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == "unknown"
+
+    # Malformed repo/revisions never touch network or subprocesses.
+    monkeypatch.setattr(update, "read_json", lambda _url: (_ for _ in ()).throw(AssertionError("no network")))
+    assert update.target_direction("../bad", "a" * 40, "b" * 40) == "unknown"
+    assert update.target_direction("example/loopx", "a" * 40, "short") == "unknown"
+    assert not gh_calls
+
+
+def test_direction_gh_fallback_enforces_raw_byte_limit_strict_utf8_and_string_status(tmp_path, monkeypatch):
+    from urllib.error import HTTPError
+    from loopx.cli_commands import update_source
+    from loopx.self_update import build_update_plan
+    from test_self_update_runtime_activation import doctor_payload
+
+    def rate_limited(url):
+        raise ValueError("Update metadata unavailable") from HTTPError(url, 403, "rate limited", None, None)
+
+    monkeypatch.setattr(update, "read_json", rate_limited)
+    monkeypatch.setattr(update_source, "resolve_artifact", lambda *_: {"source_revision": "2" * 40, "package_version": "2.4.3"})
+
+    prefix = b'{"status":"ahead"}'
+    payload = tmp_path / "payload.bin"
+
+    # Exactly MAX_MANIFEST bytes (including CRLF) is accepted.
+    exact = prefix + b" " * (update.MAX_MANIFEST - len(prefix) - 2) + b"\r\n"
+    assert len(exact) == update.MAX_MANIFEST
+    payload.write_bytes(exact)
+    _install_stub_gh(tmp_path, monkeypatch, payload)
+    assert update.target_direction("example/loopx", "1" * 40, "2" * 40) == "ahead"
+    ok_plan = build_update_plan(action="apply", doctor_payload=doctor_payload(installed_commit="1" * 40), resolve_remote=True)
+    assert ok_plan["plan"]["apply_supported"] is True
+
+    # One byte over MAX_MANIFEST with trailing CRLF must be rejected before newline folding.
+    over_crlf = prefix + b" " * (update.MAX_MANIFEST - len(prefix) - 1) + b"\r\n"
+    assert len(over_crlf) == update.MAX_MANIFEST + 1
+    payload.write_bytes(over_crlf)
+    assert update.target_direction("example/loopx", "1" * 40, "2" * 40) == "unknown"
+    blocked_plan = build_update_plan(action="apply", doctor_payload=doctor_payload(installed_commit="1" * 40), resolve_remote=True)
+    assert blocked_plan["plan"]["apply_supported"] is False
+
+    # Invalid UTF-8 bytes must fail closed instead of being replaced into valid JSON.
+    payload.write_bytes(b'{"status":"ahead","note":"\xff"}')
+    assert update.target_direction("example/loopx", "1" * 40, "2" * 40) == "unknown"
+
+    # Non-string / unhashable status must return unknown without raising TypeError.
+    payload.write_bytes(b'{"status":["ahead"]}')
+    assert update.target_direction("example/loopx", "1" * 40, "2" * 40) == "unknown"
+
+    # Non-zero exit code and missing gh executable fail closed.
+    payload.write_bytes(b'{"status":"ahead"}')
+    _install_stub_gh(tmp_path, monkeypatch, payload, exit_code=1)
+    assert update.target_direction("example/loopx", "1" * 40, "2" * 40) == "unknown"
+
+    monkeypatch.setattr(update.subprocess, "Popen", lambda *_a, **_kw: (_ for _ in ()).throw(FileNotFoundError("gh")))
+    assert update.target_direction("example/loopx", "1" * 40, "2" * 40) == "unknown"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group teardown test")
+def test_direction_gh_fallback_timeout_bounds_read_and_terminates_inherited_stdout_child(tmp_path, monkeypatch):
+    import signal
+    import time
+    from urllib.error import HTTPError
+    from loopx.cli_commands import update_source
+    from loopx.self_update import build_update_plan
+    from test_self_update_runtime_activation import doctor_payload
+
+    def rate_limited(url):
+        raise ValueError("Update metadata unavailable") from HTTPError(url, 403, "rate limited", None, None)
+
+    monkeypatch.setattr(update, "read_json", rate_limited)
+    monkeypatch.setattr(update_source, "resolve_artifact", lambda *_: {"source_revision": "2" * 40, "package_version": "2.4.3"})
+    monkeypatch.setattr(update, "_GH_COMPARE_TIMEOUT_SECONDS", 1.0)
+
+    child_pid_file = tmp_path / "child.pid"
+    bin_dir = tmp_path / "stub-launcher"
+    bin_dir.mkdir()
+    launcher = bin_dir / "gh"
+    # Simulate a shell wrapper that spawns a child inheriting stdout and waits
+    # for it, rather than replacing itself with exec.
+    launcher.write_text(
+        "\n".join([
+            "#!/usr/bin/env sh",
+            "sleep 15 &",
+            "child_pid=$!",
+            f"printf '%s' \"$child_pid\" > \"{child_pid_file}\"",
+            "wait \"$child_pid\"",
+            "exit $?",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+
+    started = time.monotonic()
+    plan = build_update_plan(
+        action="apply",
+        doctor_payload=doctor_payload(installed_commit="1" * 40),
+        resolve_remote=True,
+    )
+    elapsed = time.monotonic() - started
+
+    assert child_pid_file.is_file(), f"launcher was not invoked; plan={plan}"
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        assert elapsed < 3.5, f"expected bounded timeout near 1.0s, took {elapsed:.2f}s"
+        assert plan["source"]["direction"] == "unknown"
+        assert plan["plan"]["apply_supported"] is False
+        # Wait briefly for kernel reaping, then verify the inherited-stdout child exited.
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        assert alive is False, f"inherited-stdout child pid {child_pid} still alive after timeout"
+    finally:
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX detached-session stdout retention test")
+def test_direction_gh_fallback_timeout_does_not_block_on_detached_session_stdout(tmp_path, monkeypatch):
+    import signal
+    import time
+    from urllib.error import HTTPError
+    from loopx.cli_commands import update_source
+    from loopx.self_update import build_update_plan
+    from test_self_update_runtime_activation import doctor_payload
+
+    def rate_limited(url):
+        raise ValueError("Update metadata unavailable") from HTTPError(url, 403, "rate limited", None, None)
+
+    monkeypatch.setattr(update, "read_json", rate_limited)
+    monkeypatch.setattr(update_source, "resolve_artifact", lambda *_: {"source_revision": "2" * 40, "package_version": "2.4.3"})
+    monkeypatch.setattr(update, "_GH_COMPARE_TIMEOUT_SECONDS", 1.0)
+
+    child_pid_file = tmp_path / "detached-child.pid"
+    bin_dir = tmp_path / "stub-detached-launcher"
+    bin_dir.mkdir()
+    launcher = bin_dir / "gh"
+    # Spawn a grandchild in its own session (start_new_session=True) that inherits
+    # stdout and stays alive well past the timeout, verifying cleanup does not block
+    # in BufferedReader.close() while the detached writer still holds the pipe.
+    launcher.write_text(
+        "\n".join([
+            f"#!{sys.executable}",
+            "import pathlib, subprocess, sys",
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], start_new_session=True)",
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')",
+            "child.wait()",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+
+    started = time.monotonic()
+    plan = build_update_plan(
+        action="apply",
+        doctor_payload=doctor_payload(installed_commit="1" * 40),
+        resolve_remote=True,
+    )
+    elapsed = time.monotonic() - started
+
+    assert child_pid_file.is_file(), f"detached launcher was not invoked; plan={plan}"
+    detached_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        # Confirm the detached child is STILL holding stdout when build_update_plan returned.
+        os.kill(detached_pid, 0)
+        assert elapsed < 3.5, f"expected bounded timeout near 1.0s even with detached child, took {elapsed:.2f}s"
+        assert plan["source"]["direction"] == "unknown"
+        assert plan["plan"]["apply_supported"] is False
+    finally:
+        try:
+            os.kill(detached_pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def test_read_json_uses_github_vendor_accept_header_for_api_github(monkeypatch):
+    seen = []
+
+    def fake_read(url, *, timeout=10, accept="*/*"):
+        seen.append((url, accept))
+        return b'{"ok": true}'
+
+    monkeypatch.setattr(update, "read_update_bytes", fake_read)
+    assert update.read_json("https://api.github.com/repos/example/loopx/compare/a...b") == {"ok": True}
+    assert update.read_json("https://github.com/example/loopx/releases/latest/download/loopx-runtime.json") == {"ok": True}
+    assert seen == [
+        ("https://api.github.com/repos/example/loopx/compare/a...b", "application/vnd.github+json"),
+        ("https://github.com/example/loopx/releases/latest/download/loopx-runtime.json", "application/json"),
+    ]
+
+
 @pytest.mark.parametrize("ignore_range,new_etag,wrong_range", [(False, False, False), (True, False, False), (False, True, False), (False, False, True)])
 def test_cross_invocation_resume_validates_origin_range_and_etag(tmp_path, ignore_range, new_etag, wrong_range):
     body = os.urandom(192 * 1024)

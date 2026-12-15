@@ -410,7 +410,9 @@ def attach_auxiliary_monitor_settlement_resume(
         result, readback, registry_path=registry_path, runtime_root=runtime_root, goal_ref=goal_ref,
     )
     identity, progress = readback.identity.value, readback.progress
-    prefix = "loopx" + (f" --registry {shlex.quote(str(registry_path))}" if registry_path is not None else "")
+    prefix = shlex.join(loopx_cli_argv())
+    if registry_path is not None:
+        prefix += f" --registry {shlex.quote(str(registry_path))}"
     prefix += f" --runtime-root {shlex.quote(str(runtime_root))}"
     plan = build_receipt_bound_cli_settlement_plan(
         readback, runtime_root=runtime_root, command_prefix=prefix, goal_ref=goal_ref,
@@ -701,6 +703,7 @@ def read_heartbeat_settlement(
     include_record_bodies: bool = True,
     tolerate_malformed_history: bool = False,
     inbox_observed_directory_sha256: str | None = None,
+    confirm_spend_ref: str | None = None,
 ) -> QuotaSettlementReadback | None:
     """Read one complete heartbeat settlement through the TS domain owner."""
 
@@ -725,6 +728,7 @@ def read_heartbeat_settlement(
                 else {}
             ),
             **({"resolve_original_binding": True} if resolve_original_binding else {}),
+            **({"confirm_spend_ref": confirm_spend_ref} if confirm_spend_ref is not None else {}),
             **({"pending_closeout": True} if pending_closeout else {}),
             **({"inbox_observed_directory_sha256": inbox_observed_directory_sha256}
                if inbox_observed_directory_sha256 is not None else {}),

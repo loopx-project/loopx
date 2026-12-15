@@ -5,8 +5,7 @@ import { request, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import type { AgentAdapter, StartOptions } from '../src/adapters/types.js';
 
 // The same public-path oracle can also exercise the compiled package.
@@ -15,7 +14,7 @@ const load = (name: string) => import(new URL(`${moduleRoot}${name}.js`, import.
 const { Store } = await load('store');
 const { ThreadManager } = await load('threads');
 const { AttachmentStore } = await load('attachments');
-const { Workdirs } = await load('workdirs');
+const { Workdirs, realPath } = await load('workdirs');
 const { LoopxService } = await load('adapters/loopx/service');
 const { StewardLedgerService, stewardServer } = await load('steward-ledger');
 const { StewardEscalationService } = await load('steward-escalation');
@@ -113,38 +112,44 @@ async function harness(t: TestContext, trusted = false) {
     });
     return { status: res.status, json: await res.json() as any };
   };
-  const cli = async (...flags: string[]) => {
-    const { stdout } = await promisify(execFile)(process.execPath, [
-      new URL('../bin/loopx-context', import.meta.url).pathname, 'main-dispatch', ...flags,
-    ], { env: { ...process.env, ...ledger.mainConversationEnvironment(main.id) } });
-    return JSON.parse(stdout);
-  };
-  const propose = async (params: Record<string, unknown> = {}, thread = main) => {
-    const result = await rpc({ cwd: operations, requestApproval: true, ...params }, thread);
-    assert.equal(result.status, 200);
-    assert.equal(result.result.mode, 'approval_required');
-    return result.result.proposal;
+  // Restored SQLite record from before loop-side dispatch was retired. A live
+  // loop cannot create one. Exercise the actual approval and recovery paths.
+  const seed = (params: Record<string, any> = {}, thread = main) => {
+    const id = randomUUID();
+    const cwd = params.cwd ?? operations;
+    const readonly = params.readonly ?? thread === ro;
+    const now = Date.now();
+    const permission = params.permissionMode ?? (readonly ? 'read_only' : 'auto_edit');
+    const reason = permission === 'full_access' || (thread === ro && !readonly)
+      ? 'permission_escalation' : 'cwd_outside_goal_workspace';
+    store.db.prepare(`INSERT INTO steward_escalation_proposals (
+      id, goal_id, parent_thread_id, goal_workspace, requested_cwd, requested_permission_mode,
+      reason, title, objective, impact_summary, agent, model, effort, client_request_id,
+      status, created_at, expires_at, frozen_handoff_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Controlled operation', 'Check synthetic operational files',
+      ?, 'codex', ?, ?, ?, 'pending', ?, ?, ?)`).run(
+      id, loopx.binding(thread.id).goalId, thread.id, workspace, cwd, permission, reason,
+      params.impactSummary ?? '', params.model ?? null, params.effort ?? null, params.clientRequestId ?? null,
+      new Date(now).toISOString(), new Date(now + 30 * 60_000).toISOString(),
+      JSON.stringify({ canonicalCwd: realPath(cwd), readonly, doneWhen: params.doneWhen ?? ['Controlled operation'],
+        ownerStep: params.ownerStep ?? null, requireApproval: false }),
+    );
+    return ledger.escalations.get(id);
   };
   const baselineNeedsYou = (await api('/api/steward/surface')).json.counts.needsYou;
   const decide = (id: string, decision: string, extra = {}) => api(`/api/steward/escalations/${id}/decide`, { decision, ...extra });
   const cards = async (query = '') => (await api(`/api/steward/surface${query}`)).json;
   return { dir, workspace, operations, forbidden, store, ledger, manager, loopx, main, other, ro, starts,
-    rpc, api, cli, propose, decide, cards, bind, baselineNeedsYou, failDispatch: () => { failAvailable = true; } };
+    rpc, api, seed, decide, cards, bind, baselineNeedsYou, failDispatch: () => { failAvailable = true; } };
 }
 
-test('default-off keeps directory/permission rejection precedence, including non-boolean opt-in', async (t) => {
+test('loop callers cannot create escalations even with explicit opt-in', async (t) => {
   const h = await harness(t);
-  for (const requestApproval of [undefined, false, 'true', 1]) {
-    for (const [params, thread, error] of [
-      [{ cwd: h.operations }, h.main, 'cwd_outside_goal_workspace'],
-      [{ cwd: h.forbidden }, h.main, 'cwd_outside_goal_workspace'],
-      [{ permissionMode: 'full_access', cwd: h.operations }, h.main, 'permission_escalation_denied'],
-      [{ readonly: false }, h.ro, 'permission_escalation_denied'],
-      [{ repo: h.operations }, h.main, 'cwd_outside_goal_workspace'],
-    ] as const) {
-      const result = await h.rpc({ ...params, requestApproval }, thread);
+  for (const requestApproval of [undefined, false, true, 'true', 1]) {
+    for (const thread of [h.main, h.ro]) {
+      const result = await h.rpc({ cwd: h.operations, permissionMode: 'full_access', requestApproval }, thread);
       assert.equal(result.status, 403);
-      assert.equal(result.error, error);
+      assert.equal(result.error, 'unauthorized_caller_role');
     }
   }
   assert.equal(h.ledger.escalations.list().length, 0);
@@ -152,24 +157,20 @@ test('default-off keeps directory/permission rejection precedence, including non
   assert.equal(h.starts.length, 0);
 });
 
-test('opt-in proposes only allowed directories, projects scoped cards, and freezes idempotent parameters', async (t) => {
+test('legacy proposals keep their original parent and frozen parameters', async (t) => {
   const h = await harness(t);
-  const proposal = await h.propose({ clientRequestId: 'same-request', impactSummary: 'Restore from snapshot', model: 'test-model', effort: 'high' });
+  const proposal = h.seed({ clientRequestId: 'same-request', impactSummary: 'Restore from snapshot', model: 'test-model', effort: 'high' });
   assert.equal(proposal.status, 'pending');
   assert.equal(proposal.reason, 'cwd_outside_goal_workspace');
   assert.equal(Date.parse(proposal.expiresAt) - Date.parse(proposal.createdAt), 30 * 60_000);
   assert.equal(proposal.requestedCwd, h.operations);
-  const retries = await Promise.all(Array.from({ length: 4 }, () => h.propose({ clientRequestId: 'same-request', objective: 'Changed objective' })));
-  for (const retry of retries) {
-    assert.equal(retry.id, proposal.id);
-    assert.equal(retry.objective, proposal.objective);
-    assert.equal(retry.impactSummary, 'Restore from snapshot');
-  }
-  const second = await h.propose({ clientRequestId: 'same-request' }, h.other);
+  const second = h.seed({ clientRequestId: 'same-request' }, h.other);
   const surface = await h.cards();
   assert.equal(surface.counts.needsYou, h.baselineNeedsYou + 2);
   const card = surface.inlineCards.find((c: any) => c.proposalId === proposal.id);
   assert.equal(card.kind, 'escalation_approval');
+  assert.equal(card.reasonCode, 'workspace_boundary');
+  assert.match(card.reasonSummary, /工作区/);
   assert.equal(card.id, `escalation:${proposal.id}`);
   assert.equal(card.parentThreadId, h.main.id);
   assert.equal(card.agent, 'codex');
@@ -186,19 +187,22 @@ test('opt-in proposes only allowed directories, projects scoped cards, and freez
   for (const params of [{ cwd: h.forbidden }, { cwd: h.forbidden, permissionMode: 'full_access' }]) {
     const denied = await h.rpc({ requestApproval: true, ...params });
     assert.equal(denied.status, 403);
-    assert.equal(denied.error, 'cwd_outside_allowed_workdirs');
+    assert.equal(denied.error, 'unauthorized_caller_role');
   }
   symlinkSync(h.forbidden, join(h.workspace, 'escape'));
   const symlink = await h.rpc({ requestApproval: true, cwd: 'escape' });
   assert.equal(symlink.status, 403);
-  assert.equal(symlink.error, 'cwd_outside_allowed_workdirs');
+  assert.equal(symlink.error, 'unauthorized_caller_role');
   assert.equal(h.ledger.escalations.list().length, 2);
 });
 
 test('approve dispatches once with frozen arguments and original Goal route; concurrent clicks/replay lose', async (t) => {
   const h = await harness(t);
-  const proposal = await h.propose({ permissionMode: 'full_access', model: 'test-model', effort: 'high' });
+  const proposal = h.seed({ permissionMode: 'full_access', model: 'test-model', effort: 'high' });
   assert.equal(proposal.reason, 'permission_escalation');
+  const gate = (await h.cards()).inlineCards.find((c: any) => c.proposalId === proposal.id);
+  assert.equal(gate.reasonCode, 'permission_escalation');
+  assert.match(gate.reasonSummary, /权限/);
   assert.equal(h.starts.length, 0);
   const replies = await Promise.all(Array.from({ length: 5 }, () => h.decide(proposal.id, 'approve', {
     note: 'One operation only', cwd: h.forbidden, objective: 'Unapproved override', permissionMode: 'ask',
@@ -239,9 +243,9 @@ test('approve dispatches once with frozen arguments and original Goal route; con
 
 test('read-only cross-directory proposal stays read-only; explicit write escalation needs separate approval', async (t) => {
   const h = await harness(t);
-  const readonly = await h.propose({}, h.ro);
+  const readonly = h.seed({}, h.ro);
   assert.equal(readonly.requestedPermissionMode, 'read_only');
-  const writable = await h.propose({ cwd: h.workspace, readonly: false }, h.ro);
+  const writable = h.seed({ cwd: h.workspace, readonly: false }, h.ro);
   assert.equal(writable.reason, 'permission_escalation');
   assert.equal(writable.requestedPermissionMode, 'auto_edit');
   const res = await h.decide(readonly.id, 'approve');
@@ -253,7 +257,7 @@ test('read-only cross-directory proposal stays read-only; explicit write escalat
 
 test('reject removes card immediately, preserves decision note and prevents any later execution', async (t) => {
   const h = await harness(t);
-  const proposal = await h.propose();
+  const proposal = h.seed();
   const reject = await h.decide(proposal.id, 'reject', { note: 'Not authorized' });
   assert.equal(reject.status, 200);
   assert.equal(reject.json.proposal.status, 'rejected');
@@ -268,7 +272,7 @@ test('reject removes card immediately, preserves decision note and prevents any 
 
 test('expiration at exact TTL boundary removes cards and prevents approve/reject; request key can be reused', async (t) => {
   const h = await harness(t);
-  const proposal = await h.propose({ clientRequestId: 'expires' });
+  const proposal = h.seed({ clientRequestId: 'expires' });
   h.store.db.prepare('UPDATE steward_escalation_proposals SET expires_at = ? WHERE id = ?').run(new Date(0).toISOString(), proposal.id);
   assert.equal((await h.cards()).counts.needsYou, h.baselineNeedsYou);
   for (const decision of ['approve', 'reject']) {
@@ -277,7 +281,7 @@ test('expiration at exact TTL boundary removes cards and prevents approve/reject
     assert.equal(res.json.error, 'escalation_expired');
   }
   assert.equal(h.ledger.escalations.get(proposal.id).status, 'expired');
-  const replacement = await h.propose({ clientRequestId: 'expires' });
+  const replacement = h.seed({ clientRequestId: 'expires' });
   assert.notEqual(replacement.id, proposal.id);
   const clock = () => Date.parse(replacement.expiresAt);
   const service = new StewardEscalationService({ store: h.store, manager: h.manager, dispatch: h.ledger.dispatch, now: clock });
@@ -287,7 +291,7 @@ test('expiration at exact TTL boundary removes cards and prevents approve/reject
 
 test('dispatch exceptions and revoked directory authorization land in failed, never reusable approved state', async (t) => {
   const h = await harness(t);
-  const proposal = await h.propose();
+  const proposal = h.seed();
   h.failDispatch();
   const res = await h.decide(proposal.id, 'approve');
   assert.equal(res.status, 500);
@@ -300,7 +304,7 @@ test('dispatch exceptions and revoked directory authorization land in failed, ne
   assert.equal(h.starts.length, 0);
   const nested = join(h.operations, 'nested');
   mkdirSync(nested);
-  const revoked = await h.propose({ cwd: nested });
+  const revoked = h.seed({ cwd: nested });
   rmSync(nested, { recursive: true });
   symlinkSync(h.forbidden, nested);
   const denied = await h.decide(revoked.id, 'approve');
@@ -312,7 +316,7 @@ test('dispatch exceptions and revoked directory authorization land in failed, ne
 
 test('HTTP validates decision and owner authentication without changing pending state', async (t) => {
   const h = await harness(t);
-  const proposal = await h.propose();
+  const proposal = h.seed();
   for (const decision of ['approved', '', null, true]) {
     const res = await h.api(`/api/steward/escalations/${proposal.id}/decide`, { decision });
     assert.equal(res.status, 400);
@@ -325,18 +329,16 @@ test('HTTP validates decision and owner authentication without changing pending 
   assert.equal(h.starts.length, 0);
 });
 
-test('opt-in does not let continue bypass target ownership or change the original Goal route', async (t) => {
+test('a loop cannot continue through escalation and rebinding invalidates a legacy proposal', async (t) => {
   const h = await harness(t);
   const denied = await h.rpc({
     mode: 'continue', targetKind: 'workbench_thread', targetId: h.other.id,
     permissionMode: 'full_access', requestApproval: true,
   });
   assert.equal(denied.status, 403);
-  assert.equal(denied.error, 'unauthorized_target_thread');
+  assert.equal(denied.error, 'unauthorized_caller_role');
   assert.equal(h.ledger.escalations.list().length, 0);
-  const proposal = await h.propose({ returnRoute: {
-    channel: 'main_conversation', goalId: 'goal-b', parentThreadId: h.other.id,
-  } });
+  const proposal = h.seed();
   assert.equal(proposal.goalId, 'goal-a');
   assert.equal(proposal.parentThreadId, h.main.id);
   h.loopx.bindings.set(h.main.id, { ...h.loopx.binding(h.main.id), goalId: 'goal-rebound' });
@@ -347,13 +349,9 @@ test('opt-in does not let continue bypass target ownership or change the origina
   assert.equal(h.starts.length, 0);
 });
 
-test('CLI approval request reaches SQLite and HTTP dispatch; a fresh connection reads the consumed receipt', async (t) => {
+test('HTTP approval consumes a restored SQLite proposal once across restarts', async (t) => {
   const h = await harness(t);
-  const response = await h.cli('--request-approval', '--impact', 'Restore synthetic snapshot',
-    '--cwd', h.operations, '--agent', 'codex', '--message', 'Inspect synthetic service settings');
-  assert.equal(response.ok, true);
-  assert.equal(response.result.mode, 'approval_required');
-  const proposal = response.result.proposal;
+  const proposal = h.seed({ impactSummary: 'Restore synthetic snapshot' });
   assert.equal(proposal.impactSummary, 'Restore synthetic snapshot');
   assert.equal(h.starts.length, 0);
   const surface = await h.cards(`?goalId=goal-a&parentThreadId=${h.main.id}`);
@@ -378,7 +376,7 @@ test('CLI approval request reaches SQLite and HTTP dispatch; a fresh connection 
 
 test('independent SQLite connections cannot both claim a pending proposal', async (t) => {
   const h = await harness(t);
-  const proposal = await h.propose();
+  const proposal = h.seed();
   const db = new DatabaseSync(join(h.dir, 'd', 'hub.db'));
   t.after(() => db.close());
   const peer = new StewardEscalationService({ store: { db }, manager: h.manager, dispatch: h.ledger.dispatch });
@@ -397,29 +395,22 @@ test('independent SQLite connections cannot both claim a pending proposal', asyn
 test('frozen readonly and doneWhen survive ask approval; inconsistent inputs cannot create proposals', async (t) => {
   const h = await harness(t);
   for (const [thread, params] of [[h.ro, {}], [h.main, { readonly: true }]]) {
-    const proposal = await h.propose({ ...params, permissionMode: 'ask', doneWhen: ['Check receipt', 'Run regression'] }, thread);
+    const proposal = h.seed({ ...params, permissionMode: 'ask', doneWhen: ['Check receipt', 'Run regression'] }, thread);
     const result = await h.decide(proposal.id, 'approve');
     assert.equal(result.status, 200);
     assert.equal(result.json.task.readonly, true);
     assert.deepEqual(result.json.task.doneWhen, ['Check receipt', 'Run regression']);
     assert.equal(result.json.task.workspacePolicy, 'none');
   }
-  for (const [params, error] of [
-    [{ readonly: true, permissionMode: 'full_access' }, 'readonly_task_cannot_use_writable_permission'],
-    [{ doneWhen: 'not-array' }, 'done_when_must_be_array'],
-    [{ ownerStep: 'unsupported' }, 'invalid_owner_step:unsupported'],
-  ]) {
-    const result = await h.rpc({ ...params, cwd: h.operations, requestApproval: true });
-    assert.equal(result.status, 400);
-    assert.equal(result.error, error);
-  }
+  const invalid = await h.rpc({ readonly: true, permissionMode: 'full_access', cwd: h.operations, requestApproval: true });
+  assert.equal(invalid.status, 403);
   assert.equal(h.ledger.escalations.list().length, 2);
 });
 
 test('escalation approval preserves the independent sensitive ownerStep gate', async (t) => {
   const h = await harness(t);
   for (const ownerStep of ['money', 'outward', 'irreversible']) {
-    const proposal = await h.propose({ owner_step: ownerStep, done_when: ['Verify rollback'] });
+    const proposal = h.seed({ ownerStep, doneWhen: ['Verify rollback'] });
     const result = await h.decide(proposal.id, 'approve');
     assert.equal(result.status, 200);
     assert.equal(result.json.task.ownerStep, ownerStep);
@@ -436,7 +427,7 @@ test('directory target change between two globally allowed paths fails closed', 
   const h = await harness(t);
   const link = join(h.workspace, 'operation-link');
   symlinkSync(h.operations, link);
-  const proposal = await h.propose({ cwd: link });
+  const proposal = h.seed({ cwd: link });
   rmSync(link);
   symlinkSync(h.workspace, link);
   const result = await h.decide(proposal.id, 'approve');
@@ -448,7 +439,10 @@ test('directory target change between two globally allowed paths fails closed', 
 
 test('trusted transport still cannot decide without an owner bearer', async (t) => {
   const h = await harness(t, true);
-  const proposal = await h.propose();
+  const change = await h.api('/api/loopx/goals/goal-a/permission', { permission: 'full_access' }, false);
+  assert.equal(change.status, 401);
+  assert.equal(h.loopx.binding(h.main.id)?.permission, 'workspace_auto');
+  const proposal = h.seed();
   const denied = await h.api(`/api/steward/escalations/${proposal.id}/decide`, { decision: 'approve' }, false);
   assert.equal(denied.status, 401);
   assert.equal(h.ledger.escalations.get(proposal.id).status, 'pending');
@@ -458,9 +452,9 @@ test('trusted transport still cannot decide without an owner bearer', async (t) 
 
 test('startup reconciles interrupted claims without replaying any operation', async (t) => {
   const h = await harness(t);
-  const unknown = await h.propose();
+  const unknown = h.seed();
   h.store.db.prepare("UPDATE steward_escalation_proposals SET status = 'approved' WHERE id = ?").run(unknown.id);
-  const dispatched = await h.propose();
+  const dispatched = h.seed();
   const result = await h.decide(dispatched.id, 'approve');
   assert.equal(result.status, 200);
   h.store.db.prepare("UPDATE steward_escalation_proposals SET status = 'approved', dispatched_task_id = NULL, dispatched_thread_id = NULL WHERE id = ?").run(dispatched.id);

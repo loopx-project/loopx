@@ -406,37 +406,49 @@ def test_registered_command_list_includes_command_absent_from_home_page(
     assert direct.stdout.strip()
 
 
-def test_console_script_help_hint_stays_runnable(tmp_path: Path) -> None:
-    script = tmp_path / "loopx"
-    script.write_text(
-        f"#!{sys.executable}\n"
-        "import sys\n"
-        "from loopx.entrypoint import main\n"
-        "if __name__ == '__main__':\n"
-        "    raise SystemExit(main())\n",
-        encoding="utf-8",
-    )
-    script.chmod(0o755)
+@pytest.mark.parametrize("on_path", [True, False])
+@pytest.mark.parametrize(("argv", "suffix"), _MODULE_HINT_CASES)
+def test_console_script_help_hint_stays_runnable(
+    tmp_path: Path, on_path: bool, argv: list[str], suffix: str,
+) -> None:
+    bindir = tmp_path / "operator's tools"
+    bindir.mkdir()
+    if os.name == "nt":
+        # Use the installed console launcher instead of a POSIX shebang.
+        script = Path(sys.executable).with_name("loopx.exe")
+        assert script.is_file()
+        bindir = script.parent
+    else:
+        script = bindir / "loopx"
+        script.write_text(
+            f"#!{sys.executable}\n"
+            "from loopx.entrypoint import main\n"
+            "raise SystemExit(main())\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
     environment = {
         **os.environ,
         "LOOPX_USAGE_PING": "0",
         "PYTHONPATH": str(REPO_ROOT),
-        "PATH": f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}",
+        "PATH": os.pathsep.join([str(bindir), os.defpath]) if on_path else os.defpath,
     }
+    program = "loopx" if on_path else str(script)
     rejected = subprocess.run(
-        ["loopx", "todo", "lst", "--goal-id", "example-goal"], cwd=tmp_path,
+        [program, *argv], cwd=tmp_path,
         env=environment, capture_output=True, text=True, timeout=120,
     )
     assert rejected.returncode == 2, rejected.stderr
-    assert not re.search(r"\b(cli|entrypoint)\.py\b", rejected.stderr), rejected.stderr
-    hint = re.search(r"see: (.+ --help)\)", rejected.stderr)
-    assert hint is not None, rejected.stderr
-    assert shlex.split(hint.group(1))[0] == "loopx"
-    shown = subprocess.run(
-        shlex.split(hint.group(1)), cwd=tmp_path,
-        env=environment, capture_output=True, text=True, timeout=120,
-    )
-    assert shown.returncode == 0, (hint.group(1), shown.stderr)
+    assert not rejected.stdout
+    hint = _extract_see_hint(rejected.stderr)
+    if os.name == "nt":
+        from loopx.install_contract import render_host_cli_command
+
+        assert hint == f"{render_host_cli_command([program])} {suffix}", rejected.stderr
+    else:
+        assert shlex.split(hint) == [program, *suffix.split()], rejected.stderr
+    shown = _run_host_hint(hint, cwd=tmp_path, env=environment)
+    assert shown.returncode == 0, (hint, shown.stderr)
     assert shown.stdout.strip()
 
 

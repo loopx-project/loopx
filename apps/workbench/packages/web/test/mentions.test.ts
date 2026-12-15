@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mentionAt } from '../src/mentions.js';
+import { editMemberMention, memberMentions, mentionAt } from '../src/mentions.js';
 
 test('mentions follow the caret in an existing draft and preserve surrounding text', () => {
   for (const [text, caret, expected] of [
@@ -22,4 +22,20 @@ test('email addresses, selected text and a caret outside the mention do not open
   assert.equal(mentionAt('@claude 后文', 10), null);
   assert.equal(mentionAt('@claude', 1, 7), null);
   assert.equal(mentionAt('@', 0), null);
+});
+
+test('Goal member edits preserve unselected text and never activate a quoted address', () => {
+  const quote = '> Ask @review\n> @layout\n\n';
+  const body = quote + 'Ask @re for evidence';
+  assert.deepEqual([...memberMentions(quote)], []);
+  const edit = editMemberMention(body, 'review', mentionAt(body, quote.length + 7));
+  assert.equal(edit.text, quote + 'Ask @review for evidence');
+  assert.deepEqual([...memberMentions(edit.text).keys()], ['review']);
+  assert.equal(edit.text.slice(edit.caret), ' for evidence');
+  const both = editMemberMention(edit.text, 'layout', null);
+  assert.deepEqual([...memberMentions(both.text).keys()], ['review', 'layout']);
+  const one = editMemberMention(both.text, 'review', null);
+  assert.equal(one.text, quote + 'Ask for evidence @layout ');
+  const same = editMemberMention(one.text + '@l', 'layout', mentionAt(one.text + '@l', one.text.length + 2));
+  assert.equal(same.text, one.text);
 });

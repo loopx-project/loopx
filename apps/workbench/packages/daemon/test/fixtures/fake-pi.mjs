@@ -1,3 +1,4 @@
+let rejectAfterStop = null;
 let pendingCompact = null;
 if (process.argv.includes('--version')) { process.stdout.write('fixture 1.2.3\n'); process.exit(0); }
 // Fake pi RPC process for tests. Speaks pi's JSONL RPC protocol on stdio.
@@ -22,6 +23,8 @@ if (process.env.FAKE_PI_CHILDREN && !args.includes('--no-mcp')) {
   await once(child.stdout, 'data');
   appendFileSync(process.env.FAKE_PI_CHILDREN, JSON.stringify({ pid: child.pid, kind: args[0] === 'mcp' ? 'mcp' : 'session' }) + '\n');
 }
+let statsRead = 0;
+let rejectOnce = process.env.FAKE_PI_REJECT_STOP;
 const catalogState = () => process.env.FAKE_PI_CATALOG_FILE ? JSON.parse(readFileSync(process.env.FAKE_PI_CATALOG_FILE, 'utf8')) : {};
 if (process.env.FAKE_PI_PROBE_LOG) appendFileSync(process.env.FAKE_PI_PROBE_LOG, JSON.stringify({ kind: args[0] === 'mcp' ? 'mcp' : args.includes('--no-session') ? 'catalog' : 'session', noMcp: args.includes('--no-mcp') }) + '\n');
 // `pi mcp list --json` is a shell command, not an RPC session: FAKE_PI_MCP=1 reports the zai vision
@@ -80,6 +83,9 @@ if (process.env.FAKE_PI_MANY_MODELS === '1') MODELS.push(...Array.from({ length:
 let currentModel = MODELS[0];
 let stateReads = 0;
 let pendingFirstOutput = null;
+let handledBusyState;
+let releaseBusyProbe;
+let acknowledgeBeforeState = false;
 
 const HIST_MESSAGES = [
   { role: 'system', content: '' },
@@ -180,6 +186,13 @@ rl.on('line', (line) => {
       }
       return reply({ models: MODELS });
     case 'get_commands':
+      if (!ephemeral && process.env.FAKE_PI_LOOPX_SOURCE) {
+        if (rejectOnce === 'catalog') {
+          rejectOnce = '';
+          return reply(null, false, 'catalog unavailable');
+        }
+        return reply({ commands: [{ name: 'loopx', source: process.env.FAKE_PI_LOOPX_SOURCE }] });
+      }
       if (!ephemeral) return reply(null, false, 'probe ran without --no-session');
       return reply({
         commands: [
@@ -246,6 +259,19 @@ rl.on('line', (line) => {
         cost: 0.02,
         contextUsage: { tokens: contextUnknown ? null : 1200, contextWindow: 200000, percent: contextUnknown ? null : 0.6 },
       });
+      if (process.env.FAKE_PI_QUEUE_LOG && process.env.LOOPX_WORKBENCH_PI_THREAD) {
+        const signal = process.env.FAKE_PI_QUEUE_LOG + ++statsRead;
+        const release = signal + '.release';
+        writeFileSync(signal, process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT ?? '');
+        // The parent may release the request before watchFile takes its
+        // first snapshot. Check the marker itself and acknowledge it once.
+        const poll = setInterval(() => {
+          if (!existsSync(release)) return;
+          clearInterval(poll);
+          answer();
+        }, 10);
+        return;
+      }
       const delay = Number(process.env.FAKE_PI_STATS_DELAY_MS);
       return delay ? setTimeout(answer, delay) : answer();
     }
@@ -259,13 +285,42 @@ rl.on('line', (line) => {
         return delay ? setTimeout(answer, delay) : answer();
       }
     case 'get_state': {
+      stateReads += 1;
+      if (handledBusyState) {
+        if (releaseBusyProbe) return reply({ sessionId, ...handledBusyState });
+        releaseBusyProbe = () => reply({ sessionId, ...handledBusyState });
+        writeFileSync('probe-ready', '');
+        return;
+      }
       const extra = process.env.FAKE_PI_SESSION_FILE ? { sessionFile: process.env.FAKE_PI_SESSION_FILE } : {};
-      if (++stateReads > 1 && process.env.FAKE_PI_IMAGE_CHECK_DELAY_MS) {
-        return setTimeout(() => reply({ sessionId, isStreaming: running, model: currentModel, ...extra }), Number(process.env.FAKE_PI_IMAGE_CHECK_DELAY_MS));
+      const delayHandled = globalThis.__fakePiDelayHandledGetState ? Number(process.env.FAKE_PI_GET_STATE_DELAY_MS || 0) : 0;
+      if (delayHandled) globalThis.__fakePiDelayHandledGetState = false;
+      const delay = delayHandled
+        || (stateReads > 1 && process.env.FAKE_PI_IMAGE_CHECK_DELAY_MS ? Number(process.env.FAKE_PI_IMAGE_CHECK_DELAY_MS) : 0);
+      if (delay) {
+        return setTimeout(() => reply({ sessionId, isStreaming: running, model: currentModel, ...extra }), delay);
       }
       return reply({ sessionId, isStreaming: running, model: currentModel, ...extra });
     }
     case 'prompt': {
+      if (cmd.streamingBehavior === 'steer') {
+        if (cmd.message === 'reject after stop') {
+          rejectAfterStop = () => reply(null, false, 'guidance declined');
+          return;
+        }
+        if (!running || cmd.message === 'reject guidance') return reply(null, false, 'guidance declined');
+        const delta = (cmd.images ?? []).map(img => {
+          if (img.type !== 'image' || img.path || img.mimeType !== 'image/png') throw Error('bad steer image');
+          return '[image:' + Buffer.from(img.data, 'base64').length + ']';
+        }).join('') + cmd.message;
+        reply({ disposition: 'queued' });
+        out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta } });
+        if (cmd.message === 'finish sample') {
+          running = false;
+          out({ type: 'agent_settled', aborted: false });
+        }
+        return;
+      }
       if (process.env.FAKE_PI_INBOUND_RECEIPTS && (cmd.message.includes('<loopx-context kind="lark-signals">') || cmd.message.includes('<loochat-lark-signals>'))) {
         const lines = cmd.message.split('\n').filter(line => line.startsWith('{"summary":'));
         appendFileSync(process.env.FAKE_PI_INBOUND_RECEIPTS, JSON.stringify({ method: 'prompt', lines }) + '\n');
@@ -280,6 +335,18 @@ rl.on('line', (line) => {
           return reply({});
         }
       }
+      if (cmd.message.trim().endsWith('race-with-continuation')) {
+        // The extension starts a new run while the hub prompt is in flight.
+        running = true;
+        out({ type: 'agent_start' });
+        if (!cmd.streamingBehavior) return reply(null, false, 'already streaming');
+        reply({ disposition: 'queued' });
+        out({ type: 'message_update', assistantMessageEvent: {
+          type: 'text_delta', contentIndex: 0, delta: cmd.streamingBehavior + ' delivered',
+        } });
+        running = false;
+        return out({ type: 'agent_settled', aborted: false });
+      }
       if (running) return reply(null, false, 'already streaming');
       // Fixture commands belong to the current ask, not the interrupted request or fork context envelopes.
       if (cmd.message.includes('[LoopX interrupted-turn context]\n') || cmd.message.includes('[Loochat interrupted-turn context]\n')) cmd.message = cmd.message.split('\nCurrent user message:\n').at(-1);
@@ -288,7 +355,13 @@ rl.on('line', (line) => {
       const askBody = cmd.message
         .replace(/<loopx-context kind="(?:fork-anchor|forks)">[\s\S]*?<\/loopx-context>/g, '')
         .replace(/<loochat-(?:fork-anchor|forks)>[\s\S]*?<\/loochat-(?:fork-anchor|forks)>/g, '');
+      if (['/handled-streaming', '/handled-queued', '/handled-early-ack'].includes(cmd.message)) {
+        acknowledgeBeforeState = cmd.message === '/handled-early-ack';
+        handledBusyState = cmd.message === '/handled-streaming' ? { isStreaming: true } : { pendingMessageCount: 1 };
+        return reply({ disposition: 'handled' });
+      }
       if (cmd.message === '/handled-noop') {
+        if (process.env.FAKE_PI_GET_STATE_DELAY_MS) globalThis.__fakePiDelayHandledGetState = true;
         return reply({ disposition: 'handled' });
       }
       if (cmd.message === '/handled-followup' || cmd.message === '/loopx resume') {
@@ -308,9 +381,20 @@ rl.on('line', (line) => {
         return;
       }
       if (cmd.message === '/loopx pause') {
+        const log = process.env.FAKE_PI_QUEUE_LOG;
+        if (log) writeFileSync(log + '.pause', String(existsSync(process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT)));
+        if (rejectOnce === 'readback') {
+          rejectOnce = '';
+          writeFileSync(process.env.FAKE_PI_BRIDGE_FILE, '{');
+          return reply({ disposition: 'handled' });
+        }
+        if (rejectOnce === 'pause') {
+          rejectOnce = '';
+          return reply(null, false, 'pause unavailable');
+        }
         if (process.env.FAKE_PI_BRIDGE_FILE && existsSync(process.env.FAKE_PI_BRIDGE_FILE)) {
           const bridge = JSON.parse(readFileSync(process.env.FAKE_PI_BRIDGE_FILE, 'utf8'));
-          writeFileSync(process.env.FAKE_PI_BRIDGE_FILE, JSON.stringify({ ...bridge, autoResume: false, pauseReason: 'user_prompt' }, null, 2));
+          writeFileSync(process.env.FAKE_PI_BRIDGE_FILE, JSON.stringify({ ...bridge, autoResume: false, pauseReason: 'explicit_pause' }, null, 2));
         }
         return reply({ disposition: 'handled' });
       }
@@ -329,6 +413,38 @@ rl.on('line', (line) => {
           running = false;
           out({ type: 'agent_settled', aborted: false });
         }, 25);
+        return;
+      }
+      if (askBody.trim().endsWith('trigger-double-bg-turn')) {
+        running = true;
+        reply({ disposition: 'started' });
+        out({ type: 'agent_start' });
+        out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'initial turn done' } });
+        running = false;
+        out({ type: 'agent_settled', aborted: false });
+        const delayMs = Number(process.env.FAKE_PI_STATS_DELAY_MS || 0);
+        setTimeout(() => {
+          running = true;
+          out({ type: 'agent_start' });
+          out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() } });
+          out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'bg turn 1 update' } });
+          running = false;
+          out({ type: 'agent_settled', aborted: false });
+          setTimeout(() => {
+            running = true;
+            out({ type: 'agent_start' });
+            out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() } });
+            out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'bg turn 2 in flight' } });
+            const releaseFile = 'bg-turn2-release';
+            const poll = setInterval(() => {
+              if (!existsSync(releaseFile)) return;
+              clearInterval(poll);
+              running = false;
+              out({ type: 'agent_settled', aborted: false });
+            }, 15);
+            poll.unref();
+          }, 25);
+        }, delayMs + 40);
         return;
       }
       if (cmd.message.startsWith('auto-compact')) {
@@ -628,6 +744,23 @@ rl.on('line', (line) => {
       return out({ type: 'agent_settled', aborted: false });
     }
     case 'abort':
+      if (releaseBusyProbe) {
+        if (acknowledgeBeforeState) reply({});
+        releaseBusyProbe();
+        // Deliver native events only after the client has processed the probe.
+        const poll = setInterval(() => {
+          if (!existsSync('release-native-start')) return;
+          clearInterval(poll);
+          out({ type: 'agent_start' });
+          out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'in flight' } });
+          releaseBusyProbe = handledBusyState = undefined;
+          out({ type: 'agent_settled', aborted: true });
+          if (!acknowledgeBeforeState) reply({});
+        }, 10);
+        poll.unref();
+        out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() } });
+        return;
+      }
       if (pendingFirstOutput) { clearTimeout(pendingFirstOutput); pendingFirstOutput = null; }
       if (pendingTeamReview) { pendingTeamReview(); pendingTeamReview = null; }
       if (pendingCompact) { const cancelCompact = pendingCompact; pendingCompact = null; cancelCompact(); }
@@ -636,6 +769,7 @@ rl.on('line', (line) => {
         running = false;
         out({ type: 'agent_settled', aborted: true });
       }
+      if (rejectAfterStop) { rejectAfterStop(); rejectAfterStop = null; }
       return;
     default:
       return reply(null, false, `unknown command ${cmd.type}`);

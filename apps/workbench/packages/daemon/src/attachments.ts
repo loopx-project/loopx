@@ -152,7 +152,7 @@ export class AttachmentStore {
    * Checks every image, then writes them all. Nothing is written if any one is rejected.
    * Returns the records for the event log and the images in the form adapters send to agents.
    */
-  save(threadId: string, raw: unknown[]): { stored: StoredAttachment[]; images: ImageInput[] } {
+  save(threadId: string, raw: unknown[]): { stored: StoredAttachment[]; images: ImageInput[]; discard(): void } {
     if (!UUID.test(threadId)) throw new HttpError(400, 'invalid thread id');
     const checked = this.check(raw);
 
@@ -160,14 +160,24 @@ export class AttachmentStore {
     if (checked.length) mkdirSync(dir, { recursive: true });
     const stored: StoredAttachment[] = [];
     const images: ImageInput[] = [];
-    for (const { bytes, mimeType } of checked) {
-      const id = randomUUID();
-      const path = join(dir, `${id}.${EXTENSIONS[mimeType]}`);
-      writeFileSync(path, bytes);
-      stored.push({ id, mimeType, size: bytes.length });
-      images.push({ data: bytes.toString('base64'), mimeType, path });
+    const created: string[] = [];
+    const discard = () => {
+      for (const path of created) rmSync(path, { force: true });
+    };
+    try {
+      for (const { bytes, mimeType } of checked) {
+        const id = randomUUID();
+        const path = join(dir, `${id}.${EXTENSIONS[mimeType]}`);
+        created.push(path);
+        writeFileSync(path, bytes);
+        stored.push({ id, mimeType, size: bytes.length });
+        images.push({ data: bytes.toString('base64'), mimeType, path });
+      }
+      return { stored, images, discard };
+    } catch (error) {
+      discard();
+      throw error;
     }
-    return { stored, images };
   }
 
   /** Decodes and checks images without storing them. Throws on the first one that is not acceptable. */

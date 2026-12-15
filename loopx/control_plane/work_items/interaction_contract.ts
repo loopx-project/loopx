@@ -227,6 +227,13 @@ export function selectPrimaryActionInstruction(value: unknown, mode: string): st
       const label = text(work, "action_label"), id = text(work, "selected_todo_id");
       if (label) return id ? `${id}: ${label}` : label;
     }
+    if (
+      !text(work, "selected_todo_id")
+      && requireStringArray(work.reason_codes, "reason_codes").includes("supervised_peer_health_alert")
+    ) {
+      const alertAction = text(work, "action_text") || text(facts, "recommended_action");
+      if (alertAction) return alertAction;
+    }
     const gate = object("capability_gate");
     if (gate.action === "run" && count(gate, "runnable_count")) {
       return `choose one of ${count(gate, "runnable_count")} capability-runnable todo(s) after steering audit`;

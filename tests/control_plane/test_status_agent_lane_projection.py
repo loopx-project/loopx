@@ -1,7 +1,14 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import subprocess
+import sys
 
+from canonical_authority_fixture import initialize_canonical_authority
+from loopx.control_plane.coordination.authority_source_capture import (
+    build_todo_runtime_shadow_projection,
+)
 from loopx.control_plane.status.agent_lane_projection import (
     compact_agent_lane_status_payload_for_display,
 )
@@ -214,3 +221,92 @@ def test_agent_lane_status_bounds_production_shaped_duplicate_projection() -> No
     assert payload["run_history"]["latest_agent_run"]["agent_id"] == AGENT_ID
     assert payload["agent_management_projection"]["agents"][0]["agent_id"] == AGENT_ID
     assert len(json.dumps(payload, ensure_ascii=False, indent=2)) < 30_000
+
+
+def test_status_cli_preserves_valid_utf8_supplementary_unicode_recommendations(
+    tmp_path: Path,
+) -> None:
+    boundary_action = ("a" * 236) + "😀" + ("b" * 10)
+    short_supplementary_action = ("😀" * 120) + "abcd"
+    for case_name, raw_action, expected_action in (
+        ("boundary_237", boundary_action, ("a" * 236) + "😀..."),
+        ("below_limit_124", short_supplementary_action, short_supplementary_action),
+    ):
+        case_dir = tmp_path / case_name
+        project = case_dir / "project"
+        runtime = case_dir / "runtime"
+        state = project / ".loopx" / "ACTIVE_GOAL_STATE.md"
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text("# Unicode Status Goal\n", encoding="utf-8")
+        registry = project / ".loopx" / "registry.json"
+        registry.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "common_runtime_root": str(runtime),
+                    "goals": [
+                        {
+                            "id": GOAL_ID,
+                            "project": str(project),
+                            "repo": "example/unicode-status",
+                            "domain": "ops",
+                            "state_file": state.name,
+                            "adapter": {"kind": "read_only_project_map_v0"},
+                            "coordination": {"registered_agents": [AGENT_ID]},
+                        }
+                    ],
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        projection = build_todo_runtime_shadow_projection(goal_id=GOAL_ID, todos=[])
+        initialize_canonical_authority(
+            runtime, GOAL_ID, projection, state_path=state, provider="sqlite"
+        )
+        runs_dir = runtime / "goals" / GOAL_ID / "runs"
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        (runs_dir / "index.jsonl").write_text(
+            json.dumps(
+                {
+                    "goal_id": GOAL_ID,
+                    "agent_id": AGENT_ID,
+                    "generated_at": "2026-12-11T00:00:00Z",
+                    "classification": "validated_progress",
+                    "recommended_action": raw_action,
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--format",
+                "json",
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                "status",
+                "--goal-id",
+                GOAL_ID,
+                "--agent-id",
+                AGENT_ID,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json.loads(proc.stdout)
+        latest = parsed["run_history"]["latest_agent_run"]
+        actual_action = latest["recommended_action"]
+        actual_action.encode("utf-8", errors="strict")
+        assert actual_action == expected_action

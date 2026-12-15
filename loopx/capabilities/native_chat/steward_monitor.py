@@ -13,10 +13,9 @@ import subprocess as subprocess
 
 from ...control_plane.runtime.time import chronology_key
 from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due
-from ...control_plane.todos.list_readback import list_goal_todos
 from ...file_lock import exclusive_file_lock
 from .github_pr_evidence import observe_github_repository_prs
-from .steward_commands import NativeStewardCommandError, native_command, native_goal_source
+from .steward_commands import NativeStewardCommandError, native_agent_todos, native_command
 from .steward_managed_mode import StewardManagedMode
 from .steward_monitor_config import configure_steward_monitor
 from .steward_monitor_pump import (
@@ -85,23 +84,7 @@ class StewardMonitor:
         self.managed = StewardManagedMode(controller, self.bindings)
 
     def todos(self, actor: Mapping[str, object]) -> list[StewardTodoRecord]:
-        goal_id = str(actor["goal_id"])
-        registry_path, root = native_goal_source(self.controller, goal_id)
-        result = list_goal_todos(
-            registry_path=registry_path,
-            runtime_root_arg=str(root),
-            goal_id=goal_id,
-            agent_id=str(actor["agent_id"]),
-            role="agent",
-        )
-        raw_todos = result["todos"]
-        if not isinstance(raw_todos, Sequence) or isinstance(raw_todos, (str, bytes)):
-            raise TypeError("todos payload must be a sequence")
-        return [
-            StewardTodoRecord({str(k): v for k, v in row.items()})
-            for row in raw_todos
-            if isinstance(row, Mapping)
-        ]
+        return [StewardTodoRecord(row) for row in native_agent_todos(self.controller, actor)]
 
     def current(
         self,
@@ -146,6 +129,12 @@ class StewardMonitor:
         todos: Sequence[StewardTodoRecord] | None = None,
     ) -> list[StewardTodoRecord]:
         source = self.todos(actor) if todos is None else todos
+        active_targets = {
+            FOLLOWUP_TARGET_PREFIX + row["todo_id"]
+            for row in source
+            if row.get("task_class") == "continuous_monitor" and row.get("status") == "open"
+            and row.get("claimed_by") == actor["agent_id"]
+        }
         rows = [
             row
             for row in source
@@ -154,7 +143,7 @@ class StewardMonitor:
             and row.get("action_kind") != "generate_periodic_report"
             and row.get("claimed_by") == actor["agent_id"]
             and isinstance(row.get("target_key"), str)
-            and row["target_key"].startswith(FOLLOWUP_TARGET_PREFIX)
+            and row["target_key"] in active_targets
             and row.get("resume_ready") is not False
         ]
         prio = {"P0": 0, "P1": 1, "P2": 2, "P3": 3, "P4": 4}

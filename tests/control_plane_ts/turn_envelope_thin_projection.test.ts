@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { evaluateTurnEnvelope } from "../../loopx/control_plane/quota/turn_envelope.ts";
+import { LIVE_STRIDE_STRATEGY, strideControlContract } from "../../loopx/control_plane/work_items/stride_policy.ts";
 
 function applyChanges(source: Record<string, unknown>, projection: Record<string, unknown>): Record<string, unknown> {
   const result = structuredClone(source);
-  for (const raw of (projection.changes as Array<{path: Array<string | number>; remove?: boolean; value?: unknown}>) ?? []) {
+  type Path = Array<string | number>;
+  for (const raw of (projection.changes as Array<{path: Path; from?: Path; remove?: boolean; value?: unknown}>) ?? []) {
     const path = raw.path;
     let cursor: unknown = result;
     for (let i = 0; i < path.length - 1; i++) {
@@ -20,7 +22,9 @@ function applyChanges(source: Record<string, unknown>, projection: Record<string
         delete (cursor as Record<string | number, unknown>)[last];
       }
     } else {
-      (cursor as Record<string | number, unknown>)[last] = structuredClone(raw.value);
+      const value = raw.from ? raw.from.reduce<unknown>((row, key) =>
+        (row as Record<string | number, unknown>)[key], source) : raw.value;
+      (cursor as Record<string | number, unknown>)[last] = structuredClone(value);
     }
   }
   return result;
@@ -155,6 +159,61 @@ function makeHeavyDecision(sourcePayload: string, todoNote: string, extraSources
   }) as Record<string, unknown>;
 }
 
+test("a captured Turn reuses Quota's current requirements and keeps history selectable without bulk reads", () => {
+  const outcomes = Array.from({length: 32}, (_, index) => ({
+    id: "outcome-" + index, owner_agent_id: "worker-a", objective: "Verify result " + index,
+    todo_ids: [index ? "historic-" + index : "todo_primary_01"],
+    ...(index % 2 ? {owner_registration_missing: true} : {}),
+    sources: [{ref: "fixture-" + index, summary: "A long supporting note. ".repeat(480)}],
+    requirements: [{id: "check", description: "Current criterion " + index, status: "unverified", planning_satisfied: false}],
+  }));
+  const source = {source: "goal_acceptance", content: {status: "loaded",
+    outcome_context: {coverage_complete: true, suggested_outcome_ids: ["outcome-0"]},
+    goal_acceptance_contract: {outcome_requirements: {schema_version: "loopx_goal_outcomes_v0", outcomes}}}};
+  const project = (other: string, readable = true) => {
+    const decision = makeHeavyDecision(other, "scope", [source]);
+    const digest = (decision.contract_binding as Record<string, string>).content_hash;
+    const before = structuredClone(decision);
+    const header = {schema_version: "loopx_turn_host_request_v1", turn_key: "sha256:" + "2".repeat(64),
+      source_decision_hash: digest, detail_ref: {captured_decision: {
+        path: "fixture.json", sha256: "d".repeat(64), turn_key: "sha256:" + "2".repeat(64),
+        source_hash_ref: "$.source_decision_hash", goal_id: decision.goal_id, agent_id: "worker-a"}}};
+    const result = evaluateTurnEnvelope({operation: "host_context", payload: decision, complete_host_request: header,
+      original_context_readable: readable, model_context_read_command: "read --select '<pointer>'", include_model_context: true});
+    assert.deepEqual(decision, before);
+    const view = applyChanges(decision, result.model_context_changes as Record<string, unknown>);
+    const {work_context: work} = (view.interaction_contract as {
+      agent_channel: {work_context: {sources?: unknown[]; sources_offloaded?: boolean}}
+    }).agent_channel;
+    return {view, work, result};
+  };
+  const {view, work, result} = project("Current goal");
+  const base = "/interaction_contract/agent_channel/work_context/sources";
+  assert.ok(Array.isArray(work.sources), "the progressive view was replaced by a raw-only reader");
+  assert.equal(work.sources_offloaded, undefined);
+  assert.ok(!(result.model_context_offloaded_pointers as string[]).includes(base));
+  assert.equal((result.model_context_section_digests as Record<string, string>)[base], undefined);
+  const loaded = (work.sources[3] as typeof source).content.goal_acceptance_contract.outcome_requirements.outcomes;
+  assert.deepEqual(loaded[0].requirements, outcomes[0].requirements);
+  assert.equal(loaded[1].owner_registration_missing, true);
+  assert.equal(loaded[1].requirements, undefined);
+  const address = base + "/3/content/goal_acceptance_contract/outcome_requirements/outcomes/1";
+  assert.equal(Reflect.get(loaded[1], "supporting_material_pointer"), address);
+  assert.equal((view.context_details as Record<string, string>).sha256, "d".repeat(64));
+  assert.ok(JSON.stringify(view).length < 90_000);
+  assert.ok(project("Conservative coverage. ".repeat(8100)).work.sources);
+  assert.equal(project("oversize ".repeat(31000)).work.sources_offloaded, true);
+  assert.deepEqual(project("Current goal", false).work.sources?.[3], source);
+  // A partial or absent navigation map cannot prove the other criteria irrelevant.
+  for (const coverage of [false, undefined]) {
+    if (coverage === undefined) Reflect.deleteProperty(source.content, "outcome_context");
+    else source.content.outcome_context.coverage_complete = coverage;
+    const required = (project("Check all").work.sources?.[3] as typeof source)
+      .content.goal_acceptance_contract.outcome_requirements.outcomes;
+    assert.deepEqual(required.map(row => row.requirements), outcomes.map(row => row.requirements));
+  }
+});
+
 test("thin captured projection compacts >250KB decision to <=8KB with stable section digests and inline fallback", () => {
   const heavyText = "Goal narrative evidence line.\n".repeat(8000); // ~240 KB
   const decision1 = makeHeavyDecision(heavyText, "note-v1");
@@ -269,4 +328,244 @@ test("captured host opening carries quota's original unread pointer and the curr
   assert.equal(details.command_template, "read --select '<pointer>'");
   const boundary = view.goal_boundary as Record<string, Record<string, unknown>>;
   assert.deepEqual(boundary.checkpointed_boundary_authority.active_write_scope, ["**"]);
+});
+
+
+test("projectThinCapturedModelContext offloads todo_backlog_hygiene on normal captured turns and retains inline on replan turns", () => {
+  const hygiene = {
+    schema_version: "todo_backlog_hygiene_v0",
+    observed_at: "2026-12-11T00:00:00Z",
+    agent_id: "codex-alpha",
+    thresholds: {stale_days: 7, max_findings: 8, done_anchor_limit: 50},
+    totals: {open_count: 14, done_count: 42, finding_count: 8},
+    counts_by_finding: {stale_open: 5, duplicate_candidate: 3},
+    owner_breakdown: [{agent_id: "codex-alpha", count: 8}],
+    findings: Array.from({length: 8}, (_, index) => ({
+      finding_id: `hyg_${index}`,
+      kind: "stale_open",
+      todo_id: `todo_stale_${index}`,
+      summary: `Stale open Todo item ${index} awaiting triage or closure during next replan.`,
+    })),
+    truncated_finding_count: 2,
+    summary_digest: "a".repeat(64),
+    replan_triage_hint: {
+      triage_recommended: true,
+      suppressed_by_digest: false,
+      reason: "new backlog hygiene findings exceed threshold",
+    },
+  };
+
+  const baseDecision = makeHeavyDecision("goal", "todo");
+  const rawNormal = {...baseDecision, todo_backlog_hygiene: hygiene};
+  delete (rawNormal as Record<string, unknown>).schema_version;
+  delete (rawNormal as Record<string, unknown>).contract_binding;
+  const normalComplete = evaluateTurnEnvelope({
+    operation: "compose_complete",
+    payload: rawNormal,
+    scheduler_execution_args: "",
+  });
+  const normalHeader = {
+    schema_version: "loopx_turn_host_request_v1",
+    turn_key: "sha256:" + "1".repeat(64),
+    source_decision_hash: (normalComplete.contract_binding as Record<string, string>).content_hash,
+  };
+  const normalThin = evaluateTurnEnvelope({
+    operation: "host_context",
+    payload: normalComplete,
+    complete_host_request: normalHeader,
+    include_model_context: true,
+    original_context_readable: true,
+  });
+  const normalPointers = normalThin.model_context_offloaded_pointers as string[];
+  const normalDigests = normalThin.model_context_section_digests as Record<string, string>;
+  assert.ok(normalPointers.includes("/todo_backlog_hygiene"));
+  assert.match(normalDigests["/todo_backlog_hygiene"], /^[0-9a-f]{16}$/);
+  const normalView = applyChanges(normalComplete, normalThin.model_context_changes as Record<string, unknown>);
+  assert.deepEqual(normalView.todo_backlog_hygiene, {
+    schema_version: "todo_backlog_hygiene_v0",
+    summary_digest: "a".repeat(64),
+    finding_count: 10,
+    triage_recommended: true,
+    suppressed_by_digest: false,
+    offloaded: true,
+    pointer: "/todo_backlog_hygiene",
+  });
+  assert.ok(
+    JSON.stringify(normalView.todo_backlog_hygiene).length < JSON.stringify(hygiene).length / 4,
+    "compact todo_backlog_hygiene stub must be >75% smaller than full report",
+  );
+  assert.deepEqual(normalComplete.todo_backlog_hygiene, hygiene);
+
+  // Non-captured fallback retains full todo_backlog_hygiene inline.
+  const inlineResult = evaluateTurnEnvelope({
+    operation: "host_context",
+    payload: normalComplete,
+    complete_host_request: normalHeader,
+    include_model_context: true,
+    original_context_readable: false,
+  });
+  assert.equal(inlineResult.model_context_offloaded_pointers, undefined);
+  const inlineView = applyChanges(normalComplete, inlineResult.model_context_changes as Record<string, unknown>);
+  assert.deepEqual(inlineView.todo_backlog_hygiene, hygiene);
+
+  // Replan turns retain full todo_backlog_hygiene inline for immediate triage.
+  const rawReplan = {
+    ...rawNormal,
+    effective_action: "autonomous_replan_required",
+    replan_action_packet: {
+      schema_version: "replan_action_packet_v0",
+      decision: "replan_required",
+      obligation_id: "ob-hygiene-1",
+    },
+  };
+  const replanComplete = evaluateTurnEnvelope({
+    operation: "compose_complete",
+    payload: rawReplan,
+    scheduler_execution_args: "",
+  });
+  const replanHeader = {
+    schema_version: "loopx_turn_host_request_v1",
+    turn_key: "sha256:" + "2".repeat(64),
+    source_decision_hash: (replanComplete.contract_binding as Record<string, string>).content_hash,
+  };
+  const replanThin = evaluateTurnEnvelope({
+    operation: "host_context",
+    payload: replanComplete,
+    complete_host_request: replanHeader,
+    include_model_context: true,
+    original_context_readable: true,
+  });
+  const replanPointers = (replanThin.model_context_offloaded_pointers as string[] | undefined) ?? [];
+  assert.equal(replanPointers.includes("/todo_backlog_hygiene"), false);
+  const replanView = applyChanges(replanComplete, replanThin.model_context_changes as Record<string, unknown>);
+  assert.deepEqual(replanView.todo_backlog_hygiene, hygiene);
+});
+
+test("only a journal-bound pair of readers can replace duplicate replan instructions", () => {
+  type Obj = Record<string, unknown>;
+  const obligation_id = "replan-x";
+  const context = {schema_version: "replan_context_v0", context_id: "ctx-x", obligation_id,
+    stride_strategy: LIVE_STRIDE_STRATEGY, core_goal: {objective: "Verify the result"},
+    decision_followthrough: {guidance: "Keep the original scope.", recorded_progress_count: 1},
+    evidence: [{evidence_ref: "e1", summary: "Preserve this source-only detail."}]};
+  const packet = {schema_version: "replan_action_packet_v0", decision: "replan_required", obligation_id,
+    planning_guidance: ["Read the original evidence before choosing the next step. ".repeat(24)],
+    stride_control: strideControlContract(context, obligation_id), writeback_contract: {rule: "Preserve the receipt."}};
+  const raw = makeHeavyDecision("goal", "todo");
+  for (const key of ["schema_version", "contract_binding", "selected_todo"]) delete raw[key];
+  const argv = ["loopx"];
+  const path = "captures/original.json";
+  const channel = (value: Obj) => ((value.interaction_contract as Obj).agent_channel as Obj).work_context as Obj;
+  const project = (source: Obj, mutate?: (readers: Obj, capture: Obj) => void, readable = true,
+      fixture?: {context: Obj; sources: Obj[]}) => {
+    const input = structuredClone(raw);
+    if (fixture) channel(input).sources = fixture.sources;
+    const decision = evaluateTurnEnvelope({operation: "compose_complete", scheduler_execution_args: "",
+      payload: {...input, effective_action: "autonomous_replan_required", replan_action_packet: source,
+        autonomous_replan_obligation: {schema_version: "autonomous_replan_obligation_v0",
+          required: true, obligation_id, replan_context: fixture?.context ?? context}}});
+    const source_hash = (decision.contract_binding as Obj).content_hash;
+    const turn_key = "sha256:" + "a".repeat(64);
+    const header = evaluateTurnEnvelope({operation: "bind_capture", payload: decision, turn_key,
+      captured_decision_path: path, turn_instance_id: "turn-x", reader_argv: argv,
+      complete_host_request: {schema_version: "loopx_turn_host_request_v1", turn_key, source_decision_hash: source_hash}});
+    const detail = header.detail_ref as Obj;
+    const capture = detail.captured_decision as Obj;
+    capture.sha256 = "d".repeat(64);
+    mutate?.(detail.replan_action_packet as Obj, capture);
+    const original = structuredClone(decision);
+    const result = evaluateTurnEnvelope({operation: "host_context", payload: decision,
+      complete_host_request: header, include_model_context: true, original_context_readable: readable,
+      model_context_reader_argv: argv, model_context_read_command: "read --select '<pointer>'"});
+    assert.deepEqual(decision, original);
+    const view = applyChanges(decision, result.model_context_changes as Obj);
+    if (!fixture) {
+      assert.deepEqual(view.autonomous_replan_obligation, original.autonomous_replan_obligation);
+      assert.deepEqual(channel(view), channel(original));
+    }
+    const review = (view.autonomous_replan_obligation as Obj).replan_context as Obj;
+    return {view: view.replan_action_packet as Obj, digests: result.model_context_section_digests as Obj,
+      core: review.core_goal as Obj, sources: channel(view).sources as Obj[],
+      stage: (stage: string, outcome_ref?: string) => evaluateTurnEnvelope({operation: "replan_view", payload: decision,
+        stage, source_hash, captured_decision_path: path, ...(outcome_ref ? {outcome_ref} : {})})};
+  };
+  const saved = project(packet);
+  const review = saved.stage("review"), writer = saved.stage("writeback");
+  assert.deepEqual(review.planning_guidance, packet.planning_guidance);
+  assert.deepEqual(review.decision_value_review, packet.stride_control.decision_value_review);
+  assert.deepEqual((writer.stride_control as Obj).compact_authoring, packet.stride_control.compact_authoring);
+  assert.deepEqual(saved.view.writeback_contract, packet.writeback_contract);
+  assert.deepEqual(saved.view.planning_guidance, packet.planning_guidance);
+  assert.equal(Object.hasOwn(saved.view, "stride_control"), false);
+  assert.match(String(saved.digests["/replan_action_packet/stride_control"]), /^[a-f0-9]{16}$/);
+  assert.deepEqual(project(packet, undefined, false).view, packet);
+  assert.deepEqual(project(packet, readers => {delete readers.review;}).view, packet);
+  assert.deepEqual(project(packet, readers => {readers.writeback = readers.review;}).view, packet);
+  assert.deepEqual(project(packet, readers => {
+    readers.review = String(readers.review).replace(path, "captures/other.json");
+  }).view, packet);
+  assert.deepEqual(project(packet, (_, capture) => {delete capture.sha256;}).view, packet);
+  const {stride_control: _stride, ...withoutStride} = packet;
+  assert.deepEqual(project(withoutStride).view, withoutStride);
+  const different = {...packet, stride_control: {...packet.stride_control, decision_followthrough: {guidance: "Different."}}};
+  assert.deepEqual(project(different).view.stride_control, different.stride_control);
+  const extended = {...packet, stride_control: {...packet.stride_control, additional_constraint: "Keep this visible."}};
+  assert.deepEqual(project(extended).view.stride_control, extended.stride_control);
+
+  // Scope the same outcome differently in two registered sources. No ID-only
+  // deduplication or guessed command can substitute either revision.
+  const outcome = {id: "shared", owner_agent_id: "worker-a", objective: "Keep both revisions", revision: 3,
+    requirements: [{id: "req", description: "Read the original evidence", status: "unverified", planning_satisfied: false}],
+    sources: [{ref: "source", summary: "captured detail ".repeat(512)}]};
+  const other = {...outcome, owner_agent_id: "worker-b", revision: 4, extra: {retain: true}};
+  const acceptance = (item: Obj) => ({checks: ["test"], outcome_requirements: {
+    schema_version: "loopx_goal_outcomes_v0", revision: 5, outcomes: [item], acceptance_gaps: ["open"]}});
+  const owner = {...context.core_goal, acceptance_contract: acceptance(outcome)};
+  const work = {source: "goal_acceptance", content: {status: "loaded", goal_acceptance_contract: acceptance(other)}};
+  const unavailable = {...work, content: {...work.content, status: "unavailable"}};
+  const reserved = {...work, content: {...work.content, outcome_requirements_index: {custom: true}}};
+  const fixture = {context: {...context, core_goal: owner},
+    sources: [work, structuredClone(unavailable), structuredClone(reserved)]};
+  const staged = {...packet, stride_control: strideControlContract(fixture.context, obligation_id)};
+  const indexed = project(staged, undefined, true, fixture);
+  const [coreRef] = (indexed.core.outcome_requirements_index as Obj).outcome_refs as string[];
+  const content = indexed.sources[0].content as Obj;
+  const index = content.outcome_requirements_index as Obj;
+  const [workRef] = index.outcome_refs as string[];
+  assert.notEqual(coreRef, workRef);
+  assert.deepEqual(index.acceptance_gaps, ["open"]);
+  assert.deepEqual(content.goal_acceptance_contract, {checks: ["test"]});
+  assert.deepEqual(indexed.sources.slice(1), [unavailable, reserved]);
+  assert.deepEqual(indexed.stage("acceptance", coreRef).outcome, outcome);
+  assert.deepEqual(indexed.stage("acceptance", workRef).outcome, other);
+  const directory = indexed.stage("review").acceptance_index as Obj;
+  assert.deepEqual(new Set((directory.outcomes as Obj[]).map(row => row.outcome_ref)), new Set([coreRef, workRef]));
+  const bad = project(staged, readers => {delete readers.writeback;}, true, fixture);
+  assert.equal(bad.core.outcome_requirements_index, undefined);
+  assert.equal((bad.sources[0].content as Obj).outcome_requirements_index, undefined);
+  assert.ok(JSON.stringify(indexed.core).length + JSON.stringify(content).length <
+    JSON.stringify(bad.core).length + JSON.stringify(bad.sources[0].content).length);
+
+  // A retained reference must still reach the source it names, even if only
+  // the requirements (rather than the entire contract) were deduplicated.
+  for (const sameContract of [true, false]) {
+    const donor = {...acceptance(outcome), checks: sameContract ? ["test"] : ["different"]};
+    const shared = project(staged, undefined, true, {context: fixture.context, sources: [
+      {...work, content: {...work.content, goal_acceptance_contract: donor}},
+    ]});
+    const path = "$.interaction_contract.agent_channel.work_context.sources[0].content.goal_acceptance_contract";
+    if (sameContract) assert.equal(shared.core.acceptance_contract_ref, path);
+    else assert.equal((shared.core.acceptance_contract as Obj).outcome_requirements_ref, path + ".outcome_requirements");
+    assert.equal(shared.core.outcome_requirements_index, undefined);
+    const {sources: _evidence, ...required} = outcome;
+    const pointer = "/interaction_contract/agent_channel/work_context/sources/0/content/" +
+      "goal_acceptance_contract/outcome_requirements/outcomes/0";
+    assert.deepEqual((shared.sources[0].content as Obj).goal_acceptance_contract, {
+      ...donor, outcome_requirements: {...donor.outcome_requirements,
+        outcomes: [{...required, supporting_material_pointer: pointer}]},
+    });
+    const scoped = shared.stage("review").acceptance_index as Obj;
+    const [row] = scoped.outcomes as Obj[];
+    assert.deepEqual(shared.stage("acceptance", String(row.outcome_ref)).outcome, outcome);
+  }
 });

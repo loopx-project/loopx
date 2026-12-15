@@ -3,7 +3,7 @@ import { t } from '../i18n';
 import type { LoopDiscoveryCandidate, LoopSuggestedSchedule } from './discovery';
 import { goalDraftInput, type GoalDraftResult } from './goal-draft';
 import { createConfirmedGoal } from './goal-creation';
-import { LoopxError, previewGoal, type ApplyInput, type GoalPermission, type LaunchImage, type LaunchInput } from './launch';
+import { canContinueLaunch, LoopxError, previewGoal, type ApplyInput, type GoalAgentCapability, type GoalPermission, type LaunchImage, type LaunchInput } from './launch';
 import { boundedSchedule, cadenceLabel } from './starter-templates';
 
 export type OneClickRow = Pick<LoopDiscoveryCandidate, 'id' | 'title' | 'objective' | 'completion' | 'boundary' | 'schedule' | 'cwd'> & { category?: LoopDiscoveryCandidate['category']; evidence?: string };
@@ -33,6 +33,7 @@ export class OneClickError extends Error {
 }
 
 export interface CreatedLoop {
+  unconfirmed?: boolean;
   threadId: string;
   goalId: string;
   title: string;
@@ -67,22 +68,30 @@ export async function createLoopOneClick(input: {
   model?: string | null;
   effort?: string | null;
   source: OneClickSource;
+  launchLimits?: GoalAgentCapability['managedLaunch'];
   /** The attempt an earlier click left for this card: its proposal is confirmed, nothing is drafted or reviewed again. */
   retry?: OneClickAttempt;
   signal?: AbortSignal;
   /** Lets the caller show "drafting" before "creating". */
   onPhase?: (phase: 'drafting' | 'creating') => void;
 }): Promise<CreatedLoop> {
-  const draft = goalDraftInput(input.source.row, input.source.cwd, input.source.template);
-  if (!draft.cwd) throw new OneClickError(t('loopx.goal.workspaceMissing'));
+  const { row } = input.source;
+  const cwd = row.cwd ?? input.source.cwd;
+  if (!cwd) throw new OneClickError(t('loopx.goal.workspaceMissing'));
   // The attempt belongs to the agent, permission and workspace it was reviewed for; when the composer or the workspace has changed since, the click starts anew.
-  const retry = input.retry?.launch.agent === input.agent && input.retry.launch.permission === input.permission && input.retry.launch.cwd === draft.cwd ? input.retry : undefined;
+  const retry = input.retry?.launch.agent === input.agent && input.retry.launch.permission === input.permission && input.retry.launch.cwd === cwd ? input.retry : undefined;
   let reviewed: Pick<OneClickAttempt, 'launch' | 'schedule' | 'generatedBy'>;
   if (retry) {
     reviewed = retry;
     input.onPhase?.('creating');
+  } else if (!row.schedule) {
+    // An unscheduled discovery is already a complete task. The cadence generator needs an actual schedule.
+    const { title, objective, completion, boundary } = row;
+    input.onPhase?.('creating');
+    reviewed = { launch: { agent: input.agent, cwd, permission: input.permission, title, objective, completion, boundary },
+      schedule: null, generatedBy: 'rules' };
   } else {
-    // The static draft is the floor: it is created as it was whenever the model cannot help, and it is bounded here too.
+    const draft = goalDraftInput(row, cwd, input.source.template);
     const concrete = (schedule: Pick<LoopSuggestedSchedule, 'cron' | 'prompt' | 'maxRuns' | 'endAt'>) => {
       const bounded = boundedSchedule({ ...schedule, maxRuns: schedule.maxRuns ?? null, endAt: schedule.endAt ?? null })!;
       return { cron: bounded.cron, prompt: bounded.prompt, maxRuns: bounded.maxRuns ?? null, endAt: bounded.endAt ?? null };
@@ -95,15 +104,20 @@ export async function createLoopOneClick(input: {
     } catch { /* the static draft is created as it was */ }
     input.onPhase?.('creating');
     reviewed = {
-      launch: { agent: input.agent, cwd: draft.cwd, permission: input.permission,
+      launch: { agent: input.agent, cwd, permission: input.permission,
         objective: generated.objective, title: generated.title, completion: generated.completion, boundary: generated.boundary },
-      schedule: input.source.row.schedule ? generated.schedule : null, generatedBy: generated.generatedBy,
+      schedule: generated.schedule, generatedBy: generated.generatedBy,
     };
+  }
+  if (!retry && !reviewed.schedule && canContinueLaunch(input.launchLimits, input.permission, false,
+      reviewed.launch.objective, reviewed.launch.completion ?? '', reviewed.launch.boundary ?? '')) {
+    reviewed.launch.executionOwner = 'core_turn';
   }
   const { attempt, done } = await confirmGoal({ api: input.api, token: input.token, ...reviewed,
     apply: { agent: input.agent, permission: input.permission, ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}) },
     retry, signal: input.signal });
   return { threadId: done.threadId, goalId: done.goalId, title: attempt.title,
+    ...(attempt.launch.executionOwner && done.delivery === 'uncertain' ? { unconfirmed: true } : {}),
     cadence: done.schedule ? cadenceLabel(done.schedule) : attempt.schedule ? cadenceLabel(attempt.schedule) : null,
     generatedBy: attempt.generatedBy, scheduleId: done.schedule?.id, scheduleError: done.scheduleError };
 }
@@ -137,7 +151,7 @@ export async function confirmGoal(input: {
   for (let reviewed = 0; ; reviewed++) {
     try {
       return { attempt, done: await createConfirmedGoal({ api: input.api, token: input.token, title: attempt.title,
-        apply: { ...input.apply, proposalId: attempt.proposalId }, schedule: attempt.schedule }) };
+        apply: { ...input.apply, executionOwner: attempt.launch.executionOwner, proposalId: attempt.proposalId }, schedule: attempt.schedule }) };
     } catch (error) {
       // The daemon no longer knows the proposal (it restarted, or this is another daemon): the same content is reviewed once more, and that confirmed.
       if (reviewed > 0 || !(error instanceof LoopxError) || error.code !== 'preview_expired') throw unconfirmed(error, attempt);
@@ -169,7 +183,7 @@ export async function createGoalFromComposer(input: {
 }): Promise<{ attempt: OneClickAttempt; done: Awaited<ReturnType<typeof createConfirmedGoal>> }> {
   const { launch } = input;
   const retry = input.retry?.launch.agent === launch.agent && input.retry.launch.permission === launch.permission
-    && input.retry.launch.cwd === launch.cwd && input.retry.launch.objective === launch.objective ? input.retry : undefined;
+    && input.retry.launch.executionOwner === launch.executionOwner && input.retry.launch.cwd === launch.cwd && input.retry.launch.objective === launch.objective ? input.retry : undefined;
   return confirmGoal({ api: input.api, token: input.token, launch, schedule: null, retry, signal: input.signal, onAttempt: input.onAttempt,
     apply: { agent: launch.agent, permission: launch.permission, ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}),
       ...(input.images?.length ? { images: input.images } : {}) } });

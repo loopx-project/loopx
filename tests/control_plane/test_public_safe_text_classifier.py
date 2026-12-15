@@ -50,6 +50,7 @@ from loopx.public_safe_text import (
     _AUTHORIZATION_CREDENTIAL_SHAPE,
     _BASIC_CREDENTIAL_VALUE,
     CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN,
+    HTTP_STATUS_CODE_EXCLUSION_PATTERN_SOURCE as SHARED_HTTP_STATUS_EXCLUSION,
     OPAQUE_VALUE_MIN_LENGTH,
     QUOTED_CREDENTIAL_VALUE_SHAPE_PATTERN,
     LABELED_CREDENTIAL_ASSIGNMENT_PATTERN,
@@ -377,6 +378,7 @@ def test_both_tiers_differ_from_the_old_rule_only_where_this_change_says() -> No
         "ordinary_public_url_home_directory_segment",
         "quoted_password_word_in_prose",
         "bearer_word_in_prose",
+        "bearer_http_status_code_prose",
         "password_word_in_prose",
         "secret_word_in_prose",
         "rotation_note_names_two_schemes",
@@ -387,6 +389,10 @@ def test_both_tiers_differ_from_the_old_rule_only_where_this_change_says() -> No
     ]
     assert newly_rejected == [
         "token_space_digit_value",
+        "token_http_status_like_mixed_suffix",
+        "token_http_status_code_copula",
+        "token_out_of_range_three_digits",
+        "token_non_ascii_three_digits",
         "copula_token_single_digit_value",
         "token_assignment_colon",
         "raw_github_token_unlabeled",
@@ -573,11 +579,47 @@ def test_the_two_runtimes_read_the_same_contract_spelling() -> None:
     )
     assert SHARED_CONNECTOR in typescript, "TypeScript connector drifted"
     assert SHARED_LABELS in typescript, "TypeScript label list drifted"
+    assert SHARED_HTTP_STATUS_EXCLUSION.replace("/", r"\/") in typescript, (
+        "TypeScript HTTP status exclusion drifted"
+    )
     assert f"[A-Za-z]{{{OPAQUE_VALUE_MIN_LENGTH},}}" in typescript, "TypeScript ceiling drifted"
+    shared_url_scheme_guard = (
+        r"(?<![a-z0-9+.-])"
+        r"(?:(?:(?<=\w)[a-z][a-z0-9]*|[0-9][a-z0-9]*)?[+.-]+(?:[0-9][a-z0-9]*[+.-]+)*)?"
+        r"\b[a-z][a-z0-9+.-]*://"
+    )
+    assert shared_url_scheme_guard.replace("\\", "\\\\") in typescript, (
+        "TypeScript bounded URL scheme guard drifted"
+    )
+    assert shared_url_scheme_guard in OWNER_SECRET_LIKE.pattern
     assert SHARED_CONNECTOR in CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.pattern
     assert SHARED_CONNECTOR in QUOTED_CREDENTIAL_VALUE_SHAPE_PATTERN.pattern
     assert SHARED_LABELS in CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.pattern
     assert SHARED_LABELS in QUOTED_CREDENTIAL_VALUE_SHAPE_PATTERN.pattern
+    assert SHARED_HTTP_STATUS_EXCLUSION in CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.pattern
+
+
+def test_bounded_url_userinfo_scan_preserves_rfc3986_scheme_coverage() -> None:
+    # The linear-time anchor must preserve the exact RFC 3986 generic URI
+    # scheme syntax of the original `\b[a-z][a-z0-9+.-]*://` rule, including
+    # schemes longer than 32 characters and separator-prefixed boundaries.
+    sample_value = "sample" + "123"
+    for scheme in (
+        "https",
+        "git+https",
+        "custom+very-long-scheme-over-thirty-two-characters.v2",
+        "x" + "a" * 63,
+        "-https",
+        "123-https",
+        "_prefix-https",
+        "foo_123-git+https",
+    ):
+        url = f"{scheme}://deploy:{sample_value}@internal.example.com/repo"
+        assert _internal_rejects(url), scheme
+        assert _publication_rejects(url), scheme
+    for non_scheme in ("_https", "123https", "123-456", "---"):
+        url = f"{non_scheme}://deploy:{sample_value}@internal.example.com/repo"
+        assert not _internal_rejects(url), non_scheme
 
 
 def test_each_contract_signal_is_wired_to_its_own_arm() -> None:
@@ -596,6 +638,12 @@ def test_each_contract_signal_is_wired_to_its_own_arm() -> None:
     assert QUOTED_CREDENTIAL_VALUE_SHAPE_PATTERN.search(f'{bearer} set to "abc123"')
     assert not CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.search(f"{bearer} authentication")
     assert not QUOTED_CREDENTIAL_VALUE_SHAPE_PATTERN.search(f"{bearer} authentication")
+    assert not CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.search("X-Jwt-Token 401")
+    assert not CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.search(f"{bearer} 401")
+    assert CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.search("X-Jwt-Token 401abc")
+    assert CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.search("token is 401")
+    assert CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.search("password 401")
+    assert CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.search("token 4\u0660\u0661")
 
 
 def test_private_text_patterns_are_the_categorized_patterns_in_order() -> None:

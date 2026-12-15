@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding } from '../src/adapters/loopx/binding.js';
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
-import { boundedVisibleText, goalCreateRequest, goalLocale, workspaceRef } from '../src/adapters/loopx/core.js';
-import { GoalStateCache, GoalStatusUnavailable, projectGoalState, readControllerTurn, readGoalState } from '../src/adapters/loopx/status.js';
+import { LoopxService } from '../src/adapters/loopx/service.js';
+import { boundedVisibleText, defaultGoalTitle, goalCreateRequest, goalLocale, workspaceRef } from '../src/adapters/loopx/core.js';
+import { GoalStateCache, GoalStatusUnavailable, oarRuntimeForAdapter, previewControllerProfile, projectGoalState, readControllerTurn, readGoalState, roleArguments } from '../src/adapters/loopx/status.js';
 
 const payload = (over: Record<string, unknown> = {}) => ({
   goal_filter: 'g1',
@@ -53,6 +54,10 @@ test('every Goal agent may write; read only needs an agent that asks first', () 
   const agy = agent('agy', ['auto_edit', 'full_access']);
   const dsh = agent('dsh', []);
   for (const a of [codex, claude, agy, dsh]) assert.equal(permissionAvailable(a, 'workspace_auto').ok, true, a.id);
+  for (const a of [codex, claude, agy]) assert.equal(permissionAvailable(a, 'full_access').ok, true);
+  assert.equal(permissionAvailable(dsh, 'full_access').ok, false);
+  assert.equal(corePermission('full_access'), 'workspace_write_on_confirmation');
+  assert.equal(fromCorePermission(corePermission('full_access')), 'workspace_auto');
   assert.equal(permissionAvailable(claude, 'read_only').ok, true);
   assert.equal(permissionAvailable(agy, 'read_only').ok, false, 'it cannot ask, so read only would not hold');
   assert.equal(goalThreadMode(codex, 'workspace_auto'), 'ask', 'codex keeps its sandbox policy');
@@ -60,7 +65,8 @@ test('every Goal agent may write; read only needs an agent that asks first', () 
   assert.equal(goalThreadMode(claude, 'workspace_auto'), 'full_access');
   assert.equal(goalThreadMode(agy, 'workspace_auto'), 'full_access');
   assert.equal(goalThreadMode(dsh, 'workspace_auto'), undefined);
-  assert.deepEqual(['codex', 'claude', 'agy', 'dsh', 'traex', 'pi'].map(goalAgentFor), ['codex', 'claude-code', 'antigravity', 'dsh', null, 'pi']);
+  assert.deepEqual(['codex', 'claude', 'agy', 'dsh', 'traex', 'pi', 'opencode'].map(goalAgentFor),
+    ['codex', 'claude-code', 'agy-cli', 'dsh', null, 'pi', 'opencode']);
   assert.equal(corePermission('workspace_auto'), 'workspace_write_on_confirmation');
   assert.equal(fromCorePermission('read_only'), 'read_only');
   assert.equal(fromCorePermission('workspace_auto'), null);
@@ -84,6 +90,11 @@ test('the Goal context names the boundary and says so when the state could not b
   const withState = goalContextBlock(binding, projectGoalState(payload(), 'g1'));
   assert.match(withState, /<loopx-context kind="loop">/);
   assert.match(withState, /工作区内自动/);
+  for (const permission of ['read_only', 'workspace_auto', 'full_access'] as const) {
+    const context = goalContextBlock({ ...binding, permission }, null);
+    assert.doesNotMatch(context, /main-dispatch|main-tasks|派工|督办|closeout/);
+    if (permission === 'full_access') assert.match(context, /完全访问（无沙盒）/);
+  }
   assert.match(withState, /- first/);
   const without = goalContextBlock(binding, null, 'loopx_unavailable');
   assert.match(without, /读不到（loopx_unavailable）/);
@@ -233,4 +244,110 @@ test('registry membership keeps a stopped or unreadable Goal distinct from a del
     error => error instanceof GoalStatusUnavailable && error.goalTitle === undefined);
   const removed = { ...registered, registry_member: false, status: 'legacy-runtime' };
   assert.throws(() => projectGoalState({ ...payload(), run_history: { goals: [removed] } }, 'g1'), /goal_not_found/);
+});
+
+test('OAR-managed Workbench runtimes map to --host oar --oar-runtime <runtime> with named agent_id', async () => {
+  assert.equal(oarRuntimeForAdapter('pi'), 'pi');
+  assert.equal(oarRuntimeForAdapter('opencode'), 'opencode');
+  assert.equal(oarRuntimeForAdapter('agy'), 'antigravity');
+  assert.equal(oarRuntimeForAdapter('codex'), null);
+
+  const oarArgs = roleArguments({
+    goalId: 'sample-project-maintenance',
+    agentId: 'sample-validation-agent',
+    project: 'sample-project-maintenance',
+    workspace: '/w',
+    deadline: 1800,
+    validator: 'true',
+    oarRuntime: 'pi',
+  });
+  assert.deepEqual(oarArgs.slice(0, 10), [
+    '--goal-id', 'sample-project-maintenance',
+    '--agent-id', 'sample-validation-agent',
+    '--project', 'sample-project-maintenance',
+    '--host', 'oar',
+    '--oar-runtime', 'pi',
+  ]);
+  assert.equal(oarArgs.includes('--codex-controller-worker-preview'), false);
+
+  const previewFixture = {
+    ok: true,
+    schema_version: 'loopx_turn_execution_v0',
+    mode: 'run_once',
+    dry_run: true,
+    status: 'preview',
+    host: { executable: 'built-in', kind: 'oar' },
+    effects: { host_invoked: false, state_written: false, quota_spent: false, scheduler_acknowledged: false },
+    route: { kind: 'ready_for_host', would_invoke_host: true, selected_todo_id: 'todo_1' },
+  };
+  const cli = {
+    registry: 'fixture-registry.json',
+    command: [
+      process.execPath,
+      '-e',
+      `const args = process.argv.slice(2);
+       if (!args.includes('--host') || args[args.indexOf('--host') + 1] !== 'oar') process.exit(1);
+       if (!args.includes('--oar-runtime') || args[args.indexOf('--oar-runtime') + 1] !== 'pi') process.exit(2);
+       if (!args.includes('--agent-id') || args[args.indexOf('--agent-id') + 1] !== 'sample-validation-agent') process.exit(3);
+       console.log(JSON.stringify(${JSON.stringify(previewFixture)}));`,
+      '--',
+    ],
+  };
+  const preview = await previewControllerProfile(cli, {
+    goalId: 'sample-project-maintenance',
+    agentId: 'sample-validation-agent',
+    project: 'sample-project-maintenance',
+    workspace: '/w',
+    deadline: 1800,
+    todoId: 'todo_1',
+    instance: 'turn-1',
+    oarRuntime: 'pi',
+  });
+  assert.deepEqual(preview, { iterationContext: 'fresh', operatorInput: false, workSelected: true });
+
+  await assert.rejects(
+    () => previewControllerProfile(cli, {
+      goalId: 'sample-project-maintenance',
+      agentId: 'sample-validation-agent',
+      project: 'sample-project-maintenance',
+      workspace: '/w',
+      deadline: 1800,
+      todoId: 'todo_other',
+      instance: 'turn-2',
+      oarRuntime: 'pi',
+    }),
+    /controller_profile_unavailable/,
+  );
+});
+
+test('default titles use the local calendar, basename paths and one clean date prefix', () => {
+  const now = new Date(2026, 1, 3, 0, 5);
+  assert.equal(defaultGoalTitle('[P0] 推进目标直到满足：检查 /workspace/demo/SPEC.md', now), '02-03 | 检查 SPEC.md');
+  assert.equal(defaultGoalTitle('推进目标：/workspace/demo/SPEC.md', now), '02-03 | SPEC.md');
+  assert.equal(defaultGoalTitle('Advance the goal until it is met: Check C:\\Samples\\docs\\HANDOFF.md', now), '02-03 | Check HANDOFF.md');
+  assert.equal(defaultGoalTitle(' [P4] Advance the goal:\n 12-01|   Review\x00\t export ', now), '12-01 | Review export');
+  assert.equal(defaultGoalTitle('2025-01-02 | /workspace/demo/SPEC.md', now), '2025-01-02 | SPEC.md');
+  assert.equal(defaultGoalTitle('/plan check /healthz and /workspace/demo/SPEC.md', now), '02-03 | /plan check /healthz and SPEC.md');
+  assert.equal(defaultGoalTitle('x'.repeat(120), now).length, 80);
+});
+
+test('a rename updates every matching binding, announces once and survives late state reads', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-titles-'));
+  const service = new LoopxService({ dataDir, adapters: new Map(), dirs: { all: () => [] } as never,
+    cli: { command: [process.execPath, '-e', `require('node:fs').writeFileSync(1, ${JSON.stringify(JSON.stringify(payload()))})`, '--'] } });
+  const announced: string[] = [];
+  service.attach({ announceLoopx: (id: string) => announced.push(id) } as never);
+  for (const id of ['one', 'two', 'other']) service.bindings.set(id, {
+    goalId: id === 'other' ? 'g2' : 'g1', goalAgentId: 'codex', managedAgentId: null,
+    goalInstanceId: null, workspace: dataDir, permission: 'read_only', goalTitle: 'My goal',
+  });
+  const pending = service.goal('one', false);
+  service.syncGoalTitle('g1', 'Updated');
+  assert.equal((await pending).state?.title, 'Updated');
+  assert.equal((await service.goal('two', false)).state?.title, 'Updated');
+  assert.equal(service.binding('other')?.goalTitle, 'My goal');
+  assert.deepEqual(announced, ['one', 'two']);
+  assert.equal(new LoopxBindings(join(dataDir, 'loopx-threads.json')).get('two')?.goalTitle, 'Updated');
+  assert.equal((await service.goal('two', true)).binding.goalTitle, 'My goal');
+  assert.deepEqual(announced, ['one', 'two', 'one', 'two']);
 });

@@ -30,10 +30,10 @@ QUOTA_SPEND_COMMIT_RESULT_SCHEMA = "loopx_quota_spend_commit_result_v0"
 
 def quota_spend_index_digest(index_path: Path) -> str | None:
     try:
-        content = index_path.read_bytes()
+        with index_path.open("rb") as handle:
+            return f"sha256:{hashlib.file_digest(handle, 'sha256').hexdigest()}"
     except FileNotFoundError:
         return None
-    return f"sha256:{hashlib.sha256(content).hexdigest()}"
 
 
 def _quota_spend_commit_request(
@@ -314,4 +314,63 @@ def record_quota_slot_spend_from_preview(
     payload = result.get("payload")
     if not isinstance(payload, Mapping):
         raise RuntimeError("TypeScript quota spend commit omitted its payload")
+    return dict(payload)
+
+
+def verify_committed_quota_spend_from_preview(
+    preview: Mapping[str, Any],
+    status_payload: Mapping[str, Any],
+    *,
+    goal_id: str,
+    source: str = DEFAULT_SLOT_SPEND_SOURCE,
+    registry_path: Path | None = None,
+    goal_ref: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Read-only verification of an exact committed quota spend receipt after ambiguous transport."""
+
+    from ...runtime import validate_goal_id_path_segment
+
+    safe_goal_id = validate_goal_id_path_segment(str(goal_id or ""))
+    raw_runtime_root = status_payload.get("runtime_root")
+    if not raw_runtime_root:
+        return None
+    runtime_root = Path(str(raw_runtime_root)).expanduser()
+    with quota_accounting_admission(
+        runtime_root=runtime_root,
+        registry_path=registry_path,
+        goal_id=safe_goal_id,
+        goal_ref=goal_ref,
+        operation="quota_spend_verify_committed",
+        lock_legacy_index=False,
+    ) as source_admission:
+        params = _quota_spend_commit_request(
+            preview,
+            source=source,
+            generated_at=now_local_iso(),
+            execute=True,
+            runtime_root=runtime_root,
+            expected_index_digest=None,
+            goal_ref=goal_ref,
+            source_admission=source_admission,
+        )
+        params["operation"] = "verify_committed"
+        try:
+            result = effect_runtime_result(
+                "quota.spend.commit", params, large_local_snapshot=True,
+            )
+        except (EffectRuntimeConflict, EffectRuntimeRejected) as exc:
+            raise ValueError(str(exc)) from None
+    if (
+        not isinstance(result, Mapping)
+        or result.get("schema_version") != QUOTA_SPEND_COMMIT_RESULT_SCHEMA
+    ):
+        return None
+    status = result.get("status")
+    if status == "conflict":
+        raise ValueError(str(result.get("reason") or "quota spend commit conflict"))
+    if status != "replayed":
+        return None
+    payload = result.get("payload")
+    if not isinstance(payload, Mapping):
+        return None
     return dict(payload)

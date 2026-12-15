@@ -42,6 +42,20 @@ def _current_role_creation_binding(
             raise ValueError("Goal registration changed before binding native roles")
         goal = find_registry_goal(transaction.payload_copy(), goal_id)
     operation = (goal or {}).get("creation_operation_id")
+    binding = role_creation_receipt_binding(runtime_root, registry_path, goal_id, operation)
+    if binding is None:
+        return None
+    if witness is None:
+        with project_registry_transaction(registry_path, operation="codex_role_creation_readback") as transaction:
+            if transaction.source_read_witness() != observed_witness:
+                raise ValueError("Goal registration changed while reading the original Turn")
+    return binding
+
+
+def role_creation_receipt_binding(
+    runtime_root: Path, registry_path: Path, goal_id: str, operation: object,
+) -> str | None:
+    """Read the registered creation receipt without acquiring launch authority."""
     if not isinstance(operation, str) or not operation:
         return None
     result = effect_runtime_result("coordination.local_authority.operation_receipt", {
@@ -62,10 +76,6 @@ def _current_role_creation_binding(
             or not isinstance(digest, str) or BARE_SHA256_PATTERN.fullmatch(digest) is None
             or not isinstance(revision, str) or not revision):
         return None
-    if witness is None:
-        with project_registry_transaction(registry_path, operation="codex_role_creation_readback") as transaction:
-            if transaction.source_read_witness() != observed_witness:
-                raise ValueError("Goal registration changed while reading the original Turn")
     identity = [str(registry_path), goal_id, operation, digest, revision]
     return hashlib.sha256(json.dumps(identity, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
 

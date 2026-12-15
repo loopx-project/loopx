@@ -4,7 +4,7 @@ import hashlib
 import json
 import shlex
 import stat
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, nullcontext, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -128,6 +128,24 @@ def _read_execution_snapshot(
     ):
         return None
     return snapshot
+
+
+def _writeback_source_digest(source: Mapping[str, Any]) -> str:
+    # Use the entire current Todo and the acceptance digest, never the mutable lease.
+    if not isinstance(source.get("todo"), Mapping) or not source.get("acceptance_sha256"):
+        raise RefreshTaskLeaseUnavailable("The selected Todo has no current authority snapshot.")
+    return hashlib.sha256(json.dumps(source, sort_keys=True, allow_nan=False).encode("ascii")).hexdigest()
+
+
+def progress_writeback_source(runtime_root: Path, goal_id: str, todo_id: str) -> tuple[dict[str, Any], str]:
+    """Capture a comparison witness only. Authority is checked again under the write lock."""
+    from ..todos.summary_item import todo_text_content_revision
+
+    snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id, include_takeover_basis=True)
+    source = (snapshot or {}).get("takeover_basis") or {}
+    digest = _writeback_source_digest(source)
+    todo = source["todo"]
+    return {**todo, "content_revision": todo_text_content_revision(todo.get("text"))}, digest
 
 
 def _execution_facts(
@@ -468,6 +486,45 @@ def prepared_task_lease_proof(
     return dict(proof) if observed == prepared_lease else None
 
 
+@contextmanager
+def guard_prepared_heartbeat_lease(
+    *, runtime_root: Path, goal_id: str, todo_id: str | None, agent_id: str | None,
+    receipt_details: Mapping[str, Any],
+) -> Iterator[Callable[[], None] | None]:
+    """Keep the prepared lease current through publication of its guard."""
+    if not todo_id or not agent_id or not receipt_details.get("prepared_lease_key_sha256"):
+        yield None
+        return
+
+    prepared = {
+        key: receipt_details[key]
+        for key in ("prepared_lease_key_sha256", "prepared_lease_version", "prepared_lease_epoch")
+        if key in receipt_details
+    }
+
+    def _verify_prepared_lease() -> None:
+        try:
+            require_shadow_primary_write_allowed(runtime_root, goal_id)
+            current = active_task_lease_matches_prepared_receipt(
+                runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id, agent_id=agent_id,
+                prepared_lease=prepared, allow_same_generation_lease_renewal=False,
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise RefreshTaskLeaseUnavailable("Prepared execution authority could not be rechecked.") from exc
+        if not current:
+            raise RefreshTaskLeaseUnavailable("Prepared execution lease changed before guard publication.")
+
+    # Use the canonical lease writer's lock before taking the rollout append lock,
+    # and yield the same check so rollout append re-verifies expiry inside its lock.
+    with exclusive_mutation_file_lock(
+        shadow_maintenance_lock_target(runtime_root, goal_id),
+        timeout_seconds=0,
+        operation="heartbeat-prepared-lease-commit",
+    ), effect_runtime_request_scope():
+        _verify_prepared_lease()
+        yield _verify_prepared_lease
+
+
 def _recovery_lease_bound(
     *,
     prepared_lease: Mapping[str, Any] | None,
@@ -662,8 +719,11 @@ def guard_first_writeback_execution(
     locked_goal: dict[str, Any] | None,
     allow_same_generation_lease_renewal: bool = False,
     validation_recovery_turn_instance_id: str | None = None,
+    expected_writeback_source: str | None = None,
 ) -> Iterator[None]:
     with effect_runtime_request_scope():
+        if expected_writeback_source is not None and requested_proof is None:
+            raise RefreshTaskLeaseUnavailable("Resumed progress requires its active execution lease.")
         prepared_lease = settlement.prepared_lease
         prepared_required = settlement.prepared_lease_required or prepared_lease is not None
         if (requested_proof is None and not prepared_required
@@ -688,9 +748,18 @@ def guard_first_writeback_execution(
             require_shadow_primary_write_allowed(runtime_root, goal_id)
             snapshot = None
             if not planning_only:
-                snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id)
+                snapshot = _read_execution_snapshot(
+                    runtime_root, goal_id, todo_id,
+                    **({"include_takeover_basis": True} if expected_writeback_source is not None else {}),
+                )
                 if snapshot is None:
                     raise RefreshTaskLeaseUnavailable("The selected Todo's execution authority could not be read.")
+                if expected_writeback_source is not None and (
+                    snapshot.get("handoff_mode") != "hard_lease" or snapshot["todo"].get("status") != "open"
+                    or snapshot["todo"].get("claimed_by") != agent_id
+                    or _writeback_source_digest(snapshot.get("takeover_basis") or {}) != expected_writeback_source
+                ):
+                    raise RefreshTaskLeaseUnavailable("The selected Todo or acceptance changed before progress writeback.")
                 if prepared_required and snapshot.get("handoff_mode") != "hard_lease":
                     raise RefreshTaskLeaseUnavailable("The Todo's original hard-lease authority is unavailable.")
                 if snapshot.get("handoff_mode") == "hard_lease":

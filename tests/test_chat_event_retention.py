@@ -371,6 +371,10 @@ def test_completed_event_compaction_is_skipped_until_the_file_changes(
         first._event_revision(event_path) or ()
     )
     assert ("session", "turn") not in first._event_cache._entries
+    marker = turn["event_compaction_revision"]
+    assert first.recovery_events("session", "turn", compaction_revision=marker)
+    assert not first.recovery_events("session", "turn", compaction_revision=[])
+    assert not first.recovery_events("session", "missing", compaction_revision=[])
 
     original_read_jsonl = chat_store._read_jsonl
 
@@ -390,13 +394,15 @@ def test_completed_event_compaction_marker_is_invalidated_by_a_new_event(
     tmp_path: Path,
 ) -> None:
     turn_path, event_path = _write_completed_turn(tmp_path)
-    ChatSessionStore(tmp_path)
+    initial = ChatSessionStore(tmp_path)
+    old = json.loads(turn_path.read_text(encoding="utf-8"))["event_compaction_revision"]
     with event_path.open("a", encoding="utf-8") as handle:
         handle.write(
             json.dumps({"kind": "answer.delta", "sequence": 3, "event_id": "3"})
         )
         handle.write("\n")
 
+    assert not initial.recovery_events("session", "turn", compaction_revision=old)
     restarted = ChatSessionStore(tmp_path)
     rows = chat_store._read_jsonl(event_path)
     turn = json.loads(turn_path.read_text(encoding="utf-8"))

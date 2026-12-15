@@ -151,6 +151,11 @@ def deliver(
         )
         if target not in grant["targets"]:
             raise ValueError("context recipient is not authorized or registered")
+        if "followup_key" in request:
+            from .tracking import record_followup
+
+            return record_followup(runtime_root, registry_path, session=session, request=request,
+                                   scope=goal_scope, source_store=source_store)
         content = str(turn.get("message") or "")
         if session.get("channel_id", "").startswith("manager.external."):
             ingress = _read(

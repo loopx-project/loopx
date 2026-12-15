@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ...control_plane.turn_driver.transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION
+
+if TYPE_CHECKING:
+    from .steward_monitor_turns import StewardControllerProtocol
 
 TURN_DELIVERY_EFFECT_FIELDS = ("state_written", "quota_spent", "scheduler_acknowledged")
 
@@ -116,6 +120,29 @@ def _inspect_turn_native_events(
     return "absent", primary_keys, replan_keys
 
 
+def resolve_followup_journal_runtime_root(
+    controller: StewardControllerProtocol | None,
+    actor: Mapping[str, object],
+) -> tuple[Path | None, bool]:
+    """Return (runtime_root, lookup_failed) for native Turn journal reconciliation."""
+    raw_registry = getattr(controller, "registry_path", None)
+    raw_runtime_root = getattr(controller, "coordination_runtime_root", None)
+    goal_id = actor.get("goal_id")
+    if isinstance(raw_registry, Path):
+        if not isinstance(goal_id, str) or not goal_id:
+            return None, True
+        from .steward_commands import native_goal_source
+
+        try:
+            _, goal_root = native_goal_source(controller, goal_id)
+            return goal_root, False
+        except (OSError, ValueError, RuntimeError):
+            return None, True
+    if isinstance(raw_runtime_root, Path):
+        return raw_runtime_root, False
+    return None, False
+
+
 def _inspect_turn_native_journals(
     runtime_root: Path | None,
     *,
@@ -124,6 +151,7 @@ def _inspect_turn_native_journals(
     attempt_turn_instance_id: str,
     primary_resume_keys: Sequence[str],
     replan_resume_keys: Sequence[str],
+    exact_attempt: bool = False,
 ) -> str:
     """Reconcile prior native Turn journal(s) via the canonical TS journal owner."""
     if runtime_root is None:
@@ -134,7 +162,7 @@ def _inspect_turn_native_journals(
         return "unknown"
 
     from ...control_plane.turn_driver.journal_store import (
-        find_loopx_turn_key_by_instance,
+        find_loopx_turn_keys_by_instance,
         load_turn_journal,
         turn_journal_path,
     )
@@ -154,21 +182,17 @@ def _inspect_turn_native_journals(
         safe_goal_id = validate_goal_id_path_segment(goal_id)
         primary_keys = list(dict.fromkeys(primary_resume_keys))
         replan_keys = list(dict.fromkeys(replan_resume_keys))
+        addresses = dict.fromkeys(key for sid in instance_ids for key in (sid, sid + ".replan"))
+        matches = find_loopx_turn_keys_by_instance(
+            runtime_root, goal_id=goal_id, agent_id=agent_id, turn_instance_ids=list(addresses),
+        )
         for inst_id in instance_ids:
-            found_primary = find_loopx_turn_key_by_instance(
-                runtime_root,
-                goal_id=goal_id,
-                agent_id=agent_id,
-                turn_instance_id=inst_id,
-            )
+            found_primary = matches[inst_id]
             if found_primary and found_primary not in primary_keys:
                 primary_keys.append(found_primary)
-            found_replan = find_loopx_turn_key_by_instance(
-                runtime_root,
-                goal_id=goal_id,
-                agent_id=agent_id,
-                turn_instance_id=inst_id + ".replan",
-            )
+            found_replan = matches[inst_id + ".replan"]
+            if exact_attempt and (found_replan or (found_primary and found_primary not in primary_resume_keys)):
+                return "unknown"
             if found_replan and found_replan not in replan_keys:
                 replan_keys.append(found_replan)
     except (OSError, ValueError, RuntimeError):

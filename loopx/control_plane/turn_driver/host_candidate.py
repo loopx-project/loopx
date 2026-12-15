@@ -1,7 +1,7 @@
 """Shared signed request and candidate conversion for governed Turn adapters.
 
 Adapters execute work; this conversion does not grant authority, validate the
-artifact, write canonical state or spend quota. The Turn executor owns those
+artifact or spend quota independently of outer settlement. Models may update authorized LoopX CLI state aligned with `loopx quota`, while the Turn executor reconciles settlement
 boundaries. DSH and optional cloud hosts share this exact result contract.
 """
 from __future__ import annotations
@@ -20,6 +20,7 @@ from ..quota.execution_prompt_rules import (
     PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE as PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
     TURN_EXECUTION_BOUNDARY_RULE as TURN_EXECUTION_BOUNDARY_RULE,
     WORK_CONTEXT_UNAVAILABLE_RULE,
+    WORKFLOW_SKILLS_ROUTING_RULE as WORKFLOW_SKILLS_ROUTING_RULE,
     build_structured_result_schema_rules,
     captured_context_read_instruction as captured_context_read_instruction,
     detail_read_boundary_instruction,
@@ -456,15 +457,15 @@ def render_prompt(
         sort_keys=True,
         separators=(",", ":"),
     )
-    task_ctx = model_input.get("task_context") if isinstance(model_input, Mapping) else None
-    detail_obj = model_input.get("detail_ref") if isinstance(model_input, Mapping) else None
-    is_replan_turn = bool(
-        (isinstance(detail_obj, Mapping) and detail_obj.get("replan_action_packet"))
-        or (isinstance(task_ctx, Mapping) and (
-            task_ctx.get("replan_action_packet") or task_ctx.get("autonomous_replan_obligation")
-        ))
-        or authority.get("replan_action_packet")
-    )
+    # extract_turn_authority carries Core's decision, including explicit None
+    # when a different action won. Only detached inputs need a reader fallback.
+    is_replan_turn = bool(authority.get("replan_action_packet"))
+    if "replan_action_packet" not in authority and isinstance(model_input, Mapping):
+        task_ctx = _mapping(model_input.get("task_context"))
+        is_replan_turn = bool(
+            _mapping(model_input.get("detail_ref")).get("replan_action_packet")
+            or task_ctx.get("replan_action_packet") or task_ctx.get("autonomous_replan_obligation")
+        )
     output_schema_rules = build_structured_result_schema_rules(
         allow_completion=allow_completion,
         has_execution_profile=bool(authority.get("execution_profile")),
@@ -491,6 +492,11 @@ def render_prompt(
             override_instruction=detail_read_instruction,
             inline_provenance_note=inline_provenance_note,
         )
+        effect_boundary_line = (
+            f"{OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE}\n"
+            if OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE not in detail_boundary
+            else ""
+        )
         # Keep static execution + JSON output-schema rules at the top as a 100%
         # deterministic cacheable prefix before any volatile per-turn payload.
         static_prefix = (
@@ -498,12 +504,14 @@ def render_prompt(
             "Use task_context for the admitted work. The outer executor retains "
             "the complete original source and its control/effect instructions. Read "
             "interaction_contract.agent_channel.work_context and remaining required_reads "
-            "before primary_action; do not repeat fulfilled reads. Perform work only "
+            "before primary_action; do not repeat fulfilled reads. Read only missing details "
+            "by their specific pointers. Perform work only "
             "when its contract allows it. Obey every supplied write scope, workspace "
             "restriction, approval boundary and stop condition. Checkpointed approval "
             "covers only active_write_scope; other approval gates remain.\n"
             f"{TURN_EXECUTION_BOUNDARY_RULE}\n"
             f"{WORK_CONTEXT_UNAVAILABLE_RULE}\n"
+            f"{WORKFLOW_SKILLS_ROUTING_RULE}\n"
             f"{goal_acceptance_prompt_instruction(authority)}"
             "The selected Todo summary is not its full requirements, and Todo "
             "completion cannot close the Goal. Use execution_profile to size and "
@@ -511,7 +519,9 @@ def render_prompt(
             + (f"{work_segment}\n" if work_segment else "")
             + (f"{owner_blocker}\n" if owner_blocker else "")
             + f"{detail_boundary}\n"
-            + replan_prompt_instruction(detail, packet_path="detail_ref.replan_action_packet")
+            + effect_boundary_line
+            + (replan_prompt_instruction(detail, packet_path="detail_ref.replan_action_packet")
+               if is_replan_turn else "")
             + "\n"
             + output_schema_rules
             + "\n\n"
@@ -543,14 +553,16 @@ def render_prompt(
             "check its Goal/Agent/Turn and action_signature.source_decision_hash. "
             "Never re-enter quota admission for a detail read. Missing or invalid evidence "
             "holds dependent closure; independent work retains its existing authority. "
-            "Do not execute its state or scheduler commands; report the semantic result "
-            "for the outer Turn executor. The audit grants no new authority.\n"
+            "You may update authorized LoopX Goal/Todo state directly as in loopx quota mode; "
+            "return the semantic result so the outer Turn executor can reconcile Turn settlement. "
+            "The audit grants no new authority.\n"
         )
     work_instruction = (
         "Use execution_profile to size and qualify the work, including its required "
         "artifact, validation, outcome and degradation rules. Return the work and "
-        "validation evidence; state writeback and quota effects belong to the outer "
-        "Turn executor. The profile grants no new permissions.\n"
+        "validation evidence; you may update authorized LoopX Todo/project state directly "
+        "as in loopx quota mode, while the outer Turn executor reconciles Turn settlement. "
+        "The profile grants no new permissions.\n"
         if authority.get("execution_profile") else ""
     )
     input_prompt = (
@@ -565,10 +577,10 @@ def render_prompt(
         "Respect action.must_attempt, action.delivery_allowed and action.quiet_noop_allowed "
         "when present; alternatives and capability intents do not override admission or scope. "
         "Obey execution_policy and task_orchestration_contract when supplied. "
-        "Scheduler and response plans describe the surrounding Turn: do not execute "
-        "state writeback, quota or scheduler commands from this work segment. "
+        "Scheduler and response plans describe the surrounding Turn. "
         f"{OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE} "
-        "Return the semantic result; the outer Turn executor owns those effects.\n\n"
+        f"{WORKFLOW_SKILLS_ROUTING_RULE} "
+        "Return the semantic result so the outer Turn executor can reconcile settlement.\n\n"
         f"{context_instruction}"
         f"{planning_context_instruction}"
         f"{replan_instruction}"

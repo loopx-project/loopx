@@ -176,7 +176,9 @@ scheduler ACK. Otherwise use `automation_update` only when
 RRULE update, run `loopx` with
 `scheduler_hint.app_automation.ack_hint.cli_args` (normally `quota scheduler-ack-current`,
 which re-reads the latest scheduler hint instead of hand-copying short-lived
-reset tokens). Attempt the host update at most once per hint and turn. If it
+reset tokens). Pass `cli_args` as an argument array; a host that only accepts a
+command string must shell-quote every element, because the RRULE contains `;`.
+Attempt the host update at most once per hint and turn. If it
 fails or times out, do not retry or ACK; run
 `scheduler_hint.app_automation.failure_hint.cli_args` once. That no-spend writeback
 records the failed target/observed-host pair so later heartbeats suppress the

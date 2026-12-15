@@ -3,6 +3,7 @@ import type { ImageInput } from '../attachments.js';
 import type { EmittedEvent } from '../events.js';
 import type { GoalControl, GoalSnapshot } from './native-goal.js';
 import type { VoiceContext, VoiceTransport } from '../voice-sessions.js';
+import type { ObservedHostSubagent } from '../subagent-tool.js';
 
 /** What the user sent in one turn. `text` may be empty when there are images. */
 export interface TurnInput {
@@ -119,6 +120,14 @@ export interface AgentSession {
   /** Returns true if the change applied to the live session; false means the session must restart. */
   setEffort?(effort: EffortLevel): Promise<boolean>;
   prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult>;
+  /** Let native continuations yield to Workbench-owned delivery. Carries no message content. */
+  setQueuedInput?(pending: boolean): void;
+  /** Submit text and/or validated images to the live turn. Undefined means nothing was sent. */
+  steer?(input: TurnInput): Promise<void> | undefined;
+  /** A detached child still owns work, even after its foreground reply ended. */
+  readonly hasParkedChild?: boolean;
+  /** Only the exact, detached schedule wait. Cancellation must be acknowledged by its host. */
+  readonly parkedSchedule?: { cancel: () => Promise<boolean> };
   /** Native controls that can run without queueing behind the current goal. */
   controlGoal?(action: GoalControl): Promise<string>;
   /** The native goal right now, for the goal card. Null when there is none. */
@@ -130,7 +139,8 @@ export interface AgentSession {
    * process is gone: the caller refuses instead of respawning it silently.
    */
   voiceTransport?(context?: VoiceContext): VoiceTransport | null;
-  cancel(): Promise<void>;
+  /** Explicit Stop also disarms native continuation, even after host settlement. */
+  cancel(options?: { stopContinuation?: boolean }): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -322,7 +332,23 @@ export interface DiscoveredAccount {
   isDefault?: boolean;
 }
 
+/** An existing native timer. It can only trigger a new admission check on its owner. */
+export type NativeGoalOwner = { threadId: string; sessionId: string; cwd: string; goalId: string };
+
+export type PausedGoal = { sessionKey: string; generation: number; goalId: string; agentId: string };
+
+export interface NativeGoalWake {
+  threadId: string;
+  sessionKey: string;
+  goalId: string;
+  agentId: string;
+  generation: number;
+  dueAt: number;
+}
+
 export interface StartOptions {
+  workbenchThreadId?: string;
+  goalWake?: NativeGoalWake;
   /** Internal metadata probes must not take the shortcuts used to create a real conversation. */
   probe?: boolean;
   /** Native capability requested for an isolated LoopX tool job, absent on ordinary threads. */
@@ -382,6 +408,8 @@ export interface AgentAdapter {
    *  any preparation inside prompt). Otherwise the manager emits it just before calling prompt. */
   readonly reportsPromptSent?: boolean;
   readonly capabilities: {
+    /** Priority input can be submitted directly to an active turn. */
+    steering?: boolean;
     oarSessionStatus?: boolean;
     /** The adapter can inspect existing generated memory; this does not imply generation is enabled. */
     memory?: boolean;
@@ -477,19 +505,27 @@ export interface AgentAdapter {
    * so the hub can offer another agent to take over. Agents word this differently; each says its own.
    */
   planExhausted?(message: string): boolean;
+  /** Read an armed timer without opening a conversation or opting a user into auto-resume. */
+  pendingGoalWake?(owner: NativeGoalOwner): Promise<NativeGoalWake | null>;
   /** Read-only native goal state without starting an agent process. */
   goalState?(agentSessionId: string, cwd: string): Promise<GoalSnapshot | null>;
   /** Read-only location of this instance's native session, without starting an agent. */
   sessionLocation?(agentSessionId: string | null, cwd: string): Promise<{
     configDir: string;
     sessionPath: string | null;
+    /** Which front end owns the store where this session lives (`app` vs `cli`), when known. */
+    origin?: 'app' | 'cli' | null;
     /** Account-scoped command, to run in the thread's working directory. */
     resumeCommand?: string;
     /** Alternate host session ids this adapter registers in Core bindings (e.g. path-digested keys). */
     coreSessionIds?: string[];
+    /** Adapter-verified manual pause of this exact host session. Never expose the bridge itself. */
+    pausedGoal?: PausedGoal;
     /** Durable host-bridge Goal clue discovered alongside the session file. */
-    loopxGoalHint?: { goalId: string; kind: 'bootstrap' | 'activation' } | null;
+    loopxGoalHint?: { goalId: string; kind: 'bootstrap' | 'activation'; agentId?: string } | null;
   }>;
+  /** True when a companion desktop app is installed on this host even if the CLI binary is absent. */
+  externalAppAvailable?(): Promise<boolean>;
   /**
    * Copies a session file of another instance of the same agent (another account) into this
    * instance's own store, under a new id, and returns that id. The copy resumes here with the whole
@@ -516,6 +552,8 @@ export interface AgentAdapter {
   getSession?(agentSessionId: string): Promise<AgentSessionSummary | null>;
   /** The past turns of a conversation. Reading must not change the conversation. With capabilities.history. */
   loadHistory?(agentSessionId: string, cwd: string): Promise<HistoryTurn[]>;
+  /** Read a native host's subagent lifecycle without starting or changing its session. */
+  observeSubagents?(agentSessionId: string, cwd: string): Promise<ObservedHostSubagent[]>;
   /**
    * Folders outside the thread's directory where the agent keeps files it made for this session.
    * Images in them may be shown in the thread, like images in the thread's own directory.

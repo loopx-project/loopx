@@ -120,7 +120,13 @@ def _turn_lane_lock(
     *, runtime_root: Path, goal_id: str, plan: Mapping[str, Any]
 ) -> Iterator[tuple[Path, Path | None]]:
     # Resolve the signed owner once for the lock path, holder, and refusal.
-    agent_id = turn_lane_agent_id(plan)
+    with agent_lane_lock(runtime_root=runtime_root, goal_id=goal_id, agent_id=turn_lane_agent_id(plan)) as lane:
+        yield lane
+
+
+@contextmanager
+def agent_lane_lock(*, runtime_root: Path, goal_id: str, agent_id: str) -> Iterator[tuple[Path, Path | None]]:
+    """Fence selection and execution on the same agent even before any Todo is bound."""
     target = _turn_lane_target(runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id)
     with try_exclusive_file_lock(target, agent_id=agent_id, operation=TURN_LANE_OPERATION) as lock_path:
         yield target, lock_path

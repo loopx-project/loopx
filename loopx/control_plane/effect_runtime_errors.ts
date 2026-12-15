@@ -33,7 +33,7 @@ abstract class EffectRuntimeBoundaryError extends Error {
 
 export class EffectRuntimeRequestError extends EffectRuntimeBoundaryError {
   readonly kind = "request_rejected" as const;
-  readonly details?: readonly string[];
+  readonly details?: readonly string[] | undefined;
 
   constructor(message: string, code = "invalid_request", details?: readonly string[]) {
     super(message, code);

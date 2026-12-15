@@ -90,7 +90,7 @@ type Trigger = { run_count: number; threshold: number; agent_id: string | null }
   | { kind: "typed_progress_repeat"; schema_version: "typed_progress_observation_v0";
       progress_baseline: JsonObject; progress_fingerprint: string;
       latest_generated_at: string; oldest_counted_generated_at: string }
-  | { kind: "periodic_review_due"; section: "run_history"; text: string;
+  | { kind: "periodic_review_due"; section: "run_history"; text: string; todo_id?: string;
       latest_generated_at: string; oldest_counted_generated_at: string }
   | { kind: "blocked_successor_no_progress_repeat"; section: "run_history";
       frontier_identity: string; monitor_target_id: string; latest_generated_at: string }
@@ -264,7 +264,10 @@ function progressTrigger(runs: readonly Run[], request: Request): Trigger | null
     latest_generated_at: first.generatedAt, oldest_counted_generated_at: observed.at(-1)!.generatedAt,
   };
 }
-function periodicTrigger(runs: readonly Run[], request: Request, qualified?: ReadonlySet<string>): Trigger | null {
+function periodicTrigger(
+  runs: readonly Run[], request: Request, qualified?: ReadonlySet<string>,
+  checkpoints?: ReadonlyMap<string, string>,
+): Trigger | null {
   const durable: Run[] = [];
   // Monitor liveness and unsuccessful replan records are durable observations,
   // not work for another periodic review. Counting a no-op would let a review
@@ -277,7 +280,9 @@ function periodicTrigger(runs: readonly Run[], request: Request, qualified?: Rea
     durable.push(run);
     if (durable.length >= request.periodic) break;
   }
-  if (durable.length < request.periodic) return null;
+  const boundary = checkpoints && durable.find(run => run.agent === request.agent && run.turn && checkpoints.has(run.turn));
+  const todo = boundary?.turn && checkpoints?.get(boundary.turn);
+  if (!todo && durable.length < request.periodic) return null;
   // A periodic counter supplies no new evidence about the latest accepted
   // blocked work. Respect that lane's original bounded retry until it expires;
   // do not ACK/reset the counter. Fresh work, typed stalls and external feedback
@@ -288,9 +293,14 @@ function periodicTrigger(runs: readonly Run[], request: Request, qualified?: Rea
   if (lane && latestWork?.agent === lane && qualifySettlementHistory(
     [latestWork.retryFacts], request.retryObservedAt,
   ).active_retry_indexes.length) return null;
+  // A boundary can shorten this window, never change its configured threshold
+  // or manufacture the missing work. A real review ACK closes both windows.
   return {
     kind: "periodic_review_due", section: "run_history",
-    text: `latest ${durable.length} ${qualified ? "settled work Turns" : "durable public run records"} since last autonomous replan reached periodic review threshold ${request.periodic}`,
+    ...(todo ? {todo_id: todo} : {}),
+    text: todo
+      ? `The segment for ${todo} ended. To continue, set todo_delta to include retain:${todo} or link a verified replacement. If neither is justified, stop or wait.`
+      : `latest ${durable.length} ${qualified ? "settled work Turns" : "durable public run records"} since last autonomous replan reached periodic review threshold ${request.periodic}`,
     run_count: durable.length, threshold: request.periodic,
     latest_generated_at: durable[0]!.generatedAt, oldest_counted_generated_at: durable.at(-1)!.generatedAt,
     agent_id: sole(durable.map(run => run.publicAgent)),
@@ -442,10 +452,11 @@ export function periodicCandidateTurns(
 export function finishReplanHistory(
   prepared: PreparedReplanHistory,
   qualified?: ReadonlySet<string>,
+  checkpoints?: ReadonlyMap<string, string>,
 ): JsonObject {
   const trigger = prepared.prePeriodicDone
     ? prepared.prePeriodicTrigger
-    : periodicTrigger(prepared.windowRuns, prepared.request, qualified);
+    : periodicTrigger(prepared.windowRuns, prepared.request, qualified, checkpoints);
   return { schema_version: "replan_history_result_v0", trigger };
 }
 

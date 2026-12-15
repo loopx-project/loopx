@@ -350,16 +350,7 @@
         "successor_replan_required": "The successor lane must replan before this lane advances. It is produced by the selected-candidate priority, monitor blocked resume, deferred resume, route continuation and cleared handoff frontiers, and with must_attempt the scheduler treats it as active work rather than a wait."
       },
       "producers": [
-        "loopx/control_plane/agents/agent_scope.py::_blocked_successor_wait_frontier",
-        "loopx/control_plane/agents/agent_scope.py::_blocked_todo_wait_frontier",
-        "loopx/control_plane/agents/agent_scope.py::_blocking_handoff_frontier",
-        "loopx/control_plane/agents/agent_scope.py::_cleared_handoff_frontier",
-        "loopx/control_plane/agents/agent_scope.py::_deferred_resume_frontier",
-        "loopx/control_plane/agents/agent_scope.py::_dependency_cycle_frontier",
-        "loopx/control_plane/agents/agent_scope.py::_monitor_blocked_resume_frontier",
-        "loopx/control_plane/agents/agent_scope.py::_other_agent_or_exhausted_frontier",
-        "loopx/control_plane/agents/agent_scope.py::_route_continuation_frontier",
-        "loopx/control_plane/agents/agent_scope.py::_selected_candidate_priority_frontier",
+        "loopx/control_plane/agents/agent_scope.py::_materialize_frontier_payload",
         "loopx/control_plane/quota/should_run_packet.py::_selected_deferred_replan_frontier"
       ],
       "call_producers": {
@@ -480,7 +471,7 @@
         "unsettled_host_turn_recovery": "A host Turn is unsettled and must be recovered before anything else: the selected Todo and action portfolio are dropped, and normal, recovery and self-repair delivery are refused. Three unchanged admissions for the same owed identity exhaust the allowance; the typed recovery owner then projects blocked_wait until receipt progress or explicit owner resume, without erasing the original debt."
       },
       "producers": [
-        "loopx/control_plane/work_items/action_selection_contract.py::build_action_selection_recovery_fields",
+        "loopx/control_plane/work_items/action_selection_admission.ts::actionSelectionRecoveryFields",
         "loopx/control_plane/quota/run_decision.ts::taskOrchestrationEffectiveAction",
         "loopx/control_plane/quota/run_decision.ts::quotaEffectiveAction",
         "loopx/control_plane/quota/run_decision.ts::resolveQuotaRunDecision",

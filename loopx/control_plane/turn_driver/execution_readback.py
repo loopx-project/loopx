@@ -77,6 +77,15 @@ def preview_execution_payload(
     return execution_payload(plan, preview, execute=False, replayed=False, effects=effects)
 
 
+def empty_turn_effects() -> dict[str, bool]:
+    return {
+        "host_invoked": False,
+        "state_written": False,
+        "quota_spent": False,
+        "scheduler_acknowledged": False,
+    }
+
+
 def execution_payload(
     plan: Mapping[str, Any],
     journal: Mapping[str, Any],

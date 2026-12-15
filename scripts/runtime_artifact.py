@@ -24,6 +24,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from loopx.presentation.chat_bundle import source_digest, validate_bundle  # noqa: E402
+from loopx.hosts.native_provider_distribution import PROVIDER_INPUTS  # noqa: E402
 from loopx.hosts.oar_distribution import OAR_DIRECTORY, committed_oar_inputs, prepared_oar_bundle  # noqa: E402
 from loopx.cli_commands.update_artifact import (  # noqa: E402
     QUALIFIED_DEFAULT_CONTRACT_FIELD,
@@ -35,7 +36,8 @@ from loopx.cli_commands.update_artifact import (  # noqa: E402
 from scripts.qualify_runtime_artifact import observe_default_contract  # noqa: E402
 
 PATHS = ("loopx", "scripts", "skills", "docs", "man", "examples", "apps/presentation",
-         ".github", "README.md", "LICENSE", "NOTICE", "LICENSE-MIT", "pyproject.toml", "setup.py", "MANIFEST.in")
+         ".github", "README.md", "LICENSE", "NOTICE", "LICENSE-MIT", "pyproject.toml", "setup.py", "MANIFEST.in",
+         *PROVIDER_INPUTS)
 # Static product illustrations/browser captures are not used by CLI execution,
 # skills, installer validation, TS runtime or Chat's source/bundle validator.
 # Text/HTML/SVG and any exact frontend input remain in the runtime below.
