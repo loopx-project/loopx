@@ -75,6 +75,7 @@ def _isolated_env(
         "LOOPX_REGISTRY",
         "LOOPX_RUNTIME_ROOT",
         "CODEX_HOME",
+        "LOOPX_CHAT_CODEX_HOME",
         "CODEX_THREAD_ID",
         "CODEX_ROLLOUT_TRACE_ROOT",
         "ANTIGRAVITY_CONVERSATION_ID",
@@ -1871,8 +1872,8 @@ for line in sys.stdin:
                     for change in ("item/started", "item/completed"):
                         send(method=change, params={"threadId": thread, "turnId": key,
                             "item": {"type": "contextCompaction", "id": "compact"}})
-        if expected.exists():
             pages = packet.get("pages", [packet])
+        if expected.exists():
             received, = [r for page in pages for r in page.get("peer_returns", {}).get("items", [])]
             assert received["request_id"] == expected.read_text()
             assert received["text"] == "The original introduction needs the checked line."
@@ -1887,10 +1888,12 @@ for line in sys.stdin:
                 assert received["brief"]["context"].endswith("Check the closing line.")
         if incoming.exists():
             rid = incoming.read_text()
-            prompt = json.dumps(packet)
-            assert rid in prompt and "Return the introduction check" in prompt
+            # A request may be delivered by reference even without a peer return.
+            item, = [row for page in pages for row in page["items"] if row["request_id"] == rid]
+            assert item["brief"]["context"] == "Return the introduction check"
             if policy.get("type") == "readOnly":
-                assert "Check the follow-up." in prompt and "latest_result_key" in prompt
+                assert item["remaining_work"]["summary"] == "Check the follow-up."
+                assert item["latest_result_key"] == "conclusion"
                 outcome["inbox_actions"] = [{"request_id": rid, "phase": "conclusion",
                     "reply_text": "Confirmed the follow-up."}]
             else:
@@ -2050,7 +2053,8 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
         assert not replay["created"] and replay["turn"]["turn_id"] == turn_id
         record, = [json.loads(line) for line in trace.read_text().splitlines()]
         checkout = Path(record["cwd"])
-        assert checkout != project and source.read_text() == "local change\n"
+        assert checkout.is_relative_to(root) and checkout != project
+        assert source.read_text() == "local change\n"
         assert record["thread"] == "verify-session" and record["approval"] == "never"
         assert record["note"] is (scope in {"repository", "dirty", "replan"})
         result = turn["response"]["native_loopx"]
