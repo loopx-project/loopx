@@ -38,6 +38,10 @@ ADVANCEMENT_PROGRESS_STEP_PREFIX = ".progress."
 Recover = Callable[[str, Mapping[str, Any]], bool]
 
 
+def _review_needs_journal(execution: Mapping[str, Any]) -> bool:
+    return execution.get("result_kind") in ("validation_failed", "writeback_failed")
+
+
 def retry_candidate(
     store: Any, actor: Mapping[str, Any], operation: str, prior: Mapping[str, Any],
     recover: Recover | None,
@@ -83,6 +87,11 @@ def retry_candidate(
             attempts.append((retry, existing))
             continue
         existing_native = completed_native_execution(existing) or {}
+        if (operation.startswith("replan.") and existing.get("_automatic_continuation") is True
+                and _review_needs_journal(existing_native)):
+            # Startup recovery is exhausted. Return the executed review to
+            # the original ownership, journal and changed-basis checks.
+            return None, existing
         if (operation.startswith("monitor.") and expected.get("registered_watch")
                 and (existing_native.get("result_kind") == "host_failure"
                      or (existing_native.get("result_kind") == "validation_failed"
@@ -510,15 +519,12 @@ def _journal_observation(
                      "schema_version", "journal_consistent", "replay_legal", "journal_status",
                      "turn_key_matches", "goal_matches", "owner_matches", "recorded_effects",
                  )}}
-        if watch:
-            selected = plan["route"]["selected_todo"]
+        if watch or review:
             facts.update(
                 host=journal["host"],
                 attempt=journal["host_attempt_count"],
-                cadence=plan["work_contract"]["automation_cadence_readback"],
                 completed_phases=journal["completed_phases"],
                 has_result="host_result" in journal, has_attempted_effect="effect_attempts" in journal,
-                selected={k: selected[k] for k in ("todo_id", "claimed_by", "task_class", "next_due_at", "status")},
             )
             if "host_failure" in journal:
                 facts["host_failure"] = journal["host_failure"]
@@ -528,21 +534,29 @@ def _journal_observation(
                 facts["task_validation"] = journal["task_validation"]
             if "admission" in journal:
                 facts["admission"] = journal["admission"]
+        if watch:
+            selected = plan["route"]["selected_todo"]
+            facts.update(
+                cadence=plan["work_contract"]["automation_cadence_readback"],
+                selected={k: selected[k] for k in ("todo_id", "claimed_by", "task_class", "next_due_at", "status")},
+            )
         if review:
             from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
 
             obligation, packet = admitted_replan_obligation_and_packet(plan)
-            stride = journal["host_result"]["agent_vision"]["stride_decision"]
             facts.update(
                 automatic=turn.get("_automatic_continuation"), route=plan["route"],
-                recovery=proof["recovery_decision"], validation_stage=journal["validation_stage"],
-                settlement_matches=journal.get("settlement_result") is not None,
-                validation=journal["task_validation"], host_kind=journal["host_result"]["result_kind"],
+                recovery=proof["recovery_decision"], settlement_matches=journal.get("settlement_result") is not None,
                 obligation=obligation["obligation_id"], context=obligation["replan_context"]["context_id"],
                 delivered=packet["stride_control"]["reference_context_id"],
                 delivered_obligation=packet["stride_control"]["reference_obligation_id"],
-                cited=stride["reference_context_id"], cited_obligation=stride["reference_obligation_id"],
             )
+            if "host_result" in journal:
+                stride = journal["host_result"]["agent_vision"]["stride_decision"]
+                facts.update(
+                    validation=journal["task_validation"], host_kind=journal["host_result"]["result_kind"],
+                    cited=stride["reference_context_id"], cited_obligation=stride["reference_obligation_id"],
+                )
         return facts
     except (KeyError, OSError, ValueError, TypeError, RuntimeError):
         # Never infer zero task effects from an unavailable or ambiguous journal.
@@ -596,7 +610,7 @@ def next_replan_attempt(
             if not completed or not execution:
                 return None, None
             observation = None
-            if execution.get("result_kind") in ("validation_failed", "writeback_failed"):
+            if _review_needs_journal(execution):
                 observation = _journal_observation(service.controller, actor, previous, execution, review=True)
             waits.append(ScheduledTurnCheck(execution, review_observation=observation))
             ends.append(completed.timestamp())
