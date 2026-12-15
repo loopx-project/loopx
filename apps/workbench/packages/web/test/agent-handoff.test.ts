@@ -464,7 +464,7 @@ for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched', '
       const signal = init.signal!;
       const hang = () => new Promise<never>((_, reject) => {
         stalled.push(signal);
-        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        if (stall !== 'body') signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       });
       if (path === directory) {
         checks++;
@@ -496,11 +496,17 @@ for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched', '
     assert.ok(text().includes(tr('common.loading')));
     if (stall === 'switched') await act(async () => ui.update(React.createElement('div')));
     await act(async () => t.mock.timers.tick(5_000));
-    assert.equal(stalled[0].aborted, true);
+    assert.equal(checks, 1, 'do not duplicate a slow projection at five seconds');
+    assert.equal(stalled[0].aborted, stall === 'switched');
     if (stall === 'switched') {
       assert.deepEqual(reads, ['GET ' + directory]);
       return;
     }
+    await act(async () => t.mock.timers.tick(10_000));
+    assert.equal(stalled[0].aborted, true);
+    const retry = ui.root.findByProps({ role: 'alert' }).findByType('button');
+    if (stall === 'directory') await act(async () => t.mock.timers.tick(20_000));
+    else await act(async () => retry.props.onClick());
     assert.equal(checks, 2, 'recheck registration before retrying the transcript');
     if (stall === 'persistent' || stall === 'revoked') {
       await act(async () => t.mock.timers.tick(15_000));
@@ -568,4 +574,112 @@ test('operator link loads inline history once and loses both reply and text on r
   await act(async () => t.mock.timers.tick(10_000));
   assert.doesNotMatch(text(), /Visible chapter|textarea/);
   assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+});
+
+test('a linked receiver opens the tail, checks identity on paging, and keeps expanded rows across refresh', async t => {
+  const { ManagedConversation } = await import('../src/components/OriginalConversations');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  Object.assign(globalThis, { React });
+  const base = '/api/loopx/api/chat/sessions';
+  const page = base + '/received?message_limit=20&message_order=tail';
+  const requests: string[] = [];
+  let fail = false;
+  let replaced = false;
+  let changed = false;
+  const snapshot = (start: number, end: number, older: string | null) => ({
+    ok: true, session, schema_version: 'loopx_chat_store_v1',
+    messages: Array.from({ length: end - start }, (_, i) => ({
+      role: 'agent', message_id: String(i + start), text: 'Chapter-' + (i + start),
+    })),
+    message_page: { total: changed ? 44 : 43, offset: start, order: 'tail', prev_cursor: older },
+  });
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (path.includes('native-turn?')) return Response.json({ ok: true, available: true });
+    requests.push(path);
+    if (path.startsWith(base + '?')) {
+      const headers = new Headers(init.headers);
+      const inline = headers.has('X-LoopX-Managed-History');
+      if (inline) assert.equal(headers.get('X-LoopX-Managed-History-Limit'), '20');
+      return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
+        managed_agent_id: 'editor', goal_instance_id: 'edition', sessions: [
+          { ...session, transcript_revision: changed ? 'two' : 'one', ...(replaced && { session_id: 'other' }) },
+        ], ...(inline && { history: snapshot(23, 43, 'before #23') }) });
+    }
+    if (path === page) return Response.json(snapshot(24, 44, 'before #24'));
+    assert.equal(path, page + '&message_cursor=before+%2323');
+    if (fail) return new Response(null, { status: 503 });
+    return Response.json(snapshot(3, 23, 'before #3'));
+  });
+  let ui!: ReactTestRenderer;
+  t.after(async () => {
+    await act(async () => ui?.unmount());
+    if (prior) Object.defineProperty(globalThis, 'React', prior);
+    else Reflect.deleteProperty(globalThis, 'React');
+  });
+  await act(async () => { ui = create(React.createElement(ManagedConversation, {
+    handoff, active: true, readOnly: true, token: 'test',
+  })); });
+  const text = () => JSON.stringify(ui.toJSON());
+  const rows = () => Array.from(text().matchAll(/Chapter-(\d+)/g), match => Number(match[1]));
+  const earlier = () => act(async () => ui.root.findByProps({ 'data-original-load-earlier': 'true' }).props.onClick());
+  const sequence = (start: number, end: number) => Array.from({ length: end - start }, (_, i) => i + start);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(rows(), sequence(23, 43));
+  fail = true;
+  await earlier();
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+  assert.deepEqual(rows(), sequence(23, 43));
+  fail = false;
+  await earlier();
+  assert.deepEqual(rows(), sequence(3, 43));
+  changed = true;
+  await act(async () => t.mock.timers.tick(10_000));
+  assert.equal(requests.at(-1), page);
+  assert.deepEqual(rows(), sequence(3, 44));
+  assert.equal(ui.root.findAllByType('textarea').length, 0);
+  replaced = true;
+  const before = requests.length;
+  await earlier();
+  assert.equal(requests.length, before + 1, 'registration loss must prevent a cursor read');
+  assert.deepEqual(rows(), []);
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+});
+
+test('a late response cannot replace a new Goal incarnation with the same receiver ID', async t => {
+  const { ManagedConversation } = await import('../src/components/OriginalConversations');
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  Object.assign(globalThis, { React });
+  let settle!: (response: Response) => void;
+  const delayed = new Promise<Response>(resolve => { settle = resolve; });
+  let requests = 0;
+  const directory = (instance: string) => {
+    const row = { ...session, goal_instance_id: instance };
+    return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
+      managed_agent_id: 'editor', goal_instance_id: instance, sessions: [row],
+      history: { ok: true, session: row, schema_version: 'loopx_chat_store_v1', messages: [
+        { role: 'agent', message_id: 'same', text: 'Reply for ' + instance },
+      ] } });
+  };
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path.includes('native-turn?')) return Response.json({ ok: true, available: true });
+    return ++requests === 1 ? delayed : directory('replacement');
+  });
+  const render = (goalInstanceId: string) => React.createElement(ManagedConversation, {
+    handoff: { ...handoff, source: { ...source, goalInstanceId } }, active: true, readOnly: true, token: 'test',
+  });
+  let ui!: ReactTestRenderer;
+  t.after(async () => {
+    await act(async () => ui?.unmount());
+    if (prior) Object.defineProperty(globalThis, 'React', prior);
+    else Reflect.deleteProperty(globalThis, 'React');
+  });
+  await act(async () => { ui = create(render('edition')); });
+  await act(async () => ui.update(render('edition')));
+  assert.equal(requests, 1);
+  await act(async () => ui.update(render('replacement')));
+  await act(async () => settle(directory('edition')));
+  assert.equal(requests, 2);
+  assert.match(JSON.stringify(ui.toJSON()), /Reply for replacement/);
+  assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Reply for edition/);
 });

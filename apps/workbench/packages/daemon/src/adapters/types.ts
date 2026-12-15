@@ -391,6 +391,12 @@ export type CliInstallGuide =
   | { name: string; install: string; verify: string; docs: string }
   | { name: string; configuredExecutable: string };
 
+/** Only complete reads may settle children absent from the returned rows. */
+export interface SubagentObservation {
+  rows: ObservedHostSubagent[];
+  complete: boolean;
+}
+
 export interface AgentAdapter {
   /** Why a discovered runtime cannot run in this host, distinct from a missing CLI. */
   readonly unavailableReason?: string;
@@ -553,7 +559,7 @@ export interface AgentAdapter {
   /** The past turns of a conversation. Reading must not change the conversation. With capabilities.history. */
   loadHistory?(agentSessionId: string, cwd: string): Promise<HistoryTurn[]>;
   /** Read a native host's subagent lifecycle without starting or changing its session. */
-  observeSubagents?(agentSessionId: string, cwd: string): Promise<ObservedHostSubagent[]>;
+  observeSubagents?(agentSessionId: string, cwd: string): Promise<SubagentObservation>;
   /**
    * Folders outside the thread's directory where the agent keeps files it made for this session.
    * Images in them may be shown in the thread, like images in the thread's own directory.

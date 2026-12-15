@@ -32,7 +32,7 @@ from ..control_plane.turn_driver.decision_capture import (
     open_regular_capture as open_regular_capture,
 )
 from ..control_plane.turn_driver.native_context_profile import (
-    NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, NATIVE_CONTEXT_PAGE_BYTES,
+    NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, NATIVE_CONTEXT_PAGE_BYTES, context_delivery_for_arguments,
     native_context_page_budget as native_context_page_budget,
 )
 from .context_delivery_retention import (
@@ -56,8 +56,6 @@ _LOG = logging.getLogger(__name__)
 
 
 def native_context_activation(args: argparse.Namespace) -> dict[str, Any]:
-    from ..control_plane.turn_driver.codex_context import context_delivery_for_arguments
-
     try:
         activation = context_delivery_for_arguments(args)
         if activation.get("captured_file_host") and args.quota_command != "should-run":

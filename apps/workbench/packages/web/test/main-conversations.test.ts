@@ -766,6 +766,38 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
   }
 });
 
+test('main dock only offers review for the same worker thread and Turn as the report', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const thread = makeThread({ id: 'th-a', title: 'Loop A' });
+  const tasks = ['current', 'old', 'other', 'missing'].map(id =>
+    makeTask({ id, title: id, status: 'idle', lastTurnId: 'turn-2' }));
+  const surface = emptySurface({
+    stewardReviewing: tasks.map(task => ({
+      id: 'task:' + task.id, kind: 'task', taskId: task.id, title: task.title,
+      threadId: task.id === 'other' ? 'previous-worker' : task.threadId,
+      turnId: task.id === 'old' ? 'turn-1' : task.id === 'missing' ? null : task.lastTurnId,
+      status: 'steward_reviewing', agent: task.agent, cwd: task.resolvedCwd, summary: null,
+      doneWhen: [], queuedBehindTaskId: null, updatedAt: task.updatedAt,
+    })),
+  });
+  const api = {
+    demo: false, stewardSurface: async () => surface, stewardTasks: async () => ({ tasks }),
+  } as unknown as Api;
+  let reviewing: string[] = [];
+  function Probe() {
+    const state = useLoopMatterState({ api, thread, goalId: 'goal-a', threads: [thread], refreshTick: 0, onChanged: () => {} });
+    reviewing = state.classifiedTasks.filter(row => row.isReviewing).map(row => row.task.id);
+    return null;
+  }
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => { renderer = create(createElement(Probe)); await tick(); });
+    assert.deepEqual(reviewing, ['current']);
+  } finally {
+    await act(async () => renderer.unmount());
+  }
+});
+
 test('useLoopMatterState synchronously isolates data on scope switch and never infers or grants authority from old browser storage', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 

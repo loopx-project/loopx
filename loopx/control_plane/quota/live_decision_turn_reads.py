@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
 
 from .live_decision_contracts import (
     OperatorInboxUrgencyProjector,
@@ -9,8 +12,52 @@ from .live_decision_contracts import (
 )
 
 
+# A host may retain every otherwise runnable attempt. This observation is
+# local to the current check, never authority to acknowledge or resume work.
+_idle_request: ContextVar[tuple[Path, str, str, str, str] | None] = ContextVar("idle_request", default=None)
+
+
+@contextmanager
+def idle_delegation_review(root: Path, goal: str, agent: str, evidence: Mapping[str, str]) -> Iterator[None]:
+    token = _idle_request.set((root.resolve(), goal, agent, evidence["frontier_revision"],
+                               evidence["held_advancement_digest"]))
+    try:
+        yield
+    finally:
+        _idle_request.reset(token)
+
+
+def _new_revision(request: Mapping[str, object]) -> str | None:
+    rid, revision = request.get("request_id"), request.get("request_revision")
+    if request.get("unsupplied") is True and isinstance(rid, str) and rid and type(revision) is int and revision > 0:
+        return f"{rid}:{revision}"
+    return None
+
+
+def _planning_item(content: Mapping[str, object], agent_id: str) -> Mapping[str, object]:
+    agenda = mapping_or_empty(content.get("unfinished_delegations"))
+    request = mapping_or_empty(agenda.get("planning_request"))
+    return request if content.get("ok") is True and request.get("agent_id") == agent_id else {}
+
+
+def unsupplied_delegation_revision(content: Mapping[str, object], agent_id: str) -> str | None:
+    return _new_revision(_planning_item(content, agent_id))
+
+
+def pending_delegation_revision(guard: Mapping[str, object], agent_id: str) -> str | None:
+    """Return a hint only. The fresh manager hook must still confirm the revision."""
+    contract = mapping_or_empty(guard.get("interaction_contract"))
+    channel = mapping_or_empty(contract.get("agent_channel"))
+    sources = mapping_or_empty(channel.get("work_context")).get("sources")
+    for entry in sources if isinstance(sources, list) else ():
+        row = mapping_or_empty(entry)
+        if row.get("hook_id") == "manager.context_inbox":
+            return unsupplied_delegation_revision(mapping_or_empty(row.get("content")), agent_id)
+    return None
+
+
 def manager_planning_request(
-    dispatch: Mapping[str, object] | None, agent_id: str | None,
+    dispatch: Mapping[str, object] | None, agent_id: str | None, *, root: Path, goal_id: str, unbound: bool,
 ) -> dict[str, object] | None:
     """Transport only a witness from the scoped manager hook's own read."""
     if not dispatch or not agent_id:
@@ -22,11 +69,12 @@ def manager_planning_request(
         row = mapping_or_empty(item)
         if row.get("command") not in commands:
             continue
-        content = mapping_or_empty(row.get("content"))
-        agenda = mapping_or_empty(content.get("unfinished_delegations"))
-        request = mapping_or_empty(agenda.get("planning_request"))
-        if content.get("ok") is True and request.get("agent_id") == agent_id:
-            return dict(request)
+        if request := _planning_item(mapping_or_empty(row.get("content")), agent_id):
+            projected = {k: request.get(k) for k in ("agent_id", "request_id", "request_revision")}
+            idle = _idle_request.get()
+            if unbound and idle and idle[:4] == (root.resolve(), goal_id, agent_id, _new_revision(request)):
+                projected["held_advancement_digest"] = idle[4]
+            return projected
     return None
 
 

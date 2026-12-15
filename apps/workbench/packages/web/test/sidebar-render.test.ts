@@ -942,14 +942,21 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     assert.equal(renderer.root.findByProps({ className: 'loop-goals-nav-count' }).children.join(''), '2');
     const original = { goalId: 'g-managed', agentId: 'release-reviewer', sessionId: 'receiver',
       executorId: 'local-adapter', instance: 'current', updatedAt: null };
+    const premature: string[] = [];
     await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [],
-      coreDirectory: { ...coreDirectory, goals: [], pending: true, originals: new Map([['g-managed', [
-        { ...original, goalTitle: 'Release checks' },
-      ]]]) },
+      onRenameGoal: (id: string) => premature.push(id),
+      coreDirectory: { ...coreDirectory, goals: [], pending: true, newChat: (id: string) => premature.push(id),
+        originals: new Map([['g-managed', [{ ...original, goalTitle: 'Release checks' }]]]) },
     })));
     assert.equal(renderer.root.findAllByProps({ title: 'release-reviewer · local-adapter' }).length, 1);
-    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'loop-goal-new-chat-g-managed' }).length, 0);
-    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'loop-goal-rename-g-managed' }).length, 0);
+    // An early original is readable, but cannot authorize either action.
+    for (const action of ['new-chat', 'rename']) {
+      const control = renderer.root.findByProps({ 'data-testid': `loop-goal-${action}-g-managed` });
+      assert.equal(control.props['aria-disabled'], true);
+      assert.equal(control.props['aria-description'], t('sidebar.goalPending'));
+      await act(async () => control.props.onClick({ stopPropagation() {}, currentTarget: { focus() {} } }));
+    }
+    assert.deepEqual(premature, []);
     let selectedReceiver;
     await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [],
       coreDirectory: { ...coreDirectory, originals: new Map([['g-managed', [original]]]),
@@ -992,13 +999,49 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-goals-entry' }).length, 1);
     assert.equal(renderer.root.findAllByProps({ 'data-core-goal': 'g-managed' }).length, 0);
     const add = { 'data-testid': 'loop-goal-new-chat-g-managed' };
-    assert.equal(renderer.root.findAllByProps(add).length, 0, 'read-only directory');
+    const renameId = { 'data-testid': 'loop-goal-rename-g-managed' };
+    assert.equal(renderer.root.findByProps(add).props['aria-disabled'], true, 'read-only directory');
     const created: string[] = [];
     const writable = { ...coreDirectory, newChat: (id: string) => created.push(id) };
     const stopped = { ...bound, id: 'paused-thread', loopxInfo: { ...bound.loopxInfo, goalId: 'g-paused' } };
     const groups = { ...baseProps, selectedId: null, threads: [bound, stopped], coreDirectory: writable };
-    await act(async () => renderer.update(createElement(Sidebar, groups)));
-    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'loop-goal-new-chat-g-paused' }).length, 0);
+    const renderDirectory = async (overrides: Partial<NonNullable<Parameters<typeof Sidebar>[0]['coreDirectory']>>) => {
+      await act(async () => renderer.update(createElement(Sidebar, { ...groups, coreDirectory: { ...writable, ...overrides } })));
+    };
+    await renderDirectory({ goals: [], pending: true });
+    const waiting = renderer.root.findByProps(add);
+    for (const [state, explanation] of [
+      [{ pending: true, goals: [] }, t('sidebar.goalPending')],
+      [{ goals: coreDirectory.goals.slice(1) }, t('loopx.goal.stateUnavailable')],
+      [{ failure: 'Unavailable' }, 'Unavailable'],
+      [{ readOnly: true }, t('sidebar.goalReadOnly')],
+      [{ capabilitiesPending: true }, t('sidebar.agentsPending')],
+      [{ retryCapabilities: () => {} }, t('sidebar.agentsFailed')],
+      [{ newChat: undefined }, t('loopx.newChat.noAgent')],
+    ] as const) {
+      await renderDirectory(state);
+      assert.equal(renderer.root.findByProps(add), waiting, 'same focused action, no pointer movement required');
+      assert.equal(waiting.props['aria-description'], explanation);
+      assert.equal(waiting.props['aria-disabled'], true);
+      waiting.props.onClick({ stopPropagation() {}, currentTarget: { focus() {} } });
+    }
+    assert.deepEqual(created, []);
+    let directoryRetries = 0, capabilityRetries = 0;
+    await renderDirectory({ goals: [], failure: 'Unavailable', retry: () => directoryRetries++ });
+    const failedGroup = renderer.root.findByProps({ 'data-loop-goal': 'g-managed' });
+    const inlineReason = failedGroup.findByProps({ className: 'loop-goal-reason' });
+    assert.ok(inlineReason.parent === failedGroup, 'the explanation has its own row outside the action bar');
+    assert.equal(inlineReason.children[0], 'Unavailable');
+    assert.equal(failedGroup.findAllByProps({ className: 'thread-item' }).length, 1);
+    renderer.root.findByProps({ className: 'group-empty external-error' }).findByType('button').props.onClick();
+    await renderDirectory({ retryCapabilities: () => capabilityRetries++ });
+    failedGroup.findByProps({ className: 'loop-goal-reason' }).findByType('button').props.onClick();
+    assert.deepEqual([directoryRetries, capabilityRetries], [1, 1]);
+    await renderDirectory({});
+    assert.equal(failedGroup.findAllByProps({ className: 'loop-goal-reason' }).length, 0);
+    assert.equal(renderer.root.findByProps(add), waiting);
+    assert.equal(waiting.props['aria-disabled'], undefined);
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'loop-goal-new-chat-g-paused' }).props['aria-disabled'], true);
     const button = renderer.root.findByProps(add);
     assert.equal(button.props['aria-label'], t('sidebar.newInGoal', 'Release checks'));
     let prevented = false;
@@ -1007,14 +1050,17 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     assert.deepEqual(created, ['g-managed']);
     await act(async () => renderer.update(createElement(Sidebar, { ...groups, hostDown: true })));
     assert.equal(renderer.root.findAllByProps(add).length, 0);
-
-    const renameId = { 'data-testid': 'loop-goal-rename-g-managed' };
     assert.equal(renderer.root.findAllByProps(renameId).length, 0);
     const edits: string[][] = [];
     const editable = { ...baseProps, selectedId: null, threads: [bound], coreDirectory,
       onRenameGoal: (id: string, title: string) => edits.push([id, title]) };
-    await act(async () => renderer.update(createElement(Sidebar, editable)));
+    await act(async () => renderer.update(createElement(Sidebar, { ...editable, coreDirectory: { ...coreDirectory, pending: true, goals: [] } })));
     const edit = renderer.root.findByProps(renameId);
+    assert.equal(edit.props['aria-disabled'], true);
+    edit.props.onClick({ currentTarget: { focus() {} } });
+    assert.deepEqual(edits, []);
+    await act(async () => renderer.update(createElement(Sidebar, editable)));
+    assert.equal(renderer.root.findByProps(renameId), edit);
     assert.equal(edit.props['aria-label'], t('loopx.goal.rename'));
     await act(async () => { edit.props.onClick(); });
     assert.deepEqual(edits, [['g-managed', 'Release checks']]);

@@ -40,6 +40,7 @@ def list_goal_todos(
     read_scope: Literal["active", "completed_history"] = "active",
     json_references: bool = False,
     include_acceptance: bool = True,
+    execution_holds: set[str] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(include_acceptance, bool):
         raise ValueError("Todo include_acceptance must be a boolean")
@@ -115,6 +116,8 @@ def list_goal_todos(
         params["query"]["summary"] = True
     if not include_acceptance:
         params["query"]["include_acceptance"] = False
+    if execution_holds is not None:
+        params["include_execution_holds"] = True
     result = project_todo_read(params)
     if "payload" not in result:
         failure = result["canonical"]
@@ -146,4 +149,9 @@ def list_goal_todos(
             meta_goal = {"unavailable": True}
         if meta_goal is not None:
             payload["todo"] = {**item, "stride_meta_goal": meta_goal}
+    if execution_holds is not None:
+        holds = result.get("execution_holds")
+        if not isinstance(holds, list) or not all(isinstance(t, str) and t for t in holds):
+            raise ValueError("canonical Todo execution holds unavailable")
+        execution_holds.update(holds)
     return payload

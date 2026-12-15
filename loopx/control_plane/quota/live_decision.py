@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -13,10 +13,12 @@ from ..capability_hooks import (
     TurnStartContextProjector,
     dispatch_interaction_projection_hooks,
 )
+from ..effect_runtime import EffectRuntimeRejected
 from ..scheduler.execution_context import SchedulerExecutionContextResolution
 from ..scheduler.scheduler_hint import build_scheduler_hint
 from ..scheduler.state import load_app_automation_scheduler_state
 from ..todos.contract import normalize_todo_id
+from ..todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..work_items.action_portfolio import reconcile_retained_action_selection
 from ..work_items.autonomous_replan_obligation import (
     replan_obligation_id_from_packet,
@@ -308,6 +310,25 @@ def _project_unbound_work_fields(payload: dict[str, object]) -> None:
         recommendation["spend_policy"] = reason
 
 
+def read_live_quota_snapshot(
+    status: dict[str, object],
+    decide: Callable[[dict[str, object]], dict[str, object]],
+    reload_status: Callable[[], dict[str, object]] | None,
+    *,
+    repair: Callable[[Exception], bool] | None = None,
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Refresh a rejected snapshot once. Keep all execution and ACKs outside the read."""
+    try:
+        return status, decide(status)
+    except (ValueError, EffectRuntimeRejected) as exc:
+        if reload_status is None or not (
+            isinstance(exc, StaleCanonicalQuotaSourceError) or (repair is not None and repair(exc))
+        ):
+            raise
+    fresh = reload_status()
+    return fresh, decide(fresh)
+
+
 def build_live_quota_should_run_decision(
     status_payload: dict[str, object],
     *,
@@ -411,7 +432,10 @@ def build_live_quota_should_run_decision(
             progress_review_context_reader=progress_review_context_reader,
         )
     )
-    planning_request = manager_planning_request(turn_start_hook_dispatch, agent_id)
+    planning_request = manager_planning_request(
+        turn_start_hook_dispatch, agent_id, root=runtime_root, goal_id=goal_id,
+        unbound=not (receipt_bound_todo_id or requested_action_todo_id or retained_action_selection_todo_id),
+    )
     if planning_request:
         decision_status_payload["delegation_planning_request"] = planning_request
     app_scheduler_state: dict[str, object] | None = None

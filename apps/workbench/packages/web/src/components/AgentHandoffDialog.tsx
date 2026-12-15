@@ -40,10 +40,10 @@ export function cadenceLabel(cadence: HandoffCadence, { showNext = true } = {}) 
   return t('loopx.handoff.minimum', duration) + (next ? ' · ' + t('loopx.handoff.earliest', next) : '');
 }
 
-function Choice({ label, items, value, onChange, locked }: {
-  label: string; items: Array<{ id: string; label: string }>; value: string; onChange: (id: string) => void; locked: boolean;
+export function HandoffChoice({ label, items, value, onChange, locked, placeholder }: {
+  label: string; items: Array<{ id: string; label: string }>; value: string; onChange: (id: string) => void; locked: boolean; placeholder?: string;
 }) {
-  const current = items.find(item => item.id === value)?.label ?? value;
+  const current = items.find(item => item.id === value)?.label ?? placeholder ?? value;
   return <div className="agent-handoff-row"><span>{label}</span>
     <Popover label={label} triggerLabel={`${label} · ${current}`} align="end" placement="below" disabled={locked}
       triggerClassName="ghost" trigger={<>{current}{!locked && <IconChevron open size={14} />}</>}>
@@ -120,17 +120,17 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
         {preview.updatedAt && <div className="agent-handoff-row"><span>{t('loopx.handoff.updated')}</span>
           <time dateTime={preview.updatedAt}>{new Date(preview.updatedAt).toLocaleString(localeTag(), { dateStyle: 'medium', timeStyle: 'short' })}</time></div>}
         {stopping && <div className="agent-handoff-row"><span>{t('loopx.handoff.stopping')}</span><strong>{stopping}</strong></div>}
-        {(subscription || !!preview.subscriptionSlots?.length) && <Choice label={t('loopx.handoff.subscription')}
+        {(subscription || !!preview.subscriptionSlots?.length) && <HandoffChoice label={t('loopx.handoff.subscription')}
           items={[{ id: '', label: t('loopx.handoff.accountDefault') },
             ...(preview.subscriptionSlots ?? []).map(id => ({ id, label: id }))]}
           value={subscription} locked={locked} onChange={setSubscription} />}
-        <Choice label={t('statusPanel.model')} items={preview.models} value={model} locked={locked}
+        <HandoffChoice label={t('statusPanel.model')} items={preview.models} value={model} locked={locked}
           onChange={id => {
             const levels = preview.models.find(item => item.id === id)!.efforts;
             setModel(id);
             if (!levels.includes(effort)) setEffort(levels[0]);
           }} />
-        <Choice label={t('teams.effort')} items={options.map(id => ({ id, label: id }))} value={effort} locked={locked} onChange={setEffort} />
+        <HandoffChoice label={t('teams.effort')} items={options.map(id => ({ id, label: id }))} value={effort} locked={locked} onChange={setEffort} />
         <div className="agent-handoff-row">
           <span>{t('loopx.handoff.managedContinue')}</span>
           <button type="button" role="switch" aria-label={t('loopx.handoff.managedContinue')} aria-checked={autoContinue}
