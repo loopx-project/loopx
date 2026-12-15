@@ -106,13 +106,14 @@ export function OriginalConversationComposer({
 
   const accepted = Boolean(retry?.turnId);
   const steeringActive = Boolean(retry ? retry.steerTarget : activeTurn);
-  const canPick = imagesEnabled && (!retry || !!retry.imageKey) && !busy && !accepted && !storageFailed;
+  const canEditImages = (!retry || !!retry.imageKey) && !busy && !accepted && !storageFailed && !preparing;
+  const canPick = imagesEnabled && canEditImages;
   const missingImages = Boolean(retry?.imageKey && !images.length && !accepted);
   const disabled = busy || storageFailed || preparing || missingImages
     || (!accepted && !draft.trim() && !images.length) || (images.length > 0 && !imagesEnabled);
 
   async function pick(files: File[]) {
-    if (!canPick || preparing || !files.length) return;
+    if (!canPick || !files.length) return;
     if (images.length + files.length > 4) return setError(t('composer.maxImages', 4));
     setError(null);
     setPreparing(true);
@@ -219,13 +220,15 @@ export function OriginalConversationComposer({
   }
 
   return <form className="original-composer" data-original-composer-mode={steeringActive ? 'steer' : 'send'} onSubmit={e => { e.preventDefault(); return submit(); }}>
+    <ConversationImages images={images} remove={index => {
+      if (canEditImages) setImages(prev => prev.filter((_, i) => i !== index));
+    }} />
+    {!imagesEnabled && images.length > 0 &&
+      <p role="status" className="original-steer-notice">{t('loopx.original.imagesUnavailable')}</p>}
     {imagesEnabled && <>
-      <ConversationImages images={images} remove={index => {
-        if (canPick && !preparing) setImages(prev => prev.filter((_, i) => i !== index));
-      }} />
       <input ref={picker} hidden type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple
         onChange={event => { void pick(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
-      <button type="button" className="icon-btn" disabled={!canPick || preparing || images.length >= 4}
+      <button type="button" className="icon-btn" disabled={!canPick || images.length >= 4}
         aria-label={t('loopx.original.addImage')} title={t('loopx.original.addImage')}
         onClick={() => picker.current?.click()}><IconImage size={20} /></button>
     </>}

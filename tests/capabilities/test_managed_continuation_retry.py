@@ -246,6 +246,17 @@ def test_retry_never_rebinds_original_request_or_bypasses_missing_evidence(monke
         managed_retry.retry_candidate(store, actor, operation, prior, probe)
     assert managed_retry.retry_candidate(store, actor, retry, existing, probe)[0] is None
 
+    # A rejected automatic review is observable, never another startup.
+    # Other work and uncertain dispatches still exhaust the retry.
+    for kind in ("validation_failed", "writeback_failed", "host_failure"):
+        observed = {**existing, "response": {"native_loopx": {"ok": False, "result_kind": kind}}}
+        store.turn_for_client.return_value = observed
+        if not choices and kind != "host_failure":
+            assert managed_retry.retry_candidate(store, actor, operation, prior, probe) == (None, observed)
+            store.turn_for_client.return_value = {**observed, "_automatic_continuation": False}
+        with pytest.raises(ValueError, match="exhausted"):
+            managed_retry.retry_candidate(store, actor, operation, prior, probe)
+
 
 @pytest.mark.parametrize("damage", ["truncated", "missing", "phase", "activity", "sequence", "trailing", "torn_tail"])
 def test_retention_cannot_repair_a_malformed_selection(tmp_path, damage):
