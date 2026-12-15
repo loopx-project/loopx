@@ -186,6 +186,15 @@ def _entry_has_unfinished_state(entry: object) -> bool:
     return any(str(value) in {"uncertain", "failed_retryable"} for value in entry.values())
 
 
+def _prune_settled_turn_ledger(turn_ledger: dict[str, Any]) -> None:
+    prunable_keys = [
+        key for key, item in turn_ledger.items() if not _entry_has_unfinished_state(item)
+    ]
+    if len(prunable_keys) > _TURN_MEMORY_HISTORY_LIMIT:
+        for old_key in prunable_keys[:-_TURN_MEMORY_HISTORY_LIMIT]:
+            turn_ledger.pop(old_key, None)
+
+
 def _sync_single_message_step(
     *,
     ov_client: OpenVikingManagedTurnClient,
@@ -757,14 +766,20 @@ def sync_managed_turn_memory(
                     if len(synced_keys) > _TURN_MEMORY_HISTORY_LIMIT:
                         synced_keys = synced_keys[-_TURN_MEMORY_HISTORY_LIMIT:]
                     state["synced_turn_keys"] = synced_keys
-                prunable_keys = [
-                    key for key, item in turn_ledger.items() if not _entry_has_unfinished_state(item)
-                ]
-                if len(prunable_keys) > _TURN_MEMORY_HISTORY_LIMIT:
-                    for old_key in prunable_keys[:-_TURN_MEMORY_HISTORY_LIMIT]:
-                        turn_ledger.pop(old_key, None)
                 if confirmed.appended > 0:
                     state["turns_since_commit"] = int(state.get("turns_since_commit") or 0) + 1
+                turns_since_commit_now = int(state.get("turns_since_commit") or 0)
+                commit_needed_after_append = (
+                    (compacted and setting.get("commit_on_compaction") is True)
+                    or commit_immediately
+                    or (
+                        setting.get("commit_on_compaction") is True
+                        and turns_since_commit_now >= _TURN_MEMORY_PERIODIC_COMMIT_TURNS
+                    )
+                )
+                if commit_needed_after_append and entry.get("commit") not in {"committed", "uncertain"}:
+                    entry["commit"] = "failed_retryable"
+                _prune_settled_turn_ledger(turn_ledger)
                 _persist_epoch_state(state_path, state)
             turns_since_commit = int(state.get("turns_since_commit") or 0)
             periodic_commit_due = (
@@ -788,7 +803,10 @@ def sync_managed_turn_memory(
                         "external_writes_performed": True if writes_confirmed else None,
                     }
                 if commit_state != "committed":
+                    turn_ledger[effective_key] = entry
                     if _remaining_budget(deadline) <= 0.0:
+                        entry["commit"] = "failed_retryable"
+                        _persist_epoch_state(state_path, state)
                         return {
                             "schema_version": "openviking_managed_turn_sync_v0",
                             "status": "provider_unavailable",
@@ -831,6 +849,7 @@ def sync_managed_turn_memory(
                     confirmed.committed = True
                     entry["commit"] = "committed"
                     state["turns_since_commit"] = 0
+                    _prune_settled_turn_ledger(turn_ledger)
                     _persist_epoch_state(state_path, state)
             effective_user = str(getattr(ov_client, "user_id", None) or "").strip() or "default"
             memories_root = str(

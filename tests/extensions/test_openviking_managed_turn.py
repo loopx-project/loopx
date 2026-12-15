@@ -2802,3 +2802,192 @@ def test_incomplete_failed_retryable_turn_retained_across_200_later_turns(
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("failure_mode", ["commit_503", "deadline_before_commit"])
+def test_openviking_pending_commit_entry_not_pruned_across_200_turns_never_replays_messages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    """A compacted turn awaiting session commit must stay in turn_ledger across 200+ turns so recovery never resends messages."""
+    import time as time_mod
+    from loopx.extensions.openviking_managed_turn import runtime as ov_runtime
+
+    target_idempotency_keys: list[str] = []
+    commit_attempts = 0
+    fail_assistant_once = failure_mode == "commit_503"
+    fail_commit_once = False
+
+    class _PendingCommitHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._send(200, {"status": "ok", "version": "0.5.8", "user_id": "owner"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal fail_assistant_once, fail_commit_once, commit_attempts
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            idem = self.headers.get("X-Idempotency-Key") or ""
+            if self.path.endswith("/sessions"):
+                self._send(200, {"status": "ok", "result": {"session_id": "ov-sess-pendcommit"}})
+                return
+            if self.path.endswith("/messages"):
+                content = str(body.get("content") or "")
+                role = str(body.get("role") or "")
+                if "TARGET_COMPACT_" in content:
+                    if role == "assistant" and fail_assistant_once:
+                        fail_assistant_once = False
+                        self._send(503, {"status": "error", "error": "assistant transient 503"})
+                        return
+                    target_idempotency_keys.append(idem)
+                self._send(200, {"status": "ok"})
+                return
+            if self.path.endswith("/commit"):
+                commit_attempts += 1
+                if fail_commit_once:
+                    fail_commit_once = False
+                    self._send(503, {"status": "error", "error": "commit transient 503"})
+                    return
+                self._send(200, {"status": "ok", "result": {"committed": True}})
+                return
+            self._send(404, {"status": "error"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _PendingCommitHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        clear_managed_turn_memory_cache()
+        _write_machine_config(
+            tmp_path,
+            enabled=True,
+            auto_recall=False,
+            auto_sync=True,
+            commit_on_compaction=True,
+            goal_shared_memory=False,
+            sync_timeout_seconds=1 if failure_mode == "deadline_before_commit" else 10,
+        )
+        _write_credentials(tmp_path, service_url=f"http://127.0.0.1:{port}")
+
+        if failure_mode == "commit_503":
+            first = sync_managed_turn_memory(
+                runtime_root=tmp_path,
+                goal_id="g-pcommit",
+                agent_id="a-pcommit",
+                epoch="ep-pcommit",
+                turn_key="tk-compact-0",
+                inbound_summary="TARGET_COMPACT_IN",
+                outbound_summary="TARGET_COMPACT_OUT",
+                compacted=True,
+            )
+            assert first["status"] == "provider_unavailable"
+            assert first["appended"] == 1
+
+            for idx in range(200):
+                res = sync_managed_turn_memory(
+                    runtime_root=tmp_path,
+                    goal_id="g-pcommit",
+                    agent_id="a-pcommit",
+                    epoch="ep-pcommit",
+                    turn_key=f"tk-fill-a-{idx}",
+                    inbound_summary=f"fill a {idx}",
+                    outbound_summary=f"fill out a {idx}",
+                    compacted=False,
+                )
+                assert res["status"] == "synced"
+
+            fail_commit_once = True
+            second = sync_managed_turn_memory(
+                runtime_root=tmp_path,
+                goal_id="g-pcommit",
+                agent_id="a-pcommit",
+                epoch="ep-pcommit",
+                turn_key="tk-compact-0",
+                inbound_summary="TARGET_COMPACT_IN",
+                outbound_summary="TARGET_COMPACT_OUT",
+                compacted=True,
+            )
+            assert second["status"] == "provider_unavailable"
+            assert second["appended"] == 1
+            assert second["committed"] is False
+
+            for idx in range(200):
+                res = sync_managed_turn_memory(
+                    runtime_root=tmp_path,
+                    goal_id="g-pcommit",
+                    agent_id="a-pcommit",
+                    epoch="ep-pcommit",
+                    turn_key=f"tk-fill-b-{idx}",
+                    inbound_summary=f"fill b {idx}",
+                    outbound_summary=f"fill out b {idx}",
+                    compacted=False,
+                )
+                assert res["status"] == "synced"
+        else:
+            real_persist = ov_runtime._persist_epoch_state
+            slept = {"done": False}
+
+            def _slow_after_synced_keys(path: Path, state_obj: dict[str, Any]) -> None:
+                real_persist(path, state_obj)
+                if not slept["done"] and "tk-compact-0" in (state_obj.get("synced_turn_keys") or []):
+                    slept["done"] = True
+                    time_mod.sleep(1.05)
+
+            monkeypatch.setattr(ov_runtime, "_persist_epoch_state", _slow_after_synced_keys)
+            first = sync_managed_turn_memory(
+                runtime_root=tmp_path,
+                goal_id="g-pcommit",
+                agent_id="a-pcommit",
+                epoch="ep-pcommit",
+                turn_key="tk-compact-0",
+                inbound_summary="TARGET_COMPACT_IN",
+                outbound_summary="TARGET_COMPACT_OUT",
+                compacted=True,
+            )
+            monkeypatch.setattr(ov_runtime, "_persist_epoch_state", real_persist)
+            assert first["status"] == "provider_unavailable"
+            assert first["appended"] == 2
+            assert first["committed"] is False
+
+            for idx in range(200):
+                res = sync_managed_turn_memory(
+                    runtime_root=tmp_path,
+                    goal_id="g-pcommit",
+                    agent_id="a-pcommit",
+                    epoch="ep-pcommit",
+                    turn_key=f"tk-fill-d-{idx}",
+                    inbound_summary=f"fill d {idx}",
+                    outbound_summary=f"fill out d {idx}",
+                    compacted=False,
+                )
+                assert res["status"] == "synced"
+
+        final_recovery = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-pcommit",
+            agent_id="a-pcommit",
+            epoch="ep-pcommit",
+            turn_key="tk-compact-0",
+            inbound_summary="TARGET_COMPACT_IN",
+            outbound_summary="TARGET_COMPACT_OUT",
+            compacted=True,
+        )
+        assert final_recovery["status"] == "synced"
+        assert final_recovery["appended"] == 0
+        assert final_recovery["committed"] is True
+        assert len(target_idempotency_keys) == 2
+        assert len(set(target_idempotency_keys)) == 2
+    finally:
+        server.shutdown()
+        server.server_close()
