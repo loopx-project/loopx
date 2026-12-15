@@ -168,7 +168,7 @@ def _settled_selection_events(
 def recovery_probe(
     service: Any, actor: dict[str, Any], *, todo_id: str | None = None,
     watch: dict[str, Any] | None = None, choices: dict[str, str] | None = None,
-    obligation: str | None = None,
+    obligation: str | None = None, evidence: dict[str, str] | None = None,
 ) -> Recover:
     """The adapter observes the existing records. Managed admission decides whether to proceed."""
     def probe(operation: str, prior: Mapping[str, Any]) -> bool:
@@ -186,6 +186,8 @@ def recovery_probe(
             request["registered_watch"] = watch
         if choices is not None:
             request["advancement_choices"] = choices
+        if evidence is not None:
+            request["idle_delegation"] = evidence
         if actor != request["actor"]:
             return False
         if prior.get("loopx_request") != request:
@@ -224,9 +226,13 @@ def recovery_probe(
             session = service.store.load_session(sid) or {}
             thread, home = session.get("upstream_thread_id"), session.get("codex_home")
             start, end = parse_timestamp(prior.get("created_at")), parse_timestamp(prior.get("completed_at"))
-            if (thread and home and start and end and codex_thread_idle_during(
-                    Path(home), thread_id=thread, started_at=start, completed_at=end)):
-                idle_thread = thread
+            try:
+                if (thread and home and start and end and codex_thread_idle_during(
+                        Path(home), thread_id=thread, started_at=start, completed_at=end)):
+                    idle_thread = thread
+            except (OSError, ValueError):
+                # Rotation, a partial write or a read timeout leaves dispatch unknown.
+                idle_thread = None
         # Omit raw prompts, hook dispatches, message bodies and provider diagnostics.
         observed = {key: prior.get(key) for key in (
             "session_id", "client_turn_id", "origin", "loopx_execution", "status", "loopx_request",
@@ -565,10 +571,11 @@ def replan_operation(obligation: str) -> str:
 
 def next_replan_attempt(
     service: Any, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str, *, now_ms: int,
+    evidence: dict[str, str] | None = None,
 ) -> tuple[str | None, int | None]:
     """Recheck each stop or failed review under one current Quota snapshot."""
     base = replan_operation(obligation)
-    recover = recovery_probe(service, actor, obligation=obligation)
+    recover = recovery_probe(service, actor, obligation=obligation, evidence=evidence)
     attempt = 0
     while True:
         # Bound transport size independently of the number of prior waits.
@@ -588,10 +595,10 @@ def next_replan_attempt(
             execution = _owned_execution(actor, previous, operation, None)
             if not completed or not execution:
                 return None, None
-            evidence = None
+            observation = None
             if execution.get("result_kind") in ("validation_failed", "writeback_failed"):
-                evidence = _journal_observation(service.controller, actor, previous, execution, review=True)
-            waits.append(ScheduledTurnCheck(execution, review_observation=evidence))
+                observation = _journal_observation(service.controller, actor, previous, execution, review=True)
+            waits.append(ScheduledTurnCheck(execution, review_observation=observation))
             ends.append(completed.timestamp())
             attempt += 1
         checks = scheduled_turn_followups(

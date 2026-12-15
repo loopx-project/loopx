@@ -90,12 +90,18 @@ def build_status_runtime_summaries(
     events_for_goal: EventsForGoal | None = None,
     recent_run_limit: int | None = None,
     include_goal_subagent_configuration: bool = False,
+    global_readiness: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     def event_class_for_run(run: dict[str, Any]) -> str:
         return event_ledger_event_class(run, context=context)
 
     def decision_kinds(run: dict[str, Any]) -> list[str]:
         return decision_event_kinds(run, context=context)
+
+    def latest_readiness(root: Path) -> dict[str, Any]:
+        if global_readiness is not None and not goal_id_filter:
+            return global_readiness
+        return context.latest_promotion_readiness_event(root, goal_id=goal_id_filter)
 
     return {
         "run_history": build_run_history(
@@ -121,10 +127,7 @@ def build_status_runtime_summaries(
             parse_timestamp=context.parse_timestamp,
             readiness_classifications=context.promotion_readiness_classifications,
             add_promotion_readiness_freshness=context.add_promotion_readiness_freshness,
-            latest_promotion_readiness_event=lambda root: context.latest_promotion_readiness_event(
-                root,
-                goal_id=goal_id_filter,
-            ),
+            latest_promotion_readiness_event=latest_readiness,
             freshness_hours=context.promotion_readiness_freshness_hours,
             runtime_root=runtime_root,
             proxy_note=context.promotion_readiness_proxy_note,

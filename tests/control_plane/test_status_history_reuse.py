@@ -425,3 +425,53 @@ def test_replan_reads_one_live_index_and_keeps_original_evidence_positions(tmp_p
     with pytest.raises(ValueError, match="unavailable"):
         context(status, evidence_ref=old_ref)
     assert reads == [path] * 5
+
+
+def test_global_status_reads_promotion_ledgers_once_per_request(tmp_path, monkeypatch):
+    from canonical_authority_fixture import initialize_canonical_authority
+    from loopx.control_plane.coordination.authority_source_capture import (
+        build_todo_runtime_shadow_projection,
+    )
+    from loopx.control_plane.runtime import promotion_readiness as readiness
+
+    registry, runtime = _write_fixture(tmp_path)
+    calls = []
+    original = readiness._promotion_readiness_rows
+
+    def observe(path, classifications):
+        calls.append(path)
+        return original(path, classifications)
+
+    monkeypatch.setattr(readiness, "_promotion_readiness_rows", observe)
+
+    def read(**kwargs):
+        calls.clear()
+        return collect_status(registry_path=registry, runtime_root_override=str(runtime), limit=0, **kwargs)
+
+    before = read()
+    assert not before["promotion_readiness_summary"]["available"]
+    assert len(calls) == len(set(calls)) == 3
+
+    # No cross-request reuse. An unsampled legacy event is visible to both consumers.
+    _write_run_index(runtime, SECOND_REGISTERED_GOAL_ID, [{
+        "classification": readiness.PROMOTION_READINESS_CLASSIFICATION,
+        "generated_at": "2026-10-01T00:00:00Z",
+    }])
+    after = read()
+    assert len(calls) == len(set(calls)) == 3
+    assert after["promotion_readiness_summary"]["goal_id"] == SECOND_REGISTERED_GOAL_ID
+    assert after["promotion_gate"]["readiness"]["goal_id"] == SECOND_REGISTERED_GOAL_ID
+
+    # A scoped summary must not inherit another Goal's runtime-wide result.
+    initialize_canonical_authority(
+        runtime, REGISTERED_GOAL_ID,
+        build_todo_runtime_shadow_projection(goal_id=REGISTERED_GOAL_ID, todos=[]),
+        state_path=registry.parent.parent / f"{REGISTERED_GOAL_ID}.md", provider="sqlite",
+    )
+    scoped = read(goal_id=REGISTERED_GOAL_ID)
+    assert not scoped["promotion_readiness_summary"]["available"]
+    assert scoped["promotion_gate"]["readiness"]["available"]
+    private = read(include_presentation_projections=False)
+    assert "promotion_gate" not in private
+    assert private["promotion_readiness_summary"]["available"]
+    assert len(calls) == len(set(calls)) == 3

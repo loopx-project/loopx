@@ -574,6 +574,37 @@ def _ensure_chat_bundle(
     return {"verified_initially": False, "built": True}
 
 
+class _PytestNamespace:
+    """Keep failed attempts for diagnosis unless the caller opts out."""
+
+    def __init__(self, prefix: str, *, keep_failed: bool) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix=prefix, dir=_shard_temp_base_dir())).resolve()
+        self.remove = not keep_failed
+
+    def command(self, python_bin: Path) -> list[str]:
+        return [
+            str(python_bin), "-m", "pytest", "-q",
+            "-o", "tmp_path_retention_policy=failed",
+            "-o", f"cache_dir={self.root / 'pytest-cache'}",
+        ]
+
+    def shutdown(self, runtime_stopper: Any) -> None:
+        if runtime_stopper is not None:
+            try:
+                runtime_stopper(self.root)
+            except BaseException:
+                # A runtime whose shutdown failed may still need its files.
+                self.remove = False
+                raise
+
+    def __enter__(self) -> _PytestNamespace:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self.remove:
+            _remove_tree_tolerant(self.root)
+
+
 def run_preflight(
     *,
     repo_root: Path,
@@ -582,7 +613,10 @@ def run_preflight(
     extra_bin_dirs: Sequence[Path],
     git_ref: str,
     runtime_stopper: Any,
+    keep_failed_namespaces: bool = True,
 ) -> dict[str, Any]:
+    summary = output_dir / "preflight-summary.json"
+    summary.unlink(missing_ok=True)
     published = output_dir / "preflight.xml"
     published.unlink(missing_ok=True)
     changed = git_changed_paths_since(repo_root, git_ref)
@@ -595,41 +629,32 @@ def run_preflight(
         "wall_seconds": 0.0,
     }
     if not selected:
-        (output_dir / "preflight-summary.json").write_text(
-            json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
-        )
+        summary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         return receipt
-    root = Path(tempfile.mkdtemp(prefix="lxq-preflight-", dir=_shard_temp_base_dir())).resolve()
-    env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
-    cmd = [
-        str(python_bin),
-        "-m",
-        "pytest",
-        "-q",
-        "-o",
-        "tmp_path_retention_policy=failed",
-        "-o",
-        f"cache_dir={root / 'pytest-cache'}",
-        "--junitxml=" + str(root / "report.xml"),
-        *selected,
-    ]
-    start = time.perf_counter()
-    try:
-        with (output_dir / "preflight.log").open("w", encoding="utf-8") as stream:
-            result = subprocess.run(
-                cmd, cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
-            )
-    finally:
-        if runtime_stopper is not None:
-            runtime_stopper(root)
-    _junit_report(root / "report.xml", publish_to=published)
-    receipt["wall_seconds"] = time.perf_counter() - start
-    receipt["exit_code"] = result.returncode
-    if result.returncode == 0:
-        _remove_tree_tolerant(root)
-    (output_dir / "preflight-summary.json").write_text(
-        json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
-    )
+    with _PytestNamespace("lxq-preflight-", keep_failed=keep_failed_namespaces) as attempt:
+        root = attempt.root
+        env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
+        cmd = attempt.command(python_bin)
+        cmd.extend(["--junitxml=" + str(root / "report.xml"), *selected])
+        start = time.perf_counter()
+        try:
+            with (output_dir / "preflight.log").open("w", encoding="utf-8") as stream:
+                result = subprocess.run(
+                    cmd, cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
+                )
+        finally:
+            attempt.shutdown(runtime_stopper)
+        report = _junit_report(root / "report.xml", publish_to=published)
+        exit_code = result.returncode
+        if exit_code == 0 and (report is None or report[1]["failed_count"]):
+            reason = "is missing or invalid" if report is None else "contains failures or errors"
+            print(f"Release preflight JUnit report {reason}. See preflight.log.", file=sys.stderr)
+            exit_code = 1
+        if exit_code == 0:
+            attempt.remove = True
+        receipt["wall_seconds"] = time.perf_counter() - start
+        receipt["exit_code"] = exit_code
+    summary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return receipt
 
 
@@ -675,70 +700,60 @@ def _run_shard(
     # A failed or interrupted rerun must never adopt the previous attempt's files.
     summary_path.unlink(missing_ok=True)
     xml_path.unlink(missing_ok=True)
-    root = Path(tempfile.mkdtemp(prefix=f"lxq-{group}-", dir=_shard_temp_base_dir())).resolve()
-    env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
-    timings = root / "durations.json"
-    cmd = [
-        str(python_bin),
-        "-m",
-        "pytest",
-        "-q",
-        "-o",
-        "tmp_path_retention_policy=failed",
-        "-o",
-        f"cache_dir={root / 'pytest-cache'}",
-    ]
-    if (repo_root / "scripts" / "ci" / "pytest_timing.py").is_file():
-        cmd.extend(["-p", "scripts.ci.pytest_timing", "--ci-stall-after", "120"])
-    # A child may outlive its runner. Only the parent holding the output
-    # lock can publish evidence from this attempt's private directory.
-    attempt_xml = root / "report.xml"
-    cmd.extend([*extra_pytest_args, "--junitxml=" + str(attempt_xml)])
-    if split_algorithm is not None:
-        # Always specify a private path, even when no seed existed at wave start.
-        if store_durations:
-            cmd.extend(["--clean-durations", "--store-durations"])
-        if seed is not None:
-            timings.write_bytes(seed)
-        cmd.extend([
-            # Load this test-extra entry point even with ambient plugin discovery off.
-            "-p", "pytest-split", "--splits", str(shards), "--group", str(group),
-            "--splitting-algorithm", split_algorithm, f"--durations-path={timings}",
-        ])
-    elif shards > 1:
-        cmd.extend(
-            [
-                "-p",
-                "scripts.ci.module_shard",
-                "--ci-module-shards",
-                str(shards),
-                "--ci-module-shard",
-                str(group),
-            ]
-        )
-    start = time.perf_counter()
-    try:
-        with (output_dir / f"{name}.log").open("w", encoding="utf-8") as stream:
-            result = subprocess.run(
-                cmd, cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
+    with _PytestNamespace(f"lxq-{group}-", keep_failed=keep_failed_namespaces) as attempt:
+        root = attempt.root
+        env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
+        timings = root / "durations.json"
+        cmd = attempt.command(python_bin)
+        if (repo_root / "scripts" / "ci" / "pytest_timing.py").is_file():
+            cmd.extend(["-p", "scripts.ci.pytest_timing", "--ci-stall-after", "120"])
+        # A child may outlive its runner. Only the parent holding the output
+        # lock can publish evidence from this attempt's private directory.
+        attempt_xml = root / "report.xml"
+        cmd.extend([*extra_pytest_args, "--junitxml=" + str(attempt_xml)])
+        if split_algorithm is not None:
+            # Always specify a private path, even when no seed existed at wave start.
+            if store_durations:
+                cmd.extend(["--clean-durations", "--store-durations"])
+            if seed is not None:
+                timings.write_bytes(seed)
+            cmd.extend([
+                # Load this test-extra entry point even with ambient plugin discovery off.
+                "-p", "pytest-split", "--splits", str(shards), "--group", str(group),
+                "--splitting-algorithm", split_algorithm, f"--durations-path={timings}",
+            ])
+        elif shards > 1:
+            cmd.extend(
+                [
+                    "-p",
+                    "scripts.ci.module_shard",
+                    "--ci-module-shards",
+                    str(shards),
+                    "--ci-module-shard",
+                    str(group),
+                ]
             )
-        wall_seconds = time.perf_counter() - start
-        completed_at_unix = time.time()
-        current_source = collect_release_source_identity(repo_root)
-        if current_source != dict(source):
-            raise RuntimeError(f"candidate source mutated during shard {group}")
-    finally:
-        if runtime_stopper is not None:
-            runtime_stopper(root)
-    try:
+        start = time.perf_counter()
+        try:
+            with (output_dir / f"{name}.log").open("w", encoding="utf-8") as stream:
+                result = subprocess.run(
+                    cmd, cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
+                )
+            wall_seconds = time.perf_counter() - start
+            completed_at_unix = time.time()
+            current_source = collect_release_source_identity(repo_root)
+            if current_source != dict(source):
+                raise RuntimeError(f"candidate source mutated during shard {group}")
+        finally:
+            attempt.shutdown(runtime_stopper)
         report = _junit_report(attempt_xml, publish_to=xml_path)
         measured = timings.read_bytes() if result.returncode == 0 and store_durations else None
-    finally:
-        if result.returncode == 0 or not keep_failed_namespaces:
-            _remove_tree_tolerant(root)
-            cleanup = "removed_after_runtime_shutdown"
-        else:
-            cleanup = "retained_for_diagnosis"
+        if measured is not None:
+            write_bytes_atomic(timing_cache, measured)
+        # Keep the originals until the shard's evidence has been published.
+        if result.returncode == 0 and report is not None and not report[1]["failed_count"]:
+            attempt.remove = True
+        cleanup = "removed_after_runtime_shutdown" if attempt.remove else "retained_for_diagnosis"
     receipt: dict[str, Any] = {
         "source": dict(source),
         "current_source": current_source,
@@ -755,7 +770,6 @@ def _run_shard(
         "operator_state_used": False,
     }
     if measured is not None:
-        write_bytes_atomic(timing_cache, measured)
         receipt["timings_sha256"] = hashlib.sha256(measured).hexdigest()
     write_bytes_atomic(summary_path, (json.dumps(receipt, indent=2) + "\n").encode())
     return {**receipt, "counts": report[1] if report else {}}, measured
@@ -932,6 +946,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             python_bin=python_bin,
             extra_bin_dirs=extra_bins,
             git_ref=args.preflight_since,
+            keep_failed_namespaces=not args.no_keep_failed_namespaces,
             runtime_stopper=stopper,
         )
         if preflight["exit_code"] != 0 or args.only_preflight:

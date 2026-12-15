@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -790,12 +791,25 @@ def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) ->
     assert str(tmp_path) not in json.dumps(receipt)
 
 
-def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fault", ["test_failure", "masked_failure", "missing_report"])
+def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path, fault: str) -> None:
     repo = _clean_release_repo(tmp_path, {"test_base.py": "def test_base(): pass\n"})
     changed = "tests/test_changed.py"
     (repo / changed).write_text(
-        "def test_visible(): pass\ndef test_regression(): assert False\n", encoding="utf-8"
+        "from pathlib import Path\n"
+        "def test_visible(): pass\n"
+        "def test_regression():\n"
+        "    Path('../namespace').write_text(str(Path.home().parent))\n"
+        f"    assert {fault == 'missing_report'}\n", encoding="utf-8"
     )
+    if fault != "test_failure":
+        hook = (
+            "def pytest_sessionfinish(session): session.exitstatus = 0"
+            if fault == "masked_failure"
+            else "from pathlib import Path\ndef pytest_unconfigure(config): Path(config.option.xmlpath).unlink()"
+        )
+        (repo / "tests/conftest.py").write_text(hook + "\n", encoding="utf-8")
+        _git(repo, "add", "tests/conftest.py")
     _git(repo, "add", changed)
     _git(repo, "commit", "-m", "change")
     out = tmp_path / "out"
@@ -806,18 +820,127 @@ def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path) ->
         [
             sys.executable, str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
             "--repo-root", str(repo), "--output-dir", str(out), "--preflight-since", "HEAD^",
-            "--shards", "1", "--no-pytest-split", "--resume",
+            "--shards", "1", "--no-pytest-split", "--resume", "--no-keep-failed-namespaces",
         ],
         cwd=REPO_ROOT, env={**os.environ, "PYTEST_ADDOPTS": "-k visible"},
         capture_output=True, text=True,
     )
     assert result.returncode == 1, result.stdout + result.stderr
+    assert not (out / "pytest-shard-1.log").exists()
     preflight = json.loads(result.stdout)["preflight"]
     assert preflight["selected_tests"] == [changed]
     assert preflight["exit_code"] == 1
-    assert (out / "preflight.xml").is_file()
+    assert json.loads((out / "preflight-summary.json").read_text()) == preflight
+    assert (out / "preflight.xml").is_file() == (fault != "missing_report")
+    if fault == "missing_report":
+        assert "JUnit report is missing or invalid" in result.stderr
+    elif fault == "masked_failure":
+        assert "JUnit report contains failures or errors" in result.stderr
     assert not receipt.exists()
     assert not (out / "pytest-shard-1.xml").exists()
+    assert not Path((tmp_path / "namespace").read_text()).exists()
+
+
+@pytest.mark.parametrize("target", ["preflight.xml", "pytest-shard-1.xml", "pytest-shard-1-durations.json"])
+@pytest.mark.parametrize("cleanup", [False, True], ids=["default", "explicit-cleanup"])
+def test_release_publish_failure_respects_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, cleanup: bool,
+) -> None:
+    qualify = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))["main"]
+    repo = _clean_release_repo(tmp_path, {"test_sample.py": "def test_sample(): pass\n"})
+    out = tmp_path / "out"
+    stopped: list[Path] = []
+    error = OSError(errno.ENOSPC, "no space for release evidence")
+    publish = qualify.__globals__["write_bytes_atomic"]
+    original = "durations.json" if target.endswith(".json") else "report.xml"
+    attempted: list[bytes] = []
+
+    def fail_publish(path: Path, payload: bytes) -> None:
+        if path != out.resolve() / target:
+            publish(path, payload)
+            return
+        assert len(stopped) == 1
+        attempted.append(payload)
+        raise error
+
+    monkeypatch.setitem(qualify.__globals__, "_shard_temp_base_dir", lambda: str(tmp_path))
+    monkeypatch.setitem(qualify.__globals__, "_load_runtime_stopper", lambda _: stopped.append)
+    monkeypatch.setitem(qualify.__globals__, "write_bytes_atomic", fail_publish)
+    args = ["--repo-root", str(repo), "--output-dir", str(out), "--shards", "1"]
+    if target == "preflight.xml":
+        (repo / "tests/test_sample.py").write_text("def test_changed(): pass\n", encoding="utf-8")
+        _git(repo, "commit", "-am", "change")
+        args.extend(["--preflight-since", "HEAD^", "--no-pytest-split"])
+    else:
+        args.extend(["--durations-out", str(tmp_path / "merged.json")])
+    if cleanup:
+        args.append("--no-keep-failed-namespaces")
+    with pytest.raises(OSError) as exc:
+        qualify(args)
+    assert exc.value is error
+    (root,) = stopped
+    (payload,) = attempted
+    if cleanup:
+        assert not root.exists()
+    else:
+        assert (root / original).read_bytes() == payload
+    assert not (out / target).exists()
+    assert not (out / "preflight-summary.json").exists()
+    assert not (out / "pytest-shard-1-process-summary.json").exists()
+    assert not (out / "receipt-pytest.json").exists()
+    if target == "preflight.xml":
+        assert not (out / "pytest-shard-1.log").exists()
+
+
+def test_release_failed_attempt_cleanup_respects_shutdown_and_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    qualify = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))["main"]
+    repo = _clean_release_repo(tmp_path, {"test_sample.py": "def test_sample(): pass\n"})
+    out = tmp_path / "out"
+    stopped: list[Path] = []
+
+    def stop(root: Path) -> None:
+        assert (root / "home").is_dir()
+        stopped.append(root)
+
+    monkeypatch.setitem(qualify.__globals__, "_shard_temp_base_dir", lambda: str(tmp_path))
+    monkeypatch.setitem(qualify.__globals__, "_load_runtime_stopper", lambda _: stop)
+    args = [
+        "--repo-root", str(repo), "--output-dir", str(out), "--shards", "1",
+        "--no-pytest-split", "--python", str(tmp_path / "missing-python"),
+    ]
+    with pytest.raises(FileNotFoundError):
+        qualify(args)
+    (retained,) = stopped
+    assert retained.is_dir()
+
+    with pytest.raises(FileNotFoundError):
+        qualify([*args, "--no-keep-failed-namespaces"])
+    assert len(stopped) == 2
+    assert retained.is_dir() and not stopped[1].exists()
+    assert not (out / "receipt-pytest.json").exists()
+
+    def failed_stop(root: Path) -> None:
+        stop(root)
+        raise RuntimeError("shutdown failed")
+
+    monkeypatch.setitem(qualify.__globals__, "_load_runtime_stopper", lambda _: failed_stop)
+    with pytest.raises(RuntimeError, match="shutdown failed"):
+        qualify([*args, "--no-keep-failed-namespaces"])
+    assert len(stopped) == 3 and stopped[2].is_dir()
+
+    # A startup error must not leave the previous preflight looking successful.
+    (repo / "tests/test_sample.py").write_text("def test_changed(): pass\n")
+    _git(repo, "add", "tests/test_sample.py")
+    _git(repo, "commit", "-m", "change")
+    summary = out / "preflight-summary.json"
+    summary.write_text('{"exit_code": 0}')
+    monkeypatch.setitem(qualify.__globals__, "_load_runtime_stopper", lambda _: stop)
+    with pytest.raises(FileNotFoundError):
+        qualify([*args, "--preflight-since", "HEAD^", "--no-keep-failed-namespaces"])
+    assert not summary.exists()
+    assert len(stopped) == 4 and not stopped[3].exists()
 
 
 def test_select_preflight_tests_honors_pyproject_norecursedirs(tmp_path: Path) -> None:
