@@ -1590,7 +1590,18 @@ export class StewardDispatchService {
   goalTasks(goalId: string): StewardTaskRecord[] {
     const rows = this.deps.store.db.prepare('SELECT * FROM steward_tasks WHERE parent_goal_id = ? ORDER BY created_at, rowid')
       .all(goalId) as unknown as StewardTaskRow[];
-    return rows.map(rowToTask);
+    // Inline reads and gate decisions share this lookup. A Goal name can
+    // outlive the parent binding. Only actionable rows need a live child check.
+    return rows.map(rowToTask).filter(task => {
+      try {
+        if (task.status === 'awaiting_approval' || task.status === 'running') this.assertHandoffBindings(task);
+        else this.assertMainRouteBinding(task.returnRoute);
+        return true;
+      } catch (err) {
+        if (err instanceof HttpError && err.details?.code === 'parent_goal_mismatch') return false;
+        throw err;
+      }
+    });
   }
 
   taskTokens({ threadId, lastTurnId }: StewardTaskRecord): number | null {
