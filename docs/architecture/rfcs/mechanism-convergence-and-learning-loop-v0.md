@@ -912,6 +912,31 @@ the lookup. Both arms passed, so it gives no evidence of a Recall advantage.
 Future comparisons should reserve unseen matches and mismatches before
 execution and score them separately from visible examples.
 
+**Did the readers pass each other's checks?** We recovered eight saved
+probes and 48 cases from seven successful inline checks. We excluded a
+rejected command and counted its successful retry once. Each final reader
+passed its own checks. After deduplicating inputs by JSON type and value,
+we replayed 11 current and 12 legacy cases per round with the original
+validator. Both arms passed 43 of 46 checks over two rounds. Each arm
+failed on two of its four readers, including one reader that had settled.
+
+The first current-schema Recall run held a record with lease ID `1` and
+active ID `true`. Its second reader retried that record and one with both
+IDs absent. The second control also retried the mixed types but held the
+missing IDs. The mixed-type case goes beyond the original string examples.
+These retrospective checks leave the frozen scores unchanged. In future
+trials, freeze the same identity cases for both arms before execution and
+report whether a later reader retains earlier correct decisions.
+
+**Where does CPU accounting stop?** In a separate Debian arm64 check of
+[the Codex CLI suite](https://github.com/loopx-project/loopx/blob/abffdabf9722244f4ac8962e594a65598c76f324/tests/test_loopx_turn_codex_cli.py)
+with a scripted Host, 125 tests passed. From test launch to process exit,
+the Linux cgroup recorded 30.115 CPU seconds. Counting only children the
+runner had waited for gave 20.051 seconds. The OAR server still running at
+exit and children it had reaped accounted for about 10.01 seconds. Measure
+the entire process group through shutdown in future trials and record
+shared services separately. This check cannot reconstruct historical costs.
+
 ### C1 cold full-context comparison on the native Host
 
 On 2026-12-01, the original quota packet and current Complete Turn ran the same
