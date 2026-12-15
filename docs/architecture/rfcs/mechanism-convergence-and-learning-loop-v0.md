@@ -696,6 +696,20 @@ comparison. Billing and study effort remain open.
 [Per-session reconciliation receipt](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750685001) and
 [request reconciliation contract](../../reference/trajectory-assessment.md#reconcile-request-and-compaction-coverage).
 
+**Did both arms see the same tools at the same time?** All 24 sessions
+ended with the same tool list. In 19 sessions one deferred namespace appeared
+between the first and second tool calls. In the other five it was present
+at startup. Three pairs differed, always with later discovery in the planning
+arm. No call named that namespace. All user-role inputs preceded the first
+tool call. This leaves setup, supervision and review effort unmeasured.
+
+Restricting the comparison to pairs with matching discovery timing leaves
+four from-start pairs, both held-out pairs and three selective-planning pairs.
+Planning used 2, 4 and 3 additional model requests respectively. It retained
+one extra committed Turn in the first group. The other two groups tied on
+settlement. This retrospective check retains the original failures and does
+not change the registered scores or isolate the effect of discovery timing.
+
 **Budget and counterevidence (2026-11-30).** Two native Codex Turns began with
 the same synthetic task and accepted incumbent on isolated SQLite. Each Host
 had a 180-second cap. The fixture varied only the remaining evaluator credits.
