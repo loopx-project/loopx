@@ -6,7 +6,8 @@ import { LIVE_STRIDE_STRATEGY, strideControlContract } from "../../loopx/control
 
 function applyChanges(source: Record<string, unknown>, projection: Record<string, unknown>): Record<string, unknown> {
   const result = structuredClone(source);
-  for (const raw of (projection.changes as Array<{path: Array<string | number>; remove?: boolean; value?: unknown}>) ?? []) {
+  type Path = Array<string | number>;
+  for (const raw of (projection.changes as Array<{path: Path; from?: Path; remove?: boolean; value?: unknown}>) ?? []) {
     const path = raw.path;
     let cursor: unknown = result;
     for (let i = 0; i < path.length - 1; i++) {
@@ -21,7 +22,9 @@ function applyChanges(source: Record<string, unknown>, projection: Record<string
         delete (cursor as Record<string | number, unknown>)[last];
       }
     } else {
-      (cursor as Record<string | number, unknown>)[last] = structuredClone(raw.value);
+      const value = raw.from ? raw.from.reduce<unknown>((row, key) =>
+        (row as Record<string | number, unknown>)[key], source) : raw.value;
+      (cursor as Record<string | number, unknown>)[last] = structuredClone(value);
     }
   }
   return result;
@@ -397,11 +400,15 @@ test("only a journal-bound pair of readers can replace duplicate replan instruct
   for (const key of ["schema_version", "contract_binding", "selected_todo"]) delete raw[key];
   const argv = ["loopx"];
   const path = "captures/original.json";
-  const project = (source: Obj, mutate?: (readers: Obj, capture: Obj) => void, readable = true) => {
+  const channel = (value: Obj) => ((value.interaction_contract as Obj).agent_channel as Obj).work_context as Obj;
+  const project = (source: Obj, mutate?: (readers: Obj, capture: Obj) => void, readable = true,
+      fixture?: {context: Obj; sources: Obj[]}) => {
+    const input = structuredClone(raw);
+    if (fixture) channel(input).sources = fixture.sources;
     const decision = evaluateTurnEnvelope({operation: "compose_complete", scheduler_execution_args: "",
-      payload: {...raw, effective_action: "autonomous_replan_required", replan_action_packet: source,
+      payload: {...input, effective_action: "autonomous_replan_required", replan_action_packet: source,
         autonomous_replan_obligation: {schema_version: "autonomous_replan_obligation_v0",
-          required: true, obligation_id, replan_context: context}}});
+          required: true, obligation_id, replan_context: fixture?.context ?? context}}});
     const source_hash = (decision.contract_binding as Obj).content_hash;
     const turn_key = "sha256:" + "a".repeat(64);
     const header = evaluateTurnEnvelope({operation: "bind_capture", payload: decision, turn_key,
@@ -417,11 +424,15 @@ test("only a journal-bound pair of readers can replace duplicate replan instruct
       model_context_reader_argv: argv, model_context_read_command: "read --select '<pointer>'"});
     assert.deepEqual(decision, original);
     const view = applyChanges(decision, result.model_context_changes as Obj);
-    assert.deepEqual(view.autonomous_replan_obligation, original.autonomous_replan_obligation);
-    const channel = (value: Obj) => ((value.interaction_contract as Obj).agent_channel as Obj).work_context;
-    assert.deepEqual(channel(view), channel(original));
+    if (!fixture) {
+      assert.deepEqual(view.autonomous_replan_obligation, original.autonomous_replan_obligation);
+      assert.deepEqual(channel(view), channel(original));
+    }
+    const review = (view.autonomous_replan_obligation as Obj).replan_context as Obj;
     return {view: view.replan_action_packet as Obj, digests: result.model_context_section_digests as Obj,
-      stage: (stage: string) => evaluateTurnEnvelope({operation: "replan_view", payload: decision, stage, source_hash})};
+      core: review.core_goal as Obj, sources: channel(view).sources as Obj[],
+      stage: (stage: string, outcome_ref?: string) => evaluateTurnEnvelope({operation: "replan_view", payload: decision,
+        stage, source_hash, captured_decision_path: path, ...(outcome_ref ? {outcome_ref} : {})})};
   };
   const saved = project(packet);
   const review = saved.stage("review"), writer = saved.stage("writeback");
@@ -445,4 +456,61 @@ test("only a journal-bound pair of readers can replace duplicate replan instruct
   assert.deepEqual(project(different).view.stride_control, different.stride_control);
   const extended = {...packet, stride_control: {...packet.stride_control, additional_constraint: "Keep this visible."}};
   assert.deepEqual(project(extended).view.stride_control, extended.stride_control);
+
+  // Scope the same outcome differently in two registered sources. No ID-only
+  // deduplication or guessed command can substitute either revision.
+  const outcome = {id: "shared", owner_agent_id: "worker-a", objective: "Keep both revisions", revision: 3,
+    requirements: [{id: "req", description: "Read the original evidence", status: "unverified", planning_satisfied: false}],
+    sources: [{ref: "source", summary: "captured detail ".repeat(512)}]};
+  const other = {...outcome, owner_agent_id: "worker-b", revision: 4, extra: {retain: true}};
+  const acceptance = (item: Obj) => ({checks: ["test"], outcome_requirements: {
+    schema_version: "loopx_goal_outcomes_v0", revision: 5, outcomes: [item], acceptance_gaps: ["open"]}});
+  const owner = {...context.core_goal, acceptance_contract: acceptance(outcome)};
+  const work = {source: "goal_acceptance", content: {status: "loaded", goal_acceptance_contract: acceptance(other)}};
+  const unavailable = {...work, content: {...work.content, status: "unavailable"}};
+  const reserved = {...work, content: {...work.content, outcome_requirements_index: {custom: true}}};
+  const fixture = {context: {...context, core_goal: owner},
+    sources: [work, structuredClone(unavailable), structuredClone(reserved)]};
+  const staged = {...packet, stride_control: strideControlContract(fixture.context, obligation_id)};
+  const indexed = project(staged, undefined, true, fixture);
+  const [coreRef] = (indexed.core.outcome_requirements_index as Obj).outcome_refs as string[];
+  const content = indexed.sources[0].content as Obj;
+  const index = content.outcome_requirements_index as Obj;
+  const [workRef] = index.outcome_refs as string[];
+  assert.notEqual(coreRef, workRef);
+  assert.deepEqual(index.acceptance_gaps, ["open"]);
+  assert.deepEqual(content.goal_acceptance_contract, {checks: ["test"]});
+  assert.deepEqual(indexed.sources.slice(1), [unavailable, reserved]);
+  assert.deepEqual(indexed.stage("acceptance", coreRef).outcome, outcome);
+  assert.deepEqual(indexed.stage("acceptance", workRef).outcome, other);
+  const directory = indexed.stage("review").acceptance_index as Obj;
+  assert.deepEqual(new Set((directory.outcomes as Obj[]).map(row => row.outcome_ref)), new Set([coreRef, workRef]));
+  const bad = project(staged, readers => {delete readers.writeback;}, true, fixture);
+  assert.equal(bad.core.outcome_requirements_index, undefined);
+  assert.equal((bad.sources[0].content as Obj).outcome_requirements_index, undefined);
+  assert.ok(JSON.stringify(indexed.core).length + JSON.stringify(content).length <
+    JSON.stringify(bad.core).length + JSON.stringify(bad.sources[0].content).length);
+
+  // A retained reference must still reach the source it names, even if only
+  // the requirements (rather than the entire contract) were deduplicated.
+  for (const sameContract of [true, false]) {
+    const donor = {...acceptance(outcome), checks: sameContract ? ["test"] : ["different"]};
+    const shared = project(staged, undefined, true, {context: fixture.context, sources: [
+      {...work, content: {...work.content, goal_acceptance_contract: donor}},
+    ]});
+    const path = "$.interaction_contract.agent_channel.work_context.sources[0].content.goal_acceptance_contract";
+    if (sameContract) assert.equal(shared.core.acceptance_contract_ref, path);
+    else assert.equal((shared.core.acceptance_contract as Obj).outcome_requirements_ref, path + ".outcome_requirements");
+    assert.equal(shared.core.outcome_requirements_index, undefined);
+    const {sources: _evidence, ...required} = outcome;
+    const pointer = "/interaction_contract/agent_channel/work_context/sources/0/content/" +
+      "goal_acceptance_contract/outcome_requirements/outcomes/0";
+    assert.deepEqual((shared.sources[0].content as Obj).goal_acceptance_contract, {
+      ...donor, outcome_requirements: {...donor.outcome_requirements,
+        outcomes: [{...required, supporting_material_pointer: pointer}]},
+    });
+    const scoped = shared.stage("review").acceptance_index as Obj;
+    const [row] = scoped.outcomes as Obj[];
+    assert.deepEqual(shared.stage("acceptance", String(row.outcome_ref)).outcome, outcome);
+  }
 });
