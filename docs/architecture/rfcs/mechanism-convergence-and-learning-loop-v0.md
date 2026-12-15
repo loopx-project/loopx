@@ -718,6 +718,35 @@ nested list in the dependencies. The revision returned no selection in both
 cases. A visible pass alone would have missed that repair. The probes do
 not change the registered scores, and token counts do not establish charges.
 
+**How much time followed the first visible pass?** Planning took longer
+from that tool return to native completion in 9 of 12 pairs (4/6, 2/2 and
+3/4). In the two held-out pairs it reached that return 16.213 seconds
+earlier in total, then used 15.105 seconds more before native completion.
+Both arms still failed the same held-out task.
+
+| Planning minus current, summed seconds | To first token | First token to visible pass | Pass to native completion | Other execution time | Independent check | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Six from-start | +8.361 | +64.732 | +69.918 | −1.330 | +0.051 | +141.732 |
+| Two held-out | −0.619 | −15.594 | +15.105 | +3.001 | +0.205 | +2.098 |
+| Four selective | +3.451 | +15.728 | +15.848 | −1.375 | −0.016 | +33.636 |
+
+The native completion record supplies duration and first-token latency.
+We subtracted the interval from tool return to completion from that duration.
+The logged start event trails the implied start by 35–106 ms. Other execution
+time is the remaining outer command time, including launch and return.
+All attempts count, including the unsettled one.
+
+| Execution plus independent check, seconds | Current p50 / p95 | Planning p50 / p95 |
+| --- | ---: | ---: |
+| Six from-start | 86.375 / 89.204 | 97.392 / 164.971 |
+| Two held-out | 96.079 / 103.091 | 89.897 / 111.371 |
+| Four selective | 61.635 / 86.920 | 64.083 / 109.609 |
+
+Nearest ranks make p95 the maximum in each small sample. Both tables exclude
+setup. The first two cohorts recorded 25.836 and 10.298 seconds jointly for
+both arms. Selective setup took 13.521 and 11.384 seconds respectively,
+plus 0.002 seconds shared. These elapsed times cannot establish CPU or charges.
+
 **Did both arms see the same tools at the same time?** All 24 sessions
 ended with the same tool list. In 19 sessions one deferred namespace appeared
 between the first and second tool calls. In the other five it was present
