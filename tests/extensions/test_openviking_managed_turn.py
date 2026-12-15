@@ -2701,3 +2701,104 @@ def test_goal_shared_retry_merges_external_writes_performed_across_three_calls(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_incomplete_failed_retryable_turn_retained_across_200_later_turns(
+    tmp_path: Path,
+) -> None:
+    """Partial turn (user committed, assistant failed_retryable) must not be pruned after 200 later turns."""
+    fail_target_assistant = {"remaining": 1}
+    recorded_messages: list[tuple[str, str]] = []
+
+    class _PartialRetryHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            body = json.dumps({"status": "ok", "version": "0.5.8", "user_id": "owner"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length else b"{}"
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+            idem = str(self.headers.get("X-Idempotency-Key") or "")
+            if "/messages" in self.path:
+                role = str(payload.get("role") or "")
+                content = str(payload.get("content") or "")
+                if role == "assistant" and "TARGET_OUTBOUND" in content and fail_target_assistant["remaining"] > 0:
+                    fail_target_assistant["remaining"] -= 1
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                if "TARGET_INBOUND" in content or "TARGET_OUTBOUND" in content:
+                    recorded_messages.append((role, idem))
+            body = json.dumps({"status": "ok", "result": {"ok": True}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _PartialRetryHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        clear_managed_turn_memory_cache()
+        _write_machine_config(
+            tmp_path,
+            enabled=True,
+            auto_recall=False,
+            auto_sync=True,
+            commit_on_compaction=False,
+            goal_shared_memory=False,
+            sync_timeout_seconds=10,
+        )
+        _write_credentials(tmp_path, service_url=f"http://127.0.0.1:{port}")
+        first = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-prune",
+            agent_id="a-prune",
+            epoch="ep-prune",
+            turn_key="tk-partial-0",
+            inbound_summary="TARGET_INBOUND",
+            outbound_summary="TARGET_OUTBOUND",
+        )
+        assert first["status"] == "provider_unavailable"
+        assert first["appended"] == 1
+        assert len(recorded_messages) == 1 and recorded_messages[0][0] == "user"
+
+        # Complete 205 subsequent turns in the same epoch to exceed _TURN_MEMORY_HISTORY_LIMIT (200).
+        for idx in range(205):
+            res = sync_managed_turn_memory(
+                runtime_root=tmp_path,
+                goal_id="g-prune",
+                agent_id="a-prune",
+                epoch="ep-prune",
+                turn_key=f"tk-later-{idx}",
+                inbound_summary=f"later inbound {idx}",
+                outbound_summary=f"later outbound {idx}",
+            )
+            assert res["status"] == "synced"
+
+        # Retry the original partial turn: only assistant may be sent; user must not be resent.
+        recovered = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-prune",
+            agent_id="a-prune",
+            epoch="ep-prune",
+            turn_key="tk-partial-0",
+            inbound_summary="TARGET_INBOUND",
+            outbound_summary="TARGET_OUTBOUND",
+        )
+        assert recovered["status"] == "synced"
+        assert recovered["appended"] == 1
+        assert [role for role, _ in recorded_messages] == ["user", "assistant"]
+    finally:
+        server.shutdown()
+        server.server_close()

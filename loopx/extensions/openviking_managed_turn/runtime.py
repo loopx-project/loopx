@@ -180,6 +180,12 @@ def _entry_has_uncertain_state(entry: object) -> bool:
     return any(str(value) == "uncertain" for value in entry.values())
 
 
+def _entry_has_unfinished_state(entry: object) -> bool:
+    if not isinstance(entry, Mapping):
+        return False
+    return any(str(value) in {"uncertain", "failed_retryable"} for value in entry.values())
+
+
 def _sync_single_message_step(
     *,
     ov_client: OpenVikingManagedTurnClient,
@@ -199,6 +205,8 @@ def _sync_single_message_step(
     if current == "uncertain":
         return "uncertain"
     if _remaining_budget(deadline) <= 0.0:
+        entry[role] = "failed_retryable"
+        _persist_epoch_state(state_path, state)
         return "deadline_exceeded"
     entry[role] = "uncertain"
     _persist_epoch_state(state_path, state)
@@ -749,11 +757,11 @@ def sync_managed_turn_memory(
                     if len(synced_keys) > _TURN_MEMORY_HISTORY_LIMIT:
                         synced_keys = synced_keys[-_TURN_MEMORY_HISTORY_LIMIT:]
                     state["synced_turn_keys"] = synced_keys
-                confirmed_keys = [
-                    key for key, item in turn_ledger.items() if not _entry_has_uncertain_state(item)
+                prunable_keys = [
+                    key for key, item in turn_ledger.items() if not _entry_has_unfinished_state(item)
                 ]
-                if len(confirmed_keys) > _TURN_MEMORY_HISTORY_LIMIT:
-                    for old_key in confirmed_keys[:-_TURN_MEMORY_HISTORY_LIMIT]:
+                if len(prunable_keys) > _TURN_MEMORY_HISTORY_LIMIT:
+                    for old_key in prunable_keys[:-_TURN_MEMORY_HISTORY_LIMIT]:
                         turn_ledger.pop(old_key, None)
                 if confirmed.appended > 0:
                     state["turns_since_commit"] = int(state.get("turns_since_commit") or 0) + 1
