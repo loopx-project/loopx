@@ -507,6 +507,30 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             done = controller.wait_for_turn(session_id=sid, turn_id=resumed["turn_id"], timeout_sec=20)
             result = done["response"]["native_loopx"]
             assert result["status"] == "committed" and result["receipt"]["lineage"]["todo_id"] == selected
+            if mode == "selection-gap" and step == 1:
+                from loopx.capabilities.native_chat.managed_goal_continuation import continuation_status
+                from loopx.chat import event_cache
+
+                # Preserve the original phase in new histories. Reproduce the
+                # old startup cleanup only after a later slot actually settled.
+                store = controller.store
+                store.compact_completed_events(older_than_hours=0)
+                history = store.events_after(sid, first["turn_id"], None)
+                assert [e["sequence"] for e in history] == [1, 2, 3, 4, 5]
+                with monkeypatch.context() as legacy:
+                    legacy.setattr(event_cache, "_preserve_native_preparation", lambda _: False)
+                    assert store.compact_completed_events(older_than_hours=0) == 1
+                history = store.events_after(sid, first["turn_id"], None)
+                assert [(e["kind"], e["sequence"]) for e in history] == [
+                    ("turn.queued", 1), ("manager.context", 3), ("native_loopx.result", 4), ("turn.completed", 5),
+                ]
+                # A changed stream cannot authorize another attempt or hide
+                # the broken evidence behind an unrelated wait.
+                with monkeypatch.context() as stale:
+                    stale.setattr(store, "recovery_events", lambda *a, **kw: [])
+                    controller._steward_monitor_next_check.clear()
+                    assert not pump_managed_session_monitors(controller)
+                    assert continuation_status(controller, store.load_session(sid))["state"] == "admission_failed"
             if mode == "resume-choice" and step == 1:
                 # A second explicit advance on B cannot hide the manual
                 # progress on A immediately preceding this automatic slot.
@@ -660,12 +684,13 @@ def _check_final_recovery(controller, failed, recovered, choices, monkeypatch):
     original = failed["response"]["native_loopx"]
     chosen = choices[0]
     assert recovered["replayed"] is True
-    with monkeypatch.context() as patch:
-        patch.setattr(managed_retry, "DEFAULT_BOUNDED_PROGRESS_MAX_TURNS", 1)
-        assert managed_retry.held_choice_ids(store, row, actor, guard, revisions) == {chosen}
-        changed = {**revisions, chosen: "advancement." + "e" * 40}
-        assert not managed_retry.held_choice_ids(store, row, actor, guard, changed)
+    # Recovery has already settled this progress. It is not a retained
+    # stop, even when this is the sole completed step in the conversation.
+    assert not managed_retry.held_choice_ids(store, row, actor, guard, revisions)
+    changed = {**revisions, chosen: "advancement." + "e" * 40}
+    assert not managed_retry.held_choice_ids(store, row, actor, guard, changed)
 
+    # Explicit finite budgets still require the original matching proof.
     check = ScheduledTurnCheck(original, exhausted=True, recovered_progress=recovered)
     invalid = [
         check._replace(exhausted=False), check._replace(recovered_progress=None),

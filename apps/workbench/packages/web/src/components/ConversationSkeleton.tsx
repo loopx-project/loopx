@@ -1,5 +1,4 @@
 import { t } from '../i18n';
-import './ConversationSkeleton.css';
 
 interface Props {
   /** Narrower preview drawer layout (ThreadPeek) uses a single-turn compact placeholder. */

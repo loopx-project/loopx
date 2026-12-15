@@ -403,3 +403,69 @@ test('Core cursor reconnects keep the live action window across output and compl
   assert.equal(turn.workSteps?.[0].note, 'Build the project');
   assert.equal(turn.workSteps?.[0].state, 'completed');
 });
+
+function reasoning(id: string, detail: string, marker: unknown, state = 'completed'): ManagerEvent {
+  return { id, kind: 'agent.phase', payload: { step: {
+    id, kind: 'reasoning', state, title: 'Heading', detail, reasoning_summary: marker, content: 'never-forward',
+  } } };
+}
+
+test('only explicitly public summaries split command runs in live work and read-only replay', async t => {
+  localSession(t);
+  const commands = Array.from({ length: 23 }, (_, i) => work(String(i)));
+  const events = [
+    ...commands.slice(0, 18),
+    ...[undefined, false, 'true', 1, {}].map((marker, i) => reasoning('hidden' + i, 'private', marker)),
+    reasoning('oversized', 'x'.repeat(4201), true), reasoning('empty', ' ', true),
+    reasoning('summary', 'Partial note', true, 'running'),
+    ...commands.slice(18), delta('Answer'),
+    reasoning('summary', 'Appendix check', true),
+    reasoning('summary', 'private', false), reasoning('summary', 'Late tick', true, 'running'),
+  ];
+  const live = events.reduce(applyManagerEvent, idle);
+  assert.equal(live.answer, 'Answer');
+  t.mock.method(globalThis, 'fetch', async () => new Response(events.map(event => frame(event)).join('') + terminal()));
+  const replay = await readManagerWork(undefined, 'review', 'summary', new AbortController().signal);
+  assert.equal(replay.count, 23);
+  assert.deepEqual(replay.steps, live.workSteps);
+  assert.doesNotMatch(JSON.stringify(replay), /private|never-forward|Partial note|Late tick|oversized|empty/);
+  for (const isLive of [true, false]) {
+    let ui!: ReactTestRenderer;
+    await act(async () => { ui = create(isLive
+      ? React.createElement(StewardWorkSteps, { live: true, steps: live.workSteps!, initiallyOpen: true })
+      : stored()); });
+    try {
+      if (!isLive) await press(ui.root.findByProps({ 'data-stored-turn-work': 'correction' }));
+      const text = JSON.stringify(ui.toJSON());
+      assert.match(text, /23 步.*已运行 18 条命令.*Appendix check.*已运行 5 条命令/);
+      assert.equal(text.split('Appendix check').length, 2);
+    } finally { await act(async () => ui.unmount()); }
+  }
+});
+
+test('standalone and trailing summaries remain visible without adding actions or loading markup', async t => {
+  localSession(t);
+  const events = [reasoning('first', 'First note', true), delta('Final response'), reasoning('last', '![text](image.png)', true)];
+  assert.equal(events.reduce(applyManagerEvent, idle).answer, 'Final response');
+  t.mock.method(globalThis, 'fetch', async () => new Response(events.map(event => frame(event)).join('') + terminal()));
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(stored()); });
+  t.after(() => act(async () => ui.unmount()));
+  await press(ui.root.findByProps({ 'data-stored-turn-work': 'correction' }));
+  assert.match(JSON.stringify(ui.toJSON()), /First note.*image\.png/);
+  assert.equal(ui.root.findAllByType('img').length, 0);
+  assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Final response|\d+ 步/);
+});
+
+test('a summary beyond an exact page of actions is reachable and does not alter the count', async t => {
+  localSession(t);
+  const events = [...Array.from({ length: 80 }, (_, i) => work(String(i))), reasoning('end', 'Last note', true)];
+  t.mock.method(globalThis, 'fetch', async () => new Response(events.map(event => frame(event)).join('') + terminal()));
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(stored()); });
+  t.after(() => act(async () => ui.unmount()));
+  await press(ui.root.findByProps({ 'data-stored-turn-work': 'correction' }));
+  assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Last note/);
+  await press(ui.root.findByProps({ className: 'text-btn history-more' }));
+  assert.match(JSON.stringify(ui.toJSON()), /80 步.*已运行 80 条命令.*Last note/);
+});

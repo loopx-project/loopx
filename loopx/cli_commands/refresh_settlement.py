@@ -9,30 +9,64 @@ import json
 import shlex
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from time import monotonic
 from typing import Any
 
 from ..command_invocation import loopx_cli_argv
 from ..control_plane.effect_program import (
-    SETTLEMENT_RECEIPT_SCHEMA_VERSION, SettlementStepKind, decode_settlement_receipt_payload,
+    SETTLEMENT_RECEIPT_SCHEMA_VERSION, ReceiptBoundReplayPhase, SettlementStepKind, decode_settlement_receipt_payload,
 )
+from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.quota.error_codes import QuotaRunIndexConflict
 from ..control_plane.quota.settlement import (
     SettlementIdentity, attach_settlement_progress, read_heartbeat_settlement, render_owed_host_command,
     settlement_result_payload,
 )
+from ..paths import effective_runtime_root
+
+
+def refresh_from_current_source(
+    refresh: Callable[..., dict[str, Any]], /, *,
+    original: SettlementIdentity | None = None, root: Path | None = None, **request: Any,
+) -> dict[str, Any]:
+    """Restart one invalidated read, never the caller's work or a delivered write."""
+    try:
+        return refresh(**request)
+    except StaleCanonicalQuotaSourceError:
+        goal, agent = request["goal_id"], request.get("agent_id")
+        todo, review = request.get("todo_id"), request.get("replan_obligation_id")
+        turn = request.get("turn_instance_id")
+        if not agent or not turn or not (todo or review):
+            raise
+        if not request.get("dry_run"):
+            registry = request["registry_path"]
+            if root is None:
+                root = effective_runtime_root(registry, request["runtime_root_override"])
+            prior = read_heartbeat_settlement(
+                root, goal_id=goal, agent_id=agent, todo_id=todo, turn_instance_id=turn,
+                replan_obligation_id=review, registry_path=registry, goal_ref=request.get("goal_ref"),
+            )
+            if not prior or prior.identity.failure or prior.replay_phase != ReceiptBoundReplayPhase.OPEN:
+                raise
+            bound = prior.identity.value
+            if (not bound or (original is not None and bound != original)
+                    or (bound.goal_id, bound.agent_id, bound.todo_id, bound.replan_obligation_id,
+                        bound.turn_instance_id) != (goal, agent, todo, review, turn)
+                    or any(item is not None for item in (
+                        prior.writeback_run, prior.writeback_event, prior.spend_run, prior.spend_event,
+                        prior.completion_event, prior.supersede_event,
+                    ))):
+                raise
+        return refresh(**request)
 
 
 def settle_requested_refresh(payload, args, registry_path, goal_ref):
     """Keep refresh's optional settlement composition with its existing owner."""
     if not getattr(args, "settle_turn", False):
         return
-    from ..control_plane.projects.registry_codec import load_registry
-    from ..paths import resolve_runtime_root
-
-    runtime_root = resolve_runtime_root(load_registry(registry_path), args.runtime_root)
+    runtime_root = effective_runtime_root(registry_path, args.runtime_root)
     settle_refreshed_turn(payload, registry_path=registry_path, runtime_root=runtime_root,
         goal_id=args.goal_id, agent_id=args.agent_id, todo_id=args.todo_id,
         replan_obligation_id=args.replan_obligation_id,

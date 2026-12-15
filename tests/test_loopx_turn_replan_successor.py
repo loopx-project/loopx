@@ -129,11 +129,51 @@ def _base_material_result(plan: Mapping[str, Any], *, kind: str = "replan_requir
     }
 
 
-def test_replan_successor_schema_prompts_and_host_result_contract(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from loopx.control_plane.turn_driver import executor as executor_mod
+@pytest.mark.parametrize("required_by", ["lifecycle", "obligation", "frontier", None])
+def test_retry_guidance_tracks_admitted_successor_requirement(required_by: str | None) -> None:
+    from loopx.control_plane.turn_driver.recovery import host_result_contract_retry_remediation
 
+    alternatives = ["fresh_vision_path_outcome", "new_runnable_successor"]
+    plan = _replan_plan(required_any_of=["new_runnable_successor"] if required_by == "frontier" else alternatives)
+    if required_by != "frontier":  # Historical envelopes carry only the packet.
+        plan["work_contract"] = {
+            "replan_action_packet": plan["turn_envelope"]["replan_action_packet"],
+            "autonomous_replan_obligation": {
+                "resolution_mode": (
+                    "todo_lifecycle_settlement" if required_by == "lifecycle" else "receipt_bound_replan_settlement"
+                ),
+                "satisfying_semantic_outcomes": ["new_runnable_successor"] if required_by == "obligation" else alternatives,
+            },
+        }
+    check = validate_loopx_turn_host_result(plan, _base_material_result(plan))
+    assert check["ok"] is (required_by is None), check["errors"]
+    guidance = host_result_contract_retry_remediation({
+        "plan": plan,
+        "validation_stage": "host_result_contract",
+        "reason": "Check new_runnable_successor",
+    })
+    assert guidance is not None
+    assert "path_delta.outcome=replan" in guidance
+    assert ("create_successor" in guidance) is (required_by is not None)
+    assert ("settle_no_followup" in guidance) is (required_by is not None)
+    if required_by is None:
+        assert 'replan_successor_json=""' in guidance
+    assert guidance in _render_prompt({
+        "schema_version": "loopx_turn_host_request_v0",
+        "turn_key": plan["transaction"]["turn_key"],
+        "turn_envelope": plan["turn_envelope"],
+        "retry_remediation": guidance,
+    }, checked=None)
+    assert guidance in render_prompt({
+        "primary_action": "Replan",
+        "write_scope": ["docs/**"],
+        "workspace_guard": {"allowed": True},
+        "replan_action_packet": plan["turn_envelope"]["replan_action_packet"],
+        "retry_remediation": guidance,
+    })
+
+
+def test_replan_successor_schema_prompts_and_host_result_contract() -> None:
     schema = codex_cli_result_schema({"turn_envelope": _replan_plan()["turn_envelope"]})
     assert schema["properties"]["replan_successor_json"] == {"type": "string", "maxLength": 2400}
     assert "replan_successor_json" in schema["required"]
@@ -158,6 +198,9 @@ def test_replan_successor_schema_prompts_and_host_result_contract(
     assert "replan_successor_json" in dsh_prompt
     assert "create_successor" in dsh_prompt
     assert "settle_no_followup" in dsh_prompt
+    for prompt in (codex_prompt, dsh_prompt):
+        assert "path_delta.outcome=replan" in prompt
+        assert "path_delta.outcome=stop" in prompt
 
     built = build_result(
         request,
@@ -221,43 +264,37 @@ def test_replan_successor_schema_prompts_and_host_result_contract(
     }
     assert validate_loopx_turn_host_result(plan, stop_payload)["ok"]
 
-    monkeypatch.setattr(
-        executor_mod,
-        "normalize_goal_vision_packet",
-        lambda pkt, **_kw: {**pkt, "goal_id": "fixture-goal", "agent_id": "codex-fixture"},
-    )
-    bad = {
-        **_base_material_result(plan),
-        "path_delta_mode": "material_replan",
-        "agent_vision_json": json.dumps({
+    def material(source: dict[str, Any], outcome: str, successor: str) -> dict[str, Any]:
+        vision = {
             "schema_version": "goal_vision_replan_contract_v0",
-            "state": "active",
-            "path_delta": {"schema_version": "goal_path_delta_v0", "outcome": "replan"},
-        }),
-        "replan_successor_json": json.dumps({
-            "schema_version": "turn_replan_successor_v0",
-            "mode": "settle_no_followup",
-        }),
-    }
-    bad.pop("vision_unchanged_reason")
-    assert not validate_loopx_turn_host_result(plan, bad)["ok"]
+            "state": "no_followup" if outcome == "stop" else "vision_patch_proposed",
+            "vision_patch": {"last_patch_summary": "Retired the original route."},
+            "path_delta": {
+                "schema_version": "goal_path_delta_v0", "outcome": outcome,
+                "prior_assumption": "The current route can close the remaining gap.",
+                "observed_reality": "Independent verification ruled it out.",
+                "stopped": ["Original route"], "evidence_refs": ["fixture:check"],
+            },
+        }
+        return {**_base_material_result(source), "vision_unchanged_reason": "",
+                "path_delta_mode": "material_replan", "agent_vision_json": json.dumps(vision),
+                "replan_successor_json": successor}
 
-    good = {
-        **_base_material_result(plan),
-        "path_delta_mode": "material_replan",
-        "agent_vision_json": json.dumps({
-            "schema_version": "goal_vision_replan_contract_v0",
-            "state": "no_followup",
-            "path_delta": {"schema_version": "goal_path_delta_v0", "outcome": "stop"},
-        }),
-        "replan_successor_json": json.dumps({
-            "schema_version": "turn_replan_successor_v0",
-            "mode": "settle_no_followup",
-        }),
-    }
-    good.pop("vision_unchanged_reason")
-    v_good = validate_loopx_turn_host_result(plan, good)
-    assert v_good["ok"], v_good["errors"]
+    close = json.dumps({"schema_version": "turn_replan_successor_v0", "mode": "settle_no_followup"})
+    assert not validate_loopx_turn_host_result(plan, material(plan, "replan", close))["ok"]
+    closed = validate_loopx_turn_host_result(plan, material(plan, "stop", close))
+    assert closed["ok"], closed["errors"]
+
+    # Ending one route can still leave Goal work, with or without a new Todo.
+    alternatives = ["fresh_vision_path_outcome", "new_runnable_successor"]
+    review = _replan_plan(resolution_mode="receipt_bound_replan_settlement",
+                          satisfying=alternatives, required_any_of=alternatives)
+    for successor in ("", valid_create["replan_successor_json"]):
+        refused = validate_loopx_turn_host_result(review, material(review, "stop", successor))
+        assert not refused["ok"]
+        assert "material_replan goal_path_delta_v0 outcome must be replan" in refused["errors"]
+        allowed = validate_loopx_turn_host_result(review, material(review, "replan", successor))
+        assert allowed["ok"], allowed["errors"]
 
 
 def test_todo_bound_turn_failed_host_result_contract_reinvokes_host_with_remediation(

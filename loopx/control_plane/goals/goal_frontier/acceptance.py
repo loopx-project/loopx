@@ -14,6 +14,7 @@ from ...agents.agent_scope import agent_scope_item_claimed_by_agent_or_unclaimed
 from ...agents.profile import agent_profile_requires_vision
 from ...effect_runtime import CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS, effect_runtime_result
 from ...todos.contract import normalize_todo_replan_obligation_id
+from ...todos.todo_semantics import advancement_snapshot_digest
 from ..acceptance_readback import configured_checks
 from ..goal_vision_read_model import (
     GOAL_ACCEPTANCE_HOLD_TRIGGERS as GOAL_ACCEPTANCE_HOLD_TRIGGERS,
@@ -31,6 +32,30 @@ def _as_mapping(value: object) -> PayloadView:
 
 def _as_list(value: object) -> list[object]:
     return cast(list[object], value) if isinstance(value, list) else []
+
+
+def incoming_delegation_gap(
+    status: PayloadView, *, agent_id: str | None, items: Sequence[PayloadView] | None, runnable: int,
+) -> Payload | None:
+    """Project the scoped hook's witness only when ordinary work cannot advance."""
+    request = _as_mapping(status.get("delegation_planning_request"))
+    if not agent_id or request.get("agent_id") != agent_id:
+        return None
+    request_id, revision = request.get("request_id"), request.get("request_revision")
+    if not isinstance(request_id, str) or not request_id or type(revision) is not int or revision <= 0:
+        return None
+    if runnable:
+        held = request.get("held_advancement_digest")
+        if not held or held != advancement_snapshot_digest(items, agent_id):
+            return None
+    return {
+        "kind": "unlinked_incoming_delegation", "agent_id": agent_id,
+        "frontier_revision": f"{request_id}:{revision}",
+        "replan_trigger_summary": "An incoming delegation needs a decision or a link to work.",
+        "resolution_hint": "Read the original delegation, roadmap and Agent responsibilities. "
+            "Assess authority, disposition the request or link existing or new work, "
+            "then verify ordinary selection. Preserve existing dependency waits.",
+    }
 
 
 def acceptance_gaps_from_agent_profile_requirement(

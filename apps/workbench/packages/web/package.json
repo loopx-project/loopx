@@ -8,7 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsx --test test/*.test.ts",
+    "test": "tsx --test test/*.test.ts test/*.test.tsx",
     "test:extensions:e2e": "node --test e2e/extensions.spec.mjs",
     "test:brand:e2e": "node --test --test-concurrency=1 e2e/loop-cycle-icon.spec.mjs"
   },

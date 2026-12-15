@@ -918,3 +918,44 @@ test("replan_context runs todo_backlog_hygiene_v0 in-process with done anchors a
   assert.equal("todo_backlog_hygiene" in cleanOpenOnly, false);
   assert.equal(validateReplanContext(cleanOpenOnly), cleanOpenOnly);
 });
+
+test("a peer refreshing its own review notes does not invalidate another member's unchanged decision", () => {
+  function project(owner: string, revision: number, facts: JsonObject = {}, whole = false) {
+    const review = {id: "ready", conclusion: "met", basis_current: true, independently_verified: false,
+      ...(!whole && {basis_digest: "a".repeat(64)}), evidence_refs: ["observation-" + revision], note: "Checked " + revision, ...facts};
+    const outcome = {id: "other-result", owner_agent_id: owner, revision, basis_digest: "c".repeat(64), requirements: [
+      {id: "ready", status: "unverified", planning_satisfied: true, agent_review: review},
+    ]};
+    const acceptance = {outcome_requirements: {schema_version: "loopx_goal_outcomes_v0",
+      current_lifetime: true, revision, outcomes: [outcome]}};
+    const context = projectReplanContext({...request, goal_facts: {acceptance_contract: acceptance}});
+    assert.deepEqual((context.core_goal as JsonObject).acceptance_contract, acceptance);
+    return context.context_id;
+  }
+  const first = project("agent-b", 1);
+  assert.equal(project("agent-b", 2), first);
+  // Whole-outcome review and review records carry the basis on the outcome.
+  assert.equal(project("agent-b", 1, {}, true), project("agent-b", 2, {}, true));
+  assert.notEqual(project("agent-a", 1, {}, true), project("agent-a", 2, {}, true));
+  assert.notEqual(project("agent-b", 1, {basis_current: false}, true), project("agent-b", 2, {basis_current: false}, true));
+  assert.notEqual(project("agent-a", 1), project("agent-a", 2));
+  for (const change of [{conclusion: "unmet"}, {basis_current: false}, {independently_verified: true},
+    {basis_digest: "b".repeat(64)}]) assert.notEqual(project("agent-b", 2, change), first);
+});
+
+test("a larger scan with the same findings preserves review identity, including off-page findings", () => {
+  const todos = Array.from({length: 24}, (_, i) => ({todo_id: "todo_wait_" + i, role: "agent", status: "deferred",
+    claimed_by: "agent-b", resume_when: "todo_done:todo_missing_" + i, resume_ready: false}));
+  const project = (items: JsonObject[]) => projectReplanContext({...request, todo_items: items,
+    observed_at: "2026-12-07T10:00:00Z"});
+  const initial = project(todos);
+  const extra = project([...todos, {todo_id: "todo_other", role: "agent", claimed_by: "agent-b", status: "open"}]);
+  const report = initial.todo_backlog_hygiene as JsonObject;
+  assert.notEqual(report.summary_digest, (extra.todo_backlog_hygiene as JsonObject).summary_digest);
+  assert.equal(initial.context_id, extra.context_id);
+  const displayed = new Set((report.findings as JsonObject[]).map(row => row.todo_id));
+  const hidden = todos.find(row => !displayed.has(row.todo_id))!;
+  assert.ok(hidden);
+  const changed = project(todos.map(row => row === hidden ? {...row, resume_when: "todo_done:todo_other_missing"} : row));
+  assert.notEqual(initial.context_id, changed.context_id);
+});

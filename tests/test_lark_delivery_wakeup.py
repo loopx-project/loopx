@@ -154,11 +154,14 @@ def test_native_terminal_release_wakes_final_after_prior_pending_read(ordinary, 
         def submit(self, fn, /, *args, **kwargs):
             future = super().submit(fn, *args, **kwargs)
 
-            def finished(done):
-                if done.exception() is None and done.result() == 0:
-                    pending_read_done.set()
+            # Optional App feedback also returns zero. Only a completed body
+            # read establishes that the worker saw the still-pending Turn.
+            if fn is reconcile:
+                def finished(done):
+                    if done.exception() is None and done.result() == 0:
+                        pending_read_done.set()
 
-            future.add_done_callback(finished)
+                future.add_done_callback(finished)
             return future
 
     monkeypatch.setattr(transport, "reconcile_request", reconcile)

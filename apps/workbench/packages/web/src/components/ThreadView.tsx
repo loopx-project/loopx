@@ -1,3 +1,4 @@
+import type { TurnActions } from './GoalInlineTurns';
 import { referencePreview, splitReferences, withReferences } from '../context-references';
 import { parseReferenceDraft } from '../reference-drafts';
 import { ReferenceChips } from './ContextReferences';
@@ -19,7 +20,7 @@ import { EntityJump, entityLinkLabel, type EntityTarget } from './EntityMarkdown
 import { renderTimelineOverlayEntries } from './TimelineLoopCards';
 import { usePathLinks, type AskPaths } from '../path-presence';
 import { OPTIMISTIC_THREAD_PREFIX } from '../optimistic';
-import { findPathRefs, splitAtRefs, uniquePaths, type PathRef } from '../path-refs';
+import { findMessageRefs, findPathRefs, splitAtRefs, uniquePaths } from '../path-refs';
 import { MARKDOWN_REHYPE_PLUGINS, MARKDOWN_SANITIZE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
 import { remarkLatexMath } from '../markdown-math';
 import { placeImages, stripPaths } from '../image-places';
@@ -168,6 +169,8 @@ interface Props {
   onOpenEntity?: (target: EntityTarget) => void;
   /** Existing local task receipts interleaved chronologically into the conversation. */
   loopOverlays?: {
+    parentThreadId?: string | null;
+    goalTurns?: Pick<TurnActions, 'control' | 'onExpand'>;
     tasks: readonly ClassifiedLoopTask[];
     agents: readonly AgentInfo[];
     onOpenChildThread: (threadId: string) => void;
@@ -274,8 +277,9 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   const hiddenCount = folded ? groups.length - shown.length : 0;
   const hiddenMessages = folded ? groups.slice(0, -RECENT_TURNS).reduce((n, g) => n + g.items.length, 0) : 0;
   const overlayPlan = useMemo(
-    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks) : null),
-    [loopOverlays, shown],
+    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks, loopOverlays.goalTurns?.control.turns,
+      loopOverlays.parentThreadId ?? historyThreadId) : null),
+    [loopOverlays, shown, historyThreadId],
   );
 
   // Scrolling up near the top brings in what is above, like Codex: first the folded turns, then
@@ -546,6 +550,10 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
 
   const overlayRenderOpts = loopOverlays
     ? {
+        goalTurns: loopOverlays.goalTurns && {
+          ...loopOverlays.goalTurns, onOpenFile, onOpenChildThread: loopOverlays.onOpenChildThread,
+          onOpenTask: onOpenEntity ? (id: string) => onOpenEntity({ kind: 'task', id }) : undefined,
+        },
         agents: loopOverlays.agents,
         onOpenChildThread: loopOverlays.onOpenChildThread,
         onOpenEntity,
@@ -1225,16 +1233,6 @@ interface AssistantProps {
 /** Where the paths a message names are asked about: a machine and a conversation, and the way to ask. */
 interface PathSource { scope: string; ask: AskPaths }
 
-/** A web address in plain text, as a person writes it: up to the first space or closing mark. */
-const WEB_ADDRESS = /https?:\/\/[^\s<>()\[\]{}'"`，。；！？、）】》]+/gi;
-const addressRefs = (text: string): PathRef[] =>
-  [...text.matchAll(WEB_ADDRESS)].map(match => {
-    // A sentence's stop after it is not part of the address.
-    let end = match.index! + match[0].length;
-    while (end > match.index! && /[.,;:!?]/.test(text[end - 1]!)) end--;
-    return { start: match.index!, end, path: '', text: text.slice(match.index!, end) + (match[0].endsWith(')') ? ')' : ''), url: text.slice(match.index!, end) };
-  });
-
 /**
  * Parsing Markdown is the costly part of rendering a thread, and every streamed event re-renders
  * the list. Memoising on the props means only the message being written is parsed again.
@@ -1277,7 +1275,7 @@ function UserMessageText({ text, paths }: { text: string; paths: PathSource | nu
 }
 
 const MessageText = memo(function MessageText({ text, paths }: { text: string; paths: PathSource | null | undefined }) {
-  const refs = useMemo(() => [...addressRefs(text), ...findPathRefs(text)].sort((a, b) => a.start - b.start || b.end - a.end), [text]);
+  const refs = useMemo(() => findMessageRefs(text), [text]);
   const { linkable } = usePathLinks(paths?.scope, useMemo(() => uniquePaths(refs), [refs]), paths?.ask);
   const parts = useMemo(() => splitAtRefs(text, refs, ref => ref.url !== undefined || linkable(ref.path)), [text, refs, linkable]);
   return <>{parts.map((part, index) => typeof part === 'string' ? part : <MarkdownLink key={index} href={part.url ?? `file://${part.path}`}>{part.text}</MarkdownLink>)}</>;

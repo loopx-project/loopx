@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import errno
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
+from queue import SimpleQueue
 import os
 from pathlib import Path
 import threading
@@ -32,7 +33,9 @@ from .capabilities.native_chat.codex_adapter import (
 )
 from .capabilities.native_chat.session_queue import notify_steward_lane_waiters
 from .capabilities.native_chat.steward_managed_mode import require_managed_agent_session
-from .capabilities.native_chat.turn_release import TurnReleaseWakeup
+from .capabilities.native_chat.turn_release import (
+    QueueClaimGate, TurnReleaseWakeup, guard_control, guard_submission, leased_worker, session_owner,
+)
 from .control_plane.collaboration import conversation_scope
 from .capabilities.manager_runtime import load_bound_manager_runtime_profile
 from .capabilities.manager_context.team_plan import (
@@ -268,6 +271,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         registry_path: Path | None = None,
         manager_scope_resolver: Callable[[dict[str, Any]], list[str] | None] | None = None,
         project_contexts: project_context_policy.ChatProjectContexts | None = None,
+        queue_rollover: bool = False,
     ) -> None:
         self.store = store
         self.registry_path = registry_path
@@ -296,6 +300,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.lock = threading.RLock()
         self.session_open_locks: dict[tuple[str, str, str], threading.Lock] = {}
         self.session_adapter_locks: dict[str, threading.Lock] = {}
+        self.queue_claims = QueueClaimGate() if queue_rollover else None
         self.session_queue_workers: set[str] = set()
         self.session_queue_threads: dict[str, threading.Thread] = {}
         self.session_queue_wakeups: set[str] = set()
@@ -330,6 +335,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         return load_effective_steward_executor_defaults(self.store.root.parent)
 
     def capabilities(self) -> list[dict[str, Any]]:
+        from .capabilities.native_chat.steward_managed_mode import MANAGED_SESSION_EXECUTOR_HOSTS
+
         builtins = builtin_chat_endpoints(
             codex_bin=self.codex_bin,
             claude_bin=self.claude_bin,
@@ -342,7 +349,17 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # just because a same-named executable appears on PATH.
         builtins = [row for row in builtins
                     if row.get("source") != "builtin_oar" or row["agent_id"] not in registered_ids]
-        return [*builtins, *(endpoint.public_summary() for endpoint in registered)]
+        # Ordinary Chat availability does not imply a managed Goal host.
+        # A registered endpoint shadowing an OAR executable has its own identity.
+        return [
+            *({**row,
+               "managed_session_supported": row["agent_id"] in MANAGED_SESSION_EXECUTOR_HOSTS,
+               # Only new native Codex sessions accept a subscription pin. This
+               # advertises the selector, never account readiness or balance.
+               "managed_subscription_supported": row["agent_id"] == "codex"}
+              for row in builtins),
+            *({**endpoint.public_summary(), "managed_session_supported": False} for endpoint in registered),
+        ]
 
     def inspect_agent_model_options(self, agent_id: str, *, work_dir: Path, goal_id: str | None = None,
                                     agent_model_id: str | None = None) -> dict[str, Any]:
@@ -417,6 +434,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         done = self.turn_done_events.get((session["session_id"], turn["turn_id"]))
         return done is not None and not done.is_set()
 
+    @guard_submission
+    @guard_control
     def submit_turn(
         self,
         *,
@@ -510,12 +529,18 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             if key in self.turn_done_events:
                 return False
             self.turn_done_events[key] = done_event
-        worker = threading.Thread(target=self._run_turn, kwargs={
-            "session_id": session_id, "turn_id": turn_id, "message": message, "attachments": attachments,
-            "adapter": adapter, "loopx_execution": loopx_execution, "done_event": done_event}, daemon=True)
+        lease = ExitStack()
         try:
+            target = self._run_turn
+            if self.queue_claims:
+                lease.enter_context(session_owner(self, session_id))
+                target = leased_worker(lease, target)
+            worker = threading.Thread(target=target, kwargs={
+                "session_id": session_id, "turn_id": turn_id, "message": message, "attachments": attachments,
+                "adapter": adapter, "loopx_execution": loopx_execution, "done_event": done_event}, daemon=True)
             worker.start()
         except Exception:
+            lease.close()
             self._release_done_event(key, done_event, drop_before_notify=True)
             raise
         return True
@@ -534,6 +559,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             session = require_current_attached_session(store=self.store, registry_path=self.registry_path, session_id=session_id)
         return session
 
+    @guard_control
     def steer_queued_turn(
         self, *, session_id: str, queued_turn_id: str, expected_turn_id: str,
         client_ingress_id: str, local_web: bool = False,
@@ -549,6 +575,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         return steer_queued_turn(self, session_id=session_id, queued_turn_id=queued_turn_id,
             expected_turn_id=expected_turn_id, client_ingress_id=client_ingress_id, local_web=local_web)
 
+    @guard_control
     def steer_active_turn(
         self, *, session_id: str, client_ingress_id: str, message: str,
         expected_turn_id: str | None = None, _queued_turn_id: str | None = None,
@@ -657,6 +684,25 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             message=message, attachments=attachments, work_dir=work_dir, objective=objective,
             origin=origin, external_agent_target=external_agent_target)
 
+    def retire_session_queues(self) -> SimpleQueue[str]:
+        """Stop future FIFO claims while active Turns retain steering and stop."""
+        if self.queue_claims is None:
+            raise RuntimeError("Queue rollover was not enabled at worker startup")
+        hints = self.queue_claims.retire(self._release_retired_adapter)
+        with self.lock:
+            cached = tuple(self.adapters)
+        self.queue_claims.drain_cached(self.store.root, cached)
+        self.turn_release_wakeup.notify()
+        return hints
+
+    def _release_retired_adapter(self, session_id: str) -> None:
+        # The last session owner can itself hold the non-reentrant adapter
+        # lock. Drop only this worker's transport, never the durable Session.
+        with self.lock:
+            adapter = self.adapters.pop(session_id, None)
+        if adapter is not None:
+            adapter.close_session()
+
     def resume_session_queue(
         self,
         *,
@@ -673,12 +719,23 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 self.session_queue_wakeups.add(session_id)
                 self.turn_release_wakeup.notify()
                 return
-            worker = threading.Thread(
-                target=self._drain_session_queue,
-                kwargs={"session_id": session_id, "work_dir": work_dir, "objective": objective}, daemon=True)
-            self.session_queue_workers.add(session_id)
-            self.session_queue_threads[session_id] = worker
-            worker.start()
+            successor = self.queue_claims.successor if self.queue_claims else None
+            if successor is None:
+                worker = threading.Thread(
+                    target=self._drain_session_queue,
+                    kwargs={"session_id": session_id, "work_dir": work_dir, "objective": objective}, daemon=True)
+                self.session_queue_workers.add(session_id)
+                self.session_queue_threads[session_id] = worker
+                try:
+                    worker.start()
+                except Exception:
+                    self.session_queue_workers.discard(session_id)
+                    self.session_queue_threads.pop(session_id, None)
+                    raise
+                return
+        # A late wake may still reach the old ingress. Forward only a hint,
+        # outside the controller lock. The successor rereads its own store.
+        successor.put(session_id)
 
     def resume_creation_requests(self) -> None:
         from .capabilities.native_chat.creation_queue import resume_creation_requests
@@ -1038,10 +1095,13 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     session_id, turn_id, expected_statuses={"starting", "running"},
                     execution_dispatch="committed") is None:
                 return
+            handoff_allowed: Callable[[], bool] | None = None
             if native_loopx:
                 from .capabilities.native_chat.steward_turn import StewardTurnHost
-                response = StewardTurnHost(self).execute(session_id=session_id, turn_id=turn_id,
+                host = StewardTurnHost(self)
+                response = host.execute(session_id=session_id, turn_id=turn_id,
                     adapter=adapter, event_sink=event_sink, context=context)
+                handoff_allowed = host.handoff_allowed
             elif native_command is not None:
                 if not isinstance(adapter, CodexAppServerAdapter):
                     raise CodexChatAgentError("Native Goal continuation requires a Codex adapter.", error_code="native_goal_adapter_mismatch", gate=None)
@@ -1158,7 +1218,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 response = apply_context_handoff(
                     self, scope, session,
                     self.store.load_turn(session_id, turn_id) or {}, response, context,
-                    execution_allowed=lambda: not execution_ended())
+                    execution_allowed=lambda: not execution_ended() and (handoff_allowed is None or handoff_allowed()))
             response = offer_team_plan_confirmation(
                 store=self.store,
                 session=session,
@@ -1437,6 +1497,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             except Exception:  # noqa: BLE001 - Lark reaction cleanup must fail open.
                 pass
 
+    @guard_control
     def interrupt_turn(self, *, session_id: str, turn_id: str) -> dict[str, Any]:
         # A new adapter can compact history while holding the adapter lock.
         # Publish an atomic stop for a still-queued managed Turn first, so its

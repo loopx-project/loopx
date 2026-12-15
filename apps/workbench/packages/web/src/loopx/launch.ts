@@ -1,8 +1,9 @@
 /** The daemon's LoopX Goal routes (`/api/loopx/...`): who can hold a Goal, launching one, and its bar. */
+import type { LoopxBinding } from '../../../daemon/src/adapters/loopx/binding';
 import { localeTag, t } from '../i18n';
-import { loopxApiPath } from './host-url';
+import { getLoopxHostId, loopxApiPath } from './host-url';
 
-export type GoalPermission = 'read_only' | 'workspace_auto' | 'full_access';
+export type GoalPermission = LoopxBinding['permission'];
 
 export interface AgentHandoff {
   phase: 'creating' | 'reading' | 'releasing' | 'activating' | 'completed';
@@ -34,20 +35,10 @@ export interface AgentHandoffPreview {
   handoff?: AgentHandoff;
 }
 
-export interface GoalBinding {
-  canHandoff?: boolean;
-  nativeHistory?: boolean;
+export type GoalBinding = Pick<LoopxBinding,
+  'goalId' | 'goalAgentId' | 'managedAgentId' | 'goalInstanceId' | 'workspace' | 'permission' | 'goalTitle' | 'basis' | 'source' | 'canHandoff' | 'nativeHistory' | 'attachedAgentId' | 'managedLaunch'> & {
   handoff?: AgentHandoff;
-  managedLaunch?: { sessionId?: string; confirmed?: boolean };
-  goalId: string;
-  goalAgentId: string;
-  goalTitle?: string;
-  basis?: 'core' | 'content' | 'workbench';
-  managedAgentId: string | null;
-  goalInstanceId: string | null;
-  workspace: string;
-  permission: GoalPermission;
-}
+};
 
 /** Link views can open a bound receiver, never a directory or an unconfirmed replacement. */
 export function hasLinkedReceiver(binding?: GoalBinding | null): boolean {
@@ -63,7 +54,9 @@ export function hasLinkedReceiver(binding?: GoalBinding | null): boolean {
 export const goalOf = (thread: object | null | undefined): GoalBinding | null => (thread as { loopx?: GoalBinding | null } | null | undefined)?.loopx ?? null;
 
 export interface GoalAgentCapability {
+  goalAgentId?: string | null;
   managedLaunch?: { maxLength: number; detailOverhead: number };
+  reviewedLaunch?: { executorId: string; maxLength: number; detailOverhead: number };
   agent: string;
   available: boolean;
   reason?: string;
@@ -84,7 +77,7 @@ export interface GoalBarRead {
   error?: string;
 }
 
-export interface GoalPreview {
+export interface GoalPreview extends ReviewedLaunch {
   executionOwner?: LaunchInput['executionOwner'];
   proposalId: string; goalId: string; title: string; workspace: string; agent: string; goalAgent: string;
   permission: GoalPermission; objective: string; completion: string; boundary: string;
@@ -136,8 +129,8 @@ export class LoopxError extends Error {
   constructor(message: string, readonly status: number, readonly code?: string, readonly candidates?: { title: string }[]) { super(message); }
 }
 
-async function call<T>(token: string | undefined, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(loopxApiPath(path), {
+async function call<T>(token: string | undefined, path: string, body?: unknown, signal?: AbortSignal, hostId?: string | null): Promise<T> {
+  const res = await fetch(loopxApiPath(path, hostId), {
     method: body === undefined ? 'GET' : 'POST', signal,
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Accept-Language': localeTag(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -168,8 +161,8 @@ export const previewAgentHandoff = (token: string, threadId: string, signal: Abo
 export const applyAgentHandoff = (token: string, threadId: string, input: { revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
   call<{ handoff: AgentHandoff }>(token, handoffPath(threadId), input);
 
-export const fetchGoalCapabilities = (token: string | undefined, signal?: AbortSignal) =>
-  call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal).then((r) => r.agents);
+export const fetchGoalCapabilities = (token: string | undefined, signal?: AbortSignal, hostId?: string | null) =>
+  call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal, hostId).then((r) => r.agents);
 
 /** The directories the core lets a Goal be created in; `path` is where that is here, null when this machine cannot tell. */
 export interface GoalWorkspace { ref: string; title: string; path: string | null; granted?: boolean }
@@ -191,30 +184,52 @@ export function canContinueLaunch(limits: GoalAgentCapability['managedLaunch'], 
     objective.trim().length) <= limits.maxLength;
 }
 
-export interface LaunchInput { executionOwner?: 'core_turn'; agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
+interface ReviewedLaunch {
+  managedAgentId?: string;
+  unrestrictedExecutor?: string;
+  model?: string | null;
+  effort?: string | null;
+}
+
+export interface LaunchInput extends ReviewedLaunch { executionOwner?: 'core_turn'; agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
 export async function previewGoal(token: string | undefined, input: LaunchInput, signal?: AbortSignal) {
+  if (input.unrestrictedExecutor && getLoopxHostId()) throw new LoopxError(t('loopx.goal.noManagedLaunch'), 409, 'launch_owner_mismatch');
   const preview = await call<GoalPreview>(token, '/api/loopx/launch/preview', input, signal);
-  if (input.executionOwner && preview.executionOwner !== input.executionOwner) {
+  if (preview.managedAgentId !== input.managedAgentId
+      || (input.executionOwner && preview.executionOwner !== input.executionOwner)
+      || (input.unrestrictedExecutor && (getLoopxHostId() || !preview.goalId || preview.unrestrictedExecutor !== input.unrestrictedExecutor
+        || preview.agent !== input.agent || preview.goalAgent !== input.unrestrictedExecutor
+        || preview.permission !== input.permission || !preview.proposalId
+        || (preview.model ?? null) !== (input.model ?? null) || (preview.effort ?? null) !== (input.effort ?? null)))) {
     throw new LoopxError(t('loopx.goal.noManagedLaunch'), 409, 'launch_owner_mismatch');
   }
   return preview;
 }
 
-export interface ApplyInput {
+export interface ApplyInput extends ReviewedLaunch {
   executionOwner?: LaunchInput['executionOwner'];
   proposalId: string;
   agent: string;
   permission: GoalPermission;
-  model?: string | null;
-  effort?: string | null;
   text?: string;
   /** Pictures the Goal starts with. An agent that reads them gets them as pictures; one that cannot gets their stored paths in the text. */
   images?: LaunchImage[];
 }
 
 export interface LaunchImage { data: string; mimeType: string }
-export const applyGoal = (token: string | undefined, input: ApplyInput) =>
-  call<{ threadId: string; goalId: string; turnId?: string | null; reused?: boolean; delivery?: 'uncertain' }>(token, '/api/loopx/launch/apply', { ...input, model: input.model ?? undefined, effort: input.effort ?? undefined });
+export async function applyGoal(token: string | undefined, input: ApplyInput) {
+  if (input.unrestrictedExecutor && getLoopxHostId()) throw new LoopxError(t('loopx.goal.noManagedLaunch'), 409, 'launch_owner_mismatch');
+  const done = await call<{ threadId: string; goalId: string; managedAgentId?: string; turnId?: string | null; reused?: boolean; delivery?: 'uncertain' }>(
+    token, '/api/loopx/launch/apply', { ...input, model: input.model ?? undefined, effort: input.effort ?? undefined });
+  if (input.managedAgentId && done?.managedAgentId !== input.managedAgentId) {
+    throw new LoopxError(t('loopx.goal.checkManagedLaunch'), 409, 'managed_launch_unconfirmed');
+  }
+  if (input.unrestrictedExecutor && (getLoopxHostId() || typeof done?.threadId !== 'string' || !done.threadId.trim()
+      || typeof done.goalId !== 'string' || !done.goalId.trim() || (done.delivery !== undefined && done.delivery !== 'uncertain'))) {
+    throw new LoopxError(t('loopx.goal.checkManagedLaunch'), 409, 'managed_launch_unconfirmed');
+  }
+  return done;
+}
 
 export const fetchGoalBar = (token: string | undefined, threadId: string, refresh = false, signal?: AbortSignal) =>
   call<GoalBarRead>(token, `/api/loopx/goal/${encodeURIComponent(threadId)}${refresh ? '?refresh=1' : ''}`, undefined, signal);

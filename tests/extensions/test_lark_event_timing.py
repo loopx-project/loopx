@@ -8,8 +8,7 @@ import pytest
 
 from loopx.extensions.lark.goal_channel_transport import record_event_timing
 from loopx.extensions.lark.goal_topic_runtime import stream_lark_goal_topic_profile
-from test_chat_ordinary_project import ordinary  # noqa: F401
-from test_lark_private_conversations import completed_group_stop, connect_group  # noqa: F401
+from test_lark_private_conversations import completed_group_stop, connect_group, fast_ordinary  # noqa: F401
 from test_native_steward_private import steward  # noqa: F401
 from test_lark_realtime_dispatch import _start
 
@@ -48,9 +47,9 @@ def test_timing_does_not_authorize_revoked_stop_delivery(completed_group_stop, m
 
 @pytest.mark.parametrize("broken_sink", [None, False, True], ids=["disabled", "enabled", "unavailable"])
 def test_native_topic_stop_retains_target_delivery_and_duplicate_safety(
-    ordinary, tmp_path, monkeypatch, capsys, broken_sink,  # noqa: F811
+    fast_ordinary, tmp_path, monkeypatch, capsys, broken_sink,  # noqa: F811
 ):
-    store, runtime, provider, transport = connect_group(ordinary)
+    store, runtime, provider, transport = connect_group(fast_ordinary)
     if broken_sink is None:
         monkeypatch.delenv("LOOPX_LARK_EVENT_TIMING", raising=False)
     else:

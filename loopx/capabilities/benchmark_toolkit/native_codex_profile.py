@@ -213,6 +213,10 @@ def _formal_install_environment(
             "LOOPX_PYTHON": python_executable,
             "LOOPX_PROMOTE_DEFAULT": "1",
             "LOOPX_INSTALL_CANARY": "0",
+            # A headless worker needs the pinned CLI and skills only. Avoid
+            # an unrelated npm install in every fresh, isolated profile.
+            "LOOPX_INSTALL_WORKBENCH": "0",
+            "LOOPX_INSTALL_DESKTOP_APP": "0",
             # Synthetic profiles must not become adoption samples, even when
             # rebuilding the environment drops the supervisor's CI/opt-out flags.
             "LOOPX_USAGE_PING": "0",

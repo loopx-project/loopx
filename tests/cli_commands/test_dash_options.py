@@ -11,6 +11,7 @@ from loopx.dash_server import (
     DEFAULT_DASH_HOST,
     DEFAULT_DASH_PORT,
     DEFAULT_DASH_REFRESH_SECONDS,
+    serve_dash,
 )
 from loopx.entrypoint import main as entrypoint_main
 from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
@@ -155,3 +156,376 @@ def test_generate_filters_real_registry(
     assert payload["projection"]["overview"]["goal_count"] == expected_count
     assert "sample-a" in payload["html"]
     assert ("sample-b" in payload["html"]) is (expected_focus is None)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_generate_supports_focused_unscoped_goal_on_real_authority_store(
+    tmp_path: Path, capsys, provider: str
+):
+    goals = []
+    for goal_id in ("unscoped-a", "unscoped-b"):
+        project = tmp_path / goal_id
+        state = project / ".loopx" / "goals" / goal_id / "ACTIVE_GOAL_STATE.md"
+        state.parent.mkdir(parents=True)
+        state.write_text(
+            "---\nstatus: active\nowner_mode: goal\n"
+            'objective: "Track an unscoped goal without registered agents."\n---\n\n'
+            f"# {goal_id}\n\n## Agent Todo\n\n- [ ] Verify focused dash output.\n",
+            encoding="utf-8",
+        )
+        goals.append(
+            {
+                "id": goal_id,
+                "status": "active",
+                "repo": str(project),
+                "state_file": str(state.relative_to(project)),
+                "adapter": {
+                    "kind": "generic_project_goal_v0",
+                    "status": "connected",
+                },
+                "coordination": {},
+                "authority_sources": [],
+            }
+        )
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps({"schema_version": "0.1", "goals": goals}), encoding="utf-8"
+    )
+    runtime_root = tmp_path / "runtime"
+    for goal in goals:
+        initialize_canonical_source_fixture(
+            runtime_root,
+            goal["id"],
+            state_path=Path(goal["repo"]) / goal["state_file"],
+            provider=provider,
+        )
+
+    result = entrypoint_main(
+        [
+            "--registry", str(registry),
+            "--runtime-root", str(runtime_root),
+            "--format", "json", "dash", "generate", "--goal-id", "unscoped-a",
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert result == 0
+    assert payload["ok"] is True
+    assert payload["boundary_ok"] is True
+    assert payload["focus_goal_id"] == "unscoped-a"
+    assert payload["projection"]["sessions"] == []
+    assert [g["goal_id"] for g in payload["projection"]["unassigned_goals"]] == ["unscoped-a"]
+    assert payload["projection"]["overview"]["goal_count"] == 1
+    assert 'data-panel="unassigned"' in payload["html"]
+    assert 'data-goal-id="unscoped-a"' in payload["html"]
+    assert "unscoped-b" not in payload["html"]
+    assert "No sessions projected." not in payload["html"]
+
+
+def test_generate_fails_closed_for_missing_focus_goal_id(tmp_path: Path, capsys):
+    project = tmp_path / "real-goal"
+    state = project / ".loopx" / "goals" / "real-goal" / "ACTIVE_GOAL_STATE.md"
+    state.parent.mkdir(parents=True)
+    state.write_text(
+        "---\nstatus: active\nowner_mode: goal\n"
+        'objective: "Real goal."\n---\n\n# real-goal\n\n## Agent Todo\n\n- [ ] Work.\n',
+        encoding="utf-8",
+    )
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "schema_version": "0.1",
+                "goals": [
+                    {
+                        "id": "real-goal",
+                        "status": "active",
+                        "repo": str(project),
+                        "state_file": str(state.relative_to(project)),
+                        "adapter": {"kind": "generic_project_goal_v0", "status": "connected"},
+                        "coordination": {},
+                        "authority_sources": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    runtime_root = tmp_path / "runtime"
+    initialize_canonical_source_fixture(runtime_root, "real-goal", state_path=state)
+
+    result = entrypoint_main(
+        [
+            "--registry", str(registry),
+            "--runtime-root", str(runtime_root),
+            "--format", "json", "dash", "generate", "--goal-id", "does-not-exist",
+        ]
+    )
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert result == 1
+    assert payload["ok"] is False
+    assert payload["focus_goal_id"] == "does-not-exist"
+    assert payload["error"] == "goal 'does-not-exist' not found in status projection"
+    assert "pass --goal-id" not in payload["error"]
+
+    md_result = entrypoint_main(
+        [
+            "--registry", str(registry),
+            "--runtime-root", str(runtime_root),
+            "--format", "markdown", "dash", "generate", "--goal-id", "does-not-exist",
+        ]
+    )
+    md_out = capsys.readouterr().out
+    assert md_result == 1
+    assert "goal 'does-not-exist' not found in status projection" in md_out
+
+
+def test_generate_reports_typed_error_for_unmigrated_focus_goal(tmp_path: Path, capsys):
+    project = tmp_path / "unmigrated-goal"
+    state = project / ".loopx" / "goals" / "unmigrated-goal" / "ACTIVE_GOAL_STATE.md"
+    state.parent.mkdir(parents=True)
+    state.write_text(
+        "---\nstatus: active\nowner_mode: goal\n"
+        'objective: "Unmigrated goal."\n---\n\n# unmigrated-goal\n\n## Agent Todo\n\n- [ ] Migrate.\n',
+        encoding="utf-8",
+    )
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "schema_version": "0.1",
+                "goals": [
+                    {
+                        "id": "unmigrated-goal",
+                        "status": "active",
+                        "repo": str(project),
+                        "state_file": str(state.relative_to(project)),
+                        "adapter": {"kind": "generic_project_goal_v0", "status": "connected"},
+                        "coordination": {},
+                        "authority_sources": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_file = tmp_path / "out.html"
+
+    result = entrypoint_main(
+        [
+            "--registry", str(registry),
+            "--runtime-root", str(tmp_path / "runtime"),
+            "--format", "json", "dash", "generate",
+            "--goal-id", "unmigrated-goal", "--out", str(out_file),
+        ]
+    )
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert result == 1
+    assert captured.err == ""
+    assert payload["ok"] is False
+    assert payload["focus_goal_id"] == "unmigrated-goal"
+    assert payload["error_code"] == "canonical_authority_required"
+    assert payload["write_performed"] is False
+    assert not out_file.exists()
+
+
+def test_generate_withholds_private_text_in_focused_unscoped_goal(tmp_path: Path, capsys):
+    project = tmp_path / "private-unscoped"
+    state = project / ".loopx" / "goals" / "private-unscoped" / "ACTIVE_GOAL_STATE.md"
+    state.parent.mkdir(parents=True)
+    private_marker = "/" + "Users/example/private-dash-leak.md"
+    state.write_text(
+        "---\nstatus: active\nowner_mode: goal\n"
+        'objective: "Public objective."\n---\n\n'
+        f"# private-unscoped\n\n## Next Action\n\n- Inspect {private_marker}\n\n"
+        f"## Agent Todo\n\n- [ ] Inspect {private_marker}\n",
+        encoding="utf-8",
+    )
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "schema_version": "0.1",
+                "goals": [
+                    {
+                        "id": "private-unscoped",
+                        "status": "active",
+                        "repo": str(project),
+                        "state_file": str(state.relative_to(project)),
+                        "adapter": {"kind": "generic_project_goal_v0", "status": "connected"},
+                        "coordination": {},
+                        "authority_sources": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    runtime_root = tmp_path / "runtime"
+    initialize_canonical_source_fixture(runtime_root, "private-unscoped", state_path=state)
+    out_file = tmp_path / "withheld.html"
+
+    result = entrypoint_main(
+        [
+            "--registry", str(registry),
+            "--runtime-root", str(runtime_root),
+            "--format", "json", "dash", "generate",
+            "--goal-id", "private-unscoped", "--out", str(out_file),
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert result == 1
+    assert payload["ok"] is False
+    assert payload["boundary_ok"] is False
+    assert payload["write_performed"] is False
+    assert "html" not in payload
+    assert "projection" not in payload
+    assert not out_file.exists()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("blank_goal_id", ["", "   ", "\t\n"])
+@pytest.mark.parametrize("place_before", [False, True])
+def test_generate_rejects_explicit_blank_goal_id_without_writing_file(
+    tmp_path: Path,
+    capsys,
+    provider: str,
+    blank_goal_id: str,
+    place_before: bool,
+):
+    goals = []
+    for goal_id in ("unscoped-a", "unscoped-b"):
+        project = tmp_path / goal_id
+        state = project / ".loopx" / "goals" / goal_id / "ACTIVE_GOAL_STATE.md"
+        state.parent.mkdir(parents=True)
+        state.write_text(
+            "---\nstatus: active\nowner_mode: goal\n"
+            'objective: "Track an unscoped goal."\n---\n\n'
+            f"# {goal_id}\n\n## Agent Todo\n\n- [ ] Verify selector validation.\n",
+            encoding="utf-8",
+        )
+        goals.append(
+            {
+                "id": goal_id,
+                "status": "active",
+                "repo": str(project),
+                "state_file": str(state.relative_to(project)),
+                "adapter": {"kind": "generic_project_goal_v0", "status": "connected"},
+                "coordination": {},
+                "authority_sources": [],
+            }
+        )
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps({"schema_version": "0.1", "goals": goals}), encoding="utf-8"
+    )
+    runtime_root = tmp_path / "runtime"
+    for goal in goals:
+        initialize_canonical_source_fixture(
+            runtime_root,
+            goal["id"],
+            state_path=Path(goal["repo"]) / goal["state_file"],
+            provider=provider,
+        )
+    out_file = tmp_path / "report.html"
+    dash_args = (
+        ["dash", "--goal-id", blank_goal_id, "generate", "--out", str(out_file)]
+        if place_before
+        else ["dash", "generate", "--goal-id", blank_goal_id, "--out", str(out_file)]
+    )
+
+    result = entrypoint_main(
+        [
+            "--registry", str(registry),
+            "--runtime-root", str(runtime_root),
+            "--format", "json",
+            *dash_args,
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert result == 1
+    assert payload["ok"] is False
+    assert payload["error_code"] == "invalid_goal_id"
+    assert payload["write_performed"] is False
+    assert not out_file.exists()
+
+    # Omitting --goal-id keeps the fleet-wide default.
+    fleet_out = tmp_path / "fleet.html"
+    fleet_result = entrypoint_main(
+        [
+            "--registry", str(registry),
+            "--runtime-root", str(runtime_root),
+            "--format", "json",
+            "dash", "generate", "--out", str(fleet_out),
+        ]
+    )
+    fleet_payload = json.loads(capsys.readouterr().out)
+    assert fleet_result == 0
+    assert fleet_payload["ok"] is True
+    assert fleet_payload["focus_goal_id"] is None
+    assert fleet_payload["write_performed"] is True
+    assert fleet_payload["projection"]["overview"]["goal_count"] == 2
+    assert fleet_out.exists()
+
+
+@pytest.mark.parametrize("blank_goal_id", ["", "   "])
+@pytest.mark.parametrize(
+    "dash_args",
+    [
+        ["dash", "--goal-id"],
+        ["dash", "serve", "--goal-id"],
+    ],
+)
+def test_serve_rejects_explicit_blank_goal_id_before_starting_server(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+    blank_goal_id: str,
+    dash_args: list[str],
+):
+    called = False
+
+    def _fail_if_called(**_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("serve_dash must not be called for blank --goal-id")
+
+    monkeypatch.setattr(dash, "serve_dash", _fail_if_called)
+
+    result = entrypoint_main(
+        [
+            "--registry", str(tmp_path / "registry.json"),
+            "--runtime-root", str(tmp_path / "runtime"),
+            "--format", "json",
+            *dash_args,
+            blank_goal_id,
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert result == 1
+    assert called is False
+    assert payload["ok"] is False
+    assert payload["error_code"] == "invalid_goal_id"
+
+
+def test_serve_dash_rejects_blank_goal_id_before_binding_socket(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from loopx import dash_server
+
+    def _fail_bind(*_args, **_kwargs):
+        raise AssertionError("DashHTTPServer must not bind for blank goal_id")
+
+    monkeypatch.setattr(dash_server, "DashHTTPServer", _fail_bind)
+
+    with pytest.raises(ValueError, match="non-empty goal id"):
+        serve_dash(
+            registry_path=tmp_path / "registry.json",
+            runtime_root_override=str(tmp_path / "runtime"),
+            host="127.0.0.1",
+            port=0,
+            goal_id="   ",
+        )

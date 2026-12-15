@@ -6,12 +6,44 @@ reuse inbox request and exact Goal-instance admission, never Todo authority.
 
 from __future__ import annotations
 
+
 from ...control_plane.todos.list_readback import list_goal_todos
 from ..runtime.public_safety import public_safe_compact_text
 from ..todos.contract import TODO_ID_PATTERN
 from ..content_digest import ENVELOPED_SHA256_PATTERN
 from .inbox import _entry, _now, _receipt, _request_lock, _root, _write
 from .goal_instance_scope import collaboration_goal_scope, decide_collaboration_lifecycle
+
+
+def followup_todos(scope, root, original, todo_ids):
+    """Read gates under the caller's Goal lifetime and original request locks."""
+    core = _request_todos(scope, root, original, todo_ids)
+    if scope.exact and any(tid not in core for tid in todo_ids):
+        raise ValueError("linked follow-up Todo is unavailable")
+    return core
+
+
+def _request_todos(scope, root, original, todo_ids, *, cached_todos=None):
+    """Resolve links and reminders against the same read-only Goal authority."""
+    if not scope.exact:
+        return _core_todos(scope.registry_path, root, scope.goal_id, todo_ids=todo_ids, cached_todos=cached_todos)
+
+    from ..coordination.local_authority import LocalCoordinationAuthorityUnavailable, read_canonical_todos_if_promoted
+    from .goal_instance_scope import registered_request_root
+
+    ref = original.get("goal_ref")
+    if not ref or ref != scope.current_goal_ref:
+        raise ValueError("original request Goal authority is unavailable")
+    registered_request_root(scope.registry_path, root)
+    # Exact snapshots include completed work. Missing IDs remain unknown.
+    if cached_todos is not None:
+        return cached_todos
+    try:
+        snapshot = read_canonical_todos_if_promoted(runtime_root=root, goal_id=scope.goal_id, goal_ref=ref)
+    except LocalCoordinationAuthorityUnavailable as exc:
+        # Match ordinary handoff admission before any reminder is recorded.
+        raise ValueError("Core Todo authority unavailable") from exc
+    return {todo["todo_id"]: todo for todo in snapshot["todos"]}
 
 
 def _core_todos(registry_path, root, goal_id, *, todo_ids=(), cached_todos=None):
@@ -68,7 +100,7 @@ def read_linked_work(
                 admission = decide_collaboration_lifecycle(scope, operation="inbox_observe", record=item)
                 todos_cache[cache_key] = (
                     None if admission.get("kind") == "omit"
-                    else _core_todos(registry_path, root, gid, todo_ids=tids, cached_todos=core)
+                    else _request_todos(scope, root, item, tids, cached_todos=core)
                 )
         except (OSError, ValueError, RuntimeError):
             todos_cache[cache_key] = None
@@ -165,7 +197,7 @@ def link(
         record=row,
     )
     if todo_ids:
-        rows = _core_todos(registry_path, root, goal_id, todo_ids=todo_ids)
+        rows = _request_todos(scope, root, row, todo_ids)
         for tid in todo_ids:
             todo = rows.get(tid) or {}
             if todo.get("claimed_by") != agent_id and todo.get("bound_agent") != agent_id:

@@ -419,13 +419,14 @@ result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))
 if selecting:
     # Preserve the exact host message, including ambiguous or invalid JSON.
     supplement = os.environ["FAKE_CODEX_SELECTION"]
+final_text = supplement or os.environ.get("FAKE_CODEX_RAW_FINAL", json.dumps(result))
 
 _send({
     "method": "item/completed",
     "params": {
         "threadId": thread_id,
         "turnId": "turn-1",
-        "item": {"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": supplement or json.dumps(result)},
+        "item": {"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": final_text},
     },
 })
 _send({
@@ -863,10 +864,15 @@ def test_agent_resume_rejects_changed_profile_before_launch(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("case", ["new", "empty-table", "nested", "foreign", "changed-setting", "explicit-trust", "read-only", "resume"])
 def test_agent_turn_checks_the_codex_profile_loaded_at_native_open(tmp_path, monkeypatch, case):
+    from loopx.workflow_skill_install import ensure_turn_codex_workflow_skills
+
     executable, log = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
     home = tmp_path / "codex"
     home.mkdir()
+    # Measure the native open against a prepared home. Installation has
+    # separate coverage and should not consume the session's launch deadline.
+    assert ensure_turn_codex_workflow_skills(home)["ok"]
     config = home / "config.toml"
     monkeypatch.setenv("CODEX_HOME", str(home))
     repo = tmp_path / "project"

@@ -1,7 +1,7 @@
 import type { TurnStep } from '../../../../../../loopx/control_plane/presentation/turn_step_contract.ts';
 
 /** Read-only subset of the existing Core TurnStep DTO. No raw reasoning or new fields. */
-export type ManagerWorkStep = Pick<TurnStep, 'id' | 'kind' | 'state' | 'title' | 'verb' | 'detail' | 'exit_code' | 'duration_ms' | 'count'> & {
+export type ManagerWorkStep = Pick<TurnStep, 'id' | 'kind' | 'state' | 'title' | 'verb' | 'detail' | 'exit_code' | 'duration_ms' | 'count' | 'reasoning_summary'> & {
   /** Visible answer text that preceded this action. Never supplied by a tool. */
   note?: string;
 };
@@ -82,14 +82,20 @@ export function recordManagerWorkStep(
 ): boolean {
   if (!value || typeof value !== 'object') return false;
   const raw = value as Record<string, unknown>;
-  // Reasoning remains on the existing activity-label path, not this detail reader.
+  // Only Core's explicit, bounded summary is displayable. Never infer one from a label or raw content.
+  const summary = raw.kind === 'reasoning' && raw.reasoning_summary === true;
   if (typeof raw.kind !== 'string' || typeof raw.state !== 'string'
-    || !['command', 'tool', 'search', 'file_change'].includes(raw.kind)
+    || (!summary && !['command', 'tool', 'search', 'file_change'].includes(raw.kind))
     || !['running', 'completed', 'failed'].includes(raw.state)
     || typeof raw.id !== 'string' || !raw.id || raw.id.length > 160
     || !fitsStepText(raw.title, 200)
     || (raw.detail !== undefined && !fitsStepText(raw.detail, 4200))) return false;
-  const step: ManagerWorkStep = {
+  const detail = typeof raw.detail === 'string' ? raw.detail : '';
+  if (summary && !detail.trim()) return false;
+  const step: ManagerWorkStep = summary ? {
+    id: raw.id, kind: 'reasoning', state: raw.state as ManagerWorkStep['state'], title: '',
+    reasoning_summary: true, detail,
+  } : {
     id: raw.id, kind: raw.kind as ManagerWorkStep['kind'], state: raw.state as ManagerWorkStep['state'], title: raw.title,
     ...(typeof raw.verb === 'string' && ['read', 'search', 'list', 'run'].includes(raw.verb)
       ? { verb: raw.verb as ManagerWorkStep['verb'] } : {}),
@@ -101,7 +107,8 @@ export function recordManagerWorkStep(
   if (retention?.omitted(step)) return false;
   const previous = steps.get(step.id);
   if (!previous) {
-    const boundary = !retention?.uncertain;
+    // A summary arriving after the last command must not consume the final answer.
+    const boundary = !summary && !retention?.uncertain;
     const visible = boundary ? note.slice(0, WORK_NOTE_LIMIT).trim() : '';
     if (visible) step.note = note.length > WORK_NOTE_LIMIT ? visible + '…' : visible;
     steps.set(step.id, step);
@@ -113,6 +120,11 @@ export function recordManagerWorkStep(
     retention?.retain(steps, step);
   }
   return false;
+}
+
+/** A summary separates runs but has no action, failure or tool status of its own. */
+export function workActions(steps: readonly ManagerWorkStep[]) {
+  return steps.filter(step => step.kind !== 'reasoning');
 }
 
 /** Compaction checkpoints must never promote arbitrary fields to visible step detail. */

@@ -208,6 +208,7 @@ export function StewardBoard({
   };
 
   const runBatchBacklogReview = async (action: StewardBatchReviewAction) => {
+    const turns = new Map(model.pendingReview.staleBacklog.map(entry => [entry.taskId, entry.item.turnId]));
     const taskIds = model.pendingReview.staleBacklog
       .map((entry) => entry.taskId)
       .filter((id): id is string => Boolean(id));
@@ -234,6 +235,8 @@ export function StewardBoard({
           chunk,
           action,
           action === 'dismiss' ? 'stale_backlog_batch_dismiss' : 'stale_backlog_batch_accept',
+          chunk.every(id => turns.get(id) === undefined) ? undefined
+            : Object.fromEntries(chunk.map(id => [id, turns.get(id) ?? null])),
         );
         updatedCount += res.updated.length;
         skippedCount += res.skipped.length;
@@ -711,7 +714,7 @@ export function StewardBoard({
             disabled={isBusy}
             onClick={() =>
               void runRowAction(entry.id, () =>
-                api!.stewardReviewTask(entry.taskId!, { action: 'accept' }),
+                api!.stewardReviewTask(entry.taskId!, { expectedLastTurnId: entry.item.turnId, action: 'accept' }),
               )
             }
           >

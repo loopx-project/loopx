@@ -808,6 +808,16 @@ steward and attached entrypoints retain their original identities and workers.
 Registration removal, Goal stop, a changed lifetime or a mismatched workspace
 refuses continued execution rather than transferring the conversation.
 
+To open recent messages with the registered member, send
+`GET /api/chat/sessions?goal_id=…&managed_agent_id=…&session_id=…` with
+`X-LoopX-Managed-History` set to the JSON-encoded Goal instance and
+`X-LoopX-Managed-History-Limit: 20`. The optional limit uses the existing
+1–200 message range. Follow `history.message_page.prev_cursor` on the same
+Session's history endpoint with `message_order=tail`, `message_limit` and
+`message_cursor`. Without a limit, existing callers still receive the full
+snapshot. A limit alone never opts into history. Check the current member
+binding on each open and handle older servers that omit the page or history.
+
 This is an API/host lifecycle slice, **not** the finished Agent workspace
 entry or arbitrary periodic-task journey. The Agent view still needs to expose this
 binding alongside attached sources, including all original history and honest

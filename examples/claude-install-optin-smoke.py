@@ -87,6 +87,7 @@ def main() -> int:
                 "LOOPX_SHELL_PROFILE": str(home / ".zshrc"),
                 "LOOPX_INSTALL_CANARY": "0",
                 "LOOPX_INSTALL_SKILL": "0",
+                "LOOPX_INSTALL_WORKBENCH": "0",
                 "LOOPX_PROMOTE_DEFAULT": "1",
                 "LOOPX_PYTHON": sys.executable,
             }

@@ -149,9 +149,10 @@ def _admitted(args: argparse.Namespace, *, deadline: float | None = None) -> boo
         env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
     )
     observation = json.loads(read.stdout)
-    if not isinstance(observation, dict) or type(observation.get("should_run")) is not bool:
+    should_run = observation.get("should_run") if isinstance(observation, dict) else None
+    if not isinstance(should_run, bool):
         raise ValueError("scheduler observation requires a boolean admission decision")
-    return observation["should_run"]
+    return should_run
 
 
 class _WatchdogRoute(NamedTuple):
@@ -980,8 +981,9 @@ def _step_user_input_text(step: Mapping[str, Any]) -> str | None:
         items = user_input.get("items")
         if isinstance(items, list):
             for entry in items:
-                if isinstance(entry, Mapping) and isinstance(entry.get("text"), str) and entry["text"]:
-                    return entry["text"]
+                item_text = entry.get("text") if isinstance(entry, Mapping) else None
+                if isinstance(item_text, str) and item_text:
+                    return item_text
     text = step.get("text")
     return text if isinstance(text, str) and text else None
 
@@ -1284,12 +1286,13 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         confirmed_unsent = _is_confirmed_unsent_error(exc)
         with _state(args) as state:
             current_inflight = state.get("inflight_inbox_wake")
-            inflight_matches = (
-                isinstance(current_inflight, dict)
-                and current_inflight.get("prompt_sha256") == prompt_sha256
+            matching_wake = (
+                current_inflight
+                if isinstance(current_inflight, dict) and current_inflight.get("prompt_sha256") == prompt_sha256
+                else None
             )
             if confirmed_unsent:
-                if inflight_matches:
+                if matching_wake is not None:
                     state.pop("inflight_inbox_wake", None)
                 if state.get("last_wake_reservation_id") == wake_reservation_id:
                     for key in wake_fields:
@@ -1297,8 +1300,8 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
                             state[key] = prior_snapshot[key]
                         else:
                             state.pop(key, None)
-            elif inflight_matches:
-                current_inflight["state"] = "ambiguous"
+            elif matching_wake is not None:
+                matching_wake["state"] = "ambiguous"
         return {
             "ok": False,
             "action": "send_failed",

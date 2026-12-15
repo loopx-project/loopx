@@ -47,6 +47,20 @@ test("a managed work identity is registration-bound and never chosen from the ex
     {workspace_repair: {...repair.workspace_repair, should_run: false}}]) {
     assert.throws(() => admitManagedSessionTurn({...repair, ...changed}));
   }
+  const opening = {executor: "agy-cli", session_id: session.session_id, goal_instance_id: "original",
+    registered_repository: repair.registered_repository, workspace_repair: repair.workspace_repair};
+  const first = {...input, opening_worktree: opening};
+  assert.deepEqual(admitManagedSessionIdentity(first), {...identity, prepare_worktree: true});
+  for (const changed of [{session}, {request}, {turn: {}}, {managed_agent_id: "reviewer"}, {goal_active: false},
+    {goal: {...goal, registered_agents: ["writer"]}}]) {
+    assert.throws(() => admitManagedSessionIdentity({...first, ...changed}));
+  }
+  for (const changed of [{session_id: "../other"}, {executor: "codex"}, {goal_instance_id: "later"},
+    {registered_repository: "other"}, {workspace_repair: undefined},
+    {workspace_repair: {...opening.workspace_repair, workspace_repair_allowed: false}},
+    {workspace_repair: {...opening.workspace_repair, should_run: false}}]) {
+    assert.throws(() => admitManagedSessionIdentity({...input, opening_worktree: {...opening, ...changed}}));
+  }
   for (const mismatch of [{session}, {request}, {observed_worktree: undefined}, {observed_worktree: "/elsewhere"},
     {session: {...scoped.session, managed_workspace_path: path}}]) {
     assert.throws(() => admitManagedSessionTurn({...scoped, ...mismatch}));
@@ -57,6 +71,15 @@ test("a managed work identity is registration-bound and never chosen from the ex
   const automatic = {...params, session: {...session, continue_goal: true}, request: selection};
   assert.deepEqual(admitManagedSessionTurn(automatic).actor, request.actor);
   assert.throws(() => admitManagedSessionTurn({...automatic, session}));
+  const proof = {frontier_revision: "1".repeat(64) + ":3", held_advancement_digest: "a".repeat(64)};
+  const review = {...request, idle_delegation: proof, turn_instance_id: "managed-session.replan." + digest};
+  assert.deepEqual(admitManagedSessionTurn({...automatic, request: review}).actor, request.actor);
+  assert.throws(() => admitManagedSessionTurn({...params, request: review}));
+  for (const change of [{todo_id: "todo_a"}, {idle_delegation: {...proof, frontier_revision: "1".repeat(64) + ":0"}},
+    {idle_delegation: {...proof, held_advancement_digest: null}},
+    {idle_delegation: "invalid"}, {turn_instance_id: selection.turn_instance_id}, {creation_request: {}}]) {
+    assert.throws(() => admitManagedSessionTurn({...automatic, request: {...review, ...change}}));
+  }
   for (const change of [{turn_instance_id: "different"}, {todo_id: "todo_a"}, {advancement_choices: {}},
       {advancement_choices: {...revisions, todo_a: null}}, {advancement_choices: {todo_a: revisions.todo_a}}]) {
     assert.throws(() => admitManagedSessionTurn({...automatic, request: {...selection, ...change}}));
@@ -937,6 +960,40 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
   const check = (change = {}) => admitManagedSessionTurn({goal, session, request, goal_active: true,
     queued_turn_count: 0, continuation_retry: {...basis, ...change}}).retry_allowed;
   assert.equal(check(), true);
+  // The original worker did not invoke even the selection model. The next
+  // automatic check may repeat admission for exactly the same obligation.
+  for (const [host, endpoint, adapter_kind] of [
+    ["oar", "agy-cli", "oar_runtime"], ["ark-managed-agent", "ark-managed-agent", "ark_managed_agent"],
+    ["codex-app-server", "codex", "codex_app_server"],
+  ]) {
+    const current = {...request, host};
+    const worker = {...session, agent_id: endpoint, executor_endpoint_id: endpoint, adapter_kind};
+    const refusal = {...lock, error_code: "quota_canonical_source_changed"};
+    const retry = (result = {}, change = {}, observed = {}) => admitManagedSessionTurn({
+      goal, session: worker, request: current, goal_active: true, queued_turn_count: 0,
+      continuation_retry: {...basis, prior: {...prior, loopx_request: current, automatic_advancement: true,
+        response: {native_loopx: {...refusal, ...result}}, ...change}, ...observed},
+    }).retry_allowed;
+    assert.equal(retry(), true);
+    assert.equal(retry(lock), true);
+    for (const patch of [
+      {error_code: "other"}, {effects_scope: "replayed"}, {receipt: {}}, {resume_turn_key: "recorded"},
+      {quota_slot_spend_count: 1}, {replayed: 1}, {agent_selection: {host_invoked: true}}, {agent_selection: {todo_id: "todo_a"}},
+      ...Object.keys(effects).map(key => ({effects: {...effects, [key]: true}})),
+    ]) assert.equal(retry(patch), false);
+    for (const patch of [
+      {automatic_advancement: false}, {automatic_advancement: undefined}, {upstream_turn_id: "started"},
+      {loopx_request: {...current, host: "other"}}, {delta_count: 1},
+    ]) assert.equal(retry({}, patch), false);
+    for (const patch of [{journal: "unknown"}, {journal: "zero_write"}, {cooled: false}, {obligation: null}, {obligation: "other"}]) {
+      assert.equal(retry({}, {}, patch), false);
+    }
+    if (host !== "codex-app-server") {
+      assert.equal(retry(lock, {automatic_advancement: false}), false);
+      assert.equal(retry({}, {status: "failed", error_code: "model_auth_unavailable", response: null,
+        first_event_at: null, started_at: null}), false);
+    }
+  }
   const interrupted = {...prior, status: "failed", error_code: "model_auth_unavailable",
     started_at: null, first_event_at: null, response: null};
   assert.equal(check({prior: interrupted}), true);
@@ -945,6 +1002,24 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
     assert.equal(check({prior: {...interrupted, ...patch}}), false);
   }
   assert.equal(check({prior: interrupted, journal: "zero_write"}), false);
+
+  const review = (suffix: string, previous: object, automatic: unknown = true, obligation = "due") => {
+    const attempt = {...request, turn_instance_id: request.turn_instance_id + suffix};
+    return admitManagedSessionTurn({goal, session, request: attempt, goal_active: true, queued_turn_count: 0,
+      continuation_retry: {...basis, obligation, prior: {...previous, client_turn_id: prior.client_turn_id + suffix,
+        automatic_advancement: automatic, loopx_request: attempt}}}).retry_allowed;
+  };
+  for (const previous of [prior, interrupted]) {
+    assert.equal(review(".review.12", previous), true);
+    assert.equal(review(".review.12", previous, true, "other"), false);
+    for (const automatic of [false, 1, "true", null]) assert.equal(review(".review.12", previous, automatic), false);
+    for (const suffix of [".review.0", ".review.01", ".review.9007199254740992", ".review.1.review.1",
+      ".review.1.admission-retry", ".review.1.precommit-retry.precommit-retry"]) {
+      assert.equal(review(suffix, previous), false);
+    }
+  }
+  assert.equal(review(".review.12.precommit-retry", interrupted), true);
+  assert.equal(review(".review.12.precommit-retry", prior), false);
 
   // A pre-execution timeout can predate automatic worktree isolation.
   // Retain the old actor for proof only. The new request uses the observed directory.
@@ -961,6 +1036,7 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
     continuation_retry: {prior: {...before, ...priorChange}, cooled: true, before_start: true, journal: "absent", ...change},
   }).retry_allowed;
   assert.equal(migrated(), true);
+  assert.equal(migrated({response: {native_loopx: {...lock, error_code: "quota_canonical_source_changed"}}}), false);
   // Only automatic submission can carry a validated set of choices. A
   // caller can pick a similar operation ID for an explicit single Todo.
   assert.equal(migrated({automatic_advancement: undefined}), true);

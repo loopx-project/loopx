@@ -368,7 +368,10 @@ def register_turn_commands(
     recovery.add_argument(
         "--retry-failed-turn",
         action="store_true",
-        help="Retry a failed transaction from its last side-effect-safe phase.",
+        help=(
+            "Retry a failed transaction from its last side-effect-safe phase. "
+            "Use --resume-turn-key with the original key to avoid planning a new Turn."
+        ),
     )
     resume = recovery.add_mutually_exclusive_group()
     resume.add_argument(

@@ -487,6 +487,8 @@ class ZcodeSession implements AgentSession {
         if (this.active !== active) return;
         const target = snapshot.session?.target ?? snapshot.projection?.target;
         this.noteTarget(target);
+        // The first prompt can finish while native Goal verification still owns the session.
+        if (event.reason === 'prompt_completed' && this.goalActive) return;
         active.hooks.emit({ type: 'message.delta', data: { text: `\n\n${goalSummary(target)}` } });
         this.finish(event.reason.endsWith('_failed') ? { stopReason: 'error', error: active.error ?? 'zcode 目标执行失败' }
           : { stopReason: target?.status === 'paused' ? 'cancelled' : 'end_turn' });

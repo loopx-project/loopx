@@ -7,6 +7,7 @@ import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 import {FRESH_PATH_DISPOSITIONS, requiredSemanticOutcomes} from "./replan_semantics.ts";
 import {readReplanSnapshot} from "./replan_history_snapshot.ts";
+import {GOAL_OUTCOMES_SCHEMA} from "../goals/outcome_requirements.ts";
 import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
 import {normalizeGoalPathDelta} from "../goals/vision_checkpoint.ts";
 import {readQuotaSettlementSnapshot, settledTodoWritebackFromSnapshot, validateQuotaSettlementScope} from "../quota/settlement_readback.ts";
@@ -179,6 +180,42 @@ export function projectCoreGoal(value: unknown): JsonObject {
     ...(facts.goal_read_action == null ? {} : {
       read_action: requireNonEmptyString(facts.goal_read_action, "goal_facts.goal_read_action"),
     })};
+}
+
+/** A peer can refresh its own unverified review citations during a long
+ * Turn. Keep the shared decision and its factual basis in the identity.
+ * The full contract remains visible and is still checked at settlement. */
+function reviewCoreBasis(core: JsonObject, agent: string | null): JsonObject {
+  const acceptance = objectOrNull(core.acceptance_contract);
+  const ledger = objectOrNull(acceptance?.outcome_requirements);
+  if (!agent || ledger?.schema_version !== GOAL_OUTCOMES_SCHEMA || ledger.current_lifetime !== true
+      || !Array.isArray(ledger.outcomes)) return core;
+  let projected = false;
+  const outcomes = ledger.outcomes.map(value => {
+    const row = objectOrNull(value);
+    if (!row || typeof row.owner_agent_id !== "string" || !row.owner_agent_id || row.owner_agent_id === agent
+        || !Array.isArray(row.requirements)) return value;
+    let reviewed = false;
+    const requirements = row.requirements.map(item => {
+      const requirement = objectOrNull(item);
+      const review = objectOrNull(requirement?.agent_review);
+      // The outcome owner projects basis_current for both whole reviews
+      // and item patches. Only a patch necessarily carries its own digest.
+      const basis = review?.basis_digest === undefined ? row.basis_digest : review.basis_digest;
+      if (requirement?.status !== "unverified" || review?.independently_verified !== false
+          || review.basis_current !== true || typeof basis !== "string" || !BARE_SHA256_PATTERN.test(basis)) return item;
+      const {note: _note, evidence_refs: _refs, ...decision} = review;
+      reviewed = true;
+      return {...requirement, agent_review: decision};
+    });
+    if (!reviewed) return value;
+    projected = true;
+    const {revision: _revision, ...outcome} = row;
+    return {...outcome, requirements};
+  });
+  if (!projected) return core;
+  const {revision: _revision, ...shared} = ledger;
+  return {...core, acceptance_contract: {...acceptance, outcome_requirements: {...shared, outcomes}}};
 }
 
 /** Recognize the historical decision shape used by existing references. */
@@ -1445,6 +1482,7 @@ export function projectReplanContext(
   const metaGoalProjection = agent && request.todo_items != null
     ? projectTodoMetaGoals(rows, request, goal, agent, settled, measurements, workYardsticks) : undefined;
   const todoMetaGoals = metaGoalProjection?.entries ?? [];
+  let reviewDigest: string | undefined;
   let todoBacklogHygiene: JsonObject | null = null;
   if (request.todo_items != null) {
     const todoItems = objects(request.todo_items, "Todo source");
@@ -1473,7 +1511,7 @@ export function projectReplanContext(
           max_findings: 16,
         },
         prior_triaged_digests: priorTriagedDigests,
-      }) as unknown as JsonObject;
+      }, value => { reviewDigest = value; }) as unknown as JsonObject;
     } catch (error) {
       throw new EffectRuntimeRequestError(
         error instanceof Error ? error.message : String(error),
@@ -1494,15 +1532,14 @@ export function projectReplanContext(
   // decision identity on its existing question and qualified history refs.
   const metaGoalBasis = todoMetaGoals.map(({current_passing_verification_ref: _passingRef, ...entry}) => ({...entry,
     evidence: (entry.evidence as JsonObject[]).map(({measurement_preview: _measurements, verification_result: _verification, ...evidence}) => evidence)}));
-  const contextId = "replan-context-" + digest({goal, agent, obligationId, core, ledger, shown, frontier,
+  const contextId = "replan-context-" + digest({goal, agent, obligationId, core: reviewCoreBasis(core, agent), ledger, shown, frontier,
     ...(evidenceReadTemplate ? {evidence_read_action_template: evidenceReadTemplate} : {}),
     stride_strategy: strideStrategy,
     ...(followthrough ? {decision_followthrough: followthrough} : {}),
     ...(backlogReview && reviewRevision ? {backlog_review_revision: backlogReview.frontier_revision} : {}),
     ...(metaGoalBasis.length ? {todo_meta_goals: metaGoalBasis} : {}),
     ...(exploreBasis ? {explore_basis: exploreBasis} : {}),
-    ...(triageRecommended && typeof todoBacklogHygiene?.summary_digest === "string"
-      ? {todo_backlog_hygiene_digest: todoBacklogHygiene.summary_digest} : {})});
+    ...(triageRecommended && reviewDigest ? {todo_backlog_hygiene_digest: reviewDigest} : {})});
   const context: JsonObject = {
     schema_version: CONTEXT_SCHEMA, context_id: contextId, goal_id: goal, agent_id: agent,
     obligation_id: obligationId, evidence_source: "compact_run_history", delivery: "host_projected",

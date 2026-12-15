@@ -1,0 +1,295 @@
+"""One launchd listener for compatible immutable Chat releases on the same host."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import urlsplit
+
+from ..file_lock import write_json_atomic
+from ..runtime_activation import RuntimeActivationDeferred
+from ..release_manifest import release_runtime_identity
+from .chat_generation import WORKER_FD, Message, receive, send
+
+BINDING = "LOOPX_CHAT_ROLLING_BINDING"
+
+
+def directory(binding: str) -> Path:
+    if not re.fullmatch("[a-f0-9]{32}", binding):
+        raise ValueError("invalid Chat rolling binding")
+    path = Path.home() / ".loopx" / "chat-hosts" / binding
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if path.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("invalid Chat rolling directory")
+    return path
+
+
+def _launcher(releases: Path, identity: Message) -> Path:
+    name = identity.get("release_id")
+    if (releases.name != "releases" or not isinstance(name, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name)):
+        raise ValueError("invalid Chat release")
+    root = releases / name
+    launcher = root / "scripts/loopx"
+    if (launcher.resolve(strict=True) != launcher or not (root / "loopx/hosts/chat_rollout.py").is_file()
+            or not identity.get("source_revision") or release_runtime_identity(root) != identity):
+        raise ValueError("unverified Chat release")
+    return launcher
+
+
+def _control(binding: str, request: Message) -> Message:
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(45)
+        client.connect(str(directory(binding) / "control"))
+        send(client, request)
+        try:
+            response = receive(client)
+            if response.get("deferred"):
+                raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"])
+            return response
+        except TimeoutError as exc:
+            raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"]) from exc
+        except EOFError as exc:
+            raise RuntimeError("Chat generation unavailable") from exc
+
+
+def check_roll(binding: str, pid: int, identity: Message) -> None:
+    # Advisory only. Never send the activation key to an older listener.
+    # Its unknown-request response still requires the full verified switch.
+    response = _control(binding, {"pid": pid, "check_identity": identity})
+    if response not in ({"checked": identity}, {"ready": None}):
+        raise RuntimeError("Chat generation check unavailable")
+
+
+def request_roll(binding: str, pid: int, identity: Message) -> None:
+    if _control(binding, {"pid": pid, "identity": identity}) != {"ready": identity}:
+        raise RuntimeError("Chat generation not activated")
+
+
+class _Generation:
+    def __init__(self, releases: Path, identity: Message, args: list[str]):
+        launcher = _launcher(releases, identity)
+        self.identity = identity
+        self.channel, child = socket.socketpair()
+        self.channel.settimeout(45)
+        with child:
+            env = {k: v for k, v in os.environ.items()
+                   if k not in {BINDING, "LOOPX_RELEASE_ROOT", "PYTHONPATH", "LOOPX_CHAT_ROLLING"}}
+            env[WORKER_FD] = str(child.fileno())
+            env["LOOPX_PYTHON"] = sys.executable
+            self.process = subprocess.Popen([str(launcher), *args], env=env, pass_fds=(child.fileno(),))
+        try:
+            if receive(self.channel) != {"protocol": 1, "identity": identity}:
+                raise ValueError("Chat worker identity mismatch")
+        except BaseException:
+            self.close()
+            raise
+
+    def dispatch(self, conn: socket.socket) -> None:
+        socket.send_fds(self.channel, [b"H"], [conn.fileno()])
+        if self.channel.recv(1) != b"H":
+            raise ConnectionError("Chat worker did not acknowledge the connection")
+
+    def command(self, op: bytes, sessions: list[str] | None = None) -> Message:
+        self.channel.sendall(op)
+        if sessions is not None:
+            send(self.channel, {"sessions": sessions})
+        return receive(self.channel)
+
+    def close(self) -> None:
+        self.channel.close()
+        # Reap separately. An old handler can still be closing its transport.
+        threading.Thread(target=self.process.wait, daemon=True).start()
+
+
+def _session_route(conn: socket.socket) -> str | None:
+    # A routing hint only. Authentication, authorization and parsing stay in
+    # the original HTTP handler. Never consume, log or reconstruct requests.
+    deadline = time.monotonic() + 3
+    try:
+        conn.settimeout(3)
+        while True:
+            line = conn.recv(4096, socket.MSG_PEEK)
+            if not line or len(line) >= 4096 or b"\n" in line or time.monotonic() >= deadline:
+                break
+            time.sleep(.005)
+        method, target, _ = line.split(b"\n", 1)[0].decode("ascii").split()
+        parts = urlsplit(target).path.strip("/").split("/")
+        if (len(parts) >= 4 and parts[:3] == ["api", "chat", "sessions"]
+                and (method == "GET" or parts[-1] in {"interrupt", "steer"})):
+            return parts[3]
+    except (ValueError, OSError):
+        pass
+    finally:
+        conn.settimeout(None)
+    return None
+
+
+class _Listener:
+    def __init__(self, releases: Path, args: list[str], pin: Path, initial: Message):
+        self.releases, self.args, self.pin = releases, args, pin
+        self.lock = threading.Lock()
+        self.active = _Generation(releases, initial, args)
+        self.previous: _Generation | None = None
+        self.owned: set[str] = set()
+        self.pending: set[str] = set()
+        self.active.command(b"I")
+
+    def route(self, conn: socket.socket) -> None:
+        with conn:
+            with self.lock:
+                if not self.previous:
+                    self.active.dispatch(conn)
+                    return
+            sid = _session_route(conn)
+            with self.lock:
+                if sid and sid in self.owned:
+                    self._drain()
+                worker = self.previous if self.previous and sid in self.owned else self.active
+                worker.dispatch(conn)
+
+    def accept(self, listener: socket.socket) -> None:
+        while True:
+            conn, _ = listener.accept()
+            threading.Thread(target=self.route, args=(conn,), daemon=True).start()
+
+    def census(self, state: Message) -> None:
+        owned = set(state["owned"])
+        self.pending.update(self.owned - owned)
+        self.pending.update(state["wake"])
+        self.owned = owned
+
+    def _drain(self) -> None:
+        if self.previous is None:
+            return
+        try:
+            state = self.previous.command(b"S")
+        except (EOFError, ConnectionError):
+            # Never tear down the healthy successor with its predecessor.
+            self.pending.update(self.owned)
+            self.owned.clear()
+        else:
+            self.census(state)
+            if self.owned or state["busy"]:
+                return
+        self.previous.close()
+        self.previous = None
+
+    def advance(self) -> None:
+        with self.lock:
+            self._drain()
+            try:
+                if self.active.process.poll() is not None:
+                    raise EOFError
+                if self.pending:
+                    batch = sorted(self.pending)[:128]
+                    retry = self.active.command(b"W", batch)["retry"]
+                    self.pending.difference_update(batch)
+                    self.pending.update(retry)
+            except (EOFError, ConnectionError):
+                # A worker failure never grants permission to stop the other
+                # generation or replay an accepted Turn.
+                self.active.close()
+                replacement = _Generation(self.releases, self.active.identity, self.args)
+                replacement.command(b"F" if self.previous else b"I")
+                self.active = replacement
+
+    def check(self, identity: Message) -> None:
+        if self.previous and identity != self.active.identity:
+            raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"])
+
+    def switch(self, identity: Message) -> None:
+        self.check(identity)
+        if identity == self.active.identity:
+            return
+        candidate = _Generation(self.releases, identity, self.args)
+        try:
+            # Continue serving on the old worker while scheduled callbacks
+            # finish. Only the claim barrier and commit serialize with ingress.
+            with self.lock:
+                state = self.active.command(b"D")
+            while not state["background_stopped"]:
+                time.sleep(.1)
+                with self.lock:
+                    state = self.active.command(b"S")
+            with self.lock:
+                old = self.active
+                self.census(old.command(b"R"))
+                self.previous = old
+                try:
+                    write_json_atomic(self.pin, identity, mode=0o600, fsync_directory=True)
+                    candidate.command(b"A")
+                except (OSError, EOFError, ValueError):
+                    # Retired claims are irreversible. Recover the last known
+                    # release as a fresh worker, preserving old live controls.
+                    self.active = _Generation(self.releases, old.identity, self.args)
+                    self.active.command(b"A")
+                    write_json_atomic(self.pin, old.identity, mode=0o600, fsync_directory=True)
+                    raise
+                self.active = candidate
+        finally:
+            if self.active is not candidate:
+                candidate.close()
+
+
+def serve_supervised(host: str, port: int, *, root: Path = Path(__file__).resolve().parents[2]) -> None:
+    from ..status_server import is_loopback_host
+    if not is_loopback_host(host) or "--no-open" not in sys.argv:
+        raise ValueError("rolling Chat requires a headless loopback service")
+    path = directory(os.environ.pop(BINDING))
+    pin = path / "active.json"
+    initial = json.loads(pin.read_text(encoding="utf-8")) if pin.exists() else release_runtime_identity(root)
+    args = [arg for arg in sys.argv[1:] if arg != "--replace-existing-loopx-chat"]
+    address = path / "control"
+    with socket.create_server((host, port), backlog=128) as listener, socket.socket(socket.AF_UNIX) as control:
+        address.unlink(missing_ok=True)
+        control.bind(str(address))
+        control.listen(1)
+        control.settimeout(.3)
+        router = _Listener(root.parent, args, pin, initial)
+        pump = threading.Thread(target=router.accept, args=(listener,), daemon=True)
+        pump.start()
+        try:
+            while pump.is_alive():
+                router.advance()
+                try:
+                    client, _ = control.accept()
+                except TimeoutError:
+                    continue
+                with client:
+                    client.settimeout(3)
+                    try:
+                        request = receive(client)
+                        probe = "check_identity" in request
+                        key = "check_identity" if probe else "identity"
+                        identity = request.get(key)
+                        if (request.get("pid") != os.getpid() or set(request) != {"pid", key}
+                                or not isinstance(identity, dict)):
+                            raise ValueError("unexpected Chat owner")
+                        try:
+                            if probe:
+                                router.check(identity)
+                            else:
+                                router.switch(identity)
+                        except RuntimeActivationDeferred:
+                            send(client, {"deferred": True})
+                        else:
+                            send(client, {"checked": identity} if probe else {"ready": router.active.identity})
+                    except (OSError, EOFError, ValueError):
+                        try:
+                            send(client, {"ready": None})
+                        except OSError:
+                            pass
+                        continue
+            raise RuntimeError("Chat listener or generation exited")
+        finally:
+            router.active.close()
+            if router.previous:
+                router.previous.close()

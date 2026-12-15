@@ -750,10 +750,13 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                     from .antigravity_adapter import (
                         discover_antigravity_language_server,
                         probe_cascade_idle,
-                        resolve_antigravity_model_placeholder,
                     )
                     from .antigravity_discovery import read_discovered_model_configs
-                    from .model_settings import native_adapter_configuration
+                    from .model_settings import (
+                        antigravity_resume_config,
+                        native_adapter_configuration,
+                        resolve_antigravity_configured_model,
+                    )
 
                     discovered = discover_antigravity_language_server(
                         deadline=time.monotonic() + 3.0,
@@ -771,13 +774,6 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                         if allocation is not None and allocation.get("executor_endpoint") == "antigravity"
                         else alloc.restored_executor_model(session)
                     )
-                    last_model = model if route else session.get("agent_model_id")
-                    agent_config = {
-                        **(session.get("codex_chat_configuration") or {}),
-                        **({"model": last_model} if last_model else {}),
-                        **({"reasoning_effort": session["requested_agent_reasoning_effort"]}
-                           if session.get("requested_agent_reasoning_effort") else {}),
-                    }
                     goal_id = MANAGER_AGENT_GOAL_ID if session.get("steward_context") is not None else session.get("goal_id")
                     _profile, _obj, model_config = native_adapter_configuration(
                         self.controller,
@@ -786,13 +782,12 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                         objective="",
                         manager_runtime=None,
                         executor_model=executor_model,
-                        agent_config=agent_config or None,
+                        agent_config=None if route else antigravity_resume_config(session),
                         execution_mode=str(session.get("channel_id") or "").startswith("task."),
                     )
-                    resolve_antigravity_model_placeholder(
-                        model_config.get("model"),
-                        model_config.get("reasoning_effort"),
-                        dynamic_configs=read_discovered_model_configs(discovered),
+                    resolve_antigravity_configured_model(
+                        model_config,
+                        read_discovered_model_configs(discovered),
                     )
                     cascade_id = str(session.get("upstream_thread_id") or "").strip()
                     if session.get("agent_id") == "antigravity" and cascade_id and not probe_cascade_idle(

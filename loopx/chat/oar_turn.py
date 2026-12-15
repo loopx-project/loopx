@@ -1,4 +1,4 @@
-"""Bind a Chat stop request to the specific OAR prompt it was issued for."""
+"""Check Chat session reuse and bind cancellation to a specific OAR prompt."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import threading
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
+from typing import TypedDict
 
 from ..chat_agent import CodexChatAgentError, _host_tool_gate
 from ..hosts.oar_client import (
@@ -18,6 +19,26 @@ from ..hosts.oar_client import (
     _call_abort_with_fence,
     abort_streaming_oar_turn,
 )
+
+
+def oar_session_is_live(
+    client: OarSessionClient, session_key: str, *,
+    expected_model: str | None = None, expected_effort: str | None = None,
+) -> bool:
+    """Check a bound handle and its idle settings in a single status read."""
+    try:
+        telemetry = client.session_telemetry(session_key, status_only=True, timeout=5.0)
+    except (OarHostError, OSError):
+        return False
+    status = _bound_live_status(telemetry, session_key)
+    if status is None:
+        return False
+    # An active provider still owns its work. Only idle handles can be
+    # replaced through normal resume to recover a changed selection.
+    return status["kind"] == "running" or (
+        (expected_model is None or telemetry.get("model") == expected_model)
+        and (expected_effort is None or telemetry.get("effort") == expected_effort)
+    )
 
 
 def _accepts_kwarg(fn: object, name: str) -> bool:
@@ -46,13 +67,30 @@ def _session_confirmed_idle(client: object, key: str) -> bool:
     return (live is not None and live.get("kind") == "idle") or telemetry.get("exited") is True
 
 
+class _StreamOptions(TypedDict, total=False):
+    idle_timeout: float
+    launch_guard: Callable[[], AbstractContextManager[object]]
+
+
 class OarChatTurn:
     def __init__(self) -> None:
         self.id = uuid.uuid4().hex
         self._lock = threading.Lock()
         self._stopped = False
         self._unconfirmed = False
+        self._prompt_or_end = threading.Event()
         self._dispatch: tuple[OarSessionClient, str, threading.Event] | None = None
+
+    def prompt_started(self) -> None:
+        self._prompt_or_end.set()
+
+    def wait_for_prompt(self, timeout: float) -> bool:
+        # Chat publishes the ID before the launch guard so Stop can still
+        # prevent dispatch. Steering must wait for the daemon's root event.
+        if not self._prompt_or_end.wait(timeout):
+            return False
+        with self._lock:
+            return self._dispatch is not None and not self._stopped and not self._unconfirmed
 
     def is_unconfirmed(self) -> bool:
         with self._lock:
@@ -83,12 +121,12 @@ class OarChatTurn:
 
         unconfirmed = False
         try:
-            kwargs: dict[str, object] = {"on_event": on_event, "timeout": timeout}
+            kwargs: _StreamOptions = {}
             if idle_timeout is not None and _accepts_kwarg(client.prompt_stream, "idle_timeout"):
                 kwargs["idle_timeout"] = idle_timeout
             if launch_guard is not None:
                 kwargs["launch_guard"] = launch_guard
-            return client.prompt_stream(prepare, **kwargs)
+            return client.prompt_stream(prepare, on_event=on_event, timeout=timeout, **kwargs)
         except OarHostError as exc:
             if exc.code == "oar_abort_unconfirmed":
                 unconfirmed = True
@@ -101,10 +139,12 @@ class OarChatTurn:
                     self._unconfirmed = False
                     self._dispatch = None
                     done.set()
+                self._prompt_or_end.set()
 
     def interrupt(self) -> None:
         with self._lock:
             self._stopped = True
+            self._prompt_or_end.set()
             unconfirmed = self._unconfirmed
             dispatch = self._dispatch
         if dispatch is None:
@@ -177,6 +217,11 @@ class OarChatTurns:
             with self._lock:
                 if self._current is turn and not turn.is_unconfirmed():
                     self._current = None
+
+    def wait_for_prompt(self, turn_id: str, timeout: float) -> bool:
+        with self._lock:
+            turn = self._current
+        return turn is not None and turn.id == turn_id and turn.wait_for_prompt(timeout)
 
     def current_id(self) -> str | None:
         with self._lock:
