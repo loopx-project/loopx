@@ -41,6 +41,7 @@ import {
   Api,
   ApiError,
   AuthError,
+  loadToken,
   MAX_QUEUED,
   type AgentInfo,
   type ExternalSession,
@@ -62,7 +63,8 @@ import { StewardExternalPeek, type ExternalPeekTarget } from './components/Stewa
 import type { HubAction } from './commands';
 import { buildProjectOptions, threadProjectName } from './projects';
 import { rootRows, withWorkdirs } from './workdirs';
-import { isBounce, useAppHistory } from './appHistory';
+import { originalLocation, threadLocation, VisibleOriginal } from './update-conversation';
+import { isBounce, reloadForUpdate, useAppHistory, type UpdateLocation } from './appHistory';
 import { useAppearance, useInTitlebar, useIsCompact, useListSwipe, useMinWidth, useStoredFlag } from './hooks';
 import { useModelPreferences } from './model-preferences';
 import { useHosts } from './hosts';
@@ -390,6 +392,7 @@ interface AppProps {
   /** Switches machines. The app starts over on the new one, with what the switch was made from still open. */
   onHost?: (id: string | null, start?: AppStart) => void;
   start?: AppStart;
+  update?: UpdateLocation;
   showcase?: Showcase;
 }
 
@@ -398,7 +401,7 @@ export type AppStart = 'list' | 'machines' | { thread: string } | { draft: { pro
 
 export function App(props: AppProps) { return <PageNavigation><Hub {...props} /></PageNavigation>; }
 
-function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }: AppProps) {
+function Hub({ token, onToken, connect, hostId = null, onHost, start, update, showcase }: AppProps) {
   const navigate = usePageNavigation();
   // Asking for the token, and why: what was being done, or why the old one stopped working.
   const [connectAsk, setConnectAsk] = useState<{ reason?: string } | null>(connect ?? null);
@@ -686,7 +689,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   /** The same, for the open scheduled-task page. */
   const [schedulesKey, setSchedulesKey] = useState(0);
   // Explicit navigation wins even when the startup preference or thread list arrives late.
-  const startupPending = useRef(!demo && !showcase && start === undefined && !window.location.hash);
+  const startupPending = useRef(!demo && !showcase && start === undefined && (!window.location.hash || Boolean(update?.goalId)));
   const [startupSettings, setStartupSettings] = useState<GeneralSettings | null>(null);
   const [selectedId, setSelectedIdState] = useState<string | null>(typeof start === 'object' && 'thread' in start ? start.thread : showcase?.initialThreadId ?? null);
   const setSelectedId = useCallback((id: string | null) => {
@@ -694,12 +697,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setSelectedIdState(id);
   }, []);
   useEffect(() => {
-    if (api.demo || !startupPending.current) return;
+    if (api.demo || !startupPending.current || update?.goalId) return;
     let live = true;
     void api.generalSettings().then(value => { if (live) setStartupSettings(value); })
       .catch(() => { if (live) setStartupSettings({ startupPage: 'new-thread', autoArchiveDays: null, autoImportLocal: true }); });
     return () => { live = false; };
-  }, [api]);
+  }, [api, update]);
   const [coordination, setCoordination] = useState<Coordination | null>(null);
   const memberDefaultsKey = hostId ? `${MEMBER_DEFAULTS_KEY}:${hostId}` : MEMBER_DEFAULTS_KEY;
   const [memberDefaults, setMemberDefaults] = useState(() => savedMemberDefaults(memberDefaultsKey));
@@ -1527,17 +1530,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     [topLevelThreads, routerThreadId, dispatchedParentByChild],
   );
 
-  useEffect(() => {
-    if (!startupPending.current || !startupSettings) return;
-    if (startupSettings.startupPage === 'recent-thread' && !observedAt) return;
-    startupPending.current = false;
-    if (startupSettings.startupPage === 'recent-thread') {
-      const recent = topLevelThreads.filter(thread => !thread.archivedAt)
-        .reduce<Thread | null>((latest, thread) => !latest || thread.updatedAt > latest.updatedAt ? thread : latest, null);
-      if (recent) { setDraftMain(false); setSelectedIdState(recent.id); setDrawer(false); }
-    }
-  }, [startupSettings, observedAt, topLevelThreads]);
-
   // Members are listed under their lead in the sidebar, not as threads of their own.
   const teamMembers = useMemo(() => {
     const byLead = new Map<string, Thread[]>();
@@ -1616,9 +1608,48 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const showReceiver = Boolean(launched || managed && showNative && (linkView || selectedId !== originalRecord));
   const skipLocalHistory = Boolean(checkingReceiver || launched || showNative);
   const returnToReceiver = () => { setJump(null); setLocalRecord(null); setOriginalRecord(null); };
-  useEffect(() => { setOriginalRecord(null); }, [selectedId, api]);
+  useEffect(() => { setOriginalRecord(null); }, [api]);
+  useEffect(() => { setOriginalRecord(id => id === selectedId ? id : null); }, [selectedId]);
   useEffect(() => { if (jump?.threadId === selectedId) setLocalRecord(selectedId); }, [selectedId, jump]);
   useEffect(() => { setLocalRecord(id => id === selectedId ? id : null); }, [selectedId, api]);
+  useEffect(() => {
+    if (!startupPending.current) return;
+    if (update?.goalId) return;
+    if (update && token === loadToken()) {
+      if (authKindRead.loading || !observedAt) return;
+      const row = topLevelThreads.find(thread => thread.id === update.threadId);
+      if (row && threadLocation(row, hostId, authKind, update.source)?.key === update.key) {
+        startupPending.current = false;
+        if (update.source) setOriginalRecord(row.id);
+        setDraftMain(false); setSelectedIdState(row.id); setDrawer(false);
+        return;
+      }
+    }
+    if (!startupSettings) return;
+    if (startupSettings.startupPage === 'recent-thread' && !observedAt) return;
+    startupPending.current = false;
+    if (startupSettings.startupPage === 'recent-thread') {
+      const recent = topLevelThreads.filter(thread => !thread.archivedAt)
+        .reduce<Thread | null>((latest, thread) => !latest || thread.updatedAt > latest.updatedAt ? thread : latest, null);
+      if (recent) { setDraftMain(false); setSelectedIdState(recent.id); setDrawer(false); }
+    }
+  }, [startupSettings, observedAt, topLevelThreads, token, update, authKindRead.loading, authKind, hostId]);
+
+  const visibleOriginal = useRef<NonNullable<GoalRequest['original']> | null>(null);
+  // A Goal member can already have a local thread. Only the Goal reader has
+  // the complete directory, including rows intentionally omitted by the sidebar.
+  const restoreOriginal = startupPending.current && ownerView && view === 'goals' && readerGoalId
+    && update?.goalId === readerGoalId && goalRequest?.section === 'conversations' && !goalRequest.original
+    && location.hash === goalReaderHash(readerGoalId, 'conversations') && token === loadToken() ? update : undefined;
+  const refreshVersion = () => {
+    const row = visibleOriginal.current;
+    const target = view === 'thread' && selected && !onPage && !localRecord
+      ? threadLocation(selected, hostId, authKind, Boolean(managed && showNative && !showReceiver))
+      : row && ownerView && view === 'goals' && goalRequest?.section === 'conversations' && row.goalId === readerGoalId
+        ? originalLocation(row) : undefined;
+    reloadForUpdate(token && token === loadToken() ? target : undefined);
+  };
+
   // The same thread ID can switch from an old journal to a different, asynchronously
   // loaded transcript. Pin once on entry, then respect scrolling within the receiver.
   useLayoutEffect(() => {
@@ -4735,7 +4766,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         {newVersion && (
           <div className="notice-row" role="status">
             <span>{t('app.newVersion')}</span>
-            <button className="notice-act" onClick={() => window.location.reload()}>{t('preview.refresh')}</button>
+            <button className="notice-act" onClick={refreshVersion}>{t('preview.refresh')}</button>
             <button className="notice-x" aria-label={t('app.dismiss')} onClick={() => setNewVersion(false)}>×</button>
           </div>
         )}
@@ -4944,6 +4975,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           </div>
         ) : readerGoalId ? (
           <div key={readerGoalId} className="scroller">
+            <VisibleOriginal.Provider value={{ visible: visibleOriginal, restore: restoreOriginal, pending: startupPending }}>
             <article className="managed-goal-page">
               {!readerGoal && !openingOriginal && (dispatchEventsByGoal.has(readerGoalId) || hostSubagentsByGoal.has(readerGoalId)) && <GoalDispatchOverview goalId={readerGoalId}
                 threads={threadsByGoal.get(readerGoalId)} agents={agents} threadEvents={dispatchEventsByGoal.get(readerGoalId)}
@@ -4952,6 +4984,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               {openingOriginal ? <OriginalConversations original={openingOriginal} agents={[openingOriginal.agentId]}
                 token={token} goalId={readerGoalId} goalStopped />
                 : loopxRead.failure ? null
+                : update?.goalId && startupPending.current && authKindRead.loading ? <p role="status">{t('common.loading')}</p>
                 : !readerGoal ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
                 : <GoalDetails machineAvailable={hostUp && (!hostId || hostsLoaded)} token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
                     delegations={delegationsByGoal?.get(readerGoalId)} threadEvents={dispatchEventsByGoal.get(readerGoalId)}
@@ -4973,6 +5006,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                     onOpenConversation={readerGoalBoundThread || joinAgent ? () => void openReaderChat() : undefined}
                     onBrowseFiles={id => { setFilesThreadId(id); setFiles({ path: null, seq: ++filesSeq.current }); }} />}
             </article>
+            </VisibleOriginal.Provider>
           </div>
         ) : onSteward ? (
           <div key="steward" className="scroller">
