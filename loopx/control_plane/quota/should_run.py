@@ -740,6 +740,7 @@ def build_quota_should_run(
     receipt_bound_guard_turn_instance_id: str | None = None,
     receipt_bound_replan_review: Mapping[str, Any] | None = None,
     turn_instance_id: str | None = None,
+    execution_turn_instance_id: str | None = None,
     runtime_root: str | Path | None = None,
     workspace_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
@@ -870,6 +871,7 @@ def build_quota_should_run(
         payload = _build_quota_should_run_payload(
             prepared,
             route,
+            execution_turn_instance_id=execution_turn_instance_id,
             turn_instance_id=turn_instance_id,
             include_agent_todo_detail=include_agent_todo_detail,
             runtime_root=runtime_root,

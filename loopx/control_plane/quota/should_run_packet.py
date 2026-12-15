@@ -1484,6 +1484,7 @@ def _build_quota_should_run_payload(
     route: _QuotaDecisionRoute,
     *,
     turn_instance_id: str | None = None,
+    execution_turn_instance_id: str | None = None,
     include_agent_todo_detail: bool = False,
     runtime_root: str | Path | None = None,
     workspace_path: Path | None = None,
@@ -1511,6 +1512,7 @@ def _build_quota_should_run_payload(
             captured_local_workspace=prepared.captured_local_workspace,
         )
     unbound = not (prepared.receipt_bound_todo_id or prepared.requested_action_todo_id)
+    lease_turn = turn_instance_id if turn_instance_id is not None else execution_turn_instance_id
     apply_selected_todo_execution_preparation(
         payload,
         runtime_root=_interaction_runtime_root(runtime_root, prepared.status_payload),
@@ -1528,9 +1530,9 @@ def _build_quota_should_run_payload(
             else None
         ),
         receipt_bound=prepared.receipt_bound_todo_id is not None,
-        unbound_turn_instance_id=turn_instance_id if unbound else None,
+        unbound_turn_instance_id=lease_turn if unbound else None,
         turn_driver_preview=(
-            unbound and turn_instance_id is None and prepared.resolved_scheduler_context.turn_driver_owned
+            unbound and lease_turn is None and prepared.resolved_scheduler_context.turn_driver_owned
         ),
     )
     _attach_automation_cadence_readback(

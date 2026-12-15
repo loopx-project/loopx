@@ -1186,7 +1186,9 @@ def test_preclaimed_task_uses_its_execution_lease_at_admission(steward, tmp_path
     )
     assert created
     result = finish(runtime, accepted)["response"]["native_loopx"]
-    assert result["status"] == "committed" and result["receipt"]["lineage"]["todo_id"] == todo_id
+    assert result.get("status") == "committed", result
+    assert result["receipt"]["lineage"]["todo_id"] == todo_id
+    assert result["quota_slot_spend_count"] == 1
     assert result["effects"]["state_written"] and result["effects"]["quota_spent"]
     assert sum(json.loads(row)["method"] == "turn/start" for row in capture.read_bytes()[len(before):].splitlines()) == 1
     settled = cli(runtime, "task-lease", "inspect", *target)["lease"]
@@ -1200,16 +1202,24 @@ def test_preclaimed_task_uses_its_execution_lease_at_admission(steward, tmp_path
 
 
 @pytest.mark.parametrize("provider", ["sqlite"])
-def test_managed_host_does_not_borrow_another_execution_lease(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("explicit", [False, True])
+def test_managed_host_does_not_borrow_another_execution_lease(steward, tmp_path, monkeypatch, provider, explicit):
     service, session, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     original = cli(runtime, "task-lease", "acquire", "--goal-id", actor["goal_id"],
         "--todo-id", todo_id, "--owner", actor["agent_id"], "--idempotency-key", "another-execution")["lease"]
     before_calls = capture.read_bytes()
     accepted, _ = service.submit(session["session_id"], agent_id=actor["agent_id"],
-        operation_id="lease-conflict", todo_id=todo_id)
-    failed = finish(runtime, accepted)
-    assert failed["status"] == "failed"
+        operation_id="lease-conflict", todo_id=todo_id if explicit else None)
+    completed = finish(runtime, accepted)
+    if explicit:
+        assert completed["status"] == "failed"
+    else:
+        # Implicit selection can return a non-executable decision to the
+        # conversation. Completing that response must not execute the task.
+        result = completed["response"]["native_loopx"]
+        assert result["ok"] is False
+        assert not result["effects"]["host_invoked"] and not result["effects"]["quota_spent"]
     calls = [json.loads(row) for row in capture.read_bytes()[len(before_calls):].splitlines()]
     assert not [row for row in calls if row["method"] == "turn/start"]
     retained = cli(runtime, "task-lease", "inspect", "--goal-id", actor["goal_id"], "--todo-id", todo_id)

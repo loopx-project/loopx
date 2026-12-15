@@ -277,6 +277,13 @@ def _build_turn_decision(
             receipt_bound_todo_id=receipt_bound_todo_id,
             receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
             turn_instance_id=bound_turn,
+            # A fresh execution can already own the lease after adopting a
+            # claim. Its identity must not start the receipt recovery clock.
+            execution_turn_instance_id=(
+                turn_instance_id
+                if getattr(args, "turn_command", None) == "run-once" and getattr(args, "execute", False)
+                else None
+            ),
             inspect_bound_todo_as_prior=receipt_bound_todo_id is not None,
             turn_start_hook_dispatch=dict(turn_start_hook_dispatch or {}),
             turn_context_projector=turn_context_projector,

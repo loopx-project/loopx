@@ -332,6 +332,7 @@ def build_live_quota_should_run_decision(
     receipt_bound_replan_obligation_id: str | None = None,
     retained_action_selection_todo_id: str | None = None,
     turn_instance_id: str | None = None,
+    execution_turn_instance_id: str | None = None,
     inspect_bound_todo_as_prior: bool = False,
     interaction_projection_hooks: Sequence[InteractionProjectionHookRegistration]
     | None = None,
@@ -444,6 +445,7 @@ def build_live_quota_should_run_decision(
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
         **guard_kwargs,
         turn_instance_id=turn_instance_id, runtime_root=runtime_root,
+        execution_turn_instance_id=execution_turn_instance_id,
         app_scheduler_state_observer=observe_app_scheduler_state,
         workspace_path=workspace_path, goal_ref=goal_ref,
         authoritative_fallback_todo_items=authoritative_fallback_todo_items,
