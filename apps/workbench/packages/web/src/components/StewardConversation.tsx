@@ -20,10 +20,7 @@ import {
   StewardInlineCards,
   type EscalationResolvedReceipt,
 } from './StewardInlineCards';
-import type {
-  StewardBoardLaneId,
-  StewardBoardModel,
-} from '../loopx/steward-board';
+import { useStewardSurface, type StewardBoardLaneId, type StewardBoardModel } from '../loopx/steward-board';
 import { formatScopeFolderTail, redactRawPathsInText } from '../loopx/scope-paths';
 import { StewardWorkSteps } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
@@ -331,9 +328,9 @@ export function StewardConversation({
       endBoxPress();
     };
   }, []);
-  const [localSurface, setLocalSurface] = useState<StewardSurfaceSnapshot | null>(null);
-  const surfaceControlled = controlledSurface !== undefined;
-  const surface = surfaceControlled ? controlledSurface : localSurface;
+  const local = useStewardSurface(api ?? null, controlledSurface === undefined && !onRefreshSurface, 0);
+  const surface = controlledSurface === undefined ? local.surface : controlledSurface;
+  const refreshSurface = onRefreshSurface ?? local.reload;
   const [escalationReceipts, setEscalationReceipts] = useState<EscalationResolvedReceipt[]>([]);
   const [historyPage, setHistoryPage] = useState<ManagerHistoryPage | null>(null);
   const historyPageRef = useRef<ManagerHistoryPage | null>(null);
@@ -356,29 +353,6 @@ export function StewardConversation({
     setSessionOpening(false);
     return () => { openingSession.current?.abort(); openingSession.current = null; };
   }, [token]);
-  const refreshSurface = React.useCallback((signal?: AbortSignal) => {
-    if (onRefreshSurface) {
-      onRefreshSurface();
-      return;
-    }
-    if (!api?.stewardSurface) return;
-    api
-      .stewardSurface(signal)
-      .then((snap) => {
-        if (!signal?.aborted) setLocalSurface(snap);
-      })
-      .catch(() => undefined);
-  }, [api, onRefreshSurface]);
-  useEffect(() => {
-    if (surfaceControlled || !api?.stewardSurface) return;
-    const controller = new AbortController();
-    refreshSurface(controller.signal);
-    const timer = setInterval(() => refreshSurface(controller.signal), 4000);
-    return () => {
-      controller.abort();
-      clearInterval(timer);
-    };
-  }, [api, refreshSurface, surfaceControlled]);
   const canLookupSessions = Boolean(!goalScope && api && ledgerCapture !== false);
   const mentionActive = canLookupSessions && (mentionRange !== null || pickerOpen);
   const hasComposerContent = draft.trim() !== '' || notes.length > 0;

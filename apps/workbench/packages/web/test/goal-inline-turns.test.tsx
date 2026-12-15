@@ -22,9 +22,9 @@ const turn = (i: number, extra: Partial<GoalInlineTurnItem> = {}): GoalInlineTur
 });
 const text = (el: ReactTestInstance): string => el.children.map(child => typeof child === 'string' ? child : text(child)).join('');
 
-async function withConversation(run: (ctx: ReturnType<typeof conversation>) => Promise<void>) {
+async function withConversation(run: (ctx: ReturnType<typeof conversation>) => Promise<void>, parentThreadId?: string | null) {
   const saved = globalThis.fetch;
-  const ctx = conversation();
+  const ctx = conversation(parentThreadId);
   try {
     await act(async () => { ctx.mount(); await tick(); });
     await run(ctx);
@@ -34,21 +34,24 @@ async function withConversation(run: (ctx: ReturnType<typeof conversation>) => P
   }
 }
 
-function conversation() {
+function conversation(parentThreadId?: string | null) {
   const api = new Api('');
-  const permissions = {};
+  const permissions: Record<string, unknown> = {};
   const budget = { completedTodos: 3, totalTodos: 7, autoTurnCount: 2, coCreateRoundCount: 1,
     tokensUsed: null, tokenBudget: null, budgetRatio: null, stopConditions: ['上限时停止'], quotaAvailable: false };
-  const data = { ok: true, goalId: 'g', permissions, budget, turns: [] as GoalInlineTurnItem[] };
+  const data = { ok: true, goalId: 'g', parentThreadId, permissions, budget, turns: [] as GoalInlineTurnItem[] };
   const posts: { path: string; body: Record<string, string> }[] = [];
+  const readPaths: string[] = [];
   let view: ReactTestRenderer, control: GoalTurns;
   let permissionFailure = 0;
+  let permissionFailureCode = 'read_only_unavailable';
   let reads = 0, fail = false, delay: Promise<void> | undefined, child = '';
   globalThis.fetch = async (input, init) => {
     const path = String(input);
     if (path.endsWith('/capabilities')) return Response.json({ ok: true, adapters: [] });
-    if (path.endsWith('/inline-turns')) {
+    if (path.includes('/inline-turns')) {
       reads++;
+      readPaths.push(path);
       const result = Response.json(data);
       await delay;
       return result;
@@ -59,10 +62,11 @@ function conversation() {
     if (path.endsWith('/permission')) {
       await delay;
       if (permissionFailure) return Response.json({ ok: false,
-        code: permissionFailure === 409 ? 'read_only_unavailable' : 'invalid_goal_permission', error: 'unsupported' },
+        code: permissionFailure === 409 ? permissionFailureCode : 'invalid_goal_permission', error: 'unsupported' },
       { status: permissionFailure });
       Object.assign(permissions, { permission: body.permission });
-      return Response.json({ ok: true, goalId: 'g', permission: body.permission, permissions });
+      return Response.json({ ok: true, goalId: 'g', threadId: body.threadId, goalInstanceId: body.goalInstanceId,
+        permission: body.permission, permissions });
     }
     if (path.endsWith('/resolve')) {
       await delay;
@@ -75,8 +79,8 @@ function conversation() {
     throw new Error('Unexpected request ' + path);
   };
   function Conversation() {
-    control = useGoalTurns(api, 'g', '', [], useRef<GoalTurnFeed | null>(null), 0);
-    const plan = interleaveTimelineOverlays([], [], control.turns);
+    control = useGoalTurns(api, 'g', '', [], useRef<GoalTurnFeed | null>(null), 0, parentThreadId);
+    const plan = interleaveTimelineOverlays([], [], control.turns, parentThreadId);
     const onOpenChildThread = (id: string) => { child = id; };
     return <><TurnPermission control={control} /><TurnFeedback control={control} />
       {renderTimelineOverlayEntries(plan.beforeFirst, { agents: [], onOpenChildThread,
@@ -89,10 +93,10 @@ function conversation() {
   };
   return {
     mount() { view = create(<Conversation />); }, unmount() { view?.unmount(); },
-    data, permissions, posts, button,
+    data, permissions, posts, readPaths, button,
     get reads() { return reads; }, get control() { return control; }, get child() { return child; },
     get root() { return view.root; }, get text() { return text(view.root); },
-    rejectPermission(status: number) { permissionFailure = status; },
+    rejectPermission(status: number, code?: string) { permissionFailure = status; if (code) permissionFailureCode = code; },
     failWrites(value: boolean) { fail = value; },
     hold() {
       let release!: () => void;
@@ -188,7 +192,7 @@ test('only the gate being submitted reports progress when multiple approvals are
 
 test('permission grants require a separate full-access confirmation and use the Goal endpoint', () => withConversation(async c => {
   assert.equal(c.root.findAllByProps({ className: 'turn-permission' }).length, 0);
-  Object.assign(c.permissions, { permission: 'read_only',
+  Object.assign(c.permissions, { threadId: 'thread-a', goalInstanceId: 'instance-a', permission: 'read_only',
     availablePermissions: ['read_only', 'workspace_auto', 'full_access'] });
   await c.refresh();
   await c.click('只读');
@@ -201,8 +205,9 @@ test('permission grants require a separate full-access confirmation and use the 
   await c.click('确认授予完全权限');
   assert.equal(c.button('工作区内自动').props['aria-busy'], true);
   await act(async () => { release(); await tick(); });
-  assert.deepEqual(c.posts, ['workspace_auto', 'full_access'].map(permission => ({
-    path: '/api/loopx/goals/g/permission', body: { permission },
+  assert.deepEqual(c.posts, ['workspace_auto', 'full_access'].map((permission, index) => ({
+    path: '/api/loopx/goals/g/permission', body: { permission, threadId: 'thread-a',
+      expectedPermission: index === 0 ? 'read_only' : 'workspace_auto', goalInstanceId: 'instance-a' },
   })));
   assert.equal(text(c.button('完全权限')), '完全权限');
   await act(async () => {
@@ -214,7 +219,7 @@ test('permission grants require a separate full-access confirmation and use the 
 }));
 
 test('permission changes respect the advertised ceiling, preserve the confirmed tier and stop on 404', () => withConversation(async c => {
-  Object.assign(c.permissions, { permission: 'workspace_auto',
+  Object.assign(c.permissions, { threadId: 'thread-a', goalInstanceId: 'instance-a', permission: 'workspace_auto',
     availablePermissions: ['read_only', 'workspace_auto'] });
   await c.refresh();
   for (const status of [409, 400, 404]) {
@@ -230,6 +235,64 @@ test('permission changes respect the advertised ceiling, preserve the confirmed 
   await c.control.feed.setPermission('read_only');
   assert.equal(c.posts.length, 3);
 }));
+
+test('a stale pinned permission refreshes the persisted tier and an unpinned projection never writes', async () => {
+  await withConversation(async c => {
+    Object.assign(c.permissions, { threadId: 'thread-a', goalInstanceId: 'instance-a', permission: 'workspace_auto',
+      availablePermissions: ['read_only', 'workspace_auto'] });
+    await c.refresh();
+    const reads = c.reads;
+    c.rejectPermission(409, 'goal_permission_changed');
+    await c.click('工作区内自动');
+    await c.click('只读');
+    assert.equal(c.posts.at(-1)?.body.threadId, 'thread-a');
+    assert.match(c.text, /未能确认新权限/);
+    assert.ok(c.reads > reads, '409 conflict refreshes the authoritative permission projection');
+    assert.equal(c.permissions.permission, 'workspace_auto');
+  });
+  await withConversation(async c => {
+    Object.assign(c.permissions, { permission: 'workspace_auto', availablePermissions: ['read_only', 'workspace_auto'] });
+    await c.refresh();
+    await c.control.feed.setPermission('read_only');
+    assert.equal(c.posts.length, 0);
+    assert.match(c.text, /未能确认新权限/);
+  });
+});
+
+test('a scoped reader rejects aggregate replies and sibling permission controls', async () => {
+  await withConversation(async c => {
+    Object.assign(c.permissions, { threadId: 'b', permission: 'read_only', availablePermissions: ['workspace_auto'] });
+    await c.refresh();
+    await c.control.feed.setPermission('workspace_auto');
+    assert.equal(c.posts.length, 0);
+    c.data.parentThreadId = null;
+    c.data.turns = [turn(1, { title: 'Unscoped private turn' })];
+    await c.refresh();
+    assert.ok(c.control.readFailed);
+    assert.doesNotMatch(c.text, /Unscoped private turn/);
+  }, 'a');
+});
+
+test('conversation feed scopes reads, timeline turns, and gate writes to the selected parent', async () => {
+  await withConversation(async c => {
+    c.data.turns = [
+      turn(1, { id: 'co_create:plan-a', source: 'co_create', title: 'Plan A', parentThreadId: 'parent-a',
+        status: 'needs_user', gate: { gateId: 'task:plan-a', kind: 'task_plan', prompt: 'Approve A', supportedActions: ['approve'] } }),
+      turn(2, { id: 'co_create:plan-b', source: 'co_create', title: 'Plan B', parentThreadId: 'parent-b',
+        status: 'needs_user', phase: 'awaiting_approval', gate: { gateId: 'task:plan-b', kind: 'task_plan', prompt: 'Approve B', supportedActions: ['approve'] } }),
+      turn(3, { id: 'co_create:legacy', source: 'co_create', title: 'Legacy plan', status: 'needs_user',
+        phase: 'awaiting_approval', gate: { gateId: 'task:legacy', kind: 'task_plan', prompt: 'Legacy', supportedActions: ['approve'] } }),
+    ];
+    await c.refresh();
+    assert.ok(c.readPaths.some(path => path.endsWith('/inline-turns?parentThreadId=parent-a')));
+    assert.match(c.text, /Plan A/);
+    await c.control.feed.resolve('task:plan-b', 'approve');
+    assert.equal(c.posts.length, 0);
+    assert.doesNotMatch(c.text, /Plan B|Legacy plan/);
+    await c.control.feed.resolve('task:plan-a', 'approve');
+    assert.equal(c.posts.at(-1)?.body.parentThreadId, 'parent-a');
+  }, 'parent-a');
+});
 
 const reasons = {
   owner_step_money: ['涉及费用操作', 'May incur charges', '費用が発生する操作'],
@@ -399,3 +462,30 @@ test('awaiting-approval tasks defer to the conversation action panel without add
   const { beforeFirst } = interleaveTimelineOverlays([], [plan], [request]);
   assert.equal(beforeFirst.length, 0);
 });
+
+test('expanding an interrupted automatic turn checks once and distinguishes saved progress from verification', () => withConversation(async c => {
+  c.data.turns = [turn(1, { status: 'failed', evidenceSummary: 'Old failure' })];
+  await c.refresh();
+  const reads = c.reads;
+  assert.match(c.text, /失败/);
+  c.data.turns = [turn(1, { status: 'idle', progressRecovered: true, progressRecoveryPhase: 'durable_writeback',
+    evidenceSummary: 'Saved output' })];
+  await c.click('Review 1');
+  assert.equal(c.reads, reads + 1);
+  assert.match(c.text, /进展已补写.*首次写回未完成。.*Saved output/);
+  assert.doesNotMatch(c.text, /失败|已验真|Old failure/);
+  await c.click('Review 1');
+  await c.click('Review 1');
+  assert.equal(c.reads, reads + 1);
+  for (const [phase, label] of [['scheduler_apply', '调度已恢复'], ['quota_spend', '额度记录'], [undefined, '进展已恢复']] as const) {
+    c.data.turns = [turn(1, { status: 'idle', progressRecovered: true, progressRecoveryPhase: phase, evidenceSummary: 'Saved output' })];
+    await c.refresh();
+    assert.ok(c.text.includes(label));
+    assert.match(c.text, /Saved output/);
+    assert.doesNotMatch(c.text, /进展已补写|首次写回未完成|已验真/);
+  }
+  c.data.turns = [turn(1, { status: 'cancelled', progressRecovered: true }),
+    turn(2, { source: 'co_create', status: 'idle', progressRecovered: true })];
+  await c.refresh();
+  assert.doesNotMatch(c.text, /进展已补写|首次写回未完成/);
+}));

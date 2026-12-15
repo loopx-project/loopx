@@ -6,7 +6,7 @@ import {
   HANDOFF_MODES,
 } from "../../loopx/control_plane/coordination/handoff_mode_vocabulary.ts";
 import {EffectRuntimeRequestError} from "../../loopx/control_plane/effect_runtime_errors.ts";
-import {projectExecutionPreparation} from "../../loopx/control_plane/work_items/execution_preparation.ts";
+import {executionHolds, projectExecutionPreparation} from "../../loopx/control_plane/work_items/execution_preparation.ts";
 
 function facts(patch: Record<string, unknown> = {}) {
   return {
@@ -141,4 +141,23 @@ test("only a matching active lease contributes its exact completion fence", () =
     assert.throws(() => projectExecutionPreparation(facts({leases: [{...active, lease_proof}]})),
       EffectRuntimeRequestError);
   }
+});
+
+test("automatic offers distinguish a preparatory claim from a live execution at one clock", () => {
+  const at = new Date("2026-01-02T00:00:00Z");
+  const lease = {todo_id: "todo_a", owner: "agent-a", status: "active", idempotency_key: "execution",
+    version: 1, lease_epoch: 1, expires_at: "2026-01-02T00:00:01Z"};
+  const hold = (patch = {}) => executionHolds(facts({leases: [{...lease, ...patch}]}),
+    [{todo_id: "todo_a"}], "agent-a", at);
+  const claim = {idempotency_key: "claim-" + "a".repeat(64)};
+  assert.deepEqual(hold(), ["todo_a"]);
+  assert.deepEqual(hold(claim), []);
+  assert.deepEqual(hold({...claim, owner: "agent-b"}), ["todo_a"]);
+  assert.deepEqual(hold({idempotency_key: "claim-short"}), ["todo_a"]);
+  assert.deepEqual(hold({expires_at: at.toISOString()}), []);
+  assert.deepEqual(hold({status: "released"}), []);
+  assert.deepEqual(hold({todo_id: "todo_other"}), []);
+  assert.throws(() => hold({expires_at: "invalid"}));
+  assert.throws(() => hold({goal_id: "other"}));
+  assert.throws(() => executionHolds(facts({leases: null}), [], "agent-a", at));
 });

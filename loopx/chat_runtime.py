@@ -688,9 +688,20 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         """Stop future FIFO claims while active Turns retain steering and stop."""
         if self.queue_claims is None:
             raise RuntimeError("Queue rollover was not enabled at worker startup")
-        hints = self.queue_claims.retire()
+        hints = self.queue_claims.retire(self._release_retired_adapter)
+        with self.lock:
+            cached = tuple(self.adapters)
+        self.queue_claims.drain_cached(self.store.root, cached)
         self.turn_release_wakeup.notify()
         return hints
+
+    def _release_retired_adapter(self, session_id: str) -> None:
+        # The last session owner can itself hold the non-reentrant adapter
+        # lock. Drop only this worker's transport, never the durable Session.
+        with self.lock:
+            adapter = self.adapters.pop(session_id, None)
+        if adapter is not None:
+            adapter.close_session()
 
     def resume_session_queue(
         self,
@@ -1084,10 +1095,13 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     session_id, turn_id, expected_statuses={"starting", "running"},
                     execution_dispatch="committed") is None:
                 return
+            handoff_allowed: Callable[[], bool] | None = None
             if native_loopx:
                 from .capabilities.native_chat.steward_turn import StewardTurnHost
-                response = StewardTurnHost(self).execute(session_id=session_id, turn_id=turn_id,
+                host = StewardTurnHost(self)
+                response = host.execute(session_id=session_id, turn_id=turn_id,
                     adapter=adapter, event_sink=event_sink, context=context)
+                handoff_allowed = host.handoff_allowed
             elif native_command is not None:
                 if not isinstance(adapter, CodexAppServerAdapter):
                     raise CodexChatAgentError("Native Goal continuation requires a Codex adapter.", error_code="native_goal_adapter_mismatch", gate=None)
@@ -1204,7 +1218,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 response = apply_context_handoff(
                     self, scope, session,
                     self.store.load_turn(session_id, turn_id) or {}, response, context,
-                    execution_allowed=lambda: not execution_ended())
+                    execution_allowed=lambda: not execution_ended() and (handoff_allowed is None or handoff_allowed()))
             response = offer_team_plan_confirmation(
                 store=self.store,
                 session=session,

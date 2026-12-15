@@ -2,6 +2,8 @@ import {
   buildManagerTurnEventsPath,
   parseManagerActiveTurn,
   parseManagerHistory,
+  parseManagerHistoryPage,
+  managerHistoryQuery,
   type ChatImage,
   type ManagerActiveTurn,
 } from './manager';
@@ -156,10 +158,13 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
   };
 }
 
-async function get(path: string, token: string | undefined, signal: AbortSignal, hostId?: string | null, priority?: RequestInit['priority'], legacyPath?: string, openingInstance?: string | null): Promise<Row> {
+async function get(path: string, token: string | undefined, signal: AbortSignal, hostId?: string | null, priority?: RequestInit['priority'], legacyPath?: string, openingInstance?: string | null, limit?: number): Promise<Row> {
   const headers: Record<string, string> = { Authorization: `Bearer ${token ?? ''}` };
   // Older Core versions ignore this preference and return the same verified directory.
-  if (openingInstance !== undefined) headers['X-LoopX-Managed-History'] = JSON.stringify(openingInstance);
+  if (openingInstance !== undefined) {
+    headers['X-LoopX-Managed-History'] = JSON.stringify(openingInstance);
+    if (limit) headers['X-LoopX-Managed-History-Limit'] = String(limit);
+  }
   const response = await fetch(loopxApiPath(path, hostId), { priority, headers, signal });
   if (response.status === 400 && legacyPath && !signal.aborted) return get(legacyPath, token, signal, hostId, priority);
   if (!response.ok) throw new OriginalConversationReadError(response.status);
@@ -183,12 +188,12 @@ export async function originalConversations(
 
 export async function readManagedDirectory(
   goalId: string, agentId: string, token: string | undefined, signal: AbortSignal,
-  hostId?: string | null, sessionId?: string, openingInstance?: string | null,
+  hostId?: string | null, sessionId?: string, openingInstance?: string | null, limit?: number,
 ) {
   const query = new URLSearchParams({ goal_id: goalId, managed_agent_id: agentId });
   const directory = `${base}?${query}`;
   if (sessionId) query.set('session_id', sessionId);
-  const result = await get(`${base}?${query}`, token, signal, hostId, 'high', sessionId ? directory : undefined, openingInstance);
+  const result = await get(`${base}?${query}`, token, signal, hostId, 'high', sessionId ? directory : undefined, openingInstance, limit);
   const instance = result.goal_instance_id;
   if (result.schema_version !== 'loopx_chat_session_list_v1' || result.goal_id !== goalId || result.managed_agent_id !== agentId
     || !(instance === null || typeof instance === 'string' && instance.length > 0) || !Array.isArray(result.sessions)) {
@@ -302,13 +307,15 @@ export async function originalHistory(target: OriginalConversation, token: strin
 export async function readOriginalHistory(
   target: OriginalConversation, token: string | undefined, signal: AbortSignal, previousRevision?: string | null,
   onSession?: (session: OriginalConversation) => void,
+  page?: { limit: number; cursor?: string },
 ) {
   // Registration or the Goal lifetime can change between opening the list and selecting a row.
   const endpoint = loopxApiPath(base);
   // An explicit executor or subscription must still be checked before requesting history.
-  const opening = previousRevision == null && !target.executorId && target.subscriptionSlot === undefined;
+  const opening = !page?.cursor && previousRevision == null && !target.executorId && target.subscriptionSlot === undefined;
   const { rows: current, history } = await readManagedDirectory(target.goalId, target.agentId, token, signal,
-    undefined, target.sessionId, opening ? target.instance : undefined);
+    undefined, target.sessionId, opening ? target.instance : undefined, page?.limit);
+  signal.throwIfAborted();
   const row = current.find(row => row.sessionId === target.sessionId && row.instance === target.instance);
   if (!row || endpoint !== loopxApiPath(base)) throw new OriginalSessionUnavailableError('Session no longer registered');
   if ((target.executorId && target.executorId !== row.executorId)
@@ -316,13 +323,19 @@ export async function readOriginalHistory(
     throw new OriginalSessionUnavailableError('Conversation binding changed');
   }
   const rowRevision = row.transcriptRevision ?? null;
-  if (rowRevision !== null && previousRevision != null && rowRevision === previousRevision && !row.activeTurnId) {
+  if (!page?.cursor && rowRevision !== null && previousRevision != null && rowRevision === previousRevision && !row.activeTurnId) {
     // Refresh model and permission metadata even when no messages changed.
     if (!signal.aborted) onSession?.(row);
     return null;
   }
+  // Legacy directories that ignore the inline preference keep their original full read.
+  const query = page && !opening ? `?${managerHistoryQuery(page)}` : '';
+  const detail = `${base}/${encodeURIComponent(target.sessionId)}`;
+  // Only a rejected tail preference can fall back to the same verified session.
+  // A bad cursor must never substitute a full transcript for an earlier page.
+  const legacy = query && !page?.cursor ? detail : undefined;
   const snapshot = opening && history !== undefined
-    ? history : await get(`${base}/${encodeURIComponent(target.sessionId)}`, token, signal, undefined, 'high');
+    ? history : await get(detail + query, token, signal, getLoopxHostId(), 'high', legacy);
   if (!object(snapshot) || snapshot.ok !== true || snapshot.schema_version !== 'loopx_chat_store_v1' || !matches(snapshot.session, target.goalId, target.agentId, target.instance)
     || snapshot.session.session_id !== target.sessionId || !Array.isArray(snapshot.messages)) throw new OriginalSessionUnavailableError('Unverified conversation history');
   const snapshotRevision = parseTranscriptRevision(snapshot.session.transcript_revision);
@@ -335,6 +348,7 @@ export async function readOriginalHistory(
   if (!signal.aborted) onSession?.(observed);
   const activeTurn: ManagerActiveTurn | null = parseManagerActiveTurn(target.sessionId, snapshot);
   return {
+    historyPage: parseManagerHistoryPage(snapshot.message_page),
     imagesEnabled: snapshot.session.steering_images === true,
     messages: parseManagerHistory(snapshot.messages, { goalId: target.goalId, includeImages: snapshot.session.steering_images === true }),
     transcriptRevision: snapshotRevision ?? rowRevision,
@@ -473,6 +487,53 @@ export async function fetchReviewedModels(
     } else if (!model.efforts || Array.isArray(model.efforts)) choices.push({ value: model.id, label });
   }
   return choices;
+}
+
+/** Only a reviewed native destination can replace an existing managed executor. */
+export async function managedHandoffDestination(token: string, signal: AbortSignal) {
+  if (getLoopxHostId()) return null;
+  const result = await get(capabilitiesPath, token, signal, null);
+  const rows = Array.isArray(result.adapters)
+    ? result.adapters.filter((row): row is Row => object(row) && row.agent_id === 'agy-cli') : [];
+  const row = rows[0];
+  if (getLoopxHostId() || rows.length !== 1 || row.managed_handoff_supported !== true
+    || row.source !== 'builtin_oar' || row.adapter_kind !== 'oar_runtime' || row.trust_scope !== 'unrestricted_native') return null;
+  const supported = row.managed_session_supported === true && row.tool_calls === true;
+  const available = supported && row.managed_unrestricted_available === true
+    && (row.available === true || (row.available === false && row.unavailable_reason === 'oar_read_only_unavailable'));
+  return { id: 'agy-cli', label: modelValue(row.display_name) ? row.display_name : 'agy-cli', available, supported };
+}
+
+export function managedHandoffSource(row: OriginalConversation) {
+  return !getLoopxHostId() && row.executorId === 'codex' && row.status === 'ready' && !row.activeTurnId
+    && !!row.updatedAt && Number.isFinite(Date.parse(row.updatedAt));
+}
+
+export async function handoffManagedSession(
+  row: OriginalConversation, choice: ManagedLaunchOption, token: string, signal: AbortSignal,
+): Promise<OriginalConversation> {
+  signal.throwIfAborted();
+  if (!managedHandoffSource(row) || !modelValue(choice.value) || !modelValue(choice.effort)) throw new ManagedDirectoryChanged();
+  const response = await fetch(`${base}/${encodeURIComponent(row.sessionId)}/managed-handoff`, {
+    method: 'POST', signal, redirect: 'error',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      goal_id: row.goalId, goal_instance_id: row.instance, managed_agent_id: row.agentId,
+      if_session_updated_at: row.updatedAt, from_executor: row.executorId, executor: 'agy-cli',
+      agent_model_id: choice.value, agent_reasoning_effort: choice.effort, confirm_unrestricted: true,
+    }),
+  });
+  if (!response.ok) throw new OriginalConversationReadError(response.status);
+  const result: unknown = await response.json();
+  signal.throwIfAborted();
+  if (getLoopxHostId() || !object(result) || result.ok !== true
+    || !matches(result.session, row.goalId, row.agentId, row.instance)
+    || result.session.session_id !== row.sessionId || result.session.agent_id !== 'agy-cli'
+    || result.session.executor_endpoint_id !== 'agy-cli' || result.session.subscription_slot != null
+    || result.session.agent_model_id !== choice.value || result.session.agent_reasoning_effort !== choice.effort) {
+    throw new ManagedDirectoryChanged();
+  }
+  return parseOriginalRow(result.session, row.goalId, row.agentId, row.instance);
 }
 
 /** Discovery may open a temporary adapter. Only request it for an explicit picker action. */

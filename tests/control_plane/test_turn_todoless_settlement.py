@@ -194,7 +194,13 @@ def test_direct_turn_keeps_the_blocked_review_batch(tmp_path, monkeypatch, provi
         runtime, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=turn,
         todo_id=None, replan_obligation_id=review["obligation_id"], registry_path=registry,
     )
-    assert receipt.heartbeat_receipt["details"]["source"] == "loopx_turn_run_once"
+    details = receipt.heartbeat_receipt["details"]
+    assert details["source"] == "loopx_turn_run_once"
+    assert details["interaction_mode"] == "autonomous_replan"
+    assert details["ok"] is True and details["should_run"] is True
+    assert details["must_attempt_work"] is True
+    assert details["delivery_allowed"] is False and details["quiet_noop_allowed"] is False
+    assert receipt.replan_execution_pending is False
     source = receipt.semantic_replan_guard["selected_review_source"]
     assert source["kind"] == trigger["kind"]
     assert source["trigger_checkpoints"] == trigger["frontier_revision"]

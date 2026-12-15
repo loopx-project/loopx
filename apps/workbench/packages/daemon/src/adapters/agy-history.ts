@@ -309,7 +309,7 @@ export function stripAgyToolTimestamps(raw: string): string {
   return text;
 }
 
-function unquoteJsonScalar(value: unknown): string {
+export function unquoteJsonScalar(value: unknown): string {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim();
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {

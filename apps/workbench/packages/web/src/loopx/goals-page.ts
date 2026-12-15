@@ -2,7 +2,7 @@ import type { Thread } from '../api';
 import { t } from '../i18n';
 import { gateCounts } from './acceptance';
 import { goalConversation, type GoalSection } from './goal-navigation';
-import { executionSummary, goalDisplayTitle, goalStatusInfo, goalTodoProgress, isPlaceholderGoalText, selectGoalSummary, type GoalStatusBadge, type GoalTodoProgress } from './goal-summary';
+import { executionSummary, goalDisplayTitle, goalStatusInfo, goalTodoProgress, hasMeaningfulGoalProgress, isPlaceholderGoalText, selectGoalSummary, type GoalStatusBadge, type GoalTodoProgress } from './goal-summary';
 import { countHostTurnStates, needsYouGoalIds, sortGoalTree, type LoopxAttention, type LoopxGoal } from './status';
 
 /** Local UI filter category for the dedicated Goals directory page. */
@@ -18,7 +18,9 @@ export interface GoalsDirectoryItem {
   boundThread: Thread | null;
   status: GoalStatusBadge | null;
   progress: GoalTodoProgress | null;
+  progressBasis: 'acceptance' | 'todos' | 'dispatch' | null;
   summary: string | null;
+  localDispatchSummary: string | null;
   needsYou: boolean;
   isPaused: boolean;
   registeredAgents: readonly string[];
@@ -77,7 +79,6 @@ export function isGoalNeedsYou(
   boundThread?: Thread | null,
 ): boolean {
   if (isGoalPaused(goal) || isFinished(goal)) return false;
-  if (goal.executionTasks?.failed || goal.executionTasks?.awaitingReview) return true;
   const inAttention = needsIds
     ? needsIds.has(goal.goalId)
     : Boolean(attention && (attention.userTodos.open > 0 || attention.waitingOn === 'user' || attention.waitingOn === 'owner'));
@@ -157,18 +158,35 @@ export function buildGoalsDirectory(
     const tree = directoryTree(goal);
     const gates = tree?.gates.length ? gateCounts(tree) : null;
     const dispatchSummary = executionSummary(tasks, true);
+    const localDispatchSummary = tasks?.total ? executionSummary(tasks, false) : null;
     const summary = !isPaused && tree?.pendingOwnerGate
       ? t('loopx.distance.headline.awaitingOwner')
-      : dispatchSummary ?? (gates && !needsYou
-        ? t('loopx.accept.tree.gatesSummary', gates.passed, gates.total)
-        : selectGoalSummary(title, [
+      : gates ? t('loopx.accept.tree.gatesSummary', gates.passed, gates.total)
+      : dispatchSummary ?? selectGoalSummary(title, [
           goal.latestProgress,
           needsYou ? att?.topTodo?.text : null, goal.latestOutcome, att?.nextAction, att?.topTodo?.text, goal.objective,
-        ].map(value => value && goalDisplayTitle(value))));
-    // Do not put a competing Todo fraction beside acceptance progress when no dispatched work is tracked.
-    const progress = tasks?.total ? {
-      done: tasks.completed, total: tasks.total, percent: Math.round(100 * tasks.completed / tasks.total),
-    } : gates ? null : goalTodoProgress(null, att);
+        ].map(value => value && goalDisplayTitle(value)));
+    const todoProgress = goalTodoProgress(null, att);
+    let progress: GoalTodoProgress | null;
+    let progressBasis: GoalsDirectoryItem['progressBasis'];
+    let secondaryDispatch: string | null;
+    if (gates && gates.total > 0) {
+      progress = { done: gates.passed, total: gates.total, percent: Math.round(100 * gates.passed / gates.total) };
+      progressBasis = 'acceptance';
+      secondaryDispatch = localDispatchSummary;
+    } else if (hasMeaningfulGoalProgress(todoProgress)) {
+      progress = todoProgress;
+      progressBasis = 'todos';
+      secondaryDispatch = localDispatchSummary;
+    } else if (tasks?.total) {
+      progress = { done: tasks.completed, total: tasks.total, percent: Math.round(100 * tasks.completed / tasks.total) };
+      progressBasis = 'dispatch';
+      secondaryDispatch = null;
+    } else {
+      progress = todoProgress;
+      progressBasis = todoProgress ? 'todos' : null;
+      secondaryDispatch = null;
+    }
     const registeredAgents = goal.registeredAgents ?? [];
     const updatedAt = newestTimestamp([tasks?.updatedAt, goal.progressAt, att?.lastActivityAt, boundThread?.updatedAt, goal.updatedAt]);
 
@@ -180,7 +198,9 @@ export function buildGoalsDirectory(
       boundThread,
       status,
       progress,
+      progressBasis,
       summary,
+      localDispatchSummary: secondaryDispatch,
       needsYou,
       isPaused,
       registeredAgents,

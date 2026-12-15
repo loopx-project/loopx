@@ -11,7 +11,7 @@ import sys
 import pytest
 
 from loopx.cli_commands.quota_capture import read_context_capture
-from loopx.control_plane.turn_driver import codex_context as native
+from loopx.control_plane.turn_driver import codex_context as native, native_context_profile as profile_owner
 from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference, write_context_read_reference
 from test_codex_context_lifecycle import setup, project, deliver, read_pages
 from test_goal_acceptance_cli import acceptance_goal as acceptance_goal
@@ -21,6 +21,22 @@ from test_progressive_native_context import payload, outcome
 def required_document(packet):
     _, reference = read_context_read_reference(packet["recovery"]["reference_file"])
     return json.loads(Path(reference["path"]).read_bytes())
+
+
+def pi_decision(packet, *, probe=False):
+    """Run the shipped Pi probe reader against a real CLI response."""
+    reader = """
+        import {readFileSync} from "node:fs";
+        import {resolveQuotaDecisionEnvelope} from "./loopx/hosts/pi/pi-goal-loop-runtime.mjs";
+        const {packet, probe} = JSON.parse(readFileSync(0, "utf8"));
+        const result = await resolveQuotaDecisionEnvelope(packet,
+            probe ? {goalId: "goal-acceptance", agentId: "agent-a"} : undefined);
+        process.stdout.write(JSON.stringify(result));
+    """
+    result = subprocess.run(["node", "--input-type=module", "-e", reader],
+        input=json.dumps({"packet": packet, "probe": probe}),
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, check=True, timeout=15)
+    return json.loads(result.stdout)
 
 
 def selected_pages(reference, pointer, *, page_bytes=1024):
@@ -41,25 +57,41 @@ def selected_pages(reference, pointer, *, page_bytes=1024):
 
 @pytest.mark.parametrize("profile", [None, "generic_cli", "trae_app", "antigravity_app", "codex_app_heartbeat"])
 def test_progressive_activation_does_not_require_native_continuity(profile):
-    result = native.context_delivery_activation("auto", runtime_profile=profile, delta_delivery="off")
+    result = profile_owner.context_delivery_activation("auto", runtime_profile=profile, delta_delivery="off")
     assert result["progressive_enabled"] is True
     assert result["enabled"] is False
     assert result["scenario"] is None
     if profile in (None, "generic_cli", "trae_app", "antigravity_app"):
-        assert native.context_delivery_activation("auto", runtime_profile=profile)["enabled"] is False
+        assert profile_owner.context_delivery_activation("auto", runtime_profile=profile)["enabled"] is False
     else:
-        assert native.context_delivery_activation("auto", runtime_profile=profile)["enabled"] is True
-    assert native.context_delivery_activation("off", runtime_profile=profile)["progressive_enabled"] is False
+        assert profile_owner.context_delivery_activation("auto", runtime_profile=profile)["enabled"] is True
+    assert profile_owner.context_delivery_activation("off", runtime_profile=profile)["progressive_enabled"] is False
+
+
+def test_file_activation_needs_no_codex_hook_import():
+    script = """
+import sys
+sys.modules["loopx.control_plane.turn_driver.codex_context"] = None
+from loopx.cli_commands.quota_capture import native_context_activation
+from argparse import Namespace
+def select(profile, setting):
+    return native_context_activation(Namespace(quota_command="should-run", runtime_profile=profile,
+                                               context_delivery=setting))
+assert select("antigravity_app", "on")["captured_file_host"] == "antigravity-app"
+assert select("generic_cli", "auto")["enabled"] is False
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[2],
+                   check=True, timeout=15)
 
 
 def test_antigravity_explicit_context_delivery_uses_a_file_session():
-    result = native.context_delivery_activation("on", runtime_profile="antigravity_app")
+    result = profile_owner.context_delivery_activation("on", runtime_profile="antigravity_app")
     assert result["enabled"] is True
     assert result["captured_file_host"] == "antigravity-app"
-    assert native.context_delivery_activation(
+    assert profile_owner.context_delivery_activation(
         "on", runtime_profile="antigravity_app", delta_delivery="off",
     )["enabled"] is False
-    assert native.context_delivery_activation(
+    assert profile_owner.context_delivery_activation(
         "auto", runtime_profile="antigravity_app", codex_machine_preference=True,
     )["enabled"] is False
 
@@ -74,7 +106,7 @@ def test_file_delivery_requires_each_builtin_capability(monkeypatch, missing):
         flag for flag in descriptor.supported_capabilities if flag != missing))
     monkeypatch.setattr(capabilities, "get_builtin_host_capabilities", lambda _host: partial)
     with pytest.raises(ValueError, match="supported declared run mode"):
-        native.context_delivery_activation("on", runtime_profile="antigravity_app")
+        profile_owner.context_delivery_activation("on", runtime_profile="antigravity_app")
 
 
 def test_display_override_cannot_enable_trae_file_delivery(monkeypatch):
@@ -89,7 +121,7 @@ def test_display_override_cannot_enable_trae_file_delivery(monkeypatch):
     monkeypatch.setattr(capabilities, "DEFAULT_HOST_CAPABILITIES_REGISTRY", registry)
     assert capabilities.get_host_capabilities("trae_app") is override
     with pytest.raises(ValueError, match="supported declared run mode"):
-        native.context_delivery_activation("on", runtime_profile="trae_app")
+        profile_owner.context_delivery_activation("on", runtime_profile="trae_app")
 
 
 @pytest.mark.skipif(os.name != "posix", reason="private context capture requires POSIX file ownership")
@@ -212,6 +244,16 @@ def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_go
     assert "capture-first" == previous["heartbeat_receipt"]["turn_instance_id"]
     assert "capture-next" == current["heartbeat_receipt"]["turn_instance_id"]
     assert delivery["target"]["session_id"] == "conversation-one"
+    # Feed the same file transport to the Pi reader. It must observe the
+    # current decision, without reconstructing a delta or probing quota again.
+    assert pi_decision(first) == previous
+    assert pi_decision(second) == current
+    with pytest.raises(subprocess.CalledProcessError) as admitted:
+        pi_decision(second, probe=True)
+    assert "does not match the Pi probe" in admitted.value.stderr
+    with pytest.raises(subprocess.CalledProcessError) as wrong:
+        pi_decision({**second, "recovery": second["baseline_reference"]})
+    assert "recovery mismatch" in wrong.value.stderr
     assert requirement in json.dumps(current)
     detail = second["recovery"]["command"] + " --select /goal_id"
     assert read(detail)["selections"] == [{"pointer": "/goal_id", "value": "goal-acceptance"}]
@@ -380,6 +422,22 @@ def test_generic_read_only_cli_defaults_progressive_without_admitting_a_turn(acc
     code, packet = guard(*args)
     assert code == 0, packet
     required = required_document(packet)
+    if host == ("--runtime-profile", "generic_cli"):
+        assert pi_decision(packet, probe=True) == required
+        # Probe with the installed extension's arguments, including scheduler
+        # details. Only the test registry and runtime come from the fixture.
+        script = """
+            import {buildQuotaArgs} from "./loopx/hosts/pi/pi-goal-loop-runtime.mjs";
+            console.log(JSON.stringify(buildQuotaArgs({goalId: "goal-acceptance", agentId: "agent-a"})));
+        """
+        command = subprocess.run(["node", "--input-type=module", "-e", script], check=True,
+            cwd=Path(__file__).resolve().parents[2], timeout=15, text=True, capture_output=True)
+        response = run_source_cli(["--registry", str(registry), "--runtime-root", str(runtime),
+            *json.loads(command.stdout)], env=environment, check=False, timeout=30)
+        assert response.returncode == 0
+        probe = pi_decision(json.loads(response.stdout), probe=True)
+        assert probe["goal_id"] == "goal-acceptance" and probe["agent_identity"]["agent_id"] == "agent-a"
+        assert "heartbeat_receipt" not in probe and "scheduler_hint" in probe
     assert "heartbeat_receipt" not in required, "plain observation must not invent a work Turn"
     assert "target" not in packet, "stateless presentation must not invent native continuity"
     assert "context_details" in required
