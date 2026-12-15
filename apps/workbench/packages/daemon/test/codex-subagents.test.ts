@@ -148,28 +148,28 @@ test('live Codex stdio notifications preserve child state across parent turns an
     { type: 'session_meta', payload: { id: parentId } },
     { timestamp: new Date(Date.now() - 60_000).toISOString(), type: 'response_item', payload: { type: 'collab_tool_call', phase: 'completed', ...collab('collab_tool_call', 'spawn_agent', { callId: 'call_synthetic_spawn_001' }) } },
   ]);
-  const afterSpawn = await adapter.observeSubagents(parentId, f.workdir);
-  assert.ok(afterSpawn);
+  const { rows: afterSpawn, complete } = await adapter.observeSubagents(parentId, f.workdir);
+  assert.equal(complete, true);
   assert.equal(afterSpawn.length, 1);
   assert.equal(afterSpawn[0]?.conversationId, childId);
   assert.equal(afterSpawn[0]?.status, 'running');
   assert.ok(typeof afterSpawn[0]?.updatedAt === 'string' && afterSpawn[0].updatedAt.length > 0);
   const wrongEvents = await run('wrong-sender');
   assert.ok(!wrongEvents.some(event => event.data.id === 'call_wrong_sender_001'));
-  assert.equal((await adapter.observeSubagents(parentId, f.workdir))?.length, 1);
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir)).rows.length, 1);
 
   await run('wait-completed');
-  assert.equal((await adapter.observeSubagents(parentId, f.workdir))?.[0]?.status, 'completed');
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir)).rows[0]?.status, 'completed');
   await run('send-input');
-  assert.equal((await adapter.observeSubagents(parentId, f.workdir))?.[0]?.status, 'running');
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir)).rows[0]?.status, 'running');
   await run('resume-agent');
-  assert.equal((await adapter.observeSubagents(parentId, f.workdir))?.[0]?.status, 'running');
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir)).rows[0]?.status, 'running');
   await run('wait-errored');
-  assert.equal((await adapter.observeSubagents(parentId, f.workdir))?.[0]?.status, 'failed');
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir)).rows[0]?.status, 'failed');
   await run('close-shutdown');
-  assert.equal((await adapter.observeSubagents(parentId, f.workdir))?.[0]?.status, 'cancelled');
+  assert.equal((await adapter.observeSubagents(parentId, f.workdir)).rows[0]?.status, 'cancelled');
   await run('failed-spawn');
-  assert.ok((await adapter.observeSubagents(parentId, f.workdir))?.some(row => row.callId === 'call_synthetic_failed_spawn_001' && row.status === 'failed'));
+  assert.ok((await adapter.observeSubagents(parentId, f.workdir)).rows.some(row => row.callId === 'call_synthetic_failed_spawn_001' && row.status === 'failed'));
   assert.doesNotMatch(JSON.stringify({ allEvents, rows: await adapter.observeSubagents(parentId, f.workdir) }), /SYNTHETIC_.*SECRET/);
 });
 
@@ -426,10 +426,17 @@ test('a rollout changed during a poll cannot confirm no children; the next stabl
       writeRollout(path + '.new', stable);
       renameSync(path + '.new', path);
     } else writeRollout(path, stable);
-    assert.deepEqual(await reading, { byThread: {}, observedThreadIds: [] });
+    const incomplete = await reading;
+    assert.deepEqual(incomplete.observedThreadIds, []);
+    assert.deepEqual((incomplete.byThread.owner ?? []).map(row => row.conversationId), replace ? [] : [childId2]);
     const next = await manager.listThreadSubagents(['owner']);
     assert.deepEqual(next.observedThreadIds, ['owner']);
-    assert.equal(next.byThread.owner[0].status, 'running');
+    assert.equal(next.byThread.owner.find(row => row.conversationId === childId)?.status, 'running');
+    // The second pass also has a live child. Its presence proves nothing
+    // about a different child visible only in the invalidated rollout.
+    if (replace) adapter['liveSubagents'].recordItem(parentId, collab('collab_tool_call', 'spawnAgent', {
+      callId: 'call_live_synthetic_new', receiverThreadIds: [childId2],
+    }), 'completed');
   }
 });
 
@@ -468,10 +475,10 @@ test('slow observations share a scan across reordered batches without inventing 
   let slowReads = 0;
   adapter.observeSubagents = async sid => {
     if (sid === 'session-error') throw new Error('unavailable');
-    if (sid === 'session-empty') return [];
+    if (sid === 'session-empty') return { rows: [], complete: true };
     if (sid === 'session-slow') slowReads++;
     if (sid !== 'replacement') await gate;
-    return [{ callId: sid, status: 'running' }];
+    return { rows: [{ callId: sid, status: 'running' }], complete: true };
   };
   const first = manager.listThreadSubagents(['slow', 'empty', 'error', 'rebound', 'archived']);
   const second = manager.listThreadSubagents(['empty', 'slow']);

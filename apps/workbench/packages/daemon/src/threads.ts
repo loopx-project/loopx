@@ -17,7 +17,7 @@ import type { ObservedHostSubagent } from './subagent-tool.js';
 import { VoiceConversation } from './voice-conversation.js';
 import { turnOutcome } from './lifecycle.js';
 import { UserInputs, type InputSubmission } from './user-input.js';
-import type { HistoryTurn, LoginState, SystemPrompt, WorkMode } from './adapters/types.js';
+import type { HistoryTurn, LoginState, SubagentObservation, SystemPrompt, WorkMode } from './adapters/types.js';
 import { RpcError } from './adapters/jsonrpc.js';
 import { diagnosticFailure, modelLoginFailure } from './adapters/diagnostics.js';
 import { turnAnswer, type CoordinationManager, type CoordinationSetup } from './coordination.js';
@@ -152,7 +152,7 @@ interface SubagentRead {
   adapter: AgentAdapter;
   thread: Pick<ThreadRecord, 'id' | 'agent' | 'agentSessionId' | 'cwd'>;
   listeners: Set<() => void>;
-  rows?: ObservedHostSubagent[] | null;
+  result?: SubagentObservation | null;
   finished?: number;
 }
 
@@ -1624,7 +1624,7 @@ export class ThreadManager {
     if (!thread.agentSessionId) return [];
     const adapter = this.adapters.get(thread.agent);
     if (!adapter?.observeSubagents) return [];
-    return await adapter.observeSubagents(thread.agentSessionId, thread.cwd) ?? [];
+    return (await adapter.observeSubagents(thread.agentSessionId, thread.cwd)).rows;
   }
 
   // A sidebar poll must not queue a second scan behind a multi-GB native
@@ -1642,8 +1642,8 @@ export class ThreadManager {
     const { id, agent, agentSessionId, cwd } = thread;
     const read: SubagentRead = { adapter, thread: { id, agent, agentSessionId, cwd }, listeners: new Set() };
     this.subagentReads.set(thread.id, read);
-    const finish = (rows: ObservedHostSubagent[] | null) => {
-      read.rows = rows;
+    const finish = (result: SubagentObservation | null) => {
+      read.result = result;
       read.finished = Date.now();
       for (const notify of read.listeners) notify();
       read.listeners.clear();
@@ -1678,7 +1678,7 @@ export class ThreadManager {
       if (read.finished !== undefined && read.finished < cutoff) this.subagentReads.delete(id);
     }
     const reads = selected.map(thread => this.observeThreadChildren(thread)).filter(read => read !== null);
-    const pending = reads.filter(read => read.rows === undefined);
+    const pending = reads.filter(read => read.result === undefined);
     if (pending.length) await new Promise<void>(resolve => {
       let remaining = pending.length;
       const finish = () => {
@@ -1692,15 +1692,15 @@ export class ThreadManager {
     });
     const byThread: Record<string, ObservedHostSubagent[]> = {};
     const observedThreadIds: string[] = [];
-    for (const { thread, adapter, rows } of reads) {
-      if (rows === undefined) continue; // Unknown is different from zero active children.
+    for (const { thread, adapter, result } of reads) {
+      if (result === undefined) continue; // Unknown is different from zero active children.
       const { id } = thread;
       if (this.subagentReads.get(id)?.thread === thread) this.subagentReads.delete(id);
       const now = this.store.getThread(id);
-      if (!rows || !now || now.archivedAt || now.agentSessionId !== thread.agentSessionId
+      if (!result || !now || now.archivedAt || now.agentSessionId !== thread.agentSessionId
         || now.agent !== thread.agent || now.cwd !== thread.cwd || this.adapters.get(now.agent) !== adapter) continue;
-      byThread[id] = rows;
-      observedThreadIds.push(id);
+      if (result.complete || result.rows.length) byThread[id] = result.rows;
+      if (result.complete) observedThreadIds.push(id);
     }
     return { byThread, observedThreadIds };
   }
