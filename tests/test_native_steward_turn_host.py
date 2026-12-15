@@ -199,7 +199,7 @@ def test_managed_task_without_declared_checks_can_investigate_in_original_sessio
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_managed_turn_reopens_on_owner_change_without_replaying(steward, tmp_path, monkeypatch, provider):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     service, session, actor, todo, _, capture = managed_fixture(
         steward, tmp_path, monkeypatch, provider=provider, validator=False,
@@ -741,7 +741,7 @@ def linked_goal_registry(source_controller, tmp_path):
 @pytest.mark.parametrize("explicit_selection", [False])
 def test_linked_managed_session_uses_original_goal_source(steward, tmp_path, monkeypatch, provider, explicit_selection):
     from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from tests.control_plane.test_quota_settlement_cli import _spend_run_count
 
     _, session, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
@@ -929,7 +929,7 @@ def test_managed_monitor_pins_one_runtime_revision_per_session(steward, tmp_path
 def test_managed_turn_http_correlates_readback_without_accepting_commands(steward, tmp_path, monkeypatch, provider, goal_only):
     import http.client
     import threading
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     service, session, actor, todo_id, observation, capture = managed_fixture(
         steward, tmp_path, monkeypatch, provider, validator=not goal_only)

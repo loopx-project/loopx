@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from ..cli_commands.registry_admin import register_agent_via_source_registry
 
 if TYPE_CHECKING:
-    from ..chat_server import ChatRequestHandler
+    from .server import ChatRequestHandler
+
+
+class ManagedSessionDirectory(TypedDict):
+    ok: bool
+    schema_version: str
+    goal_id: str
+    managed_agent_id: str
+    goal_instance_id: str | None
+    sessions: list[dict[str, object]]
+
 
 CHAT_GOAL_AGENTS_PATH = "/api/chat/goals/agents"
 
@@ -135,7 +145,7 @@ def handle_list_goal_agent_sessions(handler: ChatRequestHandler, query: dict[str
                 if permission is not None:
                     row["managed_permission"] = permission
             sessions.append(row)
-        directory = {"ok": True, "schema_version": "loopx_chat_session_list_v1",
+        directory: ManagedSessionDirectory = {"ok": True, "schema_version": "loopx_chat_session_list_v1",
             "goal_id": goal_id, "managed_agent_id": managed_agent_id,
             "goal_instance_id": identity["goal_instance_id"], "sessions": sessions}
         # A normal list or revision poll never projects history. Only the exact,

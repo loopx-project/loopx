@@ -323,7 +323,7 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(
     # an agent whose delivery work now runs in its own linked checkout.
     import http.client
     import threading
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     with ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler) as server:
         server.runtime_controller, server.chat_store, server.verbose = runtime, store, False

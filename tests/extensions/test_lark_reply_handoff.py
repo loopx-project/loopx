@@ -11,9 +11,9 @@ from loopx.capabilities.manager_context import (
     POLICY_SCHEMA, _read, _root, _write, acknowledge, pending, register_ingress,
 )
 from loopx.capabilities.manager_context.roundtrip import drain, report, reply_status
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.manager_context import manager_authorization_scope_id_for_registry
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.extensions.lark.goal_topic_runtime import answer_lark_goal_topic
 
 

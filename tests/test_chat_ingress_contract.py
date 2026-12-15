@@ -30,9 +30,9 @@ from loopx.chat.ingress_common import (
     QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
     QueuedTurnAttachmentRecoveryError,
 )
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import ChatSessionStore
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _MYPY_SUCCESS_RE = re.compile(r"^Success: no issues found in (\d+) source files?\s*$", re.MULTILINE)
@@ -177,7 +177,7 @@ def test_real_store_and_bindings_match_ingress_protocols(tmp_path: Path) -> None
 
 def test_real_store_and_callers_mypy_contract(tmp_path: Path) -> None:
     callers = [
-        "loopx/chat_store.py",
+        "loopx/chat/store.py",
         "loopx/runtime_activation.py",
         "loopx/capabilities/native_chat/external_conversations.py",
         "loopx/capabilities/native_chat/external_mention_recovery.py",
@@ -190,7 +190,7 @@ def test_real_store_and_callers_mypy_contract(tmp_path: Path) -> None:
         probe_lines=[
             "from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings",
             "from loopx.chat.ingress_common import ConversationBindingsProtocol, IngressStoreHostProtocol",
-            "from loopx.chat_store import ChatSessionStore",
+            "from loopx.chat.store import ChatSessionStore",
             "",
             "def bind_store(store: ChatSessionStore) -> IngressStoreHostProtocol:",
             "    return store",
@@ -201,7 +201,7 @@ def test_real_store_and_callers_mypy_contract(tmp_path: Path) -> None:
         callers=callers,
     )
     assert not probe_errors, f"Ingress protocol probe errors: {probe_errors}"
-    assert len(caller_errors["loopx/chat_store.py"]) <= 4
+    assert len(caller_errors["loopx/chat/store.py"]) <= 4
     assert len(caller_errors["loopx/runtime_activation.py"]) <= 2
     assert len(caller_errors["loopx/capabilities/native_chat/external_conversations.py"]) <= 33
     assert caller_errors["loopx/capabilities/native_chat/external_mention_recovery.py"] == []

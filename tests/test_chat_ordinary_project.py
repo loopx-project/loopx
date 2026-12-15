@@ -10,9 +10,9 @@ import threading
 import pytest
 
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import ChatSessionStore
 
 
 @pytest.fixture
@@ -218,7 +218,7 @@ def test_project_configuration_change_reaches_resumed_native_turn(ordinary, lega
     ("Organize this document in the existing notes.", "Preserve the original text and verify your edits."),
 ])
 def test_writable_project_turns_use_project_skills_without_manager_work_selection(ordinary, messages):
-    from loopx.chat_agent import CHAT_REVIEW_CLOSE_TAG, CHAT_REVIEW_OPEN_TAG
+    from loopx.chat.agent import CHAT_REVIEW_CLOSE_TAG, CHAT_REVIEW_OPEN_TAG
 
     store, runtime, contexts, request, capture, _, workspace = ordinary
     contexts.workspace_grant = "workspace_write"

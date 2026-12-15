@@ -14,7 +14,7 @@ from ...capabilities.native_chat.steward_triage import (
     parse_steward_fast_path_intent,
     project_steward_triage,
 )
-from ...chat_store import RESUMABLE_SESSION_STATES, _atomic_write_json, _read_json
+from ...chat.store import RESUMABLE_SESSION_STATES, _atomic_write_json, _read_json
 from ...file_lock import exclusive_file_lock
 from .card_callback import callback_timestamp, read_callback_card_content
 from .conversation_identity import identity_ref

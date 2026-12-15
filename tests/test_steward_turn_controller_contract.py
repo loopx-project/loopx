@@ -24,8 +24,8 @@ from loopx.capabilities.native_chat.steward_turn_common import (
     StewardStoreProtocol,
 )
 from loopx.capabilities.native_chat.steward_turn_context import build_steward_turn_prompt
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from loopx.extensions.lark.owner_attention import LarkOwnerAttention
 from loopx.extensions.lark.private_conversations import LarkPrivateConversations
 from loopx.extensions.lark.steward_reports import (
@@ -174,7 +174,7 @@ def test_real_controller_constructs_host_and_matches_protocol_signatures(tmp_pat
 
 def test_real_controller_protocol_and_four_callers_mypy_contract(tmp_path: Path) -> None:
     callers = [
-        "loopx/chat_runtime.py",
+        "loopx/chat/runtime.py",
         "loopx/capabilities/native_chat/steward_managed_mode.py",
         "loopx/capabilities/native_chat/steward_reports.py",
         "loopx/capabilities/native_chat/session_calendar_tasks.py",
@@ -193,8 +193,8 @@ def test_real_controller_protocol_and_four_callers_mypy_contract(tmp_path: Path)
             "    StewardControllerProtocol,",
             "    StewardStoreProtocol,",
             ")",
-            "from loopx.chat_runtime import ChatRuntimeController",
-            "from loopx.chat_store import ChatSessionStore",
+            "from loopx.chat.runtime import ChatRuntimeController",
+            "from loopx.chat.store import ChatSessionStore",
             "",
             "def bind_host(ctrl: ChatRuntimeController) -> StewardTurnHost:",
             "    return StewardTurnHost(ctrl)",
@@ -217,9 +217,9 @@ def test_real_controller_protocol_and_four_callers_mypy_contract(tmp_path: Path)
 
     assert not any(
         'Argument 1 to "StewardTurnHost"' in err or "StewardControllerProtocol" in err
-        for err in caller_errors["loopx/chat_runtime.py"]
-    ), caller_errors["loopx/chat_runtime.py"]
-    assert len(caller_errors["loopx/chat_runtime.py"]) <= 27, caller_errors["loopx/chat_runtime.py"]
+        for err in caller_errors["loopx/chat/runtime.py"]
+    ), caller_errors["loopx/chat/runtime.py"]
+    assert len(caller_errors["loopx/chat/runtime.py"]) <= 27, caller_errors["loopx/chat/runtime.py"]
     assert len(caller_errors["loopx/capabilities/native_chat/steward_managed_mode.py"]) <= 13, (
         caller_errors["loopx/capabilities/native_chat/steward_managed_mode.py"]
     )
@@ -282,7 +282,7 @@ def test_real_lark_transport_protocol_and_callers_mypy_contract(tmp_path: Path) 
     owner_non_reexport_errors = [
         err
         for err in owner_errors
-        if 'Module "loopx.chat_store" does not explicitly export' not in err
+        if 'Module "loopx.chat.store" does not explicitly export' not in err
     ]
     assert len(owner_non_reexport_errors) <= 3, owner_errors
     assert len(private_errors) + len(owner_non_reexport_errors) <= 22
@@ -299,7 +299,7 @@ def test_mypy_contract_probe_rejects_early_exit_or_aborted_run(tmp_path: Path) -
                 stderr="site-packages is in the MYPYPATH. Please remove it.\n",
             ),
             probe=probe,
-            callers=["loopx/chat_runtime.py"],
+            callers=["loopx/chat/runtime.py"],
         )
 
     with pytest.raises(AssertionError, match="checking all 2 files"):
@@ -311,7 +311,7 @@ def test_mypy_contract_probe_rejects_early_exit_or_aborted_run(tmp_path: Path) -
                 stderr="",
             ),
             probe=probe,
-            callers=["loopx/chat_runtime.py"],
+            callers=["loopx/chat/runtime.py"],
         )
 
     with pytest.raises(AssertionError, match="exited unexpectedly"):

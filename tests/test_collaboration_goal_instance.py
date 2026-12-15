@@ -27,7 +27,7 @@ from loopx.capabilities.manager_context.roundtrip import (
     report,
 )
 from loopx.capabilities.manager_context.tracking import query
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.collaboration_mcp import register_collaboration_tools
 from loopx.control_plane.collaboration.peers import read_inbox, request
 from loopx.control_plane.goals.source_session_registry_state import guard_path
@@ -116,7 +116,7 @@ def _create_source_registry(root: Path) -> Path:
 def _http_snapshot(root, registry, session_id):
     import http.client
     from types import SimpleNamespace
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.verbose = False
@@ -1677,7 +1677,7 @@ def test_return_retry_clock_keeps_the_original_chat(tmp_path, monkeypatch, exact
     recover = """from datetime import datetime
 from pathlib import Path
 import sys
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.manager_context.roundtrip import drain
 root = Path(sys.argv[1])
 print(drain(root, Path(sys.argv[2]), ChatSessionStore(root), None,

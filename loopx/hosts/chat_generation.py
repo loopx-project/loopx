@@ -11,7 +11,7 @@ import threading
 from typing import Any, Callable, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ..chat_server import ChatHTTPServer
+    from ..chat.server import ChatHTTPServer
 
 Message = dict[str, Any]
 WORKER_FD = "LOOPX_CHAT_GENERATION_FD"
@@ -61,7 +61,7 @@ def _stop_background(server: ChatHTTPServer, stopped: threading.Event) -> None:
 
 def _resume(server: ChatHTTPServer, sid: str) -> None:
     from ..chat.session_open import session_context
-    from ..chat_server import _goal_public_context, _load_registry_and_goal
+    from ..chat.server import _goal_public_context, _load_registry_and_goal
     from ..capabilities.native_chat.creation_queue import queued_turn_unstarted
     session = server.chat_store.load_session(sid)
     if not session or session.get("status") == "closed":
