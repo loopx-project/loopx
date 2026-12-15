@@ -6,6 +6,7 @@ product invocation run from the installed artifact, isolated from this checkout.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib.util
 import csv
@@ -58,6 +59,7 @@ def _prepare_module():
 
 def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
     from loopx import __version__
+    from loopx.cli import build_parser
 
     staged = _prepare_module().prepare_meta_source(tmp_path / "meta-source")
     assert (staged / "VERSION").read_text(encoding="utf-8").strip() == __version__
@@ -76,7 +78,9 @@ def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
 
     compat = _prepare_module().prepare_cli_compat_source(tmp_path / "compat-source")
     assert (compat / "requires-release.txt").read_text(encoding="utf-8").splitlines() == dependencies[:-1]
-    assert {p.name for p in (compat / "loopx").iterdir()} == {"cli.py", "canary"}
+    assert {p.name for p in (compat / "loopx").iterdir()} == {"cli.py", "canary", "cli-command-order.json"}
+    commands = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+    assert json.loads((compat / "loopx/cli-command-order.json").read_bytes()) == list(commands.choices)
     for name in ("loopx/cli.py", "loopx/canary/planner.py"):
         assert (compat / name).read_bytes() == (REPOSITORY / name).read_bytes()
 
