@@ -239,6 +239,21 @@ def _sync_single_message_step(
     return "committed"
 
 
+def _resolve_session_commit_decision(
+    *,
+    compacted: bool,
+    commit_on_compaction: bool,
+    commit_immediately: bool,
+    turns_since_commit: int,
+) -> tuple[bool, bool]:
+    """Return ``(should_commit, is_final)`` for the current turn memory state."""
+
+    final_commit = bool(compacted and commit_on_compaction)
+    periodic_commit = turns_since_commit >= _TURN_MEMORY_PERIODIC_COMMIT_TURNS
+    should_commit = final_commit or bool(commit_immediately) or periodic_commit
+    return should_commit, final_commit
+
+
 def _build_client(
     runtime_root: Path,
     client: OpenVikingManagedTurnClient | None,
@@ -769,13 +784,11 @@ def sync_managed_turn_memory(
                 if confirmed.appended > 0:
                     state["turns_since_commit"] = int(state.get("turns_since_commit") or 0) + 1
                 turns_since_commit_now = int(state.get("turns_since_commit") or 0)
-                commit_needed_after_append = (
-                    (compacted and setting.get("commit_on_compaction") is True)
-                    or commit_immediately
-                    or (
-                        setting.get("commit_on_compaction") is True
-                        and turns_since_commit_now >= _TURN_MEMORY_PERIODIC_COMMIT_TURNS
-                    )
+                commit_needed_after_append, _ = _resolve_session_commit_decision(
+                    compacted=bool(compacted),
+                    commit_on_compaction=setting.get("commit_on_compaction") is True,
+                    commit_immediately=bool(commit_immediately),
+                    turns_since_commit=turns_since_commit_now,
                 )
                 if commit_needed_after_append and entry.get("commit") not in {"committed", "uncertain"}:
                     entry["commit"] = "failed_retryable"
@@ -785,15 +798,13 @@ def sync_managed_turn_memory(
                 _prune_settled_turn_ledger(turn_ledger)
                 _persist_epoch_state(state_path, state)
             turns_since_commit = int(state.get("turns_since_commit") or 0)
-            periodic_commit_due = (
-                setting.get("commit_on_compaction") is True
-                and turns_since_commit >= _TURN_MEMORY_PERIODIC_COMMIT_TURNS
+            should_commit, commit_is_final = _resolve_session_commit_decision(
+                compacted=bool(compacted),
+                commit_on_compaction=setting.get("commit_on_compaction") is True,
+                commit_immediately=bool(commit_immediately),
+                turns_since_commit=turns_since_commit,
             )
-            if (
-                (compacted and setting.get("commit_on_compaction") is True)
-                or commit_immediately
-                or periodic_commit_due
-            ):
+            if should_commit:
                 commit_state = entry.get("commit")
                 writes_confirmed = confirmed.any_performed
                 if commit_state == "uncertain":
@@ -823,7 +834,7 @@ def sync_managed_turn_memory(
                     try:
                         ov_client.commit_session(
                             ov_session_id,
-                            final=bool(compacted),
+                            final=commit_is_final,
                             idempotency_key=_step_idempotency_key(
                                 ov_session_id, effective_key, "commit"
                             ),

@@ -3022,7 +3022,7 @@ def test_managed_settlement_callback_respects_commit_on_compaction_setting(
     from loopx.capabilities.turn_memory.hooks import turn_memory_settlement_registration
 
     message_posts = 0
-    commit_posts = 0
+    commit_bodies: list[dict[str, Any]] = []
 
     class _CompactToggleHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -3040,10 +3040,9 @@ def test_managed_settlement_callback_respects_commit_on_compaction_setting(
             self._send(200, {"status": "ok", "version": "0.5.8", "user_id": "owner"})
 
         def do_POST(self) -> None:  # noqa: N802
-            nonlocal message_posts, commit_posts
+            nonlocal message_posts
             length = int(self.headers.get("Content-Length") or "0")
-            if length:
-                self.rfile.read(length)
+            raw_body = self.rfile.read(length) if length else b"{}"
             if self.path.endswith("/sessions"):
                 self._send(200, {"status": "ok", "result": {"session_id": "ov-sess-ctoggle"}})
                 return
@@ -3052,7 +3051,7 @@ def test_managed_settlement_callback_respects_commit_on_compaction_setting(
                 self._send(200, {"status": "ok"})
                 return
             if self.path.endswith("/commit"):
-                commit_posts += 1
+                commit_bodies.append(json.loads(raw_body.decode("utf-8") or "{}"))
                 self._send(200, {"status": "ok", "result": {"committed": True}})
                 return
             self._send(404, {"status": "error"})
@@ -3101,7 +3100,210 @@ def test_managed_settlement_callback_respects_commit_on_compaction_setting(
         assert message_posts == 2
         expected_commit = commit_on_compaction and compaction_observed
         assert out["committed"] is expected_commit
-        assert commit_posts == (1 if expected_commit else 0)
+        assert len(commit_bodies) == (1 if expected_commit else 0)
+        if expected_commit:
+            assert commit_bodies[0].get("keep_recent_count") == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("commit_on_compaction", [False, True])
+@pytest.mark.parametrize("compaction_observed", [False, True])
+def test_managed_settlement_feedback_and_compaction_keep_recent_count(
+    tmp_path: Path,
+    commit_on_compaction: bool,
+    compaction_observed: bool,
+) -> None:
+    """Feedback triggers a non-final commit (keep_recent_count=2) even on compaction when commit_on_compaction=False."""
+    from loopx.capabilities.turn_memory.hooks import turn_memory_settlement_registration
+
+    message_posts = 0
+    commit_bodies: list[dict[str, Any]] = []
+
+    class _FeedbackCompactHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._send(200, {"status": "ok", "version": "0.5.8", "user_id": "owner"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal message_posts
+            length = int(self.headers.get("Content-Length") or "0")
+            raw_body = self.rfile.read(length) if length else b"{}"
+            if self.path.endswith("/sessions"):
+                self._send(200, {"status": "ok", "result": {"session_id": "ov-sess-fbcompact"}})
+                return
+            if self.path.endswith("/messages"):
+                message_posts += 1
+                self._send(200, {"status": "ok"})
+                return
+            if self.path.endswith("/commit"):
+                commit_bodies.append(json.loads(raw_body.decode("utf-8") or "{}"))
+                self._send(200, {"status": "ok", "result": {"committed": True}})
+                return
+            self._send(404, {"status": "error"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FeedbackCompactHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        clear_managed_turn_memory_cache()
+        _write_machine_config(
+            tmp_path,
+            enabled=True,
+            auto_recall=False,
+            auto_sync=True,
+            commit_on_compaction=commit_on_compaction,
+            goal_shared_memory=False,
+            sync_timeout_seconds=10,
+        )
+        _write_credentials(tmp_path, service_url=f"http://127.0.0.1:{port}")
+        plan = {
+            "goal_id": "g-fbcompact",
+            "agent_id": "a-fbcompact",
+            "turn_key": "tk-fbcompact-1",
+            "transaction": {"turn_key": "tk-fbcompact-1"},
+            "selected_todo": {"title": "Please always include a summary"},
+        }
+        hook = turn_memory_settlement_registration(
+            plan,
+            runtime_root=tmp_path,
+            goal_id="g-fbcompact",
+            agent_id="a-fbcompact",
+        )
+        assert hook is not None
+        out = hook.callback(
+            plan,
+            {
+                "result_kind": "validated_progress",
+                "primary_action": "Please always include a summary",
+                "summary": "Included concise summary per explicit preference.",
+                "compaction_observed": compaction_observed,
+                "turn_key": "tk-fbcompact-1",
+            },
+            {},
+        )
+        assert out["status"] == "synced"
+        assert out["committed"] is True
+        assert message_posts == 2
+        assert len(commit_bodies) == 1
+        expected_keep = 0 if (commit_on_compaction and compaction_observed) else 2
+        assert commit_bodies[0].get("keep_recent_count") == expected_keep
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("commit_on_compaction", [False, True])
+@pytest.mark.parametrize("third_turn_compacted", [False, True])
+def test_managed_settlement_periodic_commits_stay_active_when_commit_on_compaction_disabled(
+    tmp_path: Path,
+    commit_on_compaction: bool,
+    third_turn_compacted: bool,
+) -> None:
+    """Seven ordinary turns perform periodic commits at turns 3 & 6 regardless of commit_on_compaction."""
+    from loopx.capabilities.turn_memory.hooks import turn_memory_settlement_registration
+
+    message_posts = 0
+    commit_bodies: list[dict[str, Any]] = []
+
+    class _PeriodicHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._send(200, {"status": "ok", "version": "0.5.8", "user_id": "owner"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal message_posts
+            length = int(self.headers.get("Content-Length") or "0")
+            raw_body = self.rfile.read(length) if length else b"{}"
+            if self.path.endswith("/sessions"):
+                self._send(200, {"status": "ok", "result": {"session_id": "ov-sess-periodic"}})
+                return
+            if self.path.endswith("/messages"):
+                message_posts += 1
+                self._send(200, {"status": "ok"})
+                return
+            if self.path.endswith("/commit"):
+                commit_bodies.append(json.loads(raw_body.decode("utf-8") or "{}"))
+                self._send(200, {"status": "ok", "result": {"committed": True}})
+                return
+            self._send(404, {"status": "error"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _PeriodicHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        clear_managed_turn_memory_cache()
+        _write_machine_config(
+            tmp_path,
+            enabled=True,
+            auto_recall=False,
+            auto_sync=True,
+            commit_on_compaction=commit_on_compaction,
+            goal_shared_memory=False,
+            sync_timeout_seconds=10,
+        )
+        _write_credentials(tmp_path, service_url=f"http://127.0.0.1:{port}")
+        committed_turns: list[int] = []
+        for turn_index in range(1, 8):
+            turn_key = f"tk-periodic-{turn_index}"
+            plan = {
+                "goal_id": "g-periodic",
+                "agent_id": "a-periodic",
+                "turn_key": turn_key,
+                "transaction": {"turn_key": turn_key},
+                "selected_todo": {"title": "Check the data"},
+            }
+            hook = turn_memory_settlement_registration(
+                plan,
+                runtime_root=tmp_path,
+                goal_id="g-periodic",
+                agent_id="a-periodic",
+            )
+            assert hook is not None
+            compacted_now = third_turn_compacted and turn_index == 3
+            out = hook.callback(
+                plan,
+                {
+                    "result_kind": "validated_progress",
+                    "primary_action": "Check the data",
+                    "summary": f"Checked batch {turn_index}.",
+                    "compaction_observed": compacted_now,
+                    "turn_key": turn_key,
+                },
+                {},
+            )
+            assert out["status"] == "synced"
+            if out["committed"]:
+                committed_turns.append(turn_index)
+        assert message_posts == 14
+        assert committed_turns == [3, 6]
+        assert len(commit_bodies) == 2
+        expected_turn3_keep = 0 if (commit_on_compaction and third_turn_compacted) else 2
+        assert commit_bodies[0].get("keep_recent_count") == expected_turn3_keep
+        assert commit_bodies[1].get("keep_recent_count") == 2
     finally:
         server.shutdown()
         server.server_close()
