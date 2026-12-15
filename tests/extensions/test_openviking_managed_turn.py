@@ -3009,3 +3009,99 @@ def test_openviking_pending_commit_entry_not_pruned_across_200_turns_never_repla
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("commit_on_compaction", [False, True])
+@pytest.mark.parametrize("compaction_observed", [False, True])
+def test_managed_settlement_callback_respects_commit_on_compaction_setting(
+    tmp_path: Path,
+    commit_on_compaction: bool,
+    compaction_observed: bool,
+) -> None:
+    """Ordinary managed turn compaction must respect commit_on_compaction=False via configured_post_settlement."""
+    from loopx.capabilities.turn_memory.hooks import turn_memory_settlement_registration
+
+    message_posts = 0
+    commit_posts = 0
+
+    class _CompactToggleHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._send(200, {"status": "ok", "version": "0.5.8", "user_id": "owner"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal message_posts, commit_posts
+            length = int(self.headers.get("Content-Length") or "0")
+            if length:
+                self.rfile.read(length)
+            if self.path.endswith("/sessions"):
+                self._send(200, {"status": "ok", "result": {"session_id": "ov-sess-ctoggle"}})
+                return
+            if self.path.endswith("/messages"):
+                message_posts += 1
+                self._send(200, {"status": "ok"})
+                return
+            if self.path.endswith("/commit"):
+                commit_posts += 1
+                self._send(200, {"status": "ok", "result": {"committed": True}})
+                return
+            self._send(404, {"status": "error"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _CompactToggleHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        clear_managed_turn_memory_cache()
+        _write_machine_config(
+            tmp_path,
+            enabled=True,
+            auto_recall=False,
+            auto_sync=True,
+            commit_on_compaction=commit_on_compaction,
+            goal_shared_memory=False,
+            sync_timeout_seconds=10,
+        )
+        _write_credentials(tmp_path, service_url=f"http://127.0.0.1:{port}")
+        plan = {
+            "goal_id": "g-ctoggle",
+            "agent_id": "a-ctoggle",
+            "turn_key": "tk-ctoggle-1",
+            "transaction": {"turn_key": "tk-ctoggle-1"},
+            "selected_todo": {"title": "Run routine unit verification"},
+        }
+        hook = turn_memory_settlement_registration(
+            plan,
+            runtime_root=tmp_path,
+            goal_id="g-ctoggle",
+            agent_id="a-ctoggle",
+        )
+        assert hook is not None
+        out = hook.callback(
+            plan,
+            {
+                "result_kind": "validated_progress",
+                "summary": "Routine unit verification passed cleanly.",
+                "compaction_observed": compaction_observed,
+                "turn_key": "tk-ctoggle-1",
+            },
+            {},
+        )
+        assert out["status"] == "synced"
+        assert message_posts == 2
+        expected_commit = commit_on_compaction and compaction_observed
+        assert out["committed"] is expected_commit
+        assert commit_posts == (1 if expected_commit else 0)
+    finally:
+        server.shutdown()
+        server.server_close()

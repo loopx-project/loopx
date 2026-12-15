@@ -64,7 +64,7 @@ def build_turn_memory_interaction(
         explicit_preference or detect_preference_or_feedback_signal(inbound_text)
     )
     interactive = surface in INTERACTIVE_IMMEDIATE_COMMIT_SURFACES
-    commit_immediately = bool(compacted or interactive or feedback_detected)
+    commit_immediately = bool(interactive or feedback_detected)
     share_to_goal_scope = bool(
         explicit_preference
         or (feedback_detected and surface in {"lark_steering", "direct_chat", "quota_refresh"})
