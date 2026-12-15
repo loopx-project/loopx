@@ -62,13 +62,13 @@ test('Goal permission change requires an independent matching thread readback', 
   let stored = 'read_only', reject = false, reads = 0;
   context.mock.method(globalThis, 'fetch', async (_url: unknown, options: RequestInit) => {
     if (options.method === 'POST') {
-      assert.deepEqual(JSON.parse(String(options.body)), { expectedPermission: 'read_only', permission: 'full_access' });
+      assert.deepEqual(JSON.parse(String(options.body)), { expectedPermission: 'read_only', permission: 'full_access', goalInstanceId: 'instance-1', goalId: 'g' });
       return Response.json(reject ? { error: 'provider refused' } : {}, { status: reject ? 409 : 200 });
     }
     reads++;
-    return Response.json({ id: 'review', loopx: { permission: stored } });
+    return Response.json({ id: 'review', loopx: { permission: stored, goalInstanceId: 'instance-1', goalId: 'g' } });
   });
-  const change = () => api.changeGoalPermission('review', 'read_only', 'full_access');
+  const change = () => api.changeGoalPermission('review', 'read_only', 'full_access', 'instance-1', 'g');
   await assert.rejects(change());
   reject = true;
   await assert.rejects(change(), /provider refused/);

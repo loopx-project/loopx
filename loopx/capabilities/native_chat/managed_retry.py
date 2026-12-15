@@ -7,7 +7,9 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ...control_plane.hook_runtime.contracts import TURN_START_HOOK_DISPATCH_SCHEMA_VERSION
 from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
+from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...control_plane.turn_driver.loop_controller import (
     DEFAULT_BOUNDED_PROGRESS_MAX_TURNS, ScheduledTurnCheck, scheduled_turn_followups,
 )
@@ -17,6 +19,7 @@ from ...hosts.codex_rollout_file import codex_thread_idle_during
 from .steward_commands import native_goal_source
 from .steward_followup_reconcile import (
     _inspect_turn_native_journals,
+    classify_native_payload_effects,
     has_no_turn_delivery_effects,
     has_steward_delivery_output,
 )
@@ -43,7 +46,7 @@ def retry_candidate(
     native = (prior.get("response") or {}).get("native_loopx") or {}
     preparing = prior.get("status") == "failed" and prior.get("error_code") == "model_auth_unavailable"
     if not preparing and (prior.get("status") != "completed" or native.get("ok") is not False
-            or not (native.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
+            or not (native.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code)
                     or native.get("result_kind") == "host_failure")):
         return None, prior
     if operation.endswith((ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX, ADVANCEMENT_ADMISSION_RETRY_SUFFIX)):
@@ -93,6 +96,23 @@ def retry_candidate(
             raise ValueError("the managed attempt exhausted its single pre-commit retry")
         return None, existing
     return None, prior
+
+
+def _unmodified_turn_start(result: Mapping[str, Any]) -> bool:
+    """Hook effects are recorded separately from the native Turn flags."""
+    if "turn_start_capability_hook_dispatch" not in result:
+        return True
+    dispatch = result["turn_start_capability_hook_dispatch"]
+    if not isinstance(dispatch, Mapping):
+        return False
+    rows = dispatch.get("results")
+    return (
+        dispatch.get("schema_version") == TURN_START_HOOK_DISPATCH_SCHEMA_VERSION
+        and dispatch.get("phase") == "turn_start" and dispatch.get("failures") == []
+        and isinstance(rows, list) and dispatch.get("invoked_count") == len(rows) == dispatch.get("registered_count")
+        and all(isinstance(row, Mapping) and row.get("external_writes_performed") is False
+                and row.get("local_private_state_mutated") is False for row in rows)
+    )
 
 
 def _only_selection_or_preparation(events: list[Any], result: Mapping[str, Any]) -> bool:
@@ -186,6 +206,7 @@ def recovery_probe(
                     or events[-1]["payload"].get("error_code") != prior.get("error_code")):
                 return False
         elif (not _only_selection_or_preparation(events, native)
+              or classify_native_payload_effects(native) != "zero_write" or not _unmodified_turn_start(native)
               or events[-1].get("payload") != {"response": prior.get("response")}):
             return False
         _, root = native_goal_source(service.controller, actor["goal_id"])

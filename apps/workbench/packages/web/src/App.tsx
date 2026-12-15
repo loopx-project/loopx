@@ -138,7 +138,7 @@ import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal }
 import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
 import { useManagedSidebar } from './loopx/use-managed-sidebar';
-import { ContinuationSwitch, LaunchedConversation, ManagedConversation } from './components/OriginalConversations';
+import { ContinuationSwitch, LaunchedConversation, ManagedConversation, OriginalConversations } from './components/OriginalConversations';
 import { AttachedHistory } from './components/AttachedHistory';
 import { AgentHandoffDialog } from './components/AgentHandoffDialog';
 import { RenameGoalDialog } from './components/RenameGoalDialog';
@@ -1511,6 +1511,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const linkView = localView && authKind?.kind === 'link';
   const originals = useManagedSidebar(ownerView && goalReaderAvailable && !merging ? token : undefined,
     loopxStatus?.goals, listedThreads);
+  const openingOriginal = ownerView && !merging && !readerGoal && readerGoalId && goalRequest?.section === 'conversations'
+    ? originals?.get(readerGoalId)?.find(row => row.sessionId === goalRequest.original?.sessionId
+      && row.instance === goalRequest.original.instance && row.agentId === goalRequest.original.agentId)
+    : undefined;
   const [receiverSlot, setReceiverSlot] = useState<HTMLDivElement | null>(null);
   const receiverAccess = {
     replySlot: receiverSlot,
@@ -3695,7 +3699,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         openSignal={permissionSignal} disabled={running || changingGoalPermission} onChange={next => {
           if (next === currentGoal.permission) return;
           setChangingGoalPermission(true);
-          void api.changeGoalPermission(selected.id, currentGoal.permission, next)
+          void api.changeGoalPermission(selected.id, currentGoal.permission, next, currentGoal.goalInstanceId ?? null, currentGoal.goalId)
             .then(updated => setThreads(prev => prev.map(thread => thread.id === updated.id ? updated : thread)))
             .catch(error => { void refreshThreads(); handleError(error); })
             .finally(() => setChangingGoalPermission(false));
@@ -3962,9 +3966,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const showGoalActivity = !selected?.loopx?.nativeHistory && !selected?.loopx?.handoff && !selected?.loopx?.managedLaunch;
   const conversationGoalId = !onPage && isSelectedGoalMain && showGoalActivity && !selected?.archivedAt ? selectedMainGoalId : null;
   const turnGoalId = hostUp && !api.demo ? conversationGoalId ?? readerGoalId ?? activeGoalPanel?.goalId ?? null : null;
+  const turnParentThreadId = conversationGoalId && selected ? selected.id : null;
   const turnGoal = loopxStatus?.goals.find(goal => goal.goalId === turnGoalId);
   const registered = turnGoal?.registeredAgents ?? (currentGoal?.managedAgentId && currentGoal.goalId === turnGoalId ? [currentGoal.managedAgentId] : []);
-  const goalTurns = useGoalTurns(api, turnGoalId, token, registered, turnStream, todosKey);
+  const goalTurns = useGoalTurns(api, turnGoalId, token, registered, turnStream, todosKey, turnParentThreadId);
   const left = conversationGoalId && goalTurns.snapshot?.permissions ? undefined : composerPermission;
   const loopMatterRef = useRef(loopMatter);
   loopMatterRef.current = loopMatter;
@@ -4868,9 +4873,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         ) : readerGoalId ? (
           <div key={readerGoalId} className="scroller">
             <article className="managed-goal-page">
-              {!readerGoal && dispatchEventsByGoal.has(readerGoalId) && <GoalDispatchOverview goalId={readerGoalId}
+              {!readerGoal && !openingOriginal && dispatchEventsByGoal.has(readerGoalId) && <GoalDispatchOverview goalId={readerGoalId}
                 threads={threadsByGoal.get(readerGoalId)} agents={agents} threadEvents={dispatchEventsByGoal.get(readerGoalId)} onOpenThread={pick} />}
-              {loopxRead.failure ? <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>
+              {loopxRead.failure && <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>}
+              {openingOriginal ? <OriginalConversations original={openingOriginal} agents={[openingOriginal.agentId]}
+                token={token} goalId={readerGoalId} goalStopped />
+                : loopxRead.failure ? null
                 : !readerGoal ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
                 : <GoalDetails machineAvailable={hostUp && (!hostId || hostsLoaded)} token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
                     delegations={delegationsByGoal?.get(readerGoalId)} threadEvents={dispatchEventsByGoal.get(readerGoalId)}
@@ -4993,6 +5001,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               loopOverlays={
                 selected && selectedMainGoalId && showGoalActivity && !controllerSuppressed
                   ? {
+                      parentThreadId: selected.id,
                       goalTurns: conversationGoalId && turnGoalId ? {
                         control: goalTurns,
                         onExpand: () => { stickToBottom.current = false; readingPosition.capture(); },

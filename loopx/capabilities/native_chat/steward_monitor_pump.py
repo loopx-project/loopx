@@ -300,7 +300,10 @@ class _WitnessCtx:
         )
 
     def clear(self, failure_key: str) -> None:
-        _clear_failure(self.cache, self.failures, failure_key, witnesses=self.witnesses)
+        if failure_key:
+            self.cache.pop(failure_key, None)
+            self.failures.pop(failure_key, None)
+            self.witnesses.pop(failure_key, None)
 
     def fail(self, failure_key: str, base_message: str, exc: BaseException, *, stage: str, throttle_key: str = "", todo_id: str = "", target_key: str = "") -> None:
         _record_session_failure(
@@ -312,18 +315,6 @@ class _WitnessCtx:
 
 def _any_session_failure_active(cache: dict[str, float], session_id: str, now_mono: float) -> bool:
     return any(_failure_active(cache, _failure_key(lane, session_id), now_mono) for lane in _SESSION_FAILURE_LANES)
-
-
-def _clear_failure(
-    cache: dict[str, float], failures: dict[str, tuple[int, str]], failure_key: str,
-    *, witnesses: dict[str, _WitnessRecord] | None = None,
-) -> None:
-    if not failure_key:
-        return
-    cache.pop(failure_key, None)
-    failures.pop(failure_key, None)
-    if witnesses is not None:
-        witnesses.pop(failure_key, None)
 
 
 def _record_failure(
@@ -519,7 +510,7 @@ def _process_steward_binding(
     advancement_dispatched = False
     if fg_can_dispatch:
         for adv in service.runnable_advancement_todos(actor, todos=todos):
-            turn_id_token = resolve_advancement_turn_id(controller.store, actor, adv)
+            turn_id_token = resolve_advancement_turn_id(controller.store, actor, adv, controller=controller)
             if turn_id_token is None:
                 continue
             adv_todo_id = str(adv["todo_id"])
