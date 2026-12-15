@@ -1383,12 +1383,21 @@ def _wants_attached_worker_bridge(raw_argv: list[str]) -> bool:
 
 
 def _run_full_cli(raw_argv: list[str], *, rejection: _SelectedParseRejected | None = None) -> int:
-    from .python_install_owner import split_cli_compatibility_ready
+    from .python_install_owner import inspect_cli_compatibility_distribution
 
-    if _standalone_core() and not split_cli_compatibility_ready():
-        parser, _ = build_cli_parser()
+    compatibility = inspect_cli_compatibility_distribution() if _standalone_core() else None
+    if compatibility is not None and not compatibility["ready"]:
         if rejection is not None:
             LoopXArgumentParser.error(rejection.parser, str(rejection))
+        parser, commands = build_cli_parser()
+        if compatibility["installed"]:
+            commands.metavar = "COMMAND"
+            dependencies = compatibility.get("unavailable_dependencies")
+            detail = f" Requires {', '.join(dependencies)}." if dependencies else ""
+            parser.error(
+                f"{compatibility['distribution']} is installed but unavailable.{detail} "
+                "Run loopx doctor --installation-only --deep to check this installation."
+            )
         parser.error(
             "this command or argument is unavailable in the standalone core; "
             "use its supported CLI options or the ordinary LoopX installation"

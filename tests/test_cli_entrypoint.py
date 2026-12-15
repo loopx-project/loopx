@@ -1479,16 +1479,20 @@ def test_cli_runtime_version_skips_effect_runtime() -> None:
     assert json.loads(result.stdout)["schema_version"] == "loopx_version_v0"
 
 
-@pytest.mark.parametrize("ready", [False, True], ids=["incomplete", "complete"])
+@pytest.mark.parametrize("assembly", ["core", "complete", "missing-dependency", "invalid-metadata"])
 def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], ready: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], assembly: str,
 ) -> None:
     from loopx import cli_runtime, python_install_owner
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     monkeypatch.setattr(cli_runtime, "_standalone_core", lambda: True)
-    monkeypatch.setattr(python_install_owner, "split_cli_compatibility_ready", lambda: ready)
+    ready = assembly == "complete"
+    state = {"installed": assembly != "core", "ready": ready, "distribution": "loopx-cli-compat"}
+    if assembly == "missing-dependency":
+        state["unavailable_dependencies"] = ["loopx-workspace==2.4.3rc1", "loopx-capability-research==2.4.3rc1"]
+    monkeypatch.setattr(python_install_owner, "inspect_cli_compatibility_distribution", lambda: state)
 
     assert cli_runtime.main(["--help"]) == 0
     assert ("loopx preset list" in capsys.readouterr().out) is ready
@@ -1521,4 +1525,12 @@ def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
         with pytest.raises(SystemExit) as refused:
             cli_runtime.main(arguments)
         assert refused.value.code == 2
-        assert "unavailable in the standalone core" in capsys.readouterr().err
+        error = capsys.readouterr().err
+        if assembly == "core":
+            assert "unavailable in the standalone core" in error
+        else:
+            assert "standalone core" not in error
+            assert "loopx-cli-compat" in error and "doctor" in error
+            if assembly == "missing-dependency":
+                assert "loopx-workspace==2.4.3rc1" in error
+                assert "loopx-capability-research==2.4.3rc1" in error
