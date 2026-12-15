@@ -67,6 +67,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   const registryGoal = () => JSON.parse(readFileSync(registry, 'utf8')).goals[0];
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
   const facts = {
+    guardReading: false, readingConditions: [] as unknown[], changeReader: false,
     transfer: false, dropTransfer: false, transfers: 0, denyTransfer: false,
     dropPreparation: '', lookup: '', preparationIds: [] as string[], selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
     paused: undefined as boolean | undefined, laterTurn: false, unknownWake: false, guarded: false, conditions: [] as string[], onPrepare: undefined as (() => void) | undefined, onEnable: undefined as (() => void) | undefined,
@@ -98,7 +99,8 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
             observed_at: new Date().toISOString(), threads: released ? peerActivity : [{ ...row, state: facts.state, reason: facts.reason }, ...peerActivity] } }] } });
       case '/api/chat/capabilities':
         return ok({ adapters: [{ agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only',
-          managed_session_supported: true, source: 'builtin', managed_handoff_supported: facts.transfer },
+          managed_session_supported: true, source: 'builtin', managed_handoff_supported: facts.transfer,
+          ...(facts.guardReading && { supports_turn_precondition: true }) },
           ...(facts.transfer ? [{ agent_id: 'agy-cli', oar_runtime_id: 'antigravity', source: 'builtin_oar', adapter_kind: 'oar_runtime',
             available: false, unavailable_reason: 'oar_read_only_unavailable', managed_unrestricted_available: !facts.denyTransfer, tool_calls: true,
             managed_session_supported: true, managed_handoff_supported: true, trust_scope: 'unrestricted_native' }] : [])] });
@@ -180,6 +182,13 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         return ok({ available: facts.native, can_prepare_continuation: true, session_id: receiver, managed_agent_id: 'writer',
           continuation_paused: facts.paused, continue_goal: facts.unknownWake ? undefined : target.continue_goal });
       case '/api/chat/sessions/' + receiver + '/turns': {
+        facts.readingConditions.push(body.if_session_updated_at);
+        if (facts.changeReader) target.updated_at = 'switched';
+        if (body.if_session_updated_at !== undefined && body.if_session_updated_at !== target.updated_at) {
+          return res.writeHead(409, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+            error: 'Session changed', turn_replay_safe: true, delivery_state: 'not_delivered',
+          }));
+        }
         if (facts.dropPreparation === 'refused') {
           return res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({
             error: 'Goal temporarily unavailable', turn_replay_safe: true, delivery_state: 'not_delivered',
@@ -1139,6 +1148,7 @@ for (const autoContinue of [false, true]) test('attached transfer preserves proo
   assert.equal(result.status, 200, JSON.stringify(result));
   assert.equal(result.handoff.phase, 'completed');
   assert.equal(result.handoff.sessionId, receiver);
+  assert.deepEqual(facts.readingConditions, [undefined]);
   assert.equal(target.agent_id, 'agy-cli');
   assert.equal(target.continue_goal, autoContinue);
   assert.deepEqual(facts.conditions, autoContinue ? ['new-stamp'] : []);
@@ -1186,6 +1196,7 @@ for (const failure of ['preflight', 'lost reply', 'enable']) {
     deps.adapters.set('agy', new AgyAdapter([process.execPath], {}));
     t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
     const reader = failure === 'preflight';
+    facts.guardReading = true;
     Object.assign(facts, { transfer: true, guarded: true, paused: false, dropTransfer: failure === 'lost reply',
       enableFailure: failure === 'enable' ? 503 : 0 });
     if (reader) facts.afterReleaseRead = () => { facts.denyTransfer = true; };
@@ -1233,9 +1244,24 @@ for (const failure of ['preflight', 'lost reply', 'enable']) {
     assert.deepEqual((await handoffs.apply(manager, id, fresh)).handoff, handoff);
     assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.enables], [1, reader ? 2 : 1, 1, Number(reader)]);
     assert.deepEqual(facts.conditions, failure === 'lost reply' ? [] : ['new-stamp']);
+    assert.deepEqual(facts.readingConditions, reader ? ['verified', 'verified'] : ['verified']);
     const timeline = await attached.read(manager, id, { operation: 'timeline' });
     assert.equal(timeline.events, 3);
     const last = await attached.read(manager, id, { operation: 'read_slice', event: 3, revision: timeline.revision });
     assert.ok(last.operation === 'read_slice' && last.text === 'Latest revision');
   });
 }
+
+test('an edited receiver rejects the read before delivery when Core advertises the version guard', async t => {
+  const { facts, call, selection, manager, target, registryGoal, service, thread } = await setup(t);
+  Object.assign(facts, { transfer: true, guarded: true, paused: false, guardReading: true, changeReader: true });
+  t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
+  const input = { ...await selection(), destination };
+  const result = await call(input);
+  assert.equal(result.code, 'handoff_changed');
+  assert.deepEqual(facts.readingConditions, ['verified']);
+  assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.enables], [1, 0, 0, 0]);
+  assert.equal(target.continue_goal, false);
+  assert.equal(registryGoal().released, undefined);
+  assert.equal(service.binding(thread.id)?.handoff?.promptDigest, undefined);
+});
