@@ -194,9 +194,9 @@ def managed_session_model_delivery(
             else:
                 warm_header = (
                     "Continue governed Turn; unchanged fields match base. Current controls/deltas are in changes. "
-                    "If compacted or missing facts, use recovery.command with --select /instructions, "
-                    "--select /request/task_context or --select /request/detail_ref as needed. "
-                    "Use detail_ref.context_read for required offloaded sources from this Turn. "
+                    "For missing facts use recovery.command with --select /instructions, "
+                    "--select /request/detail_ref or the specific /request/task_context child. "
+                    "Use only this Turn's readers for offloaded sources and staged review. "
                     "Return the required result JSON.\n"
                 )
             warm = warm_header + json.dumps(wire, ensure_ascii=False, separators=(",", ":"))

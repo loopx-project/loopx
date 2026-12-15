@@ -316,8 +316,9 @@ function freshPaths(context: JsonObject, surface: Surface, legacyQuotaFields: re
     for (const key of Object.keys(packet))
       if (!MANAGED_REUSABLE_REQUEST_KEYS.has(key)) paths.push(["request", key]);
     const detailRef = jsonObject(packet.detail_ref);
-    if (detailRef && Object.hasOwn(detailRef, "context_read"))
-      paths.push(["request", "detail_ref", "context_read"]);
+    // Every review must use this capture's reader pair, even when its
+    // commands compare equal to those of an earlier review.
+    if (detailRef) pushOwn(detailRef, ["request", "detail_ref"], ["context_read", "replan_action_packet"]);
     for (const key of Object.keys(taskContext))
       if (!MANAGED_REUSABLE_TASK_KEYS.has(key) && !legacyQuotaFields.includes(key))
         paths.push(["request", "task_context", key]);
