@@ -90,6 +90,19 @@ def _hydrate_supervised_agent_projection(
     }
     if target_ids.issubset(seen_ids):
         return status_payload
+    initial_active_target_ids: set[str] = set()
+    for row in merged_agents:
+        aid = str(row.get("agent_id") or "").strip()
+        if aid not in target_ids:
+            continue
+        raw_exec = row.get("execution")
+        if isinstance(raw_exec, dict) and (
+            raw_exec.get("active") is True
+            or str(raw_exec.get("lane") or "").strip().lower() == "live"
+            or raw_exec.get("delegation_worker_active") is True
+            or raw_exec.get("managed_session_active") is True
+        ):
+            initial_active_target_ids.add(aid)
     execution_facts = collect_agent_execution_facts(
         runtime_root=runtime_root,
         status_payload=status_payload,
@@ -123,6 +136,38 @@ def _hydrate_supervised_agent_projection(
         if target_ids.issubset(seen_ids) or added == 0 or next_cursor == (cursor or ""):
             break
         cursor = next_cursor
+    if initial_active_target_ids:
+        rebuilt_active = False
+        rebuilt_unknown = False
+        for row in merged_agents:
+            aid = str(row.get("agent_id") or "").strip()
+            if aid not in target_ids:
+                continue
+            raw_exec = row.get("execution")
+            if not isinstance(raw_exec, dict):
+                rebuilt_unknown = True
+                continue
+            lane_val = str(raw_exec.get("lane") or "").strip().lower()
+            if (
+                raw_exec.get("active") is True
+                or lane_val == "live"
+                or raw_exec.get("delegation_worker_active") is True
+                or raw_exec.get("managed_session_active") is True
+            ):
+                rebuilt_active = True
+            if lane_val in {"", "unreadable", "unknown"}:
+                rebuilt_unknown = True
+        if not rebuilt_active and not rebuilt_unknown:
+            # First-page scan observed a live supervised peer, while the full rescan observed all idle.
+            # An overlapping handoff can hide the new holder mid-scan; mark conflicting rows unreadable
+            # so supervisor_policy withholds positive safe_for_host_restart until a consistent scan.
+            for row in merged_agents:
+                aid = str(row.get("agent_id") or "").strip()
+                if aid in initial_active_target_ids:
+                    raw_exec = row.get("execution")
+                    updated_exec = dict(raw_exec) if isinstance(raw_exec, dict) else {}
+                    updated_exec["lane"] = "unreadable"
+                    row["execution"] = updated_exec
     updated_summary = dict(source_summary) if isinstance(source_summary, dict) else {}
     updated_summary["projected_agent_count"] = len(merged_agents)
     updated_projection = dict(raw_projection)
