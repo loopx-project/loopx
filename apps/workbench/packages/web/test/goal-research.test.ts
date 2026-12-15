@@ -1414,7 +1414,7 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
       node_id: '',
       title: 'Kernel Vectorization Route',
       summary: 'Active experiment node',
-      status: 'completed',
+      status: 'resolved',
       node_kind: 'experiment',
       recorded_at: '2026-12-10T01:00:00Z',
     }),
@@ -1453,6 +1453,21 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
       status: 'refuted',
       recorded_at: '2026-12-10T04:00:00Z',
       evidence_refs: ['artifact:same-id-old-ref'],
+      execution_observation: {
+        schema_version: 'explore_execution_observation_v0',
+        candidate_sha256: 'b'.repeat(64),
+        input_revision: 'rev-s1',
+        planned_method_id: 'global_lock',
+        executed_method_id: 'sharded_queue',
+        change_reason: 'Contention on shared queue',
+        elapsed_seconds: 0,
+        limit_seconds: null,
+        search_iterations: 0,
+        stop_reason: null,
+        evidence_refs: ['artifact:same-id-old-ref'],
+        result_ref: 'artifact:same-id-old-ref',
+        result_candidate_sha256: 'b'.repeat(64),
+      },
     }),
     makeFinding({
       event_id: 'ev-same-new',
@@ -1476,6 +1491,19 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
       status: 'confirmed',
       recorded_at: '2026-12-10T06:00:00Z',
       evidence_refs: ['artifact:goal-level-budget-ref'],
+      execution_observation: {
+        schema_version: 'explore_execution_observation_v0',
+        candidate_sha256: 'c'.repeat(64),
+        input_revision: 'rev-goal-1',
+        planned_method_id: 'holdout_check',
+        executed_method_id: 'holdout_check',
+        change_reason: null,
+        elapsed_seconds: null,
+        limit_seconds: 60,
+        search_iterations: null,
+        stop_reason: 'budget',
+        evidence_refs: ['artifact:goal-level-budget-ref'],
+      },
     }),
   ];
 
@@ -1534,6 +1562,13 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
     );
     const histFocusJson = JSON.stringify(renderer!.toJSON());
     assert.match(histFocusJson, /artifact:same-id-old-ref/);
+    const detail = JSON.stringify(selectedHist.findAllByType('dd').map(row => row.children.filter(c => typeof c === 'string')));
+    assert.match(detail, /sharded_queue/);
+    assert.ok(detail.includes('0s / ' + t('loopx.research.unmeasured')));
+    assert.doesNotMatch(detail, /0%/);
+    assert.match(histFocusJson, /global_lock/);
+    assert.match(histFocusJson, /Contention on shared queue/);
+    assert.ok(histFocusJson.includes('b'.repeat(64)));
     assert.match(histFocusJson, new RegExp(t('loopx.research.timeline.selectedDecisionBadge')));
 
     // C. Clicking the unlinked Goal-level decision row (`ev-goal-level-decision`, `node_id: ''`) opens the focus panel and shows its source decision & `artifact:goal-level-budget-ref`, and `[Return to whole map]` restores focus to that decision button!
@@ -1555,6 +1590,10 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
     const goalDecJson = JSON.stringify(renderer!.toJSON());
     assert.match(goalDecJson, /Goal-Level Evaluation Budget Reallocation/);
     assert.match(goalDecJson, /artifact:goal-level-budget-ref/);
+    assert.ok(goalDecJson.includes(t('loopx.research.unmeasured') + ' / 60s'));
+    assert.match(goalDecJson, /holdout_check/);
+    assert.ok(goalDecJson.includes(t('loopx.research.timeline.iterations', t('loopx.research.unmeasured'))));
+    assert.doesNotMatch(goalDecJson, /sharded_queue/);
 
     const returnBtn = renderer!.root.findByProps({ 'data-testid': 'goal-research-return-map' });
     await act(async () => {
