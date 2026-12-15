@@ -701,7 +701,10 @@ def test_vt_turn_driver_01_full_lifecycle_admission_writeback_settlement_and_rep
     assert turn_key.startswith("sha256:")
     assert len(json.loads(host_log.read_text(encoding="utf-8"))) == 1
     assert len(json.loads(val_log.read_text(encoding="utf-8"))) == 1
-    assert len(_spend_run_rows(runtime_root, goal_id)) == 1
+    spent = _spend_run_rows(runtime_root, goal_id)
+    assert len(spent) == 1
+    assert spent[0]["effect_ref"] == executed["receipt"]["settlement_effect_id"] + "#quota_spend"
+    assert executed["scheduler"]["completed"] is True
 
     journal_path = _turn_journal_path(runtime_root, goal_id, turn_key)
     assert journal_path.is_file(), f"missing durable turn journal at {journal_path}"
@@ -721,9 +724,26 @@ def test_vt_turn_driver_01_full_lifecycle_admission_writeback_settlement_and_rep
     assert rc_rep == 0, (replayed, p_rep.stderr)
     assert replayed["status"] == "committed"
     assert replayed["replayed"] is True
+    assert not any(replayed["effects"].values())
+    assert replayed["receipt"]["settlement_effect_id"] == executed["receipt"]["settlement_effect_id"]
+    assert replayed["scheduler"] == executed["scheduler"]
+
+    # 5. Return to the same Turn through Quota. The first progress update
+    # paid its slot but supplied no initial vision. Only a supplement is due.
+    code, guard, process = _run_json(
+        *base_args, "quota", "should-run", "--goal-id", goal_id, "--agent-id", agent_id,
+        "--turn-instance-id", "vt-td-01-turn-1", "--runtime-profile", "generic_cli",
+        "--context-delivery", "off", cwd=project_dir, home_dir=home_dir,
+    )
+    assert code == 0 and guard["ok"], (guard, process.stderr)
+    assert guard["heartbeat_receipt"]["settlement_identity"]["effect_id"] == executed["receipt"]["settlement_effect_id"]
+    assert guard["quota"]["spent_slots"] == 1
+    assert guard["settlement_progress"]["checkpoint_recovery_required"] is True
+    assert guard["unsettled_host_turn_recovery"]["binding_id"] == todo_id
+    assert guard["recovery_delivery_allowed"] is False and guard["execution_obligation"]["delivery_allowed"] is False
     assert len(json.loads(host_log.read_text(encoding="utf-8"))) == 1
     assert len(json.loads(val_log.read_text(encoding="utf-8"))) == 1
-    assert len(_spend_run_rows(runtime_root, goal_id)) == 1
+    assert _spend_run_rows(runtime_root, goal_id) == spent
 
 
 def test_vt_turn_driver_02_oar_session_credential_redaction_prefix_and_tool_scope(
@@ -2348,20 +2368,28 @@ def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, p
         settings = {"agent_id": worker, "continue_goal": True}
         assert request(route, settings)["continue_goal"]
         status = route + "?agent_id=" + worker
-        deadline = time.monotonic() + 90
+        # The ten calls and the wake check share the original 90 + 25 seconds.
+        # Never post a second wake while the segment is still being delivered.
+        deadline = time.monotonic() + 90 + 25
+        count = 0
         while time.monotonic() < deadline:
-            if (trace.exists() and len(trace.read_text().splitlines()) >= 10
-                    and request(status)["continuation"]["state"] != "running"):
+            count = len(trace.read_text().splitlines()) if trace.exists() else 0
+            assert count <= 10, "segment dispatched another task instead of the required review"
+            if count == 10 and request(status)["continuation"]["state"] != "running":
                 break
             time.sleep(0.25)
+        else:
+            pytest.fail(f"managed segment did not finish before the wake check (observed {count}/10 calls)")
         # Observe the wait without sitting through the next polling interval.
         assert request(route, settings)["continue_goal"]
-        deadline = time.monotonic() + 25
+        deadline = min(deadline, time.monotonic() + 25)
         while time.monotonic() < deadline:
             view = request(status)["continuation"]
             if view["state"] not in ("checking", "eligible"):
                 break
             time.sleep(0.25)
+        else:
+            pytest.fail("the follow-up wake did not return to a scheduled wait")
         assert view["state"] == "scheduled" and view["next_eligible_at_ms"] > time.time() * 1000, view
         calls = [json.loads(line) for line in trace.read_text().splitlines()]
         assert [call["policy"]["type"] for call in calls] == ["workspaceWrite"] * 6 + ["readOnly"] + ["workspaceWrite"] * 2 + ["readOnly"]
