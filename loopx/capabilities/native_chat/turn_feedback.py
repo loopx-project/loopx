@@ -62,7 +62,24 @@ _FAILURE_COPIES = frozenset(
     })
     for invoked, written, journal in product((True, False, None), (True, False, None), ("unavailable", None))
 )
-_RECOVERED = "本轮进展已补写。首次写回未完成。"
+_PROJECTION_FIELDS = frozenset(("progress_recovered", "progress_summary", "progress_recovery_phase"))
+_RECOVERED = {
+    "durable_writeback": "本轮进展已补写。首次写回未完成。",
+    "quota_spend": "已确认本轮额度记录，任务进展已保留。",
+    "scheduler_apply": "本轮调度已恢复，任务进展已保留。",
+}
+
+
+def _recovery_feedback(result: Mapping[str, object]) -> dict[str, object]:
+    """Name the interrupted phase only after the original settlement is confirmed."""
+    observation = result.get("journal_observation")
+    decision = observation.get("recovery_decision") if isinstance(observation, Mapping) else None
+    phase = decision.get("resume_from") if isinstance(decision, Mapping) else None
+    if phase is None and result.get("error_code") == "refresh_task_lease_unavailable":
+        phase = "durable_writeback"
+    if isinstance(phase, str) and phase in _RECOVERED:
+        return {"progress_recovered": True, "progress_recovery_phase": phase, "text": _RECOVERED[phase]}
+    return {"progress_recovered": True, "text": "本轮进展已恢复。"}
 
 
 def _recovered(
@@ -115,13 +132,13 @@ def _feedback(
     if store is not None and result.get("ok") is False:
         progress = _recovered(turn, store, controller)
         if progress:
+            feedback = _recovery_feedback(result)
             tid = turn.get("turn_id")
             if isinstance(tid, str) and not already_shown(tid):
                 summary = progress.display_summary(turn, controller)
                 if summary:
-                    return {"text": f"{summary}\n\n{_RECOVERED}",
-                            "progress_recovered": True, "progress_summary": summary}
-            return {"text": _RECOVERED, "progress_recovered": True}
+                    return {**feedback, "text": f"{summary}\n\n{feedback['text']}", "progress_summary": summary}
+            return feedback
     return {"text": original} if text == LEGACY_FALLBACK else {}
 
 
@@ -145,8 +162,8 @@ def project_native_turn_feedback(
 
     for row in rows:
         # The marker is a view fact. Imported or archived rows cannot supply it.
-        if "progress_recovered" in row or "progress_summary" in row:
-            row = {k: v for k, v in row.items() if k not in ("progress_recovered", "progress_summary")}
+        if not _PROJECTION_FIELDS.isdisjoint(row):
+            row = {k: v for k, v in row.items() if k not in _PROJECTION_FIELDS}
         turn_id, text = row.get("turn_id"), row.get("text")
         projected.append(row)
         if (row.get("role") != "agent" or not isinstance(turn_id, str) or not turn_id or not isinstance(text, str)

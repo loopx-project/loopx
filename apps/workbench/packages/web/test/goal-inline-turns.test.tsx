@@ -405,7 +405,8 @@ test('expanding an interrupted automatic turn checks once and distinguishes save
   await c.refresh();
   const reads = c.reads;
   assert.match(c.text, /失败/);
-  c.data.turns = [turn(1, { status: 'idle', progressRecovered: true, evidenceSummary: 'Saved output' })];
+  c.data.turns = [turn(1, { status: 'idle', progressRecovered: true, progressRecoveryPhase: 'durable_writeback',
+    evidenceSummary: 'Saved output' })];
   await c.click('Review 1');
   assert.equal(c.reads, reads + 1);
   assert.match(c.text, /进展已补写.*首次写回未完成。.*Saved output/);
@@ -413,6 +414,13 @@ test('expanding an interrupted automatic turn checks once and distinguishes save
   await c.click('Review 1');
   await c.click('Review 1');
   assert.equal(c.reads, reads + 1);
+  for (const [phase, label] of [['scheduler_apply', '调度已恢复'], ['quota_spend', '额度记录'], [undefined, '进展已恢复']] as const) {
+    c.data.turns = [turn(1, { status: 'idle', progressRecovered: true, progressRecoveryPhase: phase, evidenceSummary: 'Saved output' })];
+    await c.refresh();
+    assert.ok(c.text.includes(label));
+    assert.match(c.text, /Saved output/);
+    assert.doesNotMatch(c.text, /进展已补写|首次写回未完成|已验真/);
+  }
   c.data.turns = [turn(1, { status: 'cancelled', progressRecovered: true }),
     turn(2, { source: 'co_create', status: 'idle', progressRecovered: true })];
   await c.refresh();

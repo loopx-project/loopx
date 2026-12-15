@@ -109,6 +109,10 @@ function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnAct
   const { control, onOpenChildThread, onOpenTask, onOpenFile } = actions;
   const auto = item.source === 'auto_turn';
   const recovered = auto && item.status === 'idle' && item.progressRecovered === true;
+  const restoredWrite = recovered && item.progressRecoveryPhase === 'durable_writeback';
+  const recovery = recovered && (restoredWrite ? t('turns.progressRecovered')
+    : item.progressRecoveryPhase === 'scheduler_apply' ? t('turns.scheduleRecovered')
+    : item.progressRecoveryPhase === 'quota_spend' ? t('turns.spendRecovered') : t('turns.recovered'));
   const checkedFailure = useRef<string>();
   const finished = item.status === 'verified' || item.status === 'completed';
   const running = item.status === 'running';
@@ -118,8 +122,8 @@ function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnAct
   const phase = item.phase;
   const step = phase && steps[phases[phase]];
   const evidence = expanded && <>
-    {(recovered || item.evidenceSummary) && <div><dt>{t('turns.evidenceSummary')}</dt>
-      <dd>{recovered && <div>{t('turns.initialWriteback')}</div>}{item.evidenceSummary}</dd></div>}
+    {(restoredWrite || item.evidenceSummary) && <div><dt>{t('turns.evidenceSummary')}</dt>
+      <dd>{restoredWrite && <div>{t('turns.initialWriteback')}</div>}{item.evidenceSummary}</dd></div>}
     {item.verifyNodeLabel && <div><dt>{t('turns.verifyNodeLabel')}</dt><dd>{item.verifyNodeLabel}</dd></div>}
     {!!item.artifacts?.length && <div><dt>{t('turns.outputs')}</dt><dd className="goal-artifacts">
       {item.artifacts.map((artifact, i) => <GoalArtifact key={i} item={artifact} onOpenFile={onOpenFile} />)}
@@ -145,7 +149,7 @@ function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnAct
             {number > 0 && <span>#{number}</span>}<strong>{item.title}</strong>
             <span className="turn-status">
               {item.status === 'verified' && <IconCheckCircle size={13} />}
-              {item.status === 'needs_user' && <IconAlertTriangle size={13} />}{t(recovered ? 'turns.progressRecovered' : item.status === 'idle'
+              {item.status === 'needs_user' && <IconAlertTriangle size={13} />}{recovery || t(item.status === 'idle'
                 ? 'view.childTaskReportStatus.idle' : item.status === 'user_intervened'
                   ? 'mainConv.dock.status.user_intervened' : `turns.${item.status}`)}
             </span>

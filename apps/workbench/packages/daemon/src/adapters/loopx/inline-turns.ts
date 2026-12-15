@@ -54,6 +54,7 @@ export interface GoalInlineTurnItem {
   rationale?: string | null;
   evidenceSummary?: string | null;
   progressRecovered?: true;
+  progressRecoveryPhase?: 'durable_writeback' | 'quota_spend' | 'scheduler_apply';
   artifacts?: { label: string; href?: string; kind?: 'pr' | 'file' | 'link' | 'test' | 'screenshot' }[];
   verifyNodeLabel?: string | null;
   gate?: GoalInlineTurnGate | null;
@@ -147,7 +148,7 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
   const sessions = new Map<string, string>();
   const proposalTurns = new Map<string, string>();
   // A recovery is a current Core history projection, never a terminal receipt or a run.
-  type Recovery = { at: string; summary?: string };
+  type Recovery = { at: string; summary?: string; phase?: GoalInlineTurnItem['progressRecoveryPhase'] };
   function add(row: Row, sid?: string, recovery?: Recovery) {
     if (row.goal_id && row.goal_id !== goal.id) return;
     const native = row.response?.native_loopx ?? row.native_loopx ?? {};
@@ -208,6 +209,7 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
       objective: objective ?? prior?.objective, rationale: text(row.rationale ?? row.recommended_action) ?? prior?.rationale,
       ...(recovered ? {
         progressRecovered: true,
+        ...(recovery.phase ? { progressRecoveryPhase: recovery.phase } : {}),
         evidenceSummary: recovery.summary ? boundedVisibleText(recovery.summary, 800) : undefined,
       } : { evidenceSummary: evidence ? boundedVisibleText(evidence, 800) : prior?.evidenceSummary }),
       artifacts: artifacts.length ? artifacts : prior?.artifacts,
@@ -233,12 +235,14 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
         || (goal.goal_instance_id != null && goal.goal_instance_id !== session.goal_instance_id)
         || session.active_turn_id === id || active_turn?.turn_id === id) continue;
       if (msg.progress_recovered === true && msg.message_id === 'managed.' + id + '.completed' && msg.origin == null) {
-        recovery.set(id, { at, summary: text(msg.progress_summary) ?? undefined });
+        const phase = msg.progress_recovery_phase;
+        recovery.set(id, { at, summary: text(msg.progress_summary) ?? undefined,
+          phase: phase === 'durable_writeback' || phase === 'quota_spend' || phase === 'scheduler_apply' ? phase : undefined });
       }
       const saved = recovery.get(id);
       if (saved && msg.message_id === 'settled.' + id && msg.origin === 'native_loopx'
           && Date.parse(at) >= Date.parse(saved.at)) {
-        recovery.set(id, { at, summary: text(msg.text) ?? undefined });
+        recovery.set(id, { ...saved, at, summary: text(msg.text) ?? undefined });
       }
     }
     for (const turn of [...rows(turns), ...rows([active_turn])]) {
@@ -262,6 +266,7 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
     const item = result.get(id);
     if (item && (!proposal.context.session_id || sessions.get(id) === proposal.context.session_id)) {
       delete item.progressRecovered;
+      delete item.progressRecoveryPhase;
       item.gate = gate;
       item.status = 'needs_user';
     }

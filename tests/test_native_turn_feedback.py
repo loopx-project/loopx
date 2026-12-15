@@ -87,9 +87,32 @@ def test_untrusted_recovery_markers_and_ordinary_answers_do_not_trigger_turn_rea
         {**row, "message_id": "settled.t", "origin": "native_loopx", "text": LEGACY_FALLBACK},
         {**row, "message_id": "managed.other.completed"}, {**row, "session_id": "other"},
     ]
-    incoming = [{**item, "progress_recovered": True, "progress_summary": "Untrusted"} for item in ordinary]
+    incoming = [{**item, "progress_recovered": True, "progress_summary": "Untrusted",
+                 "progress_recovery_phase": "scheduler_apply"} for item in ordinary]
     assert project_native_turn_feedback(incoming, "s", lambda *_: pytest.fail("unexpected read")) == ordinary
     assert all(item["progress_recovered"] for item in incoming)
+
+
+@pytest.mark.parametrize(("phase", "phrase"), [
+    ("durable_writeback", "进展已补写"), ("quota_spend", "额度记录"),
+    ("scheduler_apply", "调度已恢复"), ("unrecognized", "进展已恢复"),
+])
+def test_recovery_names_only_the_interrupted_phase(monkeypatch, phase, phrase):
+    from loopx.capabilities.native_chat import turn_feedback
+    from loopx.capabilities.native_chat.managed_progress import ProgressReadback
+
+    result = {"schema_version": "loopx_turn_execution_v0", "ok": False,
+              "journal_observation": {"recovery_decision": {"resume_from": phase}}}
+    text = incomplete_turn_feedback(result)
+    row = {"message_id": "managed.t.completed", "turn_id": "t", "role": "agent", "text": text}
+    turn = {"turn_id": "t", "session_id": "s", "origin": "native_loopx", "loopx_execution": True,
+            "response": {"native_loopx": result, "message": text}}
+    monkeypatch.setattr(turn_feedback, "_recovered", lambda *_: ProgressReadback({}, "Saved answer"))
+    projected, = project_native_turn_feedback([row], "s", lambda *_: turn, store=object())
+    assert projected["progress_recovered"] and projected["progress_summary"] == "Saved answer"
+    assert projected.get("progress_recovery_phase") == (None if phase == "unrecognized" else phase)
+    assert phrase in projected["text"] and ("首次写回" in projected["text"]) == (phase == "durable_writeback")
+    assert phase not in projected["text"] and row["text"] == text
 
 
 @pytest.mark.parametrize("variant", ["missing", "unavailable", "mismatched-key", "mismatched-actor",

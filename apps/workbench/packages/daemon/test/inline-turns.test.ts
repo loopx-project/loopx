@@ -146,6 +146,13 @@ test('recovery stays with the original native answer, session and lifetime', () 
   const projected = (row: object) => check(row, { messages: [request, row] });
   assert.equal(projected(independent).evidenceSummary, independent.progress_summary);
   assert.equal(check(independent).evidenceSummary, summary.text);
+  for (const phase of ['scheduler_apply', 'quota_spend', 'durable_writeback']) {
+    const staged = { ...independent, progress_recovery_phase: phase };
+    assert.equal(check(staged).progressRecoveryPhase, phase);
+    assert.equal(projected(staged).progressRecoveryPhase, phase);
+    assert.equal(check({ ...staged, progress_recovered: false }).progressRecoveryPhase, undefined);
+  }
+  assert.equal(check({ ...answer, progress_recovery_phase: 'unknown' }).progressRecoveryPhase, undefined);
   for (const bad of [{ progress_recovered: false }, { session_id: 'other' }, { message_id: 'other' }]) {
     assert.notEqual(projected({ ...independent, ...bad }).evidenceSummary, independent.progress_summary);
   }

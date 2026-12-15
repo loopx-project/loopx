@@ -59,6 +59,7 @@ export interface GoalInlineTurnItem {
   rationale?: string | null;
   evidenceSummary?: string | null;
   progressRecovered?: true;
+  progressRecoveryPhase?: 'durable_writeback' | 'quota_spend' | 'scheduler_apply';
   artifacts?: GoalInlineTurnArtifact[];
   verifyNodeLabel?: string | null;
   gate?: GoalInlineTurnGate | null;
