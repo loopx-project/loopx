@@ -4070,23 +4070,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   }, [loopMatter.tasks, activeGoalTodos, selectedMainGoalId, loopxStatus?.goals, threads]);
 
 
-  const reviewingTaskIdSet = useMemo(() => {
-    const ids = new Set<string>();
-    for (const item of loopMatter.surface?.stewardReviewing ?? []) {
-      if (item.taskId) ids.add(item.taskId);
-    }
-    for (const item of stewardSurfaceState.surface?.stewardReviewing ?? []) {
-      if (item.taskId) ids.add(item.taskId);
-    }
-    return ids;
-  }, [loopMatter.surface, stewardSurfaceState.surface]);
-
   const entitySurfaceItem = useMemo(() => {
     if (!entityDetail || entityDetail.kind !== 'task') return null;
     const pools = [
       ...(stewardSurfaceState.surface?.stewardReviewing ?? []),
-      ...(stewardSurfaceState.surface?.inProgress ?? []),
       ...(loopMatter.surface?.stewardReviewing ?? []),
+      ...(stewardSurfaceState.surface?.inProgress ?? []),
       ...(loopMatter.surface?.inProgress ?? []),
     ];
     return pools.find((item) => item.taskId === entityDetail.id || item.id === entityDetail.id) ?? null;
@@ -5545,7 +5534,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           tasks={loopMatter.tasks}
           goals={loopxStatus?.goals ?? []}
           attention={loopxStatus?.attention ?? []}
-          reviewingTaskIds={reviewingTaskIdSet}
           surfaceItem={entitySurfaceItem}
           supervisionEnabled={
             onSteward

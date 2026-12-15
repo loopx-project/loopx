@@ -1738,7 +1738,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward review unavailable');
       const body = await readJson(req);
       return sendJson(res, 200, await deps.stewardLedger.supervision.reviewTasksBatch({
-        taskIds: body.taskIds, action: body.action, reason: body.reason,
+        taskIds: body.taskIds, action: body.action, reason: body.reason, expectedLastTurnIds: body.expectedLastTurnIds,
       }));
     }
 
@@ -1753,6 +1753,9 @@ export function createHttpServer(deps: HttpDeps): Server {
       }
       if (method === 'POST' && stewardTaskReviewMatch[2] === 'review') {
         const body = await readJson(req);
+        if (body.expectedLastTurnId !== undefined) {
+          deps.stewardLedger.supervision.assertReviewTurn(taskId, body.expectedLastTurnId);
+        }
         if (body.action === 'accept' || body.action === 'rework') {
           return sendJson(
             res,

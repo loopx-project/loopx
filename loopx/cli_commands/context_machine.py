@@ -11,7 +11,7 @@ from pathlib import Path
 import stat
 from typing import Any
 
-from ..control_plane.turn_driver.codex_context import context_delivery_for_arguments
+from ..control_plane.turn_driver.native_context_profile import context_delivery_for_arguments
 from ..control_plane.turn_driver.decision_capture import (
     capture_context_recovery as _capture_context_recovery,
 )

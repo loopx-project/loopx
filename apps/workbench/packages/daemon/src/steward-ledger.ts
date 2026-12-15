@@ -1922,10 +1922,14 @@ export function stewardServer(service: StewardLedgerService): Server {
           typeof params.reason === 'string' ? params.reason : undefined,
         );
       } else if (method === 'steward_task_review') {
+        const taskId = String(params.taskId ?? params.task_id ?? params.id ?? '').trim();
+        for (const expected of [params.expectedLastTurnId, params.expected_last_turn_id]) {
+          if (expected !== undefined) service.supervision.assertReviewTurn(taskId, expected);
+        }
         const rawVerdict = params.verdict;
         const verdict = rawVerdict === 'accepted' || rawVerdict === 'rework' ? rawVerdict : undefined;
         result = await service.supervision.reviewTask(
-          String(params.taskId ?? params.task_id ?? params.id ?? ''),
+          taskId,
           {
             verdict,
             summary: typeof params.summary === 'string' ? params.summary : undefined,
