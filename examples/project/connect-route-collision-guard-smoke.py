@@ -330,7 +330,7 @@ def assert_register_agent_preserves_default_global_route(root: Path) -> None:
 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="loopx-connect-route-collision-") as tmp:
-        root = Path(tmp)
+        root = Path(tmp).resolve()
         assert_sync_collision_guard(root / "collision")
         assert_register_agent_uses_source_registry(root / "register-agent")
         assert_register_agent_preserves_default_global_route(root / "default-global-route")
