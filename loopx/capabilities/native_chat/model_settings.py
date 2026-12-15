@@ -71,6 +71,18 @@ def native_adapter_configuration(controller: ChatRuntimeController, *, agent_id:
     return profile, objective, merged
 
 
+def antigravity_resume_config(session: Mapping[str, Any]) -> dict[str, str]:
+    """Share requested pins and observed affinity between preflight and restart."""
+    config = dict(session.get("codex_chat_configuration") or {})
+    if model := session.get("requested_agent_model_id"):
+        config["model"] = model
+    if effort := session.get("requested_agent_reasoning_effort"):
+        config["reasoning_effort"] = effort
+    if session.get("agent_id") == "antigravity" and session.get("agent_model_id"):
+        config["preferred_model"] = session["agent_model_id"]
+    return config
+
+
 def resolve_antigravity_configured_model(
     model_config: Mapping[str, object] | None,
     dynamic_configs: Sequence[object] | None,

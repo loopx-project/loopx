@@ -753,6 +753,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                     )
                     from .antigravity_discovery import read_discovered_model_configs
                     from .model_settings import (
+                        antigravity_resume_config,
                         native_adapter_configuration,
                         resolve_antigravity_configured_model,
                     )
@@ -773,19 +774,6 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                         if allocation is not None and allocation.get("executor_endpoint") == "antigravity"
                         else alloc.restored_executor_model(session)
                     )
-                    requested_model = None if route else session.get("requested_agent_model_id")
-                    requested_effort = None if route else session.get("requested_agent_reasoning_effort")
-                    observed_model = (
-                        None
-                        if route or session.get("agent_id") != "antigravity"
-                        else session.get("agent_model_id")
-                    )
-                    agent_config = None if route else {
-                        **(session.get("codex_chat_configuration") or {}),
-                        **({"model": requested_model} if requested_model else {}),
-                        **({"reasoning_effort": requested_effort} if requested_effort else {}),
-                        **({"preferred_model": observed_model} if observed_model else {}),
-                    }
                     goal_id = MANAGER_AGENT_GOAL_ID if session.get("steward_context") is not None else session.get("goal_id")
                     _profile, _obj, model_config = native_adapter_configuration(
                         self.controller,
@@ -794,7 +782,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                         objective="",
                         manager_runtime=None,
                         executor_model=executor_model,
-                        agent_config=agent_config or None,
+                        agent_config=None if route else antigravity_resume_config(session),
                         execution_mode=str(session.get("channel_id") or "").startswith("task."),
                     )
                     resolve_antigravity_configured_model(
