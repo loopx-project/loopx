@@ -59,7 +59,7 @@ PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE = (
 
 ORDINARY_WORK_SEGMENT_RULE = (
     "Check the direction first. one_step means one work segment, not one operation. "
-    "Within admission, execution_profile, permissions and budget choose the largest coherent work "
+    "Within admission, execution_profile, permissions and budget prefer the largest coherent work "
     "segment you can reliably complete and verify with your capabilities. Keep the same verifiable "
     "outcome in one Todo; split at independent outcomes or dependency, approval or validation boundaries."
 )
@@ -82,7 +82,7 @@ WORKFLOW_SKILLS_ROUTING_RULE = (
 def outer_executor_effect_boundary_rule(owner: str = "the outer Turn executor") -> str:
     """Align managed Turn LoopX CLI autonomy with `loopx quota` while reconciling outer settlement."""
     return (
-        "Within Goal authority, use available LoopX CLI state commands directly "
+        "Within Goal authority, you may use available LoopX CLI state commands directly "
         "(todo, lark-inbox, project refresh-state), aligned with loopx quota mode. "
         f"When {owner} reconciles Turn settlement, avoid duplicate spend and scheduler ack/fail."
     )
