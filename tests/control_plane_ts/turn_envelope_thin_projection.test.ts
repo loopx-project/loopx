@@ -161,10 +161,11 @@ test("a captured Turn reuses Quota's current requirements and keeps history sele
     id: "outcome-" + index, owner_agent_id: "worker-a", objective: "Verify result " + index,
     todo_ids: [index ? "historic-" + index : "todo_primary_01"],
     ...(index % 2 ? {owner_registration_missing: true} : {}),
-    sources: [{ref: "fixture", summary: "A long supporting note. ".repeat(480)}],
+    sources: [{ref: "fixture-" + index, summary: "A long supporting note. ".repeat(480)}],
     requirements: [{id: "check", description: "Current criterion " + index, status: "unverified", planning_satisfied: false}],
   }));
   const source = {source: "goal_acceptance", content: {status: "loaded",
+    outcome_context: {coverage_complete: true, suggested_outcome_ids: ["outcome-0"]},
     goal_acceptance_contract: {outcome_requirements: {schema_version: "loopx_goal_outcomes_v0", outcomes}}}};
   const project = (other: string, readable = true) => {
     const decision = makeHeavyDecision(other, "scope", [source]);
@@ -197,8 +198,17 @@ test("a captured Turn reuses Quota's current requirements and keeps history sele
   assert.equal(Reflect.get(loaded[1], "supporting_material_pointer"), address);
   assert.equal((view.context_details as Record<string, string>).sha256, "d".repeat(64));
   assert.ok(JSON.stringify(view).length < 90_000);
+  assert.ok(project("Conservative coverage. ".repeat(8100)).work.sources);
   assert.equal(project("oversize ".repeat(31000)).work.sources_offloaded, true);
   assert.deepEqual(project("Current goal", false).work.sources?.[3], source);
+  // A partial or absent navigation map cannot prove the other criteria irrelevant.
+  for (const coverage of [false, undefined]) {
+    if (coverage === undefined) Reflect.deleteProperty(source.content, "outcome_context");
+    else source.content.outcome_context.coverage_complete = coverage;
+    const required = (project("Check all").work.sources?.[3] as typeof source)
+      .content.goal_acceptance_contract.outcome_requirements.outcomes;
+    assert.deepEqual(required.map(row => row.requirements), outcomes.map(row => row.requirements));
+  }
 });
 
 test("thin captured projection compacts >250KB decision to <=8KB with stable section digests and inline fallback", () => {

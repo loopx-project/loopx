@@ -474,6 +474,17 @@ def test_public_quota_cli_delivers_required_view_and_original_evidence(acceptanc
         "--expected-provider-revision", cli("inspect")[1]["provider_revision"],
         "--operation-id", "unrelated-outcome", "--execute")
     assert code == 0, refined
+    # More than six outcomes exercise scoping. These current constraints
+    # share the original work reference and have no individual Todo binding.
+    constraints = [f"Stop before publishing item {i} without consent." for i in range(6)]
+    for index, text in enumerate(constraints):
+        key = f"current-{index}"
+        document.write_text(json.dumps({**unrelated, "outcome_id": key, "source": sources[index],
+            "requirements": [{"id": "consent", "description": text}]}))
+        code, result = cli("refine", "--agent-id", "agent-a", "--document", str(document),
+            "--expected-provider-revision", cli("inspect")[1]["provider_revision"],
+            "--operation-id", key, "--execute")
+        assert code == 0, result
     before = cli("inspect")[1]
     # Prepare a read-only Turn plan before Quota issues its own live admission.
     code, plan = run("turn", "plan", "--goal-id", "goal-acceptance", "--agent-id", "agent-a",
@@ -533,11 +544,14 @@ def test_public_quota_cli_delivers_required_view_and_original_evidence(acceptanc
     assert code == 0 and evidence["eof"], evidence
     assert json.loads(evidence["content"])["selections"][0]["value"] == [unrelated_source]
     assert "candidate" not in context._state(lifecycle)
-    _check_captured_turn_sources(run, tmp_path, outcomes, unrelated, plan)
+    navigation = source["content"]["outcome_context"]
+    assert navigation["coverage_complete"] is False
+    assert "outcome_work_unavailable" in navigation["limitations"]
+    _check_captured_turn_sources(run, tmp_path, outcomes, unrelated, plan, navigation, constraints)
     assert cli("inspect")[1] == before, "presentation must not rewrite canonical acceptance"
 
 
-def _check_captured_turn_sources(run, tmp_path, expected, archived, plan):
+def _check_captured_turn_sources(run, tmp_path, expected, archived, plan, navigation, constraints):
     from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decision_capture
     from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
     from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
@@ -554,6 +568,7 @@ def _check_captured_turn_sources(run, tmp_path, expected, archived, plan):
     selected = next(row for row in work["sources"] if row["source"] == "goal_acceptance")
     rows = selected["content"]["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
     assert rows == expected
+    assert selected["content"]["outcome_context"] == navigation
     old = next(row for row in rows if row["id"] == "archive")
     assert "sources" not in old
     pointer = old["supporting_material_pointer"] + "/sources/0/summary"
@@ -569,6 +584,8 @@ def _check_captured_turn_sources(run, tmp_path, expected, archived, plan):
 
     cold = render("first", "before")
     assert cold == render_prompt(authority)
+    for text in constraints:
+        assert text in cold
     warm = render("second", "before")
     assert len(warm.encode()) < len(cold.encode()) / 2
     assert json.loads(warm.split("\n", 1)[1])["mode"] == "delta"
