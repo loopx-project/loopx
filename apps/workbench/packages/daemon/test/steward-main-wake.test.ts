@@ -3006,8 +3006,9 @@ test('approval requires the original instance after a parent is rebound', async 
   }
 });
 
-for (const workspace of [true, false]) {
-  test(`queued ${workspace ? 'writer' : 'continuation'} requires the original instance after waiting`, async () => {
+for (const wait of ['writer', 'continuation', 'continuation with rebound target']) {
+  const workspace = wait === 'writer';
+  test(`queued ${wait} requires the original instance after waiting`, async () => {
     const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
     const release = Promise.withResolvers<void>();
     try {
@@ -3031,7 +3032,8 @@ for (const workspace of [true, false]) {
       });
       if (workspace) assert.equal(task.status, 'queued_workspace');
       else assert.equal(h.manager.threadView(first.threadId!).queued.length, 1);
-      h.loopx.bindings.set(main.id, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
+      const changed = wait === 'continuation with rebound target' ? first.threadId! : main.id;
+      h.loopx.bindings.set(changed, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
       release.resolve();
       await waitFor(() => dispatch.getTask(task.id)?.status === 'failed' || h.workerAdapter.prompts.length > 1);
       assert.equal(h.workerAdapter.prompts.length, 1);
@@ -3044,3 +3046,71 @@ for (const workspace of [true, false]) {
     }
   });
 }
+
+test('a new continuation key cannot move a child between instances of the same Goal', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+  try {
+    const main = await h.bindMainThread('goal_original');
+    const original = { ...h.loopx.bindings.get(main.id)!, goalInstanceId: 'ginst_' + 'a'.repeat(32) };
+    h.loopx.bindings.set(main.id, original);
+    const returnRoute = { channel: 'main_conversation' as const, parentThreadId: main.id };
+    const dispatch = h.ledger.dispatch;
+    const child = await dispatch.sessionHandoff({
+      mode: 'spawn', agent: 'codex', cwd: h.ws, objective: 'Check totals', readonly: true, returnRoute,
+    });
+    await waitFor(() => dispatch.getTask(child.task.id)?.status === 'idle');
+    const resume = () => dispatch.sessionHandoff({
+      mode: 'continue', targetKind: 'workbench_thread', targetId: child.threadId!,
+      message: 'Read details', readonly: true, clientRequestId: 'next', requireApproval: true, returnRoute,
+    });
+    for (const goalInstanceId of ['ginst_' + 'b'.repeat(32), null]) {
+      h.loopx.bindings.set(main.id, { ...original, goalInstanceId });
+      await assert.rejects(resume(), /parent_goal_mismatch/);
+      assert.equal(dispatch.latestTaskForThread(child.threadId!)?.id, child.task.id);
+      assert.equal(h.workerAdapter.prompts.length, 1);
+    }
+    const ordinary = await dispatch.sessionHandoff({
+      mode: 'continue', targetKind: 'workbench_thread', targetId: child.threadId!,
+      message: 'Check again', readonly: true,
+    });
+    await waitFor(() => dispatch.getTask(ordinary.task.id)?.status === 'idle');
+    await assert.rejects(resume(), /parent_goal_mismatch/);
+    h.loopx.bindings.set(main.id, original);
+    const syncTarget = () => h.loopx.syncSessions([{
+      agent: 'codex', sessionId: h.workerAdapter.prompts[0].sessionId, cwd: h.ws, updatedAt: null,
+      loopx: { goalId: original.goalId, goalTitle: original.goalTitle, basis: 'core', source: 'codex-app' },
+    }]);
+    await syncTarget();
+    assert.equal(h.loopx.binding(child.threadId!)?.goalInstanceId, null);
+    await assert.rejects(resume(), /parent_goal_mismatch/);
+    h.loopx.bindings.delete(child.threadId!);
+    const next = await resume();
+    assert.equal(next.task.status, 'awaiting_approval');
+    const listed = () => dispatch.goalTasks(original.goalId).some(task => task.id === next.task.id);
+    const defer = () => h.loopx.inlineTurns.resolve(original.goalId, 'task:' + next.task.id,
+      { decision: 'defer', parentThreadId: main.id }, h.manager);
+    await assert.rejects(h.loopx.inlineTurns.resolve(original.goalId, 'task:' + next.task.id,
+      { decision: 'defer' }, h.manager), /parent_goal_mismatch/);
+    assert.equal(listed(), true);
+    h.loopx.bindings.set(main.id, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
+    assert.equal(listed(), false);
+    await assert.rejects(defer, /Gate is no longer pending/);
+    h.loopx.bindings.set(main.id, original);
+    await syncTarget();
+    assert.equal(listed(), false);
+    await assert.rejects(defer, /Gate is no longer pending/);
+    assert.ok(!dispatch.getTask(next.task.id)?.approvalDeferred);
+    assert.equal((await resume()).task.id, next.task.id);
+    await assert.rejects(dispatch.approvePlan(next.task.id), /parent_goal_mismatch/);
+    assert.equal(dispatch.getTask(next.task.id)?.status, 'awaiting_approval');
+    assert.equal(h.workerAdapter.prompts.length, 2);
+    h.loopx.bindings.delete(child.threadId!);
+    assert.equal(listed(), true);
+    assert.equal((await defer()).outcome, 'deferred');
+    await dispatch.approvePlan(next.task.id);
+    assert.equal((await resume()).task.id, next.task.id);
+    await waitFor(() => h.workerAdapter.prompts.length === 3);
+  } finally {
+    await h.close();
+  }
+});
