@@ -2303,7 +2303,10 @@ def test_ark_ma_mutating_edit_does_not_replay_across_shutdown_detach_and_reattac
         server.server_close()
 
 
-@pytest.mark.parametrize("failure_mode", ["transient_oserror", "malformed_json"])
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["transient_oserror", "malformed_json", "entry_null", "entry_list", "entry_incomplete_completed"],
+)
 def test_ark_ma_reattach_fails_closed_when_completed_tool_receipt_unreadable_or_corrupt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2455,7 +2458,7 @@ def test_ark_ma_reattach_fails_closed_when_completed_tool_receipt_unreadable_or_
             assert exec_calls == 0
             assert note.read_text(encoding="utf-8") == "new sample\n"
             assert sum(1 for ev in posted_events if ev.get("type") == "user.tool_result") == 1
-        else:
+        elif failure_mode == "malformed_json":
             receipt_path.write_text("{", encoding="utf-8")
             with pytest.raises(ArkMaClientError, match="Malformed Ark MA tool receipt journal"):
                 client.resume_turn_events(
@@ -2468,6 +2471,34 @@ def test_ark_ma_reattach_fails_closed_when_completed_tool_receipt_unreadable_or_
             assert exec_calls == 0
             assert note.read_text(encoding="utf-8") == "new sample\n"
             assert receipt_path.read_text(encoding="utf-8") == "{"
+            assert not posted_events
+        else:
+            entry_key = _ArkMaToolReceiptStore._key(upstream_sid, "evt-u-edit-1", "call-edit-1")
+            corrupt_value: Any = (
+                None
+                if failure_mode == "entry_null"
+                else []
+                if failure_mode == "entry_list"
+                else {"status": "completed"}
+            )
+            corrupt_payload = json.dumps({"schema_version": 1, "entries": {entry_key: corrupt_value}})
+            receipt_path.write_text(corrupt_payload, encoding="utf-8")
+            expected_match = (
+                "unknown prior write outcome"
+                if failure_mode == "entry_incomplete_completed"
+                else "Malformed Ark MA tool receipt entry"
+            )
+            with pytest.raises(ArkMaClientError, match=expected_match):
+                client.resume_turn_events(
+                    session_id=upstream_sid,
+                    anchor_event_id="evt-u-edit-1",
+                    timeout_seconds=5.0,
+                    tool_executor=_counting_executor,
+                    tool_receipt_dir=receipt_dir,
+                )
+            assert exec_calls == 0
+            assert note.read_text(encoding="utf-8") == "new sample\n"
+            assert receipt_path.read_text(encoding="utf-8") == corrupt_payload
             assert not posted_events
     finally:
         server.shutdown()

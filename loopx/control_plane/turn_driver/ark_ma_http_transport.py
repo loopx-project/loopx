@@ -118,9 +118,18 @@ class _ArkMaToolReceiptStore:
 
     def get(self, session_id: str, anchor_event_id: str | None, tool_use_id: str) -> dict[str, Any] | None:
         with self._lock:
-            entries = self._load(self._path(session_id))
-            row = entries.get(self._key(session_id, anchor_event_id, tool_use_id))
-            return dict(row) if isinstance(row, dict) else None
+            path = self._path(session_id)
+            entries = self._load(path)
+            key = self._key(session_id, anchor_event_id, tool_use_id)
+            if key not in entries:
+                return None
+            row = entries[key]
+            if not isinstance(row, dict):
+                raise ArkMaClientError(
+                    f"Malformed Ark MA tool receipt entry for '{tool_use_id}' in {path.name}",
+                    failure_kind="contract_rejected",
+                )
+            return dict(row)
 
     def record_started(self, session_id: str, anchor_event_id: str | None, tool_use_id: str, *, tool_name: str) -> None:
         with self._lock:
@@ -960,10 +969,19 @@ class ArkMaHttpClient:
                 else None
             )
             if prior_receipt is not None:
-                prior_status = str(prior_receipt.get("status") or "")
-                if prior_status == "completed":
-                    out_text = str(prior_receipt.get("out_text") or "")
-                    is_error = bool(prior_receipt.get("is_error"))
+                prior_status = prior_receipt.get("status")
+                prior_tool_name = prior_receipt.get("tool_name")
+                prior_out_text = prior_receipt.get("out_text")
+                prior_is_error = prior_receipt.get("is_error")
+                if (
+                    prior_status == "completed"
+                    and isinstance(prior_tool_name, str)
+                    and prior_tool_name.strip().lower() == tool_name
+                    and isinstance(prior_out_text, str)
+                    and isinstance(prior_is_error, bool)
+                ):
+                    out_text = prior_out_text
+                    is_error = prior_is_error
                 else:
                     raise ArkMaClientError(
                         f"Ark MA mutating tool '{tool_name}' ({tid}) has an unknown prior write outcome; refusing automatic replay",
