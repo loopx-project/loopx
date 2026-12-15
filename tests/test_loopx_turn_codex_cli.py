@@ -426,7 +426,10 @@ _send({
     "params": {
         "threadId": thread_id,
         "turnId": "turn-1",
-        "item": {"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": final_text},
+        "item": {
+            "id": "msg-1", "type": "agentMessage", "text": final_text,
+            "phase": os.environ.get("FAKE_CODEX_ANSWER_PHASE", "final_answer"),
+        },
     },
 })
 _send({
@@ -503,6 +506,18 @@ def test_codex_cli_reads_final_turn_result_after_structured_commentary(tmp_path,
 
     assert result["result_kind"] == "validated_progress"
     assert result["summary"] == "One public fixture advanced."
+
+
+def test_codex_cli_rejects_valid_turn_result_delivered_only_as_commentary(tmp_path, monkeypatch):
+    executable, host_log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(host_log))
+    # Keep the same valid progress payload and Turn key as the successful final answer.
+    monkeypatch.setenv("FAKE_CODEX_ANSWER_PHASE", "commentary")
+    project = tmp_path / "project"
+    project.mkdir()
+
+    with pytest.raises(BuiltInHostError, match="codex_cli_final_result_missing"):
+        _run_fixture_codex(_request(), tmp_path / "runtime", project, executable)
 
 
 @pytest.mark.parametrize("kind", ["wait", "user_action_required", "iteration_failed"])
