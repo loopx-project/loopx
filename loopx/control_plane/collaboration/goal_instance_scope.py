@@ -17,6 +17,7 @@ from ..goals.activation import goal_is_stopped
 from ..goals.source_session_registry_state import exact_goal_ref, guard_path
 from ..projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
+    decode_registry_snapshot,
     load_project_registry,
 )
 from .peer_mailbox import retry_busy
@@ -154,8 +155,10 @@ def collaboration_goal_scope(
 def _read_goal_scope(
     registry_path: Path, goal_id: str, agents: tuple[str, ...],
     caller_goal_ref: dict[str, str] | None, require_active: bool,
+    *, snapshot: bytes | None = None,
 ) -> CollaborationGoalScope:
-    registry = load_project_registry(registry_path)
+    registry = (load_project_registry(registry_path) if snapshot is None
+                else decode_registry_snapshot(registry_path, snapshot))
     goal = _registered_goal(
         registry,
         goal_id=goal_id,
@@ -192,8 +195,17 @@ def observe_collaboration_goal(
     registry_path: Path, *, goal_id: str, agents: tuple[str, ...],
 ) -> Iterator[CollaborationGoalScope]:
     """Observe without creating lifecycle guards. Discard a racing observation."""
+    from ..hook_runtime.request_scope import current_hook_registry_snapshots
+
     path = Path(registry_path).expanduser().resolve()
-    initial = _read_goal_scope(path, goal_id, agents, None, False)
+    # Quota has already read the registry for this hook request. Only the
+    # opening observation can use those bytes. Always recheck against disk.
+    snapshots = current_hook_registry_snapshots()
+    if snapshots is not None and path in snapshots and snapshots[path] is None:
+        raise ValueError("collaboration registry missing at request start")
+    initial = _read_goal_scope(
+        path, goal_id, agents, None, False, snapshot=snapshots.get(path) if snapshots else None,
+    )
     yield initial
     if initial != _read_goal_scope(path, goal_id, agents, None, False):
         raise ValueError("collaboration Goal changed during observation")
