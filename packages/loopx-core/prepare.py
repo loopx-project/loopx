@@ -36,6 +36,7 @@ WORKSPACE_MODULES = {
     "loopx/capabilities/native_chat/steward_turn_execution.py",
     "loopx/capabilities/native_chat/steward_turn_recovery.py",
     "loopx/dashboard_launcher.py",
+    "loopx/cli_commands/support_control.py",
     "loopx/cli_commands/support_control_chat.py",
     "loopx/cli_commands/support_control_chat_endpoint.py",
     "loopx/control_plane/collaboration/steward_reports.ts",
