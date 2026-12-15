@@ -82,6 +82,7 @@ from .host_candidate import (
     _assemble_loopx_turn_host_request,
     _complete_loopx_turn_host_request,
     build_loopx_turn_host_request as build_loopx_turn_host_request,
+    spend_launch_bound_result_fields,
     spend_launch_bound_readback_errors,
     validate_turn_preview_request,
 )
@@ -197,7 +198,6 @@ HOST_RESULT_FIELDS = {
     "replan_successor_json",
     "summary",
     "reward_memory_reflection_json",
-    "spend_launch_bound_readback",
     *HOST_RESULT_EVIDENCE_LIMITS,
 }
 
@@ -318,6 +318,7 @@ def validate_loopx_turn_host_result(
             "type": "string", "maxLength": HOST_REWARD_MEMORY_REFLECTION_JSON_MAX_CHARS,
         }
     allowed_fields = HOST_RESULT_FIELDS | subagent.subagent_host_result_fields(plan) | set(optional_fields)
+    allowed_fields = allowed_fields | spend_launch_bound_result_fields(plan)
     if from_journal:
         allowed_fields = allowed_fields | {"agent_vision", "progress_observation", "replan_successor"}
     unknown = sorted(set(result) - allowed_fields)

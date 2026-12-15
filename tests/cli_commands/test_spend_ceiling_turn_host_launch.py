@@ -70,7 +70,7 @@ def _configure_rule(runtime: Path, *, mode: str, amount: int = 1000) -> None:
 def _host_script(
     *, echo_readback: bool, require_bound: bool = True, wrong_readback: bool = False,
     marker: str | None = None, record_usage: bool = False,
-    failure: str | None = None,
+    failure: str | None = None, null_readback: bool = False,
 ) -> str:
     # The bounded host argv limit (1,024 chars) rules out embedding fixture
     # paths, so the synthetic Host reads the capture path from the environment.
@@ -109,6 +109,7 @@ o = {{"schema_version": "loopx_turn_result_v0", "turn_key": r["turn_key"],
 if {echo_readback!r}: o["spend_launch_bound_readback"] = (
     "host-spend-bound:other-turn" if {wrong_readback!r} else b["readback_id"]
 )
+if {null_readback!r}: o["spend_launch_bound_readback"] = None
 {usage}
 # A bounded Host may record its usage and then fail before publishing a
 # result; settlement must not treat that missing readback as proof.
@@ -136,6 +137,7 @@ def _install_launcher(
     bare_name: bool = False,
     record_usage: bool = False,
     failure: str | None = None,
+    null_readback: bool = False,
 ) -> list[str]:
     """Ship a real launcher file plus the capability it declares beside it.
 
@@ -150,6 +152,7 @@ def _install_launcher(
             echo_readback=echo_readback, require_bound=require_bound,
             wrong_readback=wrong_readback, marker=marker,
             record_usage=record_usage, failure=failure,
+            null_readback=null_readback,
         ),
         encoding="utf-8",
     )
@@ -178,7 +181,7 @@ def _run_once(
     runtime: Path,
     project: Path,
     capture: Path,
-    extra: list[str],
+    extra: list[str] | None = None,
     echo_readback: bool = True,
     require_bound: bool = True,
     wrong_readback: bool = False,
@@ -187,12 +190,14 @@ def _run_once(
     guard: bool = True,
     record_usage: bool = False,
     failure: str | None = None,
+    null_readback: bool = False,
 ) -> tuple[int, dict]:
     if host_argv is None:
         host_argv = _install_launcher(
             project, echo_readback=echo_readback,
             require_bound=require_bound, wrong_readback=wrong_readback,
             record_usage=record_usage, failure=failure,
+            null_readback=null_readback,
         )
     args = [
         "--registry", str(registry),
@@ -211,7 +216,7 @@ def _run_once(
         *(["--spend-ceiling-guard"] if guard else []),
         "--no-global-sync",
         "--execute",
-        *extra,
+        *(extra or []),
     ]
     output = io.StringIO()
     previous = os.environ.get("SPEND_TEST_CAPTURE")
@@ -568,6 +573,49 @@ def test_hard_ceiling_refuses_a_replay_of_a_released_hold(
     assert len(reservations) == 1
     assert reservations[0]["state"] == "reserved"
     assert reservations[0]["amount"] == 100
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unconfigured_guard_keeps_the_unguarded_result_wire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Without a bound, the Host result keeps the pre-guard field set."""
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    capture = project / "host-request.json"
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, guard=False, echo_readback=False, require_bound=False,
+    )
+
+    assert code == 0, payload
+    assert payload["status"] == "committed"
+    assert "spend_launch_bound" not in json.loads(capture.read_text(encoding="utf-8"))
+    assert _reservations(runtime) == []
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unconfigured_guard_rejects_a_null_bound_readback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """A null readback is still an unsupported field for an unbound launch."""
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    capture = project / "host-request.json"
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, guard=False, echo_readback=False,
+        require_bound=False, null_readback=True,
+    )
+
+    assert code == 1, payload
+    assert payload["status"] != "committed"
+    assert _host_invocations(capture) == 1
+    assert _reservations(runtime) == []
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
