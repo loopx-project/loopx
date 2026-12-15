@@ -400,8 +400,8 @@ def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_pa
 
     # The journal is a bounded record locator. It cannot qualify an incomplete settlement.
     assert located() == progress
-    # The operation token is caller-chosen, including the last automatic step suffix.
-    step = continuation.DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1
+    # The operation token is caller-chosen, including later progress suffixes.
+    step = 12
     token = f"advancement.manual.progress.{step}"
     answer.update(client_turn_id="managed." + token, _automatic_continuation=False,
                   loopx_request={**saved, "turn_instance_id": "managed-session." + token})
@@ -409,7 +409,7 @@ def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_pa
     assert continuation.should_wake_managed_continuation(answer)
     answer["_automatic_continuation"] = True
     assert located() is None
-    # A newly settled final slot wakes Quota for review, never for manual credit.
+    # A newly settled step wakes Quota for admission, never for manual credit.
     assert continuation.should_wake_managed_continuation(answer)
     del answer["_automatic_continuation"]
     assert located() is None
