@@ -1320,6 +1320,19 @@ def _available_selected_commands() -> frozenset[str]:
     return frozenset(commands)
 
 
+def _select_full_install_command(command: str | None) -> bool:
+    if command not in _FULL_INSTALL_SELECTED_COMMANDS:
+        return False
+    if not _standalone_core():
+        return True
+    # The upgrade planner ships in Core, but its CLI still requires a complete install.
+    if command == "upgrade-plan":
+        from .python_install_owner import split_cli_compatibility_ready
+
+        return split_cli_compatibility_ready()
+    return False
+
+
 def _standalone_core() -> bool:
     from .python_install_owner import active_core_distribution
 
@@ -1572,9 +1585,7 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
     if command in _CORE_UPDATE_COMMANDS and _standalone_core():
         args = parse_cli_args(_build_selected_parser(command), raw_argv)
         return _dispatch_selected(args, raw_argv)
-    if command in _SELECTED_COMMANDS or (
-        command in _FULL_INSTALL_SELECTED_COMMANDS and not _standalone_core()
-    ):
+    if command in _SELECTED_COMMANDS or _select_full_install_command(command):
         try:
             args = parse_cli_args(_build_selected_parser(command), raw_argv)
         except _SelectedParseRejected as exc:
