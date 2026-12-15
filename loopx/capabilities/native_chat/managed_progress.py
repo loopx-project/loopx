@@ -48,6 +48,13 @@ def _settled(evidence: QuotaSettlementReadback, identity: SettlementIdentity) ->
                     for row in (evidence.writeback_run, evidence.spend_run)))
 
 
+def _original_task(turn: Mapping[str, Any], failure: Mapping[str, Any]) -> dict[str, Any]:
+    from ...control_plane.turn_driver.loop_controller import selection_facts
+
+    return {"request": _fields(turn["loopx_request"], "todo_id", "advancement_choices"),
+            "automatic": turn.get("_automatic_continuation"), **selection_facts(failure)}
+
+
 def _committed_progress(controller: Any, turn: Mapping[str, Any], failure: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """Project an independently repaired original. Never backfill an old reply over newer work."""
     from ...cli_commands.turn_settlement_probes import read_original_settlement
@@ -64,20 +71,12 @@ def _committed_progress(controller: Any, turn: Mapping[str, Any], failure: Mappi
     if not journal or journal.get("status") != "committed" or journal.get("result_kind") != "validated_progress":
         return None
     plan = journal["plan"]
-    todo = request.get("todo_id")
-    if todo is None:
-        selection = failure.get("agent_selection")
-        choices = request.get("advancement_choices")
-        if not isinstance(selection, Mapping) or not isinstance(choices, Mapping):
-            return None
-        todo = selection.get("todo_id")
-        if selection.get("host_invoked") is not True or todo not in choices:
-            return None
+    if not isinstance(plan, Mapping) or not isinstance(journal.get("host"), Mapping):
+        return None
+    todo = plan["transaction"]["settlement_plan"]["identity"]["todo_id"]
     if not isinstance(todo, str):
         return None
     identity = SettlementIdentity(goal, agent, todo, request["turn_instance_id"])
-    if not isinstance(plan, Mapping) or not isinstance(journal.get("host"), Mapping):
-        return None
     goal_ref = plan.get("goal_ref")
     if ((goal_ref is not None and not isinstance(goal_ref, Mapping))
             or plan["transaction"]["settlement_plan"]["identity"] != identity.as_dict()
@@ -92,7 +91,7 @@ def _committed_progress(controller: Any, turn: Mapping[str, Any], failure: Mappi
     from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
 
     result = execution_payload(plan, journal, execute=True, replayed=True, effects=empty_turn_effects())
-    receipt = ValidatedTurnReceipt.from_execution(result, interrupted=failure)
+    receipt = ValidatedTurnReceipt.from_execution(result, interrupted=failure, original_task=_original_task(turn, failure))
     if receipt.settlement_effect_id != identity.effect_id:
         return None
     evidence = read_original_settlement(
@@ -129,7 +128,7 @@ def recovered_progress(
         from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
 
         try:
-            ValidatedTurnReceipt.from_execution(value)
+            ValidatedTurnReceipt.from_execution(value, original_task=_original_task(turn, failure))
             lineage = value["receipt"]["lineage"]
             identity = SettlementIdentity(
                 actor["goal_id"], actor["agent_id"], lineage["todo_id"], request["turn_instance_id"],
@@ -157,6 +156,8 @@ def _settlement_facts(
     service: Any, turn: dict[str, Any], failure: dict[str, Any], root: Path,
     *, later: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
+    from ...control_plane.turn_driver.loop_controller import selection_facts
+
     request = turn["loopx_request"]
     actor = request["actor"]
     goal, agent, key = actor["goal_id"], actor["agent_id"], failure["resume_turn_key"]
@@ -175,7 +176,8 @@ def _settlement_facts(
     if not isinstance(tid, str) or not tid:
         raise ValueError("managed progress requires a task settlement")
     basis: dict[str, Any] = {
-        "prior": _fields(turn, "session_id", "client_turn_id", "origin", "status", "loopx_execution", "created_at", "completed_at"),
+        "prior": _fields(turn, "session_id", "client_turn_id", "origin", "status", "loopx_execution",
+                         "created_at", "completed_at", "_automatic_continuation"),
         "failure": _fields(failure, "ok", "schema_version", "mode", "status", "result_kind",
                            "error_code", "resume_turn_key"),
         "journal": _fields(journal, "schema_version", "goal_id", "turn_key", "status", "host", "host_attempt_count",
@@ -185,11 +187,11 @@ def _settlement_facts(
         "admitted": _fields(contract.get("agent_lane_next_action") or {}, "todo_id", "agent_id", "claimed_by", "content_revision"),
         "preparation": contract.get("execution_preparation"),
     }
+    basis["failure"].update(selection_facts(failure))
     basis["journal"]["task_validation"] = _fields(journal.get("task_validation") or {}, "ok", "status", "validator_kind")
     if failure.get("error_code") != "refresh_task_lease_unavailable":
         basis["failure"]["journal_observation"] = failure.get("journal_observation")
     if later is not None:
-        basis["prior"]["_automatic_continuation"] = turn.get("_automatic_continuation")
         basis["later"] = [_intervening(service.store, row, actor) for row in later]
     if journal["status"] == "committed":
         return basis
@@ -397,7 +399,7 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
             from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
             from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
             result = execution_payload(saved["plan"], saved, execute=True, replayed=True, effects=empty_turn_effects())
-            ValidatedTurnReceipt.from_execution(result)
+            ValidatedTurnReceipt.from_execution(result, original_task=_original_task(turn, failure))
         # An old reply at the tail would mask every newer request in the Chat index.
         if not later:
             store.append_message(sid, role="agent", origin="native_loopx", turn_id=tid,

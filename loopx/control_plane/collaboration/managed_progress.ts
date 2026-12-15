@@ -7,7 +7,7 @@ import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {
-  awaitingScheduler, interruptedSchedulerRead, preparedSpend, preparedWriteback, reachedSpend,
+  awaitingScheduler, interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, reachedSpend,
 } from "../turn_driver/turn_journal_effect_readback.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 
@@ -100,7 +100,7 @@ export function recoverableProgress(
       || recovery?.reinvoke_host !== false || recorded?.host_invoked !== true
       || identity?.goal_id !== actor.goal_id || identity?.agent_id !== actor.agent_id
       || identity?.turn_instance_id !== request.turn_instance_id || typeof identity?.todo_id !== "string"
-      || request.todo_id !== null && request.todo_id !== identity.todo_id
+      || !matchesOriginalTask(identity.todo_id, request, failure, prior._automatic_continuation)
       || selected?.todo_id !== identity.todo_id || selected.agent_id !== actor.agent_id) return null;
 
   const leaseFailure = failure.error_code === "refresh_task_lease_unavailable";

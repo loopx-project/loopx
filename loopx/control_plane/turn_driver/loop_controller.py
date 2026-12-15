@@ -123,11 +123,12 @@ class ValidatedTurnReceipt:
     @classmethod
     def from_execution(
         cls, execution_payload: Mapping[str, Any], *, request_identity: SettlementIdentity | None = None,
-        interrupted: Mapping[str, Any] | None = None,
+        interrupted: Mapping[str, Any] | None = None, original_task: Mapping[str, Any] | None = None,
     ) -> ValidatedTurnReceipt:
         value = _controller_result("receipt", execution=(
             dict(execution_payload) if isinstance(execution_payload, Mapping) else {}
         ), **({"request_identity": request_identity.as_dict()} if request_identity is not None else {}),
+           **({"original_task": dict(original_task)} if original_task is not None else {}),
            **_interrupted_facts(interrupted))
         return cls._from_qualified(value)
 
@@ -217,6 +218,15 @@ class BoundedTurnBudget:
         return self.max_turns - self.completed_turns
 
 
+def selection_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
+    """Omit provider output while preserving an invalid or absent choice as such."""
+    if "agent_selection" not in execution:
+        return {}
+    selection = execution["agent_selection"]
+    return {"agent_selection": ({key: selection.get(key) for key in ("todo_id", "host_invoked")}
+                                if isinstance(selection, Mapping) else None)}
+
+
 def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     """Transport receipt facts only, without the provider response or task text."""
     facts = {k: execution[k] for k in (
@@ -226,9 +236,7 @@ def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     settlement = execution.get("settlement_result")
     if isinstance(settlement, Mapping):
         facts["settlement_result"] = {k: settlement.get(k) for k in ("ok", "failure", "receipts")}
-    selection = execution.get("agent_selection")
-    if isinstance(selection, Mapping):
-        facts["agent_selection"] = {key: selection.get(key) for key in ("todo_id", "host_invoked")}
+    facts.update(selection_facts(execution))
     return facts
 
 

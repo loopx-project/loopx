@@ -15,6 +15,25 @@ function object(value: unknown): JsonObject {
     ? value as JsonObject : {};
 }
 
+export function selectedOriginalTask(todo: unknown, original: JsonObject): boolean {
+  const selection = object(original.agent_selection);
+  return typeof todo === "string" && !!todo.trim()
+    && selection.host_invoked === true && selection.todo_id === todo;
+}
+
+/** Reconcile the request, the pre-execution choice and the actual journal
+ * binding. A revision digest alone does not bind a choice to a Todo key. */
+export function matchesOriginalTask(todo: unknown, request: JsonObject, original: JsonObject, automatic: unknown): boolean {
+  if (typeof todo !== "string" || !todo.trim()) return false;
+  if (Object.hasOwn(request, "advancement_choices")) {
+    return request.todo_id === null && Object.hasOwn(object(request.advancement_choices), todo)
+      && selectedOriginalTask(todo, original);
+  }
+  if (Object.hasOwn(original, "agent_selection") && !selectedOriginalTask(todo, original)) return false;
+  // A manual single Turn can leave the choice to the Turn planner.
+  return request.todo_id === todo || (request.todo_id === null && automatic !== true);
+}
+
 export function preparedWriteback(observation: JsonObject): boolean {
   const decision = object(observation.recovery_decision);
   const recorded = object(observation.recorded_effects);

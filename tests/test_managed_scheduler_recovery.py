@@ -85,6 +85,32 @@ def test_only_post_spend_decision_is_refreshed(steward, tmp_path, monkeypatch, p
             assert before == (capture.read_bytes(), index.read_bytes())
             return
         assert service.admit(request, progress_settlement=facts)["resume_progress"]
+        # Changing a choice key alone leaves the set of revision values intact.
+        # Neither that nor a divergent/missing selection can prove this receipt.
+        mismatches = []
+        for change in ("different", "uninvoked", "missing", "removed", "malformed"):
+            bad = deepcopy(turn)
+            failed = bad["response"]["native_loopx"]
+            source = bad["loopx_request"]
+            if change == "different":
+                failed["agent_selection"]["todo_id"] = sibling
+            elif change == "uninvoked":
+                failed["agent_selection"]["host_invoked"] = False
+            elif change == "missing":
+                del failed["agent_selection"]
+            elif change == "removed":
+                revisions = source["advancement_choices"]
+                revisions["todo_unknown"] = revisions.pop(task)
+            else:
+                failed["agent_selection"] = None
+            invalid = progress._settlement_facts(service, bad, failed, root)
+            assert not service.admit(source, progress_settlement=invalid)["resume_progress"]
+            mismatches.append(bad)
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "previous_reply_turn", lambda *_: mismatches[0])
+            assert not progress.settle_idle_progress(service, actor)
+        assert progress.load_turn_journal(path)["status"] == "in_progress"
+        assert len(snapshots) == 2 and before == (capture.read_bytes(), index.read_bytes())
         for parent, key, value in (
             ("failure", "error_code", "unrelated"),
             ("failure", "journal_observation", {}),
@@ -116,10 +142,14 @@ def test_only_post_spend_decision_is_refreshed(steward, tmp_path, monkeypatch, p
         result = progress.recovered_progress(store, turn)
         assert result and result["replayed"] and not any(result["effects"].values())
         assert ValidatedTurnReceipt.from_execution(result, interrupted=original).turn_key == original["resume_turn_key"]
+        for bad in mismatches:
+            assert progress.recovered_progress(store, bad) is None
         # After a restart the Chat index can lag the durable receipt.
         with monkeypatch.context() as patch:
             patch.setattr(store, "events_after", lambda *_: [])
             recovered = progress.recovered_progress(store, turn, controller=runtime)
+            for bad in mismatches:
+                assert progress.recovered_progress(store, bad, controller=runtime) is None
         assert recovered and recovered["resume_turn_key"] == result["resume_turn_key"]
         assert len(snapshots) == 3
         assert store.previous_reply_turn(sid)["response"]["native_loopx"] == original
