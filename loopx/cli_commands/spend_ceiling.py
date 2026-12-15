@@ -7,16 +7,6 @@ from pathlib import Path
 from typing import Any
 
 from ..control_plane.effect_runtime import effect_runtime_result
-from ..control_plane.quota.ledger_readback import (
-    QUOTA_SLOT_SPENT_CLASSIFICATION,
-    QUOTA_SLOT_VOIDED_CLASSIFICATION,
-)
-from ..control_plane.quota.usage_collector import UsageRowError, collect_usage_for_run
-from ..control_plane.quota.usage_summary import build_usage_summary
-from ..control_plane.runtime.time import now_utc, parse_timestamp
-from ..history import load_index_snapshot, load_registry
-from ..paths import resolve_runtime_root
-
 from ..control_plane.quota.spend_observation import (
     _observe_admission,
     _pending_settlement_runs,
@@ -24,6 +14,10 @@ from ..control_plane.quota.spend_observation import (
     _rule_bindings,
     _visible_run_usage,
 )
+from ..history import load_registry
+from ..paths import resolve_runtime_root
+
+
 def _render_spend_ceiling(result: dict[str, Any]) -> str:
     lines = [
         f"Goal: {result['goal_id']}",
