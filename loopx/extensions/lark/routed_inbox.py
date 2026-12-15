@@ -542,6 +542,36 @@ def _scan_routed_inbox_matches(
             unreadable += 1
         elif state == "readable":
             matches.append(str(route["event_inbox_config_ref"]))
+    seen_refs = set(matches)
+    for dyn in list_authorized_joined_chat_routes(project=project, config_path=config_path):
+        dyn_ref = str(dyn.get("event_inbox_config_ref") or "").strip()
+        if not dyn_ref or dyn_ref in seen_refs:
+            continue
+        policy = str(dyn.get("speak_policy") or "")
+        approved_ids = {
+            str(m)
+            for m in (dyn.get("approved_message_ids") or [])
+            if isinstance(m, str) and m
+        }
+        if policy not in {"reply_on_mention", "full_participant"} and message_id not in approved_ids:
+            continue
+        try:
+            dyn_inbox = load_lark_event_inbox_config(project=project, config_path=dyn_ref)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            unreadable += 1
+            continue
+        dyn_inbox_path = dyn_inbox.get("inbox_path")
+        if dyn_inbox_path is None:
+            continue
+        available += 1
+        state, _ = read_captured_material_review_event(
+            dyn_inbox_path / f"{message_id}.json", message_id
+        )
+        if state == "unavailable":
+            unreadable += 1
+        elif state == "readable":
+            seen_refs.add(dyn_ref)
+            matches.append(dyn_ref)
     return matches, available, unreadable
 
 
