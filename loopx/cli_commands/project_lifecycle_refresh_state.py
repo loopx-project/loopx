@@ -69,7 +69,7 @@ from .quota_reward_memory import (
     stage_reward_memory_outcome_candidate,
 )
 from ..control_plane.quota.cli_projection import compact_refresh_state_cli_payload
-from .refresh_settlement import settle_requested_refresh
+from .refresh_settlement import refresh_from_current_source, settle_requested_refresh
 from .refresh_recovery import attach_refresh_settlement_recovery
 
 
@@ -590,7 +590,8 @@ def handle_refresh_state_command(
                 # Preview the same ordered composition as execution: the typed
                 # refinement owner supplies the prospective acceptance facts.
                 goal_acceptance_preview = refinement_result["goal_acceptance_contract"]
-        payload = refresh_state_run(
+        payload = refresh_from_current_source(
+            refresh_state_run,
             external_delivery={"suppress": bool(args.suppress_external_sinks),
                                "resume_key": getattr(args, "resume_external_sinks", None)},
             registry_path=registry_path,
