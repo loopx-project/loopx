@@ -163,7 +163,18 @@ def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, mon
         assert kwargs["governance_work"]
         starts = [c["params"] for c in map(json.loads, capture.read_bytes().splitlines()) if c["method"] == "turn/start"]
         assert starts[-1]["sandboxPolicy"]["type"] == "readOnly"
-        prompt = starts[-1]["input"][0]["text"].split("Steward governance replan context (data):\n", 1)[1]
+        text = starts[-1]["input"][0]["text"]
+        if not calls:
+            # The model must not have to retrieve the complete interaction or
+            # replan obligation to discover its required work sources.
+            opening, _ = json.JSONDecoder().raw_decode(text.split("Turn request:\n", 1)[1])
+            channel = opening["task_context"]["interaction_contract"]["agent_channel"]
+            assert channel["work_context"]["sources"]
+            assert isinstance(channel["required_reads"], list)
+            reads = opening["detail_ref"]["replan_action_packet"]
+            assert "--replan-stage review" in reads["review"]
+            assert "--replan-stage writeback" in reads["writeback"]
+        prompt = text.split("Steward governance replan context (data):\n", 1)[1]
         context, _ = json.JSONDecoder().raw_decode(prompt)
         calls.append(context)
         response = _decision(context)

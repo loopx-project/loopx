@@ -345,6 +345,38 @@ def test_live_private_ingress_across_listener_transition(ordinary, tmp_path, mon
         assert len(consumers) == 1
 
 
+@pytest.fixture
+def advance_profile_retry(monkeypatch):
+    """Let the test expire each scheduled delay on its own timer thread."""
+    from loopx.extensions.lark import goal_topic_runtime_service
+
+    class RetryTimer(threading.Timer):
+        def __init__(self, interval, function):
+            super().__init__(interval, function)
+            self.due = threading.Event()
+
+        def run(self):
+            if self.due.wait(15):
+                self.interval = 0
+                super().run()
+
+        def cancel(self):
+            super().cancel()
+            self.due.set()
+
+    # Other workers and watchdogs must keep the system clock.
+    local_threads = SimpleNamespace(**vars(threading))
+    local_threads.Timer = RetryTimer
+    monkeypatch.setattr(goal_topic_runtime_service, "threading", local_threads)
+
+    def advance(timer):
+        assert isinstance(timer, RetryTimer) and timer.is_alive()
+        assert timer.interval == 5
+        timer.due.set()
+
+    return advance
+
+
 @pytest.mark.parametrize(("stored_app", "binding_change"), [
     (True, "replace"), (True, "add"), (True, "remove"),
     (False, "replace"), (False, "add"), (False, "remove"),
@@ -358,7 +390,7 @@ def test_live_private_ingress_across_listener_transition(ordinary, tmp_path, mon
 ])
 def test_shared_listener_drains_group_inbox_when_private_workspace_changes(
     ordinary,  # noqa: F811
-    tmp_path, monkeypatch, stored_app, binding_change,
+    tmp_path, monkeypatch, stored_app, binding_change, advance_profile_retry,
 ):
     import http.client
     import os
@@ -400,14 +432,14 @@ def test_shared_listener_drains_group_inbox_when_private_workspace_changes(
     adding = binding_change.startswith("add")
     removing = binding_change.startswith("remove")
     retargeted = binding_change.endswith("_retarget")
-    different_transport = retargeted or binding_change.endswith("_different_cli")
+    retarget_on_retry = binding_change == "profile_read_fails_then_retargets"
+    replace_worker = retargeted or binding_change.endswith("_different_cli") or retarget_on_retry
     stale_inventory = binding_change.startswith("stale_inventory")
     inventory_during_queue_recovery = binding_change == "stale_inventory_during_queue_recovery"
     removed_inventory = binding_change == "removed_inventory"
     closing = binding_change == "closed_during_inventory"
     delayed_inventory = stale_inventory or removed_inventory or closing
     unreadable = binding_change.startswith("profile_read_fails") or delayed_inventory
-    retarget_on_retry = binding_change == "profile_read_fails_then_retargets"
     if adding:
         transport.bindings.disconnect(before, expected_revision=transport.bindings.read()["revision"])
     if unreadable:
@@ -494,9 +526,27 @@ def test_shared_listener_drains_group_inbox_when_private_workspace_changes(
     monkeypatch.setattr(transport, "admit", admit)
     monkeypatch.setattr("loopx.chat.lark_api.build_lark_goal_topic_runtime_snapshot", lambda **_: group_config)
     monkeypatch.setattr(ChatRequestHandler, "_lark_runner", lambda _: provider)
+    standby, lease_released = threading.Event(), threading.Event()
+
+    def poll(profile_name, stop):
+        if replace_worker and consumer_processes:
+            wait = stop.wait
+
+            def wait_for_lease(timeout=None):
+                if timeout == 5 and not standby.is_set():
+                    # Keep the real failed lease acquisition. Advance the
+                    # standby delay only once the first worker has retired.
+                    standby.set()
+                    lease_released.wait(15)
+                    return stop.is_set()
+                return wait(timeout)
+
+            monkeypatch.setattr(stop, "wait", wait_for_lease)
+        service._poll_profile(profile_name, stop)
+
     service = runtime.LarkGoalTopicRuntimeService(
         snapshot_provider=snapshot, runtime_root=store.root.parent,
-        runtime_controller=controller, private_conversations=transport,
+        runtime_controller=controller, private_conversations=transport, profile_poller=poll,
     )
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.chat_store, server.runtime_controller = store, controller
@@ -507,7 +557,7 @@ def test_shared_listener_drains_group_inbox_when_private_workspace_changes(
     )
     server.lark_private_conversations = transport
     server.lark_goal_topic_runtime = service
-    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     server_thread.start()
 
     def change_private_binding(method, body):
@@ -524,6 +574,7 @@ def test_shared_listener_drains_group_inbox_when_private_workspace_changes(
     try:
         service.refresh()
         assert queued.wait(15), service.health_snapshot()
+        original_worker = service._workers[profile]
         if retargeted or retarget_on_retry:
             provider.profile_apps[profile] = "cli_retargeted_app"
         if unreadable:
@@ -554,12 +605,13 @@ def test_shared_listener_drains_group_inbox_when_private_workspace_changes(
                 return original_runner(args, cwd, timeout)
 
             monkeypatch.setattr(transport, "runner", read_profile)
-            original_worker = service._workers[profile]
             service.refresh()
             assert inventory_failed.is_set()
             assert service._workers[profile] == original_worker
             assert not original_worker[0].is_set()
             assert not consumer_processes[0].exited.is_set()
+            assert not inventory_retried.is_set()
+            advance_profile_retry(service._refresh_retry)
         elif removing:
             change_private_binding("DELETE", {"binding_id": before, "revision": transport.bindings.read()["revision"]})
         else:
@@ -616,6 +668,7 @@ def test_shared_listener_drains_group_inbox_when_private_workspace_changes(
                     with service._lock:
                         recheck = service._refresh_retry
                     assert recheck is not None and recheck is not retry
+                    advance_profile_retry(recheck)
                     recheck.join(15)
                     assert not recheck.is_alive()
                     assert timer_reads == [retry, recheck]
@@ -636,10 +689,17 @@ def test_shared_listener_drains_group_inbox_when_private_workspace_changes(
             expected = group_events[:2]
         else:
             assert consumer_processes[0].exited.wait(15)
+            if replace_worker:
+                assert standby.wait(15), service.health_snapshot()
+                assert service.health_snapshot()[profile]["status"] == "standby"
             assert len(consumer_processes) == 1
             release.set()
+            if replace_worker:
+                original_worker[1].join(15)
+                assert not original_worker[1].is_alive()
+                lease_released.set()
             assert next_stream_ready.wait(15), service.health_snapshot()
-            expected = group_events[:1] if different_transport or retarget_on_retry else group_events[:2]
+            expected = group_events[:1] if replace_worker else group_events[:2]
             if removing or unreadable:
                 expected += group_events[2:]
             if unreadable:
@@ -660,11 +720,13 @@ def test_shared_listener_drains_group_inbox_when_private_workspace_changes(
     finally:
         return_inventory.set()
         release.set()
+        lease_released.set()
         service.close()
         server.shutdown()
         server.server_close()
         server_thread.join(3)
         controller.close()
+        assert not server_thread.is_alive()
 
 
 @pytest.mark.parametrize("app_identity", ["legacy_alias", "stored_app", "different_apps"])
@@ -826,7 +888,9 @@ def test_shared_app_routes_messages_to_each_legacy_group(
         controller.close()
 
 
-def test_foreground_inventory_failure_rearms_a_finishing_profile_retry(tmp_path, monkeypatch):
+def test_foreground_inventory_failure_rearms_a_finishing_profile_retry(
+    tmp_path, monkeypatch, advance_profile_retry,
+):
     from extensions.test_lark_goal_topic_runtime import _seed_legacy_topic
     from loopx.extensions.lark import goal_topic_runtime as runtime
     from loopx.extensions.lark.goal_channel_contracts import read_goal_channel_binding
@@ -880,6 +944,7 @@ def test_foreground_inventory_failure_rearms_a_finishing_profile_retry(tmp_path,
         retry = service._refresh_retry
         assert retry is not None
         available.set()
+        advance_profile_retry(retry)
         assert observed.wait(8)
         available.clear()
         service.refresh()
@@ -891,6 +956,7 @@ def test_foreground_inventory_failure_rearms_a_finishing_profile_retry(tmp_path,
         assert not retry.is_alive()
         recheck = service._refresh_retry
         assert recheck is not None and recheck is not retry
+        advance_profile_retry(recheck)
         recheck.join(8)
         assert not recheck.is_alive()
         assert service._refresh_retry is None

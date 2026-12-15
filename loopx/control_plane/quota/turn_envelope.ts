@@ -85,7 +85,7 @@ import {
 import {
   WORK_CONTEXT_GOAL_ACCEPTANCE_REF_PATTERN, WORK_CONTEXT_OUTCOME_REQUIREMENTS_REF_PATTERN,
   type ReplanReadPrecision, bindReplanSuccessorContract, deferredReplanWriteback, inlineOutcomeRequirements,
-  hasStagedHostReplan, nativeReplanPresentation, referenceCurrentTaskTitle, referenceExploreGuidance, referenceGoalAcceptance,
+  stagedHostReplanIndex, nativeReplanPresentation, referenceCurrentTaskTitle, referenceExploreGuidance, referenceGoalAcceptance,
   expandCliVisionAuditForRead, referenceReplanAuthoring, referenceVisionContinuation, replanActionPacket, replanAuthoringContract,
   replanCliView, replanGoalContext, replanReadCommands, replanReadPrecision, replanView, replanWorkContext,
   requiredReads, requireCompleteDecisionSource, requireCompleteTurnDecision,
@@ -972,6 +972,7 @@ function pickTyped(source: JsonObject, spec: Record<string, "string" | "number" 
  * helper and retain the full inline view. */
 function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject, request: JsonObject, projected: boolean): {
   view: JsonObject;
+  sourceValues: ReplanReadPrecision["values"] | undefined;
   offloaded_pointers: string[];
   section_digests: Record<string, string>;
 } {
@@ -992,10 +993,22 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   // 1. Offload heavy work_context.sources (keeping metadata + per-source index/digests).
   // Replan turns retain work_context.sources inline so Explore guidance & material readers remain directly readable.
   const isReplanTurn = decision.replan_action_packet != null || decision.autonomous_replan_obligation != null;
-  if (isReplanTurn && hasStagedHostReplan(decision, view, request)) {
+  const precision = decision.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
+    ? replanReadPrecision(decision, request.source_number_tokens) : undefined;
+  const replanIndex = isReplanTurn && stagedHostReplanIndex(decision, view, request, precision);
+  if (replanIndex) {
     const {stride_control, ...packet} = object(view.replan_action_packet);
     recordOffload("/replan_action_packet/stride_control", stride_control);
     thin.replan_action_packet = packet;
+    const obligation = object(view.autonomous_replan_obligation);
+    const review = object(obligation.replan_context);
+    const goal = jsonObject(review.core_goal);
+    const source = object(object(decision.autonomous_replan_obligation).replan_context);
+    const originalGoal = jsonObject(source.core_goal);
+    if (goal && originalGoal) {
+      thin.autonomous_replan_obligation = {...obligation, replan_context: {...review,
+        core_goal: replanIndex(goal, "acceptance_contract", originalGoal)}};
+    }
   }
   const interaction = jsonObject(thin.interaction_contract);
   const agent = jsonObject(interaction?.agent_channel);
@@ -1026,6 +1039,15 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
       if (origSources.length > THIN_SOURCE_INDEX_LIMIT) {
         compactWork.source_index_omitted_count = origSources.length - THIN_SOURCE_INDEX_LIMIT;
       }
+    }
+    const sources = origWork?.sources;
+    if (replanIndex && Array.isArray(work.sources) && Array.isArray(sources) && sources.length === work.sources.length) {
+      compactWork.sources = work.sources.map((row, i) => {
+        const content = jsonObject(row?.content), original = jsonObject(sources[i]?.content);
+        if (row?.source !== "goal_acceptance" || sources[i]?.source !== row.source || !content || !original ||
+            (content.status != null && content.status !== "loaded")) return row;
+        return {...row, content: replanIndex(content, "goal_acceptance_contract", original)};
+      });
     }
     if (Object.hasOwn(compactWork, "user_todos") && jsonByteLength(compactWork.user_todos) > THIN_INLINE_SECTION_CAP_BYTES) {
       const pointer = "/interaction_contract/agent_channel/work_context/user_todos";
@@ -1138,7 +1160,7 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
 
   const offloaded_pointers = [...digests.keys()].sort();
   const section_digests = Object.fromEntries(offloaded_pointers.map(pointer => [pointer, digests.get(pointer)!]));
-  return {view: thin, offloaded_pointers, section_digests};
+  return {view: thin, sourceValues: precision?.values, offloaded_pointers, section_digests};
 }
 
 function hostModelContextChanges(
@@ -1234,7 +1256,7 @@ function hostModelContextChanges(
   if (canReadOriginal) {
     const thin = projectThinCapturedModelContext(decision, baseView, request, projected);
     return {
-      projection: contextProjectionChanges(decision, thin.view),
+      projection: contextProjectionChanges(decision, thin.view, thin.sourceValues),
       offloaded_pointers: thin.offloaded_pointers,
       section_digests: thin.section_digests,
     };

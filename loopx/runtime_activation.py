@@ -397,6 +397,7 @@ def restart_services_for_runtime_activation(
     try:
         from .hosts.managed_service_runtime import (
             align_managed_runtime,
+            has_chat_listener,
             has_runtime_binding,
             managed_services_match_runtime,
         )
@@ -405,7 +406,7 @@ def restart_services_for_runtime_activation(
             # Preserve the existing pending-work result even when the new
             # installation cannot yet be qualified. Alignment rechecks under
             # its own lock before any manager mutation.
-            if changes_applied:
+            if changes_applied and not has_chat_listener(plists):
                 with managed_chat_activation_guard([p for p in plists if p.stem.endswith(".chat")]):
                     pass
             if installed_bin is None:

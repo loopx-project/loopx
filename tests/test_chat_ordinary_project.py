@@ -1,6 +1,7 @@
 """Ordinary workspace Chat uses native Sessions without Goal/manager authority."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
+from functools import cache
 import http.client
 import json
 from pathlib import Path
@@ -15,13 +16,17 @@ from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat.store import ChatSessionStore
 
 
-@pytest.fixture
-def ordinary(tmp_path, monkeypatch):
+@cache
+def _fake_codex_source():
+    # Share only the immutable script. Each project gets its own capture and process.
+    return runpy.run_path(str(Path(__file__).parents[1] / "examples/loopx-chat-runtime-smoke.py"))["FAKE_CODEX"]
+
+
+def make_ordinary_project(tmp_path, monkeypatch):
     workspace = tmp_path / "notes"
     workspace.mkdir()
     capture = tmp_path / "requests.jsonl"
-    source = runpy.run_path(str(Path(__file__).parents[1] / "examples/loopx-chat-runtime-smoke.py"))["FAKE_CODEX"]
-    source = source.replace('    method = request.get("method")',
+    source = _fake_codex_source().replace('    method = request.get("method")',
         f'    with open({str(capture)!r}, "a") as output:\n        output.write(json.dumps(request) + "\\n")\n'
         '    method = request.get("method")')
     source = source.replace('    elif method in {"thread/start", "thread/resume"}:',
@@ -43,12 +48,30 @@ def ordinary(tmp_path, monkeypatch):
                                     registry_path=tmp_path / "no-registry.json")
     import loopx.chat.manager_context as manager
     monkeypatch.setattr(manager, "collect_manager_turn_context", lambda *_, **__: pytest.fail("ordinary Chat must not read portfolio"))
+    return store, runtime, contexts, capture, fake, workspace
+
+
+@contextmanager
+def serving_chat(server):
+    # shutdown() waits for the next selector poll even when no clients remain.
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+
+@pytest.fixture
+def ordinary(tmp_path, monkeypatch):
+    store, runtime, contexts, capture, fake, workspace = make_ordinary_project(tmp_path, monkeypatch)
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.chat_store, server.runtime_controller = store, runtime
     server.runtime_root, server.registry_path = store.root.parent, runtime.registry_path
     server.selected_goal_id, server.verbose = None, False
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
 
     def request(path, body=None):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
@@ -58,10 +81,8 @@ def ordinary(tmp_path, monkeypatch):
             response = connection.getresponse()
             return response.status, json.loads(response.read())
 
-    yield store, runtime, contexts, request, capture, fake, workspace
-    server.shutdown()
-    server.server_close()
-    thread.join(timeout=2)
+    with serving_chat(server):
+        yield store, runtime, contexts, request, capture, fake, workspace
 
 
 def test_http_keeps_native_answer_when_legacy_handoff_metadata_is_invalid(ordinary):
