@@ -938,6 +938,9 @@ const THIN_OFFLOAD_TOP_LEVEL_KEYS = [
 
 const THIN_INLINE_SECTION_CAP_BYTES = 1024;
 const THIN_SOURCE_INDEX_LIMIT = 16;
+// Only spend prompt space on the already-selected Quota view when it replaces
+// substantially more mandatory source reads. Larger views keep the original reader.
+const PROJECTED_SOURCE_BUDGET_BYTES = 256_000;
 
 function sectionDigest16(value: unknown): string {
   return canonicalHash(value).slice(7, 23);
@@ -945,6 +948,13 @@ function sectionDigest16(value: unknown): string {
 
 function jsonByteLength(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+function keepProjectedSources(original: unknown[], sources: unknown, projected: boolean): boolean {
+  if (!projected || !Array.isArray(sources) || original === sources || sources.length !== original.length)
+    return false;
+  const bytes = jsonByteLength(sources);
+  return bytes <= PROJECTED_SOURCE_BUDGET_BYTES && 3 * bytes <= 2 * jsonByteLength(original);
 }
 
 function pickTyped(source: JsonObject, spec: Record<string, "string" | "number" | "boolean">): JsonObject {
@@ -960,7 +970,7 @@ function pickTyped(source: JsonObject, spec: Record<string, "string" | "number" 
  * thin view plus exact RFC 6901 pointers and sha256_16 digests for every
  * offloaded section. When no verified capture reader exists, callers skip this
  * helper and retain the full inline view. */
-function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject, request: JsonObject): {
+function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject, request: JsonObject, projected: boolean): {
   view: JsonObject;
   offloaded_pointers: string[];
   section_digests: Record<string, string>;
@@ -993,7 +1003,8 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   const origWork = jsonObject(jsonObject(jsonObject(decision.interaction_contract)?.agent_channel)?.work_context);
   if (interaction && agent && work) {
     const compactWork: JsonObject = {...work};
-    if (!isReplanTurn && Array.isArray(origWork?.sources) && origWork.sources.length > 0 && Object.hasOwn(compactWork, "sources")) {
+    if (!isReplanTurn && Array.isArray(origWork?.sources) && origWork.sources.length > 0
+        && Object.hasOwn(compactWork, "sources") && !keepProjectedSources(origWork.sources, compactWork.sources, projected)) {
       const origSources = origWork.sources;
       const pointer = "/interaction_contract/agent_channel/work_context/sources";
       recordOffload(pointer, origSources);
@@ -1138,6 +1149,7 @@ function hostModelContextChanges(
   section_digests: Record<string, string>;
 } {
   let opening = decision;
+  let projected = false;
   if (canReadOriginal) {
     const capture = object(object(object(request.complete_host_request).detail_ref).captured_decision);
     const source = {surface: "complete_turn", context: decision,
@@ -1145,7 +1157,9 @@ function hostModelContextChanges(
         .map(({path, token}) => [["context", ...path], token]),
       native_projection: {path: capture.path, sha256: capture.sha256,
         command_template: request.model_context_read_command}};
-    opening = statelessProgressiveView(source, completeTurnPresentationPlan(source, decision)).context;
+    const required = statelessProgressiveView(source, completeTurnPresentationPlan(source, decision));
+    opening = required.context;
+    projected = required.projected;
   }
   const context = {...opening};
   // Maintenance warnings are actionable in the operator's quota/status view.
@@ -1218,7 +1232,7 @@ function hostModelContextChanges(
   const ordinary = decision.effective_action === EffectiveAction.NORMAL_RUN && decision.normal_delivery_allowed === true;
   const baseView = ordinary ? omitEmptyTaskTodoLanes(context) : context;
   if (canReadOriginal) {
-    const thin = projectThinCapturedModelContext(decision, baseView, request);
+    const thin = projectThinCapturedModelContext(decision, baseView, request, projected);
     return {
       projection: contextProjectionChanges(decision, thin.view),
       offloaded_pointers: thin.offloaded_pointers,
