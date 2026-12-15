@@ -379,7 +379,7 @@ def _discover_ls(
     if discover_ls_fn is not None:
         discovered = discover_ls_fn()
     else:
-        from ...capabilities.native_chat.antigravity_adapter import (
+        from ...capabilities.native_chat.antigravity_discovery import (
             discover_antigravity_language_server,
         )
 
