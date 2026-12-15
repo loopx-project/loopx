@@ -25,7 +25,7 @@ test('prefer a sandbox-capable executor unless the user picked another available
   assert.equal(selectPreferredManagedExecutor([missing, pi, codex], 'missing'), undefined);
 });
 
-async function launch(ctx: TestContext, { latePause = false, lateChange = false, competing = false, switchHost = false, stale = false, changed = false, unstamped = false, denied = false, reject = false, second = false, once = false, lostReply = false, unreadable = false, wrongReceipt = false, detached = false, conflict = false, resumed = false } = {}) {
+async function launch(ctx: TestContext, { latePause = false, lateChange = false, competing = false, switchHost = false, stale = false, changed = false, unstamped = false, denied = false, reject = false, second = false, once = false, lostReply = false, unreadable = false, wrongReceipt = false, detached = false, conflict = false, resumed = false, historyMessages = null as Array<Record<string, unknown>> | null } = {}) {
   const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
   Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://localhost/') });
   Object.assign(globalThis, { React });
@@ -50,6 +50,7 @@ async function launch(ctx: TestContext, { latePause = false, lateChange = false,
     encoder.encode(`id: ${id}\nevent: ${type}\ndata: ${JSON.stringify({ payload })}\n\n`);
   let live: ReadableStreamDefaultController<Uint8Array> | undefined;
   let enabled = false, created = false, completed = false, runs = 0;
+  let historyOverride = historyMessages;
   ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
     const path = new URL(String(input), location.href).pathname;
     if (path.startsWith('/api/hosts/')) foreign.push(path);
@@ -126,7 +127,7 @@ async function launch(ctx: TestContext, { latePause = false, lateChange = false,
     }
     if (path === prefix + '/docs' || path === prefix + '/other') return Response.json({
       ok: true, schema_version: 'loopx_chat_store_v1', session: path.endsWith('/other') ? other : current,
-      messages: completed ? [{ role: 'agent', text: 'Done', message_id: 'answer', turn_id: 'run-1' }] : [],
+      messages: historyOverride ?? (completed ? [{ role: 'agent', text: 'Done', message_id: 'answer', turn_id: 'run-1' }] : []),
     });
     return Response.json({ ok: true, tasks: [], observation: null });
   });
@@ -177,6 +178,36 @@ test('one click arms a managed Pi without racing Core with an extra manual turn'
   assert.deepEqual(h.posts[1].body, { agent_id: 'writer', continue_goal: true, if_session_updated_at: '2026-01-01T00:00:00Z' });
   assert.equal('operation_id' in h.posts[1].body, false);
   h.confirmed(true);
+});
+
+test('managed technical details mount OAR and tasks only after the drawer opens', async ctx => {
+  const h = await launch(ctx);
+  const selection = h.ui.root.findByProps({ className: 'original-selection' });
+  const fold = selection.findByProps({ className: 'original-tech-fold' });
+  assert.equal(fold.props.open, undefined);
+  assert.equal(selection.findAllByType('details').length, 1, 'the collapsed drawer is the only details element in the selection');
+  assert.equal(h.ui.root.findAllByProps({ className: 'oar-session-status' }).length, 0);
+  assert.equal(h.ui.root.findAllByProps({ className: 'original-task' }).length, 0);
+  await h.change(() => fold.props.onToggle({ currentTarget: { open: true } }));
+  assert.equal(h.ui.root.findAllByProps({ className: 'oar-session-status' }).length, 1);
+  assert.equal(h.ui.root.findAllByProps({ className: 'original-task' }).length, 1);
+});
+
+test('the latest failed managed turn gets a structured retry card while an older error stays collapsed', async ctx => {
+  const h = await launch(ctx, { historyMessages: [
+    { role: 'error', text: 'Earlier failure', message_id: 'error-old', turn_id: 'old-turn' },
+    { role: 'user', text: 'Retry the review', message_id: 'prompt-new', turn_id: 'new-turn' },
+    { role: 'error', text: 'Latest failure', message_id: 'error-new', turn_id: 'new-turn' },
+  ] });
+  const cards = h.ui.root.findAllByProps({ className: 'original-fail-card' });
+  assert.equal(cards.length, 1);
+  assert.match(text(cards[0]!), /Latest failure/);
+  assert.equal(h.ui.root.findAllByProps({ className: 'original-prior-error' }).length, 1);
+  const retry = cards[0]!.findAllByType('button').find(button => button.children.includes(t('common.retry')));
+  assert.ok(retry);
+  await h.change(() => retry!.props.onClick());
+  assert.equal(h.posts.filter(post => post.path === h.native).length, 2,
+    'retry asks Core for one new turn after the original continuation request');
 });
 
 for (const unreadable of [false, true]) test(

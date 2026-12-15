@@ -225,31 +225,34 @@ export function OriginalConversationComposer({
       }} />
       <input ref={picker} hidden type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple
         onChange={event => { void pick(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
-      <button type="button" className="icon-btn" disabled={!canPick || preparing || images.length >= 4}
-        aria-label={t('loopx.original.addImage')} title={t('loopx.original.addImage')}
-        onClick={() => picker.current?.click()}><IconImage size={20} /></button>
     </>}
-    <textarea
-      onPaste={event => {
-        const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
-        if (!files.length) return;
-        event.preventDefault();
-        if (canPick) return pick(files);
-        setError(t('composer.imageFailed'));
-      }}
-      aria-label={t('loopx.original.message')}
-      placeholder={steeringActive ? t('loopx.original.steerPlaceholder') : t('loopx.original.message')}
-      value={draft}
-      readOnly={Boolean(retry)} disabled={busy || accepted || storageFailed}
-      onChange={e => { setDraft(e.target.value); setSteeredNotice(null); }}
-    />
-    <button type="submit" className="ghost" disabled={disabled}>
-      {busy ? t('composer.sendingEllipsis') : accepted ? t('loopx.goal.refresh') : retry ? t('common.retry') : steeringActive ? t('loopx.original.steer')
-        : messageReadOnly ? t('loopx.original.askReadOnly') : t('common.send')}
-    </button>
-    {retry && !busy && !accepted && <button type="button" className="ghost" onClick={forgetAttempt}>
-      {t('loopx.original.discardAttempt')}
-    </button>}
+    <div className="original-composer-pill">
+      {imagesEnabled && <button type="button" className="icon-btn original-composer-image" disabled={!canPick || preparing || images.length >= 4}
+        aria-label={t('loopx.original.addImage')} title={t('loopx.original.addImage')}
+        onClick={() => picker.current?.click()}><IconImage size={18} /></button>}
+      <textarea
+        rows={1}
+        onPaste={event => {
+          const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
+          if (!files.length) return;
+          event.preventDefault();
+          if (canPick) return pick(files);
+          setError(t('composer.imageFailed'));
+        }}
+        aria-label={t('loopx.original.message')}
+        placeholder={steeringActive ? t('loopx.original.steerPlaceholder') : t('loopx.original.message')}
+        value={draft}
+        readOnly={Boolean(retry)} disabled={busy || accepted || storageFailed}
+        onChange={e => { setDraft(e.target.value); setSteeredNotice(null); }}
+      />
+      <button type="submit" className="primary original-composer-submit" disabled={disabled}>
+        {busy ? t('composer.sendingEllipsis') : accepted ? t('loopx.goal.refresh') : retry ? t('common.retry') : steeringActive ? t('loopx.original.steer')
+          : messageReadOnly ? t('loopx.original.askReadOnly') : t('common.send')}
+      </button>
+      {retry && !busy && !accepted && <button type="button" className="ghost original-composer-discard" onClick={forgetAttempt}>
+        {t('loopx.original.discardAttempt')}
+      </button>}
+    </div>
     {missingImages && !error && <p role="status" className="original-steer-notice">{t('loopx.original.reselectImages')}</p>}
     {steeredNotice && steeredNotice === activeTurn?.turnId && !error && <p role="status" className="original-steer-notice">{t('loopx.original.steerSent')}</p>}
     {(error || storageFailed) && <p role="alert" className="goal-failure">{error || t('loopx.original.sendError')}</p>}

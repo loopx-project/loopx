@@ -4579,7 +4579,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                   {t('loopx.home.chat')}
                 </button>
               )}
-              {readerGoal && (
+              {readerGoal && !(compact && goalRequest?.section === 'conversations') && (
                 <button
                   type="button"
                   className="ghost goals-action-btn"
@@ -5190,6 +5190,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             thread={selected}
             goalId={selectedMainGoalId}
             goal={loopxStatus?.goals.find(item => item.goalId === selectedMainGoalId)}
+            originals={originals?.get(selectedMainGoalId)}
             localThreads={threadsByGoal.get(selectedMainGoalId)}
             threadEvents={dispatchEventsByGoal.get(selectedMainGoalId)}
             hostSubagents={hostSubagentsByGoal.get(selectedMainGoalId)}
@@ -5202,6 +5203,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             onOpenTabChange={setMainDockTab}
             inlineGateIds={goalTurns.turns.flatMap(item => item.status === 'needs_user' && item.gate ? [item.gate.gateId] : [])}
             onOpenOverview={() => { if (desktop === 'open' || sideOpen) { clearOverviewPanels(); setActiveOverviewOpen(true); } else { setActiveOverviewOpen(!activeOverviewOpen); } }}
+            onOpenOriginal={ownerView && goalReaderAvailable && !merging
+              ? original => openGoalDetailReader(original.goalId, 'conversations', { original })
+              : undefined}
             onOpenThread={openReference}
             onFocusCurrentThread={focusCurrentThread}
             onOpenGoal={(gid) => openGoal(gid)}

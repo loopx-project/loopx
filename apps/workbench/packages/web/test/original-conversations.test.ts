@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   OriginalSessionUnavailableError,
   OriginalTaskDeclined,
+  formatManagedOriginalLabel,
   originalConversations, managedSidebarSessions,
   originalHistory,
   probeOriginalConversations,
@@ -11,6 +12,7 @@ import {
   originalTaskTurn,
 } from '../src/loopx/original-conversations.js';
 import { parseLoopxStatus } from '../src/loopx/status.js';
+import { t } from '../src/i18n/index.js';
 
 const session = { session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'codex',
   goal_instance_id: 'lifetime', channel_id: 'agent.writer', session_mode: 'managed_runtime', status: 'active' };
@@ -20,6 +22,16 @@ const snapshot = { ok: true, schema_version: 'loopx_chat_store_v1', session,
   messages: [{ role: 'user', text: 'Only the selected history', message_id: 'm' }] };
 const target = { goalId: 'goal', agentId: 'writer', instance: 'lifetime', sessionId: 'second', updatedAt: null };
 const signal = new AbortController().signal;
+
+test('managed session labels use friendly executor names and preserve custom member roles', () => {
+  assert.equal(formatManagedOriginalLabel({ agentId: 'antigravity', executorId: 'codex' }),
+    t('loopx.original.managedSessionNamed', 'Codex'));
+  assert.equal(formatManagedOriginalLabel({ agentId: 'release-reviewer', executorId: 'codex' }),
+    'release-reviewer · Codex');
+  assert.equal(formatManagedOriginalLabel({ agentId: 'writer', executorId: 'claude-code' }, [
+    { id: 'claude-code', label: 'Claude Enterprise' },
+  ]), 'writer · Claude Enterprise');
+});
 
 test('original conversations use registered identities independent of host eligibility', () => {
   const row = { id: 'goal', zcode_goal_eligible_agent_ids: ['host'], coordination: { registered_agents: ['writer'] } };
