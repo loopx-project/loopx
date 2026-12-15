@@ -217,7 +217,19 @@ def collect_status(
     # No later projection consumes the shared status snapshot.
     del todo_snapshot
     queue = overlay_status_turn_retries(history, queue, observed_at=now_utc_iso())
+    promotion_gate = (
+        context.build_promotion_gate(
+            registry_path=registry_path,
+            runtime_root_override=str(runtime_root),
+            registry=registry,
+        )
+        if include_presentation_projections
+        else None
+    )
+    # The global summary and gate read the same promotion ledger, including
+    # its full legacy fallback. A Goal-scoped summary has a different fallback.
     runtime_summaries = context.build_runtime_summaries(
+        global_readiness=promotion_gate.get("readiness") if promotion_gate and not goal_filter else None,
         history=history,
         queue=queue,
         runtime_root=runtime_root,
@@ -234,15 +246,6 @@ def collect_status(
         runtime_summaries["run_history"] = ReplanRunHistory(
             runtime_summaries["run_history"], scoped_index,
         )
-    promotion_gate = (
-        context.build_promotion_gate(
-            registry_path=registry_path,
-            runtime_root_override=str(runtime_root),
-            registry=registry,
-        )
-        if include_presentation_projections
-        else None
-    )
     zcode_eligibility: dict[str, list[str]] = {}
     source_goal_observer: Callable[[str, dict[str, Any] | None], None] | None = None
     if include_zcode_goal_eligibility:

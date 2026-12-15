@@ -119,6 +119,45 @@ def _quota_payload(*, include_legacy_receipt: bool = False) -> dict[str, object]
     )
 
 
+def test_staged_host_index_keeps_the_numeric_metadata_of_each_source(tmp_path) -> None:
+    from loopx.command_invocation import current_loopx_cli_argv
+    from loopx.control_plane.quota.turn_envelope import (
+        bind_turn_decision_capture, complete_turn_host_source, compose_turn_decision,
+    )
+    from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
+
+    payload = _quota_payload()
+    context = payload["autonomous_replan_obligation"]["replan_context"]
+    outcome = {"id": "shared", "owner_agent_id": AGENT_ID, "revision": 1,
+               "requirements": [{"id": "observed", "description": "Read the recorded observation. " * 35}]}
+    numbers = {"revision": 2**53 + 1, "score": 1.0, "tail": -0.0}
+    work_numbers = {"revision": 2**53 + 3, "score": -0.0, "tail": 1.0}
+    context["core_goal"]["acceptance_contract"] = {"outcome_requirements": {**numbers, "outcomes": [outcome]}}
+    work = payload["interaction_contract"]["agent_channel"].setdefault("work_context", {})
+    work["sources"] = [{"source": "goal_acceptance", "content": {"status": "loaded",
+                        "goal_acceptance_contract": {"outcome_requirements": {
+                            **work_numbers, "outcomes": [{**outcome, "revision": 2}]}}}}]
+    contract = compose_turn_decision(payload)
+    path = tmp_path / "original.json"
+    digest = write_decision_capture(path, contract)
+    key = "sha256:" + "1" * 64
+    header = bind_turn_decision_capture(
+        contract, captured_decision_path=str(path), turn_instance_id="review", turn_key=key,
+        reader_argv=current_loopx_cli_argv(), complete_host_request={
+            "schema_version": "loopx_turn_host_request_v1", "turn_key": key,
+            "source_decision_hash": contract["contract_binding"]["content_hash"],
+        },
+    )
+    header["detail_ref"]["captured_decision"]["sha256"] = digest
+    host = complete_turn_host_source({**header, "work_contract": contract}, include_model_context=True)["model_context"]
+    goal = host["autonomous_replan_obligation"]["replan_context"]["core_goal"]
+    source = host["interaction_contract"]["agent_channel"]["work_context"]["sources"][0]["content"]
+    for carrier, expected in ((goal, numbers), (source, work_numbers)):
+        index = carrier["outcome_requirements_index"]
+        assert json.dumps({k: index[k] for k in expected}) == json.dumps(expected)
+    assert goal["outcome_requirements_index"]["outcome_refs"] != source["outcome_requirements_index"]["outcome_refs"]
+
+
 def test_staged_replan_preserves_source_numbers_and_distinct_outcome_refs(tmp_path) -> None:
     def encoded(value: object) -> str:
         return json.dumps(value, sort_keys=True, separators=(",", ":"))

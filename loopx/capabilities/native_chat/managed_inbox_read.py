@@ -39,6 +39,7 @@ class ManagedInbox:
         self.read_confirmation: str | None = None
         self.confirm_read: Callable[[], None] | None = None
         self.confirmed = False
+        self.deferred_supply = False
         self.items: dict[str, dict[str, Any]] = {}
         self.peer_returns: list[dict[str, Any]] = []
         self.work_turn_key: str | None = None
@@ -128,7 +129,8 @@ class ManagedInbox:
             "the admitted work or replan within scope. Return your own choices in optional inbox_actions "
             "in the final JSON, up to four objects. For each pending item include request_id, decision "
             "(adopt, defer, reject or no_change), and reason. For assessed work omit decision and reason. "
-            "Add link_current_todo=true only if this Turn's Todo covers it and no revision is shown. "
+            "To link adopted work without a revision, use link_current_todo=true or related_todo_ids "
+            "(1-16 existing Todos you own, including at replan). Never link on wait. "
             "Use phase=decision only for an initial acknowledgement before any latest_result_key, never "
             "for progress or peers. Send verified milestones and final results with phase=conclusion and "
             "audience-safe reply_text. For an adopted milestone include remaining_work with summary and "
@@ -187,6 +189,21 @@ class ManagedInbox:
                 or result.get("replayed") is True or result.get("ok") is not True or result.get("result_kind") != self.kind
                 or as_mapping(result.get("effects")).get("host_invoked") is not True or not (accepted or waiting)):
             return None
+        if self.deferred_supply and self.items:
+            from ...control_plane.collaboration.inbox import record_read
+
+            try:
+                recheck()
+                with collaboration_goal_scope(
+                    registry_path, goal_id=str(actor["goal_id"]), agents=(str(actor["agent_id"]),),
+                ) as scope:
+                    if actor.get("goal_instance_id") != scope.goal.get("goal_instance_id"):
+                        return None
+                    rows = [dict(item) for item in self.items.values()]
+                    for start in range(0, len(rows), 20):
+                        record_read(runtime_root, rows[start:start + 20], scope=scope)
+            except (KeyError, OSError, RuntimeError, ValueError, TypeError):
+                return {"decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 1}
         if self.confirmed and self.confirm_read:
             try:
                 recheck()
@@ -198,7 +215,8 @@ class ManagedInbox:
         summary = {"decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 0}
         try:
             plan = effect_runtime_result("collaboration.result.plan_receiver_actions", {
-                "actions": self.actions, "delivered": list(self.items.values()), "todo_id": None if waiting else self.todo,
+                "actions": self.actions, "delivered": list(self.items.values()),
+                "committed": accepted, "todo_id": self.todo if accepted else None,
                 "peer_returns": self.peer_returns if self.work_turn_key == self.turn_key
                 and self.kind in ("validated_progress", "validated_completion") else [],
             })
@@ -248,8 +266,8 @@ class ManagedInbox:
                 acknowledge(root, goal, agent, rid, action["decision"], action["reason"], scope=scope,
                             request_revision=revision, request_revision_digest=item.get("request_revision_digest"))
                 counts["decisions"] += 1
-            if action.get("todo_id"):
-                link(root, registry, goal, agent, rid, [action["todo_id"]], [], scope=scope)
+            if action.get("related_todo_ids"):
+                link(root, registry, goal, agent, rid, action["related_todo_ids"], [], scope=scope)
                 counts["linked"] += 1
             if action.get("phase"):
                 receipt = report(
@@ -288,8 +306,11 @@ def managed_inbox_read(
     if (receiver is not None and isinstance(work_turn_key, str) and work_turn_key
             and isinstance(identity.get("todo_id"), str) and identity["todo_id"]):
         receiver.work_turn_key = work_turn_key
+    if receiver is not None:
+        receiver.deferred_supply = True
     pages = _read_pages(partial(
         read_inbox, runtime_root, registry_path, goal, agent, attention_only=True,
+        defer_request_receipts=receiver is not None,
         include_remaining_briefs=receiver is not None,
         **({"turn_instance_id": receiver.work_turn_key, "private_work_answer": True}
            if receiver is not None and receiver.work_turn_key else {}),

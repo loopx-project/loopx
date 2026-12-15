@@ -835,6 +835,12 @@ def _prepare_quota_should_run_item(
         agent_identity=agent_identity,
         available_capabilities=effective_available_capabilities,
         reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
+        # A fresh offer must be acquirable. Bound work still needs its original
+        # evidence for preparation, settlement, replay or an explicit refusal.
+        include_execution_holds=bool(agent_frontier_id) and not (
+            requested_action_todo_id or retained_action_selection_todo_id
+            or receipt_bound_todo_id or receipt_bound_replan_obligation_id
+        ),
         consume_vision_wait_basis=latest_vision is not None,
         consume_backlog_hygiene=True,
         hygiene_ack_sources=_backlog_hygiene_ack_sources(status_payload, safe_goal_id, item, project_asset),
