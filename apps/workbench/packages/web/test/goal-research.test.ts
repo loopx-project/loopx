@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as React from 'react';
-import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { GoalDetails } from '../src/components/GoalDetails';
 import { GoalResearch } from '../src/components/GoalResearch';
 import type { LoopxGoal } from '../src/loopx/status';
@@ -1516,6 +1516,17 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
       await tick();
     });
 
+    const observationText = (scope: ReactTestInstance) =>
+      scope.findAllByType('dd').flatMap(dd => dd.children.filter(child => typeof child === 'string')).join(' ');
+    const savedFindings = renderer!.root.findByProps({ className: 'goal-research-findings' });
+    const revisions = savedFindings.findAllByProps({ className: 'goal-research-revisions' });
+    const sameId = revisions.find(group => group.findAllByType('strong').some(title =>
+      title.children.includes('Same-ID Early Decision (v1)')));
+    assert.ok(sameId);
+    assert.match(observationText(sameId), /sharded_queue/);
+    assert.match(observationText(savedFindings), /holdout_check/);
+    assert.equal(observationText(savedFindings).match(/sharded_queue/g)?.length, 1);
+
     // A. Clicking the node marker shows ONLY the 2 current active findings (`Cross-ID Confirmed Attempt v2` & `Same-ID Current Decision (v2)`) in active `.goal-research-focus-finding`, while `Cross-ID Refuted Attempt v1` is moved into `goal-research-superseded-lineage`!
     const nodeMarker = renderer!.root.find(
       n => n.type === 'button' && n.props?.['data-research-nodes'] === 'n-kernel',
@@ -1562,7 +1573,7 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
     );
     const histFocusJson = JSON.stringify(renderer!.toJSON());
     assert.match(histFocusJson, /artifact:same-id-old-ref/);
-    const detail = JSON.stringify(selectedHist.findAllByType('dd').map(row => row.children.filter(c => typeof c === 'string')));
+    const detail = observationText(selectedHist);
     assert.match(detail, /sharded_queue/);
     assert.ok(detail.includes('0s / ' + t('loopx.research.unmeasured')));
     assert.doesNotMatch(detail, /0%/);
@@ -1593,7 +1604,8 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
     assert.ok(goalDecJson.includes(t('loopx.research.unmeasured') + ' / 60s'));
     assert.match(goalDecJson, /holdout_check/);
     assert.ok(goalDecJson.includes(t('loopx.research.timeline.iterations', t('loopx.research.unmeasured'))));
-    assert.doesNotMatch(goalDecJson, /sharded_queue/);
+    assert.doesNotMatch(observationText(selectedGoalDec), /sharded_queue/);
+    assert.match(observationText(selectedGoalDec), /holdout_check/);
 
     const returnBtn = renderer!.root.findByProps({ 'data-testid': 'goal-research-return-map' });
     await act(async () => {
