@@ -1201,7 +1201,7 @@ def test_preclaimed_task_uses_its_execution_lease_at_admission(steward, tmp_path
     assert settled["idempotency_key"] == accepted["loopx_request"]["turn_instance_id"]
 
 
-@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("explicit", [False, True])
 def test_managed_host_does_not_borrow_another_execution_lease(steward, tmp_path, monkeypatch, provider, explicit):
     service, session, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
