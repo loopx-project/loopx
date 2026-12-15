@@ -426,7 +426,15 @@ def register_agent_created_chat(
         row["created_by_agent"] = cleaned_agent
         if reason:
             row["grant_reason"] = str(reason).strip()[:240]
-        row["updated_at"] = _utc_now()
+        now = _utc_now()
+        _settle_pending_mention_requests_for_reply_on_mention(
+            state,
+            cid,
+            now=now,
+            actor=f"agent:{cleaned_agent}",
+            grant_source="agent_created_chat",
+        )
+        row["updated_at"] = now
         _save_store(store_path, state)
         preview["speak_policy"] = row["speak_policy"]
         return preview
@@ -540,6 +548,31 @@ def _apply_read_only_alert_transition(
     if changed:
         row["updated_at"] = now
     return changed
+
+
+def _settle_pending_mention_requests_for_reply_on_mention(
+    state: dict[str, Any],
+    chat_id: str,
+    *,
+    now: str,
+    actor: str,
+    grant_source: str,
+) -> int:
+    """Settle only pending @Bot mention requests for ``chat_id`` now satisfied by reply_on_mention."""
+    settled = 0
+    for req in state["requests"]:
+        if (
+            req.get("chat_id") == chat_id
+            and req.get("status") == "pending"
+            and req.get("trigger_kind") == TRIGGER_MENTION_IN_OBSERVE_ONLY
+        ):
+            req["status"] = "approved"
+            req["decision"] = DECISION_GRANT_REPLY_ON_MENTION
+            req["decided_at"] = now
+            req["decided_by"] = actor
+            req["grant_source"] = grant_source
+            settled += 1
+    return settled
 
 
 def decide_speak_grant(
@@ -775,9 +808,17 @@ def evaluate_joined_chat_event(
 
         # policy == observe_only
         if addressed_to_bot and cleaned_sender and cleaned_sender in owner_set:
+            now = _utc_now()
             row["speak_policy"] = SPEAK_POLICY_REPLY_ON_MENTION
             row["grant_source"] = "owner_mention_fast_track"
-            row["updated_at"] = _utc_now()
+            _settle_pending_mention_requests_for_reply_on_mention(
+                state,
+                cid,
+                now=now,
+                actor=cleaned_sender,
+                grant_source="owner_mention_fast_track",
+            )
+            row["updated_at"] = now
             _save_store(store_path, state)
             return {
                 "action": "fast_track_granted",
