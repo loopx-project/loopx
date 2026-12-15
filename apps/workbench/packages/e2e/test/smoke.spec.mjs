@@ -41,9 +41,19 @@ test('a page left open says when a newer build is being served, and reloads into
   await openUi(page, daemon);
   assert.equal(await page.getByText('有新版本').count(), 0, 'nothing to say while the build is the one running');
 
+  const title = 'Review the release preview';
+  const create = async title => (await api(daemon, '/api/threads', { method: 'POST',
+    body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir, title }) })).json();
+  const selected = await create(title);
+  await create('Newer conversation');
+  await page.locator('.sidebar').getByRole('button', { name: '对话', exact: true }).click();
+  await page.locator('.sidebar .thread-item', { hasText: title }).click();
+  const current = page.locator('.topbar-title', { hasText: title });
+  await current.waitFor();
+
   // A deploy happened: index.html now names another entry script.
   const html = await (await fetch(daemon.base + '/')).text();
-  const served = /src="([^"]+)"/.exec(html)[1];
+  const served = /type="module"[^>]*src="([^"]+)"/.exec(html)[1];
   await page.route(daemon.base + '/', (route) => route.fulfill({ contentType: 'text/html', body: html.replace(served, '/assets/index-NEWER.js') }));
   // The page comes back to the foreground, which is when a phone user would be looking.
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
@@ -52,7 +62,15 @@ test('a page left open says when a newer build is being served, and reloads into
   assert.equal(await page.getByText('有新版本').count(), 1, 'it waits for the user instead of fading out');
 
   await page.unroute(daemon.base + '/');
-  await page.getByRole('button', { name: '刷新' }).click();
+  await Promise.all([
+    page.waitForEvent('domcontentloaded'),
+    page.getByRole('button', { name: '刷新' }).click(),
+  ]);
+  await current.waitFor({ timeout: 10_000 });
+  assert.ok(!page.url().includes(selected.id));
   await page.locator('.sidebar-inner').waitFor({ timeout: 15_000 });
   assert.equal(await page.getByText('有新版本').count(), 0);
+  await page.reload();
+  await page.locator('.topbar-title').filter({ hasText: /新对话|新 loop/ }).waitFor();
+  assert.equal(await current.count(), 0, 'an ordinary reload still honors the startup preference');
 });
