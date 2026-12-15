@@ -11,7 +11,11 @@ from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...control_plane.turn_driver.loop_controller import progress_identity
 from ...control_plane.runtime.time import parse_timestamp
 from .file_discovery import FileChatDiscovery
-from .managed_retry import ADVANCEMENT_PROGRESS_STEP_PREFIX, _owned_execution, automatic_advancement, completed_native_execution
+from .managed_retry import (
+    ADVANCEMENT_PROGRESS_STEP_PREFIX, _owned_execution, advancement_operation,
+    automatic_advancement, completed_native_execution,
+)
+from .steward_monitor_turns import ADVANCEMENT_ATTEMPT_SUFFIXES
 
 
 def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
@@ -97,11 +101,30 @@ class ManagedHistory:
 
     attempt_count: int = 0
     progress: dict[str, tuple[str, str, str, str, str] | None] = field(default_factory=dict)
+    last_ordinal: dict[str, tuple[int, str]] = field(default_factory=dict)
     first: dict[tuple[str, str], datetime] = field(default_factory=dict)
     last: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     last_choice: dict[tuple[str, str], str] = field(default_factory=dict)
     explicit: dict[str, list[tuple[datetime, str]]] = field(default_factory=dict)
     replans: list[dict[str, Any]] = field(default_factory=list)
+
+    def observe_attempt(self, client: str, progress: tuple[str, str, str, str, str] | None) -> None:
+        self.attempt_count += 1
+        self.progress[client] = None if client in self.progress else progress
+        base, marker, _ = client.removeprefix("managed.").partition(ADVANCEMENT_PROGRESS_STEP_PREFIX)
+        operation = advancement_operation(client, base) if marker else None
+        if operation:
+            # Canonical decimal strings sort by length then digits. Never use
+            # an observed ordinal as a loop bound, allocation or grant.
+            digits = operation[len(base) + len(marker):]
+            self.last_ordinal[base] = max(self.last_ordinal.get(base, (0, "")), (len(digits), digits))
+
+    def missing_attempt_is_gap(self, base: str, step: int, candidate: str) -> bool:
+        """A later slot or an existing retry rules out a fresh dispatch."""
+        digits = str(step)
+        return self.last_ordinal.get(base, (0, "")) > (len(digits), digits) or any(
+            "managed." + candidate + suffix in self.progress for suffix in ADVANCEMENT_ATTEMPT_SUFFIXES
+        )
 
     def prior_progress(
         self, actor: Mapping[str, Any], base: str, todo_ids: set[str],
@@ -164,8 +187,7 @@ def managed_history(
             continue
         client = item["client"]
         if client.startswith("managed.advancement."):
-            index.attempt_count += 1
-            index.progress[client] = None if client in index.progress else item.get("progress")
+            index.observe_attempt(client, item.get("progress"))
         if item.get("unselected"):
             continue
         if "explicit" in item:

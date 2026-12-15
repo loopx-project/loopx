@@ -6,7 +6,7 @@ import json
 import pytest
 
 from loopx.capabilities.native_chat import managed_route as routes
-from loopx.capabilities.native_chat.managed_history import managed_history
+from loopx.capabilities.native_chat.managed_history import ManagedHistory, managed_history
 from loopx.capabilities.native_chat.managed_retry import choice_operation
 from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
 from test_managed_goal_continuation import _qualified_progress_execution
@@ -192,3 +192,32 @@ def test_long_reopened_chain_rechecks_changed_receipts_and_only_loads_the_fronti
         assert check() == []
     middle.write_bytes(original)
     assert check() == ["managed-session." + base + ".progress.32"]
+
+    for step in (0, 13, 30):
+        client = "managed." + base + (f".progress.{step}" if step else "")
+        missing = paths.pop(client)
+        saved = missing.read_bytes()
+        missing.unlink()
+        assert check() == []
+        missing.write_bytes(saved)
+        paths[client] = missing
+        assert check() == ["managed-session." + base + ".progress.32"]
+
+
+@pytest.mark.parametrize("base", ["advancement.example", "advancement.choice.example"])
+def test_only_canonical_attempts_for_the_same_revision_block_a_gap(base):
+    history = ManagedHistory()
+    candidate = base + ".progress.8"
+    history.observe_attempt("managed." + base + ".progress.09", None)
+    history.observe_attempt("managed." + base + "other.progress.9", None)
+    assert not history.missing_attempt_is_gap(base, 8, candidate)
+
+    # A retry can outlive the missing primary without proving progress.
+    history.observe_attempt("managed." + candidate + ".admission-retry", None)
+    assert history.missing_attempt_is_gap(base, 8, candidate)
+    assert not history.missing_attempt_is_gap(base, 8, candidate + ".admission-retry.precommit-retry")
+    assert not history.missing_attempt_is_gap(base, 9, base + ".progress.9")
+
+    history.observe_attempt("managed." + base + ".progress." + "9" * 5000 + ".precommit-retry", None)
+    assert history.missing_attempt_is_gap(base, 8, candidate + ".admission-retry.precommit-retry")
+    assert history.prior_progress({}, base, set()) == {}

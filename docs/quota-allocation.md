@@ -128,6 +128,9 @@ When a replan retains an open Todo, managed sessions continue on its existing
 revision. The eighth Turn has no special meaning. Quota sets the cadence and
 admits each new Turn. The Turn controller qualifies execution and settlement
 evidence. The managed host wakes the session and dispatches one admitted step.
+If a later attempt on the same revision survives a missing chat receipt,
+dispatch waits for the missing evidence. Restoring the receipt lets the
+controller check the next step without replaying the earlier work.
 Explicit budgets, stops, leases and retry limits still apply. Persisted
 `periodic_review_due` and `.review.N` identifiers remain readable. Here they
 refer to autonomous replanning, separate from PR and inbox material reviews.
@@ -135,6 +138,8 @@ refer to autonomous replanning, separate from PR and inbox material reviews.
 自主重规划保留当前 Todo 时，托管会话沿用原修订继续推进。第八轮没有额外的
 等待或重规划。Quota 决定周期与每轮准入，Turn Controller 核验执行和结算证据，
 托管宿主唤醒会话并调度获准的一步。显式预算、停止、租约和重试限制仍然有效。
+若同一修订仍有后续尝试记录，但中间的聊天回执缺失，托管会话暂停派发。
+恢复原回执后，控制器重新核验下一步，避免重放已完成的工作。
 历史标识 `periodic_review_due` 和 `.review.N` 保持可读，此处指自主重规划，
 与 PR 评审、收件箱材料审阅相互独立。
 

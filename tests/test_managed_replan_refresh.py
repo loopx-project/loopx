@@ -341,7 +341,7 @@ def test_automatic_review_refreshes_changed_evidence_once(
 def test_managed_progress_follows_only_quota_replan_cadence(
     steward, tmp_path, monkeypatch, provider, legacy, interrupt,
 ):
-    """Replan once at six, keep the original Todo and continue through nine."""
+    """Keep the Todo across periodic replans and wait on gaps after a cold restart."""
     from loopx.capabilities.native_chat import managed_route
 
     from test_managed_progress_recovery import _managed_progress, _repair_failed_turn
@@ -514,4 +514,55 @@ def test_managed_progress_follows_only_quota_replan_cadence(
     ninth = step("validated_progress")
     assert ninth["client_turn_id"] == f"{original}.progress.8"
     assert len(replans) == 1 and completed == 9
+    assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes()[len(saved):].splitlines()) == 1
+
+    if interrupt and interrupt != "portfolio":
+        return
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+    from loopx.chat_store import ChatSessionStore
+
+    for ordinal in (9, 10, 11):
+        assert step("validated_progress")["client_turn_id"] == f"{original}.progress.{ordinal}"
+    step("replan_required")
+    assert len(replans) == 2 and completed == 12
+    assert step("validated_progress")["client_turn_id"] == f"{original}.progress.12"
+
+    # Only the chat copy is missing. Keep the execution journal and later
+    # settlements intact, including the second periodic replan.
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+
+    _, root = managed_route.native_goal_source(runtime, actor["goal_id"])
+    key = ninth["response"]["native_loopx"]["receipt"]["turn_key"]
+    journal = turn_journal_path(root, goal_id=actor["goal_id"], turn_key=key)
+    assert journal.is_file()
+    journals = {entry: entry.read_bytes() for entry in journal.parent.glob("*.json")}
+    path = store._turn_path(sid, ninth["turn_id"])
+    assert tmp_path.resolve() in path.resolve().parents
+    original_bytes = path.read_bytes()
+    path.unlink()
+    remaining = set(path.parent.glob("*.json"))
+    saved = capture.read_bytes()
+    try:
+        for _ in range(2):
+            cold = ChatSessionStore(store.root.parent, startup_maintenance=False)
+            with monkeypatch.context() as patch:
+                patch.setattr(runtime, "store", cold)
+                writes = Mock(wraps=turn_run_once.refresh_state_run)
+                spends = Mock(wraps=spend_commit.effect_runtime_result)
+                patch.setattr(turn_run_once, "refresh_state_run", writes)
+                patch.setattr(spend_commit, "effect_runtime_result", spends)
+                assert continuation.advance_idle_session(ManagedSessionTurn(runtime), actor) is None
+                writes.assert_not_called()
+                assert not any(call.args[0] == "quota.spend.commit" and call.args[1].get("execute")
+                               for call in spends.call_args_list)
+            assert {entry: entry.read_bytes() for entry in journal.parent.glob("*.json")} == journals
+            assert set(path.parent.glob("*.json")) == remaining
+            assert capture.read_bytes() == saved
+    finally:
+        path.write_bytes(original_bytes)
+
+    # Restoring that exact receipt permits the actual next operation once.
+    store._advancement_discovery = None
+    assert step("validated_progress")["client_turn_id"] == f"{original}.progress.13"
+    assert completed == 14 and len(replans) == 2
     assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes()[len(saved):].splitlines()) == 1

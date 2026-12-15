@@ -584,7 +584,7 @@ def _next_advancement(
         cache: dict[str, Mapping[str, object] | None] = {}
         candidate_operation = resolve_advancement_attempt_id(store, actor, operation, cache=cache, controller=controller)
         if candidate_operation is not None:
-            if prefix and step <= max(prefix) + 1:
+            if index is not None and index.missing_attempt_is_gap(base, step, candidate_operation):
                 return None  # A previously discovered successor disappeared.
             if not attempts:
                 return candidate_operation
@@ -595,6 +595,8 @@ def _next_advancement(
         if latest is not None and latest is cache.get(operation) and recover is not None:
             retry, latest = retry_candidate(store, actor, operation, latest, recover)
             if retry is not None:
+                if index is not None and index.missing_attempt_is_gap(base, step, retry):
+                    return None
                 candidate_operation = retry
                 if not attempts:
                     return retry
