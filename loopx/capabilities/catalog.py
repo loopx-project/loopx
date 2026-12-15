@@ -6,7 +6,7 @@ from typing import Any
 
 from ..extensions.runtime import extension_catalog_entries
 from ..python_install_owner import monolithic_cli_available
-from .benchmark_toolkit.catalog_entry import (
+from .benchmark_catalog.catalog_entry import (
     BENCHMARK_TOOLKIT_CATALOG_ENTRY,
     BENCHMARK_TOOLKIT_INSTALL_HINT,
     inspect_benchmark_toolkit_distribution,

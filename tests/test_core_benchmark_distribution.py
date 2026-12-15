@@ -81,6 +81,7 @@ assert owner.requires == [f"loopx-core=={metadata.version('loopx-core')}"]
 with contextlib.redirect_stdout(io.StringIO()):
     assert main(["capability", "list", "--format", "json"]) == 0
     assert main(["commands", "--format", "json"]) == 0
+assert "loopx.capabilities.benchmark_toolkit" not in sys.modules
 assert "loopx.cli_commands.benchmark_dispatch" not in sys.modules
 assert "loopx.capabilities.benchmark_toolkit.trajectory_assessment_store" not in sys.modules
 assert "loopx.capabilities.benchmark_toolkit.native_codex_goal" not in sys.modules
@@ -222,3 +223,37 @@ print(json.dumps({{"member_path": str(Path(owner.locate_file(member)))}}))
     assert _run(core_python, [*root, "benchmark", "--help"], workspace).returncode == 0
     assert json.loads(_run(core_python, discover, workspace).stdout)["packs"] == []
     assert _python_json(core_python, workspace, _IDENTITY) == healthy_identity
+
+
+def test_toolkit_initializer_is_not_executed_by_discovery_or_before_verification(core_python, wheels, tmp_path):
+    subprocess.run(
+        ["uv", "pip", "install", "--offline", "--python", core_python, str(wheels[1])],
+        check=True, timeout=45,
+    )
+    path = Path(_python_json(core_python, tmp_path, """import json
+from importlib.metadata import distribution
+print(json.dumps(str(distribution("loopx-capability-benchmark-toolkit").locate_file(
+    "loopx/capabilities/benchmark_toolkit/__init__.py"))))
+"""))
+    backup = tmp_path / "original.py"
+    path.rename(backup)
+    try:
+        # Preserve size so only the activation digest can distinguish this file.
+        path.write_bytes(b'raise AssertionError("unverified provider")\n'.ljust(backup.stat().st_size))
+        commands = json.loads(_run(core_python, ["commands", "--format", "json"], tmp_path).stdout)
+        assert not any("loopx benchmark" in item["command"]
+                       for group in commands["groups"] for item in group["commands"])
+        detail = _run(core_python, ["capability", "show", "benchmark-toolkit", "--format", "json"], tmp_path)
+        assert not json.loads(detail.stdout)["capability"]["provider_state"]["ready"]
+        _run(core_python, ["capability", "list", "--format", "json"], tmp_path)
+        rejected = _run(core_python, ["benchmark", "--help"], tmp_path, expected=2)
+        assert "loopx-capability-benchmark-toolkit" in rejected.stderr
+        report = json.loads(_run(
+            core_python, ["doctor", "--installation-only", "--deep", "--format", "json"], tmp_path, expected=1,
+        ).stdout)
+        toolkit = next(item for item in report["companion_distributions"]
+                       if item["distribution"] == "loopx-capability-benchmark-toolkit")
+        assert not toolkit["ready"]
+    finally:
+        backup.replace(path)
+    _run(core_python, ["benchmark", "--help"], tmp_path)

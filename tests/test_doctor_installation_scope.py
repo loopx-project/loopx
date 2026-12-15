@@ -394,7 +394,7 @@ def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
 
     from loopx import release_candidate, release_manifest
     from loopx.capabilities.agent_turn_recall import catalog_entry as recall_catalog
-    from loopx.capabilities.benchmark_toolkit import catalog_entry as benchmark_catalog
+    from loopx.capabilities.benchmark_catalog import catalog_entry as benchmark_catalog
     from loopx.capabilities.deep_research import catalog_entry as research_catalog
     from loopx.capabilities.issue_fix import catalog_entry as issue_fix_catalog
     from loopx.capabilities.pr_review_queue import catalog_entry as pr_review_catalog
@@ -1053,6 +1053,7 @@ def test_cli_install_mode_follows_the_loaded_core(
     [
         ("complete", None),
         ("missing-pin", "invalid_companion_metadata"),
+        ("damaged-toolkit", "release_dependency_unavailable"),
         ("missing-dependency", "release_dependency_unavailable"),
         ("unreadable-dependency-metadata", "release_dependency_unavailable"),
         ("different-version", "release_dependency_unavailable"),
@@ -1065,6 +1066,8 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
     from importlib.machinery import ModuleSpec
 
     from loopx import python_install_owner
+
+    from loopx.capabilities.benchmark_catalog.catalog_entry import BENCHMARK_TOOLKIT_STARTUP_MODULES
 
     version = "2.0.0"
     packages = (
@@ -1081,6 +1084,15 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
         "loopx.canary": tmp_path / "loopx/canary/__init__.py",
     }
 
+    toolkit = python_install_owner.BENCHMARK_TOOLKIT_DISTRIBUTION
+    origins.update({name: tmp_path.joinpath(*name.split(".")).with_suffix(".py")
+                    for name in BENCHMARK_TOOLKIT_STARTUP_MODULES})
+    initializer = "loopx/capabilities/benchmark_toolkit/__init__.py"
+    toolkit_assets = (
+        initializer, "loopx/capabilities/benchmark_toolkit/trajectory_assessment_store.py",
+        *(name.replace(".", "/") + ".py" for name in BENCHMARK_TOOLKIT_STARTUP_MODULES),
+    )
+
     def write_distribution(name: str, release: str, *, pins=(), assets=()) -> PathDistribution:
         info = tmp_path / f"{name.replace('-', '_')}-{release}.dist-info"
         info.mkdir()
@@ -1089,11 +1101,14 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
             + "".join(f"Requires-Dist: {pin}\n" for pin in pins),
             encoding="utf-8",
         )
-        (info / "RECORD").write_text("".join(f"{asset},,\n" for asset in assets), encoding="utf-8")
+        digest = base64.urlsafe_b64encode(hashlib.sha256(b"\n").digest()).rstrip(b"=").decode()
+        (info / "RECORD").write_text(
+            "".join(f"{asset},sha256={digest},1\n" for asset in assets), encoding="utf-8",
+        )
         for asset in assets:
             path = tmp_path / asset
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.touch()
+            path.write_bytes(b"\n")
         return PathDistribution(info)
 
     installed = {}
@@ -1101,7 +1116,9 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
         if name == "loopx-workspace" and assembly == "missing-dependency":
             continue
         release = "1.9.0" if name == "loopx-workspace" and assembly == "different-version" else version
-        installed[name] = write_distribution(name, release)
+        installed[name] = write_distribution(name, release, assets=toolkit_assets if name == toolkit else ())
+        if name == toolkit and assembly == "damaged-toolkit":
+            (tmp_path / initializer).write_bytes(b"!")
         if name == "loopx-workspace" and assembly == "unreadable-dependency-metadata":
             (tmp_path / f"loopx_workspace-{release}.dist-info" / "METADATA").write_bytes(b"\xff")
     pins = tuple(f"{name}=={version}" for name in packages)
@@ -1126,6 +1143,7 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
     assert state["installed"] is True
     assert state["ready"] is (reason is None)
     assert state["reason"] == reason
+    dependency = toolkit if assembly == "damaged-toolkit" else "loopx-workspace"
     assert state.get("unavailable_dependencies", []) == (
-        [f"loopx-workspace=={version}"] if reason == "release_dependency_unavailable" else []
+        [f"{dependency}=={version}"] if reason == "release_dependency_unavailable" else []
     )
