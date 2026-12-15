@@ -2011,3 +2011,61 @@ def test_ark_ma_tool_boundary_distinguishes_core_shutdown_detach_from_explicit_s
         allow_tool_return.set()
         server.shutdown()
         server.server_close()
+
+
+def test_ark_ma_list_session_events_halves_limit_on_incomplete_read() -> None:
+    """Large /events?limit=50 pages truncated with IncompleteRead must step down limit instead of failing the turn."""
+    from urllib.parse import parse_qs, urlparse
+    from loopx.control_plane.turn_driver.ark_ma_http_transport import ArkMaHttpClient
+
+    requested_limits: list[int] = []
+    all_events = [
+        {"id": "evt-new-idle", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+        {"id": "evt-new-msg", "type": "agent.message", "content": [{"type": "text", "text": "RECOVERED_AFTER_STEPDOWN"}]},
+        {"id": "evt-anchor", "type": "user.message", "content": [{"type": "text", "text": "question"}]},
+    ]
+
+    class _TruncatingHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            lim = int(qs.get("limit", ["50"])[0])
+            requested_limits.append(lim)
+            if lim > 12:
+                # Advertise a larger Content-Length than written so stdlib raises http.client.IncompleteRead.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "600000")
+                self.end_headers()
+                self.wfile.write(b'{"data": [{"id": "partial"')
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            body = json.dumps({"data": all_events[:lim], "has_more": False}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _TruncatingHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        client = ArkMaHttpClient(
+            base_url=f"http://{host}:{port}",
+            api_key_env="ARK_API_KEY",
+            environ={"ARK_API_KEY": "plat-key-stepdown-test"},
+        )
+        events = client._list_session_events("sesn-big-page", anchor_event_id="evt-anchor", limit=50)
+        assert [ev["id"] for ev in events] == ["evt-anchor", "evt-new-msg", "evt-new-idle"]
+        assert 50 in requested_limits
+        assert 25 in requested_limits
+        assert 12 in requested_limits
+    finally:
+        server.shutdown()
+        server.server_close()

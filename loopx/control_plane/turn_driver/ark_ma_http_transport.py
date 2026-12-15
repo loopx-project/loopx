@@ -570,16 +570,31 @@ class ArkMaHttpClient:
         seen_page_tokens: set[str] = set()
         stop_set = stop_ids or set()
         hit_boundary = False
-        for _ in range(max(1, max_pages)):
+        page_limit = max(1, int(limit))
+        pages_fetched = 0
+        while pages_fetched < max(1, max_pages):
             if effective_deadline is not None and effective_deadline - time.monotonic() <= 0:
                 raise ArkMaClientError(
                     "Ark MA HTTP session events list exceeded timeout_seconds",
                     failure_kind="executor_timeout",
                 )
-            query = f"/sessions/{quoted}/events?limit={limit}&order=desc"
+            query = f"/sessions/{quoted}/events?limit={page_limit}&order=desc"
             if cursor:
                 query += f"&{cursor_param}={urllib.parse.quote(cursor, safe='')}"
-            page = self._request_json("GET", query, deadline=effective_deadline)
+            try:
+                page = self._request_json("GET", query, deadline=effective_deadline)
+            except ArkMaClientError as exc:
+                err_msg = str(exc)
+                is_truncated = (
+                    "IncompleteRead" in err_msg
+                    or "returned invalid JSON" in err_msg
+                    or "RemoteDisconnected" in err_msg
+                )
+                if is_truncated and page_limit > 5:
+                    page_limit = max(5, page_limit // 2)
+                    continue
+                raise
+            pages_fetched += 1
             batch = page.get("data")
             if not isinstance(batch, list) or not batch:
                 break
