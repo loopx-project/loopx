@@ -285,8 +285,8 @@ export interface GoalDraft {
 export const goalLocale = (acceptLanguage: unknown): 'zh' | 'en' => (typeof acceptLanguage === 'string' && /^\s*zh/i.test(acceptLanguage) ? 'zh' : 'en');
 
 const WORDS = {
-  zh: { create: (title: string) => `创建 Goal：${title}`, completion: '完成条件', boundary: '执行边界', advanceUntil: (c: string) => `推进目标直到满足：${c}`, advance: (o: string) => `推进目标：${o}` },
-  en: { create: (title: string) => `Create Goal: ${title}`, completion: 'Completion', boundary: 'Boundary', advanceUntil: (c: string) => `Advance the goal until it is met: ${c}`, advance: (o: string) => `Advance the goal: ${o}` },
+  zh: { create: (title: string) => `创建 Goal：${title}`, rename: (title: string) => `重命名 Goal：${title}`, completion: '完成条件', boundary: '执行边界', advanceUntil: (c: string) => `推进目标直到满足：${c}`, advance: (o: string) => `推进目标：${o}` },
+  en: { create: (title: string) => `Create Goal: ${title}`, rename: (title: string) => `Rename Goal: ${title}`, completion: 'Completion', boundary: 'Boundary', advanceUntil: (c: string) => `Advance the goal until it is met: ${c}`, advance: (o: string) => `Advance the goal: ${o}` },
 } as const;
 
 const CORE_GOAL_TITLE_MAX = 200;
@@ -339,11 +339,27 @@ export function boundedVisibleText(value: string, maxLen: number): string {
   return `${out.trimEnd()}…`;
 }
 
+const GOAL_TITLE_DATE_PREFIX = /^((?:\d{4}-)?\d{2}-\d{2})\s*\|\s*/;
+
 export function defaultGoalTitle(objective: string, now = new Date()): string {
   const cleaned = compactGoalText(boundedVisibleText(objective, objective.length));
-  const date = /^((?:\d{4}-)?\d{2}-\d{2})\s*\|\s*/.exec(cleaned);
+  const date = GOAL_TITLE_DATE_PREFIX.exec(cleaned);
   const prefix = date?.[1] ?? [now.getMonth() + 1, now.getDate()].map(n => String(n).padStart(2, '0')).join('-');
   return boundedVisibleText(`${prefix} | ${cleaned.slice(date?.[0].length ?? 0)}`, 80);
+}
+
+/**
+ * Formats an auto-generated Goal title for Core `goal.update`, preserving any leading date prefix
+ * (`MM-DD | ` or `YYYY-MM-DD | `) from the initial fallback title without duplicating a date prefix
+ * emitted by the model. Returns an empty string when no visible body remains.
+ */
+export function formatAutoGoalTitle(generated: string, initialTitle: string): string {
+  const cleaned = boundedVisibleText(generated, CORE_GOAL_TITLE_MAX);
+  if (!cleaned) return '';
+  const body = cleaned.replace(GOAL_TITLE_DATE_PREFIX, '').trim();
+  if (!body) return '';
+  const initialDate = GOAL_TITLE_DATE_PREFIX.exec(initialTitle.trim())?.[1];
+  return boundedVisibleText(initialDate ? `${initialDate} | ${body}` : body, CORE_GOAL_TITLE_MAX);
 }
 
 /** The goal.create review request, shaped as the dashboard shapes it, plus open_session:false (workbench opens the thread). */
@@ -385,6 +401,24 @@ export function goalCreateRequest(d: GoalDraft) {
   };
 }
 
+/** Title-only Core `goal.update` request bound to the Goal's authoritative registry snapshot. */
+export function goalRenameRequest(goalId: string, title: string, operationId: string, locale: 'zh' | 'en' = 'zh') {
+  const nextTitle = boundedVisibleText(title, CORE_GOAL_TITLE_MAX);
+  return {
+    action_kind: 'goal.update',
+    context: { kind: 'goal', goal_id: goalId },
+    idempotency_key: `workbench-goal.autotitle-${operationId}`,
+    summary: boundedVisibleText(WORDS[locale].rename(nextTitle), CORE_GOAL_SUMMARY_MAX),
+    normalized_parameters: {
+      goal_id: goalId,
+      title: nextTitle,
+    },
+  };
+}
+
 export const previewGoalCreate = (d: GoalDraft, core?: URL) => coreJson<{ proposal: any }>('/api/actions/preview', { body: goalCreateRequest(d) }, core);
+export const previewGoalRename = (goalId: string, title: string, operationId: string, core?: URL, locale?: 'zh' | 'en') =>
+  coreJson<{ proposal: any }>('/api/actions/preview', { body: goalRenameRequest(goalId, title, operationId, locale) }, core);
 export const loadProposal = (id: string, core?: URL) => coreJson<{ proposal: any }>(`/api/actions/${encodeURIComponent(id)}`, {}, core);
 export const applyProposal = (id: string, core?: URL) => coreJson<{ proposal: any; turn: unknown }>(`/api/actions/${encodeURIComponent(id)}/apply`, { body: {} }, core);
+export const cancelProposal = (id: string, core?: URL) => coreJson<{ proposal: any }>(`/api/actions/${encodeURIComponent(id)}/cancel`, { body: {} }, core);

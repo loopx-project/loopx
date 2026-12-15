@@ -252,6 +252,54 @@ export class AutoTitle implements DaemonExtension {
     return { queued: threads.length };
   }
 
+  /**
+   * Suggests a concise title for a newly created Goal whose initial title was derived by truncating
+   * the objective. Reuses the extension's permission gate, serialized queue, user naming rules,
+   * and cheapest-model selection without mutating local threads or Core directly.
+   */
+  suggestGoalTitle(input: { agent: string; objective: string; goalId: string; threadId?: string }): Promise<string | null> {
+    const key = `goal:${input.goalId}`;
+    if (!this.allowed() || this.waiting.has(key) || !input.objective.trim()) return Promise.resolve(null);
+    this.waiting.add(key);
+    const run = this.chain.then(() => this.runGoalSuggestion(input));
+    this.chain = run.catch(() => undefined).finally(() => { this.waiting.delete(key); });
+    return run;
+  }
+
+  /** Records an applied Goal title in the extension's status once Core has verified the rename. */
+  recordApplied(threadId: string, title: string): void {
+    this.store.saveHubSetting('autotitle.status', { ...this.status(), last: { threadId, title, at: new Date().toISOString() } });
+  }
+
+  private recordError(threadId: string, message: string): void {
+    this.store.saveHubSetting('autotitle.status', { ...this.status(), error: { threadId, message, at: new Date().toISOString() } });
+  }
+
+  private async runGoalSuggestion(input: { agent: string; objective: string; goalId: string; threadId?: string }): Promise<string | null> {
+    const settings = this.settings();
+    if (!this.allowed()) return null;
+    const objective = input.objective.trim();
+    if (!objective) return null;
+    const namer = await this.namerForAgent(input.agent, settings);
+    if (!namer) return null;
+    const targetId = input.threadId ?? input.goalId;
+    try {
+      const reply = await this.manager.askOnce(namer.agent, namingPrompt(settings.rules, objective, null), {
+        model: namer.model, title: `${this.manifest.name.zh} · ${input.goalId.slice(0, 12)}`, timeoutMs: 120_000,
+      });
+      const title = cleanTitle(reply);
+      if (!title) {
+        this.recordError(targetId, '取名的 agent 没有给出标题');
+        return null;
+      }
+      return title;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.recordError(targetId, message);
+      return null;
+    }
+  }
+
   private queue(threadId: string, automatic: boolean, apply = true, before: { title: string } | null = null, answer = true): Promise<{ title: string }> {
     if (automatic && this.waiting.has(threadId)) return Promise.resolve({ title: '' });
     if (automatic) this.waiting.add(threadId);
@@ -288,12 +336,12 @@ export class AutoTitle implements DaemonExtension {
         if (automatic && !this.renamable(threadId, true)) return { title };
         if (!automatic && before && this.manager.titleBy(threadId) === 'user' && this.manager.threadView(threadId).title !== before.title) return { title };
         this.manager.autoRename(threadId, title);
-        this.store.saveHubSetting('autotitle.status', { ...this.status(), last: { threadId, title, at: new Date().toISOString() } });
+        this.recordApplied(threadId, title);
       }
       return { title };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.store.saveHubSetting('autotitle.status', { ...this.status(), error: { threadId, message, at: new Date().toISOString() } });
+      this.recordError(threadId, message);
       throw err;
     }
   }
@@ -304,11 +352,15 @@ export class AutoTitle implements DaemonExtension {
    * the price table knows none of that agent's models: such a thread is not named automatically.
    */
   async namer(threadId: string, settings = this.settings()): Promise<{ agent: string; model: string | null } | null> {
-    if (settings.agent) return { agent: settings.agent, model: settings.model };
     const own = (() => { try { return this.manager.threadView(threadId).agent; } catch { return null; } })();
-    if (!own || !this.manager.hasAgent(own)) return null;
-    const pick = cheapestModel(await this.manager.listModels(own).catch(() => [] as ModelOption[]));
-    return pick && { agent: own, model: pick.id };
+    return this.namerForAgent(own, settings);
+  }
+
+  private async namerForAgent(agent: string | null, settings = this.settings()): Promise<{ agent: string; model: string | null } | null> {
+    if (settings.agent) return { agent: settings.agent, model: settings.model };
+    if (!agent || !this.manager.hasAgent(agent)) return null;
+    const pick = cheapestModel(await this.manager.listModels(agent).catch(() => [] as ModelOption[]));
+    return pick && { agent, model: pick.id };
   }
 
   /** The person's own turns in a thread, oldest first, with what each one asked. */
