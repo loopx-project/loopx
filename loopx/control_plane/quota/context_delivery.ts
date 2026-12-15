@@ -316,8 +316,9 @@ function freshPaths(context: JsonObject, surface: Surface, legacyQuotaFields: re
     for (const key of Object.keys(packet))
       if (!MANAGED_REUSABLE_REQUEST_KEYS.has(key)) paths.push(["request", key]);
     const detailRef = jsonObject(packet.detail_ref);
-    if (detailRef && Object.hasOwn(detailRef, "context_read"))
-      paths.push(["request", "detail_ref", "context_read"]);
+    // Every review must use this capture's reader pair, even when its
+    // commands compare equal to those of an earlier review.
+    if (detailRef) pushOwn(detailRef, ["request", "detail_ref"], ["context_read", "replan_action_packet"]);
     for (const key of Object.keys(taskContext))
       if (!MANAGED_REUSABLE_TASK_KEYS.has(key) && !legacyQuotaFields.includes(key))
         paths.push(["request", "task_context", key]);
@@ -645,7 +646,22 @@ function publish(request: JsonObject, result: JsonObject, values: ProjectionSour
  * hook delivery assumption. These bases are distinct; neither grants authority. */
 export function prepareContextDelivery(request: JsonObject, legacyQuotaFields: readonly string[] = []): JsonObject {
   const values: ProjectionSourceValues = new WeakMap();
-  return publish(request, encodeContextDelivery(request, legacyQuotaFields, values), values);
+  const delivery = encodeContextDelivery(request, legacyQuotaFields, values);
+  if (request.surface === "managed_model_input" && request.include_initial_read_plan === true
+      && delivery.mode === "full") {
+    // The saved request wraps an already projected Quota view. Keep the same
+    // source and obligations as its initial reader. Never edit the baseline.
+    const packet = jsonObject(jsonObject(delivery.context)?.request);
+    const task = jsonObject(packet?.task_context);
+    const details = jsonObject(task?.context_details);
+    const source = details && supportingIndexSource(details);
+    if (details && source && source.path && source.path === details.path && source.sha256 === details.sha256
+        && typeof source.sha256 === "string" && /^[0-9a-f]{64}$/.test(source.sha256)) {
+      delivery.initial_read_plan = {supporting_pointer_list:
+        "/" + ["request", "task_context", ...UNREAD_INDEX_PATH, "pointers"].join("/")};
+    }
+  }
+  return publish(request, delivery, values);
 }
 
 export function supportingIndexSource(details: JsonObject | undefined): JsonObject | undefined {
