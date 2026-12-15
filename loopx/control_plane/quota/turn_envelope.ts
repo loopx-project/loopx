@@ -2459,6 +2459,7 @@ function workLaneObligationIdFromParts(parts: {
   lane: JsonObject;
 }): string | null {
   const effectiveAction = typeof parts.effectiveAction === "string" ? parts.effectiveAction : "";
+  if (!Object.hasOwn(SCOPED_WORK_LANE_ACTIONS, effectiveAction)) return null;
   const spec = SCOPED_WORK_LANE_ACTIONS[effectiveAction];
   if (!spec || parts.shouldRun !== true || parts.mustAttempt !== true || parts.deliveryAllowed !== true) {
     return null;
