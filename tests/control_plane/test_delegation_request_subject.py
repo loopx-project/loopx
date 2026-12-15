@@ -173,7 +173,9 @@ from loopx.control_plane.collaboration.peers import read_inbox, return_result
 from loopx.control_plane.collaboration.inbox import acknowledge
 from loopx.capabilities.manager_context.roundtrip import report
 root = pathlib.Path({str(root)!r})
-assert {json.dumps(ORIGINAL_MESSAGE, ensure_ascii=False)[1:-1]!r} in prompt
+from tests.control_plane.codex_checkpoint_fixture import read_delegation_work
+original = read_delegation_work(prompt)
+assert {json.dumps(ORIGINAL_MESSAGE, ensure_ascii=False)[1:-1]!r} in json.dumps(original, ensure_ascii=False)
 pathlib.Path('output.json').write_text(json.dumps({{'answer': 17 + 25}}))
 for item in read_inbox(root / 'runtime', root / 'registry.json', {runner.goal_id!r}, 'analyst')['items']:
     acknowledge(root / 'runtime', {runner.goal_id!r}, 'analyst', item['request_id'], 'adopt', 'Read complete native request.')

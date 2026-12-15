@@ -387,6 +387,7 @@ def test_bound_wait_recovers_original_turn_before_selecting_successor(
         "turn", "plan", "--host", "generic-cli", "--execution-mode", "isolated-headless",
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
         "--turn-instance-id", f"after-causal-plan-{provider}",
+        "--todo-id", next_turn["selected_todo"]["todo_id"],
         cwd=workspace,
     )
     assert rc == 0 and successor_plan["route"]["would_invoke_host"] is True, (
