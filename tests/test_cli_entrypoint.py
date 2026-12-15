@@ -1091,6 +1091,20 @@ def test_heartbeat_chain_routes_leave_unselected_capabilities_unloaded(
     assert all(json.loads(str(r["stdout"]))["ok"] is True for r in results)
 
 
+def test_selected_subcommand_errors_keep_full_diagnostics_without_loading_the_facade() -> None:
+    cases = [
+        ["registry", "--limit", "not-a-number"],
+        ["history", "--limit", "invalid"],
+        ["canary", "--bad-flag"],
+        ["canary", "profiles", "--format", "bad"],
+        ["canary", "release-qualification"],
+    ]
+    env = {"LOOPX_USAGE_PING": "0"}
+    selected = run_cli_batch("loopx.entrypoint", cases, forbidden_modules=("loopx.cli",), environment=env)
+    assert all(result["returncode"] == 2 and result["stderr"] for result in selected)
+    assert selected == run_cli_batch("loopx.cli", cases, environment=env)
+
+
 def test_selected_parser_and_diagnostic_parity_with_full_cli(tmp_path: Path) -> None:
     invalid_manifest = tmp_path / "invalid.toml"
     invalid_manifest.write_text("not valid TOML [", encoding="utf-8")
