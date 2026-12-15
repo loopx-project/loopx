@@ -1164,3 +1164,311 @@ def test_queued_prompt_reply_and_ack_previews_resolve_approved_dynamic_message_a
     assert rc_revoked == 1 and out_revoked["ok"] is False
     rc_revoked_ack, out_revoked_ack = _run_cli(ack_argv)
     assert rc_revoked_ack == 1 and out_revoked_ack["ok"] is False
+
+
+def test_queued_prompt_one_shot_reply_execute_allows_subsequent_ack_and_rejects_second_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a verified one-shot reply retires the grant, queued prompt ACK must still settle while second send fails."""
+    import io
+    import shlex
+    from contextlib import redirect_stdout
+    from loopx.cli_runtime import main as loopx_main
+    from loopx.extensions import runtime as ext_runtime
+    from loopx.extensions.lark import inbox_reply, managed_inbox_steering as steering
+    from loopx.extensions.lark.event_inbox import is_lark_event_inbox_processed
+    from loopx.extensions.lark.joined_chat_speak_policy import (
+        DECISION_SET_READ_ONLY_ALERT,
+        joined_chat_route_key,
+    )
+
+    project = _init_project(tmp_path)
+    cfg = _write_collector(project)
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    registry_path = tmp_path / "registry.json"
+    goal_id = "g-prompt-ack-after-reply"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "runtime_root": str(runtime_root),
+                "goals": [
+                    {
+                        "id": goal_id,
+                        "name": "Prompt Ack After Reply Test",
+                        "repo": str(project),
+                        "status": "active",
+                        "control_plane": {
+                            "lark_event_inbox": {
+                                "enabled": True,
+                                "config_path": str(cfg.relative_to(project)),
+                            },
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    chat_id = "oc_ackafter00001"
+    msg_id = "om_ackafter_msg1"
+    _run_collector_events(
+        tmp_path,
+        project,
+        cfg,
+        [
+            {
+                "event_id": "evt_ackafter_1",
+                "chat_id": chat_id,
+                "message_id": msg_id,
+                "sender_id": "ou_member_aa1",
+                "sender_type": "user",
+                "content": "One-shot ambient question",
+                "mentions": [],
+                "create_time": "1734000011000",
+            }
+        ],
+    )
+    store_path = joined_chat_policy_store_path(project, ".loopx/inbox/joined-chats")
+    req = request_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=msg_id,
+        proposed_intent="Answer once",
+        execute=True,
+    )
+    decide_speak_grant(
+        store_path,
+        request_id=req["request"]["request_id"],
+        decision=DECISION_APPROVE_ONCE,
+        actor_id="ou_owner_hot0001",
+        execute=True,
+    )
+
+    sid = "d" * 32
+    actor = {"session_id": sid, "goal_id": goal_id, "agent_id": "worker-aa", "workspace_path": str(project)}
+    session_row = {
+        "session_id": sid,
+        "goal_id": goal_id,
+        "managed_agent_id": "worker-aa",
+        "continue_goal": True,
+        "continuation_reply_routes": [JOINED_CHAT_WILDCARD_ROUTE],
+        "active_turn_id": None,
+    }
+    submitted: list[dict[str, Any]] = []
+
+    class _StubStore:
+        root = runtime_root / "chat"
+        def load_session(self, session_id: str) -> dict[str, Any]: return dict(session_row)
+        def queued_turns(self, session_id: str) -> list[Any]: return []
+        def turn_for_client(self, session_id: str, client_turn_id: str) -> Any: return None
+        def steering_receipt(self, session_id: str, ingress_id: str) -> Any: return None
+
+    class _StubController:
+        def __init__(self) -> None:
+            self.store = _StubStore()
+            self.coordination_runtime_root = runtime_root
+        def enqueue_turn(self, *, session_id: str, message: str, **kwargs: Any) -> tuple[dict[str, Any], bool]:
+            submitted.append({"prompt": message})
+            return {"turn_id": "turn-aa-1"}, True
+
+    class _StubService:
+        def __init__(self) -> None:
+            self.controller = _StubController()
+            self.store = self.controller.store
+        def _request(self, session_id: str, agent_id: str, op: str) -> dict[str, Any]:
+            return {"session_id": session_id, "agent_id": agent_id, "op": op}
+        def admit(self, req: Any, **kwargs: Any) -> None: return None
+
+    monkeypatch.setattr(steering, "native_goal_source", lambda _c, _g: (registry_path, runtime_root))
+    monkeypatch.setattr(
+        steering,
+        "resolve_goal_project_route",
+        lambda **_kw: ({"id": goal_id, "lark_inbox_config": str(cfg.relative_to(project))}, project, str(cfg.relative_to(project))),
+    )
+    monkeypatch.setattr(steering, "goal_inbox_config", lambda _g, agent_id=None: str(cfg.relative_to(project)))
+    monkeypatch.setattr(steering, "_resolve_lark_activation", lambda *_a, **_kw: {"enabled": True})
+    monkeypatch.setattr(steering, "emit_received_feedback", lambda **_kw: {"ok": True})
+    monkeypatch.setattr(steering, "emit_processing_feedback", lambda **_kw: {"ok": True})
+
+    delivered = steering.deliver_idle_mention(_StubService(), actor, JOINED_CHAT_WILDCARD_ROUTE)
+    assert delivered is not None and len(submitted) == 1
+    prompt_text = submitted[0]["prompt"]
+
+    reply_exec_argv: list[str] | None = None
+    ack_exec_argv: list[str] | None = None
+    for line in prompt_text.splitlines():
+        if "lark-inbox reply " in line:
+            cmd_str = line[line.index("loopx "):].split("`", 1)[0].strip()
+            reply_exec_argv = shlex.split(cmd_str)[1:]
+        elif "lark-inbox ack " in line:
+            cmd_str = line[line.index("loopx "):].split("`", 1)[0].strip()
+            ack_exec_argv = shlex.split(cmd_str)[1:]
+    assert reply_exec_argv is not None and ack_exec_argv is not None
+    reply_preview_argv = [tok for tok in reply_exec_argv if tok != "--execute"]
+    ack_preview_argv = [tok for tok in ack_exec_argv if tok != "--execute"]
+
+    monkeypatch.setattr(ext_runtime, "resolve_extension_activation", lambda *_a, **_kw: {"enabled": True})
+    monkeypatch.setenv("HOME", str(tmp_path / "isolated-home-aa"))
+    (tmp_path / "isolated-home-aa").mkdir()
+
+    reply_text = reply_preview_argv[reply_preview_argv.index("--text") + 1]
+    send_calls = 0
+    auth_stdout = json.dumps(
+        {
+            "ok": True,
+            "appId": "cli_testbot002",
+            "identities": {"bot": {"available": True, "verified": True, "appName": "SyntheticBot"}},
+        }
+    )
+
+    def fake_runner(command: list[str], **_kwargs: object) -> dict[str, object]:
+        nonlocal send_calls
+        if "--dry-run" in command:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "api": [{"body": {"content": json.dumps({"text": reply_text})}}]}),
+                "stderr": "",
+            }
+        if "+messages-reply" in command or "+messages-send" in command:
+            send_calls += 1
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "data": {"message_id": "om_sent_aa_001"}}),
+                "stderr": "",
+            }
+        if "+messages-mget" in command or "/open-apis/im/v1/messages/om_sent_aa_001" in " ".join(command):
+            return {
+                "returncode": 0,
+                "stdout": json.dumps(
+                    {
+                        "ok": True,
+                        "data": {
+                            "items": [
+                                {
+                                    "message_id": "om_sent_aa_001",
+                                    "parent_id": msg_id,
+                                    "root_id": msg_id,
+                                    "chat_id": chat_id,
+                                    "body": {"content": json.dumps({"text": reply_text})},
+                                    "mentions": [],
+                                }
+                            ]
+                        },
+                    }
+                ),
+                "stderr": "",
+            }
+        if "+chat-members-list" in command:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "data": {"users": [], "bots": [{"member_id": "ou_bot0000000002", "app_id": "cli_testbot002"}]}}),
+                "stderr": "",
+            }
+        return {"returncode": 0, "stdout": auth_stdout, "stderr": ""}
+
+    from types import SimpleNamespace
+
+    def _fake_subprocess_run(args: list[str], **_kwargs: object) -> SimpleNamespace:
+        res = fake_runner(list(args))
+        return SimpleNamespace(
+            returncode=int(res.get("returncode", 0)),
+            stdout=str(res.get("stdout", "")),
+            stderr=str(res.get("stderr", "")),
+        )
+
+    monkeypatch.setattr(inbox_reply.subprocess, "run", _fake_subprocess_run)
+    monkeypatch.setattr(
+        inbox_reply,
+        "complete_lark_event_inbox_reactions",
+        lambda **_kw: {"ok": True},
+    )
+
+    def _run_cli(argv: list[str]) -> tuple[int, dict[str, Any]]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = loopx_main(["--format", "json", *argv])
+        return code, json.loads(buf.getvalue())
+
+    # 1. Both previews succeed before execution.
+    rc_rp, out_rp = _run_cli(reply_preview_argv)
+    assert rc_rp == 0 and out_rp["status"] == "preview_ready", out_rp
+    rc_ap, out_ap = _run_cli(ack_preview_argv)
+    assert rc_ap == 0 and out_ap["ok"] is True, out_ap
+
+    # 2. Execute one-shot reply -> verified, retires speak grant, exactly one send.
+    rc_re, out_re = _run_cli(reply_exec_argv)
+    assert rc_re == 0 and out_re["status"] == "sent_verified" and out_re["reply_verified"] is True, out_re
+    assert send_calls == 1
+
+    # 3. Second reply preview & execute are strictly rejected (no second send!).
+    rc_rp2, out_rp2 = _run_cli(reply_preview_argv)
+    assert rc_rp2 == 1 and out_rp2["ok"] is False
+    rc_re2, out_re2 = _run_cli(reply_exec_argv)
+    assert rc_re2 == 1 and out_re2["ok"] is False
+    assert send_calls == 1
+
+    # 4. Queued prompt ACK preview & execute STILL resolve and settle the original inbox message!
+    rc_ap2, out_ap2 = _run_cli(ack_preview_argv)
+    assert rc_ap2 == 0 and out_ap2["ok"] is True, out_ap2
+    rc_ae, out_ae = _run_cli(ack_exec_argv)
+    assert rc_ae == 0 and out_ae["ok"] is True, out_ae
+
+    dyn_cfg_path = project / ".loopx/inbox/joined-chats" / joined_chat_route_key(chat_id) / "inbox.json"
+    assert is_lark_event_inbox_processed(project=project, config_path=dyn_cfg_path, message_id=msg_id) is True
+
+    # 5. Once ACK executes, the temporary ACK binding is cleared; further ACK on a revoked/unapproved chat fails closed.
+    rc_ae_after, out_ae_after = _run_cli(ack_preview_argv)
+    assert rc_ae_after == 1 and out_ae_after["ok"] is False
+
+    # 6. Revoking a chat before ACK also fails closed on ACK.
+    msg_id_2 = "om_ackafter_msg2"
+    _run_collector_events(
+        tmp_path,
+        project,
+        cfg,
+        [
+            {
+                "event_id": "evt_ackafter_2",
+                "chat_id": chat_id,
+                "message_id": msg_id_2,
+                "sender_id": "ou_member_aa2",
+                "sender_type": "user",
+                "content": "Second one-shot ambient question",
+                "mentions": [],
+                "create_time": "1734000012000",
+            }
+        ],
+    )
+    req2 = request_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=msg_id_2,
+        proposed_intent="Answer second",
+        execute=True,
+    )
+    decide_speak_grant(
+        store_path,
+        request_id=req2["request"]["request_id"],
+        decision=DECISION_APPROVE_ONCE,
+        actor_id="ou_owner_hot0001",
+        execute=True,
+    )
+    reply2_argv = [msg_id_2 if tok == msg_id else tok for tok in reply_exec_argv]
+    ack2_argv = [msg_id_2 if tok == msg_id else tok for tok in ack_exec_argv]
+    msg_id = msg_id_2
+    rc_re3, out_re3 = _run_cli(reply2_argv)
+    assert rc_re3 == 0 and out_re3["status"] == "sent_verified", out_re3
+    decide_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        decision=DECISION_SET_READ_ONLY_ALERT,
+        actor_id="ou_owner_hot0001",
+        execute=True,
+    )
+    rc_revoked_ack2, out_revoked_ack2 = _run_cli(ack2_argv)
+    assert rc_revoked_ack2 == 1 and out_revoked_ack2["ok"] is False

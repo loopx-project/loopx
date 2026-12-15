@@ -527,6 +527,9 @@ def _apply_read_only_alert_transition(
     if row.get("approved_message_ids"):
         row["approved_message_ids"] = []
         changed = True
+    if row.get("ack_pending_message_ids"):
+        row["ack_pending_message_ids"] = []
+        changed = True
     for req in state["requests"]:
         if req.get("chat_id") == chat_id and req.get("status") == "pending":
             req["status"] = "dismissed_read_only_alert"
@@ -882,7 +885,10 @@ def is_dynamic_joined_inbox_outbound_allowed(
 
 
 def list_authorized_joined_chat_routes(
-    *, project: str | Path, config_path: str | Path
+    *,
+    project: str | Path,
+    config_path: str | Path,
+    include_ack_pending: bool = False,
 ) -> list[dict[str, Any]]:
     """Discover dynamically materialized joined chats with active speak authorization."""
     from .event_collector import load_lark_event_collector_config
@@ -907,9 +913,16 @@ def list_authorized_joined_chat_routes(
         approved_ids = [
             str(m) for m in (row.get("approved_message_ids") or []) if isinstance(m, str) and m
         ]
+        ack_pending_ids = [
+            str(m) for m in (row.get("ack_pending_message_ids") or []) if isinstance(m, str) and m
+        ]
         if policy == SPEAK_POLICY_READ_ONLY_ALERT:
             continue
-        if policy not in {SPEAK_POLICY_REPLY_ON_MENTION, SPEAK_POLICY_FULL_PARTICIPANT} and not approved_ids:
+        if (
+            policy not in {SPEAK_POLICY_REPLY_ON_MENTION, SPEAK_POLICY_FULL_PARTICIPANT}
+            and not approved_ids
+            and not (include_ack_pending and ack_pending_ids)
+        ):
             continue
         route_key = str(row.get("route_key") or joined_chat_route_key(cid))
         if not is_joined_chat_route_key(route_key):
@@ -926,6 +939,7 @@ def list_authorized_joined_chat_routes(
                 "event_inbox_config_path": inbox_cfg_path,
                 "speak_policy": policy,
                 "approved_message_ids": approved_ids,
+                "ack_pending_message_ids": ack_pending_ids,
             }
         )
     return authorized_routes
@@ -1142,9 +1156,55 @@ def consume_dynamic_joined_inbox_one_shot_grant(
         if mid not in approved:
             return False
         row["approved_message_ids"] = [item for item in approved if item != mid]
+        ack_pending = [
+            str(item)
+            for item in (row.get("ack_pending_message_ids") or [])
+            if isinstance(item, str) and item and item != mid
+        ]
+        ack_pending.append(mid)
+        row["ack_pending_message_ids"] = ack_pending[-_MAX_ONE_SHOT_GRANTS_PER_CHAT:]
         row["updated_at"] = _utc_now()
         _save_store(policy_store, state)
         return True
+
+
+def consume_dynamic_joined_inbox_ack_pending(
+    inbox_config: Mapping[str, Any],
+    *,
+    source_message_ids: Sequence[str],
+) -> int:
+    """Idempotently clear verified-delivery ACK bindings once inbox ACK executes."""
+    targets = {str(mid or "").strip() for mid in source_message_ids if str(mid or "").strip()}
+    if not targets:
+        return 0
+    inbox_path = inbox_config.get("inbox_path")
+    reply_config = inbox_config.get("reply") or {}
+    chat_id = str(reply_config.get("chat_id") or "").strip()
+    if not isinstance(inbox_path, Path) or not LARK_CHAT_ID_PATTERN.fullmatch(chat_id):
+        return 0
+    if inbox_path.name != joined_chat_route_key(chat_id):
+        return 0
+    policy_store = inbox_path.parent / "joined-chat-speak-policy.json"
+    if not policy_store.is_file():
+        return 0
+    with exclusive_file_lock(policy_store, operation="lark_joined_chat_speak_policy"):
+        state = _load_store(policy_store)
+        row = state["chats"].get(chat_id)
+        if not isinstance(row, dict):
+            return 0
+        existing = [
+            str(item)
+            for item in (row.get("ack_pending_message_ids") or [])
+            if isinstance(item, str) and item
+        ]
+        remaining = [item for item in existing if item not in targets]
+        removed = len(existing) - len(remaining)
+        if removed <= 0:
+            return 0
+        row["ack_pending_message_ids"] = remaining
+        row["updated_at"] = _utc_now()
+        _save_store(policy_store, state)
+        return removed
 
 
 def inspect_joined_chat_speak_status(store_path: Path) -> dict[str, Any]:
