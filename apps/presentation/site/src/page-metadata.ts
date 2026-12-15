@@ -1,5 +1,7 @@
 // Public URLs are independent of the local preview's deployment base.
 export const siteUrl = "https://loopx-project.github.io/loopx/";
+export const socialPreviewImageUrl = `${siteUrl}social-preview.png`;
+export const chinesePagePath = (path: string) => `zh/${path}`;
 export const pageMetadata = {
   delegationLab: {
     path: "lab/delegation/",

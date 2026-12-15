@@ -17,6 +17,7 @@ exclude_docs: |
 
 theme:
   name: material
+  custom_dir: docs/overrides
   logo: assets/loopx-logo.png
   favicon: assets/loopx-logo.png
   palette:

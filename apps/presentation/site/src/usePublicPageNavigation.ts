@@ -1,15 +1,47 @@
-import { useEffect, useLayoutEffect, useState } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useState } from "react";
 
 import { pageMetadata, type PublicPage } from "./page-metadata";
 
-type Language = "en" | "zh";
-const readLanguage = (): Language =>
-  new URLSearchParams(typeof window === "undefined" ? "" : window.location.search).get("lang") === "zh" ? "zh" : "en";
+export type Language = "en" | "zh";
+export const InitialLanguageContext = createContext<Language | null>(null);
+
+function normalizedBase(): string {
+  const base = import.meta.env.BASE_URL || "/";
+  return base.endsWith("/") ? base : `${base}/`;
+}
+
+function isStaticChinesePath(pathname: string): boolean {
+  const base = normalizedBase();
+  const rel = pathname.startsWith(base)
+    ? pathname.slice(base.length)
+    : pathname.replace(/^\/+/, "");
+  return rel === "zh" || rel.startsWith("zh/");
+}
+
+function stripStaticChinesePrefix(pathname: string): string {
+  const base = normalizedBase();
+  if (!pathname.startsWith(base)) {
+    return pathname.replace(/^\/zh(?=\/|$)/, "") || "/";
+  }
+  const rel = pathname.slice(base.length);
+  if (rel === "zh") return base;
+  if (rel.startsWith("zh/")) return `${base}${rel.slice(3)}`;
+  return pathname;
+}
+
+const readLanguage = (ssrLanguage: Language | null = null): Language => {
+  if (typeof window === "undefined") return ssrLanguage ?? "en";
+  const explicit = new URLSearchParams(window.location.search).get("lang");
+  if (explicit === "zh") return "zh";
+  if (explicit === "en") return "en";
+  return isStaticChinesePath(window.location.pathname) ? "zh" : "en";
+};
 
 // Public pages share URL language and fragment navigation. Client rendering or
 // translation can move section positions after the initial static fragment lookup.
 export function usePublicPageNavigation(page: PublicPage = "home") {
-  const [language, setLanguage] = useState<Language>(readLanguage);
+  const ssrLanguage = useContext(InitialLanguageContext);
+  const [language, setLanguage] = useState<Language>(() => readLanguage(ssrLanguage));
 
   useEffect(() => {
     const { title, description } = pageMetadata[page][language];
@@ -30,8 +62,18 @@ export function usePublicPageNavigation(page: PublicPage = "home") {
 
   useLayoutEffect(() => {
     const url = new URL(window.location.href);
-    if (language === "zh") url.searchParams.set("lang", "zh");
-    else url.searchParams.delete("lang");
+    if (isStaticChinesePath(url.pathname)) {
+      if (language === "zh") {
+        url.searchParams.delete("lang");
+      } else {
+        url.pathname = stripStaticChinesePrefix(url.pathname);
+        url.searchParams.delete("lang");
+      }
+    } else if (language === "zh") {
+      url.searchParams.set("lang", "zh");
+    } else {
+      url.searchParams.delete("lang");
+    }
     window.history.replaceState(window.history.state, "", url);
     document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
 
