@@ -3087,7 +3087,10 @@ test('a new continuation key cannot move a child between instances of the same G
     const next = await resume();
     assert.equal(next.task.status, 'awaiting_approval');
     const listed = () => dispatch.goalTasks(original.goalId).some(task => task.id === next.task.id);
-    const defer = () => h.loopx.inlineTurns.resolve(original.goalId, 'task:' + next.task.id, { decision: 'defer' }, h.manager);
+    const defer = () => h.loopx.inlineTurns.resolve(original.goalId, 'task:' + next.task.id,
+      { decision: 'defer', parentThreadId: main.id }, h.manager);
+    await assert.rejects(h.loopx.inlineTurns.resolve(original.goalId, 'task:' + next.task.id,
+      { decision: 'defer' }, h.manager), /parent_goal_mismatch/);
     assert.equal(listed(), true);
     h.loopx.bindings.set(main.id, { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) });
     assert.equal(listed(), false);

@@ -1587,12 +1587,16 @@ export class StewardDispatchService {
     }
     return { where, args };
   }
-  goalTasks(goalId: string): StewardTaskRecord[] {
-    const rows = this.deps.store.db.prepare('SELECT * FROM steward_tasks WHERE parent_goal_id = ? ORDER BY created_at, rowid')
-      .all(goalId) as unknown as StewardTaskRow[];
-    // Inline reads and gate decisions share this lookup. A Goal name can
-    // outlive the parent binding. Only actionable rows need a live child check.
-    return rows.map(rowToTask).filter(task => {
+  goalTasks(goalId: string, opts?: { parentThreadId?: string | null }): StewardTaskRecord[] {
+    const parentThreadId = opts?.parentThreadId ?? undefined;
+    const parent = parentThreadId === undefined ? '' : ' AND parent_thread_id = ?';
+    const rows = this.deps.store.db.prepare(`SELECT * FROM steward_tasks WHERE parent_goal_id = ?
+      AND supervision_fenced = 0 AND promoted_goal_id IS NULL${parent} ORDER BY created_at, rowid`)
+      .all(goalId, ...(parent ? [parentThreadId!] : [])) as unknown as StewardTaskRow[];
+    // Check the persisted route before consulting live parent and child bindings.
+    return rows.map(rowToTask).filter((task, index) => {
+      if (task.returnRoute?.goalId !== goalId ||
+          (task.returnRoute.parentThreadId ?? null) !== rows[index].parent_thread_id) return false;
       try {
         if (task.status === 'awaiting_approval' || task.status === 'running') this.assertHandoffBindings(task);
         else this.assertMainRouteBinding(task.returnRoute);
