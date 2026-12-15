@@ -23,6 +23,8 @@ CLI_COMPAT_FILES = {
     Path("loopx/cli.py"),
     Path("loopx/cli_commands/canary.py"),
     Path("loopx/cli_commands/canary_release_qualification.py"),
+    Path("loopx/cli_commands/goal_channel.py"),
+    Path("loopx/cli_commands/goal_channel_operation.py"),
 }
 CLI_COMPAT_TREES = (Path("loopx/canary"), Path("loopx/control_plane/testing"))
 WORKSPACE_DISTRIBUTION = "loopx-workspace"

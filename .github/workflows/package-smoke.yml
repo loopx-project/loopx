@@ -281,13 +281,15 @@ jobs:
           assert presets["presets"], presets
           core_files = {path.as_posix() for path in files("loopx-core")}
           compat_files = {path.as_posix() for path in files("loopx-cli-compat")}
-          canary_files = {
+          compatibility_files = {
               "loopx/cli_commands/canary.py",
               "loopx/cli_commands/canary_release_qualification.py",
+              "loopx/cli_commands/goal_channel.py",
+              "loopx/cli_commands/goal_channel_operation.py",
               "loopx/control_plane/testing/cli_output_budget.py",
               "loopx/control_plane/testing/release_commit_qualification.py",
           }
-          assert canary_files <= compat_files and not (canary_files & core_files)
+          assert compatibility_files <= compat_files and not (compatibility_files & core_files)
           temp_dir = Path(receipt_path).parent
           qualification = subprocess.run(
               [Path(sys.executable).with_name("loopx"), "--format", "json", "canary", "release-qualification",

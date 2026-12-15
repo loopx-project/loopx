@@ -1078,6 +1078,8 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
         "loopx/cli.py", "loopx/canary/__init__.py", "loopx/canary/planner.py",
         "loopx/canary/premerge.py", "loopx/canary/runner.py",
         "loopx/cli_commands/canary.py", "loopx/cli_commands/canary_release_qualification.py",
+        "loopx/cli_commands/goal_channel.py",
+        "loopx/cli_commands/goal_channel_operation.py",
         "loopx/control_plane/testing/__init__.py", "loopx/control_plane/testing/cli_output_budget.py",
         "loopx/control_plane/testing/release_commit_qualification.py",
     )

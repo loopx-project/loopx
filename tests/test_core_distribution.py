@@ -82,6 +82,8 @@ def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
         "loopx/canary/planner.py",
         "loopx/cli_commands/canary.py",
         "loopx/cli_commands/canary_release_qualification.py",
+        "loopx/cli_commands/goal_channel.py",
+        "loopx/cli_commands/goal_channel_operation.py",
         "loopx/control_plane/testing/__init__.py",
         "loopx/control_plane/testing/cli_output_budget.py",
         "loopx/control_plane/testing/release_commit_qualification.py",
@@ -94,6 +96,7 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     for name in (
         "chat", "web", "canary", "cli.py", "chat.py", "cli_commands/canary.py",
         "cli_commands/canary_release_qualification.py", "control_plane/testing",
+        "cli_commands/goal_channel.py", "cli_commands/goal_channel_operation.py",
     ):
         assert not (staged / "loopx" / name).exists()
     # Chat UI/store modules are excluded; the typed action authority is Core-owned.
@@ -535,6 +538,7 @@ from pathlib import Path
 for name in ('loopx.cli','loopx.chat','loopx.web','loopx.canary'):assert u.find_spec(name) is None,name
 for name in ('loopx.cli_commands.canary',
              'loopx.cli_commands.canary_release_qualification', 'loopx.control_plane.testing',
+             'loopx.cli_commands.goal_channel', 'loopx.cli_commands.goal_channel_operation',
              'loopx.capabilities.benchmark_toolkit.native_codex_goal',
              'loopx.capabilities.benchmark_toolkit.experiment_board',
              'loopx.capabilities.benchmark_toolkit.trajectory_assessment_store',
