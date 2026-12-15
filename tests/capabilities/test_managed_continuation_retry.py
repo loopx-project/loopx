@@ -51,6 +51,34 @@ def test_codex_idle_requires_original_rollout_no_start_in_failure_window(tmp_pat
         idle(past + ["{"])
 
 
+def test_long_codex_session_checks_the_whole_failure_window(tmp_path, monkeypatch):
+    path = tmp_path / "long.jsonl"
+    monkeypatch.setattr(codex_app_thread_activity, "indexed_active_codex_rollout", lambda *_: path)
+    now = datetime.now(timezone.utc)
+
+    def record(offset, kind, **payload):
+        return json.dumps({"timestamp": (now + timedelta(seconds=offset)).isoformat(),
+                           "type": kind, "payload": payload}) + "\n"
+
+    with path.open("w") as stream:
+        stream.write(record(-4, "session_meta", id="long"))
+        stream.write(record(-3, "event_msg", type="task_started", turn_id="previous"))
+        chunk = record(-2, "response_item", text="a" * (1 << 20))
+        for _ in range(32):
+            stream.write(chunk)
+        stream.write(record(-1, "event_msg", type="task_complete", turn_id="previous"))
+
+    def idle():
+        return codex_thread_idle_during(tmp_path, thread_id="long", started_at=now,
+                                        completed_at=now + timedelta(seconds=3))
+
+    assert idle()
+    with path.open("a") as stream:
+        stream.write(record(1, "event_msg", type="task_started", turn_id="unconfirmed"))
+        stream.write(record(4, "event_msg", type="task_complete", turn_id="unconfirmed"))
+    assert not idle()
+
+
 def _managed_poll(monkeypatch, members):
     store = Mock()
     rows = [{"goal_id": goal, "session_id": sid, "continue_goal": True, "managed_agent_id": "worker"}
