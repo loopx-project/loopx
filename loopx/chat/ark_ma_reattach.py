@@ -242,20 +242,21 @@ def run_ark_ma_reattach(
             session = controller.store.load_session(session_id)
             if session is None:
                 return
+            effective_work_dir = work_dir
             if session.get("managed_agent_id") is not None:
                 if not work_dir.exists():
                     raise ValueError("the original managed Agent workspace changed")
                 registered = str(session.get("managed_workspace_path") or "").strip()
-                if not registered or registered != str(work_dir.resolve()):
-                    from ..capabilities.native_chat.steward_managed_mode import (
-                        observed_worktree,
-                    )
+                from ..capabilities.native_chat.steward_managed_mode import (
+                    observed_worktree,
+                )
 
-                    checkout = (
-                        observed_worktree(controller.store, session)
-                        if "managed_worktree" in session
-                        else None
-                    )
+                checkout = (
+                    observed_worktree(controller.store, session)
+                    if "managed_worktree" in session
+                    else None
+                )
+                if not registered or registered != str(work_dir.resolve()):
                     if not registered or work_dir.resolve() != checkout:
                         raise ValueError("the original managed Agent workspace changed")
                 if controller.registry_path is not None:
@@ -264,17 +265,30 @@ def run_ark_ma_reattach(
                     )
 
                     require_managed_agent_session(controller, session, work_dir)
+                if session.get("managed_worktree"):
+                    if checkout is None or not checkout.exists():
+                        raise ValueError("the original managed worktree changed")
+                    effective_work_dir = checkout
             from .ark_ma_chat_adapter import ArkMaChatAdapter
 
             with controller._session_adapter_lock(session_id):
                 with controller.lock:
                     existing_adapter = controller.adapters.get(session_id)
-                if isinstance(existing_adapter, ArkMaChatAdapter) and existing_adapter.healthcheck():
+                existing_dir = getattr(existing_adapter, "work_dir", None)
+                same_work_dir = (
+                    existing_dir is not None
+                    and Path(existing_dir).resolve() == effective_work_dir.resolve()
+                )
+                if (
+                    isinstance(existing_adapter, ArkMaChatAdapter)
+                    and same_work_dir
+                    and existing_adapter.healthcheck()
+                ):
                     adapter = existing_adapter
                 else:
                     raw_managed_agent = session.get("managed_agent_id")
                     adapter = ArkMaChatAdapter.start(
-                        work_dir=work_dir,
+                        work_dir=effective_work_dir,
                         resume_thread_id=str(session.get("upstream_thread_id") or "").strip() or None,
                         managed_agent_id=(
                             str(raw_managed_agent)

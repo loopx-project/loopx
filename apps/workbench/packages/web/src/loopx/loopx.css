@@ -326,7 +326,9 @@
 .goal-tasks-grouped { display: grid; gap: 14px; }
 .goal-task-group > summary { cursor: pointer; }
 .goal-task { position: relative; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
-.goal-task.is-done .goal-task-main strong { color: var(--muted); font-weight: 500; }
+.goal-task.is-done .goal-task-main strong {
+  color: var(--muted); font-weight: 500; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
 .goal-task-main { display: grid; gap: 6px; width: 100%; padding: 10px 12px; border: 0; background: transparent; color: var(--text); text-align: left; }
 .goal-task-main strong { font-size: 14px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
 .goal-task-main small { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; color: var(--muted); font-size: 12px; }
@@ -1104,15 +1106,40 @@
 .goal-task-history-search input { flex: 1 1 180px; min-width: 0; padding: 5px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 13px; }
 .goal-task-history-count { margin: 0; font-size: 12px; color: var(--muted); }
 .goal-task-history-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
-.goal-task-history-row { width: 100%; display: grid; gap: 4px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); text-align: left; cursor: pointer; }
+.goal-task-history-row { min-width: 0; width: 100%; display: grid; gap: 4px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); text-align: left; cursor: pointer; }
 .goal-task-history-row:hover { border-color: var(--loopx-blue); }
 .goal-task-history-row strong { font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
 .goal-task-history-row small { display: flex; flex-wrap: wrap; gap: 6px; color: var(--muted); font-size: 11.5px; }
 .goal-task-history-foot { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); }
 
+.goal-todo-inspector, .goal-todo-inspector-body, .goal-result { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.goal-todo-inspector-title h4 { margin: 0; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.goal-task-history-list li { display: flex; gap: 6px; align-items: center; }
+.goal-result { display: grid; gap: 8px; font-size: 14px; }
+.goal-task > .goal-result { padding: 4px 12px 10px; }
+.goal-result .goal-todo-inspector-text { margin: 0; }
+.goal-result-head, .goal-artifacts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.goal-result-head .goal-task-state { font-size: 12px; }
+.goal-discuss, .goal-result > button, .goal-todo-inspector-text button, .goal-artifacts :is(a, button) {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  background: none; border: 0; border-radius: var(--radius-sm); padding: 4px 8px;
+  color: var(--muted); font-size: 13px; min-height: 28px; max-width: 100%; overflow-wrap: anywhere;
+}
+.goal-discuss { white-space: nowrap; flex: none; }
+.goal-result > button { justify-self: start; margin-inline-start: -8px; }
+.goal-todo-inspector-text :is(a, button), .goal-artifacts :is(a, button) { color: var(--loopx-blue); }
+.goal-artifacts :is(a, button), .turn-stack .goal-artifacts button {
+  background: var(--surface); border: 1px solid var(--border); text-decoration: none; font-size: 13px;
+}
+.goal-discuss:hover, .goal-result > button:hover, .goal-artifacts :is(a, button):hover { background: var(--hover); color: var(--text); }
+.goal-artifacts svg, .goal-discuss svg { flex: none; }
+@media (max-width: 640px) {
+  .goal-discuss, .goal-result > button, .goal-artifacts :is(a, button) { min-height: 36px; }
+}
+
 .goal-todo-inspector { margin-top: 14px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); display: grid; gap: 12px; }
-.goal-todo-inspector-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
-.goal-todo-inspector-title { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.goal-todo-inspector-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.goal-todo-inspector-title { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .goal-todo-inspector-body { display: grid; gap: 12px; }
 .goal-todo-inspector-summary h4 { margin: 6px 0 0; font-size: 15px; line-height: 1.4; }
 .goal-todo-inspector-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; }
@@ -1163,6 +1190,12 @@
   color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums;
 }
 .original-selection summary { cursor: pointer; }
+.original-selection details { min-width: 0; overflow-wrap: anywhere; }
+.original-register-fields .pop, .original-launch-bar .pop { min-width: 0; max-width: 100%; }
+.original-register-fields small, .original-launch-bar small { overflow-wrap: anywhere; }
+.original-register-fields .managed-model, .original-launch-bar .managed-model {
+  max-width: 100%; white-space: normal; overflow-wrap: anywhere;
+}
 .original-selection small { overflow-wrap: anywhere; }
 .original-messages { list-style: none; padding: 0; margin: 16px 0; display: grid; gap: 16px; }
 .original-messages .message-time { margin: 4px 0 0; }

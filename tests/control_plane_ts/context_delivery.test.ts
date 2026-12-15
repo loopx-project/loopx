@@ -1159,9 +1159,71 @@ test("selected-scope replay survives candidate invalidation and rotates into the
   assert.equal(cleared.selected_resume, undefined);
 });
 
+test("a managed Inbox compares only verified files and preserves every page and fresh offer", () => {
+  const surface = "managed_inbox";
+  const evidence = "Read the complete request and assess the original result.".repeat(420);
+  const prior = {pages: [{items: [{brief: {evidence}}]},
+    {peer_returns: {items: [{text: evidence, read_token: "first"}]}}]};
+  const current = {pages: [prior.pages[0], {peer_returns: {items: [{text: evidence, read_token: "current"}]}},
+    {operation_handoffs: [{id: "later"}]}]};
+  const baseline = prepareContextDelivery({context: prior, scope, surface, capture_id: "before"});
+  const next = {context: current, scope, surface, capture_id: "after"};
+  const continuity = {basis: "captured_file", capture_bytes_verified: true, target: baseline.target};
+  const delta = prepareContextDelivery({...next, baseline, continuity});
+  const full = prepareContextDelivery(next);
+  assert.equal(delta.mode, "delta");
+  assert.match(JSON.stringify(delta.changes), /current/);
+  assert.doesNotMatch(JSON.stringify(delta.changes), /first/);
+  assert.deepEqual(restoreContextDelivery({delivery: delta, baseline, current: full}).context, current);
+  for (const change of [{changes: {}}, {continuity_basis: "native_hook_assumption"}]) {
+    const restored = restoreContextDelivery({delivery: {...delta, ...change}, baseline, current: full});
+    assert.equal(restored.mode, "full");
+    assert.deepEqual(restored.context, current);
+  }
+  for (const change of [
+    {retained: {target: baseline.target, complete: true}},
+    {continuity: {...continuity, basis: "native_hook_assumption"}},
+    {continuity: {...continuity, capture_bytes_verified: false}},
+    {continuity, scope: {...scope, agent_id: "other"}},
+    {continuity, surface: "managed_model_input"},
+    {continuity, capture_id: "before"},
+  ]) assert.equal(prepareContextDelivery({...next, baseline, ...change}).mode, "full");
+});
+
+test("the managed first read keeps the attached Quota obligations and an exact saved address", () => {
+  const source = {path: "source.json", sha256: "a".repeat(64)};
+  const index = {source, coverage_confirmed: false, read_before_dependent_work: true,
+    pointers: ["/source/evidence"], source_blocks: ["/work/source"]};
+  const prepare = (extras: JsonObject, enabled = true) => {
+    const details = {...source, instruction: "Read before dependent work.", unread_context_index: {...index, ...extras}};
+    const task = {context_details: details, goal_boundary: {stop: ["publish"]}};
+    const request = {scope, context: {instructions: "Inspect", request: {task_context: task}},
+      surface: "managed_model_input", capture_id: "first"};
+    const original = structuredClone(request);
+    const full = prepareContextDelivery(request);
+    const {initial_read_plan: opening, ...wire} = prepareContextDelivery({...request, include_initial_read_plan: enabled});
+    assert.deepEqual(request, original);
+    assert.deepEqual(wire, full);
+    return {opening, header: fileNavigationPaths(task)};
+  };
+  const {opening, header} = prepare({});
+  assert.deepEqual(opening, {supporting_pointer_list: "/request/task_context/context_details/unread_context_index/pointers"});
+  assert.deepEqual(header.map(path => path.at(-1)), ["source", "coverage_confirmed", "read_before_dependent_work"]);
+  assert.equal(prepare({}, false).opening, undefined);
+  for (const extra of [{obligation: "review"}, {read_before_dependent_work: false}, {pointers: [false]},
+    {source_blocks: [3]}, {coverage_confirmed: true}]) {
+    const unknown = prepare(extra);
+    assert.equal(unknown.opening, undefined);
+    assert.deepEqual(unknown.header, [["context_details", "unread_context_index"]]);
+  }
+  assert.equal(prepare({source: {...source, path: "other.json"}}).opening, undefined);
+  assert.equal(prepare({source: {...source, sha256: "f".repeat(64)}}).opening, undefined);
+});
+
 test("managed file delta restores exactly and keeps unchanged execution controls literal", () => {
   const surface = "managed_model_input";
   const first = {instructions: "Original instruction. ".repeat(500), request: {turn_key: "first",
+    detail_ref: {context_read: "read-current", replan_action_packet: {review: "review-current", writeback: "write-current"}},
     task_context: {normal_delivery_allowed: true,
       execution_obligation: {kind: "normal_run", must_attempt_work: true},
       goal_boundary: {write_scope: ["stage/file"], requires_parent_approval: ["publish"], guards: ["no-secrets"]},
@@ -1178,6 +1240,9 @@ test("managed file delta restores exactly and keeps unchanged execution controls
   assert.match(JSON.stringify(delta.changes), /no-secrets/);
   assert.match(JSON.stringify(delta.changes), /must_attempt_work/);
   assert.match(JSON.stringify(delta.changes), /normal_delivery_allowed/);
+  for (const value of Object.values(first.request.detail_ref.replan_action_packet)) {
+    assert.ok(JSON.stringify(delta.changes).includes(value));
+  }
   assert.doesNotMatch(JSON.stringify(delta.changes), /Original instruction/);
   assert.deepEqual(restoreContextDelivery({delivery: delta, baseline, current: full}).context, current);
   const forged = {...delta, changes: {}};

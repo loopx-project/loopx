@@ -62,13 +62,13 @@ test('Goal permission change requires an independent matching thread readback', 
   let stored = 'read_only', reject = false, reads = 0;
   context.mock.method(globalThis, 'fetch', async (_url: unknown, options: RequestInit) => {
     if (options.method === 'POST') {
-      assert.deepEqual(JSON.parse(String(options.body)), { expectedPermission: 'read_only', permission: 'full_access' });
+      assert.deepEqual(JSON.parse(String(options.body)), { expectedPermission: 'read_only', permission: 'full_access', goalInstanceId: 'instance-1', goalId: 'g' });
       return Response.json(reject ? { error: 'provider refused' } : {}, { status: reject ? 409 : 200 });
     }
     reads++;
-    return Response.json({ id: 'review', loopx: { permission: stored } });
+    return Response.json({ id: 'review', loopx: { permission: stored, goalInstanceId: 'instance-1', goalId: 'g' } });
   });
-  const change = () => api.changeGoalPermission('review', 'read_only', 'full_access');
+  const change = () => api.changeGoalPermission('review', 'read_only', 'full_access', 'instance-1', 'g');
   await assert.rejects(change());
   reject = true;
   await assert.rejects(change(), /provider refused/);
@@ -80,6 +80,16 @@ test('Goal permission change requires an independent matching thread readback', 
 });
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test('threadSubagents degrades to an empty observation with an older daemon', async context => {
+  const { Api } = await import('../src/api.js');
+  const api = new Api('synthetic-token');
+  context.mock.method(globalThis, 'fetch', async (url: string | URL | Request) => {
+    assert.equal(String(url), '/api/threads/subagents?ids=thread-one%2Cthread-two');
+    return Response.json({ error: 'not found' }, { status: 404 });
+  });
+  assert.deepEqual(await api.threadSubagents(['thread-one', 'thread-two']), { byThread: {}, observedThreadIds: [] });
+});
 
 function makeThread(overrides: Partial<Thread> & { id: string; title: string }): Thread {
   return {
@@ -753,6 +763,38 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
   }
 });
 
+test('main dock only offers review for the same worker thread and Turn as the report', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const thread = makeThread({ id: 'th-a', title: 'Loop A' });
+  const tasks = ['current', 'old', 'other', 'missing'].map(id =>
+    makeTask({ id, title: id, status: 'idle', lastTurnId: 'turn-2' }));
+  const surface = emptySurface({
+    stewardReviewing: tasks.map(task => ({
+      id: 'task:' + task.id, kind: 'task', taskId: task.id, title: task.title,
+      threadId: task.id === 'other' ? 'previous-worker' : task.threadId,
+      turnId: task.id === 'old' ? 'turn-1' : task.id === 'missing' ? null : task.lastTurnId,
+      status: 'steward_reviewing', agent: task.agent, cwd: task.resolvedCwd, summary: null,
+      doneWhen: [], queuedBehindTaskId: null, updatedAt: task.updatedAt,
+    })),
+  });
+  const api = {
+    demo: false, stewardSurface: async () => surface, stewardTasks: async () => ({ tasks }),
+  } as unknown as Api;
+  let reviewing: string[] = [];
+  function Probe() {
+    const state = useLoopMatterState({ api, thread, goalId: 'goal-a', threads: [thread], refreshTick: 0, onChanged: () => {} });
+    reviewing = state.classifiedTasks.filter(row => row.isReviewing).map(row => row.task.id);
+    return null;
+  }
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => { renderer = create(createElement(Probe)); await tick(); });
+    assert.deepEqual(reviewing, ['current']);
+  } finally {
+    await act(async () => renderer.unmount());
+  }
+});
+
 test('useLoopMatterState synchronously isolates data on scope switch and never infers or grants authority from old browser storage', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -1059,4 +1101,171 @@ test('MainConversationDock leaves recovery diagnostics out of decisions while ke
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-inline-decision-card' }).length, 0);
 
   renderer.unmount();
+});
+
+test('dispatch dock separates host calls from Core, discloses gaps, and opens only resolved targets', async () => {
+  const { parseLoopxStatus } = await import('../src/loopx/status');
+  const { t } = await import('../src/i18n');
+  const goalId = 'dispatch';
+  const ts = '2026-05-01T10:00:00Z';
+  const thread = makeThread({ id: 'main', title: 'Review' });
+  const child = makeThread({ id: 'child', title: 'Local', agentSessionId: 'session-01' });
+  const jumps: string[] = [];
+  const props = {
+    api: {} as Api, token: undefined, thread, goalId, agents: makeAgents(), localThreads: [thread, child],
+    sharedState: { scopeKey: goalId, surface: null, tasks: [], approvalCards: [], approvalThreadIds: new Set<string>(),
+      classifiedTasks: [], reloadNow() {} },
+    onOpenThread: (id: string) => jumps.push(id), onOpenGoalSteward: (id: string) => jumps.push(id),
+    onOpenOverview: () => jumps.push('overview'), onChanged() {},
+  };
+  const threadEvents = [{ threadId: 'main', ts, turnId: 't', type: 'history.work', seq: 1, data: { subagents: [
+    { callId: 'one', status: 'completed', role: 'Audit', conversationId: 'session-01' },
+    { callId: 'two', status: 'in_progress', typeName: 'Search' },
+  ] } }];
+  const goal = parseLoopxStatus({ run_history: { goals: [{ id: goalId, host_thread_activity: {
+    schema_version: 'loopx_host_thread_activity_v0', observed_at: ts, completeness: 'partial',
+    threads: [{ agent_id: 'remote', host_surface: 'acp', state: 'turn_open' }],
+  } }] } }).goals[0];
+  const delegations = [{ goalId, requestId: 'r', agentId: 'writer', purpose: 'Check /home/example/project',
+    readStatus: 'supplied', decision: 'pending', returnStatus: null }];
+  let view!: ReactTestRenderer;
+  await act(async () => { view = create(createElement(MainConversationDock, props)); });
+  assert.equal(view.toJSON(), null);
+  const byId = (id: string) => view.root.findByProps({ 'data-testid': id });
+  const rows = () => view.root.findAllByProps({ 'data-testid': 'wb-sup-dispatched-row' });
+  const click = (id: string) => act(() => byId(id).props.onClick());
+  await act(async () => view.update(createElement(MainConversationDock, { ...props, goal, delegations, threadEvents })));
+  assert.equal(rows().length, 0);
+  click('wb-pill-dispatched');
+  assert.equal(byId('wb-sup-dispatched-card').findByProps({ role: 'status' }).children.join(''), t('loopx.dispatch.partial'));
+  assert.equal(rows().length, 4);
+  const sources = rows().map(row => row.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join('')).sort();
+  assert.deepEqual(sources, ['Core', 'Core', t('loopx.dispatch.host'), t('loopx.dispatch.host')].sort());
+  const row = (state: string) => rows().find(item => item.props['data-dispatch-state'] === state)!;
+  assert.equal(row('read').findAllByProps({ className: 'sidebar-ws-dot is-running is-live' }).length, 0);
+  assert.equal(rows().find(item => item.props['data-dispatch-source'] === 'host_subagent' &&
+    item.props['data-dispatch-state'] === 'running')!.findAllByType('button').length, 0);
+  assert.doesNotMatch(JSON.stringify(view.toJSON()), /\/home\//);
+  row('dispatched').findByType('button').props.onClick();
+  row('read').findByType('button').props.onClick();
+  rows().find(item => item.props['data-dispatch-source'] === 'core_turn')!.findByType('button').props.onClick();
+  assert.deepEqual(jumps, ['child', goalId, 'overview']);
+  await act(async () => view.update(createElement(MainConversationDock, { ...props, threadEvents, coreFailure: 'offline' })));
+  assert.equal(byId('wb-sup-dispatched-card').findByProps({ role: 'status' }).children.join(''), t('loopx.dispatch.unavailable'));
+  assert.equal(rows().length, 2);
+  click('wb-sup-close');
+  assert.equal(rows().length, 0);
+  await act(async () => view.update(createElement(MainConversationDock, { ...props, delegations })));
+  assert.equal(byId('wb-pill-dispatched').findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 0);
+  await act(async () => view.update(createElement(MainConversationDock, { ...props,
+    threadEvents: [...threadEvents, { ...threadEvents[0], seq: 2, type: 'turn.done' }] })));
+  assert.equal(view.toJSON(), null);
+  view.unmount();
+});
+
+test('AGY observer keeps a post-turn async child visible in the dock and dispatched strip until its terminal readback', async () => {
+  const { extractHostSubagentsFromEvents, deriveGoalDispatchedAgents } = await import('../src/loopx/goal-dispatch-activity.js');
+  const { GoalDispatchedAgentsStrip } = await import('../src/components/GoalDispatchedAgentsStrip.js');
+  const { t } = await import('../src/i18n/index.js');
+  const goalId = 'agy-live-subagents';
+  const ts = '2026-12-14T02:00:00.000Z';
+  const parent = makeThread({ id: 'agy-parent', title: 'Synthetic parent', agent: 'agy', agentSessionId: 'synthetic-parent-session', status: 'idle', doneAt: null });
+  const events = [
+    { threadId: parent.id, ts, turnId: 'turn-1', seq: 1, type: 'tool.start', data: { id: 'call_synthetic_01', tool: 'invoke_subagent',
+      status: 'in_progress', input: { Role: 'P1/P2 Fixer', TypeName: 'self' } } },
+    { threadId: parent.id, ts, turnId: 'turn-1', seq: 2, type: 'tool.end', data: { id: 'call_synthetic_01', tool: 'invoke_subagent', status: 'completed' } },
+    { threadId: parent.id, ts, turnId: 'turn-1', seq: 3, type: 'turn.done', data: {} },
+  ];
+  const observedSubagents = { byThread: { [parent.id]: [{ callId: 'agy-step-4-0', conversationId: '00000000-0000-4000-8000-000000000002',
+    role: 'P1/P2 Fixer', typeName: 'self', status: 'running' as const, startedAt: ts, updatedAt: ts }] }, observedThreadIds: [parent.id] };
+  const hostSubagents = extractHostSubagentsFromEvents(events, goalId, [parent], observedSubagents, Date.parse('2026-12-14T02:05:00Z'));
+  assert.equal(hostSubagents.length, 1);
+  assert.deepEqual([hostSubagents[0]!.state, hostSubagents[0]!.live, hostSubagents[0]!.conversationId],
+    ['running', true, '00000000-0000-4000-8000-000000000002']);
+
+  const props = {
+    api: {} as Api, token: undefined, thread: parent, goalId, agents: makeAgents(), hostSubagents,
+    sharedState: { scopeKey: goalId, surface: null, tasks: [], approvalCards: [], approvalThreadIds: new Set<string>(),
+      classifiedTasks: [], reloadNow() {} }, onOpenThread() {}, onChanged() {},
+  };
+  let dock!: ReactTestRenderer;
+  await act(async () => { dock = create(createElement(MainConversationDock, props)); });
+  const byId = (id: string) => dock.root.findByProps({ 'data-testid': id });
+  await act(async () => { byId('wb-pill-dispatched').props.onClick(); });
+  const row = byId('wb-sup-dispatched-row');
+  assert.equal(row.props['data-dispatch-source'], 'host_subagent');
+  assert.equal(row.props['data-dispatch-state'], 'running');
+  assert.equal(row.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join(''), t('loopx.dispatch.host'));
+
+  const stripSummary = deriveGoalDispatchedAgents({ goalId, hostSubagents });
+  let strip!: ReactTestRenderer;
+  await act(async () => { strip = create(createElement(GoalDispatchedAgentsStrip, { summary: stripSummary })); });
+  const stripRow = strip.root.findByProps({ 'data-dispatch-source': 'host_subagent' });
+  assert.equal(stripRow.props['data-dispatch-state'], 'running');
+  assert.equal(stripRow.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join(''), t('loopx.dispatch.host'));
+
+  const completed = hostSubagents.map(item => ({ ...item, state: 'completed' as const, active: false, live: false }));
+  await act(async () => { dock.update(createElement(MainConversationDock, { ...props, hostSubagents: completed })); });
+  assert.equal(dock.toJSON(), null, 'a terminal native observation clears active dock rows');
+  strip.unmount();
+  dock.unmount();
+});
+
+test('Codex native subagent remains visible in the idle Goal dock and strip until completed or shutdown', async () => {
+  const { extractHostSubagentsFromEvents, deriveGoalDispatchedAgents } = await import('../src/loopx/goal-dispatch-activity.js');
+  const { GoalDispatchedAgentsStrip } = await import('../src/components/GoalDispatchedAgentsStrip.js');
+  const { t } = await import('../src/i18n/index.js');
+  const goalId = 'codex-native-subagent-goal';
+  const ts = '2026-12-15T02:00:00.000Z';
+  const parent = makeThread({ id: 'codex-parent-synthetic', title: 'Synthetic Codex parent', agent: 'codex',
+    agentSessionId: 'synthetic-codex-parent-001', status: 'idle', doneAt: null });
+  const events = [
+    { threadId: parent.id, ts, turnId: 'synthetic-codex-turn-001', seq: 1, type: 'tool.start',
+      data: { id: 'call_codex_spawn_synthetic_001', tool: 'spawn_agent', status: 'in_progress', input: { Role: 'Synthetic Worker' } } },
+    { threadId: parent.id, ts, turnId: 'synthetic-codex-turn-001', seq: 2, type: 'tool.end',
+      data: { id: 'call_codex_spawn_synthetic_001', tool: 'spawn_agent', status: 'completed', output: { receiverThreadIds: ['synthetic-codex-child-001'] } } },
+    { threadId: parent.id, ts, turnId: 'synthetic-codex-turn-001', seq: 3, type: 'tool.start',
+      data: { id: 'call_codex_wait_synthetic_001', tool: 'wait', status: 'in_progress' } },
+    { threadId: parent.id, ts, turnId: 'synthetic-codex-turn-001', seq: 4, type: 'tool.start',
+      data: { id: 'call_codex_close_synthetic_001', tool: 'close_agent', status: 'in_progress' } },
+    { threadId: parent.id, ts, turnId: 'synthetic-codex-turn-001', seq: 5, type: 'turn.done', data: {} },
+  ];
+  const observedSubagents = { byThread: { [parent.id]: [{ callId: 'call_codex_spawn_synthetic_001',
+    conversationId: 'synthetic-codex-child-001', role: 'Synthetic Worker', status: 'running' as const, startedAt: ts, updatedAt: ts }] },
+    observedThreadIds: [parent.id] };
+  const hostSubagents = extractHostSubagentsFromEvents(events, goalId, [parent], observedSubagents);
+  assert.equal(hostSubagents.length, 1);
+  const props = {
+    api: {} as Api, token: undefined, thread: parent, goalId, agents: makeAgents(), hostSubagents,
+    sharedState: { scopeKey: goalId, surface: null, tasks: [], approvalCards: [], approvalThreadIds: new Set<string>(),
+      classifiedTasks: [], reloadNow() {} }, onOpenThread() {}, onChanged() {},
+  };
+  let dock!: ReactTestRenderer;
+  await act(async () => { dock = create(createElement(MainConversationDock, props)); });
+  await act(async () => { dock.root.findByProps({ 'data-testid': 'wb-pill-dispatched' }).props.onClick(); });
+  const dockRow = dock.root.findByProps({ 'data-testid': 'wb-sup-dispatched-row' });
+  assert.equal(dockRow.props['data-dispatch-source'], 'host_subagent');
+  assert.equal(dockRow.props['data-dispatch-state'], 'running');
+  assert.equal(dockRow.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join(''), '子 Agent');
+  assert.equal(dockRow.findByProps({ className: 'wb-dispatch-state' }).children.join(''), t('status.running'));
+
+  let strip!: ReactTestRenderer;
+  await act(async () => { strip = create(createElement(GoalDispatchedAgentsStrip, {
+    summary: deriveGoalDispatchedAgents({ goalId, hostSubagents }),
+  })); });
+  const stripRow = strip.root.findByProps({ 'data-dispatch-source': 'host_subagent' });
+  assert.equal(stripRow.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join(''), '子 Agent');
+  assert.equal(stripRow.findByProps({ className: 'wb-dispatch-state' }).children.join(''), t('status.running'));
+
+  for (const status of ['completed', 'cancelled'] as const) {
+    const terminal = hostSubagents.map(item => ({ ...item, state: status, active: false, live: false }));
+    await act(async () => {
+      dock.update(createElement(MainConversationDock, { ...props, hostSubagents: terminal }));
+      strip.update(createElement(GoalDispatchedAgentsStrip, { summary: deriveGoalDispatchedAgents({ goalId, hostSubagents: terminal }) }));
+    });
+    assert.equal(dock.toJSON(), null, `${status} clears the active conversation dock`);
+    assert.equal(strip.toJSON(), null, `${status} clears the Goal dispatched strip`);
+  }
+  strip.unmount();
+  dock.unmount();
 });

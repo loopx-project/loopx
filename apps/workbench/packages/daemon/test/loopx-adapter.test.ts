@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding } from '../src/adapters/loopx/binding.js';
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
-import { boundedVisibleText, goalCreateRequest, goalLocale, workspaceRef } from '../src/adapters/loopx/core.js';
+import { LoopxService } from '../src/adapters/loopx/service.js';
+import { boundedVisibleText, defaultGoalTitle, goalCreateRequest, goalLocale, workspaceRef } from '../src/adapters/loopx/core.js';
 import { GoalStateCache, GoalStatusUnavailable, oarRuntimeForAdapter, previewControllerProfile, projectGoalState, readControllerTurn, readGoalState, roleArguments } from '../src/adapters/loopx/status.js';
 
 const payload = (over: Record<string, unknown> = {}) => ({
@@ -317,4 +318,36 @@ test('OAR-managed Workbench runtimes map to --host oar --oar-runtime <runtime> w
     }),
     /controller_profile_unavailable/,
   );
+});
+
+test('default titles use the local calendar, basename paths and one clean date prefix', () => {
+  const now = new Date(2026, 1, 3, 0, 5);
+  assert.equal(defaultGoalTitle('[P0] 推进目标直到满足：检查 /workspace/demo/SPEC.md', now), '02-03 | 检查 SPEC.md');
+  assert.equal(defaultGoalTitle('推进目标：/workspace/demo/SPEC.md', now), '02-03 | SPEC.md');
+  assert.equal(defaultGoalTitle('Advance the goal until it is met: Check C:\\Samples\\docs\\HANDOFF.md', now), '02-03 | Check HANDOFF.md');
+  assert.equal(defaultGoalTitle(' [P4] Advance the goal:\n 12-01|   Review\x00\t export ', now), '12-01 | Review export');
+  assert.equal(defaultGoalTitle('2025-01-02 | /workspace/demo/SPEC.md', now), '2025-01-02 | SPEC.md');
+  assert.equal(defaultGoalTitle('/plan check /healthz and /workspace/demo/SPEC.md', now), '02-03 | /plan check /healthz and SPEC.md');
+  assert.equal(defaultGoalTitle('x'.repeat(120), now).length, 80);
+});
+
+test('a rename updates every matching binding, announces once and survives late state reads', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-titles-'));
+  const service = new LoopxService({ dataDir, adapters: new Map(), dirs: { all: () => [] } as never,
+    cli: { command: [process.execPath, '-e', `require('node:fs').writeFileSync(1, ${JSON.stringify(JSON.stringify(payload()))})`, '--'] } });
+  const announced: string[] = [];
+  service.attach({ announceLoopx: (id: string) => announced.push(id) } as never);
+  for (const id of ['one', 'two', 'other']) service.bindings.set(id, {
+    goalId: id === 'other' ? 'g2' : 'g1', goalAgentId: 'codex', managedAgentId: null,
+    goalInstanceId: null, workspace: dataDir, permission: 'read_only', goalTitle: 'My goal',
+  });
+  const pending = service.goal('one', false);
+  service.syncGoalTitle('g1', 'Updated');
+  assert.equal((await pending).state?.title, 'Updated');
+  assert.equal((await service.goal('two', false)).state?.title, 'Updated');
+  assert.equal(service.binding('other')?.goalTitle, 'My goal');
+  assert.deepEqual(announced, ['one', 'two']);
+  assert.equal(new LoopxBindings(join(dataDir, 'loopx-threads.json')).get('two')?.goalTitle, 'Updated');
+  assert.equal((await service.goal('two', true)).binding.goalTitle, 'My goal');
+  assert.deepEqual(announced, ['one', 'two', 'one', 'two']);
 });

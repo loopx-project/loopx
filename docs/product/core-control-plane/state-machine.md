@@ -444,6 +444,29 @@ When rows supersede, migrate or retire earlier display rows, use fields such as
 audit evidence. The sink may render lineage in existing evidence/history fields;
 understanding a row's change must not require reading a project-private document.
 
+### Checking the boundary between a view and an action
+
+Workbench, chat and CLI can offer the same Goal controls. Core owns shared
+admission, Turn and quota decisions. A host can protect a workspace, track an
+in-flight command and wait for confirmation. Keep those guards scoped to the
+resource they protect. Two agents in one Goal may have independent work.
+A local record of the last visible agent cannot grant or revoke a shared lease.
+
+Trace a changed path to the owner that accepts the operation. Use the
+comparison that could falsify the claim, including the failure path.
+
+| Claim | Comparison | Evidence at the owner |
+| --- | --- | --- |
+| Viewing progress is read-only | Hold source state, time and permissions fixed. Try the same dispatch before and after opening the timeline. Then stop via another client and restart the viewer. | Admission agrees for identical inputs. A stale cache cannot override the stop. If authority is unavailable, keep the operation pending or deny it safely. |
+| The control does what it says | Compare running and queued work for pause, then each approval and input kind for defer. | Check the actual receipt and resulting state. Cancellation and rejection require explicit choices. Omit unsupported actions. A lost reply calls for readback before retry. |
+| Refresh can start authorized work | Compare identical requests with changes to subject, executor, model or opt-in. Revoke permission before a queued run and restart within a budget window. | Only equivalent requests share results. Recheck scope and spend at execution. A process-local throttle cannot guarantee a durable allowance. An unrelated open page supplies no authorization. |
+
+A cache may reduce reads while preserving decisions. A view may show an
+unavailable result while preserving access controls and redaction. Exercise
+mutating examples only on isolated fixtures or authorized test targets.
+Record which conclusions follow from source, which were observed and which
+still need a real cross-client test.
+
 ## 8. Agent Onboarding / Automation Enablement Machine
 
 Connecting a project is not the same as enabling long-running automation. The

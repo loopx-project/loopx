@@ -91,12 +91,30 @@ def test_attached_sessions_reports_non_closed_managed_upstream_ids_without_publi
         assert degraded["managed_upstream_complete"] is False
         assert degraded["managed_upstream_sessions"] == []
 
+        bindings = [
+            {"host_surface": surface, "thread_id": thread_id, "agent_id": "worker-1"}
+            for surface, thread_id in [
+                ("codex-app", "native"), ("workbench", "thread-1"), ("workbench", "thread-2")
+            ]
+        ]
+        registry_path.write_text(json.dumps({"goals": [{
+            "id": "goal-alpha",
+            "coordination": {"registered_agents": ["worker-1"], "thread_agent_bindings": bindings},
+        }]}), encoding="utf-8")
+
         # Restoring valid metadata recovers a complete snapshot.
         active_file.write_bytes(saved_raw)
         conn.request("GET", "/api/attached-sessions")
         recovered_resp = conn.getresponse()
         recovered = json.loads(recovered_resp.read().decode("utf-8"))
         assert recovered_resp.status == 200
+        assert [
+            (row["goal_id"], row["host_surface"], row["session_id"], row["agent_id"])
+            for row in recovered["bindings"]
+        ] == [
+            ("goal-alpha", row["host_surface"], row["thread_id"], "worker-1")
+            for row in bindings
+        ]
         assert recovered["managed_upstream_complete"] is True
         assert [row["session_id"] for row in recovered["managed_upstream_sessions"]] == ["agy-upstream-live"]
     finally:

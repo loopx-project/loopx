@@ -1365,3 +1365,201 @@ def test_ark_ma_reattach_revalidates_registered_session_before_resuming(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ark_ma_reattach_uses_registered_independent_worktree_for_self_hosted_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Restart reattach must execute self-hosted tools inside the registered Git worktree, not project root."""
+    import subprocess
+    from loopx.capabilities.native_chat.steward_managed_mode import (
+        registered_managed_session_identity,
+    )
+    from loopx.capabilities.native_chat.managed_worktree import (
+        _branch_source,
+        _checkout,
+    )
+    from loopx.file_lock import (
+        _lock_id,
+        lock_holder_host_label,
+        lock_holder_machine_id,
+        lock_holder_path,
+    )
+
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    project_root = tmp_path / "repo-root"
+    project_root.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=project_root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=project_root, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=project_root, check=True)
+    (project_root / "target.txt").write_text("PROJECT_ROOT_MARKER\n", encoding="utf-8")
+    subprocess.run(["git", "add", "target.txt"], cwd=project_root, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=project_root, check=True, capture_output=True)
+
+    store = ChatSessionStore(runtime_root)
+    session_token = "a" * 32
+    wt_name = "loopx-" + session_token
+    wt_branch = "codex/" + wt_name
+    wt_dir = (store.root / "worktrees" / wt_name / project_root.name).resolve()
+    registration = _checkout(project_root.resolve(), wt_dir, wt_branch)
+    tip = subprocess.run(
+        ["git", "-C", str(wt_dir), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    branch_source = _branch_source(project_root.resolve(), wt_branch, tip)
+    (wt_dir / "target.txt").write_text("WORKTREE_MARKER\n", encoding="utf-8")
+
+    registry_path = tmp_path / "registry.json"
+    goal_id = "goal-reattach-wt"
+    agent_id = "worker-wt"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "runtime_root": str(runtime_root),
+                "goals": [
+                    {
+                        "id": goal_id,
+                        "goal_instance_id": "ginst-wt-0001",
+                        "name": "Reattach Worktree Test",
+                        "repo": str(project_root.resolve()),
+                        "status": "active",
+                        "registered_agents": [agent_id],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    identity = registered_managed_session_identity(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        workspace=project_root,
+    )
+
+    state = _FakeMultiAgentMaState()
+    upstream_sid = "sid-reattach-wt-1"
+    with state.lock:
+        state.session_status[upstream_sid] = "idle"
+        state.events_by_session[upstream_sid] = [
+            {"id": "evt-user-1", "type": "user.message", "content": [{"type": "text", "text": "read target file"}]},
+            {
+                "id": "evt-tool-2",
+                "type": "agent.tool_use",
+                "name": "read",
+                "input": {"path": "target.txt"},
+            },
+            {
+                "id": "evt-idle-req-3",
+                "type": "session.status_idle",
+                "stop_reason": {"type": "requires_action", "event_ids": ["evt-tool-2"]},
+            },
+        ]
+    server, base_url = _start_fake_server(state)
+    try:
+        cfg_path = machine_configuration_store_path(runtime_root)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": "loopx_machine_configuration_v0",
+                    "namespaces": {
+                        ARK_MANAGED_AGENT_NAMESPACE: {
+                            "schema_version": ARK_MANAGED_AGENT_SCHEMA,
+                            "agent_bindings": {
+                                agent_id: {
+                                    "ark_agent_id": "ark-agent-wt",
+                                    "use_model_auth": False,
+                                }
+                            },
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("LOOPX_ARK_MA_BASE_URL", base_url)
+        monkeypatch.setenv("ARK_API_KEY", "platform-base-key")
+        monkeypatch.setenv("LOOPX_ARK_MA_SELF_HOSTED_TOOLS", "1")
+        monkeypatch.delenv("LOOPX_ARK_MA_AGENT_ID", raising=False)
+        monkeypatch.delenv("LOOPX_ARK_MA_CLI", raising=False)
+
+        session = store.create_session(
+            session_id=session_token,
+            goal_id=goal_id,
+            goal_instance_id=identity["goal_instance_id"],
+            managed_agent_id=agent_id,
+            managed_workspace_path=str(project_root.resolve()),
+            agent_id=ARK_MA_CHAT_AGENT_ID,
+            executor_endpoint_id=ARK_MA_CHAT_AGENT_ID,
+            adapter_kind=ARK_MA_CHAT_ADAPTER_KIND,
+            upstream_thread_id=upstream_sid,
+            upstream_mode="default",
+            channel_id=identity["channel_id"],
+        )
+        store.bind_managed_worktree(session, wt_dir, registration, source=branch_source)
+        session = store.load_session(session["session_id"])
+        assert session is not None
+        turn, _ = store.create_turn(
+            session["session_id"],
+            client_turn_id="client-wt-1",
+            message="read target file",
+            origin="web",
+        )
+        store.update_turn(
+            session["session_id"],
+            turn["turn_id"],
+            expected_statuses={"queued", "starting", "running"},
+            status="running",
+            upstream_turn_id=format_ark_ma_upstream_turn_id(upstream_sid, "evt-user-1"),
+        )
+        lock_path = store.turn_execution_lock_path(session["session_id"], turn["turn_id"])
+        holder_path = lock_holder_path(lock_path)
+        holder_path.parent.mkdir(parents=True, exist_ok=True)
+        holder_record: dict[str, Any] = {
+            "schema_version": "loopx_file_lock_holder_v1",
+            "pid": 99999999,
+            "host": lock_holder_host_label(),
+            "lock_id": _lock_id(lock_path),
+            "agent_id": "loopx-chat",
+            "operation": "execute_chat_turn",
+            "policy": "single_flight",
+            "acquired_at": "2026-12-13T00:00:00Z",
+        }
+        mid = lock_holder_machine_id()
+        if mid is not None:
+            holder_record["machine_id"] = mid
+        holder_path.write_text(json.dumps(holder_record), encoding="utf-8")
+
+        controller = ChatRuntimeController(
+            store=store,
+            registry_path=registry_path,
+            codex_bin="codex",
+        )
+        try:
+            controller.recover_exited_turn(session["session_id"], turn["turn_id"])
+            deadline = time.monotonic() + 10.0
+            final_turn = store.load_turn(session["session_id"], turn["turn_id"])
+            while (
+                time.monotonic() < deadline
+                and final_turn
+                and final_turn.get("status") in {"starting", "running", "completing"}
+            ):
+                time.sleep(0.05)
+                final_turn = store.load_turn(session["session_id"], turn["turn_id"])
+            assert final_turn is not None
+            assert final_turn["status"] == "completed", final_turn
+            assert state.user_message_posts == 0
+            assert len(state.tool_results_received) == 1
+            rendered = json.dumps(state.tool_results_received[0], ensure_ascii=False)
+            assert "WORKTREE_MARKER" in rendered
+            assert "PROJECT_ROOT_MARKER" not in rendered
+        finally:
+            controller.close()
+    finally:
+        server.shutdown()
+        server.server_close()

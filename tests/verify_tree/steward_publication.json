@@ -1,0 +1,12 @@
+{
+  "reviewed": {
+    "review_reply_lost": {"reviews": 1, "messages": 0, "cursor": false, "debits": 1},
+    "before_cursor": {"reviews": 1, "messages": 1, "cursor": false, "debits": 1},
+    "cursor_reply_lost": {"reviews": 1, "messages": 1, "cursor": true, "debits": 1},
+    "recovered": {"reviews": 1, "messages": 1, "cursor": true, "debits": 1}
+  },
+  "direct": {
+    "cursor_reply_lost": {"reviews": 0, "messages": 1, "cursor": true, "debits": 1},
+    "recovered": {"reviews": 0, "messages": 1, "cursor": true, "debits": 1}
+  }
+}

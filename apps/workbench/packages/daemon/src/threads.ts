@@ -13,6 +13,7 @@ import { LoopGoalDraft } from './loop-goal-draft.js';
 import { AutoHandover, type AutoHandoverView, type HandoverTarget, type SettledOutcome } from './auto-handover.js';
 import { QuotaResume, type ResumeView } from './quota-resume.js';
 import type { VoiceTransport } from './voice-sessions.js';
+import type { ObservedHostSubagent } from './subagent-tool.js';
 import { VoiceConversation } from './voice-conversation.js';
 import { turnOutcome } from './lifecycle.js';
 import { UserInputs, type InputSubmission } from './user-input.js';
@@ -21,7 +22,7 @@ import { RpcError } from './adapters/jsonrpc.js';
 import { diagnosticFailure, modelLoginFailure } from './adapters/diagnostics.js';
 import { turnAnswer, type CoordinationManager, type CoordinationSetup } from './coordination.js';
 import { Injections, type InjectionGate } from './injections.js';
-import { goalThreadMode, permissionAvailable, type GoalAdapter, type LoopxPermission } from './adapters/loopx/binding.js';
+import { goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, permissionAvailable, type GoalAdapter, type LoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxHooks } from './adapters/loopx/service.js';
 import { parseProgress, progressInstructions, PROGRESS_STAGES, type ProgressStage } from './progress-report.js';
 import { habitsPath, isEditableArticle, isWritingStage, newestArticle, noteFile, saveArticle, writingInstructions, type WritingState } from './writing.js';
@@ -361,6 +362,7 @@ export interface AgentInfo {
 export { HttpError };
 
 interface PendingApproval {
+  kind?: string;
   threadId: string;
   turnId: string;
   title: string;
@@ -574,6 +576,7 @@ export class ThreadManager {
 
   /** Snapshot of every live pending approval request across all threads. */
   listPendingApprovals(): Array<{
+    kind?: string;
     approvalId: string;
     threadId: string;
     turnId: string;
@@ -582,6 +585,7 @@ export class ThreadManager {
   }> {
     return [...this.approvals.entries()].map(([approvalId, p]) => ({
       approvalId,
+      ...(p.kind ? { kind: p.kind } : {}),
       threadId: p.threadId,
       turnId: p.turnId,
       title: p.title,
@@ -1522,13 +1526,17 @@ export class ThreadManager {
    * exact question, including startup. `recordPrompt: false` omits its input from hub history;
    * native agent session retention is still owned by the adapter.
    */
-  async askOnce(agent: string, text: string, opts: { model?: string | null; title?: string; timeoutMs?: number; signal?: AbortSignal; recordPrompt?: boolean } = {}): Promise<string> {
+  async askOnce(agent: string, text: string, opts: {
+    model?: string | null; effort?: string | null; title?: string;
+    timeoutMs?: number; signal?: AbortSignal; recordPrompt?: boolean;
+  } = {}): Promise<string> {
     opts.signal?.throwIfAborted();
     const adapter = this.adapters.get(agent);
     if (!adapter) throw new HttpError(400, `unknown agent: ${agent}`);
     const modes = adapter.capabilities.permissionModes;
     const thread = await this.createThread({
       agent, cwd: '', scratch: true, title: opts.title ?? 'LoopX', model: opts.model ?? null,
+      effort: opts.effort ? await this.validateEffortOrNull(agent, opts.model ?? null, opts.effort) : null,
       permissionMode: modes.includes('ask') ? 'ask' : modes[0],
     });
     await this.updateThread(thread.id, { archived: true });
@@ -1601,6 +1609,49 @@ export class ThreadManager {
 
   listThreads(opts: { archived?: boolean } = {}): ThreadView[] {
     return this.store.listThreads(opts).map((t) => this.view(t));
+  }
+
+  async threadSubagents(id: string): Promise<ObservedHostSubagent[]> {
+    const thread = this.getThread(id);
+    if (!thread.agentSessionId) return [];
+    const adapter = this.adapters.get(thread.agent);
+    if (!adapter?.observeSubagents) return [];
+    return adapter.observeSubagents(thread.agentSessionId, thread.cwd);
+  }
+
+  async listThreadSubagents(ids?: readonly string[]): Promise<{
+    byThread: Record<string, ObservedHostSubagent[]>;
+    observedThreadIds: string[];
+  }> {
+    let selected: ThreadRecord[];
+    if (ids !== undefined) {
+      const seen = new Set<string>();
+      selected = [];
+      for (const id of ids) {
+        if (typeof id !== 'string' || !id || seen.has(id)) continue;
+        seen.add(id);
+        const thread = this.store.getThread(id);
+        if (thread && !thread.archivedAt) selected.push(thread);
+        if (seen.size >= 64) break;
+      }
+    } else {
+      selected = this.store.listThreads().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 64);
+    }
+    const observed = await Promise.all(selected.map(async thread => {
+      if (!thread.agentSessionId) return null;
+      const adapter = this.adapters.get(thread.agent);
+      if (!adapter?.observeSubagents) return null;
+      try { return { id: thread.id, rows: await adapter.observeSubagents(thread.agentSessionId, thread.cwd) }; }
+      catch { return null; }
+    }));
+    const byThread: Record<string, ObservedHostSubagent[]> = {};
+    const observedThreadIds: string[] = [];
+    for (const item of observed) {
+      if (!item) continue;
+      byThread[item.id] = item.rows;
+      observedThreadIds.push(item.id);
+    }
+    return { byThread, observedThreadIds };
   }
 
   generalSettings(): GeneralSettings {
@@ -1892,6 +1943,12 @@ export class ThreadManager {
   /** Use the same binding and imported-session facts as the loop list. */
   isLoopxThread(id: string): boolean {
     return Boolean(this.sessionInfo(this.getThread(id)).loopxInfo);
+  }
+
+  availableGoalPermissions(id: string): LoopxPermission[] {
+    const thread = this.store.getThread(id);
+    const adapter = thread && !thread.archivedAt && this.adapters.get(thread.agent);
+    return adapter && goalAgentFor(adapter.id) ? LOOPX_PERMISSIONS.filter(p => permissionAvailable(adapter, p).ok) : [];
   }
 
   private goalSessionMode(adapter: GoalAdapter, permission: LoopxPermission): PermissionMode | undefined {
@@ -2756,6 +2813,16 @@ export class ThreadManager {
     this.attachments.removeThread(id);
   }
 
+  /** Use the same checks before committing a Goal as when opening its thread. */
+  async validateThreadModel(agent: string, choice: { model?: string | null; effort?: string | null }, refresh = false) {
+    // Confirmation may follow the preview by minutes. Refresh once, on the
+    // explicit action, even if the adapter still considers its cache fresh.
+    if (refresh && (choice.model || choice.effort)) await this.listModels(agent, true);
+    const model = choice.model ? await this.validateModel(agent, choice.model) : null;
+    const effort = choice.effort ? await this.validateEffort(agent, model, choice.effort) : null;
+    return { model, effort };
+  }
+
   /** Model ids come from the adapter's own list, so a stale or invented id is rejected early. */
   private async validateModel(agent: string, model: string): Promise<string> {
     const adapter = this.adapters.get(agent);
@@ -3113,8 +3180,7 @@ export class ThreadManager {
         ? 'auto_edit'
         : this.validatePermissionMode(input.agent, input.permissionMode ?? adapter.capabilities.defaultPermissionMode ?? 'auto_edit');
     const workMode = this.validateWorkMode(input.agent, input.workMode ?? 'execute');
-    const model = input.model ? await this.validateModel(input.agent, input.model) : null;
-    const effort = input.effort ? await this.validateEffort(input.agent, model, input.effort) : null;
+    const { model, effort } = await this.validateThreadModel(input.agent, input);
     const speed = input.speed == null ? null : await this.validateSpeed(input.agent, model, input.speed);
     const title = (input.title ?? '').trim() || 'New thread';
     // A new thread has no conversation to move, so any agent can start in a worktree.
@@ -4007,6 +4073,11 @@ export class ThreadManager {
       if (err instanceof RouterSignalConflict && next.coalesce?.parts.every(part => part.kind === 'lark')) return;
       // The thread was archived or deleted in the meantime, or the message is no longer acceptable.
       console.error(`could not send a queued message: ${err instanceof Error ? err.message : err}`);
+      // A stale handoff belongs to its original task, never to the new parent as a retryable draft.
+      if (next.handoff && err instanceof HttpError && err.status === 409 && err.details?.code === 'parent_goal_mismatch') {
+        next.handoff.onDiscard(err);
+        return;
+      }
       // Transient errors keep the draft and its admission hook for manual retry.
       if (!this.store.getThread(threadId)) next.handoff?.onDiscard();
       else if (err instanceof HttpError && err.status === 409 && err.message === 'user_intervened') next.handoff?.onDiscard(err);
@@ -4848,6 +4919,7 @@ export class ThreadManager {
         return new Promise<ApprovalDecision>((resolve) => {
           const cancel = () => this.resolveApproval(approvalId, { cancelled: true });
           this.approvals.set(approvalId, {
+            kind: typeof req.toolCall?.kind === 'string' ? req.toolCall.kind : undefined,
             threadId,
             turnId,
             title: req.title,

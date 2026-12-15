@@ -5,7 +5,8 @@ import {
   type ChatImage,
   type ManagerActiveTurn,
 } from './manager';
-import { loopxApiPath } from './host-url';
+import { getLoopxHostId, loopxApiPath } from './host-url';
+import { fetchGoalCapabilities } from './launch';
 import type { HostTurnObservation } from './status';
 
 export interface OriginalConversation {
@@ -19,6 +20,11 @@ export interface OriginalConversation {
   activeTurnId?: string | null;
   status?: string | null;
   executorId?: string | null;
+  modelId?: string;
+  effort?: string;
+  subscriptionSlot?: string;
+  unrestricted?: { confirmed: boolean };
+  continueGoal?: boolean;
 }
 
 export interface ManagedExecutorOption {
@@ -27,6 +33,7 @@ export interface ManagedExecutorOption {
   available: boolean;
   steering: boolean;
   managedUnrestrictedAvailable: boolean;
+  subscriptionSupported?: boolean;
   reason: string | null;
 }
 
@@ -35,8 +42,8 @@ export function canLaunchManagedExecutor(item: ManagedExecutorOption): boolean {
 }
 
 export function selectPreferredManagedExecutor(options: readonly ManagedExecutorOption[], selectedId?: string): ManagedExecutorOption | undefined {
-  return options.find(item => item.id === selectedId && canLaunchManagedExecutor(item))
-    ?? options.find(item => item.available)
+  if (selectedId) return options.find(item => item.id === selectedId && canLaunchManagedExecutor(item));
+  return options.find(item => item.available)
     ?? options.find(canLaunchManagedExecutor);
 }
 
@@ -52,6 +59,12 @@ export interface ManagedTurnControlState {
 }
 
 export class OriginalSessionUnavailableError extends Error {}
+
+export class OriginalConversationReadError extends Error {
+  constructor(readonly status: number) {
+    super('Core conversation read failed');
+  }
+}
 
 const base = '/api/loopx/api/chat/sessions';
 const capabilitiesPath = '/api/loopx/api/chat/capabilities';
@@ -112,8 +125,15 @@ function normalizeRouteList(single: unknown, multi: unknown): string[] {
   return routes;
 }
 
+function modelValue(value: unknown): value is string {
+  return typeof value === 'string' && !!value.trim() && [...value].length <= 160 && !/[\x00-\x1f]/.test(value);
+}
+
 function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: string | null): OriginalConversation {
   if (typeof row.session_id !== 'string' || !row.session_id) throw new Error('Invalid session identity');
+  if (row.executor_endpoint_id != null && row.agent_id != null && row.executor_endpoint_id !== row.agent_id) {
+    throw new OriginalSessionUnavailableError('Conflicting conversation executor');
+  }
   return {
     goalId,
     agentId,
@@ -124,6 +144,10 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
     transcriptRevision: parseTranscriptRevision(row.transcript_revision),
     activeTurnId: typeof row.active_turn_id === 'string' && row.active_turn_id.trim() ? row.active_turn_id.trim() : null,
     status: typeof row.status === 'string' ? row.status : null,
+    ...(modelValue(row.agent_model_id) ? { modelId: row.agent_model_id } : {}),
+    ...(modelValue(row.agent_reasoning_effort) ? { effort: row.agent_reasoning_effort } : {}),
+    ...(validSubscriptionSlot(row.subscription_slot)
+      ? { subscriptionSlot: row.subscription_slot } : {}),
     executorId: typeof row.executor_endpoint_id === 'string' && row.executor_endpoint_id.trim()
       ? row.executor_endpoint_id.trim()
       : typeof row.agent_id === 'string' && row.agent_id.trim()
@@ -132,10 +156,13 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
   };
 }
 
-async function get(path: string, token: string | undefined, signal: AbortSignal, hostId?: string | null, priority?: RequestInit['priority'], legacyPath?: string): Promise<Row> {
-  const response = await fetch(loopxApiPath(path, hostId), { priority, headers: { Authorization: `Bearer ${token ?? ''}` }, signal });
+async function get(path: string, token: string | undefined, signal: AbortSignal, hostId?: string | null, priority?: RequestInit['priority'], legacyPath?: string, openingInstance?: string | null): Promise<Row> {
+  const headers: Record<string, string> = { Authorization: `Bearer ${token ?? ''}` };
+  // Older Core versions ignore this preference and return the same verified directory.
+  if (openingInstance !== undefined) headers['X-LoopX-Managed-History'] = JSON.stringify(openingInstance);
+  const response = await fetch(loopxApiPath(path, hostId), { priority, headers, signal });
   if (response.status === 400 && legacyPath && !signal.aborted) return get(legacyPath, token, signal, hostId, priority);
-  if (!response.ok) throw new Error('Core conversation read failed');
+  if (!response.ok) throw new OriginalConversationReadError(response.status);
   const result: unknown = await response.json();
   if (!object(result) || result.ok !== true) throw new Error('Invalid Core reply');
   return result;
@@ -151,19 +178,83 @@ export async function originalConversations(
   goalId: string, agentId: string, token: string | undefined, signal: AbortSignal,
   hostId?: string | null, sessionId?: string,
 ) {
+  return (await readManagedDirectory(goalId, agentId, token, signal, hostId, sessionId)).rows;
+}
+
+export async function readManagedDirectory(
+  goalId: string, agentId: string, token: string | undefined, signal: AbortSignal,
+  hostId?: string | null, sessionId?: string, openingInstance?: string | null,
+) {
   const query = new URLSearchParams({ goal_id: goalId, managed_agent_id: agentId });
   const directory = `${base}?${query}`;
   if (sessionId) query.set('session_id', sessionId);
-  const result = await get(`${base}?${query}`, token, signal, hostId, 'high', sessionId ? directory : undefined);
+  const result = await get(`${base}?${query}`, token, signal, hostId, 'high', sessionId ? directory : undefined, openingInstance);
   const instance = result.goal_instance_id;
   if (result.schema_version !== 'loopx_chat_session_list_v1' || result.goal_id !== goalId || result.managed_agent_id !== agentId
     || !(instance === null || typeof instance === 'string' && instance.length > 0) || !Array.isArray(result.sessions)) {
     throw new Error('Unverified conversation directory');
   }
-  return result.sessions.map((row: unknown): OriginalConversation => {
+  const rows = result.sessions.map((row: unknown): OriginalConversation => {
     if (!matches(row, goalId, agentId, instance)) throw new Error('Invalid session identity');
-    return parseOriginalRow(row, goalId, agentId, instance);
+    const parsed = parseOriginalRow(row, goalId, agentId, instance);
+    if (sessionId && sessionId === parsed.sessionId && row.continue_goal === true) parsed.continueGoal = true;
+    const permission = row.managed_permission;
+    if (sessionId && sessionId === parsed.sessionId && object(permission)
+      && permission.required_mode === 'unrestricted_explicit') {
+      if (!parsed.executorId || row.agent_id !== parsed.executorId || row.executor_endpoint_id !== parsed.executorId) {
+        throw new OriginalSessionUnavailableError('Unverified permission binding');
+      }
+      parsed.unrestricted = { confirmed: permission.adapter_mode === permission.required_mode };
+    }
+    return parsed;
   });
+  return { rows, instance, history: result.history };
+}
+
+/** Registry metadata supplies names and local scope only, never access or execution state. */
+export async function managedSidebarGoals(token: string, signal: AbortSignal) {
+  const index = await get('/api/loopx/status.json?view=workspace-directory', token, signal, null, 'low');
+  if (index.schema_version !== 'loopx_workspace_directory_v1' || !Array.isArray(index.goals)) return [];
+  return index.goals.flatMap(goal => object(goal) && goal.registry_member === true && !('source_access' in goal)
+    && goal.activation_state === 'active' && typeof goal.id === 'string' && goal.id.trim()
+    && typeof goal.display_name === 'string'
+    ? [{ goalId: goal.id, title: goal.display_name, registeredAgents: undefined }] : []);
+}
+
+/** A general list is a hint only. The registered directory owns membership and incarnation. */
+export async function managedSidebarSessions(
+  goalId: string, members: readonly string[] | undefined, bound: ReadonlySet<string>, token: string, signal: AbortSignal,
+  onVerified?: (sessions: OriginalConversation[]) => void,
+) {
+  // A member can exhaust its own request, never the time budget of a sibling.
+  const requestSignal = () => AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  const index = await get(`${base}?${new URLSearchParams({ goal_id: goalId })}`, token, requestSignal(), null, 'low');
+  if (index.schema_version !== 'loopx_chat_session_list_v1' || !Array.isArray(index.sessions)) {
+    throw new Error('Invalid session index');
+  }
+  const candidates = new Map<string, Set<string>>();
+  for (const item of index.sessions) {
+    if (!object(item) || typeof item.managed_agent_id !== 'string' || !item.managed_agent_id.trim()
+        || (members && !members.includes(item.managed_agent_id))
+        || typeof item.session_id !== 'string' || !item.session_id || bound.has(item.session_id)
+        || item.goal_id !== goalId || item.session_mode !== 'managed_runtime' || item.status === 'closed') continue;
+    const ids = candidates.get(item.managed_agent_id) ?? new Set<string>();
+    ids.add(item.session_id);
+    candidates.set(item.managed_agent_id, ids);
+  }
+  const rows: OriginalConversation[] = [];
+  for (const [agentId, ids] of candidates) {
+    signal.throwIfAborted();
+    const request = requestSignal();
+    const current = await originalConversations(goalId, agentId, token, request, null).catch(() => []);
+    signal.throwIfAborted();
+    if (request.aborted) continue;
+    const verified = current.filter(row => ids.delete(row.sessionId));
+    if (!verified.length) continue;
+    rows.push(...verified);
+    onVerified?.(rows.slice());
+  }
+  return rows;
 }
 
 export type OriginalConversationsProbe = 'available' | 'empty' | 'error';
@@ -208,17 +299,40 @@ export async function originalHistory(target: OriginalConversation, token: strin
 }
 
 /** A visible reader checks the small directory before downloading a changed transcript. */
-export async function readOriginalHistory(target: OriginalConversation, token: string | undefined, signal: AbortSignal, previousRevision?: string | null) {
+export async function readOriginalHistory(
+  target: OriginalConversation, token: string | undefined, signal: AbortSignal, previousRevision?: string | null,
+  onSession?: (session: OriginalConversation) => void,
+) {
   // Registration or the Goal lifetime can change between opening the list and selecting a row.
-  const current = await originalConversations(target.goalId, target.agentId, token, signal, undefined, target.sessionId);
+  const endpoint = loopxApiPath(base);
+  // An explicit executor or subscription must still be checked before requesting history.
+  const opening = previousRevision == null && !target.executorId && target.subscriptionSlot === undefined;
+  const { rows: current, history } = await readManagedDirectory(target.goalId, target.agentId, token, signal,
+    undefined, target.sessionId, opening ? target.instance : undefined);
   const row = current.find(row => row.sessionId === target.sessionId && row.instance === target.instance);
-  if (!row) throw new OriginalSessionUnavailableError('Session no longer registered');
+  if (!row || endpoint !== loopxApiPath(base)) throw new OriginalSessionUnavailableError('Session no longer registered');
+  if ((target.executorId && target.executorId !== row.executorId)
+    || (target.subscriptionSlot !== undefined && target.subscriptionSlot !== row.subscriptionSlot)) {
+    throw new OriginalSessionUnavailableError('Conversation binding changed');
+  }
   const rowRevision = row.transcriptRevision ?? null;
-  if (rowRevision !== null && previousRevision != null && rowRevision === previousRevision && !row.activeTurnId) return null;
-  const snapshot = await get(`${base}/${encodeURIComponent(target.sessionId)}`, token, signal, undefined, 'high');
-  if (snapshot.schema_version !== 'loopx_chat_store_v1' || !matches(snapshot.session, target.goalId, target.agentId, target.instance)
+  if (rowRevision !== null && previousRevision != null && rowRevision === previousRevision && !row.activeTurnId) {
+    // Refresh model and permission metadata even when no messages changed.
+    if (!signal.aborted) onSession?.(row);
+    return null;
+  }
+  const snapshot = opening && history !== undefined
+    ? history : await get(`${base}/${encodeURIComponent(target.sessionId)}`, token, signal, undefined, 'high');
+  if (!object(snapshot) || snapshot.ok !== true || snapshot.schema_version !== 'loopx_chat_store_v1' || !matches(snapshot.session, target.goalId, target.agentId, target.instance)
     || snapshot.session.session_id !== target.sessionId || !Array.isArray(snapshot.messages)) throw new OriginalSessionUnavailableError('Unverified conversation history');
   const snapshotRevision = parseTranscriptRevision(snapshot.session.transcript_revision);
+  const observed = parseOriginalRow(snapshot.session, target.goalId, target.agentId, target.instance);
+  if (endpoint !== loopxApiPath(base) || observed.executorId !== row.executorId || observed.subscriptionSlot !== row.subscriptionSlot
+    || (row.unrestricted && snapshot.session.agent_id !== row.executorId)) {
+    throw new OriginalSessionUnavailableError('Conversation binding changed');
+  }
+  if (row.unrestricted) observed.unrestricted = row.unrestricted;
+  if (!signal.aborted) onSession?.(observed);
   const activeTurn: ManagerActiveTurn | null = parseManagerActiveTurn(target.sessionId, snapshot);
   return {
     imagesEnabled: snapshot.session.steering_images === true,
@@ -244,6 +358,9 @@ export async function fetchManagedExecutors(
   const options: ManagedExecutorOption[] = [];
   const seen = new Set<string>();
   for (const row of rows) {
+    // Older Core versions expose only readiness. Never override an explicit
+    // managed-host verdict with ordinary Chat availability.
+    if ('managed_session_supported' in row && row.managed_session_supported !== true) continue;
     const id = typeof row.agent_id === 'string' && row.agent_id.trim()
       ? row.agent_id.trim()
       : typeof row.id === 'string' && row.id.trim()
@@ -264,9 +381,11 @@ export async function fetchManagedExecutors(
     options.push({
       id,
       label,
-      available: row.available !== false,
+      available: row.available === true,
       steering: row.steering === true,
       managedUnrestrictedAvailable: row.managed_unrestricted_available === true,
+      ...(row.managed_subscription_supported === true && row.managed_session_supported === true
+        ? { subscriptionSupported: true } : {}),
       reason,
     });
   }
@@ -308,37 +427,150 @@ export async function registerGoalAgent(params: {
     payload.schema_version !== 'loopx_chat_goal_agent_register_v1'
     || payload.goal_id !== params.goalId
     || typeof payload.agent_id !== 'string'
-    || !payload.agent_id.trim()
+    || payload.agent_id !== normalizeAgentIdDraft(params.agentId)
     || !Array.isArray(payload.registered_agents)
+    || !payload.registered_agents.every((id): id is string => typeof id === 'string' && AGENT_ID_PATTERN.test(id))
+    || new Set(payload.registered_agents).size !== payload.registered_agents.length
+    || !payload.registered_agents.includes(payload.agent_id)
+    || !(res.status === 201 && payload.changed === true && payload.written === true
+      || params.requireNew === false && res.status === 200 && payload.changed === false && payload.written === false)
   ) {
     throw new RegisterGoalAgentError('Unverified agent registration response', res.status, 'unverified_response');
   }
-  const registeredAgents = payload.registered_agents
-    .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
-    .map(item => item.trim());
   return {
     goalId: params.goalId,
-    agentId: payload.agent_id.trim(),
-    registeredAgents,
+    agentId: payload.agent_id,
+    registeredAgents: payload.registered_agents,
     changed: payload.changed === true,
     written: payload.written === true,
   };
 }
+
+export interface ManagedLaunchOption { value: string; label: string; effort?: string }
+
+/** Only the local owner sees the reviewed link between a native account and a Core executor. */
+export async function fetchReviewedModels(
+  executorId: string, token: string | undefined, signal: AbortSignal,
+): Promise<ManagedLaunchOption[] | null> {
+  if (getLoopxHostId()) return null;
+  const agents = await fetchGoalCapabilities(token, signal);
+  const matches = agents.filter(a => a.available && a.goalAgentId === executorId && a.reviewedLaunch?.executorId === executorId);
+  if (getLoopxHostId() || matches.length !== 1 || !modelValue(matches[0]?.agent)) return null;
+  const endpoint = '/api/agents/' + encodeURIComponent(matches[0].agent) + '/models?refresh=1';
+  const response = await fetch(endpoint, { headers: { Authorization: `Bearer ${token ?? ''}` }, signal });
+  if (!response.ok) throw new OriginalConversationReadError(response.status);
+  const models: unknown = await response.json();
+  signal.throwIfAborted();
+  if (getLoopxHostId() || !Array.isArray(models)) throw new ManagedDirectoryChanged();
+  const choices: ManagedLaunchOption[] = [];
+  for (const model of models) {
+    if (!object(model) || !modelValue(model.id)) continue;
+    const label = modelValue(model.label) ? model.label : model.id;
+    if (Array.isArray(model.efforts) && model.efforts.length) {
+      for (const effort of new Set(model.efforts)) {
+        if (modelValue(effort)) choices.push({ value: model.id, label: label + ' · ' + effort, effort });
+      }
+    } else if (!model.efforts || Array.isArray(model.efforts)) choices.push({ value: model.id, label });
+  }
+  return choices;
+}
+
+/** Discovery may open a temporary adapter. Only request it for an explicit picker action. */
+export async function fetchManagedModels(
+  goalId: string, executorId: string, token: string | undefined, signal: AbortSignal,
+): Promise<ManagedLaunchOption[] | null> {
+  const res = await fetch(loopxApiPath('/api/loopx/api/chat/agent-model-options'), {
+    method: 'POST', signal,
+    headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ goal_id: goalId, agent_id: executorId }),
+  });
+  const data: unknown = await res.json();
+  if (!res.ok || !object(data) || data.ok !== true || data.schema_version !== 'loopx_chat_agent_model_options_v1'
+    || data.agent_id !== executorId) throw new Error('Unverified model catalogue');
+  if (data.supported === false) return null;
+  if (data.supported !== true || !object(data.model) || !Array.isArray(data.model.options)) {
+    throw new Error('Invalid model catalogue');
+  }
+  const choices = new Map<string, ManagedLaunchOption>();
+  for (const option of data.model.options) {
+    if (!object(option) || !modelValue(option.value) || choices.has(option.value)) continue;
+    choices.set(option.value, { value: option.value, label: modelValue(option.label) ? option.label : option.value });
+  }
+  if (!choices.size) throw new Error('Empty model catalogue');
+  return [...choices.values()];
+}
+
+function validSubscriptionSlot(value: unknown): value is string {
+  return typeof value === 'string' && value !== 'openai-api' && /^[a-z][a-z0-9-]{0,23}$/.test(value);
+}
+
+export async function fetchManagedSubscriptions(token: string | undefined, signal: AbortSignal) {
+  const { slots } = await get('/api/loopx/api/chat/managed-subscriptions', token, signal);
+  if (!Array.isArray(slots) || slots.length > 16 || !slots.every(validSubscriptionSlot)) {
+    throw new ManagedSubscriptionError();
+  }
+  return [...new Set(slots)].map(value => ({ value, label: value }));
+}
+
+export class ManagedSubscriptionError extends Error {}
+export class ManagedDirectoryChanged extends OriginalSessionUnavailableError {}
+export class ManagedModelMismatchError extends OriginalSessionUnavailableError {}
 
 /** Open or resume a Core `managed_runtime` session for a registered Goal employee. */
 export async function startManagedSession(params: {
   goalId: string;
   managedAgentId: string;
   executorId?: string;
+  modelId?: string;
+  effort?: string;
+  subscriptionSlot?: string;
+  expectedInstance?: string | null;
+  requireNew?: boolean;
   token?: string;
   signal: AbortSignal;
 }): Promise<OriginalConversation> {
+  let expectedInstance = params.expectedInstance;
   const body: Record<string, unknown> = {
     goal_id: params.goalId,
     managed_agent_id: params.managedAgentId,
     mode: 'resume_latest',
   };
   if (params.executorId && params.executorId.trim()) body.agent_id = params.executorId.trim();
+  const slot = params.subscriptionSlot;
+  const creating = params.requireNew || slot !== undefined;
+  if (creating) {
+    if (slot !== undefined && (!body.agent_id || !validSubscriptionSlot(slot))) throw new ManagedSubscriptionError();
+    if (!body.agent_id) throw new OriginalSessionUnavailableError();
+    // Empty lists already carry a lifetime. After registration we may need
+    // to look it up. Pinned launches also recheck account availability.
+    if (expectedInstance === undefined || slot !== undefined) {
+      const endpoint = loopxApiPath(base);
+      const [directory, options] = await Promise.all([
+        readManagedDirectory(params.goalId, params.managedAgentId, params.token, params.signal),
+        slot === undefined ? [] : fetchManagedSubscriptions(params.token, params.signal),
+      ]);
+      params.signal.throwIfAborted();
+      if (endpoint !== loopxApiPath(base)) throw new OriginalSessionUnavailableError();
+      if (expectedInstance !== undefined && expectedInstance !== directory.instance) throw new ManagedDirectoryChanged();
+      if (directory.rows.length && params.requireNew) throw new ManagedDirectoryChanged();
+      if (directory.rows.length || (slot !== undefined && !options.some(option => option.value === slot))) {
+        throw new ManagedSubscriptionError();
+      }
+      expectedInstance = directory.instance;
+    }
+    // Core checks the whole member directory under lock, across executors.
+    body.mode = 'new';
+    if (slot !== undefined) body.subscription_slot = slot;
+    body.if_no_managed_session = { goal_instance_id: expectedInstance, ...(slot === undefined ? { subscription_slot: null } : {}) };
+  }
+  if (params.modelId !== undefined) {
+    if (!body.agent_id || !modelValue(params.modelId)) throw new ManagedModelMismatchError();
+    body.agent_model_id = params.modelId;
+  }
+  if (params.effort !== undefined) {
+    if (!params.modelId || !modelValue(params.effort)) throw new ManagedModelMismatchError();
+    body.agent_reasoning_effort = params.effort;
+  }
   const res = await fetch(loopxApiPath(base), {
     method: 'POST',
     signal: params.signal,
@@ -350,19 +582,102 @@ export async function startManagedSession(params: {
   });
   const payload: unknown = await res.json().catch(() => null);
   if (!res.ok || !object(payload) || payload.ok !== true || !object(payload.session)) {
+    if (params.requireNew && res.status === 409 && object(payload)
+      && payload.error_code === 'managed_session_conflict') throw new ManagedDirectoryChanged();
+    if (slot !== undefined && res.status === 409) throw new ManagedSubscriptionError();
+    if (object(payload) && payload.error_code === 'model_auth_unavailable') throw new ManagedSubscriptionError();
     const message = object(payload) && typeof payload.error === 'string' && payload.error.trim()
       ? payload.error.trim()
       : 'Could not start managed session';
     throw new Error(message);
   }
   const session = payload.session;
+  if ((payload.session_id != null && payload.session_id !== session.session_id)
+    || (payload.goal_id != null && payload.goal_id !== params.goalId)
+    || session.status === 'resume_failed') {
+    throw new OriginalSessionUnavailableError('Unverified session');
+  }
   const instance = session.goal_instance_id === null || typeof session.goal_instance_id === 'string'
     ? session.goal_instance_id
     : null;
   if (!matches(session, params.goalId, params.managedAgentId, instance)) {
-    throw new Error('Unverified managed session');
+    throw new OriginalSessionUnavailableError('Unverified managed session');
   }
-  return parseOriginalRow(session, params.goalId, params.managedAgentId, instance);
+  const opened = parseOriginalRow(session, params.goalId, params.managedAgentId, instance);
+  if ((payload.agent_id != null && payload.agent_id !== opened.executorId)
+    || (expectedInstance !== undefined && instance !== expectedInstance)
+    || (params.executorId?.trim() && (opened.executorId !== params.executorId.trim()
+      || (session.agent_id != null && session.agent_id !== opened.executorId)))) {
+    throw new OriginalSessionUnavailableError('Unverified executor');
+  }
+  if (params.modelId !== undefined && (opened.modelId !== params.modelId
+    || (payload.agent_model_id != null && payload.agent_model_id !== params.modelId)
+    || (session.requested_agent_model_id != null && session.requested_agent_model_id !== params.modelId))) {
+    throw new ManagedModelMismatchError();
+  }
+  if (params.effort !== undefined && (opened.effort !== params.effort
+    || (payload.agent_reasoning_effort != null && payload.agent_reasoning_effort !== params.effort)
+    || (session.requested_agent_reasoning_effort != null && session.requested_agent_reasoning_effort !== params.effort))) {
+    throw new ManagedModelMismatchError();
+  }
+  if (slot !== undefined && (res.status !== 201 || payload.resumed !== false || opened.subscriptionSlot !== slot)) {
+    throw new ManagedSubscriptionError();
+  }
+  if (creating && slot === undefined && (res.status !== 201 || payload.resumed !== false
+    || session.subscription_slot != null)) {
+    throw new ManagedDirectoryChanged();
+  }
+  return opened;
+}
+
+// Re-read only the new receiver. A later snapshot must never replace the creation timestamp.
+export async function verifyManagedLaunch(
+  created: OriginalConversation, unrestricted: boolean, token: string | undefined, signal: AbortSignal, activated = false,
+): Promise<string> {
+  const { goalId, agentId, sessionId, updatedAt } = created;
+  if (!updatedAt?.trim() || created.status !== 'ready' || created.activeTurnId) throw new ManagedDirectoryChanged();
+  const endpoint = loopxApiPath(base);
+  const { rows } = await readManagedDirectory(goalId, agentId, token, signal, undefined, sessionId);
+  signal.throwIfAborted();
+  const [current] = rows;
+  if (endpoint !== loopxApiPath(base) || rows.length !== 1 || !current || current.sessionId !== sessionId
+    || current.instance !== created.instance || current.executorId !== created.executorId
+    || (activated
+      ? !current.continueGoal || (current.status !== 'ready' && current.status !== 'busy')
+      : current.continueGoal || current.updatedAt !== updatedAt || current.status !== 'ready' || current.activeTurnId)
+    || current.modelId !== created.modelId || current.effort !== created.effort || current.subscriptionSlot !== created.subscriptionSlot
+    || (unrestricted ? current.unrestricted?.confirmed !== true : !!current.unrestricted)) {
+    throw new ManagedDirectoryChanged();
+  }
+  return updatedAt;
+}
+
+/** Confirm the exact receiver even when the first write's reply was lost.
+ * Never issue a second write or interpret another caller's success as our own. */
+export async function enableManagedLaunch(
+  session: OriginalConversation, unrestricted: boolean, token: string | undefined, signal: AbortSignal, stamp: string,
+) {
+  const endpoint = loopxApiPath(base);
+  try {
+    await configureManagedContinuation(session, token, signal, { continueGoal: true, initialStamp: stamp });
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof ManagedDirectoryChanged || endpoint !== loopxApiPath(base)) throw error;
+    if (!(await inspectManagedTurn(session, token, signal))?.continueGoal) throw error;
+  }
+  signal.throwIfAborted();
+  if (endpoint !== loopxApiPath(base)) throw new ManagedDirectoryChanged();
+  try {
+    await verifyManagedLaunch(session, unrestricted, token, signal, true);
+  } catch {
+    signal.throwIfAborted();
+    throw new ManagedDirectoryChanged();
+  }
+}
+
+function matchesContinuation(reply: Row, target: OriginalConversation): boolean {
+  return reply.session_id === target.sessionId && reply.managed_agent_id === target.agentId
+    && typeof reply.continue_goal === 'boolean';
 }
 
 /** Inspect governed `loopx turn` availability and continuation settings for one Core session. */
@@ -373,11 +688,11 @@ export async function inspectManagedTurn(
 ): Promise<ManagedTurnControlState | null> {
   const path = `${base}/${encodeURIComponent(target.sessionId)}/native-turn?${new URLSearchParams({ agent_id: target.agentId })}`;
   const res = await get(path, token, signal);
-  if (res.session_id !== target.sessionId || typeof res.available !== 'boolean') return null;
+  if (!matchesContinuation(res, target) || typeof res.available !== 'boolean') return null;
   const replyRoutes = normalizeRouteList(res.reply_route, res.reply_routes);
   const observed = res.continuation;
   const timestamp = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v < 8.64e15 ? v : null;
-  const continuation = res.continue_goal === true && res.managed_agent_id === target.agentId
+  const continuation = res.continue_goal === true
     && object(observed) && typeof observed.state === 'string' ? {
       state: observed.state,
       nextAt: timestamp(observed.next_eligible_at_ms),
@@ -394,11 +709,22 @@ export async function inspectManagedTurn(
     reason: typeof res.reason === 'string' && res.reason.trim() ? res.reason.trim() : null,
     continueGoal: res.continue_goal === true,
     ...(res.message_read_only === true && res.managed_agent_id === target.agentId ? { messageReadOnly: true } : {}),
-    ...(res.can_prepare_continuation === true && res.managed_agent_id === target.agentId ? { canPrepare: true } : {}),
+    ...(res.can_prepare_continuation === true ? { canPrepare: true } : {}),
     ...(continuation ? { continuation } : {}),
     replyRoute: replyRoutes[0] ?? null,
     replyRoutes,
   };
+}
+
+function verifyNativeTurn(
+  turn: unknown, target: OriginalConversation, operationId: string, todoId: string | null,
+): asserts turn is Row & { turn_id: string; status: string } {
+  if (!object(turn) || turn.session_id !== target.sessionId || turn.origin !== 'native_loopx' || turn.loopx_execution !== true
+    || turn.client_turn_id !== 'managed.' + operationId || typeof turn.turn_id !== 'string' || !turn.turn_id
+    || typeof turn.status !== 'string' || !object(turn.loopx_request)) throw new Error('Invalid managed turn');
+  const {actor, operation, todo_id} = turn.loopx_request;
+  if (!object(actor) || actor.goal_id !== target.goalId || actor.session_id !== target.sessionId || actor.agent_id !== target.agentId
+    || actor.goal_instance_id !== target.instance || operation !== 'native_turn' || todo_id !== todoId) throw new Error('Managed identity mismatch');
 }
 
 /** Submit one governed `loopx turn` on a managed Core session. */
@@ -407,20 +733,45 @@ export async function runManagedTurn(
   token: string | undefined,
   signal: AbortSignal,
   operationId: string,
+  initialStamp?: string,
 ): Promise<{ turnId: string; status: string; eventsPath: string }> {
+  if (initialStamp !== undefined && (!initialStamp.trim() || initialStamp !== target.updatedAt)) {
+    throw new ManagedDirectoryChanged();
+  }
   const path = `${base}/${encodeURIComponent(target.sessionId)}/native-turn`;
-  const res = await fetch(loopxApiPath(path), {
+  const endpoint = loopxApiPath(path);
+  const post = () => fetch(endpoint, {
     method: 'POST',
     signal,
     headers: {
       Authorization: `Bearer ${token ?? ''}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ agent_id: target.agentId, operation_id: operationId }),
+    body: JSON.stringify({
+      agent_id: target.agentId, operation_id: operationId, if_session_updated_at: initialStamp,
+    }),
   });
-  const payload: unknown = await res.json().catch(() => null);
-  if (!res.ok || !object(payload) || payload.ok !== true || !object(payload.turn)) {
-    if (res.status === 409 && object(payload) && payload.error_code === 'managed_turn_unavailable') {
+  let res: Response | undefined;
+  let payload: unknown;
+  try {
+    res = await post();
+    payload = await res.json();
+  } catch (error) {
+    // A lost first receipt may hide a committed turn. Reconcile only the original
+    // operation on this host. Never repeat the POST without its precondition.
+    signal.throwIfAborted();
+    if (initialStamp === undefined || endpoint !== loopxApiPath(path) || (res && !res.ok)) throw error;
+    const query = new URLSearchParams({ agent_id: target.agentId, operation_id: operationId });
+    const observed = await get(path + '?' + query, token, signal);
+    if (endpoint !== loopxApiPath(path) || observed.managed_agent_id !== target.agentId
+      || !Array.isArray(observed.registered_agents) || !observed.registered_agents.includes(target.agentId)) {
+      throw new ManagedDirectoryChanged();
+    }
+    res = undefined;
+    payload = observed;
+  }
+  if ((res && !res.ok) || !object(payload) || payload.ok !== true || !object(payload.turn)) {
+    if (res?.status === 409 && object(payload) && payload.error_code === 'managed_turn_unavailable') {
       throw new OriginalTaskDeclined(
         typeof payload.error === 'string' && payload.error.trim() ? payload.error.trim() : 'Managed turn declined',
       );
@@ -431,6 +782,12 @@ export async function runManagedTurn(
     throw new Error(message);
   }
   const turn = payload.turn;
+  if (initialStamp !== undefined) {
+    if (payload.session_id !== target.sessionId || (res && typeof payload.created !== 'boolean')) {
+      throw new ManagedDirectoryChanged();
+    }
+    verifyNativeTurn(turn, target, operationId, null);
+  }
   const turnId = typeof turn.turn_id === 'string' ? turn.turn_id.trim() : '';
   if (!turnId || turn.session_id !== target.sessionId) throw new Error('Invalid managed turn acknowledgement');
   return {
@@ -445,7 +802,7 @@ export async function configureManagedContinuation(
   target: OriginalConversation,
   token: string | undefined,
   signal: AbortSignal,
-  opts: { continueGoal: boolean; replyRoute?: string | null; replyRoutes?: string[] },
+  opts: { continueGoal: boolean; replyRoute?: string | null; replyRoutes?: string[]; initialStamp?: string },
 ): Promise<ManagedTurnControlState> {
   const path = `${base}/${encodeURIComponent(target.sessionId)}/native-turn`;
   const routes = normalizeRouteList(opts.replyRoute, opts.replyRoutes);
@@ -464,6 +821,12 @@ export async function configureManagedContinuation(
     agent_id: target.agentId,
     continue_goal: opts.continueGoal,
   };
+  if (opts.initialStamp !== undefined) {
+    if (!opts.continueGoal || !opts.initialStamp.trim() || opts.initialStamp !== target.updatedAt || routes.length) {
+      throw new ManagedDirectoryChanged();
+    }
+    primaryBody.if_session_updated_at = opts.initialStamp;
+  }
   if (opts.continueGoal && routes.length > 1) {
     primaryBody.reply_routes = routes;
   } else if (opts.continueGoal && routes.length === 1) {
@@ -480,11 +843,17 @@ export async function configureManagedContinuation(
     });
   }
   const payload: unknown = await res.json().catch(() => null);
-  if (!res.ok || !object(payload) || payload.ok !== true) {
-    const message = object(payload) && typeof payload.error === 'string' && payload.error.trim()
-      ? payload.error.trim()
-      : 'Could not update continuation settings';
-    throw new Error(message);
+  // Preserve an explicit refusal even if the body was truncated. Only an
+  // ambiguous transport failure can be reconciled from live session state.
+  if (!res.ok || !object(payload) || payload.ok !== true || !matchesContinuation(payload, target)
+    || payload.continue_goal !== opts.continueGoal) {
+    if (opts.initialStamp !== undefined && res.status < 500 && (!res.ok || payload !== null)) {
+      throw new ManagedDirectoryChanged();
+    }
+    if (!res.ok && object(payload) && payload.ok !== true && typeof payload.error === 'string' && payload.error.trim()) {
+      throw new Error(payload.error.trim());
+    }
+    throw new Error();
   }
   const savedRoutes = normalizeRouteList(payload.reply_route, payload.reply_routes);
   return {
@@ -625,12 +994,7 @@ export async function originalTaskTurn(target: OriginalConversation, token: stri
     turn = ack.turn;
   }
   if (turn === null) return null;
-  if (!object(turn) || turn.session_id !== target.sessionId || turn.origin !== 'native_loopx' || turn.loopx_execution !== true
-    || turn.client_turn_id !== 'managed.' + attempt.operation || typeof turn.turn_id !== 'string' || !turn.turn_id
-    || typeof turn.status !== 'string' || !object(turn.loopx_request)) throw new Error('Invalid managed turn');
-  const {actor, operation, todo_id} = turn.loopx_request;
-  if (!object(actor) || actor.goal_id !== target.goalId || actor.session_id !== target.sessionId || actor.agent_id !== target.agentId
-    || actor.goal_instance_id !== target.instance || operation !== 'native_turn' || todo_id !== attempt.todo) throw new Error('Managed identity mismatch');
+  verifyNativeTurn(turn, target, attempt.operation, attempt.todo);
   const native = object(turn.response) && turn.response.native_loopx;
   const validation = object(native) && object(native.validation) && native.validation;
   const lineage = object(native) && object(native.receipt) && native.receipt.lineage;

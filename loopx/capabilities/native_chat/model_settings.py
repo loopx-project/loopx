@@ -253,7 +253,9 @@ def observed_model_settings(adapter: ChatRuntimeAdapter, requested_effort: str |
         confirmed_model
         and (
             isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, AntigravityAdapter))
-            or (isinstance(adapter, OarChatAdapter) and adapter.runtime_id == "grok")
+            or (isinstance(adapter, OarChatAdapter) and (
+                adapter.runtime_id == "grok" or adapter.permission_mode == "unrestricted_explicit"
+            ))
         )
         and adapter.current_model_id != confirmed_model
     ):

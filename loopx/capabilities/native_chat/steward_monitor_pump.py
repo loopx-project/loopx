@@ -14,11 +14,11 @@ import re
 import time
 from typing import Protocol, TypeVar
 
-from ...chat_store import scheduled_task_completion_request
 from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...control_plane.projects.registry_codec import load_registry
 from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due, monitor_todo_next_due_at
 from ...registry import registry_goals
+from .managed_session_poll import idle_for_poll, launching_goals, poll_continuation_only, prioritize_deferred
 from .steward_commands import native_agent_todos, native_goal_periodic_report_config
 from .steward_managed_mode import StewardManagedMode
 from .steward_monitor_turns import (
@@ -300,7 +300,10 @@ class _WitnessCtx:
         )
 
     def clear(self, failure_key: str) -> None:
-        _clear_failure(self.cache, self.failures, failure_key, witnesses=self.witnesses)
+        if failure_key:
+            self.cache.pop(failure_key, None)
+            self.failures.pop(failure_key, None)
+            self.witnesses.pop(failure_key, None)
 
     def fail(self, failure_key: str, base_message: str, exc: BaseException, *, stage: str, throttle_key: str = "", todo_id: str = "", target_key: str = "") -> None:
         _record_session_failure(
@@ -312,18 +315,6 @@ class _WitnessCtx:
 
 def _any_session_failure_active(cache: dict[str, float], session_id: str, now_mono: float) -> bool:
     return any(_failure_active(cache, _failure_key(lane, session_id), now_mono) for lane in _SESSION_FAILURE_LANES)
-
-
-def _clear_failure(
-    cache: dict[str, float], failures: dict[str, tuple[int, str]], failure_key: str,
-    *, witnesses: dict[str, _WitnessRecord] | None = None,
-) -> None:
-    if not failure_key:
-        return
-    cache.pop(failure_key, None)
-    failures.pop(failure_key, None)
-    if witnesses is not None:
-        witnesses.pop(failure_key, None)
 
 
 def _record_failure(
@@ -354,13 +345,14 @@ def wake_managed_continuation(controller: StewardControllerProtocol, session_id:
     if should_wake_managed_continuation(turn):
         cache: dict[str, float] = _ensure_dict_cache(controller, "_steward_monitor_next_check")
         cache.pop("session." + session_id, None)
+        cache.pop("stagger." + session_id, None)
 
 
 def clear_steward_monitor_check_hints(controller: StewardControllerProtocol, owner_key: str) -> None:
     """Reset ephemeral pump throttle and failure-backoff hints for one owner."""
     exact_keys = {
-        owner_key, f"session.{owner_key}",
-        *(_failure_key(lane, owner_key) for lane in ("binding", "report", *_SESSION_FAILURE_LANES)),
+        owner_key, f"session.{owner_key}", f"stagger.{owner_key}",
+        *(_failure_key(lane, owner_key) for lane in ("binding", "report", "continuation.session", *_SESSION_FAILURE_LANES)),
     }
     prefixes = (f"failure.monitor.{owner_key}.", f"failure.advancement.{owner_key}.")
     for attr in ("_steward_monitor_next_check", "_steward_monitor_failure_state", "_steward_monitor_failure_witnesses"):
@@ -518,7 +510,7 @@ def _process_steward_binding(
     advancement_dispatched = False
     if fg_can_dispatch:
         for adv in service.runnable_advancement_todos(actor, todos=todos):
-            turn_id_token = resolve_advancement_turn_id(controller.store, actor, adv)
+            turn_id_token = resolve_advancement_turn_id(controller.store, actor, adv, controller=controller)
             if turn_id_token is None:
                 continue
             adv_todo_id = str(adv["todo_id"])
@@ -553,37 +545,27 @@ def _process_managed_session(
     witnesses: dict[str, _WitnessRecord],
     changed: list[dict[str, object]],
 ) -> None:
-    from .managed_goal_continuation import reconcile_inbox
     from .steward_managed_mode import ManagedSessionTurn
 
-    session_id = str(session["session_id"])
-    managed_agent_id = session.get("managed_agent_id")
-    active_turn_id = session.get("active_turn_id")
-    if not managed_agent_id or session.get("status") == "closed":
-        return
-    if isinstance(active_turn_id, str) and active_turn_id:
-        turn = controller.store.load_turn(session_id, active_turn_id)
-        if turn is not None and scheduled_task_completion_request(turn) is not None:
-            controller.recover_exited_turn(session_id, active_turn_id)
-        elif turn and session.get("continue_goal") is True:
-            observations = _ensure_dict_cache(controller, "_managed_inbox_live_observations")
-            reconcile_inbox(controller, session_id, running=(turn, observations))
-        return
-    if session.get("continue_goal") is True:
-        reconcile_inbox(controller, session_id)
-    if controller.store.queued_turns(session_id):
+    session_id, managed_agent_id = str(session["session_id"]), session.get("managed_agent_id")
+    key, deferred = "session." + session_id, "stagger." + session_id
+    if not idle_for_poll(controller, session, _ensure_dict_cache(controller, "_managed_inbox_live_observations")):
+        cache.pop(deferred, None)
         return
     now_mono = time.monotonic()
-    key = "session." + session_id
-    if cache.get(key, 0) > now_mono:
+    session_goal_id = str(session["goal_id"])
+    goal_fail_key = _failure_key("continuation.session", session_id)
+    enrolled = session.get("continue_goal") is True
+    continuation_only = poll_continuation_only(
+        cache, key, deferred, now_mono, _DEFAULT_POLL_INTERVAL_SECONDS, enrolled=enrolled,
+        held=session_goal_id in launching, retry_at=cache.get(goal_fail_key, 0))
+    if continuation_only is None:
         return
-    cache[key] = now_mono + _DEFAULT_POLL_INTERVAL_SECONDS
     service = ManagedSessionTurn(controller)
     from .managed_worktree import admit_idle_request
     request = admit_idle_request(service, session_id, str(managed_agent_id))
-    session_goal_id = str(session["goal_id"])
     wctx = _WitnessCtx(controller, cache, failures, witnesses, now_mono, [session_id], session_goal_id)
-    report_config = native_goal_periodic_report_config(controller, session_goal_id)
+    report_config = {} if continuation_only else native_goal_periodic_report_config(controller, session_goal_id)
     route_ref = "managed-session:" + session_id
     calendar_fail_key = _failure_key("calendar.session", session_id)
     if report_config.get("enabled") is True and report_config.get("profile_preset") == "session-task" and report_config.get("route_ref") == route_ref and not wctx.active(calendar_fail_key):
@@ -593,6 +575,7 @@ def _process_managed_session(
             accepted, created = SessionCalendarTasks(controller).frontier(session_id)
             wctx.clear(calendar_fail_key)
             if created:
+                cache.pop(deferred, None)
                 changed.append(_coerce_dict(accepted))
                 return
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
@@ -605,18 +588,21 @@ def _process_managed_session(
             accepted, created = ManagedSessionReports(controller).frontier(session_id)
             wctx.clear(report_fail_key)
             if created:
+                cache.pop(deferred, None)
                 changed.append(_coerce_dict(accepted))
                 return
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             wctx.fail(report_fail_key, "A managed Session report is unavailable; its original window and other work are retained", exc, stage="managed_report")
-    goal_fail_key = _failure_key("continuation.session", session_id)
-    if session.get("continue_goal") is True and session_goal_id in launching:
-        # Leave time-bound calendars, explicit watches and user interactions independent.
-        from .managed_goal_continuation import record_check
-        record_check(controller, session_id, "checking")
-    elif session.get("continue_goal") is True and not wctx.active(goal_fail_key):
+    backed_off = enrolled and wctx.active(goal_fail_key)
+    if enrolled and (backed_off or session_goal_id in launching):
+        from .managed_goal_continuation import record_deferred_check
+        cache[deferred] = now_mono + _DEFAULT_POLL_INTERVAL_SECONDS
+        if not backed_off:
+            record_deferred_check(controller, session_id)
+    elif enrolled:
         from .managed_goal_continuation import advance_idle_session, continuation_status, record_check
 
+        cache.pop(deferred, None)
         try:
             accepted = advance_idle_session(service, request["actor"])
             wctx.clear(goal_fail_key)
@@ -637,6 +623,8 @@ def _process_managed_session(
             if continuation_status(controller, session)["state"] != "workspace_required":
                 record_check(controller, session_id, "admission_failed")
             wctx.fail(goal_fail_key, "The original employee could not continue its Goal", exc, stage="managed_continuation")
+    if continuation_only:
+        return
     watch_fail_key, watch_target_key = _failure_key("watch.session", session_id), "managed-session-watch." + session_id
     if wctx.active(watch_fail_key, target_key=watch_target_key):
         return
@@ -660,6 +648,7 @@ def _process_managed_session(
         )
         wctx.clear(watch_fail_key)
         if created:
+            cache.pop(deferred, None)
             changed.append(_coerce_dict(accepted))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         wctx.fail(watch_fail_key, "A managed Session watch is unavailable; its original task and deadline are retained", exc, stage="managed_session_watch", target_key=watch_target_key)
@@ -671,6 +660,7 @@ def pump_steward_monitors(
     cancelled: _CancelCheck = lambda: False,
 ) -> list[dict[str, object]]:
     """One cheap frontier check in the existing host; never consume messages."""
+    from ...chat_runtime import ChatTurnAcceptanceUnavailableError
     if controller.closed.is_set() or cancelled():
         return []
     changed = pump_managed_session_monitors(controller, cancelled=cancelled)
@@ -707,6 +697,8 @@ def pump_steward_monitors(
         try:
             _process_steward_binding(controller, service, binding, cache=cache, failures=failures, witnesses=witnesses, fg_checked=fg_checked, changed=changed)
             wctx.clear(binding_fail_key)
+        except ChatTurnAcceptanceUnavailableError:
+            continue
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             # One unreadable conversation or unavailable provider must not starve other monitors.
             wctx.fail(binding_fail_key, "A native steward monitor is unavailable; original work retained", exc, stage="steward_binding", throttle_key=throttle_key)
@@ -717,12 +709,14 @@ def pump_managed_session_monitors(
     controller: StewardControllerProtocol, *, cancelled: _CancelCheck = lambda: False,
 ) -> list[dict[str, object]]:
     """Advance enrolled Goals and explicit session watches on the existing host."""
+    from ...chat_runtime import ChatTurnAcceptanceUnavailableError
+    from .turn_release import session_owner
     changed: list[dict[str, object]] = []
     cache: dict[str, float] = _ensure_dict_cache(controller, "_steward_monitor_next_check")
     failures: dict[str, tuple[int, str]] = _ensure_dict_cache(controller, "_steward_monitor_failure_state")
     witnesses: dict[str, _WitnessRecord] = _ensure_dict_cache(controller, "_steward_monitor_failure_witnesses")
     sessions = list(controller.store.list_sessions())
-    from .managed_goal_continuation import launching_goals
+    prioritize_deferred(sessions, cache)
     launching = launching_goals(controller.store, sessions, hold_seconds=2 * _DEFAULT_POLL_INTERVAL_SECONDS)
     for session in sessions:
         if cancelled():
@@ -737,9 +731,16 @@ def pump_managed_session_monitors(
         if wctx.active(admit_fail_key, throttle_key=session_throttle_key):
             continue
         try:
-            _process_managed_session(controller, session, launching=launching,
-                                     cache=cache, failures=failures, witnesses=witnesses, changed=changed)
+            if not session.get("managed_agent_id"):
+                continue
+            # A draining peer still owns live Inbox delivery and recovery.
+            # Defer only its Session, before recording any admission evidence.
+            with session_owner(controller, session_id):
+                _process_managed_session(controller, session, launching=launching,
+                                         cache=cache, failures=failures, witnesses=witnesses, changed=changed)
             wctx.clear(admit_fail_key)
+        except ChatTurnAcceptanceUnavailableError:
+            continue
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             if session_id and session.get("continue_goal") is True:
                 from .managed_goal_continuation import record_check

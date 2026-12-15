@@ -773,6 +773,7 @@ export class Store {
     `);
     if (!indexed) this.indexText();
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_turn_text_ts ON turn_text(ts)');
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_turn_text_assistant ON turn_text(thread_id, ts) WHERE role = 'assistant'");
     this.telemetry = new Telemetry(this.db);
     this.activity = new Activity(this.db);
     this.mcpEntries = new McpRegistry(this.db);

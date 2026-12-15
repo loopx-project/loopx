@@ -319,6 +319,7 @@ interface Props {
   /** Interrupt the running turn and send this waiting message next. */
   onSendQueuedNow: (id: string) => void;
   /** Text to put back in the box, such as messages that were waiting when the user pressed stop. */
+  discussion?: { prefix: string; consumed: () => void };
   restore: { text: string; nonce: number; mentions?: AgentMention[] } | null;
   /** A passage noted out of a message, to go along with what is typed. Each one adds to the list. */
   note: (DraftNote & { nonce: number }) | null;
@@ -400,6 +401,7 @@ export function Composer({
   onEditQueued,
   onSendQueuedNow,
   restore,
+  discussion,
   note,
   onNoteConsumed,
   onNotesChange,
@@ -747,6 +749,25 @@ export function Composer({
       keepDraft(draftKey, draft);
     };
   }, [draftKey, draftGeneration]);
+
+  // Apply only after restoring this thread's draft. Keep its attachments and mentions intact.
+  const focusEnd = useRef(false);
+  useEffect(() => {
+    if (!discussion) return;
+    const { prefix } = discussion;
+    const current = draftRef.current.text;
+    const line = prefix + '\n';
+    focusEnd.current = true;
+    updateDraft({ text: current.startsWith(line) ? current : line + current });
+    discussion.consumed();
+  }, [discussion]);
+  useLayoutEffect(() => {
+    const input = ref.current;
+    if (!input || !focusEnd.current) return;
+    focusEnd.current = false;
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  });
 
   const takeDraft = (): string => {
     if (sendingRef.current) return '';
