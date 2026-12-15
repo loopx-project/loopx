@@ -389,6 +389,11 @@ def test_minimum_interval_defers_even_authorized_repair(monkeypatch):
 def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(monkeypatch):
     from unittest.mock import Mock
 
+    from loopx.capabilities.native_chat import managed_history
+
+    # This in-memory store has one prior choice and no terminal headers on disk.
+    monkeypatch.setattr(managed_history, "managed_history",
+                        lambda *_: managed_history.ManagedHistory(attempt_count=1))
     service = Mock()
     service.controller._managed_continuation_checks = {}
     service.controller.registry_path = None
