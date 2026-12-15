@@ -310,6 +310,7 @@ test('initial member defaults auto-continue on when continueGoal is true while k
   assert.equal(applies[0].proposalId, 'review-3');
   assert.equal(applies[0].managedAgentId, 'cart-reviewer');
   assert.equal(uncertain, true);
+  await act(async () => ui.unmount());
 });
 
 test('GoalConfirm respects continueGoal=false, manual opt-out across refresh, and agent switches with initialCapabilities', async ctx => {
@@ -397,6 +398,7 @@ test('GoalConfirm respects continueGoal=false, manual opt-out across refresh, an
   assert.equal(toggle().props['aria-checked'], false);
   await pickAgent('claude');
   assert.equal(ui.root.findAllByProps({ role: 'switch' }).length, 0);
+  await act(async () => ui.unmount());
 });
 
 test('a local initial member never follows a host switch or accepts an incomplete receipt', async ctx => {
@@ -472,4 +474,5 @@ test('GoalPermissionPicker hosts auto-continue progressively inside its menu and
   assert.equal(disabledItem.props['aria-checked'], false);
   assert.equal(disabledItem.props.disabled, true);
   assert.equal(disabledItem.props.title, 'Requires workspace write permission');
+  await act(async () => ui.unmount());
 });
