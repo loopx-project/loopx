@@ -142,6 +142,13 @@ test('recovery stays with the original native answer, session and lifetime', () 
     { created_at: request.created_at }]) {
     assert.equal(check(answer, { messages: [request, answer, { ...summary, ...bad }] }).evidenceSummary, undefined);
   }
+  const independent = { ...answer, progress_summary: 'Saved at the original Turn.' };
+  const projected = (row: object) => check(row, { messages: [request, row] });
+  assert.equal(projected(independent).evidenceSummary, independent.progress_summary);
+  assert.equal(check(independent).evidenceSummary, summary.text);
+  for (const bad of [{ progress_recovered: false }, { session_id: 'other' }, { message_id: 'other' }]) {
+    assert.notEqual(projected({ ...independent, ...bad }).evidenceSummary, independent.progress_summary);
+  }
   const lockFailure = { ...terminal, response: { native_loopx: { ok: false } } };
   assert.equal(check({ ...answer, progress_recovered: false }, { turns: [lockFailure] }).status, 'failed');
   assert.equal(check(answer, { turns: [lockFailure] }).progressRecovered, true);

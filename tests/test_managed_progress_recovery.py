@@ -175,7 +175,7 @@ def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_
     assert capture.read_bytes() == saved
 
 
-def _check_recovered_view(store, runtime, turn):
+def _check_recovered_view(store, runtime, turn, *, independent=False):
     """The original turn and receipt stay intact across owner, registered and replay reads."""
     import http.client
     import hashlib
@@ -215,15 +215,29 @@ def _check_recovered_view(store, runtime, turn):
             }), {"X-LoopX-Managed-History": json.dumps(actor.get("goal_instance_id"))})
             assert plain["messages"] == registered["history"]["messages"]
             assert [row["message_id"] for row in plain["messages"]] == [row["message_id"] for row in saved]
-            old, summary = [row for row in plain["messages"] if row.get("turn_id") == tid and row["role"] == "agent"]
+            old, *later = [row for row in plain["messages"] if row.get("turn_id") == tid and row["role"] == "agent"]
             assert old["message_id"] == f"managed.{tid}.completed" and old["progress_recovered"] is True
             assert "补写" in old["text"] and "失败" not in old["text"]
-            assert summary["message_id"] == "settled." + tid and "progress_recovered" not in summary
-            assert summary["text"] == "Verified the original readiness signal."
+            answer = "Verified the original readiness signal."
+            if independent:
+                assert later == []
+                assert old["progress_summary"] == answer and old["text"].startswith(answer + "\n\n")
+                assert "next_action" not in old["text"] and "second readiness" not in old["text"]
+            else:
+                summary, = later
+                assert summary["message_id"] == "settled." + tid and "progress_recovered" not in summary
+                assert summary["text"] == answer and "progress_summary" not in old
+            assert sum(row["text"].count(answer) for row in [old, *later]) == 1
             # A page cutoff can split the two answers. The original row must
             # qualify independently, including when no settlement message was appended.
             page = get(session + "?message_limit=2&turn_id=" + tid)
             assert page["messages"][-1] == old
+            first = get(session + "?message_limit=1&turn_id=" + tid)
+            cursor = first["message_page"]["next_cursor"]
+            second = get(session + "?message_limit=1&turn_id=" + tid + "&message_cursor=" + cursor)
+            assert second["messages"] == [old]
+            tail = get(session + "?message_limit=1&message_order=tail&turn_id=" + tid)
+            assert tail["messages"] == [old if independent else summary]
             full = get(session + "?message_limit=200")
             count = len(full["messages"])
             digest = full["message_page"]["visible_page_sha256"]
@@ -619,6 +633,13 @@ def test_stale_writeback_recognizes_only_the_later_committed_original(steward, t
     assert not progress.settle_idle_progress(service, req["actor"])
     recovered = progress.recovered_progress(store, turn, controller=runtime)
     assert recovered and recovered["replayed"] and not any(recovered["effects"].values())
+    assert "summary" not in recovered
+    _check_recovered_view(store, runtime, turn, independent=True)
+    # Even if a distinct answer is already present outside the selected page,
+    # falling back to journal proof must not duplicate that delivery.
+    store.append_message(sid, role="agent", origin="native_loopx", turn_id=turn["turn_id"],
+                         message_id="settled." + turn["turn_id"], text="Verified the original readiness signal.")
+    _check_recovered_view(store, runtime, turn)
     effect = SettlementIdentity(actor["goal_id"], actor["agent_id"], tid, req["turn_instance_id"]).effect_id
     assert recovered["receipt"]["settlement_effect_id"] == effect
     rows = [json.loads(line) for line in committed.splitlines()]

@@ -85,9 +85,9 @@ def test_untrusted_recovery_markers_and_ordinary_answers_do_not_trigger_turn_rea
         {**row, "text": "The same business summary."}, {**row, "role": "user"}, {**row, "role": "error"},
         {**row, "origin": "manager_followup"}, {**row, "message_id": "settled.t", "origin": "native_loopx"},
         {**row, "message_id": "settled.t", "origin": "native_loopx", "text": LEGACY_FALLBACK},
-        {**row, "message_id": "managed.other.completed"},
+        {**row, "message_id": "managed.other.completed"}, {**row, "session_id": "other"},
     ]
-    incoming = [{**item, "progress_recovered": True} for item in ordinary]
+    incoming = [{**item, "progress_recovered": True, "progress_summary": "Untrusted"} for item in ordinary]
     assert project_native_turn_feedback(incoming, "s", lambda *_: pytest.fail("unexpected read")) == ordinary
     assert all(item["progress_recovered"] for item in incoming)
 
@@ -230,3 +230,15 @@ def test_finalize_preserves_managed_stop_answer_before_incomplete_fallback():
     assert without_stop_answer["message"] == incomplete_turn_feedback(stopped_result)
     assert "执行器请求协助" in without_stop_answer["message"]
     assert "已调用执行器" in without_stop_answer["message"]
+
+
+def test_original_progress_summary_is_a_bounded_typed_host_field():
+    from loopx.capabilities.native_chat.managed_progress import _original_summary
+
+    host = {"turn_key": "same", "schema_version": "loopx_turn_result_v0", "result_kind": "validated_progress",
+            "summary": "Published the first check.", "next_action": "This stays private."}
+    assert _original_summary({"host_result": host}, "same") == host["summary"]
+    for change in ({"turn_key": "different"}, {"schema_version": "unknown"}, {"result_kind": "wait"},
+                   {"summary": None}, {"summary": {}}, {"summary": " "}, {"summary": "x" * 401},
+                   {"summary": "Unprintable\x00answer"}, {"summary": str(Path("/") / "home" / "sample" / "notes")}):
+        assert _original_summary({"host_result": {**host, **change}}, "same") is None
