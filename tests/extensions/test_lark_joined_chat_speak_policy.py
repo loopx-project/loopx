@@ -1838,3 +1838,97 @@ def test_manual_grant_reply_on_mention_keeps_intent_only_ambient_request_pending
     assert resubmit["ok"] is True
     assert resubmit["request"]["request_id"] == ambient_req_id
     assert resubmit["request"]["status"] == "pending"
+
+
+def test_proactive_ambient_requests_sharing_120_char_prefix_receive_distinct_request_ids(
+    tmp_path: Path,
+) -> None:
+    """Two proactive requests sharing >120 chars of template preamble must not collide (pending or denied)."""
+    store_path = tmp_path / "joined-chat-speak-policy.json"
+    chat_id = "oc_fixture_prefix_collision_1"
+    owner_id = "ou_fixture_owner_prefix"
+    preamble = "A" * 135
+    intent_one = f"{preamble} Report release progress"
+    intent_two = f"{preamble} Collect feedback on the training plan"
+
+    first = request_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=None,
+        proposed_intent=intent_one,
+        execute=True,
+    )
+    assert first["ok"] is True and first["action"] == "speak_grant_requested"
+    first_id = first["request"]["request_id"]
+
+    second = request_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=None,
+        proposed_intent=intent_two,
+        execute=True,
+    )
+    assert second["ok"] is True and second["action"] == "speak_grant_requested"
+    second_id = second["request"]["request_id"]
+    assert second_id != first_id
+
+    status = inspect_joined_chat_speak_status(store_path)
+    assert sorted(row["request_id"] for row in status["pending_requests"]) == sorted([first_id, second_id])
+
+    # Retrying the exact same >120-char intent still deduplicates against the pending request.
+    retry_one = request_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=None,
+        proposed_intent=intent_one,
+        execute=True,
+    )
+    assert retry_one["action"] == "already_pending"
+    assert retry_one["request"]["request_id"] == first_id
+
+    # Denying a first request must not block a distinct second request sharing the same >120-char prefix.
+    store_denied = tmp_path / "joined-chat-speak-policy-denied.json"
+    denied_first = request_speak_grant(
+        store_denied,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=None,
+        proposed_intent=intent_one,
+        execute=True,
+    )
+    denied_first_id = denied_first["request"]["request_id"]
+    decided = decide_speak_grant(
+        store_denied,
+        request_id=denied_first_id,
+        decision=DECISION_DENY,
+        actor_id=owner_id,
+        execute=True,
+    )
+    assert decided["ok"] is True
+
+    after_deny_second = request_speak_grant(
+        store_denied,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=None,
+        proposed_intent=intent_two,
+        execute=True,
+    )
+    assert after_deny_second["action"] == "speak_grant_requested"
+    assert after_deny_second["request"]["request_id"] != denied_first_id
+    assert len(inspect_joined_chat_speak_status(store_denied)["pending_requests"]) == 1
+
+    # Retrying the denied intent itself still returns already_decided.
+    retry_denied = request_speak_grant(
+        store_denied,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=None,
+        proposed_intent=intent_one,
+        execute=True,
+    )
+    assert retry_denied["action"] == "already_decided"
+    assert retry_denied["request"]["request_id"] == denied_first_id
