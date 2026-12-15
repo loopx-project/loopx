@@ -2368,20 +2368,28 @@ def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, p
         settings = {"agent_id": worker, "continue_goal": True}
         assert request(route, settings)["continue_goal"]
         status = route + "?agent_id=" + worker
-        deadline = time.monotonic() + 90
+        # The ten calls and the wake check share the original 90 + 25 seconds.
+        # Never post a second wake while the segment is still being delivered.
+        deadline = time.monotonic() + 90 + 25
+        count = 0
         while time.monotonic() < deadline:
-            if (trace.exists() and len(trace.read_text().splitlines()) >= 10
-                    and request(status)["continuation"]["state"] != "running"):
+            count = len(trace.read_text().splitlines()) if trace.exists() else 0
+            assert count <= 10, "segment dispatched another task instead of the required review"
+            if count == 10 and request(status)["continuation"]["state"] != "running":
                 break
             time.sleep(0.25)
+        else:
+            pytest.fail(f"managed segment did not finish before the wake check (observed {count}/10 calls)")
         # Observe the wait without sitting through the next polling interval.
         assert request(route, settings)["continue_goal"]
-        deadline = time.monotonic() + 25
+        deadline = min(deadline, time.monotonic() + 25)
         while time.monotonic() < deadline:
             view = request(status)["continuation"]
             if view["state"] not in ("checking", "eligible"):
                 break
             time.sleep(0.25)
+        else:
+            pytest.fail("the follow-up wake did not return to a scheduled wait")
         assert view["state"] == "scheduled" and view["next_eligible_at_ms"] > time.time() * 1000, view
         calls = [json.loads(line) for line in trace.read_text().splitlines()]
         assert [call["policy"]["type"] for call in calls] == ["workspaceWrite"] * 6 + ["readOnly"] + ["workspaceWrite"] * 2 + ["readOnly"]
