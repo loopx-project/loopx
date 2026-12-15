@@ -44,6 +44,7 @@ import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
 import { ConversationImages, OriginalConversationComposer, type SteeringUpdate } from './OriginalConversationComposer';
 import { Popover } from './Popover';
+import { ManagedExecutorHandoff } from './ManagedExecutorHandoff';
 import { IconChevron, IconCheck } from './icons';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
@@ -990,11 +991,14 @@ function AgentConversations({
     {canManage && notice.retry && <button type="button" className="ghost" disabled={controlBusy}
       onClick={() => void handleToggleContinue(true)}>{t('loopx.handoff.recheck')}</button>}
   </div>;
+  // The attachment records the original transfer. Core owns subsequent executor changes.
+  const currentRoute = observed && observed.sessionId === selected?.sessionId ? observed : undefined;
+  const routeSlot = currentRoute ? currentRoute.subscriptionSlot : handoff?.subscriptionSlot;
   const sourceTools = handoff && source && (
     <>
       <span className="managed-route">
-        <span>{handoff.model} · {handoff.effort}</span>
-        {!linked && handoff.subscriptionSlot && <span>{t('loopx.handoff.subscription')} {handoff.subscriptionSlot}</span>}
+        <span>{currentRoute?.modelId ?? handoff.model} · {currentRoute?.effort ?? handoff.effort}</span>
+        {!linked && routeSlot && <span>{t('loopx.handoff.subscription')} {routeSlot}</span>}
         {source.cadence && source.cadence.minIntervalMinutes > 0 &&
           <span className="agent-handoff-cadence">{cadenceLabel(source.cadence, { showNext: showCadenceTime })}</span>}
       </span>
@@ -1015,6 +1019,8 @@ function AgentConversations({
         {(initial || handoff) && activeTurn && <span role="status">{t('status.running')}</span>}
         {initial && statusNote}
         {runAction}
+        {active && token && currentRoute && <ManagedExecutorHandoff key={currentRoute.sessionId}
+          token={token} source={currentRoute} blocked={controlBusy || !!activeTurn || refreshError} onRead={choose} />}
         {!initial && continuationSwitch}
         {control.replyRoutes.length > 0 && (
           <span className="original-route-tags" data-managed-routes="true">
