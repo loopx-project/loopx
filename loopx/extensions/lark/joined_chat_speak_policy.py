@@ -25,6 +25,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
 from typing import Any
 
 from ...file_lock import exclusive_file_lock
@@ -995,6 +996,16 @@ def has_authorized_pending_joined_message(
     )
 
 
+def _public_safe_relative_config_ref(raw_ref: str) -> str:
+    """Normalize a collector config hint to a project-relative POSIX path without leaking host paths."""
+    cleaned = str(raw_ref or "").strip().replace("\\", "/")
+    if not cleaned:
+        return "<collector-config>"
+    if cleaned.startswith("/") or re.match(r"^[A-Za-z]:/", cleaned) or ".." in Path(cleaned).parts:
+        return "<collector-config>"
+    return cleaned
+
+
 def build_speak_grant_approval_card(
     request: Mapping[str, Any], *, collector_config_ref: str = ""
 ) -> dict[str, Any]:
@@ -1005,8 +1016,13 @@ def build_speak_grant_approval_card(
     trigger_label = str(summary.get("trigger_label") or "")
     intent = str(summary.get("proposed_intent") or "")
     msg_id = str(summary.get("message_id") or "")
-    cfg_hint = collector_config_ref or "<collector-config>"
-    cmd_prefix = f"loopx lark-inbox speak-decide --config {cfg_hint} --request-id {req_id} --decision"
+    cfg_hint = _public_safe_relative_config_ref(collector_config_ref)
+    quoted_cfg = shlex.quote(cfg_hint) if cfg_hint != "<collector-config>" else cfg_hint
+    quoted_req = shlex.quote(req_id) if req_id else "<request-id>"
+    cmd_prefix = (
+        f"loopx lark-inbox speak-decide --project <project-root> "
+        f"--config {quoted_cfg} --request-id {quoted_req} --decision"
+    )
     lines = [
         f"**申请编号**：`{req_id}`（第 {summary['generation']} 代）",
         f"**路由标识**：`{route_key}`",
@@ -1019,6 +1035,7 @@ def build_speak_grant_approval_card(
     decision_lines = [
         "",
         "**可选审批决策**：",
+        "- 执行前请先进入目标项目根目录（或将 `--project <project-root>` 替换为目标项目路径）；去掉 `--execute` 可先只读预览。",
     ]
     if msg_id:
         decision_lines.append(f"- 仅批这一次：`{cmd_prefix} approve_once --execute`")
@@ -1060,7 +1077,13 @@ def cli_render_speak_grant_cards(
 ) -> dict[str, Any]:
     """Render Owner approval cards for pending Speak-Grant requests and optionally mark notified."""
     _, store_path = _load_joined_policy_store_for_collector(project=project, config_path=config_path)
-    cfg_ref = str(config_path)
+    resolved_project = Path(project).expanduser().resolve()
+    raw_cfg = Path(config_path).expanduser()
+    resolved_config = (raw_cfg if raw_cfg.is_absolute() else resolved_project / raw_cfg).resolve()
+    try:
+        cfg_ref = resolved_config.relative_to(resolved_project).as_posix()
+    except ValueError:
+        cfg_ref = ""
     with exclusive_file_lock(_policy_lock_path(store_path), operation="lark_joined_chat_policy"):
         state = _load_store(store_path)
         cards: list[dict[str, Any]] = []

@@ -289,6 +289,9 @@ def test_speak_cards_cli_renders_owner_approval_cards_and_deduplicates_notificat
     assert card_item["card"]["schema"] == "2.0"
     assert "oc_cardchat00001" not in json.dumps(card_item)
     assert "approve_once --execute" in json.dumps(card_item)
+    assert str(project) not in json.dumps(card_item)
+    assert str(cfg) not in json.dumps(card_item)
+    assert "--project <project-root>" in json.dumps(card_item)
 
     # Execute marks notified_at so subsequent --only-unnotified returns 0 cards.
     rc_exec, executed = _run_cli_json(
@@ -314,6 +317,90 @@ def test_speak_cards_cli_renders_owner_approval_cards_and_deduplicates_notificat
         ]
     )
     assert rc_all == 0 and all_cards["card_count"] == 1
+
+
+def test_speak_cards_commands_redact_absolute_paths_quote_spaces_and_preview_from_outside_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cards rendered from outside --project must stay portable, redact host paths, and handle spaces."""
+    import re
+    import shlex
+    from loopx.cli_commands import lark_inbox as lark_inbox_cli
+
+    monkeypatch.setattr(
+        lark_inbox_cli, "_resolve_lark_activation", lambda *_a, **_kw: {"enabled": True}
+    )
+    project = _init_project(tmp_path)
+    spaced_dir = project / ".loopx" / "config" / "team bot"
+    spaced_dir.mkdir(parents=True, exist_ok=True)
+    orig_cfg = _write_collector(project)
+    spaced_cfg = spaced_dir / "collector bot.json"
+    spaced_cfg.write_text(orig_cfg.read_text(encoding="utf-8"), encoding="utf-8")
+
+    store_path = joined_chat_policy_store_path(project, ".loopx/inbox/joined-chats")
+    req = request_speak_grant(
+        store_path,
+        chat_id="oc_cardspace0001",
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id="om_card_space01",
+        proposed_intent="Verify spaced config path portability",
+        execute=True,
+    )
+    req_id = req["request"]["request_id"]
+
+    # Invoke from parent directory (outside project) with an absolute --config path containing spaces.
+    monkeypatch.chdir(tmp_path)
+    rc_cards, cards_payload = _run_cli_json(
+        [
+            "--format", "json", "lark-inbox", "speak-cards",
+            "--project", project.name, "--config", str(spaced_cfg.resolve()),
+        ]
+    )
+    assert rc_cards == 0 and cards_payload["card_count"] == 1
+    serialized = json.dumps(cards_payload, ensure_ascii=False)
+    assert str(tmp_path) not in serialized
+    assert str(spaced_cfg.resolve()) not in serialized
+    assert "oc_cardspace0001" not in serialized
+
+    md = cards_payload["cards"][0]["card"]["body"]["elements"][0]["content"]
+    match = re.search(r"`(loopx lark-inbox speak-decide [^`]+ approve_once --execute)`", md)
+    assert match is not None, md
+    tokens = shlex.split(match.group(1))
+    assert tokens[0] == "loopx"
+    assert "--project" in tokens
+    proj_idx = tokens.index("--project")
+    assert tokens[proj_idx + 1] == "<project-root>"
+    cfg_idx = tokens.index("--config")
+    assert tokens[cfg_idx + 1] == ".loopx/config/team bot/collector bot.json"
+
+    # Substitute <project-root> -> project.name, drop --execute, and run real CLI preview from parent dir.
+    preview_argv = [
+        "--format", "json",
+        *[project.name if tok == "<project-root>" else tok for tok in tokens[1:] if tok != "--execute"],
+    ]
+    rc_preview, preview_out = _run_cli_json(preview_argv)
+    assert rc_preview == 0, preview_out
+    assert preview_out["ok"] is True
+    assert preview_out["executed"] is False
+    assert preview_out["request_id"] == req_id
+    assert preview_out["decision"] == "approve_once"
+
+    # Dropping --project also works when executed inside the project root directory.
+    monkeypatch.chdir(project)
+    in_proj_argv = ["--format", "json"]
+    skip_next = False
+    for tok in tokens[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--project":
+            skip_next = True
+            continue
+        if tok == "--execute":
+            continue
+        in_proj_argv.append(tok)
+    rc_in, in_out = _run_cli_json(in_proj_argv)
+    assert rc_in == 0 and in_out["ok"] is True and in_out["request_id"] == req_id
 
 
 def test_configure_continuation_accepts_joined_wildcard_and_rejects_arbitrary_wildcards() -> None:
