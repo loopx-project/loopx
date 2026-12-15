@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from ..agent_registry import load_goal_from_registry, require_registered_agent_id
@@ -51,11 +51,29 @@ SUPERVISOR_CONTROL_COMMANDS = {
 MAX_SUPERVISOR_PROJECTION_PAGES = 64
 
 
+def _execution_fact_is_active(raw_exec: Mapping[str, object]) -> bool:
+    if raw_exec.get("active") is True:
+        return True
+    if str(raw_exec.get("lane") or "").strip().lower() == "live":
+        return True
+    if raw_exec.get("delegation_worker_active") is True:
+        return True
+    if raw_exec.get("managed_session_active") is True:
+        return True
+    active_goals = raw_exec.get("managed_session_active_goal_ids")
+    if isinstance(active_goals, list) and any(
+        isinstance(goal, str) and goal.strip() for goal in active_goals
+    ):
+        return True
+    return False
+
+
 def _hydrate_supervised_agent_projection(
     status_payload: dict[str, object],
     *,
     runtime_root: Path,
     supervised_agents: list[str],
+    initial_execution_facts: Mapping[str, Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
     """Walk agent_management_projection pages via after_agent_id until supervised peers are loaded."""
 
@@ -91,17 +109,17 @@ def _hydrate_supervised_agent_projection(
     if target_ids.issubset(seen_ids):
         return status_payload
     initial_active_target_ids: set[str] = set()
+    if isinstance(initial_execution_facts, Mapping):
+        for aid in target_ids:
+            raw_fact = initial_execution_facts.get(aid)
+            if isinstance(raw_fact, Mapping) and _execution_fact_is_active(raw_fact):
+                initial_active_target_ids.add(aid)
     for row in merged_agents:
         aid = str(row.get("agent_id") or "").strip()
         if aid not in target_ids:
             continue
         raw_exec = row.get("execution")
-        if isinstance(raw_exec, dict) and (
-            raw_exec.get("active") is True
-            or str(raw_exec.get("lane") or "").strip().lower() == "live"
-            or raw_exec.get("delegation_worker_active") is True
-            or raw_exec.get("managed_session_active") is True
-        ):
+        if isinstance(raw_exec, Mapping) and _execution_fact_is_active(raw_exec):
             initial_active_target_ids.add(aid)
     execution_facts = collect_agent_execution_facts(
         runtime_root=runtime_root,
@@ -148,17 +166,12 @@ def _hydrate_supervised_agent_projection(
                 rebuilt_unknown = True
                 continue
             lane_val = str(raw_exec.get("lane") or "").strip().lower()
-            if (
-                raw_exec.get("active") is True
-                or lane_val == "live"
-                or raw_exec.get("delegation_worker_active") is True
-                or raw_exec.get("managed_session_active") is True
-            ):
+            if _execution_fact_is_active(raw_exec):
                 rebuilt_active = True
             if lane_val in {"", "unreadable", "unknown"}:
                 rebuilt_unknown = True
         if not rebuilt_active and not rebuilt_unknown:
-            # First-page scan observed a live supervised peer, while the full rescan observed all idle.
+            # First-pass scan observed a live supervised peer (on any page), while the full rescan observed all idle.
             # An overlapping handoff can hide the new holder mid-scan; mark conflicting rows unreadable
             # so supervisor_policy withholds positive safe_for_host_restart until a consistent scan.
             for row in merged_agents:
@@ -333,16 +346,19 @@ def handle_supervisor_control_command(
         registry = load_registry(agent_registry_path)
         runtime_root = resolve_runtime_root(registry, args.runtime_root)
         if args.command == "supervisor-observe":
+            initial_execution_facts: dict[str, dict[str, object]] = {}
             status_payload = collect_status(
                 registry_path=agent_registry_path,
                 runtime_root_override=str(runtime_root),
                 limit=5,
                 goal_id=args.goal_id,
+                execution_facts_out=initial_execution_facts,
             )
             status_payload = _hydrate_supervised_agent_projection(
                 status_payload,
                 runtime_root=runtime_root,
                 supervised_agents=list(supervisor.get("supervised_agents") or []),
+                initial_execution_facts=initial_execution_facts,
             )
             rollout_events = load_rollout_events(
                 rollout_event_log_path(runtime_root, args.goal_id),

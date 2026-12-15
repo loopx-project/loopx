@@ -390,48 +390,55 @@ def test_supervisor_observe_cross_page_handoff_preserves_live_owner(
                 first_cm.__exit__(None, None, None)
 
     # Overlapping same-page handoff mid-rescan (agent-08 -> agent-01):
-    # Page 1 sees agent-08 live; during the rescan, right after agent-01 is read idle,
-    # agent-01 acquires its lock and agent-08 releases before agent-08 is read.
+    # Overlapping mid-rescan handoff from BOTH page-1 (agent-08) and off-page (agent-49)
+    # holders to agent-01: pass 1 sees initial_owner live; during the rescan, right after
+    # agent-01 is read idle, agent-01 acquires its lock and initial_owner releases before
+    # initial_owner is read.
     from loopx.control_plane.agents import execution_facts as exec_facts_mod
 
     real_lane_fact = exec_facts_mod._lane_fact
-    cm08 = agent_lane_lock(runtime_root=runtime_root, goal_id=goal_id, agent_id="agent-08")
-    cm01 = agent_lane_lock(runtime_root=runtime_root, goal_id=goal_id, agent_id="agent-01")
-    cm08_held = False
-    cm01_held = False
-    seen_01_count = {"n": 0}
+    for initial_owner in ("agent-08", "agent-49"):
+        cm_initial = agent_lane_lock(runtime_root=runtime_root, goal_id=goal_id, agent_id=initial_owner)
+        cm01 = agent_lane_lock(runtime_root=runtime_root, goal_id=goal_id, agent_id="agent-01")
+        initial_held = False
+        cm01_held = False
+        seen_01_count = {"n": 0}
 
-    def _handoff_lane_fact(root: Path, *, goal_id: str, agent_id: str) -> dict:
-        nonlocal cm08_held, cm01_held
-        result = real_lane_fact(root, goal_id=goal_id, agent_id=agent_id)
-        if agent_id == "agent-01":
-            seen_01_count["n"] += 1
-            # Trigger handoff on the SECOND scan (inside _hydrate_supervised_agent_projection)
-            # right after agent-01 was observed idle.
-            if seen_01_count["n"] == 2 and cm08_held and not cm01_held:
-                cm01.__enter__()
-                cm01_held = True
-                cm08.__exit__(None, None, None)
-                cm08_held = False
-        return result
+        def _handoff_lane_fact(root: Path, *, goal_id: str, agent_id: str) -> dict:
+            nonlocal initial_held, cm01_held
+            result = real_lane_fact(root, goal_id=goal_id, agent_id=agent_id)
+            if agent_id == "agent-01":
+                seen_01_count["n"] += 1
+                # Trigger handoff on the SECOND scan (inside _hydrate_supervised_agent_projection)
+                # right after agent-01 was observed idle.
+                if seen_01_count["n"] == 2 and initial_held and not cm01_held:
+                    cm01.__enter__()
+                    cm01_held = True
+                    cm_initial.__exit__(None, None, None)
+                    initial_held = False
+            return result
 
-    try:
-        cm08.__enter__()
-        cm08_held = True
-        with monkeypatch.context() as patch:
-            patch.setattr(exec_facts_mod, "_lane_fact", _handoff_lane_fact)
-            same_page = _run_json(observe_argv)
-        fleet_same = same_page["peer_fleet_summary"]
-        assert fleet_same["safe_for_host_restart"] is False, (provider, fleet_same)
-        assert (
-            fleet_same["active_execution_peer_count"] >= 1
-            or fleet_same["unknown_liveness_peer_count"] >= 1
-        ), (provider, fleet_same)
-    finally:
-        if cm01_held:
-            cm01.__exit__(None, None, None)
-        if cm08_held:
-            cm08.__exit__(None, None, None)
+        try:
+            cm_initial.__enter__()
+            initial_held = True
+            with monkeypatch.context() as patch:
+                patch.setattr(exec_facts_mod, "_lane_fact", _handoff_lane_fact)
+                mid_rescan = _run_json(observe_argv)
+            fleet_mid = mid_rescan["peer_fleet_summary"]
+            assert fleet_mid["safe_for_host_restart"] is False, (provider, initial_owner, fleet_mid)
+            assert (
+                fleet_mid["active_execution_peer_count"] >= 1
+                or fleet_mid["unknown_liveness_peer_count"] >= 1
+            ), (provider, initial_owner, fleet_mid)
+            assert real_lane_fact(runtime_root, goal_id=goal_id, agent_id="agent-01")["lane"] == "live"
+            steady_held = _run_json(observe_argv)
+            assert steady_held["peer_fleet_summary"]["active_execution_peer_count"] == 1
+            assert steady_held["peer_fleet_summary"]["safe_for_host_restart"] is False
+        finally:
+            if cm01_held:
+                cm01.__exit__(None, None, None)
+            if initial_held:
+                cm_initial.__exit__(None, None, None)
 
     # Control 3: all released after handoffs -> active=0, safe_for_host_restart=True.
     after = _run_json(observe_argv)

@@ -1287,6 +1287,7 @@ def collect_status(
     include_presentation_projections: bool = True,
     tolerate_malformed_settlement_history: bool = False,
     include_global_member_ids: bool = False,
+    execution_facts_out: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, object]:
     with effect_runtime_request_scope():
         return _collect_status_read_model(
@@ -1305,6 +1306,7 @@ def collect_status(
             agent_lane_id=agent_lane_id,
             include_presentation_projections=include_presentation_projections,
             include_global_member_ids=include_global_member_ids,
+            execution_facts_out=execution_facts_out,
             context=build_status_collection_context(
                 tolerate_malformed_settlement_history=(
                     tolerate_malformed_settlement_history
