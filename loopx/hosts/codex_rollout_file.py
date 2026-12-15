@@ -147,8 +147,8 @@ def codex_thread_idle_during(
         return False
     with open_rollout(path) as stream:
         before = os.fstat(stream.fileno())
-        if before.st_size > 32 * 1024 * 1024:
-            return False
+        # Bound each record and the read deadline. Total history size says
+        # nothing about activity in this interval, even after a restart.
         records = complete_rollout_records(stream, deadline=time.monotonic() + 4)
         header = next(records, None)
         if header is None:

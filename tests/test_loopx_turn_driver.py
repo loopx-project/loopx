@@ -986,6 +986,14 @@ def test_signed_governance_can_run_while_normal_delivery_remains_withheld(hold):
     assert plan["route"]["selected_todo"] is None
     assert not any(plan["effects"].values())
     if hold is None:
+        from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+        from loopx.control_plane.turn_driver.driver import resolve_turn_session_scope
+
+        args = dict(host="oar", requested_session_scope=None, decision=compose_turn_decision(decision),
+                    expected_turn_instance_id="fixture.replan", expected_replan_obligation_id=obligation)
+        assert resolve_turn_session_scope(**args) == "agent"
+        assert resolve_turn_session_scope(**(args | {"expected_replan_obligation_id": "other"})) == "todo"
+        assert resolve_turn_session_scope(**(args | {"expected_turn_instance_id": "other"})) == "todo"
         assert plan["route"]["kind"] == "replan_required"
         assert plan["transaction"]["settlement_plan"]["identity"]["replan_obligation_id"] == obligation
 
