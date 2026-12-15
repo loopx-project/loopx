@@ -17,6 +17,30 @@ from loopx.control_plane.turn_driver import codex_context as context
 from tests.control_plane.test_codex_context_lifecycle import project, read_pages, setup
 
 
+def test_managed_host_qualification_only_trusts_fixture_hooks(tmp_path, monkeypatch):
+    from tests.control_plane.test_codex_context_boundary import _fixture_handlers
+
+    path = tmp_path / "hooks.json"
+    fixture = {"sourcePath": str(path.resolve()), "key": "fixture"}
+    policy = {"sourcePath": "policy", "key": "other", "isManaged": True, "trustStatus": "managed"}
+
+    def select(*handlers):
+        return _fixture_handlers({"data": [{"hooks": list(handlers)}]}, path, 1)
+
+    monkeypatch.delenv("LOOPX_NATIVE_ALLOW_MANAGED_HOOKS", raising=False)
+    assert select(fixture) == [fixture]
+    with pytest.raises(AssertionError):
+        select(fixture, policy)
+    monkeypatch.setenv("LOOPX_NATIVE_ALLOW_MANAGED_HOOKS", "1")
+    assert select(policy, fixture) == [fixture]
+    for extra in ({**policy, "isManaged": False}, {**policy, "trustStatus": "trusted"},
+                  {"sourcePath": "plugin"}, fixture):
+        with pytest.raises(AssertionError):
+            select(fixture, extra)
+    with pytest.raises(AssertionError):
+        select(policy)
+
+
 def assert_file_delta(wire, previous, expected):
     baseline = {"schema_version": "context_delivery_v1", "mode": "full", "ancestry": 0,
         "target": previous["target"], "context": json.loads(Path(previous["path"]).read_text())}
