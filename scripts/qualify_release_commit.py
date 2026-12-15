@@ -401,13 +401,13 @@ def _split_inputs(
     repo_root: Path, durations_path: Path | None, *, store_durations: bool,
 ) -> tuple[str, bytes | None]:
     """Freeze pytest-split's seed before any worker can observe a cache refresh."""
-    if durations_path is not None and durations_path.is_file():
-        return "least_duration", durations_path.read_bytes()
-    # Without --store-durations the plugin normally reads this Git-ignored file.
-    # Recording timings uses an initially empty shard file unless explicitly seeded.
-    default = repo_root / ".test_durations"
-    seed = default.read_bytes() if not store_durations and default.is_file() else None
-    return "duration_based_chunks", seed
+    if durations_path is None or not durations_path.is_file():
+        # Recording starts without timings unless explicitly seeded.
+        durations_path = repo_root / ".test_durations"
+        if store_durations or not durations_path.is_file():
+            return "duration_based_chunks", None
+    # Contiguous chunks can leave a group empty when slow tests come last.
+    return "least_duration", durations_path.read_bytes()
 
 
 def shard_selection_fingerprint(
