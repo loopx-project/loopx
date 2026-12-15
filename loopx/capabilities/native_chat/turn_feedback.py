@@ -116,9 +116,11 @@ def _feedback(
         progress = _recovered(turn, store, controller)
         if progress:
             tid = turn.get("turn_id")
-            if progress.summary and isinstance(tid, str) and not already_shown(tid):
-                return {"text": f"{progress.summary}\n\n{_RECOVERED}",
-                        "progress_recovered": True, "progress_summary": progress.summary}
+            if isinstance(tid, str) and not already_shown(tid):
+                summary = progress.display_summary(turn, controller)
+                if summary:
+                    return {"text": f"{summary}\n\n{_RECOVERED}",
+                            "progress_recovered": True, "progress_summary": summary}
             return {"text": _RECOVERED, "progress_recovered": True}
     return {"text": original} if text == LEGACY_FALLBACK else {}
 

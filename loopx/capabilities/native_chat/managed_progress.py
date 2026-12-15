@@ -46,6 +46,28 @@ def _failure(turn: Mapping[str, Any], *, read_committed: bool = False) -> dict[s
 class ProgressReadback:
     execution: Mapping[str, object]
     summary: str | None = None
+    event_bound: bool = False
+
+    def display_summary(
+        self, turn: Mapping[str, object], controller: ChatRuntimeController | None,
+    ) -> str | None:
+        """Look up a displaced answer only for a view missing its settled message."""
+        if not self.event_bound or controller is None:
+            return self.summary
+        try:
+            failure = _failure(turn)
+            matched = _matching_journal(controller, turn, failure) if failure else None
+            if matched:
+                _, _, identity, journal = matched
+                receipt = self.execution.get("receipt")
+                if (isinstance(receipt, Mapping) and receipt == journal.get("receipt")
+                        and receipt.get("settlement_effect_id") == identity.effect_id
+                        and journal.get("goal_id") == identity.goal_id):
+                    return _original_summary(journal, receipt["turn_key"])
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            # The event still proves recovery even when the answer cannot be shown.
+            pass
+        return None
 
 
 def _original_summary(journal: Mapping[str, object], key: str) -> str | None:
@@ -63,11 +85,10 @@ def _original_summary(journal: Mapping[str, object], key: str) -> str | None:
     return None
 
 
-def _committed_progress(controller: Any, turn: Mapping[str, Any], failure: Mapping[str, Any]) -> ProgressReadback | None:
-    """Project an independently repaired original. Never backfill an old reply over newer work."""
-    from ...cli_commands.turn_settlement_probes import read_original_settlement
-    from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
-
+def _matching_journal(
+    controller: ChatRuntimeController, turn: Mapping[str, Any], failure: Mapping[str, Any],
+) -> tuple[Path, Path, SettlementIdentity, Mapping[str, Any]] | None:
+    """Match one original task, Turn, host and Goal lifetime before reading its answer."""
     request = turn["loopx_request"]
     actor = request["actor"]
     if (turn.get("_automatic_continuation") is not True or turn.get("session_id") != actor.get("session_id")
@@ -104,20 +125,34 @@ def _committed_progress(controller: Any, turn: Mapping[str, Any], failure: Mappi
     if (inspected.get("journal_consistent") is not True or inspected.get("journal_status") != "committed"
             or not isinstance(decision, Mapping) or decision.get("action") != "return_existing"):
         return None
+    return registry, root, identity, journal
+
+
+def _committed_progress(
+    controller: ChatRuntimeController, turn: Mapping[str, object], failure: Mapping[str, object],
+) -> ProgressReadback | None:
+    """An independent repair needs both original effects in addition to the journal."""
+    from ...cli_commands.turn_settlement_probes import read_original_settlement
+    from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
     from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
 
+    matched = _matching_journal(controller, turn, failure)
+    if not matched:
+        return None
+    registry, root, identity, journal = matched
+    plan = journal["plan"]
     result = execution_payload(plan, journal, execute=True, replayed=True, effects=empty_turn_effects())
     receipt = ValidatedTurnReceipt.from_execution(result, interrupted=failure)
     if receipt.settlement_effect_id != identity.effect_id:
         return None
     evidence = read_original_settlement(
-        runtime_root=root, registry_path=registry, goal_ref=goal_ref, settlement_identity=identity,
+        runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"), settlement_identity=identity,
     )
     if (evidence.replay_phase == ReceiptBoundReplayPhase.SETTLED and evidence.delivery.failure is None
             and evidence.spend.failure is None and evidence.writeback.failure is None
             and all(isinstance(row, Mapping) and row.get("settlement_identity") == identity.as_dict()
                     for row in (evidence.writeback_run, evidence.spend_run))):
-        return ProgressReadback(result, _original_summary(journal, key))
+        return ProgressReadback(result, _original_summary(journal, journal["turn_key"]))
     return None
 
 
@@ -164,9 +199,10 @@ def recovered_progress_readback(
             )
             if (value["receipt"]["turn_key"] == failure["resume_turn_key"]
                     and value["receipt"]["settlement_effect_id"] == identity.effect_id):
-                # Automatic recovery delivers its own settled message. Never
-                # use a summary supplied by a Chat event as an original answer.
-                return ProgressReadback(value)
+                # A displaced Turn has no appended Chat answer. Only the view
+                # can ask for its original text; event payloads never supply it.
+                bound = event.get("session_id", sid) == sid and event.get("turn_id", tid) == tid
+                return ProgressReadback(value, event_bound=bound)
         except (KeyError, ValueError, TypeError):
             return None
         return None
