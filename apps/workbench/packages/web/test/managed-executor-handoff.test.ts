@@ -10,6 +10,7 @@ import {
   handoffManagedSession, managedHandoffDestination, managedHandoffSource,
   type OriginalConversation,
 } from '../src/loopx/original-conversations';
+import { ManagedConversation, OriginalConversations, originalPollDelayMs } from '../src/components/OriginalConversations';
 import { t } from '../src/i18n';
 
 Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
@@ -45,7 +46,7 @@ test('only local owner views discover a ready Codex handoff, dropping late resul
     return pending.promise;
   });
   const view = (owner: boolean, row = source) => React.createElement(ManagedHandoffOwner.Provider, { value: owner },
-    React.createElement(ManagedExecutorHandoff, { source: row, token: 'test', blocked: false, onRead: () => assert.fail('no active handoff') }));
+    React.createElement(ManagedExecutorHandoff, { source: row, token: 'test', blocked: false, onPending() {}, onRead: () => assert.fail('no active handoff') }));
   const ui = create(view(false));
   for (const change of [{ status: 'busy' }, { activeTurnId: 'running' }, { updatedAt: 'stale' }, { executorId: 'agy-cli' }]) {
     act(() => ui.update(view(true, { ...source, ...change })));
@@ -133,7 +134,7 @@ async function review(ctx: TestContext) {
   });
   const destination = { id: 'agy-cli', label: 'Antigravity CLI', available: true, supported: true };
   const view = (blocked: boolean) => React.createElement(ManagedHandoffReview, {
-    source, token: 'test', blocked, destination, onRead, close: assert.fail,
+    source, token: 'test', blocked, destination, onPending() {}, onRead, close: assert.fail,
   });
   let ui!: ReturnType<typeof create>;
   await act(async () => { ui = create(view(false)); });
@@ -193,4 +194,126 @@ test('success reopens the verified session without its old subscription', async 
   assert.equal(row.effort, 'high');
   assert.equal(row.subscriptionSlot, undefined);
   act(() => ui.unmount());
+});
+
+for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Linked session')
+  + ' keeps the editor, history, unsent text and removable images through handoff', async ctx => {
+  Object.assign(globalThis, {
+    document: Object.assign(new EventTarget(), { body: { nodeType: 1, children: [], createNodeMock: () => null } }),
+    sessionStorage: { getItem: () => null },
+    Image: class { naturalWidth = 1; naturalHeight = 1; onload?: () => void; set src(_url: string) { this.onload?.(); } },
+    FileReader: class { result = 'data:image/png;base64,AA=='; onload?: () => void; readAsDataURL() { this.onload?.(); } },
+  });
+  let moved = false;
+  let conflict = true;
+  let poll: (() => void) | undefined;
+  let oldRequest: AbortSignal | undefined;
+  let readPending = false;
+  const early = deferredReply();
+  const confirmation = deferredReply();
+  const setTimer = globalThis.setTimeout;
+  ctx.mock.method(globalThis, 'setTimeout', ((fn: () => void, delay = 0) => {
+    if (delay === originalPollDelayMs(0)) poll = fn;
+    return setTimer(fn, delay);
+  }) as typeof setTimeout);
+  let sid = 'run';
+  const refresh = deferredReply();
+  const posts: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const row = moved ? { ...session, session_id: sid } : { ...session, executor_endpoint_id: 'codex', agent_id: 'codex',
+      agent_model_id: 'original', steering_images: true, subscription_slot: 'primary', updated_at: source.updatedAt };
+    if (init.method === 'POST') posts.push(url);
+    if (url.includes('/sessions?')) {
+      if (readPending) {
+        oldRequest = init.signal!;
+        await early.promise;
+        return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'site',
+          managed_agent_id: 'writer', goal_instance_id: 'first', sessions: [session] });
+      }
+      if (moved && sid === 'run') await refresh.promise;
+      return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'site',
+        managed_agent_id: 'writer', goal_instance_id: 'first', sessions: [row] });
+    }
+    if (url.endsWith('/sessions/' + sid)) return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session: row,
+      messages: [{ role: 'user', text: 'Stored message', message_id: 'stored' }] });
+    if (url.endsWith('/oar-status')) return Response.json({ ok: true, ...row, observation: null });
+    if (url.includes('/native-turn')) return Response.json({ ok: true, available: true, session_id: sid,
+      managed_agent_id: 'writer', continue_goal: false, turn: null, message_read_only: !moved });
+    if (url.endsWith('/chat/capabilities')) return Response.json({ ok: true, adapters: [adapter] });
+    if (url === '/api/loopx/capabilities') return Response.json({ agents: [
+      { agent: 'native', goalAgentId: 'agy-cli', available: true, reviewedLaunch: { executorId: 'agy-cli' } },
+    ] });
+    if (url.endsWith('/models?refresh=1')) return Response.json([{ id: 'carbon', efforts: ['high'] }]);
+    assert.ok(url.endsWith('/managed-handoff'), url);
+    if (conflict) return Response.json({}, { status: 409 });
+    moved = true;
+    await confirmation.promise;
+    return Response.json({ ok: true, session });
+  });
+  const reader = () => {
+    const handoff = { sessionId: sid, source: { goalId: 'site', goalInstanceId: 'first', agentId: 'writer' },
+      phase: 'completed' as const, model: 'original', effort: 'high', subscriptionSlot: 'primary' };
+    return React.createElement(ManagedHandoffOwner.Provider, { value: true },
+      directory ? React.createElement(OriginalConversations, { token: 'test', active: true, handoffs: [handoff],
+        goalId: 'site', agents: ['writer'], directReader: true })
+        : React.createElement(ManagedConversation, { token: 'test', active: true, handoff }));
+  };
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(reader()); });
+  ctx.after(() => { act(() => ui.unmount()); });
+  const editor = () => ui.root.findByType('textarea');
+  const note = 'Unsent question';
+  act(() => editor().props.onChange({ target: { value: note } }));
+  await act(async () => { await editor().props.onPaste({ preventDefault() {},
+    clipboardData: { files: [new File([new Uint8Array([0])], 'plan.png', { type: 'image/png' })] } }); });
+  const checkDraft = () => {
+    assert.equal(editor().props.value, note);
+    assert.equal(ui.root.findByType('img').props.alt, 'plan.png');
+    assert.match(JSON.stringify(ui.toJSON()), /Stored message/);
+  };
+  const open = async () => {
+    await act(async () => ui.root.findByProps({ 'data-managed-handoff': 'true' }).props.onClick());
+    const picker = ui.root.findByType(HandoffChoice).props;
+    act(() => picker.onChange(picker.items[0].id));
+    return ui.root.findByType(Dialog).props;
+  };
+  const first = await open();
+  act(() => first.onCancel());
+  checkDraft();
+  assert.equal(posts.length, 0);
+  const rejected = await open();
+  await act(async () => { await rejected.onConfirm(); });
+  assert.equal(ui.root.findByProps({ role: 'alert' }).children.join(''), t('loopx.switch.changed'));
+  checkDraft();
+  act(() => ui.root.findByType(Dialog).props.onCancel());
+  assert.deepEqual(posts.splice(0), ['/api/loopx/api/chat/sessions/run/managed-handoff']);
+  conflict = false;
+  const second = await open();
+  readPending = true;
+  assert.ok(poll);
+  await act(async () => { poll!(); });
+  assert.equal(oldRequest?.aborted, false);
+  act(() => { void second.onConfirm(); });
+  assert.equal(oldRequest?.aborted, true);
+  readPending = false;
+  await act(async () => { early.resolve(new Response()); });
+  checkDraft();
+  await act(async () => { confirmation.resolve(new Response()); });
+  checkDraft();
+  await act(async () => { refresh.resolve(new Response()); });
+  checkDraft();
+  assert.match(JSON.stringify(ui.toJSON()), /carbon/);
+  assert.equal(ui.root.findAllByProps({ 'data-managed-handoff': 'true' }).length, 0);
+  const send = () => ui.root.findByProps({ type: 'submit' });
+  assert.equal(send().props.disabled, true);
+  act(() => ui.root.findByProps({ className: 'attachment-remove' }).props.onClick());
+  assert.equal(send().props.disabled, false);
+  assert.equal(editor().props.value, note);
+  if (!directory) {
+    sid = 'another';
+    await act(async () => ui.update(reader()));
+    assert.equal(editor().props.value, '');
+    assert.equal(ui.root.findAllByType('img').length, 0);
+  }
+  assert.deepEqual(posts, ['/api/loopx/api/chat/sessions/run/managed-handoff']);
 });
