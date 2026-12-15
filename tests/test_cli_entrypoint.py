@@ -1517,6 +1517,13 @@ def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
             assert "{}" not in error
             assert ("preset" in error) is ready
 
+    with monkeypatch.context() as local:
+        local.setattr(cli_runtime, "_run_full_cli", lambda *a, **kw: pytest.fail("unexpected full parser"))
+        with pytest.raises(SystemExit) as missing:
+            cli_runtime.main(["performance-diagnosis", "inspect"])
+        assert missing.value.code == 2
+        assert "--profile-json" in capsys.readouterr().err
+
     arguments = ["preset", "list", "--format", "json"]
     if ready:
         assert cli_runtime.main(arguments) == 0
@@ -1526,6 +1533,7 @@ def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
             cli_runtime.main(arguments)
         assert refused.value.code == 2
         error = capsys.readouterr().err
+        assert "COMMAND" in error and "{}" not in error
         if assembly == "core":
             assert "unavailable in the standalone core" in error
         else:

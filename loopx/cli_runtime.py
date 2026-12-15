@@ -1390,8 +1390,8 @@ def _run_full_cli(raw_argv: list[str], *, rejection: _SelectedParseRejected | No
         if rejection is not None:
             LoopXArgumentParser.error(rejection.parser, str(rejection))
         parser, commands = build_cli_parser()
+        commands.metavar = "COMMAND"
         if compatibility["installed"]:
-            commands.metavar = "COMMAND"
             dependencies = compatibility.get("unavailable_dependencies")
             detail = f" Requires {', '.join(dependencies)}." if dependencies else ""
             parser.error(
@@ -1589,13 +1589,16 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
     if command in _SELECTED_COMMANDS or (
         command in _FULL_INSTALL_SELECTED_COMMANDS and not _standalone_core()
     ):
+        parser = _build_selected_parser(command)
         try:
-            args = parse_cli_args(_build_selected_parser(command), raw_argv)
+            args = parse_cli_args(parser, raw_argv)
         except _SelectedParseRejected as exc:
             if command == "lark-inbox" and _standalone_core():
                 LoopXArgumentParser.error(exc.parser, str(exc))
-            # This registrar owns the complete grammar even without the compatibility wheel.
+            # The same registrar owns both subcommand grammars. Only root errors need full usage.
             if command == "performance-diagnosis":
+                if exc.parser is not parser:
+                    LoopXArgumentParser.error(exc.parser, str(exc))
                 return _run_full_cli(raw_argv, rejection=exc)
             return _run_full_cli(raw_argv)
         if command == "capability" and args.capability_command == "inspect" and _standalone_core():
