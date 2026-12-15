@@ -445,17 +445,30 @@ export async function writePagesSitemap(
       if (entry.isDirectory()) {
         const relDir = relative(siteDir, fullPath).split(sep).join("/");
         // MkDocs supplies docs/sitemap.xml, docs/book/sitemap.xml and docs/book/en/sitemap.xml.
-        // Only docs/showcases/** is excluded from MkDocs and owned by sitemap-pages.xml.
-        if (relDir.startsWith("docs/") && relDir !== "docs/showcases" && !relDir.startsWith("docs/showcases/")) {
+        // Inside docs/, only visit docs/showcases and docs/showcases/cases for standalone *.html files.
+        if (
+          (relDir === "docs" || relDir.startsWith("docs/")) &&
+          relDir !== "docs" &&
+          relDir !== "docs/showcases" &&
+          relDir !== "docs/showcases/cases"
+        ) {
           continue;
         }
         await collect(fullPath);
       } else if (entry.name.endsWith(".html")) {
+        const relFile = relative(siteDir, fullPath).split(sep).join("/");
+        if (
+          relFile.startsWith("docs/") &&
+          relFile !== "docs/showcases/index.html" &&
+          relFile !== "docs/showcases/index.en.html" &&
+          !/^docs\/showcases\/cases\/[^/]+\.html$/.test(relFile)
+        ) {
+          continue;
+        }
         const html = await readFile(fullPath, "utf8");
         if (/<meta[^>]+(?:noindex|http-equiv=["']refresh["'])/i.test(html)) continue;
         const canonical = html.match(/<link\s+rel=["']canonical["']\s+href=["']([^"']+)["']/i)?.[1];
         if (!canonical || !canonical.startsWith(siteUrl)) continue;
-        const relFile = relative(siteDir, fullPath);
         const contentDate = extractContentLastmod(html);
         const gitDate = resolveGitLastmod(repoRoot, sourcePathsForBuiltHtml(relFile));
         let lastmod = gitDate ?? contentDate ?? headDate;

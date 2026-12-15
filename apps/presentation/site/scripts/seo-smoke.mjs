@@ -245,8 +245,15 @@ if (existsSync(resolve(directory, "developers/projections/index.html"))) {
 
 if (withDocs) {
   const index = await readFile(resolve(directory, "sitemap.xml"), "utf8");
+  const seenAcrossSitemaps = new Map();
   for (const [, url] of index.matchAll(/<loc>(.*?)<\/loc>/g)) {
-    await access(resolve(directory, url.slice(origin.length)));
+    const childRel = url.slice(origin.length);
+    const childXml = await readFile(resolve(directory, childRel), "utf8");
+    for (const [, childLoc] of childXml.matchAll(/<loc>(.*?)<\/loc>/g)) {
+      const prior = seenAcrossSitemaps.get(childLoc);
+      assert(!prior || prior === childRel, `duplicate URL across ${childRel} and ${prior}: ${childLoc}`);
+      if (!prior) seenAcrossSitemaps.set(childLoc, childRel);
+    }
   }
   for (const docsHtmlRel of ["docs/index.html", "docs/book/index.html", "docs/book/en/index.html"]) {
     const docsHtml = await readFile(resolve(directory, docsHtmlRel), "utf8");
