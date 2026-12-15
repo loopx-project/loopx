@@ -1,7 +1,8 @@
-"""Semantic replan guard companion-field merge and repair helpers."""
+"""Project, merge and repair semantic replan guard companion fields."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
@@ -10,6 +11,7 @@ from pathlib import Path
 from ...file_lock import exclusive_cross_runtime_file_lock
 from ...rollout_event_log import (
     _append_rollout_event_line,
+    _safe_details,
     build_rollout_event,
     load_rollout_events,
     rollout_event_log_path,
@@ -17,6 +19,8 @@ from ...rollout_event_log import (
 from ..effect_runtime import effect_runtime_result
 from ..todos.contract import normalize_todo_id, normalize_todo_replan_obligation_id
 from ..work_items.autonomous_replan_obligation import (
+    AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
+    AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID,
     AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION,
 )
 from .error_codes import (
@@ -44,6 +48,84 @@ _SEMANTIC_REPLAN_GUARD_FIELDS = (
     "semantic_replan_obligation_id",
     *SEMANTIC_REPLAN_COMPANION_FIELDS,
 )
+
+
+def replan_capability_receipt_details(guard: Mapping[str, object]) -> dict[str, object]:
+    """Use the same receipt fields for Quota, Turn and reentry checks."""
+    return {
+        "semantic_replan_capability_id": guard["capability_id"],
+        "semantic_replan_gap_id": guard["gap_id"],
+        "semantic_replan_frontier_revision": guard["frontier_revision"],
+    }
+
+
+def replan_review_receipt_details(
+    obligation: object, *, agent_id: str | None, semantic_replan_obligation_id: str | None,
+) -> dict[str, object]:
+    """Encode only the bounded review source admitted by the shared replan policy."""
+    if (
+        not semantic_replan_obligation_id
+        or not isinstance(obligation, Mapping)
+        or obligation.get("obligation_id") != semantic_replan_obligation_id
+    ):
+        return {}
+    from ..work_items.replan_semantics_codec import project_replan_semantics
+
+    source = project_replan_semantics({
+        "operation": "receipt_review_source",
+        "agent_id": agent_id,
+        "obligation": {key: value for key, value in obligation.items() if key != "replan_context"},
+    })
+    review = source["review_source"] if isinstance(source, Mapping) else None
+    if not isinstance(review, Mapping):
+        return {}
+    # Retain a short public stop clause verbatim.  A longer clause can
+    # still preserve its semantic identity through a digest, but only
+    # when the public metadata serializer accepts the entire source
+    # without private markers or whitespace normalization.  Unsafe or
+    # otherwise lossy sources keep legacy strict recovery.
+    try:
+        safe = _safe_details({
+            "semantic_replan_review_kind": review["kind"],
+            "semantic_replan_review_stop_condition": review["stop_condition"],
+            **({"semantic_replan_review_trigger_checkpoints": review["trigger_checkpoints"]}
+               if "trigger_checkpoints" in review else {}),
+        })
+    except ValueError:
+        safe = {}
+    stop_condition = review.get("stop_condition")
+    checkpoints = review.get("trigger_checkpoints")
+    checkpoints_preserved = safe.get("semantic_replan_review_trigger_checkpoints") == checkpoints
+    if checkpoints_preserved and safe.get("semantic_replan_review_stop_condition") == stop_condition:
+        return dict(safe)
+    if not (
+        checkpoints_preserved
+        and safe.get("semantic_replan_review_kind") == review.get("kind")
+        and isinstance(stop_condition, str)
+        and len(stop_condition) > 240
+        and " ".join(stop_condition.split()) == stop_condition
+    ):
+        return {}
+    stop_details: dict[str, object] = {
+        "semantic_replan_review_kind": safe["semantic_replan_review_kind"],
+        # Older readers require the scalar stop field.  Keep them
+        # fail-closed on this path while a current reader verifies
+        # the full clause through its digest (and known contract,
+        # when available).
+        "semantic_replan_review_stop_condition": (
+            AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION
+        ),
+        "semantic_replan_review_stop_condition_sha256": hashlib.sha256(
+            stop_condition.encode("utf-8")
+        ).hexdigest(),
+    }
+    if stop_condition == AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION:
+        stop_details["semantic_replan_review_stop_contract_id"] = (
+            AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID
+        )
+    if isinstance(checkpoints, str):
+        stop_details["semantic_replan_review_trigger_checkpoints"] = checkpoints
+    return stop_details
 
 
 def _non_empty_str(value: object) -> str | None:

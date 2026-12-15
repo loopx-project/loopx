@@ -429,6 +429,12 @@ def resolve_turn_execution_wiring(
     )
 
     def admit_managed_start(identity: Mapping[str, Any]) -> dict[str, Any]:
+        # An interrupted reservation can still need its first dispatch without
+        # explicit retry. Cached results bypass this Host admission entirely.
+        if "oar_runtime" in payload and (
+            args.host != "oar" or native_host_runner is not None or args.oar_runtime != payload["oar_runtime"]
+        ):
+            raise ValueError("Host dispatch requires the original OAR runtime")
         if dispatch_operation is not None and not getattr(args, "resume_turn_key", None):
             # The plan can predate another Turn's dispatch. Recheck inside
             # the executing lane before reserving cadence or binding work.
@@ -643,7 +649,7 @@ def build_turn_settlement_callbacks(
 
     def spend_once(effect_ref: str) -> dict[str, object]:
         require_effect_ref(effect_ref, SettlementStepKind.QUOTA_SPEND)
-        return run_once_module.spend_quota_slot(
+        spent: dict[str, object] = run_once_module.spend_quota_slot(
             current_status(),
             goal_id=args.goal_id,
             slots=1,
@@ -665,6 +671,7 @@ def build_turn_settlement_callbacks(
             registry_path=registry_path,
             goal_ref=goal_ref,
         )
+        return spent
 
     def spend(*, effect_ref: str) -> dict[str, object]:
         try:
@@ -709,7 +716,7 @@ def build_turn_settlement_callbacks(
                     details={"command": "turn run-once"},
                 )
             return {**spent, "appended": True, "effect_ref": effect_ref}
-        return cast(dict[str, object], spent)
+        return spent
 
     def scheduler(_spend_payload: dict[str, object]) -> dict[str, object]:
         turn_scheduler_context = (
@@ -771,6 +778,9 @@ def build_turn_settlement_callbacks(
             selected_todo_at_admission=(
                 (decision.get("selected_todo") if decision is not None else None)
                 or (selected_todo if selected_todo else None)
+            ),
+            replan_obligation_at_admission=(
+                decision.get("autonomous_replan_obligation") if decision is not None else None
             ),
             agent_lane_at_admission=decision.get("agent_lane_next_action") if decision is not None else None,
             host_dispatch_turn_key=host_dispatch_turn_key,
