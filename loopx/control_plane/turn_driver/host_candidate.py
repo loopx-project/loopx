@@ -123,6 +123,18 @@ def _assemble_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]
 
 
 SPEND_LAUNCH_BOUND_UNITS = {"tokens", "usd"}
+SPEND_LAUNCH_BOUND_READBACK_FIELD = "spend_launch_bound_readback"
+
+
+def spend_launch_bound_result_fields(plan: Mapping[str, Any]) -> set[str]:
+    """Allow the readback echo only for a launch that applied a bound.
+
+    An unguarded turn keeps the pre-guard result wire, so the extra field is
+    rejected there instead of being accepted as an always-known field.
+    """
+    if isinstance(plan.get("spend_launch_bound"), Mapping):
+        return {SPEND_LAUNCH_BOUND_READBACK_FIELD}
+    return set()
 
 
 def spend_launch_bound_readback_errors(
@@ -133,7 +145,7 @@ def spend_launch_bound_readback_errors(
     if not isinstance(launch_bound, Mapping):
         return []
     expected = launch_bound.get("readback_id")
-    echo = result.get("spend_launch_bound_readback")
+    echo = result.get(SPEND_LAUNCH_BOUND_READBACK_FIELD)
     if isinstance(echo, str) and isinstance(expected, str) and expected and echo == expected:
         return []
     return ["host result does not read back the applied spend_launch_bound"]
