@@ -950,6 +950,16 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
       waiting.props.onClick({ stopPropagation() {}, currentTarget: { focus() {} } });
     }
     assert.deepEqual(created, []);
+    await act(async () => renderer.update(createElement(Sidebar, {
+      ...groups, coreDirectory: { ...writable, readOnly: true },
+      onRenameGoal: () => assert.fail('read-only Goals cannot be renamed'),
+    })));
+    assert.equal(renderer.root.findAllByProps({ className: 'loop-goal-reason' }).length, 0,
+      'read-only access should not add a row beneath every Goal');
+    const readOnlyRename = renderer.root.findByProps(renameId);
+    assert.equal(readOnlyRename.props['aria-disabled'], true);
+    assert.equal(readOnlyRename.props['aria-description'], t('sidebar.goalReadOnly'));
+    readOnlyRename.props.onClick({ currentTarget: { focus() {} } });
     let directoryRetries = 0, capabilityRetries = 0;
     await renderDirectory({ goals: [], failure: 'Unavailable', retry: () => directoryRetries++ });
     const failedGroup = renderer.root.findByProps({ 'data-loop-goal': 'g-managed' });

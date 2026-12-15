@@ -1033,7 +1033,7 @@ export function Sidebar({
           {directory && <GroupAdd goalId={group.goalId} label={t('sidebar.newInGoal', title)}
             reason={chatReason} onClick={() => directory.newChat?.(group.goalId)} />}
         </div>
-        {directory && chatReason && <div className="loop-goal-reason">
+        {directory && !directory.readOnly && chatReason && <div className="loop-goal-reason">
           {chatReason}
           {!reason && goal?.activationState === 'active' && directory.retryCapabilities &&
             <button type="button" className="ghost" onClick={directory.retryCapabilities}>{t('common.retry')}</button>}
