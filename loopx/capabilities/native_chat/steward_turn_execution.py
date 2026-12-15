@@ -1039,19 +1039,6 @@ def execute_steward_turn(
             normalize_advancement=normalize_advancement,
             normalize_report=normalize_report,
         )
-        if managed_native and dispatch_governance:
-            from .managed_route import unlinked_segment_review
-
-            missing = unlinked_segment_review(host.controller, actor, authority, built)
-            if missing:
-                return as_dict(build_result(native_request, {
-                    "result_kind": "wait", "classification": "report_replan_not_settled",
-                    "summary": "The segment review did not identify the work to continue.",
-                    "next_action": (
-                        f"Review the evidence again. Include retain:{missing} in todo_delta to continue, "
-                        "link a verified replacement, or explicitly stop."
-                    ),
-                }))
         if observation_only and built.get("result_kind") not in {"wait", "user_action_required", "iteration_failed"}:
             return as_dict(build_result(native_request, None,
                 fallback_reason="Read-only observations cannot settle material work without independent validation."))
@@ -1119,19 +1106,12 @@ def execute_steward_turn(
         return report_launch_rejected and failure.get("kind") == "contract_rejected" and failure.get("attempt") == 1
 
     from ...control_plane.quota.live_decision_turn_reads import idle_delegation_review
-    from .managed_route import segment_review_scope
 
     intake = request.get("idle_delegation")
     with (
         managed_leases,
         (idle_delegation_review(Path(runtime_root), actor["goal_id"], actor["agent_id"], intake)
          if isinstance(intake, dict) else nullcontext()),
-        (
-            segment_review_scope(host.controller, host.store, dict(actor))
-            if managed_native and turn.get("_automatic_continuation") is True
-            and not request.get("todo_id") and str(turn.get("client_turn_id")).startswith("managed.replan.")
-            else nullcontext()
-        ),
         (
             host._task_execution_lease(
                 request,
