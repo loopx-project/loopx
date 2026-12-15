@@ -998,7 +998,8 @@ def test_grant_reply_on_mention_at_65_pending_ambient_requests_honors_64_grant_c
     dyn_cfg = project / ".loopx" / "inbox" / "joined-overflow" / joined_chat_route_key(chat_id) / "inbox-config.json"
     if not dyn_cfg.is_file():
         dyn_cfg = project / ".loopx" / "inbox" / "joined-overflow" / joined_chat_route_key(chat_id) / "inbox.json"
-    spy_runner = lambda *a, **kw: {"ok": True}
+    def spy_runner(*args, **kwargs):
+        return {"ok": True}
     first_preview = reply_lark_event_inbox(
         project=project, config_path=dyn_cfg, message_id="om_capmsg_001",
         text="Reply 1", execute=False, runner=spy_runner,
