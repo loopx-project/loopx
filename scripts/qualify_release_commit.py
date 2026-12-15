@@ -746,10 +746,13 @@ def _run_shard(
                 raise RuntimeError(f"candidate source mutated during shard {group}")
         finally:
             attempt.shutdown(runtime_stopper)
-        if result.returncode == 0:
-            attempt.remove = True
         report = _junit_report(attempt_xml, publish_to=xml_path)
         measured = timings.read_bytes() if result.returncode == 0 and store_durations else None
+        if measured is not None:
+            write_bytes_atomic(timing_cache, measured)
+        # Keep the originals until the shard's evidence has been published.
+        if result.returncode == 0 and report is not None and not report[1]["failed_count"]:
+            attempt.remove = True
         cleanup = "removed_after_runtime_shutdown" if attempt.remove else "retained_for_diagnosis"
     receipt: dict[str, Any] = {
         "source": dict(source),
@@ -767,7 +770,6 @@ def _run_shard(
         "operator_state_used": False,
     }
     if measured is not None:
-        write_bytes_atomic(timing_cache, measured)
         receipt["timings_sha256"] = hashlib.sha256(measured).hexdigest()
     write_bytes_atomic(summary_path, (json.dumps(receipt, indent=2) + "\n").encode())
     return {**receipt, "counts": report[1] if report else {}}, measured
