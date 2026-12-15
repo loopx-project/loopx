@@ -55,17 +55,24 @@ MEDIA_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".mov", ".we
 
 
 def changed_frontend_input(root: Path, revision: str, inputs: dict[str, str]) -> str | None:
-    """Compare all frontend digests with the pinned Git blobs in one process."""
+    """Find the first difference between the manifest and the pinned Git blobs."""
+    if not isinstance(inputs, dict):
+        raise ValueError("Expected a frontend digest map")
     if not inputs:
         return None
-    if any("\0" in name for name in inputs):
-        raise ValueError("Invalid frontend input path")
-    # -z accepts NUL-delimited requests on older Git as well. Replies have a
-    # line header, an exact byte count (including any embedded LF/NUL), then LF.
-    requests = b"".join(os.fsencode(f"{revision}:{name}\0") for name in inputs)
+    # Older Git only supports LF-delimited batch input. Resolve unusual names
+    # separately so the request stream always has exactly one line per file.
+    requests = []
+    for name in inputs:
+        if "\0" in name:
+            raise ValueError("Invalid frontend input path")
+        spec = f"{revision}:{name}"
+        if "\n" in spec or "\r" in spec:
+            spec = subprocess.check_output(["git", "rev-parse", "--verify", spec], cwd=root, text=True).strip()
+        requests.append(os.fsencode(spec) + b"\n")
     with tempfile.TemporaryFile() as blobs:
-        subprocess.run(["git", "cat-file", "--batch", "-z"], cwd=root,
-                       input=requests, stdout=blobs, check=True)
+        subprocess.run(["git", "cat-file", "--batch"], cwd=root,
+                       input=b"".join(requests), stdout=blobs, check=True)
         blobs.seek(0)
         for name, digest in inputs.items():
             header = re.fullmatch(rb"[0-9a-f]+ blob ([0-9]+)\n", blobs.readline())

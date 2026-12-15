@@ -319,10 +319,11 @@ def test_frontend_batch_checks_committed_bytes_and_names(tmp_path, monkeypatch):
     from scripts import runtime_artifact as builder
 
     raw = {"space 文件.js": b"first\nsecond\n", "empty.ts": b"", "image.png": b"\0\r\n\xff"}
-    for name, data in raw.items():
+    odd = {} if os.name == "nt" else {"two\nlines.ts": b"not two requests"}
+    for name, data in {**raw, **odd}.items():
         (tmp_path / name).write_bytes(data)
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    subprocess.run(["git", "-c", "core.autocrlf=false", "add", "--", *raw], cwd=tmp_path, check=True)
+    subprocess.run(["git", "-c", "core.autocrlf=false", "add", "--", *raw, *odd], cwd=tmp_path, check=True)
     tree = subprocess.check_output(["git", "write-tree"], cwd=tmp_path, text=True).strip()
     (tmp_path / "empty.ts").write_bytes(b"local change")
     expected = {name: hashlib.sha256(data).hexdigest() for name, data in raw.items()}
@@ -336,6 +337,15 @@ def test_frontend_batch_checks_committed_bytes_and_names(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", record)
     assert builder.changed_frontend_input(tmp_path, tree, expected) is None
     assert len(calls) == 1
+    assert "-z" not in calls[0] and "-Z" not in calls[0]
+    for invalid in (None, False, []):
+        with pytest.raises(ValueError, match="frontend digest map"):
+            builder.changed_frontend_input(tmp_path, tree, invalid)
+    with pytest.raises(ValueError, match="Invalid frontend input path"):
+        builder.changed_frontend_input(tmp_path, tree, {"empty.ts\0other": expected["empty.ts"]})
+    for name, data in odd.items():
+        special = {name: hashlib.sha256(data).hexdigest(), **expected}
+        assert builder.changed_frontend_input(tmp_path, tree, special) is None
     for name, data in [("image.png", b"\0\n\xff"), ("empty.ts", b"local change"), ("missing", b"")]:
         changed = {**expected, name: hashlib.sha256(data).hexdigest()}
         assert builder.changed_frontend_input(tmp_path, tree, changed) == name
