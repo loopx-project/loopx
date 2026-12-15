@@ -1557,6 +1557,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     onOpenAccess: () => openSettings('access'),
   };
   const launchLimits = ownerView ? goalCap?.managedLaunch : undefined;
+  const reviewedLimits = ownerView ? goalCap?.reviewedLaunch : undefined;
   const checkingReceiver = Boolean(localView && authKindRead.loading && (managed || binding?.managedLaunch));
   // Directory recovery and native source traces are owner-only. The reader also
   // checks the exact receiver against the current Core registration on each read.
@@ -2842,8 +2843,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       // dialog, so it opens for that.
       if (!id && draftMain && !draftTeam) {
         // A native executor without an enforced sandbox requires an explicit
-        // choice in the review dialog. Never include it in one-click defaults.
-        if (goalCap && (!goalCap.available || (ownerView && canContinueLaunch(goalCap.reviewedLaunch,
+        // confirmation in the review dialog whenever auto-continue is enabled.
+        if (goalCap && (!goalCap.available || (ownerView && draftContinue && canContinueLaunch(goalCap.reviewedLaunch,
           draftGoalLevel, !!(images.length || videos.length), text)))) {
           return await new Promise<void>((resolve, reject) => setPendingGoal({ text, images: images.map(image => ({ data: image.data, mimeType: image.mimeType })), videos, onCreated: created, resolve, reject }));
         }
@@ -3780,7 +3781,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     ) : !selected && draftMain ? (
       <>
         <GoalPermissionPicker capability={goalCap} value={draftGoalLevel} onChange={setDraftGoalPermission} />
-        {canContinueLaunch(launchLimits, draftGoalLevel, hasMedia, text) &&
+        {canContinueLaunch(launchLimits ?? reviewedLimits, draftGoalLevel, hasMedia, text) &&
           <ContinuationSwitch launching checked={draftContinue} disabled={sending} onChange={() => setDraftContinue(v => !v)} />}
       </>
     ) : (
@@ -5732,7 +5733,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         recent={goalConversation(newChatGoal.goalId, threads)} agents={agents} capabilities={goalCaps}
         onCreated={showJoinedChat} onClose={() => setNewChatGoalId(null)} />}
       {pendingGoal && (
-        <GoalConfirm continueGoal={ownerView && !pendingGoal.videos?.length ? draftContinue : undefined} api={api} token={token} agent={draftAgent} agentLabel={agentLabel} cwd={draftCwd} permission={draftGoalLevel} prefill={pendingGoal} text={pendingGoal.text}
+        <GoalConfirm continueGoal={ownerView && !pendingGoal.videos?.length ? draftContinue : undefined} initialCapabilities={goalCaps} api={api} token={token} agent={draftAgent} agentLabel={agentLabel} cwd={draftCwd} permission={draftGoalLevel} prefill={pendingGoal} text={pendingGoal.text}
           model={draftModel} effort={draftEffort} images={pendingGoal.images}
           agentEfforts={id => agents.find(a => a.id === id)?.capabilities.effortLevels ?? []}
           onCancel={() => { pendingGoal.reject(new SendCancelled()); setPendingGoal(null); }}

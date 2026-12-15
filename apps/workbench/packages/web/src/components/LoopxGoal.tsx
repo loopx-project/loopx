@@ -75,20 +75,31 @@ interface ConfirmProps {
   /** Pictures attached in the composer, for the Goal's first message. */
   images?: LaunchImage[];
   continueGoal?: boolean;
+  /** Already-loaded Goal capabilities from the parent surface, avoiding an initial flicker/re-preview. */
+  initialCapabilities?: GoalAgentCapability[];
   onCreated: (threadId: string, scheduleError?: string, unconfirmed?: boolean) => void;
   onCancel: () => void;
 }
 
-/** All entrypoints review the same proposal; automation stays off until explicitly selected. */
-export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: draftCwd, permission: draftPermission, text, prefill, model, effort, agentEfforts, images, continueGoal, onCreated, onCancel }: ConfirmProps) {
+/**
+ * All entrypoints review the same proposal. Native executors without an enforced sandbox
+ * still pass through this confirmation dialog with their disclosure visible before creation;
+ * when `continueGoal` is true, their auto-continue switch starts enabled so confirmation is one step.
+ */
+export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: draftCwd, permission: draftPermission, text, prefill, model, effort, agentEfforts, images, continueGoal, initialCapabilities = [], onCreated, onCancel }: ConfirmProps) {
+  const initialPermission = prefill?.initialPermission ?? draftPermission;
+  const initialScheduled = Boolean(prefill?.suggestedSchedule);
+  const initialCompletion = prefill?.initialCompletion ?? '';
+  const initialBoundary = prefill?.initialBoundary ?? '';
   const [agent, setAgent] = useState(draftAgent);
-  const [permission, setPermission] = useState(prefill?.initialPermission ?? draftPermission);
+  const [permission, setPermission] = useState(initialPermission);
   const [cwd, setCwd] = useState(prefill?.initialCwd ?? draftCwd);
   const [objective, setObjective] = useState(text);
   const [title, setTitle] = useState(prefill?.initialTitle ?? '');
-  const [completion, setCompletion] = useState(prefill?.initialCompletion ?? '');
-  const [boundary, setBoundary] = useState(prefill?.initialBoundary ?? '');
-  const [agents, setAgents] = useState<GoalAgentCapability[]>([]);
+  const [completion, setCompletion] = useState(initialCompletion);
+  const [boundary, setBoundary] = useState(initialBoundary);
+  const [agents, setAgents] = useState<GoalAgentCapability[]>(initialCapabilities);
+  const [capabilitiesReady, setCapabilitiesReady] = useState(() => continueGoal !== true || initialCapabilities.length > 0);
   const [workspaces, setWorkspaces] = useState<GoalWorkspace[]>([]);
   const [models, setModels] = useState<ModelOption[]>([]);
   // Dialog edits share the composer’s model rules, but never change its saved draft.
@@ -98,7 +109,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
   const choose = (patch: ModelPreferencePatch) =>
     setChoices(prev => new Map(prev).set(agent, applyModelPreference(prev.get(agent), patch)));
   // From a starter or a candidate the cadence comes prefilled and on: one click would have created it; everything stays editable here.
-  const [scheduled, setScheduled] = useState(Boolean(prefill?.suggestedSchedule));
+  const [scheduled, setScheduled] = useState(initialScheduled);
   const [cron, setCron] = useState(prefill?.suggestedSchedule?.cron ?? '0 10 * * *');
   const [maxRuns, setMaxRuns] = useState(String(prefill?.suggestedSchedule?.maxRuns ?? ''));
   const [endAt, setEndAt] = useState(prefill?.suggestedSchedule?.endAt ?? '');
@@ -118,7 +129,26 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
   const capability = agents.find(a => a.agent === agent);
   const eligible = canContinueLaunch(continueGoal !== undefined ? capability?.managedLaunch : undefined, permission,
     scheduled || !!images?.length, objective, completion, boundary);
-  const [consent, setConsent] = useState<string | null>(null);
+  const reviewedFor = (
+    list: readonly GoalAgentCapability[],
+    agentId: string,
+    perm: GoalPermission,
+    isScheduled: boolean,
+    obj: string,
+    comp: string,
+    bound: string,
+  ): string | null => {
+    const rev = list.find(a => a.agent === agentId)?.reviewedLaunch;
+    return rev && canContinueLaunch(rev, perm, isScheduled || !!images?.length, obj, comp, bound)
+      ? rev.executorId
+      : null;
+  };
+  const [consent, setConsent] = useState<string | null>(() =>
+    continueGoal === true
+      ? reviewedFor(initialCapabilities, draftAgent, initialPermission, initialScheduled, text, initialCompletion, initialBoundary)
+      : null,
+  );
+  const consentTouchedRef = useRef(false);
   const reviewed = continueGoal === undefined ? undefined : capability?.reviewedLaunch;
   const canReview = canContinueLaunch(reviewed, permission, scheduled || !!images?.length, objective, completion, boundary);
   // Keep a requested managed launch blocked on incompatible edits, never convert it into a local send.
@@ -129,10 +159,25 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
   const blocked = invalidMember || (!!managedAgentId && !executionOwner)
     || (consent !== null && (!canReview || reviewed?.executorId !== consent));
   const hasPreviewedRef = useRef(false);
+  const latestRef = useRef({ agent, permission, scheduled, objective, completion, boundary, automatic, consent });
+  latestRef.current = { agent, permission, scheduled, objective, completion, boundary, automatic, consent };
 
   useEffect(() => {
     const controller = new AbortController();
-    fetchGoalCapabilities(token, controller.signal).then(list => { if (!controller.signal.aborted) setAgents(list); }, () => undefined);
+    fetchGoalCapabilities(token, controller.signal).then(list => {
+      if (controller.signal.aborted) return;
+      setAgents(list);
+      if (!consentTouchedRef.current && continueGoal === true) {
+        const cur = latestRef.current;
+        if (cur.automatic && cur.consent === null) {
+          const nextConsent = reviewedFor(list, cur.agent, cur.permission, cur.scheduled, cur.objective, cur.completion, cur.boundary);
+          if (nextConsent) setConsent(nextConsent);
+        }
+      }
+      setCapabilitiesReady(true);
+    }, () => {
+      if (!controller.signal.aborted) setCapabilitiesReady(true);
+    });
     fetchGoalWorkspaces(token, controller.signal).then(list => {
       if (controller.signal.aborted) return;
       setWorkspaces(list);
@@ -140,7 +185,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
       if (!(prefill?.initialCwd ?? draftCwd)) setCwd(current => current || selectable[0]?.path || '');
     }, () => undefined);
     return () => controller.abort();
-  }, [token, draftCwd, prefill?.initialCwd]);
+  }, [token, draftCwd, prefill?.initialCwd, continueGoal]);
 
   useEffect(() => {
     if (typeof api.models !== 'function') {
@@ -170,7 +215,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
 
   useEffect(() => {
     const controller = new AbortController();
-    if (blocked) { setReview(null); return; }
+    if (blocked || !capabilitiesReady) { setReview(null); return; }
     const runPreview = () => {
       previewGoal(token, JSON.parse(inputKey), controller.signal).then(
         preview => { if (!controller.signal.aborted) setReview({ key: inputKey, preview }); },
@@ -184,15 +229,23 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     }
     const timer = setTimeout(runPreview, GOAL_CONFIRM_EDIT_DEBOUNCE_MS);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [token, inputKey, blocked]);
+  }, [token, inputKey, blocked, capabilitiesReady]);
 
   const pickAgent = (next: string) => {
     if (next === agent) return;
-    setConsent(null);
+    const nextCap = agents.find(a => a.agent === next);
+    const permissions = nextCap?.permissions ?? [];
+    const nextPermission = permissions.some(p => p.id === permission && p.available)
+      ? permission
+      : defaultGoalPermission(nextCap);
     setAgent(next);
     setModels([]);
-    const permissions = agents.find(a => a.agent === next)?.permissions ?? [];
-    if (!permissions.some(p => p.id === permission && p.available)) setPermission(defaultGoalPermission(agents.find(a => a.agent === next)));
+    if (nextPermission !== permission) setPermission(nextPermission);
+    setConsent(
+      continueGoal !== undefined && automatic
+        ? reviewedFor(agents, next, nextPermission, scheduled, objective, completion, boundary)
+        : null,
+    );
   };
   // The schedule as the fields stand now: the create button creates it, and the cadence note in the form is its
   // words, so the note never describes another stop condition than the one that will be enabled.
@@ -271,13 +324,21 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
           </>}
           <dt>{t('loopx.goal.permission')}</dt><dd>
             <GoalPermissionPicker disabled={creating} capability={capability} value={permission} onChange={setPermission} />
-            {eligible && <ContinuationSwitch launching checked={automatic} disabled={creating} onChange={() => setAutomatic(v => !v)} />}
+            {eligible && <ContinuationSwitch launching checked={automatic} disabled={creating} onChange={() => {
+              consentTouchedRef.current = true;
+              setAutomatic(v => !v);
+            }} />}
           </dd>
           {(canReview || consent) && <>
             <dt>{t('loopx.original.executor')}</dt>
             <dd>
               <ContinuationSwitch launching checked={!!consent} disabled={creating}
-                onChange={() => setConsent(consent ? null : reviewed?.executorId ?? null)} />
+                onChange={() => {
+                  consentTouchedRef.current = true;
+                  const next = consent ? null : reviewed?.executorId ?? null;
+                  setConsent(next);
+                  setAutomatic(next !== null);
+                }} />
               <p className="goal-confirm-note">{t('loopx.goal.nativeMember', managedAgentId ?? consent ?? reviewed!.executorId)}</p>
             </dd>
           </>}
