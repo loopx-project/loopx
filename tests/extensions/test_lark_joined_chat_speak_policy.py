@@ -884,3 +884,142 @@ def test_config_read_only_alert_transition_dismisses_pending_requests_with_chat_
     assert ev_repeat["action"] == "observe_read_only_alert"
     status_after = inspect_joined_chat_speak_status(store_path)
     assert [r["request_id"] for r in status_after["pending_requests"]] == [req_b]
+
+
+def test_grant_reply_on_mention_at_65_pending_ambient_requests_honors_64_grant_cap(
+    tmp_path: Path,
+) -> None:
+    """Batch approval must not promise 65 replays when only 64 one-shot grants persist."""
+    from loopx.extensions.lark.inbox_reply import reply_lark_event_inbox
+    from loopx.extensions.lark.joined_chat_speak_policy import joined_chat_route_key
+
+    project = _init_git_project(tmp_path)
+    cfg = _write_collector_fixture(
+        project,
+        joined_chats_policy={
+            "enabled": True,
+            "mode": "observe_all_joined",
+            "inbox_root": ".loopx/inbox/joined-overflow",
+            "owner_open_ids": ["ou_owner_cap0001"],
+            "allow_proactive_speak_requests": True,
+            "reply_template": {
+                "bot_app_id": "cli_syn_cap001",
+                "bot_open_id": "ou_bot_cap0001",
+                "bot_display_name": "SyntheticBot",
+                "sender_profile": "synthetic-bot",
+                "sender_identity": "bot",
+            },
+        },
+    )
+    chat_id = "oc_overflowcap01"
+    other_chat_id = "oc_othercapchat2"
+    events = [
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": f"evt_cap_{idx:03d}",
+            "message_id": f"om_capmsg_{idx:03d}",
+            "create_time": str(1734000000000 + idx * 1000),
+            "chat_id": chat_id,
+            "sender_type": "user",
+            "sender_id": "ou_member_cap1",
+            "content": json.dumps({"text": f"Ambient message {idx}"}),
+            "mentions": [],
+        }
+        for idx in range(1, 66)
+    ]
+    fake_cli = tmp_path / "fake_lark_overflow.py"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "args = ' '.join(sys.argv[1:])\n"
+        "if 'event' in args and 'consume' in args:\n"
+        f"    for row in {events!r}:\n"
+        "        print(json.dumps(row, ensure_ascii=False), flush=True)\n"
+        "elif 'auth' in args:\n"
+        "    print(json.dumps({'app_id': 'cli_syn_cap001'}))\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+    run_lark_event_collector(
+        project=project,
+        config_path=cfg,
+        lark_cli_executable=str(fake_cli),
+    )
+    store_path = joined_chat_policy_store_path(project, ".loopx/inbox/joined-overflow")
+    for idx in range(1, 66):
+        request_speak_grant(
+            store_path,
+            chat_id=chat_id,
+            trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+            message_id=f"om_capmsg_{idx:03d}",
+            proposed_intent=f"Follow up on item {idx}",
+            execute=True,
+        )
+    other_req = request_speak_grant(
+        store_path,
+        chat_id=other_chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id="om_other_cap001",
+        proposed_intent="Unrelated chat request",
+        execute=True,
+    )
+    other_req_id = other_req["request"]["request_id"]
+
+    # Preview and execute must report the exact same 64-item replay list + 1 deferred pending request.
+    preview = decide_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        decision=DECISION_GRANT_REPLY_ON_MENTION,
+        actor_id="ou_owner_cap0001",
+        execute=False,
+    )
+    assert len(preview["replay_message_ids"]) == 64
+    assert preview["replay_message_ids"][0] == "om_capmsg_001"
+    assert preview["replay_message_ids"][-1] == "om_capmsg_064"
+    assert preview["deferred_pending_count"] == 1
+
+    executed = decide_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        decision=DECISION_GRANT_REPLY_ON_MENTION,
+        actor_id="ou_owner_cap0001",
+        execute=True,
+    )
+    assert executed["replay_message_ids"] == preview["replay_message_ids"]
+    assert executed["deferred_pending_count"] == 1
+
+    status = inspect_joined_chat_speak_status(store_path)
+    pending_by_route = {r["route_key"]: r for r in status["pending_requests"]}
+    assert len(status["pending_requests"]) == 2
+    assert pending_by_route[joined_chat_route_key(chat_id)]["message_id"] == "om_capmsg_065"
+    assert pending_by_route[joined_chat_route_key(other_chat_id)]["request_id"] == other_req_id
+
+    # First and 64th messages pass reply preview; 65th stays gated (still pending) and approve_once rejects overflow.
+    dyn_cfg = project / ".loopx" / "inbox" / "joined-overflow" / joined_chat_route_key(chat_id) / "inbox-config.json"
+    if not dyn_cfg.is_file():
+        dyn_cfg = project / ".loopx" / "inbox" / "joined-overflow" / joined_chat_route_key(chat_id) / "inbox.json"
+    spy_runner = lambda *a, **kw: {"ok": True}
+    first_preview = reply_lark_event_inbox(
+        project=project, config_path=dyn_cfg, message_id="om_capmsg_001",
+        text="Reply 1", execute=False, runner=spy_runner,
+    )
+    assert first_preview["ok"] is True and first_preview["status"] == "preview_ready"
+    last_settled_preview = reply_lark_event_inbox(
+        project=project, config_path=dyn_cfg, message_id="om_capmsg_064",
+        text="Reply 64", execute=False, runner=spy_runner,
+    )
+    assert last_settled_preview["ok"] is True and last_settled_preview["status"] == "preview_ready"
+    overflow_preview = reply_lark_event_inbox(
+        project=project, config_path=dyn_cfg, message_id="om_capmsg_065",
+        text="Reply 65", execute=False, runner=spy_runner,
+    )
+    assert overflow_preview["ok"] is False and overflow_preview["status"] == "gate_required"
+
+    with pytest.raises(ValueError, match="capacity"):
+        decide_speak_grant(
+            store_path,
+            request_id=pending_by_route[joined_chat_route_key(chat_id)]["request_id"],
+            decision=DECISION_APPROVE_ONCE,
+            actor_id="ou_owner_cap0001",
+            execute=True,
+        )
