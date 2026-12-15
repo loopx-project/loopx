@@ -1765,3 +1765,76 @@ def test_reply_on_mention_fast_track_settles_only_same_chat_pending_mention_requ
     status_after = inspect_joined_chat_speak_status(store_path)
     row_a_after = next(row for row in status_after["chats"] if row["route_key"] == joined_chat_route_key(chat_a))
     assert row_a_after["approved_one_shot_count"] == 0
+
+
+def test_manual_grant_reply_on_mention_keeps_intent_only_ambient_request_pending(tmp_path: Path) -> None:
+    """Manual grant_reply_on_mention settles only fulfillable requests, keeping intent-only ambient requests pending."""
+    store_path = tmp_path / "speak-policy.json"
+    chat_id = "oc_fixture_manual_intent_only"
+    owner_id = "ou_fixture_owner_1"
+
+    ambient = request_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=None,
+        proposed_intent="Report queue progress",
+        execute=True,
+    )
+    assert ambient["ok"] is True
+    ambient_req_id = ambient["request"]["request_id"]
+
+    mention = request_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_MENTION_IN_OBSERVE_ONLY,
+        message_id="om_fixture_mention_only_1",
+        sender_id="ou_fixture_member_1",
+        execute=True,
+    )
+    assert mention["ok"] is True
+    mention_req_id = mention["request"]["request_id"]
+
+    preview = decide_speak_grant(
+        store_path,
+        request_id=mention_req_id,
+        decision=DECISION_GRANT_REPLY_ON_MENTION,
+        actor_id=owner_id,
+        execute=False,
+    )
+    assert preview["ok"] is True
+    assert preview["replay_message_ids"] == ["om_fixture_mention_only_1"]
+
+    decided = decide_speak_grant(
+        store_path,
+        request_id=mention_req_id,
+        decision=DECISION_GRANT_REPLY_ON_MENTION,
+        actor_id=owner_id,
+        execute=True,
+    )
+    assert decided["ok"] is True
+    assert decided["speak_policy"] == "reply_on_mention"
+    assert decided["replay_message_ids"] == ["om_fixture_mention_only_1"]
+
+    status = inspect_joined_chat_speak_status(store_path)
+    pending_ids = [row["request_id"] for row in status["pending_requests"]]
+    assert pending_ids == [ambient_req_id]
+    assert is_joined_chat_reply_authorized(
+        store_path,
+        chat_id=chat_id,
+        message_id=None,
+        is_mention=False,
+    ) is False
+
+    # Re-submitting the identical intent deduplicates against the still-pending request (not already_decided).
+    resubmit = request_speak_grant(
+        store_path,
+        chat_id=chat_id,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=None,
+        proposed_intent="Report queue progress",
+        execute=True,
+    )
+    assert resubmit["ok"] is True
+    assert resubmit["request"]["request_id"] == ambient_req_id
+    assert resubmit["request"]["status"] == "pending"

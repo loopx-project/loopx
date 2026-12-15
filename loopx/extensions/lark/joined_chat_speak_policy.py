@@ -643,6 +643,14 @@ def decide_speak_grant(
                     continue
                 req_id = str(req.get("request_id") or "")
                 mid = str(req.get("message_id") or "")
+                if (
+                    decision == DECISION_GRANT_REPLY_ON_MENTION
+                    and req.get("trigger_kind") == TRIGGER_PROACTIVE_AMBIENT
+                    and not mid
+                ):
+                    # reply_on_mention cannot authorize an intent-only ambient request with no message_id;
+                    # keep it pending so the owner can still decide full_participant or deny later.
+                    continue
                 needs_one_shot_slot = (
                     decision == DECISION_GRANT_REPLY_ON_MENTION
                     and req.get("trigger_kind") == TRIGGER_PROACTIVE_AMBIENT
