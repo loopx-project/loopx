@@ -1077,12 +1077,15 @@ def _handle_turn_command_scoped(
                         host_started=host_started_from_payload(payload),
                         # The Host result can fail validation for other
                         # reasons, so the executor publishes the bound
-                        # readback outcome as its own typed fact. Handling it
-                        # here keeps that failed result from settling the
-                        # hold and freeing headroom it never proved bounded.
+                        # readback outcome as its own typed fact. Only an
+                        # explicit ``accepted`` settles a bounded launch here:
+                        # a rejected echo, a missing field (a crashed or
+                        # truncated Host result) and an ambiguous attempt all
+                        # leave the hold in place instead of freeing headroom
+                        # the launch never proved bounded.
                         bound_readback_confirmed=(
-                            payload.get("spend_launch_bound_readback") != "rejected"
-                            or launch_bound is None
+                            launch_bound is None
+                            or payload.get("spend_launch_bound_readback") == "accepted"
                         ),
                     )
                 except (OSError, ValueError, RuntimeError) as exc:

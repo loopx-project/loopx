@@ -70,6 +70,7 @@ def _configure_rule(runtime: Path, *, mode: str, amount: int = 1000) -> None:
 def _host_script(
     *, echo_readback: bool, require_bound: bool = True, wrong_readback: bool = False,
     marker: str | None = None, record_usage: bool = False,
+    failure: str | None = None,
 ) -> str:
     # The bounded host argv limit (1,024 chars) rules out embedding fixture
     # paths, so the synthetic Host reads the capture path from the environment.
@@ -108,7 +109,15 @@ o = {{"schema_version": "loopx_turn_result_v0", "turn_key": r["turn_key"],
 if {echo_readback!r}: o["spend_launch_bound_readback"] = (
     "host-spend-bound:other-turn" if {wrong_readback!r} else b["readback_id"]
 )
-json.dump(o, sys.stdout){usage}
+{usage}
+# A bounded Host may record its usage and then fail before publishing a
+# result; settlement must not treat that missing readback as proof.
+if {failure!r} == "truncated_json":
+    sys.stdout.write('{{"schema_version": "loopx_turn_result_v0"')
+elif {failure!r} == "exit_7":
+    sys.exit(7)
+elif {failure!r} != "no_result":
+    json.dump(o, sys.stdout)
 """
 
 
@@ -126,6 +135,7 @@ def _install_launcher(
     marker: str | None = None,
     bare_name: bool = False,
     record_usage: bool = False,
+    failure: str | None = None,
 ) -> list[str]:
     """Ship a real launcher file plus the capability it declares beside it.
 
@@ -139,7 +149,7 @@ def _install_launcher(
         f"#!{sys.executable}\n" + _host_script(
             echo_readback=echo_readback, require_bound=require_bound,
             wrong_readback=wrong_readback, marker=marker,
-            record_usage=record_usage,
+            record_usage=record_usage, failure=failure,
         ),
         encoding="utf-8",
     )
@@ -176,12 +186,13 @@ def _run_once(
     turn_id: str = TURN_ID,
     guard: bool = True,
     record_usage: bool = False,
+    failure: str | None = None,
 ) -> tuple[int, dict]:
     if host_argv is None:
         host_argv = _install_launcher(
             project, echo_readback=echo_readback,
             require_bound=require_bound, wrong_readback=wrong_readback,
-            record_usage=record_usage,
+            record_usage=record_usage, failure=failure,
         )
     args = [
         "--registry", str(registry),
@@ -390,10 +401,10 @@ def test_hard_ceiling_refuses_an_inline_host_command(
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard")
     capture = project / "host-request.json"
-    inline_argv = [
-        sys.executable, "-c",
-        _host_script(echo_readback=True),
-    ]
+    # The inline script only has to be a well-formed argv item: this case is
+    # refused before the Host starts, because a command file is required before
+    # LoopX can read the declaration that would make the bound executable.
+    inline_argv = [sys.executable, "-c", "pass"]
 
     code, payload = _run_once(
         registry=registry, runtime=runtime, project=project,
@@ -688,6 +699,62 @@ def test_hard_ceiling_keeps_the_hold_when_usage_lands_without_the_readback(
         "spend-launch-other-turn",
         host_argv=_install_launcher(
             project, echo_readback=False, record_usage=True,
+        ),
+        project_root=project,
+    )
+    admitted = admit_turn_spend(
+        runtime_root=runtime,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        turn_instance_id="spend-launch-other-turn",
+        launch_bound=bound,
+    )
+    assert admitted["admitted"] is False, admitted
+    assert admitted["decision"]["reason_code"] == "spend_ceiling_exceeded"
+    assert _host_invocations(capture) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("failure", ["no_result", "truncated_json", "exit_7"])
+def test_hard_ceiling_keeps_the_hold_when_a_failed_host_still_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, failure: str,
+) -> None:
+    """A host that records usage and then fails never proved its bound applied.
+
+    No result, a truncated result and a non-zero exit all reach the host
+    failure stage before any readback fact exists, so settlement must keep the
+    reservation instead of grading the visible usage as a completed launch.
+    """
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard", amount=100)
+    capture = project / "host-request.json"
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, record_usage=True, failure=failure,
+        extra=["--host-hard-token-budget", "100"],
+    )
+
+    assert code == 1, payload
+    assert payload["status"] != "committed"
+    assert _host_invocations(capture) == 1
+    _assert_hold_kept_for_unconfirmed_readback(payload, runtime)
+    assert "turn_run_once_complete" not in json.dumps(payload, ensure_ascii=False)
+
+    # The retained hold keeps the unmeasured remainder covered: a second Turn
+    # asking for the other 88 tokens is denied while the first may have spent.
+    bound = host_launch_bound_from_args(
+        SimpleNamespace(
+            host="generic-cli",
+            host_hard_token_budget=88,
+            spend_host_token_budget=None,
+            spend_host_cost_budget=None,
+        ),
+        "spend-launch-other-turn",
+        host_argv=_install_launcher(
+            project, echo_readback=True, record_usage=True,
         ),
         project_root=project,
     )
