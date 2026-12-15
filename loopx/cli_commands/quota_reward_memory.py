@@ -10,6 +10,90 @@ if TYPE_CHECKING:
     from ..control_plane.quota.settlement import QuotaSettlementReadback
 
 
+_PAUSED_EXTERNAL_DELIVERY_REASONS = frozenset(
+    {
+        "suppressed",
+        "resume_confirmation_required",
+        "invalid_pause_history",
+        "resume_key_mismatch",
+    }
+)
+
+
+def _external_delivery_paused_for_settlement(
+    payload: Mapping[str, Any],
+    *,
+    runtime_root: Path,
+    readback: QuotaSettlementReadback,
+) -> bool:
+    """Fail closed when external sink delivery is paused or corrupted for this settlement."""
+    if payload.get("external_sink_delivery_authorized") is False:
+        return True
+    payload_delivery = payload.get("external_delivery")
+    if isinstance(payload_delivery, Mapping) and payload_delivery.get("authorized") is False:
+        return True
+    readback_delivery = getattr(readback, "external_delivery", None)
+    if isinstance(readback_delivery, Mapping):
+        if readback_delivery.get("reason") in _PAUSED_EXTERNAL_DELIVERY_REASONS:
+            return True
+        if readback_delivery.get("error_code"):
+            return True
+    identity = readback.identity.value
+    if identity is None:
+        return False
+    from ..rollout_event_log import load_rollout_events, rollout_event_log_path
+
+    log_path = rollout_event_log_path(runtime_root, identity.goal_id)
+    try:
+        events = load_rollout_events(log_path)
+    except (OSError, ValueError):
+        return True
+    identity_todo = identity.todo_id or None
+    identity_replan = getattr(identity, "replan_obligation_id", None) or None
+    previous_event_id: str | None = None
+    state: str | None = None
+    active_key: str | None = None
+    for event in events:
+        if (
+            event.get("event_kind") != "refresh_external_delivery"
+            or event.get("goal_id") != identity.goal_id
+            or event.get("agent_id") != identity.agent_id
+            or event.get("run_id") != identity.turn_instance_id
+            or (event.get("todo_id") or None) != identity_todo
+        ):
+            continue
+        details = event.get("details")
+        if not isinstance(details, Mapping):
+            return True
+        if (details.get("replan_obligation_id") or None) != identity_replan:
+            continue
+        event_id = event.get("event_id")
+        next_state = details.get("state")
+        resume_key = details.get("resume_key")
+        if (
+            details.get("schema_version") != "refresh_external_delivery_v0"
+            or details.get("settlement_effect_id") != identity.effect_id
+            or not isinstance(event_id, str)
+            or next_state not in ("paused", "ready")
+            or not isinstance(resume_key, str)
+            or not resume_key
+        ):
+            return True
+        if event_id == previous_event_id:
+            continue
+        if next_state == "paused":
+            if state == "paused":
+                return True
+            state = "paused"
+            active_key = resume_key
+        else:
+            if state != "paused" or resume_key != active_key:
+                return True
+            state = "ready"
+        previous_event_id = event_id
+    return state == "paused"
+
+
 def stage_reward_memory_outcome_candidate(
     payload: dict[str, Any],
     *,
@@ -82,23 +166,28 @@ def attach_reward_memory_ingest_after_spend(
     if (identity is None or not identity.todo_id
             or readback.writeback.failure is not None or readback.spend.failure is not None):
         return
-    from ..capabilities.turn_memory.hooks import capture_quota_spend_memory
-
-    tm_sync = capture_quota_spend_memory(
+    if not _external_delivery_paused_for_settlement(
+        payload,
         runtime_root=runtime_root,
-        goal_id=identity.goal_id,
-        agent_id=identity.agent_id,
-        turn_key=str(identity.effect_id or identity.turn_instance_id or ""),
-        inbound_summary=str(identity.todo_id or ""),
-        outbound_summary=str(
-            (writeback_event.get("summary") if isinstance(writeback_event, Mapping) else "")
-            or details.get("summary")
-            or details.get("classification")
-            or ""
-        ),
-    )
-    if tm_sync is not None:
-        payload["openviking_memory_sync"] = tm_sync
+        readback=readback,
+    ):
+        from ..capabilities.turn_memory.hooks import capture_quota_spend_memory
+
+        tm_sync = capture_quota_spend_memory(
+            runtime_root=runtime_root,
+            goal_id=identity.goal_id,
+            agent_id=identity.agent_id,
+            turn_key=str(identity.effect_id or identity.turn_instance_id or ""),
+            inbound_summary=str(identity.todo_id or ""),
+            outbound_summary=str(
+                (writeback_event.get("summary") if isinstance(writeback_event, Mapping) else "")
+                or details.get("summary")
+                or details.get("classification")
+                or ""
+            ),
+        )
+        if tm_sync is not None:
+            payload["openviking_memory_sync"] = tm_sync
     if not candidate_id:
         from ..capabilities.reward_memory.sidecar_paths import (
             codex_app_outcome_directory_missing,

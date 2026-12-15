@@ -3733,6 +3733,97 @@ def test_refresh_state_suppress_external_sinks_skips_turn_memory_until_authorize
                 assert allowed["external_sink_delivery_authorized"] is True
                 assert (allowed.get("turn_memory_sync") or {}).get("status") == "synced"
                 assert [kind for kind, _ in requests_seen] == ["session", "message", "message"]
+
+        # Combined (--suppress-external-sinks --settle-turn) and split (--suppress-external-sinks + quota spend-slot)
+        # must both commit local quota spend with zero OpenViking HTTP calls until explicit resume.
+        for settle_mode in ("combined", "split"):
+            requests_seen.clear()
+            clear_managed_turn_memory_cache()
+            case_root = tmp_path / f"{provider}-spend-{settle_mode}"
+            case_root.mkdir()
+            project, runtime, registry = quota_cli_mod._write_fixture(case_root, provider=provider)
+            _write_machine_config(
+                runtime,
+                enabled=True,
+                auto_recall=False,
+                auto_sync=True,
+                commit_on_compaction=False,
+                goal_shared_memory=False,
+                sync_timeout_seconds=10,
+            )
+            _write_credentials(runtime, service_url=f"http://127.0.0.1:{port}")
+            turn_id = f"turn-sink-spend-{provider}-{settle_mode}"
+            decision = _run_json([
+                "--format", "json",
+                "--registry", str(registry),
+                "--runtime-root", str(runtime),
+                "quota", "should-run",
+                "--goal-id", quota_cli_mod.GOAL_ID,
+                "--agent-id", quota_cli_mod.AGENT_ID,
+                "--turn-instance-id", turn_id,
+                "--codex-app",
+                "--context-delivery", "off",
+            ])
+            todo_id = str((decision.get("selected_todo") or {}).get("todo_id") or "")
+            assert todo_id and turn_id, decision
+
+            base_refresh = [
+                "--format", "json",
+                "--registry", str(registry),
+                "--runtime-root", str(runtime),
+                "refresh-state",
+                "--project", str(project),
+                "--goal-id", quota_cli_mod.GOAL_ID,
+                "--agent-id", quota_cli_mod.AGENT_ID,
+                "--todo-id", todo_id,
+                "--turn-instance-id", turn_id,
+                "--classification", "gitless_validated_progress",
+                "--delivery-batch-scale", "implementation",
+                "--delivery-outcome", "outcome_progress",
+                "--recommended-action", "Advance bounded validation",
+                "--no-global-sync",
+            ]
+            if settle_mode == "combined":
+                settled = _run_json([*base_refresh, "--suppress-external-sinks", "--settle-turn"])
+                assert settled["ok"] is True
+                assert settled["external_sink_delivery_authorized"] is False
+                assert "turn_memory_sync" not in settled
+                assert "openviking_memory_sync" not in settled
+                assert requests_seen == []
+                resume_key = str((settled.get("external_delivery") or {}).get("resume_key") or "")
+            else:
+                suppressed = _run_json([*base_refresh, "--suppress-external-sinks"])
+                assert suppressed["ok"] is True
+                assert suppressed["external_sink_delivery_authorized"] is False
+                assert requests_seen == []
+                resume_key = str((suppressed.get("external_delivery") or {}).get("resume_key") or "")
+                spent = _run_json([
+                    "--format", "json",
+                    "--registry", str(registry),
+                    "--runtime-root", str(runtime),
+                    "quota", "spend-slot",
+                    "--goal-id", quota_cli_mod.GOAL_ID,
+                    "--agent-id", quota_cli_mod.AGENT_ID,
+                    "--todo-id", todo_id,
+                    "--turn-instance-id", turn_id,
+                    "--slots", "1",
+                    "--source", "heartbeat",
+                    "--execute",
+                ])
+                assert spent["ok"] is True
+                assert "openviking_memory_sync" not in spent
+                assert requests_seen == []
+            assert resume_key
+            # Explicit resume delivers once and replay dedupes under the same settlement key.
+            resumed = _run_json([*base_refresh, "--resume-external-sinks", resume_key])
+            assert resumed["ok"] is True
+            assert resumed["external_sink_delivery_authorized"] is True
+            assert (resumed.get("turn_memory_sync") or {}).get("status") == "synced"
+            assert [kind for kind, _ in requests_seen] == ["session", "message", "message"]
+            replayed = _run_json([*base_refresh, "--resume-external-sinks", resume_key])
+            assert replayed["ok"] is True
+            assert (replayed.get("turn_memory_sync") or {}).get("status") == "deduped"
+            assert [kind for kind, _ in requests_seen] == ["session", "message", "message"]
     finally:
         server.shutdown()
         server.server_close()
