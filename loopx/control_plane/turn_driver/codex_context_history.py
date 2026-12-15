@@ -73,7 +73,7 @@ _SOURCE_IDENTITY_FIELDS = (
 )
 _QUALIFIED_WRITER_VERSIONS = (
     "0.153.4", "0.162.1", "0.163.0-alpha.11.1", "0.163.0-alpha.11.2",
-    "0.166.0-alpha.5.1", "0.167.0-alpha.3.2", "0.169.0-alpha.11.1", "0.171.0-alpha.13",
+    "0.166.0-alpha.5.1", "0.167.0-alpha.3.2", "0.169.0-alpha.11.1", "0.171.0-alpha.13", "0.172.0",
 )
 
 
@@ -482,7 +482,7 @@ def _verified_replay_capture(
     if not isinstance(ref_path, str) or not isinstance(ref_sha, str):
         raise TypeError("read_source path and sha256 must be strings")
     path, body, payload = read_context_capture_file(ref_path, ref_sha, private=True)
-    return path, body, cast(dict[str, object], payload)
+    return path, body, payload
 
 
 def _emission_pages(payload: Mapping[str, object]) -> Iterator[list[dict[str, object]]]:

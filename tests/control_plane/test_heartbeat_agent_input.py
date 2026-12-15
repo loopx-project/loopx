@@ -299,7 +299,7 @@ def test_agent_input_projection_rejects_non_thin_generator_payload() -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="native session journals require POSIX")
-@pytest.mark.parametrize("writer_version", ["0.162.0-alpha.2", "0.171.0-alpha.13.2"])
+@pytest.mark.parametrize("writer_version", ["0.162.0-alpha.2", "0.171.0-alpha.13.2", "0.172.0"])
 @pytest.mark.parametrize("moved_workspace", [False, True])
 def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, writer_version, moved_workspace):
     from loopx.control_plane.turn_driver.codex_context import codex_context_hook, codex_context_directory
