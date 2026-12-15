@@ -129,8 +129,8 @@ export class LoopxError extends Error {
   constructor(message: string, readonly status: number, readonly code?: string, readonly candidates?: { title: string }[]) { super(message); }
 }
 
-async function call<T>(token: string | undefined, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(loopxApiPath(path), {
+async function call<T>(token: string | undefined, path: string, body?: unknown, signal?: AbortSignal, hostId?: string | null): Promise<T> {
+  const res = await fetch(loopxApiPath(path, hostId), {
     method: body === undefined ? 'GET' : 'POST', signal,
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Accept-Language': localeTag(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -161,8 +161,8 @@ export const previewAgentHandoff = (token: string, threadId: string, signal: Abo
 export const applyAgentHandoff = (token: string, threadId: string, input: { revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
   call<{ handoff: AgentHandoff }>(token, handoffPath(threadId), input);
 
-export const fetchGoalCapabilities = (token: string | undefined, signal?: AbortSignal) =>
-  call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal).then((r) => r.agents);
+export const fetchGoalCapabilities = (token: string | undefined, signal?: AbortSignal, hostId?: string | null) =>
+  call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal, hostId).then((r) => r.agents);
 
 /** The directories the core lets a Goal be created in; `path` is where that is here, null when this machine cannot tell. */
 export interface GoalWorkspace { ref: string; title: string; path: string | null; granted?: boolean }

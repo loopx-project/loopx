@@ -1350,6 +1350,20 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
             "--execute",
         )
 
+        # Neither occupied execution is a fresh choice. The two explicit
+        # continuations below must still use their original lease proofs.
+        scope = ("--goal-id", goal_id, "--agent-id", agent_id, "--available-capability", "filesystem_read")
+        for entry in (("turn", "plan", "--host", "codex-cli", "--execution-mode", "isolated-headless"),
+                      ("quota", "should-run", "--runtime-profile", "antigravity_app", "--context-delivery", "off", "--dry-run")):
+            code, decision, proc = _run_json(*base_args, *entry, *scope, cwd=project_dir, home_dir=home_dir)
+            assert code == 0, (decision, proc.stderr)
+            if entry[0] == "turn":
+                assert not decision["route"]["would_invoke_host"] and not any(decision["effects"].values())
+                assert decision["route"]["effective_action"] == "quota_skip"
+            else:
+                assert not decision["should_run"] and not decision.get("selected_todo")
+                assert not decision.get("action_portfolio")
+
         # Step 1: Complete todo_1 -> commits FoldToReceipt and advances continuation.
         fold_step1 = {
             "enabled": True,

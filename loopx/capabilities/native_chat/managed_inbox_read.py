@@ -129,7 +129,8 @@ class ManagedInbox:
             "the admitted work or replan within scope. Return your own choices in optional inbox_actions "
             "in the final JSON, up to four objects. For each pending item include request_id, decision "
             "(adopt, defer, reject or no_change), and reason. For assessed work omit decision and reason. "
-            "Add link_current_todo=true only if this Turn's Todo covers it and no revision is shown. "
+            "To link adopted work without a revision, use link_current_todo=true or related_todo_ids "
+            "(1-16 existing Todos you own, including at replan). Never link on wait. "
             "Use phase=decision only for an initial acknowledgement before any latest_result_key, never "
             "for progress or peers. Send verified milestones and final results with phase=conclusion and "
             "audience-safe reply_text. For an adopted milestone include remaining_work with summary and "
@@ -214,7 +215,8 @@ class ManagedInbox:
         summary = {"decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 0}
         try:
             plan = effect_runtime_result("collaboration.result.plan_receiver_actions", {
-                "actions": self.actions, "delivered": list(self.items.values()), "todo_id": None if waiting else self.todo,
+                "actions": self.actions, "delivered": list(self.items.values()),
+                "committed": accepted, "todo_id": self.todo if accepted else None,
                 "peer_returns": self.peer_returns if self.work_turn_key == self.turn_key
                 and self.kind in ("validated_progress", "validated_completion") else [],
             })
@@ -264,8 +266,8 @@ class ManagedInbox:
                 acknowledge(root, goal, agent, rid, action["decision"], action["reason"], scope=scope,
                             request_revision=revision, request_revision_digest=item.get("request_revision_digest"))
                 counts["decisions"] += 1
-            if action.get("todo_id"):
-                link(root, registry, goal, agent, rid, [action["todo_id"]], [], scope=scope)
+            if action.get("related_todo_ids"):
+                link(root, registry, goal, agent, rid, action["related_todo_ids"], [], scope=scope)
                 counts["linked"] += 1
             if action.get("phase"):
                 receipt = report(

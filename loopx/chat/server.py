@@ -60,7 +60,7 @@ from .manager import MANAGER_AGENT_GOAL_ID, manager_capabilities_projection
 from .session_open import ManagedSessionConflict, open_chat_session, session_context
 from ..file_lock import LockAcquireTimeoutError
 from .ssh_source_api import SshSourceRequestMixin
-from ..capabilities.native_chat.turn_feedback import project_native_turn_feedback
+from ..capabilities.native_chat.turn_feedback import project_native_terminal_feedback, project_native_turn_feedback
 from .store import TERMINAL_EVENT_BY_TURN_STATE, TERMINAL_EVENT_KINDS, ChatSessionStore
 from ..capabilities.native_chat.model_settings import normalize_agent_reasoning_effort, normalize_agent_model_id
 from ..extensions.lark.private_conversation_api import PrivateConversationRequestMixin, PRIVATE_CONVERSATIONS_PATH
@@ -384,7 +384,7 @@ class ChatRequestHandler(
         # concrete boundary instead of silently widening the HTTP contract.
         if unsupported:
             raise TypeError("unsupported error response options")
-        payload: dict[str, Any] = {"ok": False, "error": _compact_text(message)}
+        payload: dict[str, object] = {"ok": False, "error": _compact_text(message)}
         if error_code:
             payload["error_code"] = _compact_text(error_code, limit=80)
         if gate:
@@ -775,14 +775,10 @@ class ChatRequestHandler(
                 self.server.runtime_controller.coordination_runtime_root, store, session_id,
                 registry=self.server.registry_path, selection=selection,
                 project_history_messages=(lambda messages: media.insert(messages, markers)) if markers else None,
+                project_page=lambda rows, source: project_native_turn_feedback(
+                    rows, session_id, store=store, controller=self.server.runtime_controller, source=source),
                 project_provider=lambda rows: self._link_history_images(
-                    session_id, session, selection, project_private_reply_history(
-                        store, session, project_native_turn_feedback(
-                            rows, session_id,
-                            lambda sid, tid: (
-                                loader(sid, tid) if callable(loader := getattr(store, "load_turn", None)) else None
-                            ),
-                        ))))
+                    session_id, session, selection, project_private_reply_history(store, session, rows)))
             if ("session" in payload and supports_steering_images(session)
                     and is_loopback_host(str(self.server.server_address[0]))):
                 payload["session"] = {**payload["session"], "steering_images": True}
@@ -933,6 +929,9 @@ class ChatRequestHandler(
                 for event in events:
                     cursor = str(event["event_id"])
                     event = public_activity_event(event)
+                    if event["kind"] == "turn.completed":
+                        event = project_native_terminal_feedback(event, turn, session_id, turn_id,
+                            store=self.server.chat_store, controller=self.server.runtime_controller)
                     data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
                     self.wfile.write(
                         f"id: {cursor}\nevent: {event['kind']}\ndata: {data}\n\n".encode("utf-8")

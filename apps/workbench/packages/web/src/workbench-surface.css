@@ -4992,6 +4992,14 @@
   transition: opacity 0.12s;
 }
 .loop-goal-add { width: 24px; height: 26px; }
+.loop-goal-heading [aria-disabled="true"] { color: var(--faint); cursor: help; }
+/* Keep the first conversation stationary when focus moves from an action to the row. */
+.loop-goal-reason {
+  display: flex; align-items: center; gap: 6px; margin: 0 4px 3px; padding-inline-start: 26px;
+  white-space: normal; overflow-wrap: anywhere; color: var(--muted); font-size: 12px;
+}
+.loop-goal-reason button { flex: none; }
+.compact .loop-goal-reason { padding-inline-start: 36px; }
 .loop-goal-rename:hover { color: var(--text); background: var(--hover); }
 .loop-goal-rename:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 @media (hover: hover) and (pointer: fine) {
@@ -5000,8 +5008,8 @@
 }
 .loop-goal-heading:hover .loop-goal-add, .loop-goal-heading:focus-within .loop-goal-add,
 .compact .loop-goal-add, .compact .loop-goal-rename { opacity: 1; }
-@media (hover: none), (pointer: coarse) {
-  .loop-goal-add, .loop-goal-rename { width: 32px; height: 32px; opacity: 1; }
+@media (hover: none), (pointer: coarse), (max-width: 640px) {
+  .loop-goal-heading .loop-goal-add, .loop-goal-heading .loop-goal-rename { width: 32px; height: 32px; opacity: 1; }
 }
 .loop-goal-toggle, .loop-goal-title {
   min-height: 32px;

@@ -48,6 +48,8 @@ class QueueClaimGate:
         self._claims = 0
         self._local = threading.local()
         self._sessions: dict[str, tuple[ExitStack, int]] = {}
+        self._release: Callable[[str], None] | None = None
+        self._closing: set[str] = set()
 
     @contextmanager
     def session(self, root: Path, sid: str) -> Iterator[bool]:
@@ -56,7 +58,7 @@ class QueueClaimGate:
         from ...file_lock import try_exclusive_file_lock
 
         with self._condition:
-            if sid not in self._sessions:
+            if sid not in self._sessions and sid not in self._closing:
                 path = root / "queue-workers" / sha256(sid.encode()).hexdigest()
                 with ExitStack() as stack:
                     held = stack.enter_context(try_exclusive_file_lock(
@@ -75,9 +77,23 @@ class QueueClaimGate:
                     lock, count = self._sessions[sid]
                     if count == 1:
                         del self._sessions[sid]
-                        lock.close()
+                        release = self._release
+                        if release is None:
+                            lock.close()
+                        else:
+                            self._closing.add(sid)
                     else:
                         self._sessions[sid] = lock, count - 1
+                        release = None
+                if release is not None:
+                    # Keep this session's process fence through native writer
+                    # shutdown. Other sessions must still admit controls.
+                    try:
+                        release(sid)
+                    finally:
+                        with self._condition:
+                            self._closing.remove(sid)
+                            lock.close()
 
     @contextmanager
     def claim(self) -> Iterator[bool]:
@@ -100,14 +116,37 @@ class QueueClaimGate:
                     if not self._claims:
                         self._condition.notify_all()
 
-    def retire(self) -> SimpleQueue[str]:
+    def retire(self, release: Callable[[str], None] | None = None) -> SimpleQueue[str]:
         # No transport callback runs on the model worker. Return the same
         # mailbox on retry so an acknowledgement loss cannot orphan hints.
         with self._condition:
             if self._successor is None:
                 self._successor = SimpleQueue()
+                self._release = release
             self._condition.wait_for(lambda: not self._claims)
             return self._successor
+
+    @property
+    def draining(self) -> bool:
+        with self._condition:
+            return self._successor is not None and bool(self._sessions or self._closing)
+
+    def drain_cached(self, root: Path, sessions: tuple[str, ...]) -> None:
+        # Pin idle adapters before the successor starts. Active sessions
+        # already invoke the same release on their last worker's way out.
+        for sid in sessions:
+            with self._condition:
+                if sid in self._sessions or sid in self._closing:
+                    continue
+                lease = ExitStack()
+                acquired = lease.enter_context(self.session(root, sid))
+            if not acquired:
+                lease.close()
+                continue
+            try:
+                threading.Thread(target=lease.close, daemon=True).start()
+            except RuntimeError:
+                lease.close()
 
     @property
     def successor(self) -> SimpleQueue[str] | None:
