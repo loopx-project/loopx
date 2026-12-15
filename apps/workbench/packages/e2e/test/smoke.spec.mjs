@@ -1,7 +1,7 @@
 // Smoke test for the e2e harness itself: sign in, pick an agent, run one turn, see the answer.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
+import { startDaemon, openUi, api, launchBrowser, startNewThread } from '../harness.mjs';
 
 let daemon;
 let browser;
@@ -28,6 +28,9 @@ test('signs in and lists agents', async () => {
 
 test('picks pi, sends a message, sees the streamed answer', async () => {
   await openUi(page, daemon);
+  // The landing composer creates a Loop. Exercise the ordinary thread explicitly.
+  await startNewThread(page);
+  await page.locator('.topbar-title', { hasText: '新对话' }).waitFor();
   // The draft composer's agent picker is the first context button in the header.
   await page.locator('.composer .context-btn').first().click();
   await page.getByRole('menuitemradio', { name: /pi/ }).click();
@@ -71,6 +74,6 @@ test('a page left open says when a newer build is being served, and reloads into
   await page.locator('.sidebar-inner').waitFor({ timeout: 15_000 });
   assert.equal(await page.getByText('有新版本').count(), 0);
   await page.reload();
-  await page.locator('.topbar-title').filter({ hasText: /新对话|新 loop/ }).waitFor();
+  await page.locator('.topbar-title', { hasText: '新对话' }).waitFor();
   assert.equal(await current.count(), 0, 'an ordinary reload still honors the startup preference');
 });
