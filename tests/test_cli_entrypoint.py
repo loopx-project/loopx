@@ -1102,6 +1102,9 @@ def test_selected_parser_and_diagnostic_parity_with_full_cli(tmp_path: Path) -> 
         "capability",
     ]
     argv_cases: list[list[str]] = [
+        ["preset", "--help"],
+        ["preset", "show", "unknown-preset"],
+        ["preset", "list", "--unknown"],
         # Version & registry parser diagnostics
         ["version", "--help"],
         ["version", "--unknown-option"],
@@ -1213,6 +1216,8 @@ def test_selected_read_and_refusal_parity_without_loading_full_cli(tmp_path: Pat
     cases = [
         [*base, "registry"],
         [*base, "registry-boundary"],
+        [*base, "preset", "list"],
+        ["preset", "show", "pr-watch", "--cli-bin", "my loopx"],
         ["--registry", str(tmp_path / "missing.json"), "--runtime-root", str(runtime), "--format", "json", "registry"],
         [*empty_base, "goal-portfolio"],
         [*empty_base, "global-summary"],
@@ -1500,6 +1505,7 @@ def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
 
     arguments = ["preset", "list", "--format", "json"]
     if ready:
+        monkeypatch.setattr(cli_runtime, "_run_full_cli", lambda _: pytest.fail("preset loaded the full parser"))
         assert cli_runtime.main(arguments) == 0
         assert json.loads(capsys.readouterr().out)["presets"]
     else:
