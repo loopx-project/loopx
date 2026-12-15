@@ -338,7 +338,7 @@ def build_live_quota_should_run_decision(
     | None = None,
     turn_start_hook_dispatch: Mapping[str, object] | None = None,
     turn_context_projector: TurnStartContextProjector | None = None,
-    context_navigation: bool = False,
+    context_navigation: bool | None = None,
     workspace_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
     inline_goal_source: bool = False,
