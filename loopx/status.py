@@ -1287,7 +1287,7 @@ def collect_status(
     include_presentation_projections: bool = True,
     tolerate_malformed_settlement_history: bool = False,
     include_global_member_ids: bool = False,
-    execution_facts_out: dict[str, dict[str, Any]] | None = None,
+    execution_facts_out: dict[str, dict[str, object]] | None = None,
 ) -> dict[str, object]:
     with effect_runtime_request_scope():
         return _collect_status_read_model(
