@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -838,6 +839,47 @@ def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path, fa
     assert not receipt.exists()
     assert not (out / "pytest-shard-1.xml").exists()
     assert not Path((tmp_path / "namespace").read_text()).exists()
+
+
+@pytest.mark.parametrize("cleanup", [False, True], ids=["default", "explicit-cleanup"])
+def test_preflight_publish_failure_respects_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup: bool,
+) -> None:
+    qualify = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))["main"]
+    repo = _clean_release_repo(tmp_path, {"test_sample.py": "def test_sample(): pass\n"})
+    (repo / "tests/test_sample.py").write_text("def test_changed(): pass\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "change")
+    out = tmp_path / "out"
+    stopped: list[Path] = []
+    error = OSError(errno.ENOSPC, "no space for preflight report")
+
+    def fail_publish(path: Path, payload: bytes) -> None:
+        assert path == out.resolve() / "preflight.xml"
+        (root,) = stopped
+        assert payload == (root / "report.xml").read_bytes()
+        raise error
+
+    monkeypatch.setitem(qualify.__globals__, "_shard_temp_base_dir", lambda: str(tmp_path))
+    monkeypatch.setitem(qualify.__globals__, "_load_runtime_stopper", lambda _: stopped.append)
+    monkeypatch.setitem(qualify.__globals__, "write_bytes_atomic", fail_publish)
+    args = [
+        "--repo-root", str(repo), "--output-dir", str(out), "--preflight-since", "HEAD^",
+        "--shards", "1", "--no-pytest-split",
+    ]
+    if cleanup:
+        args.append("--no-keep-failed-namespaces")
+    with pytest.raises(OSError) as exc:
+        qualify(args)
+    assert exc.value is error
+    (root,) = stopped
+    if cleanup:
+        assert not root.exists()
+    else:
+        assert (root / "report.xml").is_file()
+    assert not (out / "preflight.xml").exists()
+    assert not (out / "preflight-summary.json").exists()
+    assert not (out / "receipt-pytest.json").exists()
+    assert not (out / "pytest-shard-1.log").exists()
 
 
 def test_release_failed_attempt_cleanup_respects_shutdown_and_retention(
