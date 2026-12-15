@@ -429,6 +429,12 @@ def resolve_turn_execution_wiring(
     )
 
     def admit_managed_start(identity: Mapping[str, Any]) -> dict[str, Any]:
+        # An interrupted reservation can still need its first dispatch without
+        # explicit retry. Cached results bypass this Host admission entirely.
+        if "oar_runtime" in payload and (
+            args.host != "oar" or native_host_runner is not None or args.oar_runtime != payload["oar_runtime"]
+        ):
+            raise ValueError("Host dispatch requires the original OAR runtime")
         if dispatch_operation is not None and not getattr(args, "resume_turn_key", None):
             # The plan can predate another Turn's dispatch. Recheck inside
             # the executing lane before reserving cadence or binding work.
