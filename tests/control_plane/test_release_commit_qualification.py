@@ -1054,19 +1054,20 @@ def test_release_shards_freeze_implicit_timings_and_resume_the_same_partition(
     import xml.etree.ElementTree as ET
 
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    # A cache refresh between serial workers must not change the second group's membership.
+    # A slow final test used to leave the second shard empty. Clear the cache
+    # in the first worker to check that both workers use the original partition.
     repo = _clean_release_repo(tmp_path, {
         "test_cases.py": (
             "from pathlib import Path\n"
-            "def test_a(): Path('.test_durations').write_text('{}')\n"
+            "def test_a(): pass\n"
             "def test_b(): pass\n"
             "def test_c(): pass\n"
-            "def test_d(): pass\n"
+            "def test_d(): Path('.test_durations').write_text('{}')\n"
         ),
     })
     (repo / ".test_durations").write_text(json.dumps({
         f"tests/test_cases.py::test_{key}": seconds
-        for key, seconds in zip("abcd", (10, 1, 1, 1), strict=True)
+        for key, seconds in zip("abcd", (1, 1, 1, 10), strict=True)
     }))
     out = tmp_path / "out"
 
@@ -1086,10 +1087,10 @@ def test_release_shards_freeze_implicit_timings_and_resume_the_same_partition(
             for group in (1, 2)
         ]
 
-    assert run() == [["test_a"], ["test_b", "test_c", "test_d"]]
-    # The new cache is outside Git identity. Combining old group 1 with new group 2 drops test_b.
+    assert run() == [["test_d"], ["test_a", "test_b", "test_c"]]
+    # The cache changed outside Git. Reusing the old first group would duplicate test_d and lose test_a.
     (out / "pytest-shard-2.xml").unlink()
-    assert run() == [["test_a", "test_b"], ["test_c", "test_d"]]
+    assert run() == [["test_a", "test_c"], ["test_b", "test_d"]]
 
 
 def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: Path) -> None:
