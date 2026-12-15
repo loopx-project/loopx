@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from ..control_plane.agents.agent_scope_frontier import AgentScopeFrontierAction
 from ..control_plane.coordination.local_authority import CanonicalAuthorityRequired
-from ..control_plane.capability_hooks import InteractionProjectionHookRegistration, TurnStartContextProjector
+from ..control_plane.capability_hooks import TurnStartContextProjector
 from ..control_plane.goals.goal_vision_wait import exact_blocked_successor_wait_state
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.error_codes import HeartbeatReceiptIdentityConflictError
@@ -22,7 +22,7 @@ from ..control_plane.scheduler.execution_context import (
 
 if TYPE_CHECKING:
     from .quota_action_selection import RequestedQuotaActionSelection
-    from .quota_context import QuotaCommandContext
+    from .quota_context import LiveAdmissionInputs, QuotaCommandContext
 
 
 def _receipt_bound_monitor_todo_id(
@@ -65,7 +65,7 @@ def record_quota_monitor_poll_for_cli(
         Mapping[str, object] | SchedulerExecutionContextResolution | None
     ),
     operator_inbox_urgency_projector: Callable[..., dict[str, object]],
-    status_reloader: Callable[[], dict[str, object]],
+    status_reloader: Callable[[], dict[str, object]] | None,
     monitor_poll_recorder: Callable[..., dict[str, object]],
     goal_ref: Mapping[str, object] | None = None,
     original_receipt_only: bool = False,
@@ -180,7 +180,7 @@ def record_automatic_heartbeat_stall(
     registry_path: Path,
     runtime_root_arg: str | None,
     context: QuotaCommandContext,
-    interaction_projection_hooks: tuple[InteractionProjectionHookRegistration, ...],
+    admission_inputs: LiveAdmissionInputs,
     turn_start_hook_dispatch: Mapping[str, object] | None,
     action_selection: RequestedQuotaActionSelection,
     cache_metadata: object,
@@ -224,11 +224,6 @@ def record_automatic_heartbeat_stall(
             cache_metadata,
             observed_stall or "not_applicable",
         )
-    from ..capabilities.explore.composition_frontier import (
-        project_live_explore_composition_frontier,
-    )
-    from ..capabilities.progress_review.context import external_progress_review_context
-
     poll = monitor_poll_recorder(
         status_payload,
         goal_id=args.goal_id,
@@ -241,7 +236,7 @@ def record_automatic_heartbeat_stall(
         goal_ref=goal_ref,
         scheduler_execution_context=context.scheduler_context,
         operator_inbox_urgency_projector=context.operator_inbox_urgency_projector,
-        bounded_research_frontier_projector=project_live_explore_composition_frontier,
+        bounded_research_frontier_projector=admission_inputs["bounded_research_frontier_projector"],
     )
     if not poll.get("ok"):
         raise RuntimeError(
@@ -258,19 +253,14 @@ def record_automatic_heartbeat_stall(
     )
     rebuilt = decision_builder(
         reloaded,
-        goal_id=args.goal_id,
-        agent_id=args.agent_id,
         available_capabilities=args.available_capabilities,
         include_scheduler_detail="scheduler" in context.detail_sections,
         include_agent_todo_detail="agent-todos" in context.detail_sections,
         codex_app_current_rrule=args.app_automation_current_rrule,
-        registry_path=registry_path,
-        runtime_root=context.runtime_root,
         host_observation_resolver=host_observation_resolver,
         scheduler_execution_context=context.scheduler_context,
         operator_inbox_urgency_projector=context.operator_inbox_urgency_projector,
-        bounded_research_frontier_projector=project_live_explore_composition_frontier,
-        progress_review_context_reader=external_progress_review_context,
+        **admission_inputs,
         receipt_bound_todo_id=action_selection.receipt_bound_todo_id,
         receipt_bound_replan_obligation_id=(
             action_selection.receipt_bound_replan_obligation_id
@@ -279,7 +269,6 @@ def record_automatic_heartbeat_stall(
             action_selection.retained_todo_id_for_decision
         ),
         turn_instance_id=turn_id,
-        interaction_projection_hooks=interaction_projection_hooks,
         turn_start_hook_dispatch=turn_start_hook_dispatch,
         turn_context_projector=turn_context_projector,
         goal_ref=goal_ref,
