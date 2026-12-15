@@ -818,7 +818,11 @@ def summarize_trial_telemetry(
         missing_receipts=missing_count,
     )
     roots = [logs_path] if session_roots is None else session_roots
-    usage_summary = summarize_rollout_token_usage(roots)
+    if any(receipt.get("session_log_unverified") is True for receipt in receipts):
+        # A rejected wake could not establish ownership of an existing export.
+        usage_summary = _unverified_rollout_usage(0)
+    else:
+        usage_summary = summarize_rollout_token_usage(roots)
     return {
         "wake_count": len(receipts) + missing_count,
         "missing_wake_receipts": missing_count,

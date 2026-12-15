@@ -293,7 +293,10 @@ Give each trial and experimental arm its own Codex home and log directory.
 The worker checks a treatment digest in a TOML comment before reusing the
 home or exporting sessions. Changing arms or restoring an older config without
 the digest requires a separate trial with the matching runner revision.
-The digest cannot distinguish two runs of the same treatment.
+The worker also binds the session export directory to the resolved home
+path before launch. A different home or an existing unowned session archive
+blocks launch and leaves trial usage unverified. Reusing both paths for
+another run of the same treatment remains indistinguishable from a retry.
 
 Resume never falls back to a new conversation when a binding is corrupt, the
 trial home/workspace/model/settings change, or Codex returns a different ID.

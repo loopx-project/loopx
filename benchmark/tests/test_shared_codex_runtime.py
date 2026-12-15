@@ -345,6 +345,24 @@ def test_rejected_arm_does_not_export_previous_sessions(tmp_path):
     assert (tmp_path / "logs" / "sessions" / "session-0.jsonl").is_file()
 
 
+@pytest.mark.parametrize("existing_owner", [True, False])
+def test_trial_log_cannot_merge_or_replace_another_home(tmp_path, existing_owner):
+    env = worker_env(tmp_path)
+    history = tmp_path / "logs/sessions/session-0.jsonl"
+    if existing_owner:
+        assert run_once(env)["ok"]
+    else:
+        history.parent.mkdir(parents=True)
+    history.write_text("original")
+    other = tmp_path / "other-home"
+    with pytest.raises(ValueError, match="session log"):
+        run_once(env | {"LOOPX_CODEX_HOME": str(other)})
+    assert not (other / "sessions").exists()
+    assert history.read_text() == "original"
+    receipts = [json.loads(path.read_bytes()) for path in (tmp_path / "logs/wakes").glob("*/receipt.json")]
+    assert sum(row.get("session_log_unverified") is True for row in receipts) == 1
+
+
 def test_fresh_wakes_share_environment_without_resuming_or_duplicate_session_copies(
     tmp_path,
 ):

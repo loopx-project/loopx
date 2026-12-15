@@ -1635,6 +1635,11 @@ def test_summarize_trial_telemetry_merges_verified_missing_and_untimed_states(tm
         "cache_accounting_status": "verified",
     }
 
+    # A refused writer must not inherit verified usage from the prior owner.
+    (cur_wake / "receipt.json").write_text(json.dumps({"session_log_unverified": True}))
+    rejected = summarize_trial_telemetry(verified_logs, exclude_wake_dirs=[prior_wake])
+    assert rejected["usage_verified"] is False and rejected["total_tokens"] is None
+
     # 2. Missing wake receipt + missing rollout.
     missing_logs = tmp_path / "trial-missing"
     (missing_logs / "wakes" / "wake-broken").mkdir(parents=True)

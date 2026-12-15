@@ -713,6 +713,19 @@ def _phase_timeout(timeout: float | None, deadline: float | None) -> tuple[float
     return timeout, False
 
 
+def _bind_session_log(owner: Path, home: Path) -> None:
+    """Reserve one export destination before the host can produce a rollout."""
+    digest = hashlib.sha256(os.fsencode(home.resolve())).hexdigest()
+    if not owner.exists() and not (owner.parent / "sessions").exists():
+        try:
+            with owner.open("x", encoding="ascii") as stream:
+                stream.write(digest)
+        except FileExistsError:
+            pass  # Another wake claimed it. Only the matching owner can proceed.
+    if owner.is_symlink() or not owner.is_file() or owner.read_bytes() != digest.encode("ascii"):
+        raise ValueError("Codex session log belongs to another or unknown home; use a new trial")
+
+
 def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None = None) -> dict:
     if env.get("LOOPX_CONTEXT_DELIVERY", "off") not in {"off", "on"}:
         raise ValueError("LOOPX_CONTEXT_DELIVERY supports only off or on")
@@ -832,6 +845,7 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
     hook_prepare_seconds = 0.0
     work_wall_seconds = 0.0
     wake_context = ExitStack()
+    log_owner = log_root.parent / ".codex-home.sha256"
     home_verified = False
     pending_path = (
         Path(env.get("LOOPX_RUNTIME_ROOT", str(home))) / "benchmark-pending-turn.json"
@@ -895,6 +909,7 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
             claim_ttl_seconds=claim_ttl_seconds,
             env=env,
         )
+        _bind_session_log(log_owner, home)
         home_verified = True
         native_hook_args = ()
         if execution.official_stop_hook:
@@ -1321,6 +1336,9 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                 pass
     except BaseException as exc:
         receipt["ok"] = False
+        if not home_verified and (log_owner.exists() or (log_root.parent / "sessions").exists()):
+            # The previous export cannot establish usage for a rejected wake.
+            receipt["session_log_unverified"] = True
         receipt.update(_error_tail(exc))
         raise
     finally:
