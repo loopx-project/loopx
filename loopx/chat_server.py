@@ -762,7 +762,13 @@ class ChatRequestHandler(
     def _session_snapshot(self, session_id: str, *, directory: dict[str, Any] | None = None) -> None:
         try:
             store = self.server.chat_store
-            query = {} if directory is not None else parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            if directory is None:
+                query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            else:
+                # Only the admitted, exact member open may combine directory
+                # and history. Reuse the normal tail page and cursor contract.
+                limits = self.headers.get_all("X-LoopX-Managed-History-Limit", [])
+                query = {"message_limit": limits, "message_order": ["tail"]} if limits else {}
             selection = parse_chat_history_selection(query, store=store, session_id=session_id)
             session = prepare_chat_history_session(store, session_id, selection,
                 recover_turn=self.server.runtime_controller.recover_exited_turn)
