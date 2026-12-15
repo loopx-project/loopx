@@ -1762,7 +1762,7 @@ def test_collector_route_reconcile_rolls_back_collector_bytes_when_registry_comm
         def payload_copy(self) -> dict[str, Any]:
             return self._inner.payload_copy()
 
-        def commit(self, payload: Mapping[str, Any]) -> None:
+        def commit(self, payload: dict[str, Any]) -> None:
             raise OSError("synthetic registry commit failure")
 
     from contextlib import contextmanager
