@@ -258,9 +258,6 @@ def _build_turn_decision(
         decision = build_live_quota_should_run_decision(
             status_payload,
             inline_goal_source=True,
-            # A complete Turn uses the same provider-scoped outcome guidance
-            # as progressive Quota, including its incomplete-coverage fallback.
-            context_navigation=True,
             goal_id=args.goal_id,
             agent_id=args.agent_id,
             available_capabilities=args.available_capabilities,
