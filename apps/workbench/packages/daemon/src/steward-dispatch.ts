@@ -1666,6 +1666,12 @@ export class StewardDispatchService {
     return { taskIds, threadIds };
   }
 
+  /** A separate user Turn in the same thread cannot stand in for a task report. */
+  isCurrentReviewTurn(task: StewardTaskRecord, expected: unknown): boolean {
+    return typeof expected === 'string' && expected.length > 0 && task.lastTurnId === expected &&
+      !!task.threadId && this.deps.store.latestStartedTurn(task.threadId)?.turnId === expected;
+  }
+
   /** A closed parent retires its review projection without accepting or rewriting child evidence. */
   isTaskParentClosed(task: StewardTaskRecord): boolean {
     const parentId = task.returnRoute?.parentThreadId?.trim() ||

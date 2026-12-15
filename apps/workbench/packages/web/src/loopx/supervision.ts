@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   Api,
   StewardInlineCard,
+  StewardSurfaceItem,
   StewardSurfaceSnapshot,
   StewardTaskRecord,
   Thread,
@@ -22,6 +23,12 @@ export type LoopTaskStateKey =
   | 'cancelled'
   | 'user_intervened'
   | 'completed';
+
+/** Surface and task snapshots refresh independently. Never retarget a review to a newer Turn. */
+export function matchesReviewTurn(item: StewardSurfaceItem, task: StewardTaskRecord): boolean {
+  return item.taskId === task.id && !!item.threadId && item.threadId === task.threadId &&
+    !!item.turnId && item.turnId === task.lastTurnId;
+}
 
 export interface ClassifiedLoopTask {
   task: StewardTaskRecord;
@@ -506,11 +513,13 @@ export function useLoopMatterState(params: {
 
   const reviewingTaskIds = useMemo(() => {
     const ids = new Set<string>();
+    const byId = new Map(tasks.map(task => [task.id, task]));
     for (const item of surface?.stewardReviewing ?? []) {
-      if (item.taskId) ids.add(item.taskId);
+      const task = item.taskId && byId.get(item.taskId);
+      if (task && matchesReviewTurn(item, task)) ids.add(task.id);
     }
     return ids;
-  }, [surface]);
+  }, [surface, tasks]);
 
   const threadById = useMemo(() => new Map(threads.map((item) => [item.id, item])), [threads]);
 
