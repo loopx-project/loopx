@@ -18,7 +18,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Protocol
 
-from ...control_plane.turn_driver.codex_stdio import (
+from ...extensions.codex_stdio import (
     NativeGoalProtocolError, StdioNativeGoalTransport,
 )
 

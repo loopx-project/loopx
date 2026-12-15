@@ -356,6 +356,13 @@ import ratchet records both edges for each host. Finance and JEV still have
 private imports tracked as migration debt. Candidate construction,
 acceptance, process lifetime and locking stay with their existing owners.
 
+The Benchmark Toolkit and native checkpoint readers share
+`loopx.extensions.codex_stdio` for `StdioNativeGoalTransport`,
+`NativeGoalProtocolError` and `native_checkpoint_reader`. This interface owns
+app-server I/O and process cleanup. It grants no Goal or Turn authority.
+Native controls stage the transport without the control plane. The previous
+Turn driver import re-exports the same objects for compatibility.
+
 The independently installed Codex provider-routing host uses
 `loopx.extensions.chat_service_guard` for its existing authorized restart of
 managed Chat consumers. The facade exports only `managed_chat_activation_guard`

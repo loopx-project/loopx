@@ -163,7 +163,7 @@ def prepare_official_stop_hook(
 
 def prepare_native_hooks(env: dict[str, str], home: Path, configuration: dict, *,
                          purpose: str, deadline: float | None = None) -> list[str]:
-    from loopx.control_plane.turn_driver.codex_stdio import NativeGoalProtocolError, StdioNativeGoalTransport
+    from loopx.extensions.codex_stdio import NativeGoalProtocolError, StdioNativeGoalTransport
 
     content = json.dumps({"hooks": configuration})
     path = home / "hooks.json"

@@ -248,6 +248,12 @@ Minimal 是可执行装配，不是在 standard 完成全部初始化后加开�
 Ark 和 MemT 通过这两个公开模块接入，import ratchet 分别记录两条依赖。Finance 和 JEV
 仍有已记录的私有依赖待迁移。候选构造、验收、进程生命周期和文件锁由各自现有的 owner 负责。
 
+Benchmark Toolkit 和原生检查点读取方共同使用
+`loopx.extensions.codex_stdio` 的 `StdioNativeGoalTransport`、
+`NativeGoalProtocolError` 和 `native_checkpoint_reader`。该接口负责 app-server
+通信和进程清理，不授予 Goal 或 Turn 权限。原生对照组只需装配传输实现，
+无需携带控制面。原 Turn 驱动路径继续导出同一组对象，保持兼容。
+
 独立安装的 Codex provider-routing host 通过
 `loopx.extensions.chat_service_guard` 接入其已有、已获授权的托管 Chat consumer
 重启。facade 只转出现有 runtime activation owner 的
