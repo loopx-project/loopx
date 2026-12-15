@@ -574,6 +574,15 @@ def decide_speak_grant(
             raise ValueError("deny requires a specific request_id")
 
         existing = state["chats"].get(cleaned_chat_id)
+        existing_approved = [
+            str(m)
+            for m in ((existing or {}).get("approved_message_ids") or [])
+            if isinstance(m, str) and m
+        ]
+        existing_approved_set = set(existing_approved)
+        remaining_one_shot_capacity = max(
+            0, _MAX_ONE_SHOT_GRANTS_PER_CHAT - len(existing_approved)
+        )
         prev_policy = str((existing or {}).get("speak_policy") or SPEAK_POLICY_OBSERVE_ONLY)
         new_policy = prev_policy
         if decision == DECISION_GRANT_REPLY_ON_MENTION:
@@ -583,15 +592,39 @@ def decide_speak_grant(
         elif decision == DECISION_SET_READ_ONLY_ALERT:
             new_policy = SPEAK_POLICY_READ_ONLY_ALERT
 
+        settle_request_ids: set[str] = set()
         replay_message_ids: list[str] = []
+        deferred_pending_count = 0
         if decision == DECISION_APPROVE_ONCE and target_req is not None:
-            replay_message_ids = [str(target_req["message_id"])]
+            mid = str(target_req["message_id"])
+            if mid not in existing_approved_set and remaining_one_shot_capacity <= 0:
+                raise ValueError(
+                    f"one-shot speak-grant capacity ({_MAX_ONE_SHOT_GRANTS_PER_CHAT}) reached for chat"
+                )
+            settle_request_ids.add(str(target_req["request_id"]))
+            replay_message_ids = [mid]
         elif decision in {DECISION_GRANT_REPLY_ON_MENTION, DECISION_GRANT_FULL_PARTICIPANT}:
-            replay_message_ids = [
-                str(r["message_id"])
-                for r in state["requests"]
-                if r.get("chat_id") == cleaned_chat_id and r.get("status") == "pending" and r.get("message_id")
-            ]
+            reserved_one_shots: set[str] = set()
+            for req in state["requests"]:
+                if req.get("chat_id") != cleaned_chat_id or req.get("status") != "pending":
+                    continue
+                req_id = str(req.get("request_id") or "")
+                mid = str(req.get("message_id") or "")
+                needs_one_shot_slot = (
+                    decision == DECISION_GRANT_REPLY_ON_MENTION
+                    and req.get("trigger_kind") == TRIGGER_PROACTIVE_AMBIENT
+                    and bool(mid)
+                )
+                if needs_one_shot_slot:
+                    already_counted = mid in existing_approved_set or mid in reserved_one_shots
+                    if not already_counted and len(reserved_one_shots) >= remaining_one_shot_capacity:
+                        deferred_pending_count += 1
+                        continue
+                    if mid not in existing_approved_set:
+                        reserved_one_shots.add(mid)
+                settle_request_ids.add(req_id)
+                if mid:
+                    replay_message_ids.append(mid)
 
         result = {
             "ok": True,
@@ -603,6 +636,7 @@ def decide_speak_grant(
             "previous_policy": prev_policy,
             "speak_policy": new_policy,
             "replay_message_ids": replay_message_ids,
+            "deferred_pending_count": deferred_pending_count,
             "request_id": target_req["request_id"] if target_req is not None else None,
         }
         if not execute:
@@ -621,6 +655,8 @@ def decide_speak_grant(
             row["grant_source"] = "owner_approval"
             for req in state["requests"]:
                 if req.get("chat_id") == cleaned_chat_id and req.get("status") == "pending":
+                    if str(req.get("request_id") or "") not in settle_request_ids:
+                        continue
                     if req.get("trigger_kind") == TRIGGER_PROACTIVE_AMBIENT and req.get("message_id"):
                         _append_one_shot_grant(row, str(req["message_id"]))
                     req["status"] = "approved"
