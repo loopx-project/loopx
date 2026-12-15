@@ -354,6 +354,11 @@ def _command(python, arguments):
         source += f"loaded_report_modules = set({report_modules!r}).intersection(sys.modules);"
         source += "assert not loaded_report_modules, sorted(loaded_report_modules);"
         source += "assert 'loopx.capabilities.change_quality.receipt' not in sys.modules;"
+    # Both fixture stores leave VerifyTree packs unconfigured. Inspection still
+    # needs their public descriptor, but neither path should load pack execution.
+    if any(arguments[i:i + 2] in (["turn", "run-once"], ["capability", "inspect"])
+           for i in range(len(arguments) - 1)):
+        source += "assert 'loopx.capabilities.machine_configuration.verify_tree_packs' not in sys.modules;"
     return [python, "-I", "-c", source + "raise SystemExit(code)", json.dumps(arguments)]
 
 
