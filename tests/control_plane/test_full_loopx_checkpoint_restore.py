@@ -183,7 +183,7 @@ def test_full_restore_preserves_canonical_work_and_requires_exact_binding_cas(re
         turn_instance_id="source-work", registry_path=c["registry"])
     assert settled.identity.value == c["settled"].identity.value and settled.progress == c["settled"].progress
     guard = c["cli"]("quota", "should-run", "--goal-id", "research", "--agent-id", "researcher",
-        "--turn-instance-id", "continued-work", "--runtime-profile", "generic_cli", "--context-delivery", "off",
+        "--todo-id", c["todo"], "--turn-instance-id", "continued-work", "--runtime-profile", "generic_cli", "--context-delivery", "off",
         "--available-capability", "shell")
     assert guard["selected_todo"]["todo_id"] == c["todo"]
     assert guard["interaction_contract"]["agent_channel"]["must_attempt"] is True
