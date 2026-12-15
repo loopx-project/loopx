@@ -142,11 +142,11 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         assert.equal(released, true);
         assert.equal(target.continue_goal, false);
         assert.equal(target.agent_id, 'codex');
-        assert.equal(facts.turns, 1);
-        assert.equal(facts.prepares, 1);
+        assert.equal(facts.turns, facts.reread ? 2 : 1);
+        assert.equal(facts.prepares, facts.reread ? 2 : 1);
         assert.deepEqual(body, { goal_id: 'book', goal_instance_id: 'edition', managed_agent_id: 'writer',
           from_executor: 'codex', executor: 'agy-cli', agent_model_id: 'carbon',
-          agent_reasoning_effort: 'medium', confirm_unrestricted: true, if_session_updated_at: 'verified' });
+          agent_reasoning_effort: 'medium', confirm_unrestricted: true, if_session_updated_at: facts.reread ? 'verified-again' : 'verified' });
         facts.transfers++;
         Object.assign(target, { agent_id: 'agy-cli', executor_endpoint_id: 'agy-cli', agent_model_id: 'carbon',
           agent_reasoning_effort: 'medium', updated_at: 'new-stamp', subscription_slot: undefined,
@@ -1179,3 +1179,63 @@ test('a dropped transfer reply only resumes from the same paused target and orig
   assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.enables], [1, 1, 1, 1]);
   assert.deepEqual(facts.conditions, ['new-stamp']);
 });
+
+for (const failure of ['preflight', 'lost reply', 'enable']) {
+  test(`new Pi content during an interrupted executor transfer recovers after restart: ${failure}`, async t => {
+    const { facts, call, selection, target, deps, manager, thread, append, registryGoal } = await setup(t, 'pi');
+    deps.adapters.set('agy', new AgyAdapter([process.execPath], {}));
+    t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
+    const reader = failure === 'preflight';
+    Object.assign(facts, { transfer: true, guarded: true, paused: false, dropTransfer: failure === 'lost reply',
+      enableFailure: failure === 'enable' ? 503 : 0 });
+    if (reader) facts.afterReleaseRead = () => { facts.denyTransfer = true; };
+    const input = { ...await selection(), destination };
+    assert.equal((await call(input)).status, reader ? 409 : 502);
+    assert.equal(registryGoal().released, true);
+    assert.equal(target.agent_id, reader ? 'codex' : 'agy-cli');
+    assert.equal(target.continue_goal, false);
+    facts.afterReleaseRead = undefined;
+    facts.denyTransfer = facts.dropTransfer = false;
+    facts.enableFailure = 0;
+    append('Latest revision');
+
+    const restarted = new LoopxService(deps);
+    manager.loopx = restarted;
+    const { handoffs, attached } = restarted;
+    const id = thread.id;
+    const preview = await handoffs.preview(manager, id);
+    assert.notEqual(preview.revision, input.revision);
+    assert.equal(preview.handoff?.autoContinue, reader);
+    await assert.rejects(handoffs.apply(manager, id, input), /changed/);
+    const fresh = { ...input, revision: preview.revision!, autoContinue: preview.handoff?.autoContinue };
+    facts.laterTurn = true;
+    await assert.rejects(handoffs.apply(manager, id, fresh), /receiver/);
+    facts.laterTurn = false;
+    assert.equal(handoffs.locked(id), true);
+    facts.changedModel = true;
+    await assert.rejects(handoffs.apply(manager, id, fresh), /receiver/);
+    facts.changedModel = false;
+    assert.equal(target.continue_goal, false);
+    assert.equal(restarted.binding(id)?.handoff?.revision, input.revision);
+    if (failure === 'enable') {
+      target.updated_at = 'edited';
+      await assert.rejects(handoffs.apply(manager, id, fresh), /receiver/);
+      facts.paused = true;
+    }
+    facts.reread = reader;
+    const { handoff } = await handoffs.apply(manager, id, fresh);
+    assert.equal(handoff.phase, 'completed');
+    assert.equal(handoff.sessionId, receiver);
+    assert.equal(handoff.revision, reader ? fresh.revision : input.revision);
+    assert.equal(handoff.autoContinue, reader);
+    assert.equal(target.continue_goal, reader);
+    assert.equal(target.agent_id, 'agy-cli');
+    assert.deepEqual((await handoffs.apply(manager, id, fresh)).handoff, handoff);
+    assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.enables], [1, reader ? 2 : 1, 1, Number(reader)]);
+    assert.deepEqual(facts.conditions, failure === 'lost reply' ? [] : ['new-stamp']);
+    const timeline = await attached.read(manager, id, { operation: 'timeline' });
+    assert.equal(timeline.events, 3);
+    const last = await attached.read(manager, id, { operation: 'read_slice', event: 3, revision: timeline.revision });
+    assert.ok(last.operation === 'read_slice' && last.text === 'Latest revision');
+  });
+}
