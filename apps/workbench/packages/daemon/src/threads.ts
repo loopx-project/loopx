@@ -13,6 +13,7 @@ import { LoopGoalDraft } from './loop-goal-draft.js';
 import { AutoHandover, type AutoHandoverView, type HandoverTarget, type SettledOutcome } from './auto-handover.js';
 import { QuotaResume, type ResumeView } from './quota-resume.js';
 import type { VoiceTransport } from './voice-sessions.js';
+import type { ObservedHostSubagent } from './subagent-tool.js';
 import { VoiceConversation } from './voice-conversation.js';
 import { turnOutcome } from './lifecycle.js';
 import { UserInputs, type InputSubmission } from './user-input.js';
@@ -1608,6 +1609,49 @@ export class ThreadManager {
 
   listThreads(opts: { archived?: boolean } = {}): ThreadView[] {
     return this.store.listThreads(opts).map((t) => this.view(t));
+  }
+
+  async threadSubagents(id: string): Promise<ObservedHostSubagent[]> {
+    const thread = this.getThread(id);
+    if (!thread.agentSessionId) return [];
+    const adapter = this.adapters.get(thread.agent);
+    if (!adapter?.observeSubagents) return [];
+    return adapter.observeSubagents(thread.agentSessionId, thread.cwd);
+  }
+
+  async listThreadSubagents(ids?: readonly string[]): Promise<{
+    byThread: Record<string, ObservedHostSubagent[]>;
+    observedThreadIds: string[];
+  }> {
+    let selected: ThreadRecord[];
+    if (ids !== undefined) {
+      const seen = new Set<string>();
+      selected = [];
+      for (const id of ids) {
+        if (typeof id !== 'string' || !id || seen.has(id)) continue;
+        seen.add(id);
+        const thread = this.store.getThread(id);
+        if (thread && !thread.archivedAt) selected.push(thread);
+        if (seen.size >= 64) break;
+      }
+    } else {
+      selected = this.store.listThreads().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 64);
+    }
+    const observed = await Promise.all(selected.map(async thread => {
+      if (!thread.agentSessionId) return null;
+      const adapter = this.adapters.get(thread.agent);
+      if (!adapter?.observeSubagents) return null;
+      try { return { id: thread.id, rows: await adapter.observeSubagents(thread.agentSessionId, thread.cwd) }; }
+      catch { return null; }
+    }));
+    const byThread: Record<string, ObservedHostSubagent[]> = {};
+    const observedThreadIds: string[] = [];
+    for (const item of observed) {
+      if (!item) continue;
+      byThread[item.id] = item.rows;
+      observedThreadIds.push(item.id);
+    }
+    return { byThread, observedThreadIds };
   }
 
   generalSettings(): GeneralSettings {

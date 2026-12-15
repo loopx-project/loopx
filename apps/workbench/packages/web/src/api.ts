@@ -8,6 +8,8 @@ import type { LoopDiscoveryStatus } from './loopx/discovery';
 import type { GoalDraftInput, GoalDraftResult } from './loopx/goal-draft';
 import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
 export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit } from '../../daemon/src/git';
+import type { ObservedHostSubagent } from '../../daemon/src/subagent-tool';
+export type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
 export type WorkMode = 'execute' | 'plan';
 export type AutoArchiveDays = 1 | 3 | 7 | 15 | 30 | null;
@@ -2044,6 +2046,18 @@ export class Api {
 
   threads(opts: { archived?: boolean } = {}): Promise<Thread[]> {
     return this.request('GET', `/api/threads${opts.archived ? '?archived=1' : ''}`);
+  }
+
+  async threadSubagents(ids?: readonly string[]): Promise<{ byThread: Record<string, ObservedHostSubagent[]>; observedThreadIds: string[] }> {
+    const empty = { byThread: {}, observedThreadIds: [] };
+    if (this.demo || ids && ids.length === 0) return empty;
+    const suffix = ids ? `?ids=${encodeURIComponent(ids.slice(0, 64).join(','))}` : '';
+    try {
+      return await this.request('GET', `/api/threads/subagents${suffix}`);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return empty;
+      throw error;
+    }
   }
 
   sections(): Promise<Section[]> {

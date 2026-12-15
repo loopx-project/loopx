@@ -5,7 +5,7 @@ import { turnOutcome } from './lifecycle.js';
 import { HttpError } from './errors.js';
 import { diffStats } from './history-diff.js';
 import { realpath } from 'node:fs/promises';
-import { projectSubagentTool, type ProjectedSubagentTool } from './subagent-tool.js';
+import { isSubagentSpawnTool, projectSubagentTool, type ProjectedSubagentTool } from './subagent-tool.js';
 import { outputPath } from './outputs.js';
 
 export type { ProjectedSubagentTool } from './subagent-tool.js';
@@ -279,10 +279,10 @@ export class HistoryStore {
       const start = ev.type === 'tool.start';
       const prior = !start && this.db.prepare(`SELECT data FROM history_rows
         WHERE thread_id=? AND turn_id=? AND seq=? AND type='history.tool.start'
-          AND json_extract(data, '$.tool')='invoke_subagent'`).get(threadId, turnId, detail.id);
-      if (start ? data.tool === 'invoke_subagent' : prior) {
+          AND json_extract(data, '$.tool') IN ('invoke_subagent', 'spawn_agent', 'spawnAgent')`).get(threadId, turnId, detail.id);
+      if (start ? isSubagentSpawnTool(data.tool) : prior) {
         // Generic titles and image discovery can echo the delegated prompt.
-        if (start) projected.tool = 'invoke_subagent';
+        if (start) projected.tool = String(data.tool);
         const first = prior ? JSON.parse(String(prior.data)) : undefined;
         const call = projectSubagentTool(ev.type, data, ev.ts, first?.subagent);
         if (data.kind) projected.kind = String(data.kind).slice(0, 240);
