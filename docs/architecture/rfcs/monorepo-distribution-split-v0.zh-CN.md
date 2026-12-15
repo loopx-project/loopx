@@ -526,6 +526,28 @@ parsing、global options、输出、错误与 exit code 合格；不兼容版本
 
 ## 9. 验证与验收
 
+**M1 Chat 动作。** Workspace 在 `loopx.chat.actions` 承载内部动作服务，Core Inbox 与 Workspace
+通过 `loopx.control_plane.collaboration.action_store` 共享回执。公开入口 `loopx.chat` 不变。
+仓库内调用方同步迁移，旧内部路径不保留转发层。回执存储与操作和评审卡实现同目录，
+Core 打包无需再对 Chat 模块做例外处理。
+
+Workspace 通过 `loopx.chat.server` 提供 Chat 服务。迁移后至少一个次版本内，
+公开入口 `loopx.chat_server.serve_chat` 转发到同一函数，每个进程仅提示一次弃用。
+转发模块在退役前仍计入顶层预算。
+
+Workspace 在 `loopx.chat.runtime` 内编排会话，
+在 `loopx.chat.store` 存储会话。发现命令时仅检查两个文件及其 RECORD 条目，无需加载运行时或存储模块。连同管家与 Agent 会话迁移，
+顶层 Python 模块预算从 110 降到 104。动作生命周期测试通过 HTTP 入口核对确认、拒绝、
+持久化回读和重放。
+
+**M1 Chat Agent。** Workspace 持有 `loopx.chat.agent` 及其会话实现。
+只需 `CodexChatAgentError` 的调用方从 `loopx.hosts.errors` 导入。
+Workspace 检查同时要求 Agent 文件和对应的 RECORD 条目存在。
+
+**M1 管家会话。** Workspace 在 `loopx.chat.manager` 内提供会话和通道实现。
+公开入口 `loopx.chat` 不变，旧内部路径不保留兼容层。wheel 检查验证文件由
+Workspace 独占，管家测试覆盖迁移后的技能和报告模板读取。
+
 **R1 原生中断恢复。** 在 `01051e4013` 独立安装的 Core 2.4.3 上，SQLite 硬租约
 Todo 的内置 Codex 执行超时，尚未写入产物或消耗额度槽。新进程按原 Turn key 重试，
 恢复同一原生 Session，由独立命令验证产物，回读 Todo 为 done。两次宿主尝试共结算

@@ -729,7 +729,7 @@ def test_steward_protected_merge_confirm_and_private_chat_report(
             return subprocess.CompletedProcess(cmd, 0, stdout="merged\n", stderr="")
         raise AssertionError(cmd)
 
-    monkeypatch.setattr("loopx.chat_actions.subprocess.run", fake_gh)
+    monkeypatch.setattr("loopx.chat.actions.subprocess.run", fake_gh)
 
     def response_from_prompt(_adapter, message, *_args, **_kwargs):
         prompt = _turn_prompt(message, runtime_profile="trusted_owner")
@@ -749,7 +749,7 @@ def test_steward_protected_merge_confirm_and_private_chat_report(
             "gate": None,
         }
 
-    monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", response_from_prompt)
+    monkeypatch.setattr("loopx.chat.runtime.CodexAppServerAdapter.start_turn", response_from_prompt)
     mode_text = "管理员合并（admin bypass）" if admin_bypass else "常规合并"
     intent = "自合并" if admin_bypass else "解决冲突、评审并合并"
     event = provider.event("steward-app", "ask-merge", f"{intent} https://github.com/org/repo/pull/42")
@@ -858,7 +858,7 @@ def test_steward_protected_merge_head_drift_and_crash_recovery(steward, tmp_path
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         raise AssertionError(cmd)
 
-    monkeypatch.setattr("loopx.chat_actions.subprocess.run", fake_gh)
+    monkeypatch.setattr("loopx.chat.actions.subprocess.run", fake_gh)
 
     response = {
         "schema_version": "loopx_chat_agent_response_v0",
@@ -869,7 +869,7 @@ def test_steward_protected_merge_head_drift_and_crash_recovery(steward, tmp_path
         },
         "gate": None,
     }
-    monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", lambda *_a, **_kw: response)
+    monkeypatch.setattr("loopx.chat.runtime.CodexAppServerAdapter.start_turn", lambda *_a, **_kw: response)
     transport.admit("steward-app", provider.event("steward-app", "drift-req", "合并 42"))
     assert finish(runtime, transport.core.pending()[0])["status"] == "completed"
     transport.reconcile()

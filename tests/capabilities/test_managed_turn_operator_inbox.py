@@ -272,7 +272,7 @@ def test_earlier_receiver_proposals_are_private_even_without_new_mail(steward, t
 
 def _owner_request(root, registry, actor, channel):
     from loopx.capabilities import manager_context
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     owner = ChatSessionStore(root / "source")
     options = {}

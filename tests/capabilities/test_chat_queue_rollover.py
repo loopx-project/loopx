@@ -10,8 +10,8 @@ import threading
 import pytest
 
 from loopx.chat.ingress import chat_runtime_activation_lock, chat_runtime_activation_state
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 
 
 class Adapter:
@@ -251,7 +251,7 @@ def test_thread_start_failure_does_not_consume_future_wakes(tmp_path, monkeypatc
 def test_retirement_rejects_new_direct_and_managed_submissions_before_admission(tmp_path):
     from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
     from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
-    from loopx.chat_runtime import ChatTurnAcceptanceUnavailableError
+    from loopx.chat.runtime import ChatTurnAcceptanceUnavailableError
 
     with closing(_worker(tmp_path)) as old:
         sid = _session(old.store)
@@ -274,7 +274,7 @@ def test_default_worker_cannot_accidentally_retire(tmp_path):
 
 @pytest.mark.parametrize("preparing", [True, False])
 def test_receiver_cannot_resume_dispatch_or_interrupt_an_owned_turn(tmp_path, monkeypatch, preparing):
-    from loopx.chat_runtime import ChatTurnAcceptanceUnavailableError
+    from loopx.chat.runtime import ChatTurnAcceptanceUnavailableError
 
     started, release = threading.Event(), threading.Event()
     calls = []

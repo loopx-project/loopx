@@ -18,7 +18,7 @@ import pytest
 from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings
 from loopx.capabilities.native_chat.external_conversations import STEWARD_BINDING_ADOPTION_PENDING
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
-from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore, _atomic_write_json
+from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore, _atomic_write_json
 from loopx.extensions.lark import identity_shapes
 from loopx.extensions.lark import private_conversations as head_mod
 from loopx.extensions.lark.conversation_identity import identity_ref, lark_private_source

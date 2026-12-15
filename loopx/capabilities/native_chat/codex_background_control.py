@@ -9,12 +9,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ...chat_store import CHAT_SESSION_MODE_ATTACHED, TERMINAL_TURN_STATES
+from ...chat.store import CHAT_SESSION_MODE_ATTACHED, TERMINAL_TURN_STATES
 from ...chat.codex_goal import UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE
 
 
 def _adapter(controller: Any, session: dict[str, Any]) -> Any:
-    from ...chat_runtime import CodexAppServerAdapter
+    from ...chat.runtime import CodexAppServerAdapter
 
     adapter = controller._ensure_adapter_locked(session, work_dir=Path("."), objective="")
     if not isinstance(adapter, CodexAppServerAdapter) or adapter.goal_driver is not None:

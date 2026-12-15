@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from loopx.chat_agent import CodexChatAgentSession
+from loopx.chat.agent import CodexChatAgentSession
 from loopx.cli import main as cli_main
 from loopx.control_plane.effect_runtime import EffectRuntimeStartupError
 from loopx.control_plane.goals import activation_service, first_party_host_admission
@@ -140,9 +140,9 @@ def test_operation_cli_stop_preempts_actual_native_boundary(
     else:
         original_input = codex_operation_host.prepare_codex_cli_input
 
-        def stop_before_turn(request):
+        def stop_before_turn(request, *, local_kernel):
             stop_goal()
-            return original_input(request)
+            return original_input(request, local_kernel=local_kernel)
 
         monkeypatch.setattr(codex_operation_host, "prepare_codex_cli_input", stop_before_turn)
     code, payload = _cli([*arguments, "--execute"])
@@ -447,7 +447,7 @@ def test_running_codex_turn_survives_non_authority_change(
 
 
 def test_native_process_is_reaped_if_launch_guard_exit_is_interrupted(tmp_path, monkeypatch):
-    import loopx.chat_agent as chat_agent
+    import loopx.chat.agent as chat_agent
 
     executable = tmp_path / "fake-native-waiter"
     executable.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.read()\n")
@@ -495,8 +495,8 @@ def test_native_turn_dispatch_failure_drains_before_stop_writer_is_released(
     executable.write_text(source.replace(named_reply + turn_start, named_reply + stall_reads + turn_start, 1))
     original_input = codex_operation_host.prepare_codex_cli_input
 
-    def oversized_input(request):
-        text, schema = original_input(request)
+    def oversized_input(request, *, local_kernel):
+        text, schema = original_input(request, local_kernel=local_kernel)
         return text + "\n" + "x" * (8 * 1024 * 1024), schema
 
     monkeypatch.setattr(codex_operation_host, "prepare_codex_cli_input", oversized_input)
@@ -570,8 +570,8 @@ def test_guarded_native_dispatch_preserves_large_unicode_input(tmp_path, monkeyp
     original_input = codex_operation_host.prepare_codex_cli_input
     supplement = "完整输入☃" * (1024 * 1024)
 
-    def supplemented_input(request):
-        text, schema = original_input(request)
+    def supplemented_input(request, *, local_kernel):
+        text, schema = original_input(request, local_kernel=local_kernel)
         return text + "\n" + supplement, schema
 
     monkeypatch.setattr(codex_operation_host, "prepare_codex_cli_input", supplemented_input)

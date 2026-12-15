@@ -152,8 +152,8 @@ def managed_chat_activation_guard(
             if state["nonterminal_turns"]:
                 if not active_sessions:
                     raise RuntimeActivationDeferred("chat_work_pending", labels)
-                from .chat_runtime import ChatRuntimeController
-                from .chat_store import ChatSessionStore
+                from .chat.runtime import ChatRuntimeController
+                from .chat.store import ChatSessionStore
 
                 # Data/lifecycle recovery only: this controller opens no adapter,
                 # starts no queue worker and never resends accepted input. Keep
@@ -177,7 +177,7 @@ def replace_managed_loopx_chat(
     potentially different/empty runtime. Keep the existing ingress fence through
     SIGTERM and port release. An unresolved manager or store leaves it running.
     """
-    from .chat_server import is_loopback_host
+    from .chat.server import is_loopback_host
     from .chat.ingress import chat_runtime_activation_lock, chat_runtime_activation_state
     from .dashboard_launcher import (
         _is_same_user_loopx_chat_process, _listener_pids, _probe_existing_chat,

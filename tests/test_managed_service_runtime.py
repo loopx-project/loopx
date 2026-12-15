@@ -22,7 +22,7 @@ import pytest
 from loopx import runtime_activation as activation
 from loopx.hosts import managed_service_runtime as managed_runtime
 from loopx.hosts.managed_service_runtime import _retarget, _verify_services, align_managed_runtime
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 
 
 @pytest.fixture

@@ -900,7 +900,7 @@ assert (chat.host, chat.port) == ("127.0.0.1", 8767)
 assert (dashboard.host, dashboard.port) == (chat.host, chat.port)
 assert release.canary_command == "release-qualification"
 assert release.manifest_json.name == "receipt.json"
-assert "loopx.chat_server" not in sys.modules
+assert "loopx.chat.server" not in sys.modules
 assert "loopx.control_plane.testing.release_commit_qualification" not in sys.modules
 """
     )
@@ -970,7 +970,7 @@ def test_selected_routes_defer_heavy_subsystems(tmp_path: Path) -> None:
         ],
         forbidden_modules=(
             "loopx.cli",
-            "loopx.chat_server",
+            "loopx.chat.server",
             "loopx.dashboard_launcher",
             "loopx.cli_commands.benchmark_dispatch",
             "loopx.capabilities.issue_fix.workflow_plan",
@@ -1078,9 +1078,9 @@ def test_heartbeat_chain_routes_leave_unselected_capabilities_unloaded(
         cases,
         forbidden_modules=(
             "loopx.cli",
-            "loopx.chat_manager",
-            "loopx.chat_agent",
-            "loopx.chat_store",
+            "loopx.chat.manager",
+            "loopx.chat.agent",
+            "loopx.chat.store",
             "loopx.capabilities.issue_fix.pr_wait_reconcile",
             "loopx.capabilities.explore.result_log",
             "loopx.capabilities.progress_review.receipt",
@@ -1479,16 +1479,22 @@ def test_cli_runtime_version_skips_effect_runtime() -> None:
     assert json.loads(result.stdout)["schema_version"] == "loopx_version_v0"
 
 
-@pytest.mark.parametrize("ready", [False, True], ids=["incomplete", "complete"])
+@pytest.mark.parametrize(
+    "compat,workspace", [(False, True), (True, False), (True, True)],
+    ids=["missing-compat", "broken-workspace", "complete"],
+)
 def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], ready: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    compat: bool, workspace: bool,
 ) -> None:
     from loopx import cli_runtime, python_install_owner
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     monkeypatch.setattr(cli_runtime, "_standalone_core", lambda: True)
-    monkeypatch.setattr(python_install_owner, "split_cli_compatibility_ready", lambda: ready)
+    monkeypatch.setattr(python_install_owner, "inspect_cli_compatibility_distribution", lambda: {"ready": compat})
+    monkeypatch.setattr(cli_runtime, "inspect_workspace_distribution", lambda **kwargs: {"ready": workspace})
+    ready = compat and workspace
 
     assert cli_runtime.main(["--help"]) == 0
     assert ("loopx preset list" in capsys.readouterr().out) is ready

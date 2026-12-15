@@ -6,7 +6,7 @@ import pytest
 
 from test_antigravity_steward_adapter import language_server  # noqa: F401
 from test_native_steward_private import steward, finish  # noqa: F401
-from loopx.chat_store import _read_json
+from loopx.chat.store import _read_json
 from loopx.chat.manager_context import unavailable_manager_context
 
 
@@ -273,7 +273,7 @@ def test_antigravity_steward_recovers_pre_dispatch_resume_failed_after_lost_noti
     steward, language_server, monkeypatch  # noqa: F811
 ):
     from loopx.capabilities.steward_executor import STEWARD_EXECUTOR_SCHEMA, effective_steward_executor_defaults
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     store, runtime, provider, transport, binding, capture, _ = steward
     defaults = effective_steward_executor_defaults({"schema_version": "loopx_machine_configuration_v0",

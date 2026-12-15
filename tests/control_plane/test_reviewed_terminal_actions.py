@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 from canonical_authority_fixture import initialize_canonical_authority
 
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.todos import add_goal_todo, complete_goal_todo, list_goal_todos
 
@@ -169,7 +169,7 @@ def test_stale_review_never_closes_current_work(tmp_path, provider, operation):
 def test_packaged_chat_http_recovers_terminal_action(tmp_path, monkeypatch, provider, operation):
     from http.client import HTTPConnection
     from threading import Thread
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
     from loopx.control_plane.todos import provider_projection
 
     registry, _state, service, proposal = fixture(tmp_path, provider, operation)

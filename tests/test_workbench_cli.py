@@ -614,7 +614,7 @@ def test_workbench_with_core_manages_owned_core_and_preserves_external_core(work
         assert child_argv[module + 1:module + 3] == ["loopx.entrypoint", "chat"]
         assert api(started["url"], "/api/loopx/healthz", token)[0] == 200
         # Managed Core receives LOOPX_WORKBENCH_WORKDIRS as --scan-path, and the Workbench proxy rejects out-of-bounds paths.
-        from loopx.chat_actions import goal_workspace_ref
+        from loopx.chat.actions import goal_workspace_ref
         proj_status, proj_raw = api(started["url"], "/api/loopx/api/chat/projects", token)
         proj_payload = json.loads(proj_raw.decode("utf-8"))
         assert proj_status == 200

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import loopx.chat.manager_context as context
-from loopx.chat_manager import (
+from loopx.chat.manager import (
     MANAGER_AGENT_GOAL_ID,
     MANAGER_AGENT_OBJECTIVE,
     MANAGER_CONTEXT_VERSION,
@@ -17,9 +17,9 @@ from loopx.chat_manager import (
     manager_skill_text,
     manager_workspace,
 )
-from loopx.chat_agent import CodexChatAgentError
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.agent import CodexChatAgentError
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.machine_configuration.builtins import (
     build_builtin_machine_configuration_registry,
 )
@@ -459,7 +459,7 @@ def test_manager_prompt_uses_the_window_source_health_rows_as_guidance():
 
 
 def test_manager_reporting_guidance_scopes_diagnostics_to_the_requested_answer():
-    from loopx.chat_manager import manager_agent_objective
+    from loopx.chat.manager import manager_agent_objective
 
     for profile in ("restricted", "trusted_owner"):
         objective = manager_agent_objective(profile)
@@ -897,7 +897,7 @@ class Adapter:
 def test_trusted_manager_profile_drives_host_and_session_readback(
     monkeypatch, tmp_path
 ):
-    import loopx.chat_runtime as runtime_module
+    import loopx.chat.runtime as runtime_module
 
     runtime_root = tmp_path / "runtime"
     _apply_manager_runtime_profile(runtime_root, "trusted_owner")
@@ -953,7 +953,7 @@ def test_trusted_manager_profile_drives_host_and_session_readback(
 def test_external_manager_channel_remains_restricted_without_scoped_host_grant(
     monkeypatch, tmp_path
 ):
-    import loopx.chat_runtime as runtime_module
+    import loopx.chat.runtime as runtime_module
 
     runtime_root = tmp_path / "runtime"
     _apply_manager_runtime_profile(runtime_root, "trusted_owner")

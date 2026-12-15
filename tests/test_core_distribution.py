@@ -86,7 +86,7 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     for name in ("chat", "web", "canary", "cli.py", "chat.py"):
         assert not (staged / "loopx" / name).exists()
     # Chat UI/store modules are excluded; the typed action authority is Core-owned.
-    assert {path.name for path in (staged / "loopx").glob("chat_*.py")} == {"chat_action_store.py"}
+    assert not any((staged / "loopx").glob("chat_*.py"))
     package = staged / "loopx"
     assert {file.name for file in (package / "capabilities/benchmark_toolkit").iterdir()} == {
         "README.md", "catalog_entry.py", "four_arm_contract.py",
@@ -103,7 +103,7 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
         "steward_turn_recovery.py",
     ):
         assert not (package / "capabilities/native_chat" / name).exists()
-    for name in ("entrypoint.py", "chat_action_store.py", "control_plane/turn_driver/executor.py",
+    for name in ("entrypoint.py", "control_plane/collaboration/action_store.py", "control_plane/turn_driver/executor.py",
                  "control_plane/coordination/sqlite_authority_store.ts",
                  "extensions/lark/extension.toml"):
         assert (staged / "loopx" / name).read_bytes() == (REPOSITORY / "loopx" / name).read_bytes()
@@ -291,7 +291,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), LanguageServer) as server:
         server.shutdown()
         worker.join(timeout=5)
 assert received == [{'cascadeId': 'fixture-thread', 'items': [{'text': 'fixture wake'}]}]
-assert 'loopx.chat_agent' not in sys.modules
+assert 'loopx.chat.agent' not in sys.modules
 assert 'loopx.chat' not in sys.modules
 """
     checked = subprocess.run(

@@ -26,7 +26,7 @@ from loopx.capabilities.steward_executor import (
     steward_executor_endpoints,
 )
 from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX
-from loopx.chat_manager import (
+from loopx.chat.manager import (
     MANAGER_MODEL_SOURCE_MACHINE_CONFIGURATION,
     MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
     manager_channel_binding,
@@ -329,9 +329,9 @@ def test_manager_context_migration_keeps_all_stored_visible_history(
 ):
     profile = "trusted_owner"
     from loopx.chat import manager_context as chat_manager_context
-    from loopx.chat_manager import MANAGER_AGENT_GOAL_ID, MANAGER_CONTEXT_VERSION
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.manager import MANAGER_AGENT_GOAL_ID, MANAGER_CONTEXT_VERSION
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
     from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
     from loopx.capabilities.machine_configuration.store import configure_machine_configuration
 
@@ -456,7 +456,7 @@ def test_readiness_budget_includes_process_listing_but_execution_discovery_stays
 
 
 def test_cancel_failure_cannot_replace_the_original_provider_error(tmp_path, language_server):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     adapter = adapter_for(tmp_path)
     language_server.update(send_failure=True, cancel_failure=True)
@@ -662,9 +662,9 @@ def test_model_discovery_http_reads_account_choices_without_execution_and_can_re
         ANTIGRAVITY_MODEL_OPTIONS,
         ANTIGRAVITY_MODEL_PLACEHOLDERS,
     )
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.store import ChatSessionStore
 
     assert [item["id"] for item in ANTIGRAVITY_MODEL_OPTIONS][:3] == [
         "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low",
@@ -733,7 +733,7 @@ def test_model_discovery_http_reads_account_choices_without_execution_and_can_re
 
 
 def test_pending_native_approval_is_actionable_and_not_auto_accepted(tmp_path, language_server):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     language_server["mode"] = "waiting"
     with pytest.raises(CodexChatAgentError) as error:
         adapter_for(tmp_path, runtime_profile="trusted_owner").start_turn("requires native approval")
@@ -744,7 +744,7 @@ def test_pending_native_approval_is_actionable_and_not_auto_accepted(tmp_path, l
 
 
 def test_failed_send_keeps_priming_for_the_next_turn(tmp_path, language_server):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     adapter = adapter_for(tmp_path)
     language_server["send_failure"] = True
     with pytest.raises(CodexChatAgentError):
@@ -757,7 +757,7 @@ def test_failed_send_keeps_priming_for_the_next_turn(tmp_path, language_server):
 
 def test_deadline_expiry_after_partial_text_fails_closed(tmp_path, language_server, monkeypatch):
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     language_server["mode"] = "running"
     adapter = adapter_for(tmp_path, hard_timeout_sec=300.0)
     ticks = iter([0.0, 0.0, 301.0])
@@ -769,7 +769,7 @@ def test_deadline_expiry_after_partial_text_fails_closed(tmp_path, language_serv
 
 
 def test_busy_native_conversation_is_not_sent_to_or_cancelled(tmp_path, language_server):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     language_server.update(mode="running", active=True)
     adapter = adapter_for(tmp_path, resume_thread_id="synthetic-cascade")
     with pytest.raises(CodexChatAgentError) as error:
@@ -820,8 +820,8 @@ def _native_clock(monkeypatch, language_server, frames):
 
 
 def test_default_core_keeps_an_original_progressing_invocation_past_five_minutes(tmp_path, language_server, monkeypatch):
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
     frames = _native_frames()
     _native_clock(monkeypatch, language_server, [frames[1], frames[3], frames[4]])
     store = ChatSessionStore(tmp_path / "runtime" / "chat")
@@ -846,8 +846,8 @@ def test_default_core_keeps_an_original_progressing_invocation_past_five_minutes
 def test_transient_idle_does_not_finish_or_cancel_the_original_turn(
     tmp_path, language_server, monkeypatch,
 ):
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
     command = {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_GENERATING",
@@ -898,7 +898,7 @@ def test_transient_idle_does_not_finish_or_cancel_the_original_turn(
 
 
 def test_transient_idle_cannot_reset_the_no_progress_deadline(tmp_path, language_server, monkeypatch):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
     for pending in ("command", "unconfirmed-answer"):
@@ -923,8 +923,8 @@ def test_transient_idle_cannot_reset_the_no_progress_deadline(tmp_path, language
 
 
 def test_settled_native_cancellation_releases_core_without_replaying(tmp_path, language_server, monkeypatch):
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     steps = [{"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"},
              {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_CANCELED"}]
@@ -968,7 +968,7 @@ def test_cancelled_tail_with_running_native_work_remains_transient(tmp_path, lan
 
 
 def test_another_native_input_is_neither_adopted_nor_cancelled(tmp_path, language_server, monkeypatch):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     frame = _native_frames()[-1]
     frame["at"] = 1.0
     frame["steps"].insert(1, {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
@@ -1081,7 +1081,7 @@ def test_native_retry_errors_do_not_cancel_native_backoff(tmp_path, language_ser
 
 
 def test_native_terminal_error_preserves_structured_cause(tmp_path, language_server, monkeypatch):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     frame = _native_frames()[-1]
     detail = {"shortError": "stream reading error: unexpected EOF", "userErrorMessage": "Network interrupted", "errorCode": 2}
     frame["steps"][-1] = {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
@@ -1344,7 +1344,7 @@ def test_step_offset_pagination_and_transient_running_lag_across_long_cascades(
     """LS honors stepOffset while ignoring startIndex and capping each page."""
     import hashlib
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     prior_steps: list[dict[str, Any]] = []
     for idx in range(6):
@@ -1651,7 +1651,7 @@ def test_step_offset_pagination_and_transient_running_lag_across_long_cascades(
 def test_pre_error_orphaned_pending_steps_do_not_reject_recovered_final_answer(
     tmp_path, language_server, monkeypatch
 ) -> None:
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     for variant, should_succeed in (
         ("pre_error_pending", True),
@@ -1884,7 +1884,7 @@ def test_unbounded_idle_still_bounds_stuck_idle_cascade_and_dead_ls_transport(
     tmp_path, language_server, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     # Subcase A: CASCADE_RUN_STATUS_IDLE without planner answer stalls and stops after idle_grace (300s).
     user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
@@ -1987,7 +1987,7 @@ def test_discover_falls_back_from_stale_ls_address_but_keeps_explicit_ls_url_fai
     from urllib.parse import urlsplit
     from loopx.capabilities.native_chat import antigravity_adapter as provider
     from loopx.capabilities.native_chat import antigravity_discovery as discovery
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     live_port = urlsplit(language_server["url"]).port
     assert live_port is not None
@@ -2139,7 +2139,7 @@ def test_discover_falls_back_from_stale_ls_address_but_keeps_explicit_ls_url_fai
 
 def test_probe_cascade_idle_uses_summary_and_falls_back_on_rpc_error(monkeypatch) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     seen_methods: list[tuple[str, float]] = []
     mode = {"behavior": "summary_idle"}
@@ -2173,7 +2173,7 @@ def test_probe_cascade_idle_uses_summary_and_falls_back_on_rpc_error(monkeypatch
 
 def test_antigravity_start_rolls_over_via_summary_when_trajectory_read_times_out(tmp_path, monkeypatch) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     monkeypatch.setenv("ANTIGRAVITY_LS_URL", "http://127.0.0.1:55999")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok")
@@ -2507,7 +2507,7 @@ def test_non_transient_and_quota_step_errors_never_auto_continue(
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_cascade as cascade_mod
     from loopx.capabilities.native_chat.antigravity_observations import _is_transient_network_step_error
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     monkeypatch.setattr(cascade_mod, "ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC", 0.0)
     non_transient_payloads = [
@@ -2631,7 +2631,7 @@ def test_exhausting_transient_step_retries_and_concurrent_cascade_modification_r
     tmp_path, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_cascade as cascade_mod
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     monkeypatch.setattr(cascade_mod, "ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC", 0.0)
     state: dict[str, Any] = {"steps": [], "sends": [], "concurrent_bump_on_recheck": False, "traj_reads": 0}
@@ -2728,7 +2728,7 @@ def test_foreign_or_unpreceded_second_user_input_still_raises_upstream_transport
     tmp_path, language_server, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat.antigravity_adapter import ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     for second_input in ("foreign", "unpreceded_continue_prompt"):
         language_server.update(active=False, calls=[])
@@ -3088,7 +3088,7 @@ def test_exhausted_transient_retries_ending_with_system_message_fail_fast_and_re
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_cascade as cascade_mod
     from loopx.capabilities.native_chat.antigravity_adapter import ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     monkeypatch.setattr(cascade_mod, "ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC", 0.0)
     state: dict[str, Any] = {"steps": [], "sends": [], "polls": 0}
@@ -3195,7 +3195,7 @@ def test_continuation_boundary_system_step_validation_stays_fail_closed(
         _split_turn_segments,
         _turn_steps_allow_completion,
     )
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     # 1. Foreign executionId on boundary SYSTEM_MESSAGE fails completion check.
     foreign_exec_steps = [
@@ -3671,7 +3671,7 @@ def test_poll_rediscovery_past_hard_deadline_skips_ordinary_reads_and_cancels(
     tmp_path, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     model_cfg = {
         "clientModelConfigs": [
@@ -3859,7 +3859,7 @@ def test_poll_empty_rediscovery_respects_hard_deadline_vs_in_budget_rpc_error(
     tmp_path, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     real_monotonic = provider.time.monotonic
     clock_offset = {"sec": 0.0}
@@ -3930,7 +3930,7 @@ def test_poll_refreshed_endpoint_failure_respects_hard_deadline_vs_in_budget(
     tmp_path, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     real_monotonic = provider.time.monotonic
     clock_offset = {"sec": 0.0}
@@ -4031,7 +4031,7 @@ def test_start_resume_rediscovers_once_when_endpoint_rotates_before_first_read(
     tmp_path, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     for s2_has_session in (True, False):
         def s1_handler(
@@ -4622,7 +4622,7 @@ def test_transient_continuation_progress_resets_consecutive_limit_and_enforces_t
         ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES,
         ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES,
     )
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     assert ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES == 6
     monkeypatch.setattr(cascade_mod, "ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC", 0.0)
@@ -4716,7 +4716,7 @@ def test_transient_continuation_progress_resets_consecutive_limit_and_enforces_t
 def test_probe_cascade_running_distinguishes_running_idle_missing_and_fallback(monkeypatch) -> None:
     from loopx.capabilities.native_chat import antigravity_discovery as disc
     from loopx.capabilities.native_chat.antigravity_adapter import probe_cascade_running
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     assert probe_cascade_running("") is False
     assert disc.probe_cascade_running("cid-1", discover_fn=lambda **_kw: None) is False
@@ -4795,7 +4795,7 @@ def test_same_execution_steering_input_completes_on_trusted_owner_and_fails_clos
 ) -> None:
     import hashlib
     from loopx.capabilities.native_chat import antigravity_adapter as native
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     exec_id = "exec-steered-1"
     target_uri = (tmp_path / "verify_tree.ts").as_uri()

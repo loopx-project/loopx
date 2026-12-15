@@ -12,10 +12,10 @@ from pathlib import Path
 import pytest
 
 from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX
-from loopx.chat_agent import CodexChatAgentSession
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.agent import CodexChatAgentSession
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import ChatSessionStore
 from test_chat_ordinary_project import ordinary  # noqa: F401
 from test_native_steward_private import steward  # noqa: F401
 
