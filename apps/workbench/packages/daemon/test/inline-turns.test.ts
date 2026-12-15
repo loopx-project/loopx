@@ -1,3 +1,7 @@
+import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import assert from 'node:assert/strict';
 import { actionGate, coreTurns, mergeTurns, workbenchGate } from '../src/adapters/loopx/inline-turns.js';
 import type { StewardTaskRecord } from '../src/steward-dispatch.js';
@@ -80,7 +84,8 @@ function interruptedProgress() {
 test('the current projection wins over a cached original terminal without granting verification', async () => {
   const { ManagedGoals } = await import('../src/adapters/loopx/managed-goals.js');
   const { goal, session, request, answer, summary, terminal } = interruptedProgress();
-  const reader = new ManagedGoals(new URL('https://example.invalid'), { command: [] }, { latest: () => null } as never);
+  const bindings = new LoopxBindings(join(tmpdir(), randomUUID(), 'threads.json'));
+  const reader = new ManagedGoals(new URL('https://example.invalid'), { command: [] }, bindings);
   reader.status = async () => ({ goal, attention: {}, agents: ['writer'] });
   reader.quota = async () => undefined;
   reader.sessions = async () => [session];
