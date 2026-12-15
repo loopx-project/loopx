@@ -24,6 +24,7 @@ from benchmark.runtime.codex import (
     LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV,
     LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
     claim_ttl_seconds_from_env,
+    native_goal_stop_handled,
     normalize_semantic_unit_fold_json,
     reject_retired_turn_display,
     prepare_codex_home,
@@ -638,7 +639,7 @@ def run_native_goal(
                 # Reaching the budget with an active Goal is normal exhaustion for
                 # a native-Goal worker, not a runner failure.
                 receipt["budget_exhausted"] = True
-            receipt["ok"] = outcome in {"complete", "blocked", "paused", "budget_exhausted"}
+            receipt["ok"] = native_goal_stop_handled(outcome)
         finally:
             if observed:
                 receipt["native_goal"] = compact_native_goal_receipt(observed[-1])
