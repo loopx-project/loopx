@@ -24,7 +24,7 @@ setup_task = importlib.import_module("test_managed_session_calendar_tasks").setu
 
 @pytest.mark.parametrize("kind,remote", [("report", False), ("task", False), ("report", True)])
 def test_packaged_report_schedule(steward, tmp_path, monkeypatch, kind, remote):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     import loopx.capabilities.native_chat.steward_reports as owner
     store, runtime, _, transport, *_ = steward
     if kind == "report":

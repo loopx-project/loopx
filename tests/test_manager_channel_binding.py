@@ -18,9 +18,9 @@ from loopx.capabilities.machine_configuration.builtins import (
 from loopx.capabilities.machine_configuration.store import (
     configure_machine_configuration,
 )
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.capabilities.manager_runtime import manager_runtime_capability_projection
-from loopx.chat_manager import (
+from loopx.chat.manager import (
     MANAGER_ENDPOINT_MANAGED,
     MANAGER_ENDPOINT_DEFAULT_REASON_STEWARD_CHANNEL_DEFAULT,
     MANAGER_ENDPOINT_SOURCE_EXPLICIT_CONFIG,
@@ -44,9 +44,9 @@ from loopx.chat_manager import (
     selected_manager_executor_endpoint,
     steward_machine_defaults,
 )
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.turn_driver import host_binding
 from loopx.extensions.lark.cli_resolution import LarkCliResolution
 
@@ -1102,9 +1102,9 @@ def test_every_production_steward_caller_passes_the_machine_defaults() -> None:
     # module and its callers are the call sites this invariant is about.
     assert len(call_sites) >= 14, call_sites
     assert {path for path, _line, _name, _ok in call_sites} >= {
-        "loopx/chat_manager.py",
+        "loopx/chat/manager.py",
         "loopx/chat/manager_context.py",
-        "loopx/chat_runtime.py",
+        "loopx/chat/runtime.py",
         "loopx/extensions/lark/manager_routing.py",
     }
     undocumented = [

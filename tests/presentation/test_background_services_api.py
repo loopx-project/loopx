@@ -10,8 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.manager_context.roundtrip import ReturnService
 from loopx.extensions.lark.goal_topic_runtime_service import LarkGoalTopicRuntimeService
 from loopx.presentation.background_services_api import register_chat_background_services

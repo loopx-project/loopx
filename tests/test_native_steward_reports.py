@@ -64,8 +64,8 @@ def configured_local_report(steward, tmp_path, monkeypatch, provider="sqlite", s
 @pytest.mark.parametrize("lost_after_commit", [True])
 def test_review_ready_recovers_after_queue_failure_without_repeating_original_model(steward, tmp_path, monkeypatch, provider, lost_after_commit):
     from loopx.capabilities.periodic_report import review
-    from loopx.chat_store import ChatSessionStore
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.configure_goal import configure_goal
     session, reports, config, _ = configured_local_report(steward, tmp_path, monkeypatch, provider, review_required=True)
     store, runtime, bot, *_ = steward
@@ -221,8 +221,8 @@ def test_local_report_restart_reads_back_unknown_publication_without_model_or_du
     steward, tmp_path, monkeypatch, provider, lost_after_commit, linked, request,
 ):
     from loopx.capabilities.periodic_report import incremental
-    from loopx.chat_store import ChatSessionStore
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
     from test_native_steward_turn_host import linked_goal_registry
     from tests.control_plane.test_quota_settlement_cli import _spend_run_count
     session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch, provider)
@@ -485,7 +485,7 @@ def test_report_quota_failure_continues_once_after_native_no_effects_and_availab
         steward, tmp_path, monkeypatch, provider, local_session, recovery_succeeds, prior_context):
     import time
     from datetime import timezone
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.control_plane.turn_driver.journal_store import turn_journal_path
     from loopx.capabilities.periodic_report import cadence_runtime
@@ -1214,8 +1214,8 @@ def _setup_missed_report_failure(steward, tmp_path, monkeypatch, provider, local
 
 
 def _restart_steward_runtime(store, runtime):
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     runtime.close()
     restarted = ChatRuntimeController(
@@ -1745,7 +1745,7 @@ def test_periodic_report_uses_shipped_reporting_templates_and_respects_workspace
     from datetime import timezone
     from loopx.capabilities.periodic_report import cadence_runtime
     import loopx.capabilities.native_chat.steward_reports as report_host
-    from loopx.chat_manager import manager_reporting_text, session_reporting_text
+    from loopx.chat.manager import manager_reporting_text, session_reporting_text
 
     point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=2)
 

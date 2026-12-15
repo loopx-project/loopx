@@ -21,7 +21,7 @@ from canonical_authority_fixture import initialize_canonical_authority
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.effect_runtime import restart_effect_runtime
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 runtime, state, registry = root / "runtime", root / "state.md", root / "registry.json"
 state.write_text("# Synthetic Goal\\n\\n## Agent Todo\\n")
 record = dict(schema_version="todo_item_v0", todo_id="todo_map_reserve", index=1,

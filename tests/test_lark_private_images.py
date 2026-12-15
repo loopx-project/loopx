@@ -9,8 +9,8 @@ from test_chat_image_attachments import PNG_BYTES, PNG_DATA_URL
 from test_lark_private_conversations import connect
 
 from loopx.extensions.lark.private_images import private_message_images
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 
 
 def image_runner(provider, *, fail=False, content=PNG_BYTES, revoke=None):

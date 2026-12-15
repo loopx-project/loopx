@@ -352,7 +352,7 @@ def observe_quota_backlog_batch(
     cache_store: QuotaBacklogObservationCache | None,
 ) -> list[bool]:
     """Evaluate backlog pending flags with optional revision-bound caching."""
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
 
     real_load_turn = (
         cache_store is not None

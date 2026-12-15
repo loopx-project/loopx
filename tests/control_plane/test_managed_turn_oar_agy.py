@@ -19,9 +19,9 @@ from loopx.capabilities.native_chat.steward_managed_mode import (
 )
 from loopx.chat.endpoint_catalog import oar_chat_endpoints
 from loopx.chat.oar_chat_adapter import OarChatAdapter
-from loopx.chat_agent import CodexChatAgentError
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.agent import CodexChatAgentError
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
 from loopx.hosts.oar_client import OarHostError
 
@@ -363,7 +363,7 @@ def test_first_agy_thread_starts_in_the_admitted_peer_checkout(
     assert opened["cwd"] == str(checkout) and not opened.get("resume")
     assert managed_oar_permission(runtime, session)["adapter_mode"] == "unrestricted_explicit"
     # A transient discovery error cannot prove that the member has no receiver.
-    from loopx import chat_store
+    from loopx.chat import store as chat_store
     from loopx.chat.session_open import ManagedSessionConflict
 
     read = chat_store._read_json
@@ -472,7 +472,7 @@ def test_agy_cli_stays_fail_closed_for_ordinary_chat_but_allows_explicit_managed
     from types import SimpleNamespace
     from urllib.parse import urlencode
 
-    from loopx.chat_server import ChatRequestHandler
+    from loopx.chat.server import ChatRequestHandler
 
     def permission():
         replies = []

@@ -10,10 +10,10 @@ from types import SimpleNamespace
 import pytest
 
 from loopx.chat.coordination import PROJECT_CONTEXT_VERSION
-from loopx.chat_agent import CodexChatAgentSession, CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentSession, CodexChatAgentError
 from loopx.chat.manager_context import collect_manager_turn_context
-from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.manager_context import pending
 from loopx.capabilities.manager_context.inspection import ManagerInspection, CONTEXT_TOOL_NAME
 from loopx.capabilities.manager_context.roundtrip import drain, reply_status

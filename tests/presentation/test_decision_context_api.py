@@ -9,7 +9,7 @@ import pytest
 
 from loopx.capabilities.decision_context.profile import resolve_decision_context_activation
 from loopx.capabilities.decision_context.runtime import recall_profile_decision_context
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
 GOAL = "evidence-demo"
 AGENT = "researcher"

@@ -8,13 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 
-import loopx.chat_server as chat_server
-from loopx.chat_store import ChatSessionStore
+import loopx.chat.server as chat_server
+from loopx.chat.store import ChatSessionStore
 
 
 @pytest.fixture
 def current_session_settings(tmp_path, monkeypatch):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
 
     store = ChatSessionStore(tmp_path / "runtime")
     home = tmp_path / "codex-home"
@@ -108,7 +108,7 @@ def test_current_session_setting_changes_are_isolated(current_session_settings):
 
 @pytest.mark.parametrize("message,expected_status", [("Original message.", 202), ("Conflicting message.", 400)])
 def test_completed_request_retry_keeps_its_receipt_after_later_settings_change(current_session_settings, monkeypatch, message, expected_status):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     store, session, post = current_session_settings
     sid = session["session_id"]
     accepted = store.accept_managed_turn(sid, client_turn_id="original-send", message="Original message.")
@@ -127,7 +127,7 @@ def test_completed_request_retry_keeps_its_receipt_after_later_settings_change(c
 
 @pytest.mark.parametrize("failure", [ValueError("grant revoked"), OSError("provider unavailable"), KeyError("closed")])
 def test_configuration_preparation_failure_is_known_non_delivery(current_session_settings, monkeypatch, failure):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     store, session, post = current_session_settings
     assert post({"agent_model_id": "second", "agent_reasoning_effort": "high"})[0] == 200
     monkeypatch.setattr(ChatRuntimeController, "_ensure_adapter_locked", lambda *_a, **_kw: (_ for _ in ()).throw(failure))
@@ -140,8 +140,8 @@ def test_configuration_preparation_failure_is_known_non_delivery(current_session
 
 @pytest.mark.parametrize("client_id", ["invalid/id", "invalid id", "invalid:identity"])
 def test_invalid_turn_identity_is_rejected_before_pending_model_preparation(current_session_settings, monkeypatch, client_id):
-    from loopx.chat_agent import CodexChatAgentError
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.agent import CodexChatAgentError
+    from loopx.chat.runtime import ChatRuntimeController
     store, session, post = current_session_settings
     assert post({"agent_model_id": "second", "agent_reasoning_effort": "high"})[0] == 200
     before = store.load_session(session["session_id"])
@@ -249,7 +249,7 @@ def _create_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str)
 
 @pytest.mark.parametrize("requested", [None, "explicit-model"])
 def test_native_resolved_model_survives_restart_without_turning_default_into_pin(tmp_path, monkeypatch, requested):
-    from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
+    from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
 
     store = ChatSessionStore(tmp_path / "runtime")
     runtime = ChatRuntimeController(store=store, codex_bin="codex")

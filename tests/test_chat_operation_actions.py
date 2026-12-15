@@ -10,8 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from loopx.chat_action_store import ActionConflictError, ChatActionStore
-from loopx.chat_actions import ChatActionService, ProtectedActionGate
+from loopx.control_plane.collaboration.action_store import ActionConflictError, ChatActionStore
+from loopx.chat.actions import ChatActionService, ProtectedActionGate
 from loopx.control_plane.collaboration.operation_handoff import agent_operation_action
 from loopx.control_plane.collaboration.inbox import pending
 from loopx.control_plane.goals.activation import build_goal_activation
@@ -898,7 +898,7 @@ def test_unknown_result_stays_in_original_inbox_past_expiry_until_bound_reconcil
             == "submission_unknown"
         )
     after_expiry = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
-    monkeypatch.setattr("loopx.chat_action_store._utc_now", lambda: after_expiry)
+    monkeypatch.setattr("loopx.control_plane.collaboration.action_store._utc_now", lambda: after_expiry)
     projected = pending(runtime, GOAL_ID, EXECUTION_ACTOR["agent_id"])[
         "operation_handoffs"
     ][0]
@@ -1008,7 +1008,7 @@ def test_replacement_session_reconciles_under_its_current_binding_without_recons
         )
         service.registry_path.write_text(json.dumps(registry))
         after_expiry = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
-        monkeypatch.setattr("loopx.chat_action_store._utc_now", lambda: after_expiry)
+        monkeypatch.setattr("loopx.control_plane.collaboration.action_store._utc_now", lambda: after_expiry)
     inspected = agent_operation_action(
         runtime, service.registry_path, action="inspect", **recovery_args
     )

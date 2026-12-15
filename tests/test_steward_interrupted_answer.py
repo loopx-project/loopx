@@ -313,7 +313,7 @@ def test_native_timeout_reports_its_clock_without_extending_native_retry(
     tmp_path, language_server, monkeypatch, hard_limit, native_error,
 ):
     from test_antigravity_steward_adapter import _native_clock, adapter_for
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
             "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}}
@@ -401,7 +401,7 @@ def test_original_lark_timeout_keeps_typed_reason_and_never_replays(
     steward, language_server, monkeypatch, kind, expected,
 ):
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     from loopx.extensions.lark.private_conversations import LarkPrivateConversations
 
     starts = []
@@ -542,7 +542,7 @@ def test_idle_native_error_keeps_only_unsettled_work_cancellable(
     tmp_path, language_server, monkeypatch, prior_status, error_status, cancellation_needed,
 ):
     from test_antigravity_steward_adapter import _native_clock, _native_frames, adapter_for
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     frame = _native_frames()[-1]
     detail = {"shortError": "stream interrupted", "userErrorMessage": "Network interrupted", "errorCode": 2}
@@ -637,7 +637,7 @@ def test_cleared_native_error_does_not_extend_deadline(
 ):
     from test_antigravity_steward_adapter import _native_clock, adapter_for
     from loopx.capabilities.native_chat import antigravity_adapter
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     frames = _native_frames_after_cleared_error(answer_at=answer_at)
     idle_boundary = frames[-1]["at"]
@@ -669,7 +669,7 @@ def test_cleared_native_error_does_not_extend_deadline(
 
 def test_user_visible_cleared_native_error_keeps_failure(tmp_path, language_server, monkeypatch):
     from test_antigravity_steward_adapter import _native_clock, adapter_for
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     _native_clock(monkeypatch, language_server, _native_frames_after_cleared_error(show_error=True))
     with pytest.raises(CodexChatAgentError) as raised:
@@ -682,8 +682,8 @@ def test_user_visible_cleared_native_error_keeps_failure(tmp_path, language_serv
 
 
 def test_settled_native_error_releases_core_for_independent_input(tmp_path, language_server):
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     store = ChatSessionStore(tmp_path / "runtime")
     controller = ChatRuntimeController(store=store, codex_bin="unused-codex")
@@ -722,7 +722,7 @@ def test_settled_native_error_releases_core_for_independent_input(tmp_path, lang
     "checkpoint-injection-unknown", "checkpoint-empty", "checkpoint-settings-change"])
 def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, monkeypatch, fault):
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     from loopx.extensions.lark.private_conversations import LarkPrivateConversations
     from test_chat_manager_model_adoption import configure
 
@@ -814,8 +814,8 @@ def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, mon
         def now(cls, tz=None):
             return super().now(tz) + timedelta(seconds=600)
     monkeypatch.setattr(external_conversations, "datetime", Ahead)
-    import loopx.chat_manager as manager_module
-    import loopx.chat_runtime as runtime_module
+    import loopx.chat.manager as manager_module
+    import loopx.chat.runtime as runtime_module
     if not cold_before_review:
         configure(runtime.coordination_runtime_root, model=None, effort=None, endpoint="antigravity", policy="flexible")
     allocation = manager_module.manager_executor_allocation(runtime,
@@ -1020,8 +1020,8 @@ def test_exhausted_quota_gets_one_restricted_original_answer(steward, monkeypatc
             transport.reconcile_request(path)
     exhausted = transport.core.read_request(ref)
     notice = deepcopy(json.loads(path.read_text())["deliveries"])
-    import loopx.chat_manager as manager_module
-    import loopx.chat_runtime as runtime_module
+    import loopx.chat.manager as manager_module
+    import loopx.chat.runtime as runtime_module
     from test_chat_manager_model_adoption import configure
     configure(runtime.coordination_runtime_root, model=None, effort=None, endpoint="antigravity", policy="flexible")
     allocation = manager_module.manager_executor_allocation(runtime,
@@ -1277,10 +1277,10 @@ def test_interrupted_native_inventory_tolerates_modern_metadata_keys_without_wea
     "lost-ack", "new-question-during-answer", "restricted-review", "primary-quota-unreadable", "native-tail",
     "authenticated-host", "file-read", "file-running", "cleared-answer"])
 def test_original_worker_answers_interrupted_steward_question_once(tmp_path, language_server, monkeypatch, fault):  # noqa: F811
-    import loopx.chat_manager as manager_module
-    import loopx.chat_runtime as runtime_module
+    import loopx.chat.manager as manager_module
+    import loopx.chat.runtime as runtime_module
     from test_chat_manager_model_adoption import configure
-    from loopx.chat_manager import manager_executor_allocation
+    from loopx.chat.manager import manager_executor_allocation
 
     monkeypatch.setenv("LOOPX_MANAGER_MODEL", "gemini-4-argon-high")
     monkeypatch.setenv("LOOPX_MANAGER_REASONING_EFFORT", "high")

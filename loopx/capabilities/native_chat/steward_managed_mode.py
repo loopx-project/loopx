@@ -15,7 +15,7 @@ from typing import Any
 
 from .turn_release import guard_submission, session_owner
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from ...chat_store import _atomic_write_json, public_chat_turn
+from ...chat.store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
 from ...file_lock import exclusive_file_lock
 from .managed_worktree import observed_worktree
@@ -495,7 +495,7 @@ def prepare_managed_session_route(controller: Any, *, goal_id: str | None, execu
         channel_id: str, goal_instance_id: str | None, managed_agent_id: str | None,
         project_context: Any, steward_context: Any) -> dict[str, Any]:
     """Compose the existing Core route; unbound channels retain their old path."""
-    from ...chat_manager import is_manager_channel
+    from ...chat.manager import is_manager_channel
     route = {"goal_id": goal_id, "goal_instance_id": goal_instance_id, "channel_id": channel_id}
     if managed_agent_id is None:
         return route

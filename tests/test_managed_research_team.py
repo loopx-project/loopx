@@ -22,7 +22,7 @@ from loopx.control_plane.goals.acceptance import (  # noqa: E402
 from loopx.chat.completed_todos import (  # noqa: E402
     CompletedTodoPages, _goal_result_candidates, _verify_goal_result_page,
 )
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler  # noqa: E402
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler  # noqa: E402
 
 
 @pytest.fixture(params=["file", "sqlite"])

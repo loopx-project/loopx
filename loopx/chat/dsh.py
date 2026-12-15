@@ -18,7 +18,7 @@ from typing import Any
 import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
-from ..chat_agent import CodexChatAgentError, CodexChatTimeoutError
+from .agent import CodexChatAgentError, CodexChatTimeoutError
 from ..control_plane.turn_driver.host_binding import (
     MANAGED_RUNTIME_PROBE_SCHEMA_VERSION, MANAGED_TURN_HOST, dsh_output_token_budget, managed_executor_binding,
 )

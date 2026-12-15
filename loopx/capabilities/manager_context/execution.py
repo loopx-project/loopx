@@ -11,7 +11,7 @@ from typing import Any, TYPE_CHECKING, cast
 import logging
 
 if TYPE_CHECKING:
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
 
 from ...agent_registry import load_goal_from_registry
 from ...collaboration_mcp import Delegations

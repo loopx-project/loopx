@@ -45,7 +45,7 @@ from pathlib import Path
 import sys
 from contextlib import contextmanager
 import json
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.goals import configure_goal_service
 fixture_root = Path(sys.argv[1]).resolve()
 real_projection_lock = configure_goal_service.exclusive_cross_runtime_file_lock

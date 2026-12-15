@@ -745,6 +745,32 @@ changes no current default.
 
 ## 9. Validation and acceptance
 
+**M1 Chat actions.** Workspace owns the internal action service at
+`loopx.chat.actions`. Core Inbox and Workspace share the receipt store at `loopx.control_plane.collaboration.action_store`.
+The public `loopx.chat` entry stays in place. Repository callers moved together
+and the old internal paths have no shims. The store now sits beside its operation and
+review-card helpers, so Core packaging needs no exception for a Chat module.
+
+Workspace serves Chat through `loopx.chat.server`. The documented
+`loopx.chat_server.serve_chat` import forwards to that function for at least
+one minor release after migration and warns once per process. Count the
+forwarder in the top-level budget until retirement.
+
+Workspace owns session orchestration at `loopx.chat.runtime` and session state
+at `loopx.chat.store`. Discovery checks both files and their RECORD entries
+without loading the runtime or store. Together with
+the manager and agent moves, the top-level Python module budget drops from 110 to 104. The action lifecycle smoke checks
+confirmation, rejection, durable readback and replay through the HTTP boundary.
+
+**M1 chat agent.** Workspace owns `loopx.chat.agent` and its session implementation.
+Callers that only need `CodexChatAgentError` import it from `loopx.hosts.errors`.
+The Workspace check requires the agent file and its RECORD entry.
+
+**M1 manager sessions.** Workspace owns the internal session and channel
+implementation at `loopx.chat.manager`. The public `loopx.chat` entry is unchanged.
+The old internal path has no shim. The wheel check verifies exclusive ownership,
+and the manager tests exercise skill and reporting template lookup after the move.
+
 **R1 native interruption recovery.** On a standalone Core 2.4.3 install from
 `01051e4013`, the built-in Codex host timed out on a SQLite hard-lease Todo
 before writing the artifact or spending a slot. A new process retried the same

@@ -14,7 +14,7 @@ from urllib import request
 import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
-from ..chat_agent import CodexChatAgentError, _host_tool_gate
+from .agent import CodexChatAgentError, _host_tool_gate
 from ..hosts.oar_client import (
     OAR_TERMINAL_SESSION_REJECTIONS,
     OarHostError, OarSessionClient, default_oar_client, is_oar_root_event,
