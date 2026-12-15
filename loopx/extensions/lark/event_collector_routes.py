@@ -151,7 +151,12 @@ def _matching_registry_inbox_bindings(
     """Collect in-scope and out-of-scope registry inbox bindings pointing to the exact collector file."""
 
     resolved_target = target_collector_path.expanduser().resolve()
-    normalized_goal_id = str(goal_id or "").strip()
+    if goal_id is not None:
+        normalized_goal_id = str(goal_id).strip()
+        if not normalized_goal_id:
+            raise ValueError("--goal-id must be a non-empty goal id when provided")
+    else:
+        normalized_goal_id = ""
     goals = registry_payload.get("goals")
     if not isinstance(goals, list):
         raise ValueError("registry file is missing a valid goals list")

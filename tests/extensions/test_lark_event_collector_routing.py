@@ -1988,3 +1988,115 @@ def test_collector_route_reconcile_rejects_narrow_goal_sync_when_collector_share
     )
     assert replayed["status"] == "already_applied"
     assert replayed["registry_binding_sync"]["status"] == "unchanged"
+
+
+@pytest.mark.parametrize("blank_goal_id", ["", "   "])
+@pytest.mark.parametrize("execute", [False, True])
+def test_collector_route_reconcile_rejects_explicit_blank_goal_id_without_mutation(
+    tmp_path: Path,
+    blank_goal_id: str,
+    execute: bool,
+) -> None:
+    """An explicit empty or whitespace --goal-id must fail closed before preview or mutation."""
+    import io
+    from contextlib import redirect_stdout
+    from loopx.cli_runtime import main as loopx_main
+    from loopx.control_plane.operator_inbox_binding import local_private_config_digest
+    from loopx.extensions import runtime as ext_runtime
+
+    project, collector, _, _ = _two_route_config(tmp_path)
+    collector_rel = str(collector.relative_to(project))
+    inbox_b = _write_inbox(project, name="route-blank-b", chat_id="oc_blankgoal0002")
+    initial_digest = local_private_config_digest(project=project, config_path=collector_rel)
+    assert initial_digest is not None
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "goals": [
+                    {
+                        "id": "goal-alpha",
+                        "repo": str(project),
+                        "control_plane": {
+                            "lark_event_inboxes": {
+                                "agent-alpha": {
+                                    "enabled": True,
+                                    "config_path": collector_rel,
+                                    "config_digest": initial_digest,
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "id": "goal-beta",
+                        "repo": str(project),
+                        "control_plane": {
+                            "lark_event_inboxes": {
+                                "agent-beta": {
+                                    "enabled": True,
+                                    "config_path": collector_rel,
+                                    "config_digest": initial_digest,
+                                }
+                            }
+                        },
+                    },
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    collector_before = collector.read_bytes()
+    registry_before = registry_path.read_bytes()
+
+    with pytest.raises(ValueError, match="non-empty goal id"):
+        reconcile_lark_event_collector_route(
+            project=project,
+            config_path=collector,
+            route_key="route-b",
+            chat_id="oc_blankgoal0002",
+            event_inbox_config=inbox_b,
+            execute=execute,
+            registry_path=registry_path,
+            sync_registry_binding=True,
+            goal_id=blank_goal_id,
+        )
+    assert collector.read_bytes() == collector_before
+    assert registry_path.read_bytes() == registry_before
+
+    argv = [
+        "--format",
+        "json",
+        "--registry",
+        str(registry_path),
+        "lark-inbox",
+        "collector-route-reconcile",
+        "--project",
+        str(project),
+        "--config",
+        str(collector),
+        "--route-key",
+        "route-b",
+        "--chat-id",
+        "oc_blankgoal0002",
+        "--event-inbox-config",
+        inbox_b,
+        "--sync-registry-binding",
+        "--goal-id",
+        blank_goal_id,
+    ]
+    if execute:
+        argv.append("--execute")
+    orig_resolve = ext_runtime.resolve_extension_activation
+    ext_runtime.resolve_extension_activation = lambda *_a, **_kw: {"enabled": True}
+    try:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = loopx_main(argv)
+    finally:
+        ext_runtime.resolve_extension_activation = orig_resolve
+    assert rc == 1
+    assert json.loads(buf.getvalue())["ok"] is False
+    assert collector.read_bytes() == collector_before
+    assert registry_path.read_bytes() == registry_before
