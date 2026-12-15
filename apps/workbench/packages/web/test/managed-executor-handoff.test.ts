@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import * as React from 'react';
 import { act, create } from 'react-test-renderer';
-import { HandoffChoice } from '../src/components/AgentHandoffDialog';
+import { HandoffChoice } from '../src/components/HandoffPicker';
 import { Dialog } from '../src/components/Dialog';
 import { ManagedExecutorHandoff, ManagedHandoffOwner, ManagedHandoffReview } from '../src/components/ManagedExecutorHandoff';
 import { setLoopxHostId } from '../src/loopx/host-url';
 import {
-  handoffManagedSession, managedHandoffDestination, managedHandoffSource,
+  handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
   type OriginalConversation,
 } from '../src/loopx/original-conversations';
 import { ManagedConversation, OriginalConversations, originalPollDelayMs } from '../src/components/OriginalConversations';
@@ -24,7 +24,12 @@ const session = {
   agent_model_id: 'carbon', agent_reasoning_effort: 'high', updated_at: '2025-03-04T13:22:00Z',
 };
 const option = { value: 'carbon', label: 'Carbon', effort: 'high' };
+const codex = { agent_id: 'codex', source: 'builtin', adapter_kind: 'codex_app_server', available: true,
+  managed_subscription_supported: true, managed_session_supported: true, tool_calls: true, trust_scope: 'read_only' };
+const destination = { id: 'agy-cli', label: 'Antigravity CLI', available: true, supported: true, from: 'codex',
+  unrestricted: true, subscriptions: false, legacy: true };
 const adapter = {
+  oar_runtime_id: 'antigravity',
   agent_id: 'agy-cli', display_name: 'Antigravity CLI', managed_handoff_supported: true,
   adapter_kind: 'oar_runtime', source: 'builtin_oar', trust_scope: 'unrestricted_native', tool_calls: true,
   managed_session_supported: true, managed_unrestricted_available: true,
@@ -48,7 +53,7 @@ test('only local owner views discover a ready Codex handoff, dropping late resul
   const view = (owner: boolean, row = source) => React.createElement(ManagedHandoffOwner.Provider, { value: owner },
     React.createElement(ManagedExecutorHandoff, { source: row, token: 'test', blocked: false, onPending() {}, onRead: () => assert.fail('no active handoff') }));
   const ui = create(view(false));
-  for (const change of [{ status: 'busy' }, { activeTurnId: 'running' }, { updatedAt: 'stale' }, { executorId: 'agy-cli' }]) {
+  for (const change of [{ status: 'busy' }, { activeTurnId: 'running' }, { updatedAt: 'stale' }, { executorId: '' }]) {
     act(() => ui.update(view(true, { ...source, ...change })));
   }
   assert.equal(probes.length, 0);
@@ -56,7 +61,7 @@ test('only local owner views discover a ready Codex handoff, dropping late resul
   assert.equal(probes.length, 1);
   await act(async () => {
     ui.update(view(true, { ...source, sessionId: 'other', executorId: 'agy-cli' }));
-    pending.resolve(Response.json({ ok: true, adapters: [adapter] }));
+    pending.resolve(Response.json({ ok: true, adapters: [codex, adapter] }));
   });
   assert.equal(probes[0].aborted, true);
   assert.equal(ui.toJSON(), null);
@@ -65,8 +70,8 @@ test('only local owner views discover a ready Codex handoff, dropping late resul
 
 test('older Core, ambiguous or unreviewed adapters stay hidden and missing capabilities cannot execute', async ctx => {
   let adapters: unknown[] = [];
-  ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, adapters }));
-  const detect = () => managedHandoffDestination('test', signal);
+  ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, adapters: [codex, ...adapters] }));
+  const detect = async () => (await managedHandoffDestinations('codex', 'test', signal))[0] ?? null;
   for (adapters of [[], [adapter, adapter], [{ ...adapter, managed_handoff_supported: undefined }],
     [{ ...adapter, trust_scope: 'other' }], [{ ...adapter, source: 'plugin' }], [{ ...adapter, adapter_kind: 'other' }]]) {
     assert.equal(await detect(), null);
@@ -82,7 +87,7 @@ test('older Core, ambiguous or unreviewed adapters stay hidden and missing capab
   try {
     assert.equal(await detect(), null);
     assert.equal(managedHandoffSource(source), false);
-    await assert.rejects(handoffManagedSession(source, option, 'test', signal));
+    await assert.rejects(handoffManagedSession(source, destination, option, 'test', signal));
   } finally { setLoopxHostId(null); }
 });
 
@@ -99,18 +104,18 @@ test('confirmation pins the original lifetime, version, model and effort and acc
     });
     return Response.json({ ok: true, session: reply });
   });
-  await assert.rejects(handoffManagedSession(source, { ...option, effort: '' }, 'test', signal));
-  await assert.rejects(handoffManagedSession(source, option, 'test', AbortSignal.abort()));
+  await assert.rejects(handoffManagedSession(source, destination, { ...option, effort: '' }, 'test', signal));
+  await assert.rejects(handoffManagedSession(source, destination, option, 'test', AbortSignal.abort()));
   assert.equal(mock.mock.callCount(), 0);
   for (const delta of [{ goal_instance_id: null }, { session_id: 'another' }, { goal_id: 'other' },
     { managed_agent_id: 'other' }, { channel_id: 'agent.other' }, { status: 'closed' }, { agent_id: 'codex' },
     { executor_endpoint_id: 'codex' }, { subscription_slot: 'primary' }, { agent_model_id: 'old' },
     { agent_reasoning_effort: 'medium' }]) {
     reply = { ...session, ...delta };
-    await assert.rejects(handoffManagedSession(source, option, 'test', signal));
+    await assert.rejects(handoffManagedSession(source, destination, option, 'test', signal));
   }
   reply = session;
-  const result = await handoffManagedSession(source, option, 'test', signal);
+  const result = await handoffManagedSession(source, destination, option, 'test', signal);
   assert.equal(result.sessionId, source.sessionId);
   assert.equal(result.executorId, 'agy-cli');
   assert.equal(result.modelId, option.value);
@@ -132,9 +137,8 @@ async function review(ctx: TestContext) {
     posts.push(init.signal!);
     return pending.promise;
   });
-  const destination = { id: 'agy-cli', label: 'Antigravity CLI', available: true, supported: true };
   const view = (blocked: boolean) => React.createElement(ManagedHandoffReview, {
-    source, token: 'test', blocked, destination, onPending() {}, onRead, close: assert.fail,
+    source, token: 'test', blocked, destinations: [destination], onPending() {}, onRead, close: assert.fail,
   });
   let ui!: ReturnType<typeof create>;
   await act(async () => { ui = create(view(false)); });
@@ -239,7 +243,7 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
     if (url.endsWith('/oar-status')) return Response.json({ ok: true, ...row, observation: null });
     if (url.includes('/native-turn')) return Response.json({ ok: true, available: true, session_id: sid,
       managed_agent_id: 'writer', continue_goal: false, turn: null, message_read_only: !moved });
-    if (url.endsWith('/chat/capabilities')) return Response.json({ ok: true, adapters: [adapter] });
+    if (url.endsWith('/chat/capabilities')) return Response.json({ ok: true, adapters: [codex, adapter] });
     if (url === '/api/loopx/capabilities') return Response.json({ agents: [
       { agent: 'native', goalAgentId: 'agy-cli', available: true, reviewedLaunch: { executorId: 'agy-cli' } },
     ] });
@@ -316,4 +320,38 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
     assert.equal(ui.root.findAllByType('img').length, 0);
   }
   assert.deepEqual(posts, ['/api/loopx/api/chat/sessions/run/managed-handoff']);
+});
+
+test('the same capability contract offers reverse handoff only for native endpoints and never echoes the previous account', async ctx => {
+  const native = { ...codex, managed_handoff_supported: true };
+  const pi = { ...adapter, agent_id: 'pi', oar_runtime_id: 'pi' };
+  let adapters: unknown[] = [native, adapter, pi];
+  let slot: string | undefined;
+  const posts: unknown[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/chat/capabilities')) return Response.json({ ok: true, adapters });
+    posts.push(JSON.parse(String(init.body)));
+    return Response.json({ ok: true, session: { ...session, agent_id: 'codex', executor_endpoint_id: 'codex',
+      agent_model_id: 'fixed', subscription_slot: slot } });
+  });
+  const detect = () => managedHandoffDestinations('agy-cli', 'test', signal);
+  const [back, alternative] = await detect();
+  assert.equal(back.id, 'codex');
+  assert.equal(back.subscriptions, true);
+  assert.equal(alternative.id, 'pi');
+  const current = { ...source, executorId: 'agy-cli' };
+  const fixed = { value: 'fixed', label: 'Fixed' };
+  const send = (value?: string) => handoffManagedSession(current, back, fixed, 'test', signal, value);
+  await assert.rejects(send('openai-api'));
+  await assert.rejects(handoffManagedSession(current, alternative, fixed, 'test', signal, 'secondary'));
+  const expected = { goal_id: 'site', goal_instance_id: 'first', managed_agent_id: 'writer',
+    if_session_updated_at: source.updatedAt, from_executor: 'agy-cli', executor: 'codex',
+    agent_model_id: 'fixed', agent_reasoning_effort: null, confirm_unrestricted: false };
+  assert.equal((await send()).effort, 'high');
+  slot = 'secondary';
+  assert.equal((await send(slot)).subscriptionSlot, slot);
+  assert.deepEqual(posts, [expected, { ...expected, subscription_slot: slot }]);
+  await assert.rejects(send());
+  for (adapters of [[native, adapter, adapter], [native, { ...adapter, source: 'registered' }], [native, native, adapter],
+    [native, { ...adapter, oar_runtime_id: 'pi' }], [adapter, codex]]) assert.deepEqual(await detect(), []);
 });
