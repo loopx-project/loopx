@@ -81,14 +81,28 @@ class _ArkMaToolReceiptStore:
         return f"{session_id}::{anchor_event_id or ''}::{tool_use_id}"
 
     def _load(self, path: Path) -> dict[str, dict[str, Any]]:
-        if not path.is_file():
-            return {}
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, json.JSONDecodeError):
+            raw_text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
             return {}
-        entries = raw.get("entries") if isinstance(raw, dict) else None
-        return dict(entries) if isinstance(entries, dict) else {}
+        except OSError as exc:
+            raise ArkMaClientError(
+                f"Failed to read Ark MA tool receipt journal {path.name}: {exc}",
+                failure_kind="contract_rejected",
+            ) from exc
+        try:
+            raw = json.loads(raw_text)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise ArkMaClientError(
+                f"Malformed Ark MA tool receipt journal {path.name}: {exc}",
+                failure_kind="contract_rejected",
+            ) from exc
+        if not isinstance(raw, dict) or not isinstance(raw.get("entries"), dict):
+            raise ArkMaClientError(
+                f"Invalid Ark MA tool receipt journal schema in {path.name}",
+                failure_kind="contract_rejected",
+            )
+        return dict(raw["entries"])
 
     def _save(self, path: Path, entries: dict[str, dict[str, Any]]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

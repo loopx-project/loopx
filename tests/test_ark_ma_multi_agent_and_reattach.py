@@ -2301,3 +2301,174 @@ def test_ark_ma_mutating_edit_does_not_replay_across_shutdown_detach_and_reattac
         release_edit.set()
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("failure_mode", ["transient_oserror", "malformed_json"])
+def test_ark_ma_reattach_fails_closed_when_completed_tool_receipt_unreadable_or_corrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    from loopx.control_plane.turn_driver.ark_ma_http_transport import (
+        ArkMaClientError,
+        _ArkMaToolReceiptStore,
+    )
+    from loopx.control_plane.turn_driver.ark_ma_self_hosted_tools import (
+        build_workspace_self_hosted_tool_executor,
+    )
+
+    work_dir = tmp_path / "workspace"
+    work_dir.mkdir()
+    note = work_dir / "note.txt"
+    note.write_text("new sample\n", encoding="utf-8")
+
+    upstream_sid = f"sesn-receipt-failclosed-{failure_mode}"
+    receipt_dir = tmp_path / "receipts"
+    store = _ArkMaToolReceiptStore(receipt_dir)
+    store.record_completed(
+        upstream_sid,
+        "evt-u-edit-1",
+        "call-edit-1",
+        tool_name="edit",
+        out_text="edited note.txt",
+        is_error=False,
+    )
+    receipt_path = store._path(upstream_sid)
+    original_receipt_bytes = receipt_path.read_bytes()
+
+    posted_events: list[dict[str, Any]] = []
+    events_store: list[dict[str, Any]] = [
+        {"id": "evt-u-edit-1", "type": "user.message", "content": [{"type": "text", "text": "edit note"}]},
+        {
+            "id": "call-edit-1",
+            "type": "agent.tool_use",
+            "name": "edit",
+            "evaluated_permission": "allow",
+            "input": {"file_path": "note.txt", "old_string": "sample", "new_string": "new sample"},
+        },
+        {
+            "id": "evt-ra-edit-1",
+            "type": "session.status_idle",
+            "stop_reason": {"type": "requires_action", "event_ids": ["call-edit-1"]},
+        },
+    ]
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.split("?", 1)[0].endswith("/events"):
+                body = json.dumps({"data": list(events_store)}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            if self.path.split("?", 1)[0].endswith("/events"):
+                sent = payload.get("events") or []
+                posted_events.extend(sent)
+                events_store.extend(
+                    [
+                        {"id": "evt-tr-1", "type": "user.tool_result", "tool_use_id": "call-edit-1"},
+                        {
+                            "id": "evt-am-1",
+                            "type": "agent.message",
+                            "content": [{"type": "text", "text": "REPLAYED_OK"}],
+                        },
+                        {"id": "evt-idle-done", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                    ]
+                )
+                body = json.dumps({"data": [{"id": "evt-tr-1"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    host, port = server.server_address
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        real_executor = build_workspace_self_hosted_tool_executor(work_dir=work_dir)
+        exec_calls = 0
+
+        def _counting_executor(ev: dict[str, Any], rem: float | None) -> tuple[str, bool]:
+            nonlocal exec_calls
+            exec_calls += 1
+            return real_executor(ev, rem)
+
+        client = ArkMaHttpClient(
+            base_url=f"http://{host}:{port}",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.02,
+            environ={"ARK_API_KEY": "plat-receipt-failclosed-key"},
+        )
+        if failure_mode == "transient_oserror":
+            orig_read_text = Path.read_text
+            injected = {"done": False}
+
+            def _flaky_read_text(self_path: Path, *args: Any, **kwargs: Any) -> str:
+                if self_path == receipt_path and not injected["done"]:
+                    injected["done"] = True
+                    raise OSError("transient read error")
+                return orig_read_text(self_path, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "read_text", _flaky_read_text)
+            with pytest.raises(ArkMaClientError, match="Failed to read Ark MA tool receipt journal"):
+                client.resume_turn_events(
+                    session_id=upstream_sid,
+                    anchor_event_id="evt-u-edit-1",
+                    timeout_seconds=5.0,
+                    tool_executor=_counting_executor,
+                    tool_receipt_dir=receipt_dir,
+                )
+            assert exec_calls == 0
+            assert note.read_text(encoding="utf-8") == "new sample\n"
+            assert receipt_path.read_bytes() == original_receipt_bytes
+            assert not posted_events
+
+            # Once readable again, reattach replays the completed receipt without re-running edit.
+            adapter = ArkMaChatAdapter(
+                work_dir=work_dir,
+                ark_agent_id="agent-receipt-failclosed",
+                session_id=upstream_sid,
+                environment_id="env-edit",
+                timeout_sec=10.0,
+                client=client,
+                self_hosted_tools=True,
+                tool_receipt_dir=receipt_dir,
+            )
+            res = adapter.reattach_turn(anchor_event_id="evt-u-edit-1", event_sink=lambda *_a: None)
+            assert res["message"] == "REPLAYED_OK"
+            assert exec_calls == 0
+            assert note.read_text(encoding="utf-8") == "new sample\n"
+            assert sum(1 for ev in posted_events if ev.get("type") == "user.tool_result") == 1
+        else:
+            receipt_path.write_text("{", encoding="utf-8")
+            with pytest.raises(ArkMaClientError, match="Malformed Ark MA tool receipt journal"):
+                client.resume_turn_events(
+                    session_id=upstream_sid,
+                    anchor_event_id="evt-u-edit-1",
+                    timeout_seconds=5.0,
+                    tool_executor=_counting_executor,
+                    tool_receipt_dir=receipt_dir,
+                )
+            assert exec_calls == 0
+            assert note.read_text(encoding="utf-8") == "new sample\n"
+            assert receipt_path.read_text(encoding="utf-8") == "{"
+            assert not posted_events
+    finally:
+        server.shutdown()
+        server.server_close()
