@@ -486,6 +486,22 @@ test('expanding history keeps newer request controls across a cached partial ret
     assert.equal(managerCardMessages(messages)[0]?.delegations?.[0]?.decision, 'pending');
     assert.equal(hasPendingGoalReturns(messages, 'preview'), true);
   }
+
+  // A foreground read started before the operator expanded the original page.
+  // Its older follow-up can arrive after the cancellation was already observed.
+  const refresh = (existing: ReturnType<typeof original>, snapshotMessages: ReturnType<typeof tail>) =>
+    reconcileManagerSnapshot({ existing, expandedOlder: true, snapshotMessages,
+      gap: null, currentHistoryPage: null, snapshotHistoryPage: null }).messages;
+  const late = refresh(joined, cached);
+  assert.equal(managerCardMessages(late)[0]?.delegations?.[0]?.requestCancelled, true);
+  assert.equal(hasPendingGoalReturns(late, 'preview'), false);
+  assert.equal(hasPendingGoalReturns(refresh(joined, tail(revised)), 'preview'), true);
+  assert.equal(hasPendingGoalReturns(refresh(original(cancelled, 'other'), cached), 'preview'), true);
+  const queued = { ...card, returns: [{ phase: 'conclusion', status: 'queued', request_revision: 2 }] };
+  const inFlight = refresh(joined, tail(queued));
+  assert.equal(managerCardMessages(inFlight)[0]?.delegations?.[0]?.requestCancelled, true);
+  assert.equal(hasPendingGoalReturns(inFlight, 'preview'), true);
+  assert.equal(hasPendingGoalReturns(refresh(inFlight, tail(cancelled)), 'preview'), false);
 });
 
 test('only outstanding receipts in the same Goal and current history page need refreshing', () => {

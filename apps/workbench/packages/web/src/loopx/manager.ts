@@ -547,25 +547,37 @@ export function prependOlderManagerMessages(
   if (older.length === 0) return [...current];
   const currentIds = new Set(current.map(item => item.id).filter(Boolean));
   const uniqueOlder = older.filter(item => !item.id || !currentIds.has(item.id));
-  const joined = [...uniqueOlder, ...current];
-  // Page order does not imply control freshness. Keep the highest revision
-  // and its cancellation on both the original and any cached return.
-  if (!joined.some(message => message.origin === 'manager_followup')) return joined;
+  return reconcileDelegationControls([...uniqueOlder, ...current]);
+}
+
+// Foreground reads and older pages can finish out of order. Only the original
+// Turn and recipient can supply a newer control for the same request.
+function reconcileDelegationControls(
+  messages: ManagerMessage[],
+  previous?: readonly ManagerMessage[] | null,
+): ManagerMessage[] {
+  if (!messages.some(message => message.delegations?.length)) return messages;
   const controls = new Map<string, ManagerDelegation>();
-  for (const message of joined) {
-    for (const item of message.delegations ?? []) {
-      if (!message.turnId || !item.requestRevision) continue;
-      const key = delegationKey(message, item);
-      const prior = controls.get(key);
-      if (!prior || newerControl(item, prior)) controls.set(key, item);
+  for (const page of [messages, previous]) {
+    for (const message of page ?? []) {
+      for (const item of message.delegations ?? []) {
+        if (!message.turnId || !item.requestRevision) continue;
+        const key = delegationKey(message, item);
+        const prior = controls.get(key);
+        if (!prior || newerControl(item, prior)) controls.set(key, item);
+      }
     }
   }
-  if (!controls.size) return joined;
-  return joined.map(message => {
+  if (!controls.size) return messages;
+  return messages.map(message => {
     if (!message.delegations) return message;
     const delegations = message.delegations.map(item => {
       const control = controls.get(delegationKey(message, item));
-      return control && newerControl(control, item) ? control : item;
+      if (!control || !newerControl(control, item)) return item;
+      // Cancellation does not settle a return that was already in flight.
+      return control.requestRevision === (item.requestRevision ?? 1)
+        ? { ...item, requestCancelled: true }
+        : control;
     });
     return { ...message, delegations };
   });
@@ -606,10 +618,11 @@ export function reconcileManagerSnapshot(state: {
   snapshotMessages: readonly ManagerMessage[];
   snapshotHistoryPage: ManagerHistoryPage | null;
 }): ManagerHistoryReconcileResult {
-  const { existing, currentHistoryPage, gap, expandedOlder, snapshotMessages, snapshotHistoryPage } = state;
+  const { existing, currentHistoryPage, gap, expandedOlder, snapshotHistoryPage } = state;
+  const snapshotMessages = reconcileDelegationControls([...state.snapshotMessages], existing);
   if (!expandedOlder || !existing || existing.length === 0) {
     return {
-      messages: [...snapshotMessages],
+      messages: snapshotMessages,
       historyPage: snapshotHistoryPage,
       gap: null,
       expandedOlder: false,
@@ -639,7 +652,7 @@ export function reconcileManagerSnapshot(state: {
     const prefixStartInLatest = findOverlapIndex(snapshotMessages, prefix[0]);
     if (prefixStartInLatest >= 0) {
       return {
-        messages: [...snapshotMessages],
+        messages: snapshotMessages,
         historyPage: snapshotHistoryPage,
         gap: null,
         expandedOlder: true,
@@ -675,7 +688,7 @@ export function reconcileManagerSnapshot(state: {
       };
     }
     return {
-      messages: [...snapshotMessages],
+      messages: snapshotMessages,
       historyPage: snapshotHistoryPage,
       gap: null,
       expandedOlder: false,
@@ -694,7 +707,7 @@ export function reconcileManagerSnapshot(state: {
   const existingStartInLatest = findOverlapIndex(snapshotMessages, existing[0]);
   if (existingStartInLatest >= 0) {
     return {
-      messages: [...snapshotMessages],
+      messages: snapshotMessages,
       historyPage: snapshotHistoryPage,
       gap: null,
       expandedOlder: true,
@@ -714,7 +727,7 @@ export function reconcileManagerSnapshot(state: {
   }
 
   return {
-    messages: [...snapshotMessages],
+    messages: snapshotMessages,
     historyPage: snapshotHistoryPage,
     gap: null,
     expandedOlder: false,
