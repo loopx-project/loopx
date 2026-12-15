@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from threading import Lock
 
-from . import _read, _root, _hash
+from . import _read, _root
 from .tracking import _entry, _receipt
 from ...control_plane.collaboration.source_chat_observation import (
     original_delivery_facts,
@@ -143,7 +143,12 @@ def project_collaboration(
         except (OSError, ValueError, TypeError):
             continue
     result = []
-    revision_labels = {}
+    delivery_fields = {}
+    returned = {
+        (message.get("turn_id"), message.get("message_id"))
+        for message in messages
+        if message.get("origin") == "manager_followup" and isinstance(message.get("return_delivery"), dict)
+    }
     for message in messages:
         tid = message.get("turn_id")
         if not tid or carriers.get(tid) != message.get("message_id"):
@@ -171,7 +176,8 @@ def project_collaboration(
                     tid,
                     turn,
                     receipt,
-                    revision_labels,
+                    delivery_fields,
+                    returned if message.get("message_id") not in visible_ids else (),
                 )
                 if projected is not None:
                     collaborations.append(projected)
@@ -193,10 +199,10 @@ def project_collaboration(
             **message,
             "return_delivery": {
                 **message["return_delivery"],
-                "request_revision": revision_labels[message["message_id"]],
+                **delivery_fields[message["message_id"]],
             },
         }
-        if message.get("message_id") in revision_labels
+        if message.get("message_id") in delivery_fields
         and isinstance(message.get("return_delivery"), dict)
         else message
         for message in result
@@ -205,7 +211,7 @@ def project_collaboration(
 
 
 def _project_receipt(
-    store, root, registry, session_id, tid, turn, receipt, revision_labels
+    store, root, registry, session_id, tid, turn, receipt, delivery_fields, returned
 ):
     # History belongs to the committed request's exact Goal instance, including
     # after the alias is recreated. Reuse the typed history decision;
@@ -257,6 +263,7 @@ def _project_receipt(
             return {key: safe(item) for key, item in value.items()}
         return value
 
+    from .roundtrip import _return_message_id
     controlled, returns = request_receipt_snapshot(root, row)
     collaboration = {
         "schema_version": "collaboration_request_readback_v0",
@@ -317,5 +324,22 @@ def _project_receipt(
                 None,
             )
             reply["request_revision"] = revision
-            revision_labels["handoff." + _hash([row["request_id"], key])] = revision
+            delivery_fields[_return_message_id(row["request_id"], key)] = {"request_revision": revision}
+    if returned:
+        # The original card fell off this page. Relay its status on just one
+        # verified reply without relaying the route, work details or controls.
+        for reply in reversed(returns):
+            mid = _return_message_id(row["request_id"], reply.get("result_key", reply["phase"]))
+            if (tid, mid) not in returned:
+                continue
+            summary = {k: collaboration[k] for k in (
+                "schema_version", "goal_id", "request_id", "agent_id", "request_revision",
+                "decision", "read_status", "returns",
+            ) if k in collaboration}
+            summary["brief"] = {"purpose": collaboration["brief"].get("purpose", "")}
+            control = collaboration.get("request_control")
+            if isinstance(control, dict):
+                summary["request_control"] = {k: control.get(k) for k in ("request_id", "revision", "control_state")}
+            delivery_fields.setdefault(mid, {})["collaboration"] = summary
+            break
     return collaboration

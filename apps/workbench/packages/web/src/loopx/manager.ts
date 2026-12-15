@@ -15,7 +15,7 @@ export interface ChatImage {
 
 /** One stored message of the manager conversation, as the session snapshot serves it. */
 export interface ManagerMessage {
-  origin?: 'native_loopx';
+  origin?: 'native_loopx' | 'manager_followup';
   delegations?: ManagerDelegation[];
   images?: ChatImage[];
   id: string;
@@ -813,6 +813,22 @@ function chatImages(raw: unknown): ChatImage[] {
   });
 }
 
+/** Keep the visible card on the original message when expanding history across a returned result. */
+export function managerCardMessages(messages: ManagerMessage[]): ManagerMessage[] {
+  const updates = new Map<string, ManagerDelegation>();
+  const key = (item: ManagerDelegation) => JSON.stringify([item.goalId, item.requestId, item.agentId]);
+  for (const message of messages) {
+    if (message.origin !== 'manager_followup') continue;
+    for (const item of message.delegations ?? []) updates.set(key(item), item);
+  }
+  if (!updates.size) return messages;
+  return messages.map(message => {
+    if (!message.delegations) return message;
+    if (message.origin === 'manager_followup') return { ...message, delegations: [] };
+    return { ...message, delegations: message.delegations.map(item => updates.get(key(item)) ?? item) };
+  });
+}
+
 export function parseManagerHistory(raw: unknown, { goalId, includeImages = false }: { goalId?: string; includeImages?: boolean } = {}): ManagerMessage[] {
   if (!Array.isArray(raw)) return [];
   const out: ManagerMessage[] = [];
@@ -822,13 +838,16 @@ export function parseManagerHistory(raw: unknown, { goalId, includeImages = fals
     const role = record.role === 'user' || record.role === 'agent' || record.role === 'error' ? record.role : null;
     const text = typeof record.text === 'string' ? record.text : '';
     const images = includeImages && role === 'user' ? chatImages(record.attachments) : [];
-    const delegations = readDelegations(record, goalId);
+    const delivery = objectRow(record.return_delivery);
+    const followup = record.origin === 'manager_followup' && delivery.schema_version === 'manager_return_delivery_status_v0';
+    const delegations = readDelegations(followup ? delivery : record, goalId);
     if (!role || (!text.trim() && !delegations.length && !images.length)) continue;
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
       ...(delegations.length ? {delegations} : {}),
       ...(images.length ? { images } : {}),
+      ...(followup && delegations.length ? { origin: 'manager_followup' as const } : {}),
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,
       turnId: typeof record.turn_id === 'string' ? record.turn_id : null,

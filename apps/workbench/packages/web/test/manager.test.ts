@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
-  DEFAULT_MANAGER_HISTORY_LIMIT, hasPendingGoalReturns, loadOlderManagerHistory, mergeManagerMessages,
+  DEFAULT_MANAGER_HISTORY_LIMIT, hasPendingGoalReturns, loadOlderManagerHistory, managerCardMessages, mergeManagerMessages,
   openGoalStewardSession, openManagerSession, parseManagerActiveTurn, parseManagerHistory, parseManagerHistoryPage,
   parseSseFrame, prependOlderManagerMessages, proxyPathOfCorePath, readManagerSessionSnapshot,
   reconcileManagerSnapshot, streamManagerEvents, switchManagerAgent,
@@ -441,6 +441,24 @@ test('each delegation is scoped to a Goal, recipient, original request and curre
   ]);
   assert.equal(parseManagerHistory(packet)[0]!.delegations?.length, 3);
   assert.equal(parseManagerHistory([{ role: 'agent', collaboration: b }], { goalId: 'preview' })[0]!.delegations?.length, 1);
+});
+
+test('returned status updates the original card across pages without duplicating it', () => {
+  const card = { schema_version: 'collaboration_request_readback_v0', request_id: 'a', goal_id: 'preview',
+    agent_id: 'writer', read_status: 'supplied', decision: 'adopt', returns: [] };
+  const source = parseManagerHistory([{ role: 'agent', collaborations: [card, { ...card, request_id: 'b' }] }]);
+  const reply = { role: 'agent', origin: 'manager_followup', text: 'Done', return_delivery: {
+    schema_version: 'manager_return_delivery_status_v0',
+    collaboration: { ...card, returns: [{ phase: 'conclusion', status: 'delivered' }] },
+  } };
+  const tail = parseManagerHistory([reply], { goalId: 'preview' });
+  assert.equal(tail[0]?.delegations?.[0]?.returnStatus, 'delivered');
+  assert.equal(hasPendingGoalReturns(tail, 'preview'), false);
+  assert.deepEqual(managerCardMessages([...source, ...tail]).map(m => m.delegations?.map(d => d.returnStatus)),
+    [['delivered', null], []]);
+  assert.equal(source[0]?.delegations?.[0]?.returnStatus, null);
+  assert.equal(parseManagerHistory([reply], { goalId: 'other' })[0]?.delegations, undefined);
+  assert.equal(parseManagerHistory([{ ...reply, origin: 'native_loopx' }])[0]?.delegations, undefined);
 });
 
 test('only outstanding receipts in the same Goal and current history page need refreshing', () => {

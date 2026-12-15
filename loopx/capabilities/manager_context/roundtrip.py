@@ -641,13 +641,19 @@ def _visible_history_page_digest(session_id, offset, messages):
 def _missing_tail_returns(messages):
     """A visible commitment in a live tail precedes its appended Chat replies."""
     present = {row.get("message_id") for row in messages if row.get("origin") == "manager_followup"}
-    return {
-        _return_message_id(card["request_id"], reply.get("result_key", reply["phase"]))
-        for row in messages
-        for card in row.get("collaborations", ())
-        for reply in card["returns"]
-        if reply["phase"] == "conclusion" and reply["status"] == "delivered"
-    } - present
+    missing = set()
+    for row in messages:
+        update = (row.get("return_delivery") or {}).get("collaboration")
+        for card in ([update] if update else row.get("collaborations", ())):
+            for reply in reversed(card["returns"]):
+                mid = _return_message_id(card["request_id"], reply.get("result_key", reply["phase"]))
+                # A follow-up only witnesses later appends. Earlier results may
+                # legitimately precede the start of this window.
+                if update and mid == row.get("message_id"):
+                    break
+                if reply["phase"] == "conclusion" and reply["status"] == "delivered" and mid not in present:
+                    missing.add(mid)
+    return missing
 
 
 def read_chat_history_selection(root, store, session_id, *, registry, selection, project_provider,
