@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { actionGate, coreTurns, mergeTurns, workbenchGate } from '../src/adapters/loopx/inline-turns.js';
+import { actionGate, coreTurns, mergeTurns, workbenchGate, workbenchTurn } from '../src/adapters/loopx/inline-turns.js';
 import type { StewardTaskRecord } from '../src/steward-dispatch.js';
 
 // The package's node:test sweep and Vitest exercise the same contract.
@@ -28,7 +28,14 @@ test('runs exclude foreign or ungoverned rows and merge matching receipts once, 
   const { turns } = mergeTurns({}, {}, undefined, auto, []);
   assert.deepEqual(turns.map(t => [t.turnNumber, t.runId]), [[1, 'earlier'], [2, 'run']]);
   assert.equal(turns[1].evidenceSummary, 'Accepted');
+  assert.equal(turns[1].status, 'verified');
   assert.equal(turns[1].tokensUsed, 30);
+});
+
+test('local completed workbench tasks remain completed without a verification receipt', () => {
+  const task = { id: 'synthetic-task', title: 'Synthetic task', status: 'completed', createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:01:00Z', settledAt: '2026-01-01T00:01:00Z' } as unknown as StewardTaskRecord;
+  assert.equal(workbenchTurn(task, {} as never, null).status, 'completed');
 });
 
 test('gate reasons follow typed signals and the current turn even with misleading prompt text', () => {

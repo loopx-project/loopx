@@ -149,14 +149,14 @@ before(async () => {
 });
 after(() => server.close());
 
-type Manager = { threads: { id: string; cwd: string; permissionMode?: string }[]; turns: string[]; events: Map<string, { type: string; turnId: string; data?: Record<string, unknown> }[]>; fail: 'none' | 'before' | 'after' };
+type Manager = { threads: { id: string; cwd: string; permissionMode?: string; agent?: string }[]; turns: string[]; events: Map<string, { type: string; turnId: string; data?: Record<string, unknown> }[]>; fail: 'none' | 'before' | 'after' };
 
 function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Manager & { api: unknown } {
   const m: Manager = { threads: [], turns: [], events: new Map(), fail };
   const api = {
     validateThreadModel: async () => {},
     // Slow enough that two confirmations of one proposal overlap here.
-    createThread: async (o: { cwd: string; permissionMode?: string }) => { await new Promise((r) => setTimeout(r, 20)); const t = { id: `t${m.threads.length + 1}`, cwd: o.cwd, permissionMode: o.permissionMode }; m.threads.push(t); return t; },
+    createThread: async (o: { cwd: string; permissionMode?: string; agent?: string }) => { await new Promise((r) => setTimeout(r, 20)); const t = { id: `t${m.threads.length + 1}`, cwd: o.cwd, permissionMode: o.permissionMode, agent: o.agent }; m.threads.push(t); return t; },
     startTurn: async (id: string) => {
       if (m.fail === 'before') { m.fail = 'none'; throw new Error('agent offline'); }
       m.turns.push(id);
@@ -167,6 +167,8 @@ function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Man
       return { turnId };
     },
     threadView: () => ({ agent: activeAgent }),
+    availableGoalPermissions: () => ['read_only', 'workspace_auto', 'full_access'],
+    changeGoalPermission: async (_id: string, _permission: string, persist: () => void) => persist(),
     listEvents: (id: string) => m.events.get(id) ?? [],
     announceLoopx: () => {},
     autoHandover: { setOverride: () => {} },
@@ -349,6 +351,22 @@ test('a missing registry blocks workspace verification, but losing Core after cr
   }
 });
 
+test('a permission update remains pinned to an earlier joined conversation after a newer session opens', async () => {
+  const { service } = harness('none', { global: true });
+  const sessionA = await service.join({ goalId: 'g-a', agent: 'codex' });
+  await service.setGoalPermission('g-a', { permission: 'workspace_auto', threadId: sessionA.threadId,
+    expectedPermission: 'read_only', goalInstanceId: null });
+  const sessionB = await service.join({ goalId: 'g-a', agent: 'codex' });
+  assert.equal(service.binding(sessionB.threadId)?.permission, 'workspace_auto');
+  await service.setGoalPermission('g-a', { permission: 'read_only', threadId: sessionA.threadId,
+    expectedPermission: 'workspace_auto', goalInstanceId: null });
+  assert.equal(service.binding(sessionA.threadId)?.permission, 'read_only');
+  assert.equal(service.binding(sessionB.threadId)?.permission, 'workspace_auto');
+  // The newest sibling is still writable. It cannot override the shared read-only ceiling.
+  await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'workspace_auto' }), 409, 'permission_mismatch');
+  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex' })).permission, 'read_only');
+});
+
 test('joining a Goal works in its registered root, read-only unless the Goal was created writable here', async () => {
   const { service, threads } = harness();
   await rejects(service.join({ goalId: 'g-a', agent: 'codex', cwd: other, permission: 'read_only' }), 409, 'workspace_mismatch');
@@ -363,8 +381,9 @@ test('joining a Goal works in its registered root, read-only unless the Goal was
   await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' }), 409, 'permission_mismatch');
   service.bindings.update(joined.threadId, { permission: 'full_access' });
   assert.equal((await service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' })).permission, 'full_access');
-  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex' })).permission, 'full_access');
-  assert.equal(threads.at(-1)!.permissionMode, 'full_access');
+  const defaultJoin = await service.join({ goalId: 'g-a', agent: 'codex' });
+  assert.equal(defaultJoin.permission, 'workspace_auto');
+  assert.equal(threads.at(-1)!.permissionMode, 'ask');
   assert.equal((await service.join({ goalId: 'g-a', agent: 'codex', permission: 'read_only' })).permission, 'read_only');
   await rejects(service.join({ goalId: 'g-unknown', agent: 'codex' }), 409, 'goal_root_unknown');
 });
