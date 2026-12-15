@@ -7,8 +7,8 @@ import threading
 
 import pytest
 
-import loopx.chat_server as chat_server
-from loopx.chat_store import ChatSessionStore
+import loopx.chat.server as chat_server
+from loopx.chat.store import ChatSessionStore
 from loopx.global_registry import sync_project_registry_to_global
 from loopx.history import load_registry
 from loopx.registry import registry_goals
@@ -37,7 +37,7 @@ def _write_project_registry(repo: Path, goal_id: str, registered_agents: list[st
 
 
 def _start_server(registry_path: Path, runtime_root: Path):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
 
     store = ChatSessionStore(runtime_root)
     controller = ChatRuntimeController(store=store, codex_bin="codex")
@@ -299,7 +299,7 @@ def test_registration_requires_live_source_activation(
 
 
 def test_exact_managed_open_projects_one_verified_history_and_rechecks_registration(tmp_path, monkeypatch):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
 
     registry = tmp_path / "registry.json"
     goal = {"id": "book", "repo": str(tmp_path.resolve()), "status": "active",

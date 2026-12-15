@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from loopx import chat_agent
+from loopx.chat import agent as chat_agent
 from loopx.capabilities.native_chat import codex_auth
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 

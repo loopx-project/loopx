@@ -12,7 +12,7 @@ import {resolveTestPython} from "../../scripts/test-python.mjs";
 // uses the shared browser fixture; no Host, model or live runtime is contacted.
 const serverCode = `
 import json,pathlib,sys,loopx,subprocess,os
-from loopx.chat_server import ChatHTTPServer,ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer,ChatRequestHandler
 from loopx.state_backup import build_state_backup_plan,execute_state_backup_plan
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 r=pathlib.Path(sys.argv[1]); runtime=r/'runtime'; registry=r/'registry.json'

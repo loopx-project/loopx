@@ -7,12 +7,12 @@ import sys
 from threading import Event
 from types import SimpleNamespace
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
 from loopx.chat.loopx_mode import TOOL
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.coordination.runtime_shadow import (
     build_todo_runtime_shadow_projection,
 )

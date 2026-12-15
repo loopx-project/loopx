@@ -14,7 +14,7 @@ import json
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
-from ...chat_action_store import (
+from ...control_plane.collaboration.action_store import (
     AUTHENTICATED_LARK_CARD_CALLBACK,
     HUMAN_ACTOR_CLASS,
     ChatActionStore,

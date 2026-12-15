@@ -40,7 +40,7 @@ def main() -> None:
     from test_native_steward_private import steward
     from test_native_steward_managed_mode import original, storage
     from test_native_steward_reports import install_model
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.chat.loopx_mode import DelegationWakeService
     from loopx.extensions.lark.goal_topic_runtime_service import LarkGoalTopicRuntimeService
     from loopx.extensions.lark.cli_resolution import LarkCliResolution
@@ -109,7 +109,7 @@ def main() -> None:
             actor = local_owner.selected(sid)["actor"]
         transport.reconcile()
         if args.host_failure:
-            from loopx.chat_agent import CodexChatAgentError
+            from loopx.chat.agent import CodexChatAgentError
             from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 
             def fail_report(_adapter, _prompt, event_sink):
@@ -210,10 +210,10 @@ def main() -> None:
                     # Disposable QA only: reconstruct the normal controller over
                     # its original physical state, never reseed the fixture or
                     # retain a second wake/model owner across the restart.
-                    from loopx.chat_actions import ChatActionService
-                    from loopx.chat_action_store import ChatActionStore
-                    from loopx.chat_runtime import ChatRuntimeController
-                    from loopx.chat_store import ChatSessionStore
+                    from loopx.chat.actions import ChatActionService
+                    from loopx.control_plane.collaboration.action_store import ChatActionStore
+                    from loopx.chat.runtime import ChatRuntimeController
+                    from loopx.chat.store import ChatSessionStore
                     from loopx.extensions.lark.private_conversations import LarkPrivateConversations
                     history, prior_session = store.messages(sid), store.load_session(sid)
                     prior_calls, prior_writes = capture.read_bytes(), list(provider.writes)

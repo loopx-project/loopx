@@ -10,7 +10,7 @@ import urllib.request
 
 import pytest
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.presentation.codex_accounts_api import CodexAccountService
 
 

@@ -33,7 +33,7 @@ def original(steward):
 
 def retain_codex_fallback(store, runtime, sid):
     """Seed trusted allocation metadata only in disposable native/HTTP fixtures."""
-    from loopx.chat_manager import manager_executor_allocation
+    from loopx.chat.manager import manager_executor_allocation
 
     session = store.load_session(sid)
     assert session["agent_id"] == session["executor_endpoint_id"] == "codex"
@@ -199,7 +199,7 @@ def test_http_preparation_requires_current_preview_and_reads_original_binding(st
     import http.client
     import threading
     from types import SimpleNamespace
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     store, runtime, _, transport, binding, capture, _ = steward
     sid, _ = original(steward)

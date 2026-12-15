@@ -81,7 +81,7 @@ def test_owner_pinned_oracle_binds_actual_versions_and_withdraws_stale_evidence(
 def test_oracle_http_owner_journey_uses_same_real_authority(acceptance_goal):
     import http.client
     import threading
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.paths import effective_runtime_root
 
     project, document, cli, _ = acceptance_goal

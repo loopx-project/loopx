@@ -9,7 +9,7 @@ from typing import Any
 
 from ..agent_registry import registered_agent_ids_for_goal
 from ..chat import todo_create_was_duplicate
-from ..chat_action_store import action_checkpoint_steps, is_todo_create_recovery
+from ..control_plane.collaboration.action_store import action_checkpoint_steps, is_todo_create_recovery
 from ..control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityUnavailable,
     check_canonical_todo_commit_current,
@@ -40,7 +40,7 @@ class ChatTodoCreationMixin:
 
     @staticmethod
     def _monitor_create_fingerprint(source: ChatTodoSource, authority: ReviewedCreateAuthority) -> str:
-        from ..chat_actions import _digest
+        from .actions import _digest
 
         return _digest({
             "source_identity": source.source_identity,
@@ -79,7 +79,7 @@ class ChatTodoCreationMixin:
         return create_confirmation_conflict(self, proposal, error)
 
     def _creation_lock_path(self: ChatTodoActionHost, proposal_id: str) -> Path:
-        from ..chat_actions import _opaque
+        from .actions import _opaque
 
         key = _opaque(proposal_id, field="proposal_id")
         root = getattr(self.store, "root")
@@ -118,7 +118,7 @@ class ChatTodoCreationMixin:
         parameters: Mapping[str, Any],
         result: Mapping[str, Any],
     ) -> tuple[str | None, dict[str, object] | None]:
-        from ..chat_actions import _as_dict
+        from .actions import _as_dict
 
         signal_scope = parameters.get("signal_scope")
         if signal_scope is None:
@@ -267,7 +267,7 @@ class ChatTodoCreationMixin:
     def _apply_monitor_create(
         self: ChatTodoActionHost, proposal_id: str, proposal: dict[str, Any], parameters: dict[str, Any]
     ) -> dict[str, Any]:
-        from ..chat_actions import _monitor_metadata, _monitor_text, _opaque, _receipt_id
+        from .actions import _monitor_metadata, _monitor_text, _opaque, _receipt_id
 
         goal_id = str(parameters["goal_id"])
         source = resolve_chat_todo_source(self, goal_id)

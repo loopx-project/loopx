@@ -483,8 +483,8 @@ def test_chat_loopx_mode_snapshot_shares_request_scope(monkeypatch: pytest.Monke
 
 
 def test_chat_actions_preview_shares_request_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from loopx.chat_action_store import ChatActionStore
-    from loopx.chat_actions import ChatActionService
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
+    from loopx.chat.actions import ChatActionService
     from loopx.control_plane import effect_runtime
 
     revisions: list[str | None] = []

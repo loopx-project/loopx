@@ -23,7 +23,7 @@ from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 from loopx.capabilities.native_chat.model_settings import observed_model_settings
 from loopx.chat import CHAT_REVIEW_CLOSE_TAG, CHAT_REVIEW_OPEN_TAG
 from loopx.chat.oar_codex_chat import is_ordinary_oar_codex_chat_eligible
-from loopx.chat_agent import (
+from loopx.chat.agent import (
     CodexChatAgentError,
     CodexChatAgentSession,
     CodexChatTimeoutError,
@@ -942,8 +942,8 @@ def test_new_codex_chat_uses_recovered_oar_without_process_restart(tmp_path, mon
 def test_project_codex_chat_routes_its_bound_account_on_open_and_resume(tmp_path, monkeypatch, home_variable):
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
     from loopx.capabilities.steward_memory.runtime import OPENVIKING_SCRUB_ENV_KEYS
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     workspace = tmp_path / "notes"
     workspace.mkdir()

@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 
 from loopx.chat.acp import ACPStdioAdapter
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.control_plane.turn_driver import run_loopx_turn_once
 from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
 from tests.test_loopx_turn_executor import _callbacks, _host_result, _journal, _plan

@@ -8,8 +8,8 @@ import pytest
 
 from test_goal_acceptance_cli import acceptance_goal as acceptance_goal
 from test_goal_acceptance_prepared_action import conversation_check as conversation_check
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
 
 
 def prepare_source(project):
@@ -295,7 +295,7 @@ def test_stopped_goal_does_not_bind_a_new_objective_operation(acceptance_goal):
 
 @pytest.mark.parametrize("first_entry", ["cli", "chat"])
 def test_objective_preview_replays_an_accepted_cli_operation_in_chat(acceptance_goal, first_entry):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     project, _, cli, _ = acceptance_goal
     prepare_source(project)
@@ -385,7 +385,7 @@ def test_objective_preview_replays_an_accepted_cli_operation_in_chat(acceptance_
 
 
 def test_first_concurrent_preparations_share_one_pending_review(acceptance_goal, monkeypatch):
-    from loopx import chat_action_store
+    from loopx.control_plane.collaboration import action_store as chat_action_store
     from loopx.control_plane.goals.goal_objective_actions import prepare_objective_revision
 
     project, _, _, _ = acceptance_goal
