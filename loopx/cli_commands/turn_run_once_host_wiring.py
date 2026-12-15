@@ -779,9 +779,7 @@ def build_turn_settlement_callbacks(
                 (decision.get("selected_todo") if decision is not None else None)
                 or (selected_todo if selected_todo else None)
             ),
-            replan_obligation_at_admission=(
-                decision.get("autonomous_replan_obligation") if decision is not None else None
-            ),
+            decision_at_admission=decision,
             agent_lane_at_admission=decision.get("agent_lane_next_action") if decision is not None else None,
             host_dispatch_turn_key=host_dispatch_turn_key,
         )
