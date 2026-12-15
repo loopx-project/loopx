@@ -29,6 +29,7 @@ def prepare_session_file_context(
     payload: dict[str, Any], *, root: Path, host: str, session_scope: str,
     native_session: str, identity: Mapping[str, Any], surface: str, capture_id: str,
     continuity_generation: str | None = None, max_page_output_bytes: int | None = None,
+    progressive_enabled: bool = True,
     prune_root: Callable[[Path], None] | None = None,
 ) -> tuple[NativeContextPreparation, Path]:
     """Use quota's private cursor and immutable recovery for an identified host session."""
@@ -38,14 +39,111 @@ def prepare_session_file_context(
     if prune_root is not None:
         prune_root(root)
     offer = Path(mkdtemp(prefix="context-", dir=root))
-    # The managed packet already contains quota's progressive opening. A second
-    # progressive pass over the instruction wrapper would address the wrong source.
+    # Model input wraps Quota's already-projected work. The Inbox has its
+    # own raw source and uses the same progressive pass before file comparison.
     prepared = prepare_codex_context(payload, directory=cursor, capture_directory=offer,
         goal_id=identity["goal_id"], agent_id=identity["agent_id"], surface=surface,
         capture_id=capture_id, captured_file_session=native_session, continuity_generation=continuity_generation,
-        progressive_enabled=False if surface == "managed_model_input" else None,
-        include_initial_read_plan=False, max_page_output_bytes=max_page_output_bytes)
+        progressive_enabled=progressive_enabled and surface != "managed_model_input",
+        include_initial_read_plan=surface == "managed_model_input", max_page_output_bytes=max_page_output_bytes)
     return prepared, offer
+
+
+def _file_delta_wire(delta: Mapping[str, Any], *, remote_sandbox: bool) -> dict[str, Any]:
+    wire = {key: delta[key] for key in ("schema_version", "mode", "continuity_basis", "ancestry")}
+    for side in ("target", "base"):
+        wire[side] = {key: delta[side][key] for key in ("capture_id", "context_digest")}
+    wire["changes"] = delta["changes"]
+    if not remote_sandbox:
+        wire["recovery"] = {"command": delta["recovery"]["command"]}
+    return wire
+
+
+InboxDelivery = Callable[[dict, int], tuple[dict, dict | None] | None]
+
+
+def managed_session_inbox_delivery(
+    view: dict, output_bytes: int, *, root: Path, host: str, native_session: str, session_id: str,
+    identity: Mapping[str, Any], policy: Mapping[str, Any], capture_id: str, epoch: str,
+    goal_instance_id: str | None, prune_root: Callable[[Path], None] | None = None,
+    progressive_enabled: bool = True, delta_enabled: bool = True,
+) -> tuple[dict, dict | None] | None:
+    """Offer an exact Inbox comparison and its current recovery from a single host read."""
+    from ..effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
+    from ..quota.error_codes import QuotaDecisionTransportError
+    from .native_context_profile import private_capture_supported
+
+    if (not private_capture_supported() or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off"
+            or not (session_id and native_session and capture_id and epoch)):
+        return None
+    # Keep both immutable files and the mutable cursor separate from model inputs.
+    scope = json.dumps(["managed_inbox", session_id, native_session, goal_instance_id])
+    generation = sha256(json.dumps([epoch, policy, progressive_enabled], sort_keys=True).encode()).hexdigest()
+    try:
+        if not delta_enabled:
+            if not progressive_enabled:
+                return None
+            from ..runtime.private_permissions import require_private_path
+            from .decision_capture import capture_progressive_context
+
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            require_private_path(root, directory=True)
+            if prune_root is not None:
+                prune_root(root)
+            _, reference, _ = capture_progressive_context(
+                view, directory=Path(mkdtemp(prefix="context-", dir=root)), surface="managed_inbox",
+                scope={key: identity[key] for key in ("goal_id", "agent_id")},
+                max_page_output_bytes=output_bytes)
+            return reference, None
+        prepared, _ = prepare_session_file_context(view, root=root, host=host,
+            native_session=native_session, session_scope=scope, identity=identity, surface="managed_inbox",
+            capture_id=capture_id, continuity_generation=generation, max_page_output_bytes=output_bytes,
+            progressive_enabled=progressive_enabled,
+            prune_root=prune_root)
+        if not prepared.published_natively:
+            return None
+        delivery = prepared.delivery
+        recovery = delivery["recovery"]
+        if delivery.get("mode") != "delta" or delivery.get("continuity_basis") != "captured_file":
+            return recovery, None
+        wire = _file_delta_wire(delivery, remote_sandbox=False)
+        wire["base"]["sha256"] = delivery["baseline_reference"]["sha256"]
+        wire["recovery"]["sha256"] = recovery["sha256"]
+        wire["instruction"] = (
+            "This compares files, not observed reads. Use only with the fully read base SHA-256. "
+            "If the base is missing, incomplete, compacted or uncertain, read the current Inbox view "
+            "via recovery.command through EOF and verify recovery.sha256 before work. "
+            "For supporting_material_pointer rows select the full row from the current context_details source "
+            "before use, including this Turn's peer token. Apply each page's shared_item_guidance. "
+            "value replaces, from copies from the immutable base, edit patches that copy, values assigns "
+            "fields, changed/items recurse, removed deletes keys and length sets array length."
+        )
+        return recovery, wire
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, QuotaDecisionTransportError,
+            EffectRuntimeRemoteError, EffectRuntimeStartupError):
+        # The scoped Inbox read already occurred. Only its presentation can fall back.
+        return None
+
+
+def _managed_opening(prepared: NativeContextPreparation, instructions: str,
+                     packet: Mapping[str, Any], full: str) -> str:
+    """Use Quota's opening plan against this invocation's committed recovery."""
+    plan = prepared.initial_read_plan or {}
+    selector = plan.get("supporting_pointer_list")
+    recovery = prepared.delivery.get("recovery") or {}
+    if (not selector or not prepared.published_natively or not recovery.get("command")
+            or plan.get("capture") != {k: recovery.get(k) for k in ("path", "sha256")}):
+        return full
+    task = packet["task_context"]
+    details = task["context_details"]
+    index = dict(details["unread_context_index"])
+    index.pop("pointers")
+    index["pointers_command"] = recovery["command"] + " --select " + selector
+    opening = {**packet, "task_context": {**task, "context_details": {
+        **details, "unread_context_index": index}}}
+    shown = instructions + "Turn request:\n" + json.dumps(
+        opening, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return shown if len(shown.encode()) < len(full.encode()) else full
 
 
 def managed_session_model_delivery(
@@ -80,17 +178,8 @@ def managed_session_model_delivery(
                 prune_root=prune_root)
             delta = prepared.delivery
             if delta.get("mode") != "delta" or delta.get("continuity_basis") != "captured_file":
-                return full
-            wire = {
-                "schema_version": delta["schema_version"],
-                "mode": delta["mode"],
-                "continuity_basis": delta["continuity_basis"],
-                "ancestry": delta["ancestry"],
-                "target": {"capture_id": delta["target"]["capture_id"], "context_digest": delta["target"]["context_digest"]},
-                "base": {"capture_id": delta["base"]["capture_id"], "context_digest": delta["base"]["context_digest"]},
-                "changes": delta["changes"],
-                **({} if remote_sandbox else {"recovery": {"command": delta["recovery"]["command"]}}),
-            }
+                return full if remote_sandbox else _managed_opening(prepared, instructions, packet, full)
+            wire = _file_delta_wire(delta, remote_sandbox=remote_sandbox)
             if remote_sandbox:
                 warm_header = (
                     "Continue governed Turn; unchanged fields match the prior in-session Turn. "
@@ -105,9 +194,9 @@ def managed_session_model_delivery(
             else:
                 warm_header = (
                     "Continue governed Turn; unchanged fields match base. Current controls/deltas are in changes. "
-                    "If compacted or missing facts, use recovery.command with --select /instructions, "
-                    "--select /request/task_context or --select /request/detail_ref as needed. "
-                    "Use detail_ref.context_read for required offloaded sources from this Turn. "
+                    "For missing facts use recovery.command with --select /instructions, "
+                    "--select /request/detail_ref or the specific /request/task_context child. "
+                    "Use only this Turn's readers for offloaded sources and staged review. "
                     "Return the required result JSON.\n"
                 )
             warm = warm_header + json.dumps(wire, ensure_ascii=False, separators=(",", ":"))

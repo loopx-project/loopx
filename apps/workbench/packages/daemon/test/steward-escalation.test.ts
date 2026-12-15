@@ -169,6 +169,8 @@ test('legacy proposals keep their original parent and frozen parameters', async 
   assert.equal(surface.counts.needsYou, h.baselineNeedsYou + 2);
   const card = surface.inlineCards.find((c: any) => c.proposalId === proposal.id);
   assert.equal(card.kind, 'escalation_approval');
+  assert.equal(card.reasonCode, 'workspace_boundary');
+  assert.match(card.reasonSummary, /工作区/);
   assert.equal(card.id, `escalation:${proposal.id}`);
   assert.equal(card.parentThreadId, h.main.id);
   assert.equal(card.agent, 'codex');
@@ -198,6 +200,9 @@ test('approve dispatches once with frozen arguments and original Goal route; con
   const h = await harness(t);
   const proposal = h.seed({ permissionMode: 'full_access', model: 'test-model', effort: 'high' });
   assert.equal(proposal.reason, 'permission_escalation');
+  const gate = (await h.cards()).inlineCards.find((c: any) => c.proposalId === proposal.id);
+  assert.equal(gate.reasonCode, 'permission_escalation');
+  assert.match(gate.reasonSummary, /权限/);
   assert.equal(h.starts.length, 0);
   const replies = await Promise.all(Array.from({ length: 5 }, () => h.decide(proposal.id, 'approve', {
     note: 'One operation only', cwd: h.forbidden, objective: 'Unapproved override', permissionMode: 'ask',
@@ -434,6 +439,9 @@ test('directory target change between two globally allowed paths fails closed', 
 
 test('trusted transport still cannot decide without an owner bearer', async (t) => {
   const h = await harness(t, true);
+  const change = await h.api('/api/loopx/goals/goal-a/permission', { permission: 'full_access' }, false);
+  assert.equal(change.status, 401);
+  assert.equal(h.loopx.binding(h.main.id)?.permission, 'workspace_auto');
   const proposal = h.seed();
   const denied = await h.api(`/api/steward/escalations/${proposal.id}/decide`, { decision: 'approve' }, false);
   assert.equal(denied.status, 401);

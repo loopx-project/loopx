@@ -348,6 +348,7 @@ function positiveBound(value: unknown, fallback: number, min: number, max: numbe
 export function triageTodoBacklogHygiene(
   input: TodoBacklogHygieneInput,
   includeFinding?: (finding: TodoBacklogHygieneFinding) => boolean,
+  onReviewDigest?: (digest: string) => void,
 ): TodoBacklogHygieneReport {
   const observedAtRaw = optionalTrimmedString(input.options?.observed_at);
   const observedMicros = observedAtRaw ? parseTodoTimestampMicros(observedAtRaw) : null;
@@ -758,6 +759,12 @@ export function triageTodoBacklogHygiene(
     findings: canonicalDigestFindings,
   };
 
+  if (onReviewDigest) {
+    // Keep the full report digest for triage receipts. Scan volume alone is
+    // not a finding. The review still covers every finding before pagination.
+    const {total_scanned: _volume, ...totals} = reportBody.totals;
+    onReviewDigest(sha256Hex(canonicalJson({...digestBasis, totals})));
+  }
   return {
     ...reportBody,
     summary_digest: sha256Hex(canonicalJson(digestBasis)),
@@ -930,11 +937,12 @@ export function extractTriagedBacklogHygieneDigests(
  */
 export function projectTodoBacklogHygieneTriage(
   input: TodoBacklogHygieneTriageInput,
+  onReviewDigest?: (digest: string) => void,
 ): TodoBacklogHygieneProjection {
   const report = triageTodoBacklogHygiene({
     todos: input.todos,
     options: input.options,
-  });
+  }, undefined, onReviewDigest);
   const priorDigests = new Set<string>();
   if (Array.isArray(input.prior_triaged_digests)) {
     for (const raw of input.prior_triaged_digests) {

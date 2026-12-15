@@ -1,5 +1,5 @@
 /**
- * The Stitch Loop control of the surface bar: attach a loop to the Goal, or configure the one it has.
+ * The monitoring loop control of the surface bar: attach a loop to the Goal, or configure the one it has.
  *
  * A loop is what keeps measuring a Goal between sessions. How far it goes on its own is a choice
  * made here and shown in full before it is saved: a loop observes, proposes, or opens a pull

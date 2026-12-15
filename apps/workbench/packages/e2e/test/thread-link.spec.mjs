@@ -42,7 +42,7 @@ test('thread deep links survive connection, open on desktop/mobile in both theme
       await page.screenshot({ path: join(shots, `thread-${mobile ? 'mobile' : 'desktop'}-${theme}.png`), fullPage: true });
       await page.evaluate(() => { location.hash = '#/thread/missing-thread'; });
       await page.getByText('找不到这个对话，它可能已被删除。', { exact: true }).waitFor();
-      assert.ok((await page.locator('.topbar-title').innerText()).includes('Deep link thread'));
+      assert.equal(await page.locator('.topbar-title', { hasText: 'Deep link thread' }).innerText(), 'Deep link thread');
       await context.close();
     }
   } finally { await browser.close(); await daemon.stop(); }

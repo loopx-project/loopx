@@ -43,6 +43,7 @@ class RefreshPlanningSource:
     events: list[dict[str, object]]
     todo_fields: dict[str, object]
     canonical_snapshot: dict[str, object]
+    staged_successor_id: str | None = None
 
 
 class LaneRecommendationContext(TypedDict, total=False):

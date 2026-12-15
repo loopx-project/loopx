@@ -17,13 +17,18 @@ import {
   type GoalSolution,
   type GoalSurfaceDataModel,
   type GoalSurfaceStage,
+  type SurfaceListener,
   type GoalTable,
   type GoalVisual,
   type MetricDirection,
   type ReflectionVerdictKind,
   type TelemetryFreshness,
 } from './a2ui-goal-surface.js';
+import type { LoopxBindings } from './adapters/loopx/binding.js';
+import { deliveryChecks, goalQuota, GoalProgressReader, type GoalActivity } from './adapters/loopx/goal-progress.js';
+import { projectSurfaceTrees } from './a2ui-verify-tree.js';
 import { HttpError } from './errors.js';
+import type { GoalSurfaceGenerator } from './goal-surface-generator.js';
 import type { StoredEvent } from './events.js';
 import { turnOutcome } from './lifecycle.js';
 import { turnAnswer } from './coordination.js';
@@ -292,6 +297,7 @@ export interface BuildRunnerResult {
 }
 
 export interface ProductLoopsDeps {
+  bindings?: LoopxBindings;
   store?: Store;
   manager?: ThreadManager;
   adapters?: Map<string, AgentAdapter>;
@@ -610,7 +616,9 @@ export function stageForCycle(stage: CycleStage | null | undefined, state?: Loop
 }
 
 export class ProductLoopsService {
+  private reactiveHook?: (goalId: string) => Promise<void>;
   private readonly store?: Store;
+  private readonly progress?: GoalProgressReader;
   private readonly manager?: ThreadManager;
   private readonly adapters: Map<string, AgentAdapter>;
   readonly dataDir: string;
@@ -627,6 +635,7 @@ export class ProductLoopsService {
   constructor(deps: ProductLoopsDeps) {
     if (!deps?.dataDir) throw new Error('ProductLoopsService requires dataDir');
     this.store = deps.store;
+    if (deps.store) this.progress = new GoalProgressReader(deps.store, deps.bindings);
     this.manager = deps.manager;
     this.adapters = deps.adapters ?? new Map();
     this.dataDir = deps.dataDir;
@@ -637,6 +646,23 @@ export class ProductLoopsService {
     this.prCommandRunner = deps.prCommandRunner;
     this.buildTimeoutMs = deps.buildTimeoutMs ?? 20 * 60_000;
     if (!this.store) mkdirSync(this.dataDir, { recursive: true });
+  }
+
+  subscribeSurface(listener: SurfaceListener, generator?: GoalSurfaceGenerator): () => void {
+    const offStore = this.surfaceStore.subscribe(listener);
+    const offGenerator = generator?.subscribe(listener);
+    return () => { offStore(); offGenerator?.(); };
+  }
+
+  setReactiveHook(hook: (goalId: string) => Promise<void>): void {
+    this.reactiveHook = hook;
+  }
+
+  private refreshSurface(loop: ProductLoopRecord): void {
+    const { goalId } = loop;
+    if (!goalId || !this.reactiveHook) return;
+    // A failed refresh must never delay or roll back the originating loop operation.
+    void Promise.resolve().then(() => this.reactiveHook!(goalId)).catch(() => {});
   }
 
   // ---------------------------------------------------------------- persistence
@@ -744,6 +770,14 @@ export class ProductLoopsService {
     const goalId = typeof opts === 'string' ? opts : opts.goalId;
     const loops = this.readAll();
     return (goalId ? loops.filter(loop => loop.goalId === goalId) : loops).map(decorateLoop);
+  }
+
+  latestLoopForGoal(goalId: string): ProductLoopRecord | null {
+    return this.listLoops({ goalId }).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0] ?? null;
+  }
+
+  currentSurfaceStage(goalId: string, loop = this.latestLoopForGoal(goalId)): GoalSurfaceStage {
+    return this.surfaceStore.getStoredStage(goalId) ?? stageForCycle(loop?.cycle?.stage, loop?.state);
   }
 
   getLoop(loopId: string): ProductLoopRecord {
@@ -1118,6 +1152,7 @@ export class ProductLoopsService {
       loop.health = loop.state;
       const saved = this.saveLoop(loop);
       if (loop.goalId) this.setStage(saved);
+      this.refreshSurface(saved);
       return publicResult(saved, snapshot);
     });
   }
@@ -1216,6 +1251,7 @@ export class ProductLoopsService {
     };
     const saved = this.saveLoop(loop);
     if (loop.goalId) this.setStage(saved, stageForCycle(saved.cycle?.stage, saved.state));
+    this.refreshSurface(saved);
     return publicResult(saved, snapshot);
   }
 
@@ -1243,6 +1279,7 @@ export class ProductLoopsService {
     });
     this.setStage(next, 'decide');
     if (build) return this.buildCycle(loopId, cycleId, typeof opts === 'object' ? opts : undefined);
+    this.refreshSurface(next);
     return publicResult(next);
   }
 
@@ -1321,6 +1358,7 @@ export class ProductLoopsService {
       return loop;
     });
     this.setStage(next, 'watch');
+    this.refreshSurface(next);
     return publicResult(next, undefined, memoryEntry);
   }
 
@@ -1348,7 +1386,7 @@ export class ProductLoopsService {
       .join('\n') || '- None';
     const lessons = loop.memory.slice(0, 5).map(entry => `- [${entry.verdict}] ${entry.lesson}`).join('\n');
     return [
-      `Open Stitch Loop sandbox build for "${loop.name}" (${loop.template}).`,
+      `Open Goal loop sandbox build for "${loop.name}" (${loop.template}).`,
       `Native Goal: ${loop.goalId ?? 'unattached'}.`,
       `Target metric: ${loop.metric.label}; current ${loop.metric.currentValue ?? 'unknown'}${loop.metric.unit}; target ${loop.metric.targetValue ?? 'unknown'}${loop.metric.unit}.`,
       `Selected solution: ${solution.title}`,
@@ -1645,6 +1683,7 @@ export class ProductLoopsService {
       this.setStage(saved, 'review');
     });
     const loop = this.getLoop(loopId);
+    this.refreshSurface(loop);
     return publicResult(loop);
   }
 
@@ -1656,7 +1695,7 @@ export class ProductLoopsService {
       throw new HttpError(400, 'pr url must be an http(s) pull request URL');
     }
     const number = finiteNumber(input.number) ?? (Number(url.match(/\/(?:pull|merge_requests)\/(\d+)/)?.[1]) || null);
-    return this.mutate(loopId, loop => {
+    const saved = this.mutate(loopId, loop => {
       const cycle = this.findCycle(loop, cycleId);
       if (!cycle) throw new HttpError(404, `Cycle not found: ${cycleId}`);
       cycle.build ??= {
@@ -1676,6 +1715,8 @@ export class ProductLoopsService {
       cycle.updatedAt = nowIso();
       return loop;
     });
+    this.refreshSurface(saved);
+    return saved;
   }
 
   // ---------------------------------------------------------------- reflection
@@ -1851,6 +1892,7 @@ export class ProductLoopsService {
         return loop;
       });
       this.setStage(saved, followUp ? 'explore' : stageForCycle(saved.cycle?.stage, saved.state));
+      this.refreshSurface(saved);
       return publicResult(saved, undefined, memoryEntry);
     });
   }
@@ -1883,6 +1925,14 @@ export class ProductLoopsService {
     }
   }
 
+  recentGoalTurns(goalId: string): string[] {
+    return this.progress?.recentTurns(goalId) ?? [];
+  }
+
+  goalActivity(goalId: string): GoalActivity {
+    return this.progress?.read(goalId, false) ?? {};
+  }
+
   // ---------------------------------------------------------------- projection
 
   /**
@@ -1891,13 +1941,9 @@ export class ProductLoopsService {
    * progress/metric is invented.
    */
   buildGoalSurfaceDataModel(goalId: string, goalDetail?: unknown, stageOverride?: GoalSurfaceStage): GoalSurfaceDataModel {
-    const loops = this.listLoops({ goalId });
-    loops.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-    const loop = loops[0] ?? null;
+    const loop = this.latestLoopForGoal(goalId);
     const detail = normalizeGoalDetail(goalId, goalDetail);
-    const stage = stageOverride
-      ?? (loop?.goalId ? this.surfaceStore.getStoredStage(goalId) : null)
-      ?? stageForCycle(loop?.cycle?.stage, loop?.state);
+    const stage = stageOverride ?? this.currentSurfaceStage(goalId, loop);
     const cycle = loop?.cycle ?? null;
     const metric = metricFromLoopOrDetail(loop, detail);
     const secondary = secondaryFromDetail(detail);
@@ -1940,8 +1986,19 @@ export class ProductLoopsService {
       ?? (cycle ? `Cycle ${cycle.id} updated ${cycle.updatedAt}` : loop?.lastProbedAt ? `Last probe ${loop.lastProbedAt}` : 'No observations yet');
     const kind = boundedString(detail.kind, 100) ?? loop?.goalKind ?? loop?.template ?? 'goal';
 
+    const activity = this.progress?.read(goalId, true);
+    const quota = goalQuota(detail.quota);
+    const checks = deliveryChecks(detail.todos ?? [], activity?.executionTasks?.items ?? []);
+    const status = boundedString(detail.status, 100);
+    const recommendedAction = boundedString(detail.active_state_next_action ?? detail.summary, 500);
+    const groups = [detail.userTodos, detail.agentTodos];
+    const complete = groups.every(group => isRecord(group) && group.complete === true);
+    const done = detail.todos?.filter(todo => ['done', 'completed', 'verified'].includes(String(todo.status))).length;
     return {
-      goal: { id: goalId, title, sinceDelta, stage, kind },
+      goal: { id: goalId, title, sinceDelta, stage, kind,
+        ...(status && { status }), ...(recommendedAction && { recommendedAction }),
+        ...(complete && detail.todos?.length ? { todoProgress: `${done}/${detail.todos.length}` } : {}),
+      },
       metric,
       ...(secondary ? { secondaryMetric: secondary } : {}),
       evidence,
@@ -1953,6 +2010,10 @@ export class ProductLoopsService {
       hypotheses,
       ...(table ? { table } : {}),
       memory,
+      ...activity,
+      ...(quota && { quota }),
+      deliveryChecks: checks,
+      ...projectSurfaceTrees(goalId, detail),
       loop: loop ? {
         id: loop.id,
         template: loop.template,
@@ -2206,7 +2267,7 @@ function collectChecklist(
     const text = boundedString(todo.text ?? todo.title, 500);
     if (!id || !text) continue;
     const status = boundedString(todo.status ?? todo.state, 80) ?? 'open';
-    add(`todo-${id}`, text, boundedString(todo.owner, 80) ?? (todo.role === 'user' ? 'human' : 'agent'), ['done', 'completed', 'archived', 'accepted'].includes(status));
+    add(`todo-${id}`, text, boundedString(todo.owner, 80) ?? (todo.role === 'user' ? 'human' : 'agent'), ['done', 'completed', 'verified', 'archived', 'accepted'].includes(status));
   }
   const build = loop?.cycle?.build;
   if (build) {

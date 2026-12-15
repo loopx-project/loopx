@@ -143,11 +143,27 @@ owner、默认范围及失败恢复，再决定当前 PR 交付边界。必须�
 和本阶段结果，允许可独立验证的前置阶段，不要求补完全部父级 roadmap。
 两个公开字段归一化后须有可见文字；空链接或格式符号不能代替说明，正常格式文字仍可通过。
 
+Policy revision 28 adds `mechanisms[].effect_check` for applicable architecture
+assessments. Record one material `comparison` per mechanism, concise `evidence`
+from the existing walkthrough or validation matrix, and a `verdict` of `aligned`,
+`violated` or `not_yet_proven`. Only `aligned` permits approval. For examples see
+[projection sinks](../../../docs/product/core-control-plane/state-machine.md#checking-the-boundary-between-a-view-and-an-action).
+Recheck older results against the live contract. A local-only assessment may
+still use `not_applicable` with its inspected reason and no mechanisms.
+
+策略第 28 版要求逐项对照承诺与实际效果。按改动选择关键场景，例如固定权限和
+源状态比较打开页面前后的派工结果，核对暂停或暂缓的真实回执，或检查重启后
+自动刷新仍遵守授权和预算。复用已有验证证据。已发现偏差、关键事实未证实或
+遗漏对照时不能批准。旧结果按当前规则复核。纯局部改动仍可说明检查范围和
+不适用理由，此时不列机制。
+
 The checker validates typed declarations, verdict consistency and publication;
 it cannot discover architectural insight or prove the review's truth. Paired
 architecture probes in `test_pr_review_behavior.py` exercise a coupled bundle,
 separate base/optional strategy, a legitimate opt-in, duplicate authority and
-distinct observer/required phases. They require explicit live qualification;
+distinct observer/required phases. Paired view, decision and refresh examples
+also distinguish valid host guards from changes to shared authority or user
+intent. These probes require explicit live qualification;
 offline consistency tests and skipped probes do not establish model improvement
 or justify a target rejection rate.
 

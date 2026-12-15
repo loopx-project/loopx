@@ -3,6 +3,10 @@ import { createPortal } from 'react-dom';
 
 const EMPTY_SET: Set<string> = new Set();
 import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../api';
+import { deriveGoalDispatchedAgents, filterSidebarDispatchedEntries, representedHostTurn, type DispatchedAgentEntry } from '../loopx/goal-dispatch-activity';
+import type { ManagerDelegation } from '../loopx/manager';
+import { dispatchLabel } from './GoalDispatchedAgentsStrip';
+import type { SidebarOriginal } from '../loopx/use-managed-sidebar';
 import type { LoopxGoal } from '../loopx/status';
 import { countSidebarNeedsYou } from '../loopx/goals-page';
 import type { AgentMarkInfo } from '../thread-cache';
@@ -19,7 +23,7 @@ import type { HostIconName } from '@calli/extension-api';
 import { HostIcon } from '../extensions/ui';
 import { AgentMark, IconAgents, IconBell, IconCheck, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer, LooMark } from './icons';
 import { LoopCycleIcon, type LoopCycleState } from './LoopCycleIcon';
-import { t } from '../i18n';
+import { formatDateTime, t } from '../i18n';
 import './fork-subchat.css';
 
 export { folderName } from '../paths';
@@ -78,10 +82,17 @@ interface Props {
   onThreadMenu: (thread: Thread, x: number, y: number) => void;
   onSectionMenu: (section: Section, x: number, y: number) => void;
   onNewSection: () => void;
+  onRenameGoal?: (goalId: string, title: string) => void;
   coreDirectory?: {
     active?: boolean;
     selectedGoalId?: string | null;
-    goals: readonly (Pick<LoopxGoal, 'goalId' | 'title' | 'activationState' | 'registeredAgents'> & { status?: string | null })[];
+    originals?: ReadonlyMap<string, readonly SidebarOriginal[]>;
+    selectedOriginal?: string;
+    openOriginal?: (row: SidebarOriginal) => void;
+    goals: readonly (Pick<LoopxGoal, 'goalId' | 'title' | 'activationState' | 'registeredAgents' | 'hostTurns' | 'subagentActivity' | 'hostWorkerObservations'> & { status?: string | null })[];
+    delegationsByGoal?: ReadonlyMap<string, readonly ManagerDelegation[]>;
+    hostSubagentsByGoal?: ReadonlyMap<string, readonly DispatchedAgentEntry[]>;
+    openSteward?: (goalId: string) => void;
     needsCount?: number;
     pending: boolean;
     failure: string | null;
@@ -89,6 +100,10 @@ interface Props {
     openPage?: () => void;
     leave?: () => void;
     open: (goalId: string) => void;
+    newChat?: (goalId: string) => void;
+    readOnly?: boolean;
+    capabilitiesPending?: boolean;
+    retryCapabilities?: () => void;
   };
   onOpenSteward?: () => void;
   /** Leaves Steward back to the thread list when the user switches to Chat or loop while Steward is active. */
@@ -161,11 +176,14 @@ function below(e: MouseEvent<HTMLElement>): [number, number] {
 }
 
 /** A small "+" on a group header that starts a thread right in that group. */
-function GroupAdd({ label, onClick }: { label: string; onClick: () => void }) {
+function GroupAdd({ label, onClick, goalId, reason }: { label: string; onClick: () => void; goalId?: string; reason?: string }) {
   return (
-    <button className="group-add" aria-label={label} title={label} onClick={(e) => {
+    <button type="button" className={goalId ? 'group-add loop-goal-add' : 'group-add'}
+      data-testid={goalId ? `loop-goal-new-chat-${goalId}` : undefined} aria-label={label} aria-disabled={reason ? true : undefined}
+      aria-description={reason} title={reason ?? label} onClick={(e) => {
       e.stopPropagation();
-      onClick();
+      if (reason) e.currentTarget.focus();
+      else onClick();
     }}>
       <IconPlus size={14} />
     </button>
@@ -197,6 +215,7 @@ export function Sidebar({
   onSectionMenu,
   onNewSection,
   coreDirectory,
+  onRenameGoal,
   onOpenSteward,
   onLeaveSteward,
   stewardActive = false,
@@ -483,6 +502,7 @@ export function Sidebar({
   /**
    * Single-line quiet row: left status dot, single-line title, right status or time.
    */
+  const runningHostThreads = new Set<string>();
   const row = (thread: Thread, rawTitle = thread.title, preview = thread.preview, on?: Elsewhere, inDone = false) => {
     const title = sanitizeSidebarTitle(rawTitle, {
       goalTitle: thread.loopx?.goalTitle ?? thread.loopxInfo?.goalTitle ?? thread.external?.loopx?.goalTitle,
@@ -507,7 +527,7 @@ export function Sidebar({
     const loopRow = isLoopxRow(thread);
     const childList = loopRow ? (dispatchedChildren?.get(thread.id) ?? []) : [];
     const isWaiting = mark === 'waiting' || childList.some((c) => c.waiting);
-    const isRunning = !isWaiting && (thread.status === 'running' || childList.some((c) => c.status === 'running'));
+    const isRunning = !isWaiting && (thread.status === 'running' || runningHostThreads.has(thread.id) || childList.some((c) => c.status === 'running'));
     const dotTone = isWaiting ? 'waiting' : mark === 'error' ? 'error' : isRunning ? 'running' : 'idle';
     const rightMeta = offline ? (
       <span className="thread-status-tag is-muted">{offline}</span>
@@ -935,12 +955,19 @@ export function Sidebar({
       } : undefined, inDone)}
     </Fragment>
   );
+  const visibleOriginals = new Map<string, readonly SidebarOriginal[]>();
+  directory?.originals?.forEach((rows, goalId) => {
+    const shown = query ? rows.filter(row => [row.agentId, row.executorId, row.modelId, goalId]
+      .some(value => value?.toLowerCase().includes(query.toLowerCase()))) : rows;
+    if (shown.length) visibleOriginals.set(goalId, shown);
+  });
   const goalGroups = byGoal ? groupLoopsByGoal(
     mergedModel?.groups.flatMap(group => group.items)
       ?? activityModel?.groups.flatMap(group => group.threads.map(thread => ({ thread, hostId }))) ?? [],
-    directory?.goals,
+    directory?.goals, new Map([...visibleOriginals].map(([id, rows]) => [id, rows[0]?.goalTitle ?? ''])),
   ) : [];
-  const selectedGroup = selectedId && goalGroups.find(group => group.hostId === hostId && group.items.some(({ thread }) =>
+  const selectedGroup = directory?.selectedOriginal && goalGroups.find(group => visibleOriginals.get(group.goalId)
+    ?.some(row => row.sessionId === directory.selectedOriginal))?.key || selectedId && goalGroups.find(group => group.hostId === hostId && group.items.some(({ thread }) =>
     thread.id === selectedId || forks?.get(thread.id)?.some(fork => fork.thread.id === selectedId),
   ))?.key;
   useEffect(() => {
@@ -949,12 +976,37 @@ export function Sidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedGroup, selectedId]);
 
+  const goalsById = new Map(directory?.goals.map(goal => [goal.goalId, goal]));
   const goalSections = goalGroups.map(group => {
+    const originals = group.hasOriginals ? visibleOriginals.get(group.goalId) ?? [] : [];
+    const groupThreads = group.items.map(item => item.thread);
+    const dispatchSummary = !mergedModel && directory ? deriveGoalDispatchedAgents({
+      goalId: group.goalId, goal: group.available ? goalsById.get(group.goalId) : null, agents, localThreads: groupThreads,
+      delegations: directory.delegationsByGoal?.get(group.goalId), hostSubagents: directory.hostSubagentsByGoal?.get(group.goalId),
+    }) : null;
+    for (const entry of dispatchSummary?.activeEntries ?? []) {
+      if (entry.target.kind === 'thread' && representedHostTurn(entry, groupThreads)) runningHostThreads.add(entry.target.threadId);
+    }
+    const previous = new Set(groupThreads.filter(thread =>
+      !mergedModel && thread.loopx?.nativeHistory && thread.loopx.attachedAgentId === null
+      && !thread.loopx.handoff && !thread.waiting && !thread.queued?.length && !thread.unread
+      && thread.status === 'idle' && !hasDraft(thread.id, hostId) && !forks?.get(thread.id)?.length));
+    const sidebarDispatches = dispatchSummary ? filterSidebarDispatchedEntries(dispatchSummary, groupThreads) : [];
+    const running = !mergedModel && (originals.some(row => row.activeTurnId) || dispatchSummary?.liveCount || groupThreads.some(th => th.status === 'running'));
     const open = isOpen(group.key);
     const active = group.available && directory?.selectedGoalId === group.goalId;
     const need = !mergedModel && needsYouGoals.has(group.goalId) && !group.items.every(item => item.thread.loopxInfo?.missing);
     const machine = mergedModel && labelOf.get(group.hostId);
     const title = machine ? group.title + ' · ' + machine : group.title;
+    // A thread can name a Goal before (or without) a matching directory row.
+    // Reserve the controls, but never use the thread or the Goal count as authority.
+    const goal = group.available ? goalsById.get(group.goalId) : undefined;
+    const reason = directory?.readOnly ? t('sidebar.goalReadOnly')
+      : directory?.failure || (directory?.pending ? t('sidebar.goalPending') : !goal ? t('loopx.goal.stateUnavailable') : undefined);
+    const chatReason = reason ?? (goal?.activationState !== 'active' ? t('sidebar.goalInactive')
+      : directory?.capabilitiesPending ? t('sidebar.agentsPending') : directory?.retryCapabilities ? t('sidebar.agentsFailed')
+      : !directory?.newChat ? t('loopx.newChat.noAgent') : undefined);
+    const renameReason = reason ?? (!onRenameGoal ? t('sidebar.goalReadOnly') : undefined);
     return (
       <section key={group.key} className="thread-group loop-goal" aria-label={title} data-loop-goal={group.goalId}>
         <div className="loop-goal-heading">
@@ -967,10 +1019,78 @@ export function Sidebar({
             onClick={() => group.available ? directory?.open(group.goalId) : toggle(group.key)}>
             <span>{title}</span>
             {need && <span className="sidebar-ws-dot is-waiting" role="img" aria-label={t('sidebar.statusGroup.need')} />}
-            <span className="loop-goal-count">{group.items.length}</span>
+            {!need && !!running && <span className="sidebar-ws-dot is-running" role="img" aria-label={t('status.running')} />}
+            <span className="loop-goal-count">{group.items.length + originals.length}</span>
           </button>
+          {directory && !group.hostId && !hostId && (
+            <button type="button" className="loop-goal-rename" data-testid={`loop-goal-rename-${group.goalId}`}
+              aria-label={t('loopx.goal.rename')} title={renameReason ?? t('loopx.goal.rename')}
+              aria-disabled={renameReason ? true : undefined} aria-description={renameReason}
+              onClick={event => renameReason ? event.currentTarget.focus() : onRenameGoal?.(group.goalId, group.editableTitle)}>
+              <IconEdit size={13} />
+            </button>
+          )}
+          {directory && <GroupAdd goalId={group.goalId} label={t('sidebar.newInGoal', title)}
+            reason={chatReason} onClick={() => directory.newChat?.(group.goalId)} />}
         </div>
-        {open && <div className="loop-goal-members">{group.items.map(item => hostedEntry(item))}</div>}
+        {directory && chatReason && <div className="loop-goal-reason">
+          {chatReason}
+          {!reason && goal?.activationState === 'active' && directory.retryCapabilities &&
+            <button type="button" className="ghost" onClick={directory.retryCapabilities}>{t('common.retry')}</button>}
+        </div>}
+        {open && <div className="loop-goal-members">
+          {originals.map(row => <button type="button" className="loop-goal-dispatch-row" key={row.sessionId}
+            aria-current={directory?.selectedOriginal === row.sessionId ? 'page' : undefined}
+            title={[row.agentId, row.executorId, row.modelId].filter(Boolean).join(' · ')}
+            onClick={() => directory?.openOriginal?.(row)}>
+            <span className={`sidebar-ws-dot ${row.activeTurnId ? 'is-running' : 'is-idle'}`} />
+            <span className="wb-dispatch-name">{row.agentId}{row.executorId && ' · ' + row.executorId}</span>
+            <span className="wb-dispatch-state">{t('loopx.handoff.managed')}</span>
+          </button>)}
+          {group.items.filter(item => !previous.has(item.thread)).map(item => hostedEntry(item))}
+          {previous.size > 0 && <details className="loop-previous" open={query || group.items.some(item =>
+            previous.has(item.thread) && item.thread.id === selectedId) ? true : undefined}>
+            <summary>{t('sidebar.previousConversations')} · {previous.size}</summary>
+            {group.items.filter(item => previous.has(item.thread)).map(item => hostedEntry(item))}
+          </details>}
+          {sidebarDispatches.map(entry => {
+            const { target, state } = entry;
+            // An unpaired host observation is not a conversation or a request to leave the current one.
+            if (entry.source === 'core_turn' && target.kind === 'overview') {
+              const at = entry.updatedAt;
+              return <details key={entry.id} className="loop-host-turn">
+                <summary className="loop-goal-dispatch-row" data-testid="sidebar-dispatched-row" data-dispatch-source={entry.source}>
+                  <IconChevron size={12} />
+                  <span className="wb-dispatch-name" title={entry.displayName}>{entry.displayName}</span>
+                  <span className="wb-dispatch-source">{t('loopx.hostTurns.externalActivity')}</span>
+                  <span className="wb-dispatch-state">{t('loopx.hostTurns.turn_open')}</span>
+                </summary>
+                <small>
+                  {entry.hostSurface && <strong>{entry.hostSurface}</strong>}
+                  {t('loopx.original.externalReadOnly')}
+                  {at && Number.isFinite(Date.parse(at)) && <time dateTime={at}>{formatDateTime(at)}</time>}
+                </small>
+              </details>;
+            }
+            const icon = entry.source !== 'host_subagent' && agentById.get(entry.agentId)?.icon;
+            const waiting = state === 'delivered' || state === 'read';
+            return <button type="button" className="loop-goal-dispatch-row" key={entry.id}
+              data-testid="sidebar-dispatched-row" data-dispatch-source={entry.source}
+              title={t(entry.source === 'host_subagent' ? 'loopx.dispatch.host' : 'loopx.dispatch.core') + ' · ' + entry.displayName}
+              onClick={() => {
+                if (target.kind === 'thread') onSelect(target.threadId);
+                else if (target.kind === 'steward' && directory?.openSteward) directory.openSteward(group.goalId);
+                else if (group.available) directory?.open(group.goalId);
+                else onSelect(groupThreads[0].id);
+              }}>
+              <span className={`sidebar-ws-dot ${entry.live ? 'is-running' : waiting ? 'is-waiting' : 'is-idle'}`} />
+              {icon && <AgentMark path={icon} size={12} />}
+              <span className="wb-dispatch-name">{entry.displayName}{entry.role && entry.role !== entry.displayName && ' · ' + entry.role}</span>
+              {entry.source === 'host_subagent' && <span className="wb-dispatch-source">{t('loopx.dispatch.host')}</span>}
+              <span className="wb-dispatch-state">{waiting ? t('loopx.dispatch.waiting') : dispatchLabel(state)}</span>
+            </button>;
+          })}
+        </div>}
       </section>
     );
   });

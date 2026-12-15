@@ -1922,10 +1922,14 @@ export function stewardServer(service: StewardLedgerService): Server {
           typeof params.reason === 'string' ? params.reason : undefined,
         );
       } else if (method === 'steward_task_review') {
+        const taskId = String(params.taskId ?? params.task_id ?? params.id ?? '').trim();
+        for (const expected of [params.expectedLastTurnId, params.expected_last_turn_id]) {
+          if (expected !== undefined) service.supervision.assertReviewTurn(taskId, expected);
+        }
         const rawVerdict = params.verdict;
         const verdict = rawVerdict === 'accepted' || rawVerdict === 'rework' ? rawVerdict : undefined;
         result = await service.supervision.reviewTask(
-          String(params.taskId ?? params.task_id ?? params.id ?? ''),
+          taskId,
           {
             verdict,
             summary: typeof params.summary === 'string' ? params.summary : undefined,
@@ -2010,7 +2014,8 @@ export function stewardServer(service: StewardLedgerService): Server {
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 400;
       const error = err instanceof Error ? err.message : 'bad_request';
-      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({ ok: false, error }));
+      const code = err instanceof HttpError ? err.details?.code : undefined;
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({ ok: false, error, code }));
     }
   });
 }

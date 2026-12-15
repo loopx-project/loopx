@@ -639,7 +639,10 @@ class GoalSourceCatalog:
             raise SourceScopeError("Analysis source identity changed")
         if verify_source:
             reader.registered_status(reader.source.goal_id, fresh=fresh)
-        return self.runtime_root / "goal-sources" / row["source_access"]["namespace"]
+        from ..runtime.file_paths import windows_extended_path
+        return windows_extended_path(
+            self.runtime_root / "goal-sources" / row["source_access"]["namespace"]
+        )
 
     def update(self, *, parent_goal_id, raw_source, workspace_goal_id=None):
         from ...registry import load_registry

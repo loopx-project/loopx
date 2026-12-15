@@ -1,0 +1,380 @@
+import { lstatSync, createReadStream } from 'node:fs';
+import { lstat } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
+import { Transform } from 'node:stream';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { AGY_SESSION_ID, findAgyTranscript, parseAgyTimestamp, unquoteJsonScalar } from './agy-history.js';
+import { conversationIdOf, sanitizeSubagentLabel, type ObservedHostSubagent, type ObservedHostSubagentStatus } from '../subagent-tool.js';
+
+const MAX_TRANSCRIPT_LINE_BYTES = 1024 * 1024;
+const MAX_CACHE_ENTRIES = 128;
+const MAX_DB_CACHE_ENTRIES = 32;
+const MAX_PENDING_TOOLS = 512;
+const transcriptCache = new Map<string, { mtimeMs: number; size: number; rows: ObservedHostSubagent[] }>();
+const databaseCache = new Map<string, { mtimeMs: number; size: number; rows: Map<string, SummaryLifecycle> }>();
+const inFlight = new Map<string, Promise<ObservedHostSubagent[]>>();
+let transcriptParseCount = 0;
+
+interface SummaryLifecycle {
+  status: unknown;
+  killed: unknown;
+  not_fully_idle: unknown;
+  step_count: unknown;
+  last_modified_time: unknown;
+}
+
+interface TranscriptRecord {
+  source?: unknown;
+  type?: unknown;
+  status?: unknown;
+  step_index?: unknown;
+  created_at?: unknown;
+  content?: unknown;
+  error?: unknown;
+  tool_calls?: unknown;
+}
+
+interface PendingTool {
+  name: string;
+  args: Record<string, unknown>;
+  callId: string;
+  startedAt?: string;
+}
+
+function boundedLineTransform() {
+  let lineBytes = 0;
+  let dropping = false;
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      let offset = 0;
+      while (offset < chunk.length) {
+        const newline = chunk.indexOf(0x0a, offset);
+        const end = newline < 0 ? chunk.length : newline + 1;
+        const length = end - offset;
+        if (dropping) {
+          if (newline >= 0) {
+            this.push(Buffer.from('\n'));
+            dropping = false;
+            lineBytes = 0;
+          }
+        } else if (lineBytes + length <= MAX_TRANSCRIPT_LINE_BYTES) {
+          this.push(chunk.subarray(offset, end));
+          if (newline >= 0) lineBytes = 0;
+          else lineBytes += length;
+        } else {
+          // Split and discard a pathological record before readline can retain an unbounded line.
+          this.push(Buffer.from('\n'));
+          lineBytes = 0;
+          dropping = newline < 0;
+        }
+        offset = end;
+      }
+      callback();
+    },
+  });
+}
+
+function recordObject(value: unknown): TranscriptRecord | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as TranscriptRecord : null;
+}
+
+function jsonValue(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const unquoted = unquoteJsonScalar(value);
+  const trimmed = unquoted.trim();
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    try { return JSON.parse(trimmed); } catch { return unquoted; }
+  }
+  return unquoted;
+}
+
+function argsObject(value: unknown): Record<string, unknown> {
+  const decoded = jsonValue(value);
+  return decoded && typeof decoded === 'object' && !Array.isArray(decoded) ? decoded as Record<string, unknown> : {};
+}
+
+function argString(args: Record<string, unknown>, key: string): string {
+  const value = jsonValue(args[key]);
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function argStrings(args: Record<string, unknown>, key: string): string[] {
+  const value = jsonValue(args[key]);
+  if (Array.isArray(value)) return value.flatMap(item => {
+    const decoded = jsonValue(item);
+    return typeof decoded === 'string' && decoded.trim() ? [decoded.trim()] : [];
+  });
+  return typeof value === 'string' && value.trim() ? [value.trim()] : [];
+}
+
+function timeOf(value: unknown): string | undefined {
+  return parseAgyTimestamp(typeof value === 'string' ? value : null) ?? undefined;
+}
+
+function headerTimeOf(text: string, header: 'Created At' | 'Completed At'): string | undefined {
+  const escaped = header.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = new RegExp(`^(?:${escaped}):\\s*([^\\r\\n]+)`, 'm').exec(text);
+  return match ? timeOf(match[1]) : undefined;
+}
+
+function failedRecord(record: TranscriptRecord): boolean {
+  const status = String(record.status ?? '').toLowerCase();
+  return record.error != null || ['error', 'failed', 'failure'].includes(status);
+}
+
+function cancelledRecord(record: TranscriptRecord): boolean {
+  return ['cancelled', 'canceled'].includes(String(record.status ?? '').toLowerCase());
+}
+
+function isSuccessful(record: TranscriptRecord): boolean {
+  return !failedRecord(record) && !cancelledRecord(record);
+}
+
+function setStatus(row: ObservedHostSubagent, status: ObservedHostSubagentStatus, updatedAt?: string) {
+  row.status = status;
+  if (updatedAt) row.updatedAt = updatedAt;
+}
+
+function latestByConversation(rows: Map<string, ObservedHostSubagent>, conversationId: string) {
+  return [...rows.values()].reverse().find(row => row.conversationId === conversationId);
+}
+
+function applySystemMessages(content: string, rows: Map<string, ObservedHostSubagent>) {
+  const messages = /\[Message\]\s+timestamp=([^\s]+)\s+sender=([^\s]+)\s+priority=([^\s]+)\s+content=([\s\S]*?)(?=\s*\[Message\]\s+timestamp=|$)/g;
+  for (const match of content.matchAll(messages)) {
+    const timestamp = timeOf(match[1]);
+    const sender = match[2]!;
+    const body = match[4]!.trim();
+    if (sender === 'system' && body.includes('All your subagents and background tasks have been stopped')) {
+      for (const row of rows.values()) if (row.status === 'running') setStatus(row, 'cancelled', timestamp);
+      continue;
+    }
+    if (sender === 'system') {
+      const errorId = /with id "([A-Za-z0-9._:-]{6,128})" encountered an error/.exec(body)?.[1];
+      const failed = errorId && latestByConversation(rows, errorId);
+      if (failed) setStatus(failed, 'failed', timestamp);
+      continue;
+    }
+    if (/^[A-Za-z0-9._:-]{6,128}$/.test(sender)) {
+      const completed = latestByConversation(rows, sender);
+      if (completed) setStatus(completed, 'completed', timestamp);
+    }
+  }
+}
+
+async function parseTranscript(path: string): Promise<ObservedHostSubagent[]> {
+  transcriptParseCount++;
+  const rows = new Map<string, ObservedHostSubagent>();
+  const pendingTools: PendingTool[] = [];
+  const source = createReadStream(path, { highWaterMark: 64 * 1024 });
+  const bounded = source.pipe(boundedLineTransform());
+  const lines = createInterface({ input: bounded, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      let record: TranscriptRecord | null;
+      try { record = recordObject(JSON.parse(line)); } catch { continue; }
+      if (!record) continue;
+      const sourceName = typeof record.source === 'string' ? record.source : '';
+      const type = typeof record.type === 'string' ? record.type : '';
+      if (type === 'USER_INPUT' || sourceName === 'USER_EXPLICIT' || sourceName === 'USER') {
+        for (const stale of pendingTools) {
+          if (stale.name === 'invoke_subagent') {
+            const row = rows.get(stale.callId);
+            if (row && !row.conversationId && row.status === 'running') rows.delete(stale.callId);
+          }
+        }
+        pendingTools.length = 0;
+        continue;
+      }
+      if (sourceName === 'MODEL' && type === 'PLANNER_RESPONSE') {
+        for (const stale of pendingTools) {
+          if (stale.name === 'invoke_subagent') {
+            const row = rows.get(stale.callId);
+            if (row && !row.conversationId && row.status === 'running') rows.delete(stale.callId);
+          }
+        }
+        pendingTools.length = 0;
+        if (!Array.isArray(record.tool_calls)) continue;
+        const step = Number(record.step_index);
+        const stepIndex = Number.isSafeInteger(step) && step >= 0 ? step : 0;
+        for (const [callIndex, raw] of record.tool_calls.slice(0, MAX_PENDING_TOOLS).entries()) {
+          if (pendingTools.length >= MAX_PENDING_TOOLS) break;
+          const call = recordObject(raw) as (TranscriptRecord & { name?: unknown; args?: unknown }) | null;
+          if (!call || typeof call.name !== 'string') { pendingTools.push({ name: '', args: {}, callId: `agy-step-${stepIndex}-${callIndex}` }); continue; }
+          const args = argsObject(call.args);
+          const pending = { name: call.name, args, callId: `agy-step-${stepIndex}-${callIndex}`, startedAt: timeOf(record.created_at) };
+          pendingTools.push(pending);
+          if (call.name === 'invoke_subagent') {
+            const role = sanitizeSubagentLabel(jsonValue(args.Role), 80);
+            const typeName = sanitizeSubagentLabel(jsonValue(args.TypeName), 40);
+            rows.set(pending.callId, {
+              callId: pending.callId,
+              ...(role ? { role } : {}),
+              ...(typeName ? { typeName } : {}),
+              status: 'running',
+              ...(pending.startedAt ? { startedAt: pending.startedAt, updatedAt: pending.startedAt } : {}),
+            });
+          }
+        }
+        continue;
+      }
+      if (sourceName === 'MODEL' && type === 'GENERIC' && pendingTools.length) {
+        const pending = pendingTools.shift()!;
+        const output = typeof record.content === 'string' ? record.content : '';
+        const createdAt = headerTimeOf(output, 'Created At') ?? timeOf(record.created_at) ?? pending.startedAt;
+        const updatedAt = headerTimeOf(output, 'Completed At') ?? timeOf(record.created_at) ?? createdAt;
+        if (pending.name === 'invoke_subagent') {
+          const row = rows.get(pending.callId);
+          if (row) {
+            const conversationId = conversationIdOf(output);
+            if (conversationId) row.conversationId = conversationId;
+            if (createdAt && !row.startedAt) row.startedAt = createdAt;
+            if (failedRecord(record)) setStatus(row, 'failed', updatedAt);
+            else if (cancelledRecord(record)) setStatus(row, 'cancelled', updatedAt);
+            else setStatus(row, 'running', updatedAt);
+          }
+        } else if (isSuccessful(record) && pending.name === 'send_message') {
+          const recipient = argString(pending.args, 'Recipient');
+          const row = latestByConversation(rows, recipient);
+          if (row) setStatus(row, 'running', updatedAt);
+        } else if (isSuccessful(record) && pending.name === 'manage_subagents') {
+          const action = argString(pending.args, 'Action').toLowerCase();
+          if (action === 'kill_all') {
+            for (const row of rows.values()) if (row.status === 'running') setStatus(row, 'cancelled', updatedAt);
+          } else if (action === 'kill') {
+            const ids = new Set(argStrings(pending.args, 'ConversationIds'));
+            for (const row of rows.values()) if (row.status === 'running' && row.conversationId && ids.has(row.conversationId)) setStatus(row, 'cancelled', updatedAt);
+          }
+        }
+        continue;
+      }
+      if (sourceName === 'SYSTEM' && type === 'SYSTEM_MESSAGE' && typeof record.content === 'string') {
+        applySystemMessages(record.content, rows);
+      }
+    }
+  } finally {
+    lines.close();
+    source.destroy();
+    bounded.destroy();
+  }
+  return [...rows.values()];
+}
+
+function cacheRows(path: string, mtimeMs: number, size: number, rows: ObservedHostSubagent[]) {
+  transcriptCache.delete(path);
+  transcriptCache.set(path, { mtimeMs, size, rows });
+  while (transcriptCache.size > MAX_CACHE_ENTRIES) transcriptCache.delete(transcriptCache.keys().next().value!);
+}
+
+function databaseRows(storeDir: string, parentId: string): Map<string, SummaryLifecycle> {
+  const dbPath = join(storeDir, 'conversation_summaries.db');
+  const cacheKey = `${dbPath}\0${parentId}`;
+  try {
+    const st = lstatSync(dbPath);
+    if (!st.isFile()) return new Map();
+    const cached = databaseCache.get(cacheKey);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      databaseCache.delete(cacheKey);
+      databaseCache.set(cacheKey, cached);
+      return cached.rows;
+    }
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    let rows = new Map<string, SummaryLifecycle>();
+    try {
+      const selected = db.prepare(`SELECT conversation_id, status, killed, not_fully_idle, step_count, last_modified_time
+        FROM conversation_summaries WHERE parent_conversation_id = ?`).all(parentId) as unknown as Array<SummaryLifecycle & { conversation_id?: unknown }>;
+      rows = new Map(selected.flatMap(row => typeof row.conversation_id === 'string'
+        ? [[row.conversation_id, row] as const] : []));
+    } finally { db.close(); }
+    databaseCache.delete(cacheKey);
+    databaseCache.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, rows });
+    while (databaseCache.size > MAX_DB_CACHE_ENTRIES) databaseCache.delete(databaseCache.keys().next().value!);
+    return rows;
+  } catch {
+    return new Map();
+  }
+}
+
+function dbTimeMs(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value > 1e12 ? value : value * 1000;
+  return typeof value === 'string' ? Date.parse(parseAgyTimestamp(value) ?? '') || null : null;
+}
+
+async function applySummaryCrossCheck(storeDir: string, parentId: string, rows: ObservedHostSubagent[]) {
+  const active = rows.filter(row => row.status === 'running' && row.conversationId);
+  if (!active.length) return rows;
+  const summaries = databaseRows(storeDir, parentId);
+  for (const row of active) {
+    const summary = summaries.get(row.conversationId!);
+    if (!summary) continue;
+    const dbAt = dbTimeMs(summary.last_modified_time);
+    const rowAt = Date.parse(row.updatedAt ?? row.startedAt ?? '');
+    if (dbAt == null || !Number.isFinite(rowAt) || dbAt < rowAt) continue;
+    if (Number(summary.killed) === 1) setStatus(row, 'cancelled', timeOf(summary.last_modified_time) ?? row.updatedAt);
+    else if (summary.status === 'CASCADE_RUN_STATUS_IDLE' && Number(summary.not_fully_idle) === 0 && Number(summary.step_count) > 0) {
+      setStatus(row, 'completed', timeOf(summary.last_modified_time) ?? row.updatedAt);
+    }
+  }
+  return rows;
+}
+
+function resultRows(rows: ObservedHostSubagent[]): ObservedHostSubagent[] {
+  const running = rows.filter(row => row.status === 'running');
+  const terminal = rows.filter(row => row.status !== 'running')
+    .sort((a, b) => (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0))
+    .slice(0, 16);
+  return [...running, ...terminal].sort((a, b) => Number(b.status === 'running') - Number(a.status === 'running') ||
+    (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0));
+}
+
+/** Read-only, bounded projection of Antigravity's native subagent lifecycle for one parent session. */
+export async function observeAgySubagents(storeDirs: readonly string[], sessionId: string): Promise<ObservedHostSubagent[]> {
+  if (typeof sessionId !== 'string' || !sessionId || sessionId === '.' || sessionId === '..' || !AGY_SESSION_ID.test(sessionId)) return [];
+  const found = await findAgyTranscript(storeDirs, sessionId, false);
+  if (!found) return [];
+  try {
+    const stat = await lstat(found.transcriptPath);
+    if (!stat.isFile()) return [];
+    const cached = transcriptCache.get(found.transcriptPath);
+    let rows: ObservedHostSubagent[];
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      transcriptCache.delete(found.transcriptPath);
+      transcriptCache.set(found.transcriptPath, cached);
+      rows = cached.rows.map(row => ({ ...row }));
+    } else {
+      const key = `${found.transcriptPath}\0${stat.mtimeMs}\0${stat.size}`;
+      let pending = inFlight.get(key);
+      if (!pending) {
+        pending = parseTranscript(found.transcriptPath);
+        inFlight.set(key, pending);
+      }
+      try { rows = (await pending).map(row => ({ ...row })); }
+      finally { if (inFlight.get(key) === pending) inFlight.delete(key); }
+      cacheRows(found.transcriptPath, stat.mtimeMs, stat.size, rows.map(row => ({ ...row })));
+    }
+    await applySummaryCrossCheck(found.storeDir, sessionId, rows);
+    return resultRows(rows).map(row => ({
+      callId: row.callId,
+      ...(row.conversationId ? { conversationId: row.conversationId } : {}),
+      ...(row.role ? { role: row.role } : {}),
+      ...(row.typeName ? { typeName: row.typeName } : {}),
+      status: row.status,
+      ...(row.startedAt ? { startedAt: row.startedAt } : {}),
+      ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function clearAgySubagentObserverCache() {
+  transcriptCache.clear();
+  databaseCache.clear();
+  inFlight.clear();
+  transcriptParseCount = 0;
+}
+
+export function agySubagentObserverCacheStats() {
+  return { entries: transcriptCache.size, databaseEntries: databaseCache.size, parses: transcriptParseCount };
+}

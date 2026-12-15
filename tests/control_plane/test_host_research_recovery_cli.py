@@ -212,18 +212,9 @@ def test_original_journal_recovers_before_review_host_once(tmp_path, monkeypatch
         state = project / f".codex/goals/{GOAL}/ACTIVE_GOAL_STATE.md"
         state.write_text(state.read_text() + "\n## Objective\nComplete and independently read back the finite original probe.\n\n## User Todo / Owner Review Reading Queue\n")
         _cli(registry, runtime, "configure-goal", "--goal-id", GOAL,
-             "--execution-replan-after-todos", "5", "--execute")
+             "--execution-replan-after-turns", "1", "--execute")
         index = runtime / "goals" / GOAL / "runs/index.jsonl"
         index.parent.mkdir(parents=True, exist_ok=True)
-        # The nineteenth prior work result is fixture setup, before O3 admission.
-        evidence = project / "prior-results.json"
-        evidence.write_text(json.dumps({"accepted_prior_results": 19}))
-        report = project / "prior-results.md"
-        report.write_text("Nineteen prior bounded work results were accepted.\n")
-        index.write_text("".join(json.dumps({"goal_id": GOAL, "agent_id": AGENT,
-            "classification": "evidence_validated", "delivery_outcome": "outcome_progress",
-            "turn_instance_id": f"prior-work-{i}", "generated_at": f"2026-08-01T00:{i:02d}:00Z",
-            "json_path": str(evidence), "markdown_path": str(report)}) + "\n" for i in range(19)))
         before = _cli(registry, runtime, "quota", "should-run", "--runtime-profile", "generic_cli",
                       "--goal-id", GOAL, "--agent-id", AGENT, via_subprocess=(mode == "governed"))
         assert before["selected_todo"]["todo_id"] == TODO
@@ -272,10 +263,6 @@ def test_original_journal_recovers_before_review_host_once(tmp_path, monkeypatch
         counts = workspace / "host-counts.jsonl"
         assert len(counts.read_text().splitlines()) == 1
         assert len(_spends(index)) == 1
-        current = _cli(registry, runtime, "quota", "should-run", "--runtime-profile", "generic_cli",
-                       "--goal-id", GOAL, "--agent-id", AGENT)
-        assert current["effective_action"] == "autonomous_replan_required", current
-        obligation = current["autonomous_replan_obligation"]["obligation_id"]
         # An old unbound write is not a substitute for resuming the original journal.
         stale = _cli(registry, runtime, "refresh-state", "--goal-id", GOAL, "--agent-id", AGENT,
             "--todo-id", TODO, "--classification", "stale_original_submission",
@@ -283,6 +270,10 @@ def test_original_journal_recovers_before_review_host_once(tmp_path, monkeypatch
             "--no-global-sync", "--suppress-external-sinks", code=1)
         assert not stale.get("appended")
         recover_original()
+        current = _cli(registry, runtime, "quota", "should-run", "--runtime-profile", "generic_cli",
+                       "--goal-id", GOAL, "--agent-id", AGENT)
+        assert current["effective_action"] == "autonomous_replan_required", current
+        obligation = current["autonomous_replan_obligation"]["obligation_id"]
         assert len(_spends(index)) == 1
         assert (workspace / "completion-artifact.txt").read_bytes() == original_bytes
         assert len(counts.read_text().splitlines()) == 1

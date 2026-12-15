@@ -25,6 +25,10 @@ class ChatQueueRequestMixin:
                 body = self._read_json()
                 if set(body) == {"agent_id", "prepare_continuation"} and body["prepare_continuation"] is True:
                     result = service.prepare_continuation(session_id, agent_id=body["agent_id"])
+                elif set(body) == {"agent_id", "continue_goal", "if_session_updated_at"}:
+                    if body["continue_goal"] is not True or not isinstance(body["if_session_updated_at"], str):
+                        raise ValueError("invalid initial continuation request")
+                    result = service.configure_continuation(session_id, **body)
                 elif set(body) in (
                     {"agent_id", "continue_goal"},
                     {"agent_id", "continue_goal", "reply_route"},
@@ -33,7 +37,12 @@ class ChatQueueRequestMixin:
                 ):
                     result = service.configure_continuation(session_id, **body)
                 else:
-                    if set(body) - {"agent_id", "operation_id", "todo_id"}:
+                    if "if_session_updated_at" in body:
+                        if (set(body) != {"agent_id", "operation_id", "if_session_updated_at"}
+                                or not isinstance(body["if_session_updated_at"], str)
+                                or not body["if_session_updated_at"].strip()):
+                            raise ValueError("invalid initial managed Turn request")
+                    elif set(body) - {"agent_id", "operation_id", "todo_id"}:
                         raise ValueError("unsupported managed Turn arguments")
                     turn, created = service.submit(session_id, **body)
                     self._send_json({"ok": True, "session_id": session_id,

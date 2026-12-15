@@ -312,24 +312,67 @@ def test_turn_runner_projects_only_the_resolved_operator_provider_pair(
     assert dict(captured[0].env or {}) == expected
 
 
-@pytest.mark.parametrize("option", ["missing_distribution", "different_versions", "missing_resume", "external_binary"])
-def test_dsh_session_profile_requires_matched_bundled_resume_capability(monkeypatch, option):
-    from importlib.metadata import PackageNotFoundError
+@pytest.mark.parametrize("suffix", [".jsonl", ".jsonl.zstd"])
+@pytest.mark.parametrize("generation", [3, 4])
+@pytest.mark.parametrize("lineage_version", [1, 2])
+def test_unbound_dsh_resume_refuses_only_matching_sdk_history(tmp_path, generation, lineage_version, suffix):
+    lineage = {"goal_id": "goal", "agent_id": "agent", "todo_id": "todo"}
+    context = {"mode": "resume"}
+    request = {"work_contract": {}, "session": {"action": "start_new", "context_policy": context}}
+    native_id = f"dsh-lineage-v{lineage_version}-" + "a" * 64
+    home = tmp_path / "home"
+    args = dict(provider="deepseek-official", model="m", reasoning_effort="high", max_tokens=2048,
+                workspace="/project/a b/🚀", session_root=home, env={}, session_id=native_id)
+    project = home / "sessions" / "--project-a~0020b-~D83D~DE80--"
+    history = project / native_id / f"session.v{generation}{suffix}"
+    history.parent.mkdir(parents=True)
+    history.with_name("session.lock").touch()
+    other = project / ("dsh-lineage-v1-" + "b" * 64)
+    other.mkdir()
+    (other / history.name).touch()
 
-    def installed(distribution):
-        if option == "missing_distribution" and distribution.endswith("-bin"):
-            raise PackageNotFoundError(distribution)
-        if option == "different_versions" and distribution.endswith("-bin"):
-            return "0.2.2rc2"
-        return "0.2.3a3"
+    def prepare():
+        return turn_dsh_host._prepare_dsh_session(tmp_path, None, request, lineage, args)
 
-    harness = SimpleNamespace()
-    if option != "missing_resume":
-        harness.resume_session = lambda _id: None
-    monkeypatch.setattr(session_profile, "version", installed)
-    monkeypatch.setitem(sys.modules, "deepseek_harness", SimpleNamespace(DeepSeekHarness=harness))
-    arguments = {"runtime_bin": "/fixture/custom-dsh"} if option == "external_binary" else {}
-    assert session_profile.dsh_session_profile_digest(arguments) is None
+    assert prepare().store_created is not None
+    history.write_bytes(b"opaque")
+    with pytest.raises(BuiltInHostError, match="dsh_session_binding_missing"):
+        prepare()
+    context["mode"] = "fresh"
+    assert prepare() is None
+    assert history.read_bytes() == b"opaque"
+    context["mode"] = "resume"
+    history.parent.rename(project / "original")
+    history.parent.symlink_to(project / "absent", target_is_directory=True)
+    with pytest.raises(BuiltInHostError, match="dsh_session_binding_missing"):
+        prepare()
+    assert not (tmp_path / "goals").exists()
+
+
+def test_dsh_profile_preserves_oar_bindings_and_refuses_sdk_history(tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver.codex_sessions import _session_path, _store_codex_cli_session
+
+    monkeypatch.delenv("LOOPX_EXECUTION_ENGINE", raising=False)
+    arguments = dict(
+        provider="deepseek-official", model="fixture-model", reasoning_effort="high", max_tokens=2048,
+        workspace="work", session_root="state", env={"DEEPSEEK_BASE_URL": "https://example.invalid"},
+    )
+    # Pre-convergence digests for the same settings. The ordinary file is shared across engines.
+    oar = "58476c01aa9a4ef669290a300ab4e85ab09f42d99b2fdb31675051330fce7ed7"
+    sdk = "d8039a37dbb8e070ee797da81f94a2ed58d9806dceeb0b11e3b52be49345fed7"
+    assert session_profile.dsh_session_profile_digest(arguments) == oar
+    lineage = {"goal_id": "fixture-goal", "agent_id": "fixture-agent", "todo_id": "todo_fixture"}
+    request = {"work_contract": {}, "session": {"action": "resume", "context_policy": {"mode": "resume"}}}
+    session_file = turn_dsh_host.DSH_SDK_SESSION_FILE
+    _store_codex_cli_session(
+        tmp_path, lineage=lineage, host="dsh", session_id="old-native",
+        session_profile_digest=sdk, session_file=session_file,
+    )
+    path = _session_path(tmp_path, lineage, session_file=session_file)
+    before = path.read_bytes()
+    with pytest.raises(BuiltInHostError, match="dsh_session_binding_changed"):
+        turn_dsh_host._prepare_dsh_session(tmp_path, None, request, lineage, arguments)
+    assert path.read_bytes() == before
 
 
 def test_dsh_goal_mode_is_a_first_class_subpackage() -> None:

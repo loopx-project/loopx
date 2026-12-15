@@ -101,7 +101,7 @@ test('goalStatusInfo and goalTodoProgress classify semantic tones and bounded pe
   );
 });
 
-test('LoopxGoalGroup suppresses duplicate title summary, renders hairline progress bar, and opens sidebar via callback', async () => {
+test('LoopxGoalGroup suppresses duplicate title summary and empty bootstrap progress, and opens sidebar via callback', async () => {
   const g = sampleGoal();
   const thread = {
     id: 't-sample',
@@ -111,7 +111,7 @@ test('LoopxGoalGroup suppresses duplicate title summary, renders hairline progre
   let openCalls = 0;
   let renderer: ReactTestRenderer | undefined;
   try {
-    // 1. Redundant summary is suppressed; 0/1 progress bar is shown.
+    // 1. Redundant summary is suppressed; 0/1 progress is hidden.
     await act(async () => {
       renderer = create(createElement(LoopxGoalGroup, {
         token: undefined,
@@ -123,8 +123,7 @@ test('LoopxGoalGroup suppresses duplicate title summary, renders hairline progre
       }));
     });
     assert.equal(renderer!.root.findAllByProps({ className: 'loopx-card-hint' }).length, 0);
-    assert.equal(renderer!.root.findByProps({ className: 'loopx-card-progress-count' }).children.join(''), '0/1');
-    assert.equal(renderer!.root.findByProps({ className: 'loopx-card-progress-fill' }).props.style.width, '0%');
+    assert.equal(renderer!.root.findAllByProps({ className: 'loopx-card-progress' }).length, 0);
     assert.equal(renderer!.root.findAllByType(GoalDetails).length, 0);
 
     // Clicking "展开目标" triggers onOpenDetail and never mounts GoalDetails inline.

@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation, steward_turn_execution
+from loopx.capabilities.native_chat import managed_retry
 from loopx.capabilities.native_chat.managed_retry import _journal_observation, next_replan_attempt
 from loopx.capabilities.native_chat.steward_turn_context import _review_deferred
 from loopx.control_plane.turn_driver.loop_controller import ScheduledTurnCheck, scheduled_turn_followups
 from loopx.configure_goal import configure_goal
+from loopx.hosts.errors import CodexChatAgentError
 from loopx.control_plane.runtime.time import parse_timestamp
 from test_native_steward_private import finish, steward as steward_fixture
 from test_native_steward_turn_host import cli, managed_fixture
@@ -63,7 +67,58 @@ def test_only_complete_current_actor_obligations_are_projected():
     assert project([], 0) == {}
 
 
-def _assert_review_boundaries(runtime, actor, done, previous, current):
+def test_replan_hints_stay_with_the_original_member_and_obligation(monkeypatch):
+    from loopx.capabilities.native_chat.steward_turn_context import governance_replan_context
+    from loopx.cli_commands import quota_native_context
+
+    actor = {"goal_id": "goal", "agent_id": "member"}
+    host = SimpleNamespace(controller=SimpleNamespace(registry_path=None))
+    packet = {"review": "quota replan-view --replan-stage review",
+              "writeback": "quota replan-view --replan-stage writeback", "obligation_id": "review-1"}
+    authority = {"replan_action_packet": packet,
+                 "autonomous_replan_obligation": {"replan_context": {"context_id": "captured"}}}
+    facts = {**actor, "ok": True, "obligation_id": "review-1", "context_id": "captured"}
+    monkeypatch.setattr(quota_native_context, "read_replan_view", lambda args: dict(facts))
+
+    assert set(governance_replan_context(host, actor, authority)) == {"review", "writeback"}
+    for field in ("agent_id", "goal_id", "obligation_id", "context_id"):
+        original = facts[field]
+        facts[field] = "unrelated"
+        assert governance_replan_context(host, actor, authority) == {}
+        facts[field] = original
+    packet["writeback"] = packet["review"]
+    assert set(governance_replan_context(host, actor, authority)) == {"review"}
+    assert governance_replan_context(host, {**actor, "agent_id": " "}, authority) == {}
+
+
+def _native_replan_guard(runtime, actor, session, packet):
+    """Ask the native Quota entrypoint with the same host and workspace."""
+    from loopx.capabilities.native_chat.steward_commands import native_command
+    from loopx.capabilities.native_chat.steward_managed_mode import managed_session_host_for_session
+
+    decision = native_command(
+        runtime, ["quota", "should-run", "--goal-id", actor["goal_id"], "--agent-id", actor["agent_id"],
+                  "--context-delivery", "off", "--dry-run"],
+        guard_workspace=Path(actor["workspace_path"]), guard_turn_host=managed_session_host_for_session(session),
+    )
+    assert decision["should_run"] and decision["effective_action"] == "autonomous_replan_required"
+    assert decision["scheduler_hint"]["action"] == "run_now"
+    native = decision["replan_action_packet"]
+    assert native["obligation_id"] == packet["obligation_id"]
+    assert native["stride_control"]["reference_context_id"] == packet["stride_control"]["reference_context_id"]
+    return decision
+
+
+def _native_replan_followup(runtime, actor, session, turn, packet):
+    guard = _native_replan_guard(runtime, actor, session, packet)
+    execution = turn["response"]["native_loopx"]
+    proof = _journal_observation(runtime, actor, turn, execution, review=True)
+    assert proof
+    check = ScheduledTurnCheck(execution, review_observation=proof)
+    return scheduled_turn_followups(guard, [check], actor=actor, obligation=packet["obligation_id"], wait_count=1)
+
+
+def _assert_replan_boundaries(runtime, actor, done, previous, current):
     failed = done["response"]["native_loopx"]
     obligation = previous["replan_action_packet"]["obligation_id"]
     proof = _journal_observation(runtime, actor, done, failed, review=True)
@@ -90,11 +145,25 @@ def _assert_review_boundaries(runtime, actor, done, previous, current):
         change(inspection={**proof["inspection"], "journal_consistent": False}),
         change(inspection={**proof["inspection"], "recorded_effects": {
             **proof["inspection"]["recorded_effects"], "state_written": True}}),
-        change(validation={**failed["validation"], "recovery_kind": "repair_required"}),
+        change(delivered_obligation="other"), change(context="invented"),
         original._replace(execution={**failed, "quota_slot_spend_count": 1}),
         original._replace(execution={**failed, "effects": {**failed["effects"], "quota_spent": True}}),
         original._replace(execution={**failed, "replayed": True}),
     ]
+    if failed["validation_stage"] == "host_result_contract":
+        refused.extend([
+            change(has_result=True), change(has_attempted_effect=True), change(completed_phases=[]),
+            change(attempt=2), change(admission={"different": True}), change(validation={}),
+            change(recovery={**proof["recovery"], "reinvoke_host": False}),
+            change(task_validation={}), change(host_failure={}), change(host={}), change(settlement_matches=True),
+            change(inspection={**proof["inspection"], "recorded_effects": {
+                **proof["inspection"]["recorded_effects"], "host_invoked": None}}),
+            original._replace(execution={**failed, "validation_stage": "task_postcondition"}),
+            original._replace(execution={**failed, "validation": {}}),
+        ])
+        assert follow(current, refused) == [{}] * len(refused)
+        return
+    refused.append(change(validation={**failed["validation"], "recovery_kind": "repair_required"}))
     for change_to_validation in ({"status": "unavailable"}, {"recovery_kind": "repair_required"}, {"ok": True}):
         invalid = {**failed["validation"], **change_to_validation}
         refused.append(change(validation=invalid)._replace(execution={**failed, "validation": invalid}))
@@ -102,7 +171,13 @@ def _assert_review_boundaries(runtime, actor, done, previous, current):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("auth,contract,first_refusal", [
+    (False, False, None), (True, False, None), (False, True, None),
+    (False, True, "auth"), (False, False, "auth"), (False, True, "stale"),
+])
+def test_automatic_review_refreshes_changed_evidence_once(
+    steward, tmp_path, monkeypatch, provider, auth, contract, first_refusal,
+):
     service, row, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     sid, agent = row["session_id"], owner["agent_id"]
@@ -115,7 +190,14 @@ def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, mon
         return cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
                    "--text", text, "--action-kind", "validate", "--claimed-by", agent, *args, "--execute")
 
-    add("Check the follow-up.")
+    registry = json.loads(runtime.registry_path.read_text())
+    goal = next(item for item in registry["goals"] if item["id"] == owner["goal_id"])
+    goal["coordination"]["registered_agents"].append("other-reviewer")
+    runtime.registry_path.write_text(json.dumps(registry))
+    cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
+        "--text", "This review belongs to a different agent.", "--action-kind", "validate",
+        "--claimed-by", "other-reviewer", "--execute")
+    followup = add("Check the follow-up.")["todo_id"]
     service.configure_continuation(sid, agent_id=agent, continue_goal=True)
     actor = service._request(sid, agent, "preview")["actor"]
 
@@ -127,40 +209,122 @@ def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, mon
     finalize = steward_turn_execution._finalize_candidate_and_build_result
     calls = []
 
+    def change_basis():
+        add("Recheck an overdue dependency.", "--status", "deferred", "--resume-when", "resume_at:2000-01-01T00:00:00Z")
+
+    defer_change = contract and first_refusal is None
+
     def answer(host, **kwargs):
         assert kwargs["governance_work"]
         starts = [c["params"] for c in map(json.loads, capture.read_bytes().splitlines()) if c["method"] == "turn/start"]
         assert starts[-1]["sandboxPolicy"]["type"] == "readOnly"
-        prompt = starts[-1]["input"][0]["text"].split("Steward governance replan context (data):\n", 1)[1]
+        text = starts[-1]["input"][0]["text"]
+        if not calls:
+            # The model must not have to retrieve the complete interaction or
+            # replan obligation to discover its required work sources.
+            opening, _ = json.JSONDecoder().raw_decode(text.split("Turn request:\n", 1)[1])
+            channel = opening["task_context"]["interaction_contract"]["agent_channel"]
+            assert channel["work_context"]["sources"]
+            assert isinstance(channel["required_reads"], list)
+            reads = opening["detail_ref"]["replan_action_packet"]
+            assert "--replan-stage review" in reads["review"]
+            assert "--replan-stage writeback" in reads["writeback"]
+        prompt = text.split("Steward governance replan context (data):\n", 1)[1]
         context, _ = json.JSONDecoder().raw_decode(prompt)
         calls.append(context)
         response = _decision(context)
         if len(calls) == 1:
-            add("Recheck an overdue dependency.", "--status", "deferred", "--resume-when", "resume_at:2000-01-01T00:00:00Z")
+            if contract:
+                # Reject before a typed host result exists. The admitted plan
+                # remains the only evidence of which Quota basis was delivered.
+                vision = json.loads(response["agent_vision_json"])
+                vision["path_delta"]["outcome"] = "continue"
+                response["agent_vision_json"] = json.dumps(vision)
+            if not defer_change:
+                change_basis()
         return finalize(host, **{**kwargs, "response": {"message": json.dumps(response)}})
 
     monkeypatch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", answer)
+
+    def refuse_auth():
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "_ensure_adapter_locked", Mock(side_effect=CodexChatAgentError(
+                "Account owner starting", error_code="model_auth_unavailable", gate=None)))
+            with pytest.raises(CodexChatAgentError):
+                continuation.advance_idle_session(service, actor)
+
+    base = "managed." + managed_retry.replan_operation(previous["obligation_id"])
+    suffix = ""
+    if first_refusal:
+        # The first actual review runs on the one allowed startup retry.
+        if first_refusal == "stale":
+            from loopx.cli_commands import turn as turn_cli
+            from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+            def stale(*args, print_payload, **kwargs):
+                print_payload({
+                    "schema_version": "loopx_turn_execution_v0", "mode": "run_once", "ok": False,
+                    "error_code": StaleCanonicalQuotaSourceError.code, "effects_scope": "current_invocation",
+                    "effects": {"host_invoked": False, "state_written": False, "quota_spent": False,
+                                "scheduler_acknowledged": False},
+                })
+                return 1
+
+            with monkeypatch.context() as patch:
+                patch.setattr(turn_cli, "handle_turn_command", stale)
+                refused = finish(runtime, continuation.advance_idle_session(service, actor))
+            assert refused["response"]["native_loopx"]["error_code"] == StaleCanonicalQuotaSourceError.code
+            suffix = ".precommit-retry"
+        else:
+            refuse_auth()
+            suffix = ".admission-retry"
+        assert continuation.advance_idle_session(service, actor) is None
+        assert not calls
+        monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **kw: True)
     pending = continuation.advance_idle_session(service, actor)
-    assert pending and pending["client_turn_id"].startswith("managed.replan.")
+    assert pending and pending["client_turn_id"] == base + suffix
     done = finish(runtime, pending)
     failure = done["response"]["native_loopx"]
     assert failure["result_kind"] == "validation_failed" and failure["quota_slot_spend_count"] == 0
-    assert failure["validation"]["recovery_kind"] == "replan_required"
+    if contract:
+        assert failure["validation_stage"] == "host_result_contract" and failure.get("validation") is None
+    else:
+        assert failure["validation"]["recovery_kind"] == "replan_required"
     before = capture.stat().st_size
+    end = int(parse_timestamp(done["completed_at"]).timestamp() * 1000)
+    if defer_change:
+        # A fresh guard alone cannot prove that a rejected attempt is retryable.
+        assert _native_replan_followup(runtime, actor, store.load_session(sid), done, previous) == [{}]
+        assert next_replan_attempt(service, actor, current(), previous["obligation_id"],
+                                   now_ms=end + 7_200_000) == (None, None)
+        assert continuation.advance_idle_session(service, actor) is None
+        assert capture.stat().st_size == before
+        change_basis()
     snapshot = current()
     fresh = snapshot["replan_action_packet"]
     assert fresh["obligation_id"] == previous["obligation_id"]
     assert fresh["stride_control"]["reference_context_id"] != previous["stride_control"]["reference_context_id"]
-    _assert_review_boundaries(runtime, actor, done, guard, snapshot)
-    end = int(parse_timestamp(done["completed_at"]).timestamp() * 1000)
-    now_ms = end + 59_999
-    monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: now_ms * 1_000_000))
-    assert continuation.advance_idle_session(service, actor) is None
+    _assert_replan_boundaries(runtime, actor, done, guard, snapshot)
+    expected_attempt = base + ".review.1"
+    assert _native_replan_followup(runtime, actor, store.load_session(sid), done, fresh) == [
+        {"recheck_after_seconds": 0}]
+    assert next_replan_attempt(service, actor, snapshot, fresh["obligation_id"], now_ms=end) == (
+        expected_attempt.removeprefix("managed."), None)
     assert capture.stat().st_size == before
-    assert continuation.continuation_status(runtime, store.load_session(sid))["next_eligible_at_ms"] == end + 60_000
-    now_ms += 1
+    if auth:
+        refuse_auth()
+        refused = store.turn_for_client(sid, expected_attempt)
+        assert refused["status"] == "failed" and refused["started_at"] is None
+        assert refused["response"] is None and capture.stat().st_size == before
+        assert continuation.advance_idle_session(service, actor) is None
+        monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **kw: True)
+        check = managed_retry.recovery_probe(service, actor, obligation=fresh["obligation_id"])
+        operation = expected_attempt.removeprefix("managed.")
+        assert check(operation, refused)
+        assert not check(operation, {k: v for k, v in refused.items() if k != "_automatic_continuation"})
+        expected_attempt += ".admission-retry"
     retry = continuation.advance_idle_session(service, actor)
-    assert retry and retry["client_turn_id"] == pending["client_turn_id"] + ".review.1"
+    assert retry and retry["client_turn_id"] == expected_attempt
     reviewed = finish(runtime, retry)
     result = reviewed["response"]["native_loopx"]
     assert result["result_kind"] == "replan_required" and result["status"] == "committed"
@@ -200,6 +364,8 @@ def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, mon
         assert not qualify(**{**captured, "writeback": {**row, **change}})
     assert len(calls) == 2
     assert calls[0]["review"]["context_id"] == previous["stride_control"]["reference_context_id"]
+    for context in calls:
+        assert [row["todo_id"] for row in context["open_agent_todos"]] == [followup]
     assert calls[1]["review"]["context_id"] == fresh["stride_control"]["reference_context_id"]
     assert len(calls[1]["review"]["current_agent_overdue_ready_deferred_todo_ids"]) == 1
     repeated = store.turn_for_client(sid, pending["client_turn_id"])
@@ -213,12 +379,11 @@ def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, mon
     ("file", False, "lost"), ("sqlite", True, "lost"),
     ("file", False, "portfolio"), ("sqlite", False, "portfolio"),
 ])
-def test_managed_limit_uses_the_original_quota_review_then_one_new_segment(
+def test_managed_progress_follows_only_quota_replan_cadence(
     steward, tmp_path, monkeypatch, provider, legacy, interrupt,
 ):
-    """A periodic ACK before the limit cannot consume the final slot's review."""
+    """Keep the Todo across periodic replans and wait on gaps after a cold restart."""
     from loopx.capabilities.native_chat import managed_route
-    from loopx.control_plane.turn_driver.loop_controller import DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
 
     from test_managed_progress_recovery import _managed_progress, _repair_failed_turn
 
@@ -227,14 +392,15 @@ def test_managed_limit_uses_the_original_quota_review_then_one_new_segment(
     agent = owner["agent_id"]
     if interrupt == "portfolio":
         from test_managed_displaced_progress import _add_sibling, _select_task
-        sibling = _add_sibling(runtime, owner)
+        _add_sibling(runtime, owner)
         _select_task(monkeypatch, task)
-    cap = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
-    cadence = {"execution_replan_after_todos": 5} if legacy else {"execution_replan_after_turns": cap - 2}
+    eighth = 8
+    cadence = {"execution_replan_after_todos": 5} if legacy else {"execution_replan_after_turns": 6}
     assert configure_goal(registry_path=runtime.registry_path, goal_id=owner["goal_id"], **cadence, execute=True)["ok"]
     actor = service._request(sid, agent, "preview")["actor"]
     finalize = steward_turn_execution._finalize_candidate_and_build_result
-    reviews = []
+    replans = []
+    prior_plans = []
     completed = 0
 
     def answer(host, **kwargs):
@@ -242,11 +408,11 @@ def test_managed_limit_uses_the_original_quota_review_then_one_new_segment(
         if not kwargs["governance_work"]:
             completed += 1
             progress = json.loads(kwargs["response"]["message"])
-            if not legacy and completed == cap:
+            if not legacy and completed == eighth:
                 progress["delivery_outcome"] = "primary_goal_outcome"
             progress.update(vision_unchanged_reason="", agent_vision_json=json.dumps({
                 "schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed",
-                "vision_patch": {"acceptance_summary": f"Validate readiness group {len(reviews) + 1}."},
+                "vision_patch": {"acceptance_summary": f"Validate readiness group {len(replans) + 1}."},
                 "path_delta": {
                     "schema_version": "goal_path_delta_v0", "outcome": "continue",
                     "prior_assumption": "The file needs validation.", "observed_reality": "The file is ready.",
@@ -257,16 +423,12 @@ def test_managed_limit_uses_the_original_quota_review_then_one_new_segment(
         starts = [c["params"] for c in map(json.loads, capture.read_bytes().splitlines()) if c["method"] == "turn/start"]
         context, _ = json.JSONDecoder().raw_decode(starts[-1]["input"][0]["text"].split(
             "Steward governance replan context (data):\n", 1)[1])
-        reviews.append(context["review"])
+        prior_plans.append(context.get("current_agent_vision"))
+        replans.append(context["review"])
         reply = _decision(context)
         vision = json.loads(reply["agent_vision_json"])
-        vision["vision_patch"]["acceptance_summary"] = f"Validate readiness group {len(reviews) + 1}."
-        if len(reviews) != 2:
-            vision["todo_delta"] = [f"retain:{task}"]
-        elif interrupt == "portfolio":
-            vision["todo_delta"] = [f"retain:{sibling}"]
-        elif not legacy:
-            vision["todo_delta"] = [f"retain:{unclaimed}"]
+        vision["vision_patch"]["acceptance_summary"] = f"Validate readiness group {len(replans) + 1}."
+        vision["todo_delta"] = [f"retain:{task}"]
         reply["agent_vision_json"] = json.dumps(vision)
         return finalize(host, **{**kwargs, "response": {"message": json.dumps(reply)}})
 
@@ -283,72 +445,23 @@ def test_managed_limit_uses_the_original_quota_review_then_one_new_segment(
         return done
 
     original = step("validated_progress")["client_turn_id"]
-    for index in range(1, cap):
-        if index == cap - 2:
-            step("replan_required")
-        if index == cap - 1 and interrupt == "portfolio":
-            break
+    for index in range(1, 6):
         assert step("validated_progress")["client_turn_id"] == f"{original}.progress.{index}"
 
     def preview():
         return continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
 
-    if interrupt == "portfolio":
-        from loopx import quota
-        from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
-        from loopx.capabilities.native_chat import managed_progress
-
-        preview_slot = quota.build_quota_slot_preview
-
-        def stale_slot(*args, **kwargs):
-            if not kwargs.get("dry_run"):
-                raise StaleCanonicalQuotaSourceError("Concurrent work changed the snapshot.")
-            return preview_slot(*args, **kwargs)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(quota, "build_quota_slot_preview", stale_slot)
-            last = finish(runtime, continuation.advance_idle_session(service, actor))
-        assert last["client_turn_id"] == f"{original}.progress.{cap - 1}"
-        failed = last["response"]["native_loopx"]
-        assert failed["agent_selection"]["todo_id"] == task and failed["result_kind"] == "quota_spend_failed"
-        saved = capture.read_bytes()
-        registry, root = managed_route.native_goal_source(runtime, actor["goal_id"])
-        _repair_failed_turn(registry, root, last["loopx_request"], failed)
-        assert managed_progress.settle_idle_progress(service, actor)
-        assert capture.read_bytes() == saved
-        assert preview()["effective_action"] == "autonomous_replan_required"
-        reviewed = step("replan_required")
-        assert managed_route._reviewed_work(runtime, actor, reviewed) == {sibling}
-        store._advancement_discovery = None
-        assert preview()["effective_action"] == "normal_run"
-        assert step("validated_progress")["loopx_request"]["todo_id"] == sibling
-        return
-
-    if not legacy:
-        unclaimed = cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
-                        "--text", "Validate an independent source.", "--action-kind", "validate",
-                        "--continuation-policy", "same_agent_non_delivery", "--execute")["todo_id"]
     first = preview()
     assert first["effective_action"] == "autonomous_replan_required"
     store._advancement_discovery = None
     assert preview()["replan_action_packet"]["obligation_id"] == first["replan_action_packet"]["obligation_id"]
-    missing = finish(runtime, continuation.advance_idle_session(service, actor))
-    stopped = missing["response"]["native_loopx"]
-    assert stopped["result_kind"] == "wait" and stopped["status"] == "stopped", stopped
-    assert stopped["quota_slot_spend_count"] == 0
-    end = int(parse_timestamp(missing["completed_at"]).timestamp() * 1000)
-    now_ms = end + 59_999
-    monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: now_ms * 1_000_000))
-    assert continuation.advance_idle_session(service, actor) is None
-    assert continuation.continuation_status(runtime, store.load_session(sid))["next_eligible_at_ms"] == end + 60_000
-    now_ms += 1
 
     from loopx import quota
     from loopx.cli_commands import turn_run_once
     from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 
     # The first snapshot becomes stale after validation. With a second
-    # rejection the original operator retry must still recover the review.
+    # rejection the original operator retry must still recover the replan.
     attempts = []
     perform = turn_run_once.refresh_state_run if legacy else quota.build_quota_slot_preview
 
@@ -374,40 +487,123 @@ def test_managed_limit_uses_the_original_quota_review_then_one_new_segment(
     with monkeypatch.context() as patch:
         if interrupt == "lost":
             patch.setattr(spend_commit, "effect_runtime_result", lose_reply)
+        elif interrupt == "portfolio":
+            pass
         elif legacy:
             patch.setattr(turn_run_once, "refresh_state_run", conflict)
         else:
             patch.setattr(quota, "build_quota_slot_preview", conflict)
-        reviewed = finish(runtime, continuation.advance_idle_session(service, actor))
-    if interrupt != "lost":
-        assert attempts == [reviewed["loopx_request"]["turn_instance_id"]] * 2
-    if interrupt:
-        failure = reviewed["response"]["native_loopx"]
+        replanned = finish(runtime, continuation.advance_idle_session(service, actor))
+    if interrupt not in ("lost", "portfolio"):
+        assert attempts == [replanned["loopx_request"]["turn_instance_id"]] * 2
+    if interrupt and interrupt != "portfolio":
+        failure = replanned["response"]["native_loopx"]
         if interrupt == "lost":
             assert "receipt" not in failure and failure["journal_observation"]["journal_status"] == "in_progress"
         else:
             assert failure["result_kind"] == ("writeback_failed" if legacy else "quota_spend_failed"), failure
-        assert not managed_route._reviewed_work(runtime, actor, reviewed)
+        assert not managed_route._reviewed_work(runtime, actor, replanned)
         saved = capture.read_bytes()
         registry, root = managed_route.native_goal_source(runtime, actor["goal_id"])
-        with managed_route.segment_review_scope(runtime, store, actor):
-            repaired = _repair_failed_turn(registry, root, reviewed["loopx_request"], failure)
+        repaired = _repair_failed_turn(registry, root, replanned["loopx_request"], failure)
         assert repaired["status"] == "committed" and repaired["result_kind"] == "replan_required"
-        assert store.load_turn(sid, reviewed["turn_id"]) == reviewed and capture.read_bytes() == saved
+        assert store.load_turn(sid, replanned["turn_id"]) == replanned and capture.read_bytes() == saved
         for change in ({"replayed": True}, {"effects": {}}, {"quota_slot_spend_count": 1},
                        {"receipt": {**failure.get("receipt", {}), "settlement_effect_id": "other"}}):
-            altered = {**reviewed, "response": {"native_loopx": {**failure, **change}}}
+            altered = {**replanned, "response": {"native_loopx": {**failure, **change}}}
             assert not managed_route._reviewed_work(runtime, actor, altered)
         store._advancement_discovery = None
     else:
-        result = reviewed["response"]["native_loopx"]
+        result = replanned["response"]["native_loopx"]
         assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1, result
-    assert reviewed["client_turn_id"] == missing["client_turn_id"] + ".review.1"
-    assert reviews[-1]["obligation_id"] == reviews[-2]["obligation_id"]
-    assert managed_route._reviewed_work(runtime, actor, reviewed) == {task}
-    assert reviews[-1]["obligation_id"] != reviews[0]["obligation_id"]
-    assert any(t.get("todo_id") == task and t["run_count"] == 2 for t in reviews[-1]["triggers"])
+    assert managed_route._reviewed_work(runtime, actor, replanned) == {task}
+    assert prior_plans[0]["vision_patch"]["acceptance_summary"] == "Validate readiness group 1."
+    assert len(replans) == 1 and any(t.get("run_count") == 6 for t in replans[0]["triggers"])
     assert preview()["effective_action"] == "normal_run"
-    following = step("validated_progress")
-    assert following["client_turn_id"] == "managed." + managed_route._next_segment(original.removeprefix("managed."))
-    assert len(reviews) == 3
+    assert step("validated_progress")["client_turn_id"] == f"{original}.progress.6"
+    if interrupt == "portfolio":
+        from loopx import quota
+        from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+        from loopx.capabilities.native_chat import managed_progress
+
+        preview_slot = quota.build_quota_slot_preview
+
+        def stale_slot(*args, **kwargs):
+            if not kwargs.get("dry_run"):
+                raise StaleCanonicalQuotaSourceError("Concurrent work changed the snapshot.")
+            return preview_slot(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(quota, "build_quota_slot_preview", stale_slot)
+            last = finish(runtime, continuation.advance_idle_session(service, actor))
+        assert last["client_turn_id"] == f"{original}.progress.{eighth - 1}"
+        failed = last["response"]["native_loopx"]
+        assert failed["agent_selection"]["todo_id"] == task and failed["result_kind"] == "quota_spend_failed"
+        saved = capture.read_bytes()
+        registry, root = managed_route.native_goal_source(runtime, actor["goal_id"])
+        _repair_failed_turn(registry, root, last["loopx_request"], failed)
+        assert managed_progress.settle_idle_progress(service, actor)
+        assert capture.read_bytes() == saved
+    else:
+        assert step("validated_progress")["client_turn_id"] == f"{original}.progress.7"
+    # Discard discovery caches. Repeated previews must not synthesize an
+    # early replan, dispatch a model or fork a fresh revision at eight.
+    store._advancement_discovery = None
+    saved = capture.read_bytes()
+    assert preview()["effective_action"] == preview()["effective_action"] == "normal_run"
+    assert capture.read_bytes() == saved
+    ninth = step("validated_progress")
+    assert ninth["client_turn_id"] == f"{original}.progress.8"
+    assert len(replans) == 1 and completed == 9
+    assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes()[len(saved):].splitlines()) == 1
+
+    if interrupt and interrupt != "portfolio":
+        return
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+    from loopx.chat_store import ChatSessionStore
+
+    for ordinal in (9, 10, 11):
+        assert step("validated_progress")["client_turn_id"] == f"{original}.progress.{ordinal}"
+    step("replan_required")
+    assert len(replans) == 2 and completed == 12
+    assert step("validated_progress")["client_turn_id"] == f"{original}.progress.12"
+
+    # Only the chat copy is missing. Keep the execution journal and later
+    # settlements intact, including the second periodic replan.
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+
+    _, root = managed_route.native_goal_source(runtime, actor["goal_id"])
+    key = ninth["response"]["native_loopx"]["receipt"]["turn_key"]
+    journal = turn_journal_path(root, goal_id=actor["goal_id"], turn_key=key)
+    assert journal.is_file()
+    journals = {entry: entry.read_bytes() for entry in journal.parent.glob("*.json")}
+    path = store._turn_path(sid, ninth["turn_id"])
+    assert tmp_path.resolve() in path.resolve().parents
+    original_bytes = path.read_bytes()
+    path.unlink()
+    remaining = set(path.parent.glob("*.json"))
+    saved = capture.read_bytes()
+    try:
+        for _ in range(2):
+            cold = ChatSessionStore(store.root.parent, startup_maintenance=False)
+            with monkeypatch.context() as patch:
+                patch.setattr(runtime, "store", cold)
+                writes = Mock(wraps=turn_run_once.refresh_state_run)
+                spends = Mock(wraps=spend_commit.effect_runtime_result)
+                patch.setattr(turn_run_once, "refresh_state_run", writes)
+                patch.setattr(spend_commit, "effect_runtime_result", spends)
+                assert continuation.advance_idle_session(ManagedSessionTurn(runtime), actor) is None
+                writes.assert_not_called()
+                assert not any(call.args[0] == "quota.spend.commit" and call.args[1].get("execute")
+                               for call in spends.call_args_list)
+            assert {entry: entry.read_bytes() for entry in journal.parent.glob("*.json")} == journals
+            assert set(path.parent.glob("*.json")) == remaining
+            assert capture.read_bytes() == saved
+    finally:
+        path.write_bytes(original_bytes)
+
+    # Restoring that exact receipt permits the actual next operation once.
+    store._advancement_discovery = None
+    assert step("validated_progress")["client_turn_id"] == f"{original}.progress.13"
+    assert completed == 14 and len(replans) == 2
+    assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes()[len(saved):].splitlines()) == 1

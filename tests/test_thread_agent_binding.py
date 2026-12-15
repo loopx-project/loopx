@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from loopx.cli import main as cli_main
-from loopx.global_registry import global_registry_path
+from loopx.global_registry import global_registry_path, sync_project_registry_to_global
 from loopx.control_plane.runtime.public_safety import validate_public_safe_value
 from loopx.thread_agent_binding import (
     ROUTE_MULTIPLE_CANDIDATES,
@@ -628,6 +628,60 @@ def test_project_binding_resolution_fails_closed_across_goals(tmp_path: Path) ->
     assert resolved["error_kind"] == "thread_agent_binding_ambiguous"
     assert resolved["goal_id"] is None
     assert resolved["agent_id"] is None
+
+
+@pytest.fixture
+def binding_registries(tmp_path: Path) -> tuple[Path, Path]:
+    source = _registry(tmp_path, ["agent-a"])
+    data = json.loads(source.read_text())
+    data["goals"][0]["repo"] = str(tmp_path)
+    source.write_text(json.dumps(data))
+    runtime = tmp_path / "runtime"
+    assert sync_project_registry_to_global(
+        registry_path=source, runtime_root_override=str(runtime), goal_id="goal"
+    )["ok"]
+    return source, global_registry_path(runtime)
+
+
+def _binding_cli(global_path: Path, command: str, surface: str, thread: str, agent: str):
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        code = cli_main([
+            "--runtime-root", str(global_path.parent), "--registry", str(global_path),
+            "--format", "json", command, "--goal-id", "goal", "--thread-id", thread,
+            "--host-surface", surface, "--agent-id", agent, "--execute",
+        ])
+    return code, json.loads(output.getvalue())
+
+
+def test_workbench_threads_preserve_native_binding_in_both_registries(binding_registries):
+    source, global_path = binding_registries
+    expected = []
+    for surface, thread in [
+        ("codex-app", "native"), ("workbench", "thread-1"),
+        ("workbench", "thread-2"), ("workbench", "thread-3"),
+    ]:
+        code, result = _binding_cli(global_path, "bind-agent-thread", surface, thread, "agent-a")
+        assert code == 0, result
+        assert result["registration_readback"]["verified"] is True
+        expected.append({"host_surface": surface, "thread_id": thread, "agent_id": "agent-a"})
+        for path in (source, global_path):
+            rows = json.loads(path.read_text())["goals"][0]["coordination"]["thread_agent_bindings"]
+            assert sorted(rows, key=lambda row: row["thread_id"]) == expected
+
+
+@pytest.mark.parametrize("command", ["bind-agent-thread", "unbind-agent-thread"])
+def test_unregistered_agent_has_a_typed_cli_error(binding_registries, command):
+    source, global_path = binding_registries
+    with pytest.raises(ValueError) as exc:
+        bind_thread_agent_in_registry(
+            registry_path=source, goal_id="goal", host_surface="workbench",
+            thread_id="thread-1", agent_id="agent-b", execute=True,
+        )
+    code, result = _binding_cli(global_path, command, "workbench", "thread-1", "agent-b")
+    assert code != 0 and result["ok"] is False
+    assert result["error_kind"] == "agent_not_registered"
+    assert result["error"] == str(exc.value)
 
 
 def test_binding_is_idempotent_and_conflicts_fail_closed(tmp_path: Path) -> None:
