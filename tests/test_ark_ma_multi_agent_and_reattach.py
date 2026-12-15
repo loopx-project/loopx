@@ -2069,3 +2069,235 @@ def test_ark_ma_list_session_events_halves_limit_on_incomplete_read() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("first_entry", ["start_turn", "reattach_turn"])
+def test_ark_ma_mutating_edit_does_not_replay_across_shutdown_detach_and_reattach(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_entry: str,
+) -> None:
+    """An edit that wrote to disk before shutdown detach must reuse its receipt on reattach and never edit twice."""
+    from collections.abc import Mapping
+    from loopx.chat import ark_ma_chat_adapter as adapter_mod
+    from loopx.chat.ark_ma_chat_adapter import ArkMaChatAdapter, ArkMaShutdownDetachedError
+    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat_store import ChatSessionStore
+    from loopx.control_plane.turn_driver.ark_ma_http_transport import (
+        ArkMaClientError,
+        ArkMaHttpClient,
+        _ArkMaToolReceiptStore,
+    )
+    from loopx.control_plane.turn_driver.ark_ma_self_hosted_tools import (
+        build_workspace_self_hosted_tool_executor,
+    )
+
+    work_dir = tmp_path / "ws-edit"
+    work_dir.mkdir()
+    note = work_dir / "note.txt"
+    note.write_text("sample\n", encoding="utf-8")
+    receipt_dir = tmp_path / "receipts"
+
+    upstream_sid = f"sid-edit-reattach-{first_entry}"
+    posted_events: list[dict[str, Any]] = []
+    events_store: list[dict[str, Any]] = (
+        []
+        if first_entry == "start_turn"
+        else [
+            {"id": "evt-u-edit-1", "type": "user.message", "content": [{"type": "text", "text": "edit note"}]},
+            {
+                "id": "call-edit-1",
+                "type": "agent.tool_use",
+                "name": "edit",
+                "evaluated_permission": "allow",
+                "input": {"file_path": "note.txt", "old_string": "sample", "new_string": "new sample"},
+            },
+            {
+                "id": "evt-ra-edit-1",
+                "type": "session.status_idle",
+                "stop_reason": {"type": "requires_action", "event_ids": ["call-edit-1"]},
+            },
+        ]
+    )
+
+    class _EditHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path.endswith("/events"):
+                self._send(200, {"data": list(events_store), "has_more": False})
+                return
+            status = "idle" if events_store and events_store[-1].get("type") == "session.status_idle" else "running"
+            self._send(200, {"id": upstream_sid, "status": status})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            path = self.path.split("?", 1)[0]
+            if path.endswith("/sessions"):
+                self._send(200, {"id": upstream_sid, "status": "idle"})
+                return
+            for ev in body.get("events") or []:
+                posted_events.append(ev)
+                ev_type = str(ev.get("type") or "")
+                if ev_type == "user.message":
+                    events_store.extend(
+                        [
+                            {"id": "evt-u-edit-1", "type": "user.message", "content": ev.get("content", [])},
+                            {
+                                "id": "call-edit-1",
+                                "type": "agent.tool_use",
+                                "name": "edit",
+                                "evaluated_permission": "allow",
+                                "input": {"file_path": "note.txt", "old_string": "sample", "new_string": "new sample"},
+                            },
+                            {
+                                "id": "evt-ra-edit-1",
+                                "type": "session.status_idle",
+                                "stop_reason": {"type": "requires_action", "event_ids": ["call-edit-1"]},
+                            },
+                        ]
+                    )
+                    self._send(200, {"data": [{"id": "evt-u-edit-1", "type": "user.message"}]})
+                    return
+                if ev_type == "user.tool_result":
+                    events_store.extend(
+                        [
+                            {"id": "evt-tr-edit-1", "type": "user.tool_result", "tool_use_id": ev.get("tool_use_id")},
+                            {"id": "evt-msg-edit-1", "type": "agent.message", "content": [{"type": "text", "text": "EDIT_DONE"}]},
+                            {"id": "evt-idle-edit-1", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                        ]
+                    )
+                    self._send(200, {"data": [{"id": "evt-tr-edit-1", "type": "user.tool_result"}]})
+                    return
+            self._send(200, {"data": []})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _EditHandler)
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    host, port = server.server_address
+
+    edit_completed = threading.Event()
+    release_edit = threading.Event()
+    exec_calls = 0
+    real_builder = build_workspace_self_hosted_tool_executor
+
+    def pausing_builder(*args: Any, **kwargs: Any) -> Any:
+        base_exec = real_builder(*args, **kwargs)
+
+        def _wrapped(ev: Mapping[str, Any], rem: float | None) -> tuple[str, bool]:
+            nonlocal exec_calls
+            exec_calls += 1
+            out = base_exec(ev, rem)
+            if exec_calls == 1:
+                edit_completed.set()
+                assert release_edit.wait(timeout=5.0)
+            return out
+
+        return _wrapped
+
+    monkeypatch.setattr(adapter_mod, "build_workspace_self_hosted_tool_executor", pausing_builder)
+    try:
+        client1 = ArkMaHttpClient(
+            base_url=f"http://{host}:{port}",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.02,
+            environ={"ARK_API_KEY": "plat-edit-reattach-key"},
+        )
+        adapter1 = ArkMaChatAdapter(
+            work_dir=work_dir,
+            ark_agent_id="agent-edit-reattach",
+            session_id=upstream_sid if first_entry == "reattach_turn" else "",
+            environment_id="env-edit",
+            timeout_sec=10.0,
+            client=client1,
+            self_hosted_tools=True,
+            tool_receipt_dir=receipt_dir,
+        )
+        outcome1: dict[str, Any] = {}
+
+        def _run1() -> None:
+            try:
+                if first_entry == "start_turn":
+                    outcome1["res"] = adapter1.start_turn("edit note", event_sink=lambda *_a: None)
+                else:
+                    outcome1["res"] = adapter1.reattach_turn(anchor_event_id="evt-u-edit-1", event_sink=lambda *_a: None)
+            except BaseException as exc:  # noqa: BLE001
+                outcome1["exc"] = exc
+
+        t1 = threading.Thread(target=_run1, daemon=True)
+        t1.start()
+        assert edit_completed.wait(timeout=5.0)
+        assert note.read_text(encoding="utf-8") == "new sample\n"
+
+        controller1 = ChatRuntimeController(store=ChatSessionStore(tmp_path / "chat-store-1"), codex_bin="codex")
+        controller1.adapters = {"s-edit": adapter1}
+        controller1.close()
+        release_edit.set()
+        t1.join(timeout=5.0)
+        assert isinstance(outcome1.get("exc"), ArkMaShutdownDetachedError), outcome1
+        assert sum(1 for ev in posted_events if ev.get("type") == "user.tool_result") == 0
+        assert sum(1 for ev in posted_events if ev.get("type") == "user.interrupt") == 0
+
+        client2 = ArkMaHttpClient(
+            base_url=f"http://{host}:{port}",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.02,
+            environ={"ARK_API_KEY": "plat-edit-reattach-key"},
+        )
+        adapter2 = ArkMaChatAdapter(
+            work_dir=work_dir,
+            ark_agent_id="agent-edit-reattach",
+            session_id=upstream_sid,
+            environment_id="env-edit",
+            timeout_sec=10.0,
+            client=client2,
+            self_hosted_tools=True,
+            tool_receipt_dir=receipt_dir,
+        )
+        res2 = adapter2.reattach_turn(anchor_event_id="evt-u-edit-1", event_sink=lambda *_a: None)
+        assert res2["message"] == "EDIT_DONE"
+        assert exec_calls == 1
+        assert sum(1 for ev in posted_events if ev.get("type") == "user.tool_result") == 1
+        assert note.read_text(encoding="utf-8") == "new sample\n"
+
+        unknown_store = _ArkMaToolReceiptStore(tmp_path / "receipts-unknown")
+        unknown_store.record_started(upstream_sid, "evt-u-edit-1", "call-edit-1", tool_name="edit")
+        events_store[:] = [
+            {"id": "evt-u-edit-1", "type": "user.message", "content": [{"type": "text", "text": "edit note"}]},
+            {
+                "id": "call-edit-1",
+                "type": "agent.tool_use",
+                "name": "edit",
+                "evaluated_permission": "allow",
+                "input": {"file_path": "note.txt", "old_string": "sample", "new_string": "BAD_REPLAY"},
+            },
+            {
+                "id": "evt-ra-edit-1",
+                "type": "session.status_idle",
+                "stop_reason": {"type": "requires_action", "event_ids": ["call-edit-1"]},
+            },
+        ]
+        with pytest.raises(ArkMaClientError, match="unknown prior write outcome"):
+            client2.resume_turn_events(
+                session_id=upstream_sid,
+                anchor_event_id="evt-u-edit-1",
+                timeout_seconds=5.0,
+                tool_executor=build_workspace_self_hosted_tool_executor(work_dir=work_dir),
+                tool_receipt_dir=tmp_path / "receipts-unknown",
+            )
+        assert note.read_text(encoding="utf-8") == "new sample\n"
+    finally:
+        release_edit.set()
+        server.shutdown()
+        server.server_close()

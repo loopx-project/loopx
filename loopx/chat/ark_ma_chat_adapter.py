@@ -224,6 +224,7 @@ class ArkMaChatAdapter:
     self_hosted_tools: bool = False
     default_read_only_tools: bool = False
     default_read_only_bash_prefixes: tuple[str, ...] = ()
+    tool_receipt_dir: Path | None = None
     adapter_kind: str = ARK_MA_CHAT_ADAPTER_KIND
     context_generation: str = field(default_factory=lambda: uuid.uuid4().hex, init=False, repr=False)
     resolved_model: str | None = field(default=None, init=False)
@@ -272,6 +273,7 @@ class ArkMaChatAdapter:
         default_read_only_tools: bool | None = None,
         default_read_only_bash_prefixes: Sequence[str] | None = None,
         environ: Mapping[str, str] | None = None,
+        tool_receipt_dir: Path | None = None,
     ) -> "ArkMaChatAdapter":
         source = environ if environ is not None else os.environ
         binding = resolve_ark_ma_agent_binding(
@@ -323,6 +325,11 @@ class ArkMaChatAdapter:
                 tuple(str(item).strip() for item in default_read_only_bash_prefixes if str(item).strip())
                 if default_read_only_bash_prefixes is not None
                 else binding.read_only_bash_prefixes
+            ),
+            tool_receipt_dir=(
+                Path(tool_receipt_dir)
+                if tool_receipt_dir is not None
+                else (Path(runtime_root) / "chat" / "ark-ma-tool-receipts" if runtime_root is not None else None)
             ),
         )
         if resume_thread_id and resume_thread_id.strip():
@@ -477,6 +484,7 @@ class ArkMaChatAdapter:
                     detach_event=detach_event,
                     tool_executor=executor,
                     launch_guard=self._launch_guard,
+                    tool_receipt_dir=self.tool_receipt_dir,
                 )
             elif isinstance(self.client, ArkMaSubprocessClient):
                 events = self.client.send_turn_events(
@@ -589,6 +597,7 @@ class ArkMaChatAdapter:
                 cancel_event=cancel_event,
                 detach_event=detach_event,
                 tool_executor=executor,
+                tool_receipt_dir=self.tool_receipt_dir,
             )
         except ArkMaClientError as exc:
             if exc.failure_kind == "executor_timeout":

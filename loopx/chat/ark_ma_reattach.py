@@ -297,6 +297,7 @@ def run_ark_ma_reattach(
                         ),
                         runtime_root=controller.coordination_runtime_root,
                         timeout_sec=controller.hard_timeout_sec if controller.hard_timeout_sec is not None else 600.0,
+                        tool_receipt_dir=controller.store.root / "ark-ma-tool-receipts",
                     )
                     with controller.lock:
                         controller.adapters[session_id] = adapter

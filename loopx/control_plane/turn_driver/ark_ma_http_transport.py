@@ -11,9 +11,11 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import http.client
 import json
 import os
+from pathlib import Path
 import re
 import threading
 import time
@@ -35,6 +37,15 @@ _TERMINAL_TURN_EVENT_TYPES = frozenset({
     "session.thread_status_idle",
     "session.error",
 })
+_READ_ONLY_TOOL_NAMES = frozenset({
+    "read",
+    "read_file",
+    "glob",
+    "grep",
+    "ls",
+    "list_files",
+    "find_files",
+})
 _RETRYABLE_GET_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 _GET_RETRY_BACKOFFS = (0.3, 0.8, 1.5)
 
@@ -42,9 +53,91 @@ _GET_RETRY_BACKOFFS = (0.3, 0.8, 1.5)
 class ArkMaClientError(RuntimeError):
     """Typed transport or API failure from the Ark Managed Agent client."""
 
-    def __init__(self, message: str, *, failure_kind: str = "contract_rejected") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        failure_kind: str = "contract_rejected",
+        truncated_response: bool = False,
+    ) -> None:
         super().__init__(message)
         self.failure_kind = failure_kind
+        self.truncated_response = bool(truncated_response)
+
+
+class _ArkMaToolReceiptStore:
+    """Atomic per-upstream-session receipt journal preventing duplicate mutating tool replays across reattach."""
+
+    def __init__(self, receipt_dir: Path) -> None:
+        self._dir = Path(receipt_dir)
+        self._lock = threading.Lock()
+
+    def _path(self, session_id: str) -> Path:
+        digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
+        return self._dir / f"ark-ma-tools-{digest}.json"
+
+    @staticmethod
+    def _key(session_id: str, anchor_event_id: str | None, tool_use_id: str) -> str:
+        return f"{session_id}::{anchor_event_id or ''}::{tool_use_id}"
+
+    def _load(self, path: Path) -> dict[str, dict[str, Any]]:
+        if not path.is_file():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return {}
+        entries = raw.get("entries") if isinstance(raw, dict) else None
+        return dict(entries) if isinstance(entries, dict) else {}
+
+    def _save(self, path: Path, entries: dict[str, dict[str, Any]]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if len(entries) > 256:
+            keys = list(entries.keys())[-256:]
+            entries = {k: entries[k] for k in keys}
+        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(
+            json.dumps({"schema_version": 1, "entries": entries}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+
+    def get(self, session_id: str, anchor_event_id: str | None, tool_use_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            entries = self._load(self._path(session_id))
+            row = entries.get(self._key(session_id, anchor_event_id, tool_use_id))
+            return dict(row) if isinstance(row, dict) else None
+
+    def record_started(self, session_id: str, anchor_event_id: str | None, tool_use_id: str, *, tool_name: str) -> None:
+        with self._lock:
+            path = self._path(session_id)
+            entries = self._load(path)
+            entries[self._key(session_id, anchor_event_id, tool_use_id)] = {
+                "status": "started",
+                "tool_name": tool_name,
+            }
+            self._save(path, entries)
+
+    def record_completed(
+        self,
+        session_id: str,
+        anchor_event_id: str | None,
+        tool_use_id: str,
+        *,
+        tool_name: str,
+        out_text: str,
+        is_error: bool,
+    ) -> None:
+        with self._lock:
+            path = self._path(session_id)
+            entries = self._load(path)
+            entries[self._key(session_id, anchor_event_id, tool_use_id)] = {
+                "status": "completed",
+                "tool_name": tool_name,
+                "out_text": out_text,
+                "is_error": bool(is_error),
+            }
+            self._save(path, entries)
 
 
 class ArkMaClient(Protocol):
@@ -457,6 +550,7 @@ class ArkMaHttpClient:
                 raw_reason = str(exc.reason) if isinstance(exc, urllib.error.URLError) else f"{type(exc).__name__}: {exc}"
                 reason = _redact_secrets(raw_reason, secrets)
                 is_timeout = isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+                is_truncated = isinstance(exc, (http.client.IncompleteRead, http.client.RemoteDisconnected))
                 if method.upper() == "GET" and attempt + 1 < max_attempts:
                     backoff = _GET_RETRY_BACKOFFS[attempt]
                     if effective_deadline is None or (effective_deadline - time.monotonic()) > backoff:
@@ -465,6 +559,7 @@ class ArkMaHttpClient:
                 raise ArkMaClientError(
                     f"Ark MA HTTP {method} {path} failed: {reason}",
                     failure_kind="executor_timeout" if is_timeout else "contract_rejected",
+                    truncated_response=is_truncated,
                 ) from exc
         try:
             payload = json.loads(raw)
@@ -472,6 +567,7 @@ class ArkMaHttpClient:
             raise ArkMaClientError(
                 f"Ark MA HTTP {method} {path} returned invalid JSON: {exc}",
                 failure_kind="contract_rejected",
+                truncated_response=(method.upper() == "GET"),
             ) from exc
         if not isinstance(payload, dict):
             raise ArkMaClientError(f"Ark MA HTTP {method} {path} returned a non-object payload")
@@ -584,13 +680,7 @@ class ArkMaHttpClient:
             try:
                 page = self._request_json("GET", query, deadline=effective_deadline)
             except ArkMaClientError as exc:
-                err_msg = str(exc)
-                is_truncated = (
-                    "IncompleteRead" in err_msg
-                    or "returned invalid JSON" in err_msg
-                    or "RemoteDisconnected" in err_msg
-                )
-                if is_truncated and page_limit > 5:
+                if exc.truncated_response and page_limit > 5:
                     page_limit = max(5, page_limit // 2)
                     continue
                 raise
@@ -820,6 +910,8 @@ class ArkMaHttpClient:
         detach_event: threading.Event | None,
         deadline: float | None,
         remaining_fn: Callable[[], float | None],
+        anchor_event_id: str | None = None,
+        tool_receipt_store: _ArkMaToolReceiptStore | None = None,
     ) -> tuple[bool, str | None]:
         pending_uses: list[dict[str, Any]] = []
         for tid in requires_action_ids:
@@ -846,7 +938,38 @@ class ArkMaHttpClient:
                 return False, None
             rem_for_tool = remaining_fn()
             tid = str(ev["id"])
-            out_text, is_error = tool_executor(ev, rem_for_tool)
+            tool_name = str(ev.get("name") or "").strip().lower()
+            is_mutating = tool_name not in _READ_ONLY_TOOL_NAMES
+            prior_receipt = (
+                tool_receipt_store.get(session_id, anchor_event_id, tid)
+                if (is_mutating and tool_receipt_store is not None)
+                else None
+            )
+            if prior_receipt is not None:
+                prior_status = str(prior_receipt.get("status") or "")
+                if prior_status == "completed":
+                    out_text = str(prior_receipt.get("out_text") or "")
+                    is_error = bool(prior_receipt.get("is_error"))
+                else:
+                    raise ArkMaClientError(
+                        f"Ark MA mutating tool '{tool_name}' ({tid}) has an unknown prior write outcome; refusing automatic replay",
+                        failure_kind="contract_rejected",
+                    )
+            else:
+                if is_mutating and tool_receipt_store is not None:
+                    tool_receipt_store.record_started(
+                        session_id, anchor_event_id, tid, tool_name=tool_name
+                    )
+                out_text, is_error = tool_executor(ev, rem_for_tool)
+                if is_mutating and tool_receipt_store is not None:
+                    tool_receipt_store.record_completed(
+                        session_id,
+                        anchor_event_id,
+                        tid,
+                        tool_name=tool_name,
+                        out_text=str(out_text),
+                        is_error=bool(is_error),
+                    )
             if self._should_stop_for_cancel_or_detach(
                 session_id=session_id,
                 session_thread_id=session_thread_id,
@@ -1007,6 +1130,7 @@ class ArkMaHttpClient:
         tool_executor: Callable[[Mapping[str, Any], float | None], tuple[str, bool]] | None = None,
         max_tool_rounds: int | None = None,
         launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
+        tool_receipt_dir: Path | None = None,
     ) -> list[dict[str, Any]]:
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise ArkMaClientError(
@@ -1051,6 +1175,7 @@ class ArkMaHttpClient:
             detach_event=detach_event,
             tool_executor=tool_executor,
             max_tool_rounds=max_tool_rounds,
+            tool_receipt_store=_ArkMaToolReceiptStore(tool_receipt_dir) if tool_receipt_dir is not None else None,
         )
 
     def resume_turn_events(
@@ -1067,6 +1192,7 @@ class ArkMaHttpClient:
         detach_event: threading.Event | None = None,
         tool_executor: Callable[[Mapping[str, Any], float | None], tuple[str, bool]] | None = None,
         max_tool_rounds: int | None = None,
+        tool_receipt_dir: Path | None = None,
     ) -> list[dict[str, Any]]:
         """Reattach to an already-dispatched Ark MA turn from its persisted anchor event ID."""
         clean_anchor = str(anchor_event_id or "").strip()
@@ -1102,6 +1228,7 @@ class ArkMaHttpClient:
             detach_event=detach_event,
             tool_executor=tool_executor,
             max_tool_rounds=max_tool_rounds,
+            tool_receipt_store=_ArkMaToolReceiptStore(tool_receipt_dir) if tool_receipt_dir is not None else None,
         )
 
     def _resume_requires_action_round(
@@ -1123,6 +1250,8 @@ class ArkMaHttpClient:
         tool_rounds: int,
         max_tool_rounds: int | None,
         on_anchor: Callable[[str], None] | None,
+        anchor_event_id: str | None = None,
+        tool_receipt_store: _ArkMaToolReceiptStore | None = None,
     ) -> tuple[bool, str | None]:
         if max_tool_rounds is not None and tool_rounds >= max(1, max_tool_rounds):
             raise ArkMaClientError(
@@ -1143,6 +1272,8 @@ class ArkMaHttpClient:
             detach_event=detach_event,
             deadline=deadline,
             remaining_fn=remaining_fn,
+            anchor_event_id=anchor_event_id,
+            tool_receipt_store=tool_receipt_store,
         )
         if resumed and new_anchor and on_anchor is not None:
             on_anchor(new_anchor)
@@ -1165,6 +1296,7 @@ class ArkMaHttpClient:
         detach_event: threading.Event | None,
         tool_executor: Callable[[Mapping[str, Any], float | None], tuple[str, bool]] | None,
         max_tool_rounds: int | None,
+        tool_receipt_store: _ArkMaToolReceiptStore | None = None,
     ) -> list[dict[str, Any]]:
         last_activity = time.monotonic()
 
@@ -1273,6 +1405,8 @@ class ArkMaHttpClient:
                     tool_rounds=tool_rounds,
                     max_tool_rounds=max_tool_rounds,
                     on_anchor=on_anchor,
+                    anchor_event_id=anchor_event_id,
+                    tool_receipt_store=tool_receipt_store,
                 )
                 if not resumed:
                     return collected
@@ -1349,6 +1483,8 @@ class ArkMaHttpClient:
                         tool_rounds=tool_rounds,
                         max_tool_rounds=max_tool_rounds,
                         on_anchor=on_anchor,
+                        anchor_event_id=anchor_event_id,
+                        tool_receipt_store=tool_receipt_store,
                     )
                     if not resumed:
                         return collected

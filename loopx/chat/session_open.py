@@ -588,6 +588,7 @@ class ChatSessionLifecycleMixin:
                 managed_agent_id=managed_agent_id,
                 runtime_root=self.coordination_runtime_root,
                 timeout_sec=self.hard_timeout_sec if self.hard_timeout_sec is not None else 600.0,
+                tool_receipt_dir=self.store.root / "ark-ma-tool-receipts",
             )
         endpoint = self.endpoint_registry.get(agent_id)
         if endpoint is not None:
