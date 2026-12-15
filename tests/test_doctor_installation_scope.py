@@ -1052,6 +1052,7 @@ def test_cli_install_mode_follows_the_loaded_core(
     ("assembly", "reason"),
     [
         ("complete", None),
+        ("unowned-workspace", "release_dependency_unavailable"),
         ("missing-pin", "invalid_companion_metadata"),
         ("missing-dependency", "release_dependency_unavailable"),
         ("unreadable-dependency-metadata", "release_dependency_unavailable"),
@@ -1064,7 +1065,7 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
     from importlib.metadata import PackageNotFoundError
     from importlib.machinery import ModuleSpec
 
-    from loopx import python_install_owner
+    from loopx import cli_runtime, python_install_owner
 
     version = "2.0.0"
     packages = (
@@ -1121,7 +1122,14 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
         python_install_owner, "find_spec", lambda name: ModuleSpec(name, loader=None, origin=str(origins[name])),
     )
 
+    def inspect_workspace(*, builtin_cli_present: bool) -> dict[str, bool]:
+        assert builtin_cli_present is False
+        assert assembly in {"complete", "unowned-workspace"}
+        return {"ready": assembly == "complete"}
+
+    monkeypatch.setattr(cli_runtime, "inspect_workspace_distribution", inspect_workspace)
     state = python_install_owner.inspect_cli_compatibility_distribution()
+    assert python_install_owner.split_cli_compatibility_ready() is state["ready"]
 
     assert state["installed"] is True
     assert state["ready"] is (reason is None)

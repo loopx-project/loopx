@@ -1479,22 +1479,16 @@ def test_cli_runtime_version_skips_effect_runtime() -> None:
     assert json.loads(result.stdout)["schema_version"] == "loopx_version_v0"
 
 
-@pytest.mark.parametrize(
-    "compat,workspace", [(False, True), (True, False), (True, True)],
-    ids=["missing-compat", "broken-workspace", "complete"],
-)
+@pytest.mark.parametrize("ready", [False, True], ids=["incomplete", "complete"])
 def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    compat: bool, workspace: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], ready: bool,
 ) -> None:
     from loopx import cli_runtime, python_install_owner
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     monkeypatch.setattr(cli_runtime, "_standalone_core", lambda: True)
-    monkeypatch.setattr(python_install_owner, "inspect_cli_compatibility_distribution", lambda: {"ready": compat})
-    monkeypatch.setattr(cli_runtime, "inspect_workspace_distribution", lambda **kwargs: {"ready": workspace})
-    ready = compat and workspace
+    monkeypatch.setattr(python_install_owner, "split_cli_compatibility_ready", lambda: ready)
 
     assert cli_runtime.main(["--help"]) == 0
     assert ("loopx preset list" in capsys.readouterr().out) is ready
