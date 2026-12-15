@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
+from ..cli_rollout import turn_rollout_identity_fields
 from ..capabilities.explore.activation import (
     sync_explore_graph_after_material_refresh,
 )
@@ -813,18 +814,10 @@ def handle_refresh_state_command(
                 **reward_memory_candidate_details(payload),
             },
             idempotency_fields=(
-                [
-                    "goal_id",
-                    "event_kind",
-                    "agent_id",
-                    *(
-                        ["todo_id"]
-                        if getattr(args, "todo_id", None)
-                        else []
-                    ),
-                    "run_id",
-                    *(["goal_ref"] if goal_ref is not None else []),
-                ]
+                turn_rollout_identity_fields(
+                    goal_ref=goal_ref,
+                    include_todo=bool(getattr(args, "todo_id", None)),
+                )
                 if getattr(args, "turn_instance_id", None)
                 else None
             ),

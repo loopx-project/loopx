@@ -5,6 +5,7 @@ import shlex
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from ..cli_rollout import turn_rollout_identity_fields
 from ..command_invocation import cli_option_args, loopx_cli_argv, route_next_action_command
 from ..control_plane.todos.contract import decision_scope_metadata_value
 from ..file_lock import lock_timeout_error_fields
@@ -254,15 +255,11 @@ def append_todo_rollout_event(
             ),
         },
         idempotency_fields=(
-            [
-                "goal_id",
-                "event_kind",
-                "agent_id",
-                "todo_id",
-                "run_id",
-                *(["goal_ref"] if goal_ref is not None else []),
-                *(["status"] if terminal_closeout else []),
-            ]
+            turn_rollout_identity_fields(
+                goal_ref=goal_ref,
+                include_todo=True,
+                include_status=terminal_closeout,
+            )
             if turn_instance_id
             else None
         ),

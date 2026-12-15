@@ -8,6 +8,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..cli_rollout import turn_rollout_identity_fields
 from ..control_plane.coordination.local_authority import CanonicalAuthorityRequired
 from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.quota.error_codes import (
@@ -376,9 +377,10 @@ def _record_non_guard_quota_event(
         details=rollout_details,
         allow_failed=args.quota_command == "should-run",
         idempotency_fields=(
-            ["goal_id", "event_kind", "agent_id", "run_id"]
-            + (["todo_id"] if rollout_todo_id else [])
-            + (["goal_ref"] if goal_ref is not None else [])
+            turn_rollout_identity_fields(
+                goal_ref=goal_ref,
+                include_todo=bool(rollout_todo_id),
+            )
             if args.quota_command == "spend-slot" and spend_turn_instance_id
             else None
         ),
