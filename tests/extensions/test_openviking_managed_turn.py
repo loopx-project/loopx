@@ -3307,3 +3307,156 @@ def test_managed_settlement_periodic_commits_stay_active_when_commit_on_compacti
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("commit_on_compaction", [False, True])
+@pytest.mark.parametrize("turn3_failure", ["commit_503", "commit_lost_response"])
+def test_replaying_recovered_turn1_never_issues_turn3_pending_periodic_commit(
+    tmp_path: Path,
+    commit_on_compaction: bool,
+    turn3_failure: str,
+) -> None:
+    """Replaying an already-recovered turn 1 must never send /commit under turn 1's key when turn 3's commit is pending."""
+    from loopx.capabilities.turn_memory.hooks import turn_memory_settlement_registration
+    from loopx.extensions.openviking_managed_turn.runtime import _step_idempotency_key
+
+    message_keys: list[str] = []
+    commit_keys: list[str] = []
+    state_flags = {"fail_turn1_assistant_once": True, "fail_turn3_commit_once": True}
+    ov_session_id_seen: list[str] = []
+
+    class _CrossTurnRecoveryHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._send(200, {"status": "ok", "version": "0.5.8", "user_id": "owner"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            raw_body = self.rfile.read(length) if length else b"{}"
+            payload = json.loads(raw_body.decode("utf-8") or "{}")
+            idem = str(self.headers.get("X-Idempotency-Key") or "")
+            if self.path.endswith("/sessions"):
+                sid = str(payload.get("session_id") or "ov-sess-xturn")
+                ov_session_id_seen.append(sid)
+                self._send(200, {"status": "ok", "result": {"session_id": sid}})
+                return
+            if self.path.endswith("/messages"):
+                if payload.get("role") == "assistant" and state_flags["fail_turn1_assistant_once"]:
+                    state_flags["fail_turn1_assistant_once"] = False
+                    self._send(503, {"status": "error", "error": "transient_assistant_503"})
+                    return
+                message_keys.append(idem)
+                self._send(200, {"status": "ok"})
+                return
+            if self.path.endswith("/commit"):
+                commit_keys.append(idem)
+                if state_flags["fail_turn3_commit_once"]:
+                    state_flags["fail_turn3_commit_once"] = False
+                    if turn3_failure == "commit_503":
+                        self._send(503, {"status": "error", "error": "transient_commit_503"})
+                        return
+                    # Simulate response lost after server accepted /commit.
+                    self.connection.close()
+                    return
+                self._send(200, {"status": "ok", "result": {"committed": True}})
+                return
+            self._send(404, {"status": "error"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _CrossTurnRecoveryHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        clear_managed_turn_memory_cache()
+        _write_machine_config(
+            tmp_path,
+            enabled=True,
+            auto_recall=False,
+            auto_sync=True,
+            commit_on_compaction=commit_on_compaction,
+            goal_shared_memory=False,
+            sync_timeout_seconds=10,
+        )
+        _write_credentials(tmp_path, service_url=f"http://127.0.0.1:{port}")
+
+        def _run_turn(turn_key: str, idx: int) -> dict[str, Any]:
+            plan = {
+                "goal_id": "g-xturn",
+                "agent_id": "a-xturn",
+                "turn_key": turn_key,
+                "native_session_id": "ns-xturn",
+                "transaction": {"turn_key": turn_key},
+                "selected_todo": {"title": f"Check batch {idx}"},
+            }
+            hook = turn_memory_settlement_registration(
+                plan,
+                runtime_root=tmp_path,
+                goal_id="g-xturn",
+                agent_id="a-xturn",
+            )
+            assert hook is not None
+            return hook.callback(
+                plan,
+                {
+                    "result_kind": "validated_progress",
+                    "primary_action": f"Check batch {idx}",
+                    "summary": f"Checked batch {idx}.",
+                    "compaction_observed": False,
+                    "turn_key": turn_key,
+                },
+                {},
+            )
+
+        # Turn 1 fails assistant append once, then recovers cleanly and dedupes on replay.
+        t1_first = _run_turn("tk-xturn-1", 1)
+        assert t1_first["status"] == "provider_unavailable"
+        t1_rec = _run_turn("tk-xturn-1", 1)
+        assert t1_rec["status"] == "synced" and t1_rec["committed"] is False
+        t1_dup = _run_turn("tk-xturn-1", 1)
+        assert t1_dup["status"] == "deduped" and t1_dup["committed"] is False
+
+        # Turn 2 succeeds without commit.
+        t2 = _run_turn("tk-xturn-2", 2)
+        assert t2["status"] == "synced" and t2["committed"] is False
+
+        # Turn 3 triggers periodic commit which fails (503) or loses response.
+        t3 = _run_turn("tk-xturn-3", 3)
+        expected_t3_status = "provider_unavailable" if turn3_failure == "commit_503" else "uncertain_pending"
+        assert t3["status"] == expected_t3_status
+        assert len(message_keys) == 6
+        assert len(commit_keys) == 1
+        sid = ov_session_id_seen[0]
+        t1_commit_key = _step_idempotency_key(sid, "tk-xturn-1", "commit")
+        t3_commit_key = _step_idempotency_key(sid, "tk-xturn-3", "commit")
+        assert commit_keys == [t3_commit_key]
+
+        # Replaying turn 1 MUST NOT send /commit under turn 1's key!
+        t1_replay = _run_turn("tk-xturn-1", 1)
+        assert t1_replay["status"] == "deduped"
+        assert t1_replay["committed"] is False
+        assert t1_replay["external_writes_performed"] is False
+        assert len(message_keys) == 6
+        assert commit_keys == [t3_commit_key]
+        assert t1_commit_key not in commit_keys
+
+        # Recovering turn 3 itself retries with turn 3's same key (503) or stays uncertain_pending (lost response).
+        t3_replay = _run_turn("tk-xturn-3", 3)
+        if turn3_failure == "commit_503":
+            assert t3_replay["status"] == "synced" and t3_replay["committed"] is True
+            assert commit_keys == [t3_commit_key, t3_commit_key]
+        else:
+            assert t3_replay["status"] == "uncertain_pending" and t3_replay["committed"] is False
+            assert commit_keys == [t3_commit_key]
+    finally:
+        server.shutdown()
+        server.server_close()

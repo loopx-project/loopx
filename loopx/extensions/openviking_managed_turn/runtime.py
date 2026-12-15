@@ -797,13 +797,17 @@ def sync_managed_turn_memory(
                     turn_ledger[effective_key] = entry
                 _prune_settled_turn_ledger(turn_ledger)
                 _persist_epoch_state(state_path, state)
-            turns_since_commit = int(state.get("turns_since_commit") or 0)
-            should_commit, commit_is_final = _resolve_session_commit_decision(
-                compacted=bool(compacted),
-                commit_on_compaction=setting.get("commit_on_compaction") is True,
-                commit_immediately=bool(commit_immediately),
-                turns_since_commit=turns_since_commit,
-            )
+            commit_is_final = bool(compacted and setting.get("commit_on_compaction") is True)
+            if already_synced:
+                should_commit = entry.get("commit") in {"failed_retryable", "uncertain"}
+            else:
+                turns_since_commit = int(state.get("turns_since_commit") or 0)
+                should_commit, commit_is_final = _resolve_session_commit_decision(
+                    compacted=bool(compacted),
+                    commit_on_compaction=setting.get("commit_on_compaction") is True,
+                    commit_immediately=bool(commit_immediately),
+                    turns_since_commit=turns_since_commit,
+                )
             if should_commit:
                 commit_state = entry.get("commit")
                 writes_confirmed = confirmed.any_performed
