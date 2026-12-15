@@ -35,6 +35,7 @@ from ...command_invocation import loopx_cli_argv
 from ...control_plane.runtime.document_io import fsync_state_directory
 from ...entrypoint import pin_utf8_stdio
 from ...file_lock import exclusive_file_lock
+from ...public_safe_text import HOST_DIAGNOSTIC_CREDENTIAL_PATTERN
 from ..errors import CodexChatAgentError
 from . import AGY_HOST_CAPABILITIES as AGY_HOST_CAPABILITIES
 from . import AGY_STOP_HOOK_TIMEOUT_SECONDS
@@ -76,9 +77,6 @@ _TIMER_WAIT_STEP_TYPES = frozenset({
     "SWARM_WAIT",
 })
 _LOOPX_WAKE_PREFIX = "LoopX managed heartbeat bootstrap"
-_SECRET_TOKEN_RE = re.compile(
-    r"(?i)(?:\bBearer\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:sk|ghp|gho|ghu|ghs|ghr|xox[baprs])[-_][A-Za-z0-9_-]{8,}|\b(?:api[_-]?key|token|csrf[_-]?token|secret|password)\s*[=:]\s*[^\s,;\"']+)"
-)
 _LOCAL_HOME_PATH_RE = re.compile(r"(?:/Users/[^/\s\"']+|/home/[^/\s\"']+|[A-Za-z]:\\Users\\[^\\\s\"']+)")
 _CONVERSATION_RUN_STATE_TO_CASCADE_STATUS: dict[str, str] = {
     "RUN_STATE_IDLE": "CASCADE_RUN_STATUS_IDLE",
@@ -282,7 +280,7 @@ def _sanitize_stop_error_summary(error: Any, *, max_chars: int = _STOP_ERROR_SUM
     elif error is not None:
         raw = str(error)
     compact = " ".join(raw.split())
-    redacted = _LOCAL_HOME_PATH_RE.sub("~", _SECRET_TOKEN_RE.sub("[REDACTED]", compact))
+    redacted = _LOCAL_HOME_PATH_RE.sub("~", HOST_DIAGNOSTIC_CREDENTIAL_PATTERN.sub("[REDACTED]", compact))
     if len(redacted) > max_chars:
         redacted = redacted[: max_chars - 3].rstrip() + "..."
     return error_type, redacted
