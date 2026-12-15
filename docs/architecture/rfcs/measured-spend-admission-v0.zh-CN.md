@@ -233,7 +233,7 @@ M1 的声明是随启动器发行的 `loopx_host_bound_capability_v0` JSON 文�
 | CONCURRENCY | 预留阻止并发超用 | 对同一剩余边界并发两次准入 | 恰有一次准入，另一次拒绝或重放 | 单宿主 |
 | UNREADABLE | 未知测量失败关闭 | 窗口内存在损坏的 `run_usage_v0` 行 | `deny`，原因 `spend_measurement_unreadable`；除决策记录外不写状态 | 不覆盖 provider 侧丢失 |
 | HARD-WARNING | 硬模式忽略告警放行 | 硬模式 scope 配置 `admit_with_warning`，历史不可读且启动上界有效 | `deny`，原因为 `spend_measurement_unreadable`；token 历史仅部分覆盖时为 `spend_measurement_incomplete` | 使用合成 usage 行 |
-| HARD-BOUND | 硬模式要求可执行上界 | 先：硬模式 scope 下启动方只给出操作员估算；再：同一 scope 下普通适配器未携带能力声明；最后：带声明的启动器施加每 Turn 上界但不回显 readback id | 只有估算时 `deny`，原因 `spend_launch_bound_unavailable`，Host 不启动；没有声明的普通适配器在准入前拒绝，零预留且 Host 不启动；声明绑定到另一命令、另一单位或更小上限时同样拒绝；已施加的上界只有在确切 Host 请求携带它、且 Host 结果回显时才被准入，缺失或不同则结果校验失败、预留保留；同一估算在软模式只作提示 | 在 File 与 SQLite 上使用带声明的合成启动器与 Host |
+| HARD-BOUND | 硬模式要求可执行上界 | 先：硬模式 scope 下启动方只给出操作员估算；再：同一 scope 下普通适配器未携带能力声明；最后：带声明的启动器施加每 Turn 上界但不回显 readback id | 只有估算时 `deny`，原因 `spend_launch_bound_unavailable`，Host 不启动；没有声明的普通适配器在准入前拒绝，零预留且 Host 不启动；声明绑定到另一命令、另一单位或更小上限时同样拒绝；已施加的上界只有在确切 Host 请求携带它、且 Host 结果回显时才被准入；回显不符、Host 崩溃、结果截断或没有结果时，即使用量行已经落盘，预留也保持 `reserved`；同一估算在软模式只作提示 | 在 File 与 SQLite 上使用带声明的合成启动器与 Host |
 | BREACH | 超界可被发现 | 以 60 token 上界准入，结算 75 token 用量 | 记录 `spend_reservation_breach`；按 75 重算余量；宿主 profile 的硬 token 资格失效 | 合成 usage 行 |
 | IN-FLIGHT | 在途预留跨越窗口滚动 | 100 中预留 60，滚动窗口后再请求一次启动 | 第二次启动被拒绝；预留仍占用余量 | 时钟可信 |
 | ROLLBACK | 回滚保留在途余量 | 100 中预留 60，窗口滚动后停用并再次启用，再请求 60 | 第二次启动仍被拒绝，直到终态证据释放第一笔预留 | 信任时钟与策略 revision |

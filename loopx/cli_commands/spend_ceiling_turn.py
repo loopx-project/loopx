@@ -253,8 +253,11 @@ def settle_or_release_turn_spend(
     its result read back the bound this launch carried. Usage the run index
     does not yet carry keeps the reservation in flight: the hold stays at its
     bound rather than being settled against an unmeasured zero. A visible
-    usage row alone is not enough when the bound readback was rejected, because
+    usage row alone is not enough when the bound readback was rejected,
+    missing or never produced (a crashed or truncated Host result), because
     settling then frees headroom for a launch whose ceiling is still unproven.
+    The caller passes ``bound_readback_confirmed``, which only an explicit
+    accepted echo satisfies; every other shape keeps the hold.
     """
     request_id = turn_spend_request_id(turn_instance_id)
     readback = effect_runtime_result(
