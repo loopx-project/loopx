@@ -958,6 +958,31 @@ seconds versus 38.710 for the controls. The source unit used another 4.590.
 Each enabled prompt added 174 input tokens. Host, provisioning and human costs
 are incomplete. These choices within one task family do not establish a net gain.
 
+**Does a relevant first result change the implementation?** We fixed three
+new tasks within known topics (typed duplicate IDs, ASCII key collisions and
+a daily window across midnight) and an unrelated checksum before retrieval.
+Each had four executable alternatives. We rotated their order so each position
+held the correct answer once. Each pair shared its order and full requirement.
+Passing required every input to match an independent reference.
+
+At `691a6e7625`, local OpenViking returned the relevant experience first on
+all three related tasks. We reused each Turn Recall result across rotations.
+Debian replayed the same prompts and Qwen2.5 Coder 3B weights with a different
+runtime. The rows cover 12 paired orders per runtime, not 12 independent tasks.
+
+| CPU runtime | Passes out of 12 (off / on) | Input tokens off / on | Inference process CPU seconds off / on |
+| --- | ---: | ---: | ---: |
+| macOS, Ollama | 6 / 6 | 2,188 / 6,496 | 79.94 / 194.31 |
+| Debian arm64, node-llama-cpp | 5 / 5 | 2,176 / 6,484 | 83.72 / 201.01 |
+
+No related pair changed pass status. On macOS two choices changed within
+failing pairs, adding 122 duplicate-ID errors and removing 552 window errors.
+On Debian all related pairs chose identical code. Only the unrelated control
+gained a passing order on Debian (0/4 to 1/4, versus 0/4 in both macOS arms).
+The table excludes retrieval, validation, setup and human effort. These
+local choices establish neither live Turn settlement nor a net benefit.
+Verify changes against the receiving task before attributing gains to recall.
+
 ### C1 cold full-context comparison on the native Host
 
 On 2026-12-01, the original quota packet and current Complete Turn ran the same
