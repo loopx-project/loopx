@@ -192,6 +192,8 @@ def test_fingerprint_preserves_exact_bytes_and_observes_source_changes(tmp_path,
     monkeypatch.setattr(runtime, "_control_plane_root", lambda: tmp_path)
     files = {"a.ts": b"// line\r\n", "nested/b.json": '{"text":"中文🙂"}'.encode(),
              "z.ts": b"// bytes\n\xff", "ignored.py": b"not runtime source"}
+    # Cross the bounded reader window with distinct contents and lexical order.
+    files.update({f"nested/{i}.ts": str(i).encode() for i in range(12)})
     for name, data in files.items():
         path = tmp_path / name
         path.parent.mkdir(exist_ok=True)
