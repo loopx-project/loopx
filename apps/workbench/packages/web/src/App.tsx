@@ -141,7 +141,7 @@ import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnap
 import { ActivityPage } from './components/ActivityPage';
 import { useManagedSidebar } from './loopx/use-managed-sidebar';
 import { ManagedHandoffOwner } from './components/ManagedExecutorHandoff';
-import { ContinuationSwitch, LaunchedConversation, ManagedConversation, OriginalConversations } from './components/OriginalConversations';
+import { LaunchedConversation, ManagedConversation, OriginalConversations } from './components/OriginalConversations';
 import { AttachedHistory } from './components/AttachedHistory';
 import { AgentHandoffDialog } from './components/AgentHandoffDialog';
 import { RenameGoalDialog } from './components/RenameGoalDialog';
@@ -3778,13 +3778,46 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             .catch(error => { void refreshThreads(); handleError(error); })
             .finally(() => setChangingGoalPermission(false));
         }} />
-    ) : !selected && draftMain ? (
-      <>
-        <GoalPermissionPicker capability={goalCap} value={draftGoalLevel} onChange={setDraftGoalPermission} />
-        {canContinueLaunch(launchLimits ?? reviewedLimits, draftGoalLevel, hasMedia, text) &&
-          <ContinuationSwitch launching checked={draftContinue} disabled={sending} onChange={() => setDraftContinue(v => !v)} />}
-      </>
-    ) : (
+    ) : !selected && draftMain ? (() => {
+      const continueLimits = launchLimits ?? reviewedLimits;
+      const continueAvailable = canContinueLaunch(continueLimits, draftGoalLevel, hasMedia, text);
+      const continueReason = draftGoalLevel !== 'workspace_auto'
+        ? t('loopx.goal.autoContinuePermissionHint')
+        : hasMedia
+          ? t('loopx.goal.autoContinueMediaHint')
+          : t('loopx.goal.autoContinueUnavailableHint');
+      return (
+        <>
+          <GoalPermissionPicker
+            capability={goalCap}
+            value={draftGoalLevel}
+            onChange={setDraftGoalPermission}
+            autoContinue={continueLimits ? {
+              checked: draftContinue,
+              available: continueAvailable,
+              reviewed: !launchLimits && Boolean(reviewedLimits),
+              disabled: sending,
+              disabledReason: continueReason,
+              onChange: () => setDraftContinue(v => !v),
+            } : undefined}
+          />
+          {continueAvailable && !draftContinue && (
+            <button
+              type="button"
+              className="composer-continue-exception"
+              data-composer-continue-off="true"
+              disabled={sending}
+              aria-label={t('loopx.goal.restoreAutoContinue')}
+              title={t('loopx.goal.restoreAutoContinue')}
+              onClick={() => setDraftContinue(true)}
+            >
+              <span>{t('loopx.goal.singleTurnChip')}</span>
+              <IconClose size={12} />
+            </button>
+          )}
+        </>
+      );
+    })() : (
       <PermissionPicker
         modes={permissionModes}
         value={permission}

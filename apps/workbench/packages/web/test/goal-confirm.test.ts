@@ -13,7 +13,7 @@ registerHooks({
   },
 });
 
-const { GoalConfirm } = await import('../src/components/LoopxGoal');
+const { GoalConfirm, GoalPermissionPicker } = await import('../src/components/LoopxGoal');
 
 (globalThis as unknown as { React: typeof React }).React = React;
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -412,4 +412,64 @@ test('a local initial member never follows a host switch or accepts an incomplet
   assert.equal(fetch.mock.callCount(), 0);
   setLoopxHostId(null);
   await assert.rejects(applyGoal('fixture', input), { code: 'managed_launch_unconfirmed' });
+});
+
+test('GoalPermissionPicker hosts auto-continue progressively inside its menu and respects availability', async ctx => {
+  installMinimalDom(ctx);
+  const capability: GoalAgentCapability = {
+    agent: 'agy',
+    goalAgentId: 'agy-cli',
+    available: true,
+    permissions: [
+      { id: 'workspace_auto', available: true },
+      { id: 'read_only', available: false, reason: 'read_only_unavailable' },
+    ],
+  };
+
+  let toggles = 0;
+  let ui!: ReturnType<typeof create>;
+  const renderPicker = (autoContinue?: Parameters<typeof GoalPermissionPicker>[0]['autoContinue']) => (
+    React.createElement(GoalPermissionPicker, {
+      capability,
+      value: 'workspace_auto',
+      onChange: () => {},
+      autoContinue,
+    })
+  );
+
+  // Without autoContinue option (e.g. named account / existing Goal), no execution-mode row appears.
+  await act(async () => { ui = create(renderPicker(undefined)); });
+  ctx.after(() => act(() => ui.unmount()));
+  const openMenu = async () => {
+    const trigger = ui.root.findByProps({ 'aria-haspopup': 'menu' });
+    await act(async () => trigger.props.onClick());
+  };
+  await openMenu();
+  assert.equal(ui.root.findAllByProps({ 'data-goal-continue-menu-item': 'true' }).length, 0);
+
+  // With reviewed auto-continue ON, menu shows checked item and toggles on click.
+  await act(async () => {
+    ui.update(renderPicker({ checked: true, available: true, reviewed: true, onChange: () => { toggles++; } }));
+  });
+  const item = ui.root.findByProps({ 'data-goal-continue-menu-item': 'true' });
+  assert.equal(item.props.role, 'menuitemcheckbox');
+  assert.equal(item.props['aria-checked'], true);
+  assert.equal(item.props.disabled, false);
+  await act(async () => item.props.onClick());
+  assert.equal(toggles, 1);
+
+  // When unavailable (e.g. read-only permission), the item stays visible but disabled with its reason.
+  await openMenu();
+  await act(async () => {
+    ui.update(renderPicker({
+      checked: true,
+      available: false,
+      disabledReason: 'Requires workspace write permission',
+      onChange: () => { toggles++; },
+    }));
+  });
+  const disabledItem = ui.root.findByProps({ 'data-goal-continue-menu-item': 'true' });
+  assert.equal(disabledItem.props['aria-checked'], false);
+  assert.equal(disabledItem.props.disabled, true);
+  assert.equal(disabledItem.props.title, 'Requires workspace write permission');
 });
