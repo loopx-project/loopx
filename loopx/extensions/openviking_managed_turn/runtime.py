@@ -798,8 +798,10 @@ def sync_managed_turn_memory(
                 _prune_settled_turn_ledger(turn_ledger)
                 _persist_epoch_state(state_path, state)
             commit_is_final = bool(compacted and setting.get("commit_on_compaction") is True)
-            if already_synced:
-                should_commit = entry.get("commit") in {"failed_retryable", "uncertain"}
+            if entry.get("commit") in {"failed_retryable", "uncertain"}:
+                should_commit = True
+            elif already_synced:
+                should_commit = False
             else:
                 turns_since_commit = int(state.get("turns_since_commit") or 0)
                 should_commit, commit_is_final = _resolve_session_commit_decision(

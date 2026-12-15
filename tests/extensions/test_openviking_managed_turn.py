@@ -3460,3 +3460,140 @@ def test_replaying_recovered_turn1_never_issues_turn3_pending_periodic_commit(
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("later_turns", [199, 200])
+@pytest.mark.parametrize("turn3_failure", ["commit_503", "commit_lost_response"])
+def test_retained_periodic_commit_honors_pending_state_on_first_replay_after_200_turns(
+    tmp_path: Path,
+    later_turns: int,
+    turn3_failure: str,
+) -> None:
+    """After 199 or 200 subsequent turns evict turn 3 from synced_turn_keys, its first replay honors its pending commit."""
+    from loopx.capabilities.turn_memory.hooks import turn_memory_settlement_registration
+    from loopx.extensions.openviking_managed_turn.runtime import _step_idempotency_key
+
+    message_count = 0
+    commit_keys: list[str] = []
+    flags = {"fail_turn3_once": True}
+    session_ids: list[str] = []
+
+    class _Boundary200Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._send(200, {"status": "ok", "version": "0.5.8", "user_id": "owner"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal message_count
+            length = int(self.headers.get("Content-Length") or "0")
+            raw_body = self.rfile.read(length) if length else b"{}"
+            payload = json.loads(raw_body.decode("utf-8") or "{}")
+            idem = str(self.headers.get("X-Idempotency-Key") or "")
+            if self.path.endswith("/sessions"):
+                sid = str(payload.get("session_id") or "ov-sess-b200")
+                session_ids.append(sid)
+                self._send(200, {"status": "ok", "result": {"session_id": sid}})
+                return
+            if self.path.endswith("/messages"):
+                message_count += 1
+                self._send(200, {"status": "ok"})
+                return
+            if self.path.endswith("/commit"):
+                commit_keys.append(idem)
+                if flags["fail_turn3_once"]:
+                    flags["fail_turn3_once"] = False
+                    if turn3_failure == "commit_503":
+                        self._send(503, {"status": "error", "error": "transient_503"})
+                        return
+                    self.connection.close()
+                    return
+                self._send(200, {"status": "ok", "result": {"committed": True}})
+                return
+            self._send(404, {"status": "error"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Boundary200Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        clear_managed_turn_memory_cache()
+        _write_machine_config(
+            tmp_path,
+            enabled=True,
+            auto_recall=False,
+            auto_sync=True,
+            commit_on_compaction=False,
+            goal_shared_memory=False,
+            sync_timeout_seconds=10,
+        )
+        _write_credentials(tmp_path, service_url=f"http://127.0.0.1:{port}")
+
+        def _run_turn(turn_key: str, idx: int) -> dict[str, Any]:
+            plan = {
+                "goal_id": "g-b200",
+                "agent_id": "a-b200",
+                "turn_key": turn_key,
+                "native_session_id": "ns-b200",
+                "transaction": {"turn_key": turn_key},
+                "selected_todo": {"title": f"Batch {idx}"},
+            }
+            hook = turn_memory_settlement_registration(
+                plan,
+                runtime_root=tmp_path,
+                goal_id="g-b200",
+                agent_id="a-b200",
+            )
+            assert hook is not None
+            return hook.callback(
+                plan,
+                {
+                    "result_kind": "validated_progress",
+                    "primary_action": f"Batch {idx}",
+                    "summary": f"Completed batch {idx}.",
+                    "compaction_observed": False,
+                    "turn_key": turn_key,
+                },
+                {},
+            )
+
+        assert _run_turn("tk-b200-1", 1)["status"] == "synced"
+        assert _run_turn("tk-b200-2", 2)["status"] == "synced"
+        t3 = _run_turn("tk-b200-3", 3)
+        assert t3["status"] == ("provider_unavailable" if turn3_failure == "commit_503" else "uncertain_pending")
+        t3_key = _step_idempotency_key(session_ids[0], "tk-b200-3", "commit")
+        assert commit_keys == [t3_key]
+
+        for offset in range(1, later_turns + 1):
+            later = _run_turn(f"tk-b200-later-{offset}", 3 + offset)
+            assert later["status"] == "synced"
+
+        msgs_before_replay = message_count
+        commits_before_replay = len(commit_keys)
+        assert msgs_before_replay == 2 * (3 + later_turns)
+
+        first_replay = _run_turn("tk-b200-3", 3)
+        second_replay = _run_turn("tk-b200-3", 3)
+        assert message_count == msgs_before_replay
+        if turn3_failure == "commit_503":
+            assert first_replay["status"] == "synced" and first_replay["committed"] is True
+            assert len(commit_keys) == commits_before_replay + 1
+            assert commit_keys[-1] == t3_key
+            assert second_replay["status"] == "deduped" and second_replay["committed"] is False
+            assert len(commit_keys) == commits_before_replay + 1
+        else:
+            assert first_replay["status"] == "uncertain_pending" and first_replay["committed"] is False
+            assert second_replay["status"] == "uncertain_pending" and second_replay["committed"] is False
+            assert len(commit_keys) == commits_before_replay
+    finally:
+        server.shutdown()
+        server.server_close()
