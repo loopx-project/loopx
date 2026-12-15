@@ -861,6 +861,7 @@ class ManagedSessionTurn:
                _automatic: bool = False, _creation_request: dict[str, Any] | None = None,
                _registered_watch: dict[str, Any] | None = None,
                _observed_activity_at: str | None = None,
+               _idle_delegation: dict[str, str] | None = None,
                _advancement_choices: dict[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
         from .steward_commands import native_goal_source
@@ -873,6 +874,10 @@ class ManagedSessionTurn:
                     raise ValueError("the original managed Session is unavailable for automatic continuation")
                 if _observed_activity_at is not None and _observed_activity_at != row.get("last_activity_at"):
                     raise ValueError("the managed conversation advanced during admission")
+                if _idle_delegation is not None:
+                    if todo_id or not operation_id.startswith("replan."):
+                        raise ValueError("intake requires an unbound review")
+                    request["idle_delegation"] = _idle_delegation
                 if _registered_watch is not None:
                     request["registered_watch"] = _registered_watch
                 if _advancement_choices is not None:

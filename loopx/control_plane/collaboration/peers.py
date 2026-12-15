@@ -761,6 +761,7 @@ def read_inbox(
     summarize_assessed_requests=False,
     include_remaining_briefs=False,
     private_work_answer=False,
+    defer_request_receipts=False,
 ):
     """Read the Inbox. Only the host's invocation-bound reader supplies a Turn ID."""
     from .inbox import _pending_result
@@ -780,6 +781,8 @@ def read_inbox(
         if not turn_instance_id or not attention_only or request_id is not None:
             raise ValueError("a private work answer requires a bound attention read")
         read_arguments["private_work_answer"] = True
+    if defer_request_receipts:
+        read_arguments["defer_request_receipts"] = True
     if attention_only:
         read_arguments["attention_only"] = True
         if summarize_assessed_requests:
@@ -839,6 +842,7 @@ def read_inbox(
                     "operation": "record_read", "goal_id": goal_id, "agent_id": agent_id,
                     "items": result["items"],
                     "deliveries": snapshot["deliveries"], "work_observations": work,
+                    **({"defer_request_receipts": True} if defer_request_receipts else {}),
                     "native_child_result_ids": snapshot.get("native_child_result_ids", []),
                     **({"turn_instance_id": turn_instance_id} if turn_instance_id else {}),
                     **({"private_work_answer": True} if private_work_answer else {}),

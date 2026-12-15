@@ -15,6 +15,7 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
 import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts";
+import {readDelegationReviewFrontierRevision} from "../work_items/replan_semantics.ts";
 import {recoverableProgress} from "./managed_progress.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
@@ -678,6 +679,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   const requestFields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind",
     ...(request.creation_request === undefined ? [] : ["creation_request"]),
     ...(request.advancement_choices === undefined ? [] : ["advancement_choices"]),
+    ...(request.idle_delegation === undefined ? [] : ["idle_delegation"]),
     ...(request.registered_watch === undefined ? [] : ["registered_watch"]),
     ...(observationOnly ? ["monitor_deadline", "monitor_lease_version", "monitor_restart_recovery"] : []),
     ...(reportWork ? ["report_window_id", "report_subscription_revision", "report_quota_recovery", "report_timeout_recovery"] : []),
@@ -690,6 +692,17 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     throw new EffectRuntimeRequestError("managed work uses the native task's existing validation, without caller commands");
   }
   if (request.advancement_choices !== undefined) requireAdvancementChoices(request, session, turn);
+  if (request.idle_delegation !== undefined) {
+    const proof = requireJsonObject(request.idle_delegation, "idle delegation review");
+    if (request.work_kind !== "native_turn" || request.todo_id !== null || request.advancement_choices !== undefined ||
+      request.creation_request !== undefined || request.registered_watch !== undefined || session.continue_goal !== true ||
+      (turn && turn._automatic_continuation !== true) || !/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
+      Object.keys(proof).length !== 2 || typeof proof.held_advancement_digest !== "string" ||
+      !BARE_SHA256_PATTERN.test(proof.held_advancement_digest) ||
+      !readDelegationReviewFrontierRevision("unlinked_incoming_delegation", proof.frontier_revision)) {
+      throw new EffectRuntimeRequestError("idle review requires the original automatic delegation revision");
+    }
+  }
   if (request.registered_watch !== undefined) {
     const source = requireJsonObject(params.registered_watch, "current watch source");
     const watch = requireJsonObject(request.registered_watch, "original watch source");
