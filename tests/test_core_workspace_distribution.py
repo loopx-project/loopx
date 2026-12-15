@@ -134,6 +134,9 @@ def test_core_requests_and_returns_peer_work_without_workspace(core_python, task
 
     request_id = inbox("request", source, "--peer-agent-id", AGENT, "--operation-id", "core-peer-review",
                        "--brief-file", str(brief))["request_id"]
+    row, = inbox("status", AGENT, "--request-id", request_id)["rows"]
+    assert row["request_id"] == request_id and row["decision"]["status"] == "not_recorded"
+    assert "followthrough" in row
     probe = '''
 import json, sys
 from loopx.entrypoint import main
