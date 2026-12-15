@@ -23,8 +23,6 @@ from ..control_plane.quota.execution_preparation import (
     prepared_lease_receipt_fields,
     read_active_task_lease_epoch,
 )
-from ..control_plane.effect_program import ReceiptBoundReplayPhase
-from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.quota.heartbeat_receipt import (
     ensure_turn_heartbeat_settlement_receipt as ensure_turn_heartbeat_settlement_receipt,
 )
@@ -59,6 +57,7 @@ from ..control_plane.turn_driver.recovery import CliStartReplay
 from ..control_plane.turn_driver.transaction import LoopXTurnResultKind
 from ..quota import spend_quota_slot as spend_quota_slot
 from ..state_refresh import refresh_state_run
+from .refresh_settlement import refresh_from_current_source
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
 from ..control_plane.turn_driver.codex_sessions import adopt_native_session_candidate
 from .turn_cadence import managed_cadence_start as managed_cadence_start
@@ -396,26 +395,6 @@ def execute_turn_run_once(
                 ),
             )
 
-        def refresh_from_current_source(**kwargs: Any) -> dict[str, Any]:
-            try:
-                return refresh_state_run(**kwargs)
-            except StaleCanonicalQuotaSourceError:
-                # A competing member changed the guarded read. Repeat the whole
-                # admission once, never a host call or a partially committed write.
-                if native_host_runner is None or not settlement_identity.replan_obligation_id:
-                    raise
-                if not kwargs.get("dry_run"):
-                    prior = read_original_settlement(
-                        runtime_root=runtime_root, registry_path=registry_path,
-                        goal_ref=goal_ref, settlement_identity=settlement_identity,
-                    )
-                    if (prior.identity.value != settlement_identity or prior.replay_phase != ReceiptBoundReplayPhase.OPEN
-                            or any(item is not None for item in (
-                                prior.writeback_run, prior.writeback_event, prior.spend_run, prior.spend_event,
-                            ))):
-                        raise
-                return refresh_state_run(**kwargs)
-
         def refresh_candidate(
             result: dict[str, object],
             *,
@@ -426,7 +405,9 @@ def execute_turn_run_once(
         ) -> dict[str, object]:
             return refresh_turn_candidate(
                 result,
-                refresh_state_fn=refresh_from_current_source,
+                refresh_state_fn=lambda **params: refresh_from_current_source(
+                    refresh_state_run, original=settlement_identity, root=runtime_root, **params,
+                ),
                 split_vision_fn=split_candidate_vision,
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,

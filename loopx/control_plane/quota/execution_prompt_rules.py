@@ -259,42 +259,37 @@ HOST_RESULT_VISION_DELTA_GUIDANCE = (
     f"evidence_refs <={GOAL_PATH_DELTA_LIST_LIMITS['evidence_refs'][0]}x<={GOAL_PATH_DELTA_LIST_LIMITS['evidence_refs'][1]})."
 )
 
+MATERIAL_REPLAN_OUTCOME_RULE = (
+    "For material_replan with empty replan_successor_json or a new Todo, "
+    "use path_delta.outcome=replan even if a route ends."
+)
+
 MATERIAL_PATH_DELTA_MODE_RULE = (
-    "For those material results, set path_delta_mode=material_replan and "
-    "result_kind=replan_required only when this Turn changes a prior assumption, "
-    "route, scope, acceptance rule, or stops prior work; then provide a complete "
-    "bounded agent vision packet with goal_path_delta_v0 in agent_vision_json and "
-    "leave vision_unchanged_reason empty."
+    "Use path_delta_mode=material_replan only to change an assumption, route, scope or acceptance rule, "
+    "or retire work. Set result_kind=replan_required, supply a complete bounded agent_vision_json "
+    "with goal_path_delta_v0 and leave vision_unchanged_reason empty. "
+    f"{MATERIAL_REPLAN_OUTCOME_RULE}"
 )
 
 UNCHANGED_PATH_DELTA_MODE_RULE = (
-    "For routine continuation, retry, successor creation, or no-change replanning, "
-    "explicitly set path_delta_mode=unchanged. Reuse the current checkpoint with "
-    "vision_unchanged_reason and empty agent_vision_json, or record new "
-    "progress/completion evidence in a fresh agent_vision_json packet with "
-    "path_delta.outcome continue or no_change and empty vision_unchanged_reason."
+    "For continuation, retry, replanning or a successor on the same path, set path_delta_mode=unchanged. "
+    "Reuse the checkpoint with vision_unchanged_reason and empty agent_vision_json, or supply fresh "
+    "agent_vision_json with path_delta.outcome continue or no_change and empty vision_unchanged_reason."
 )
 
 AUTONOMOUS_REPLAN_SUCCESSOR_RULE = (
-    "On a Todo-less autonomous_replan Turn, material results MUST set "
-    "result_kind=replan_required (which may use path_delta_mode=unchanged when "
-    "continuing the same Goal path via a successor, or path_delta_mode=material_replan "
-    "when changing direction). When autonomous_replan_obligation or "
-    "replan_action_packet requires new_runnable_successor (or "
-    "resolution_mode=todo_lifecycle_settlement), supply replan_successor_json as JSON "
+    "On a Todo-less autonomous_replan Turn, material results require result_kind=replan_required. "
+    "Supply replan_successor_json if autonomous_replan_obligation or replan_action_packet requires "
+    "new_runnable_successor alone or resolution_mode=todo_lifecycle_settlement. For useful in-scope work use "
     '{"schema_version":"turn_replan_successor_v0","mode":"create_successor",'
     '"text":"...","priority":"P1","action_kind":"implement|validate|research|submit|repair",'
-    '"target_key":"<kebab-key>"} (with optional "outcome_id" to link an uncovered Goal '
-    'outcome) when useful in-scope work remains, OR '
-    '{"schema_version":"turn_replan_successor_v0","mode":"settle_no_followup"} paired '
-    'with path_delta_mode=material_replan, agent_vision.state="no_followup", and '
-    'path_delta.outcome="stop" only when all Goal acceptance requirements are satisfied '
-    'or exhausted; otherwise leave replan_successor_json="". Keep '
-    "replan_successor_json.text concise (<= 600 chars). Reuse the checkpoint via "
-    "vision_unchanged_reason when sufficient. A fresh agent_vision_json replaces "
-    "the packet. For continue/no_change preserve durable vision_patch fields, "
-    "including acceptance_summary. Editing or dropping one requires "
-    "path_delta_mode=material_replan with goal_path_delta_v0 outcome=replan."
+    '"target_key":"<kebab-key>"} with text <= 600 chars and optional outcome_id for an uncovered outcome. '
+    'Only when all Goal acceptance requirements are satisfied or exhausted may you use '
+    '{"schema_version":"turn_replan_successor_v0","mode":"settle_no_followup"}. '
+    "This alone requires path_delta_mode=material_replan, agent_vision.state=no_followup "
+    "and path_delta.outcome=stop. For another admitted outcome leave replan_successor_json empty. "
+    "A fresh agent_vision_json replaces the packet. For continue/no_change preserve durable "
+    "vision_patch fields, including acceptance_summary. Editing or dropping one requires material_replan."
 )
 
 PROGRESS_OBSERVATION_RULE = (

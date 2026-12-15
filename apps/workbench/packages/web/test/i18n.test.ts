@@ -146,3 +146,14 @@ test('Goal previews and recovery keep the selected option and localized action n
     assert.equal(new Set([zh[`loopx.home.${key}`], en[`loopx.home.${key}`], ja[`loopx.home.${key}`]]).size, 3);
   }
 });
+
+test('rename labels and failure details are localized for each Goal entrypoint', () => {
+  for (const [id, action, label] of [
+    ['zh', '重命名目标', '目标名称'], ['en', 'Rename goal', 'Goal name'], ['ja', '目標名を変更', '目標名'],
+  ] as const) inLocale(id, () => {
+    assert.equal(t('loopx.goal.rename'), action);
+    assert.equal(t('loopx.goal.renameLabel'), label);
+    assert.ok(t('loopx.goal.renameUnavailable'));
+    assert.match(t('loopx.goal.renameFailed', 'Offline'), /Offline/);
+  });
+});

@@ -162,9 +162,8 @@ function StatusBanner({ component, resolve, ctx }: NodeProps<A2UIStatusBanner>) 
   const owned = isA2UIBinding(component.title) && ['/goal/status', '/goal/title'].includes(component.title.$bind);
   const next = isA2UIBinding(component.subtitle) && component.subtitle.$bind === '/goal/recommendedAction';
   if (ctx.hero?.id === component.id) {
-    const { goal, latestProgress, executionTasks } = ctx.data;
-    const badge = executionTasks?.failed ? t('loopx.delivery.failed', executionTasks.failed)
-      : executionTasks?.awaitingReview ? t('loopx.delivery.review', executionTasks.awaitingReview) : goal.status;
+    const { goal, latestProgress } = ctx.data;
+    const badge = goal.status;
     const heading = !title || title === goal.status ? goal.title : title;
     return <header className="gs-hero" data-tint={shade === 'warn' || shade === 'danger' ? 'decision' : 'work'}>
       <GoalHorizon />

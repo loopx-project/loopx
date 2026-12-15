@@ -153,7 +153,8 @@ test('directory uses the scoped acceptance tree and keeps an owner gate on the G
   const scoped = { ...goal, acceptance: observation };
   const items = buildGoalsDirectory([scoped], [attention], []);
   assert.equal(items[0]!.summary, t('loopx.accept.tree.gatesSummary', 1, 2));
-  assert.equal(items[0]!.progress, null);
+  assert.deepEqual(items[0]!.progress, { done: 1, total: 2, percent: 50 });
+  assert.equal(items[0]!.progressBasis, 'acceptance');
   assert.equal(items[0]!.needsYou, false);
   assert.equal(filterGoalsDirectory(items, 'all', 'Prepare phone').length, 1);
   observation.contract.acceptanceTree.pendingOwnerGate = {
@@ -209,6 +210,63 @@ test('needs-you parity and reader hashes survive reloads including the Goal stew
   assert.match(appSource, /onSectionChange=\{view === 'goals' \? \(nextSection\) => \{[\s\S]*?syncGoalReaderSection\(prev, readerGoalId, nextSection\)/);
 
   assert.deepEqual(legacyGoalRoute(goalReaderHash('g-1', 'steward')), { goalId: 'g-1', section: 'steward' });
+});
+
+test('Core acceptance stays primary over local dispatch, and local failures stay outside needs-you', () => {
+  const observation = () => parseObservation({
+    schema_version: 'goal_acceptance_observation_projection_v0', goal_id: 'acceptance-matrix',
+    goal_acceptance_contract: { acceptance_tree: {
+      schema_version: 'loopx_goal_acceptance_tree_v0', revision: 3, objective: 'Synthetic acceptance objective',
+      gates: [{ id: 'gate-a', title: 'Gate A', verdict: 'passed' }, { id: 'gate-b', title: 'Gate B', verdict: 'unverified' }],
+    } },
+  });
+  const base = sampleGoal({ goalId: 'acceptance-matrix', title: 'Synthetic acceptance', acceptance: observation() });
+  const expectedProgress = { done: 1, total: 2, percent: 50 };
+  const noTasks = buildGoalsDirectory([base], [], [])[0]!;
+  assert.equal(noTasks.summary, t('loopx.accept.tree.gatesSummary', 1, 2));
+  assert.deepEqual(noTasks.progress, expectedProgress);
+  assert.equal(noTasks.progressBasis, 'acceptance');
+  assert.equal(noTasks.needsYou, false);
+
+  const completed = { total: 2, running: 0, awaitingReview: 0, completed: 2, failed: 0, updatedAt: '2026-12-08T10:00:00Z' };
+  const allDone = buildGoalsDirectory([{ ...base, executionTasks: completed }], [], [])[0]!;
+  assert.deepEqual(allDone.progress, expectedProgress);
+  assert.equal(allDone.progressBasis, 'acceptance');
+  assert.ok(allDone.localDispatchSummary);
+  assert.equal(allDone.needsYou, false);
+
+  const failed = { ...completed, total: 3, completed: 2, failed: 1 };
+  const failedLocal = buildGoalsDirectory([{ ...base, executionTasks: failed }], [], [])[0]!;
+  assert.deepEqual(failedLocal.progress, expectedProgress);
+  assert.equal(failedLocal.bucket, 'idle');
+  assert.equal(failedLocal.needsYou, false);
+  assert.match(failedLocal.localDispatchSummary!, /失败/);
+
+  const pending = observation()!;
+  pending.contract!.acceptanceTree!.pendingOwnerGate = { gateId: 'gate-b', requestedBy: 'reviewer', requestedAt: '', reason: '', violations: [] };
+  const ownerGate = buildGoalsDirectory([{ ...base, acceptance: pending, executionTasks: failed }], [], [])[0]!;
+  assert.equal(ownerGate.needsYou, true);
+  assert.equal(ownerGate.bucket, 'needs_you');
+  assert.equal(ownerGate.summary, t('loopx.distance.headline.awaitingOwner'));
+});
+
+test('GoalsPage labels acceptance progress and renders dispatch only as muted secondary status', async () => {
+  const acceptance = parseObservation({
+    schema_version: 'goal_acceptance_observation_projection_v0', goal_id: 'render-acceptance',
+    goal_acceptance_contract: { acceptance_tree: { schema_version: 'loopx_goal_acceptance_tree_v0', revision: 1,
+      objective: 'Synthetic objective', gates: [{ id: 'a', title: 'A', verdict: 'passed' }, { id: 'b', title: 'B', verdict: 'unverified' }] } },
+  });
+  const goal = sampleGoal({ goalId: 'render-acceptance', title: 'Synthetic acceptance', acceptance,
+    executionTasks: { total: 3, running: 0, awaitingReview: 0, completed: 2, failed: 1, updatedAt: '2026-12-08T10:00:00Z' } });
+  let renderer!: ReactTestRenderer;
+  await act(async () => { renderer = TestRenderer.create(createElement(GoalsPage, {
+    goals: [goal], attention: [], threads: [], pending: false, failure: null, onRetry() {}, onOpenGoal() {},
+  })); });
+  assert.equal(renderer.root.findByProps({ className: 'goals-meta-progress' }).props['aria-label'],
+    t('loopx.accept.tree.gatesSummary', 1, 2));
+  assert.equal(renderer.root.findByProps({ className: 'goals-meta-dispatch' }).children.join(''),
+    t('loopx.delivery.failed', 1) + ' · ' + t('loopx.delivery.done', 2));
+  await act(async () => renderer.unmount());
 });
 
 test('a Goal without a tree can show the actual completion condition in a single line', () => {
@@ -465,7 +523,7 @@ test('Goal activity joins by id, counts concurrent attention and execution, and 
   });
   const read = async () => buildGoalsDirectory((await fetchLoopxStatus()).goals, [], []);
   const rows = await read();
-  assert.deepEqual(countGoalsByFilter(rows), { all: 5, running: 2, needs_you: 3, idle: 1, done: 0 });
+  assert.deepEqual(countGoalsByFilter(rows), { all: 5, running: 2, needs_you: 0, idle: 3, done: 0 });
   assert.deepEqual(filterGoalsDirectory(rows, 'running', '').map(item => item.goal.goalId).sort(), ['mixed', 'run']);
   assert.equal(rows.find(item => item.goal.goalId === 'answer')?.summary, 'Offline preview tested');
   assert.deepEqual(rows.find(item => item.goal.goalId === 'run')?.progress, { total: 4, done: 3, percent: 75 });

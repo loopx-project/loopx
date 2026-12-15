@@ -105,8 +105,9 @@ def _enable_monitor(monitor, binding, enable_plan):
     )
 
 
+@pytest.mark.parametrize("pause_before_delivery", [False, True])
 def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
-    steward, tmp_path, monkeypatch,
+    steward, tmp_path, monkeypatch, pause_before_delivery,
 ) -> None:
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, provider, transport, binding, capture, workspace = steward
@@ -249,6 +250,17 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     }
     _configure_codex_response(runtime, sid, triage_response)
 
+    if pause_before_delivery:
+        from loopx import chat_runtime
+
+        publish = chat_runtime.apply_context_handoff
+
+        def pause_then_publish(*args, **kwargs):
+            edit_local_watch(runtime, actor, created_todo_id, "--status", "blocked", "--clear-resume-when")
+            return publish(*args, **kwargs)
+
+        monkeypatch.setattr(chat_runtime, "apply_context_handoff", pause_then_publish)
+
     # 2. Next idle pump runs the spawned advancement Todo through StewardTurnHost.
     runtime._steward_monitor_next_check.clear()
     adv_turns = pump_steward_monitors(runtime)
@@ -261,6 +273,11 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
 
     # Verify target Goal received context_handoff in its inbox, and user_action Todo was created.
     peer_inbox = inbox_pending(runtime.coordination_runtime_root, goal_id="peer-project", agent_id="peer-builder")
+    if pause_before_delivery:
+        assert local_watch_row(runtime, actor, created_todo_id)["status"] == "blocked"
+        assert not peer_inbox["items"]
+        assert "context_handoff_receipt" not in adv_done["response"]
+        return
     assert len(peer_inbox["items"]) == 1
     assert "head111" in json.dumps(peer_inbox["items"][0])
 
@@ -596,8 +613,9 @@ def _failed_validation(*, result_kind, receipt):
     }
 
 
+@pytest.mark.parametrize("replan_committed", [False, True])
 def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retry_unwedges_once(
-    steward, tmp_path, monkeypatch,
+    steward, tmp_path, monkeypatch, replan_committed,
 ) -> None:
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, _, _ = steward
@@ -752,6 +770,13 @@ def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retr
         "repository": repo,
         "items": [],
     })
+    if replan_committed:
+        store.append_event(sid, failed_turn["turn_id"], kind="native_loopx.replan_result",
+                           payload={"status": "committed", "result_kind": "replan_required"})
+        assert pump_steward_monitors(runtime) == []
+        retry_id = native_steward_client_id(actor, base_token + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
+        assert store.turn_for_client(sid, retry_id) is None
+        return
     # Re-create store turn only once: pump_steward_monitors should dispatch .precommit-retry.
     retry_turns = pump_steward_monitors(runtime)
     assert len(retry_turns) == 1

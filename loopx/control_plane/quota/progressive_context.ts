@@ -923,8 +923,10 @@ export function progressiveContextPlan(request: JsonObject,
         && (content?.status === undefined || content.status === "loaded")
         && (source.reason === undefined || typeof source.reason === "string" && source.reason.includes(FULL_OUTCOME_READ_GUIDANCE))) {
       const outcomeCtx = jsonObject(content?.outcome_context);
-      const suggested = Array.isArray(outcomeCtx?.suggested_outcome_ids)
-        ? new Set(outcomeCtx.suggested_outcome_ids.filter((id): id is string => typeof id === "string" && id.length > 0))
+      const ids = outcomeCtx?.suggested_outcome_ids;
+      const suggested = outcomeCtx?.coverage_complete === true && Array.isArray(ids)
+        && ids.every((id): id is string => typeof id === "string" && id.length > 0)
+        ? new Set(ids)
         : undefined;
       carriers.push({path: [...sourcePath, i, "content", "goal_acceptance_contract"], suggestedIds: suggested});
     }
@@ -979,11 +981,16 @@ export function progressiveContextPlan(request: JsonObject,
       && payload.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED;
     const deferLargeHistoricalOutcomes = !includeGoalAcceptanceDetail
       && !isReplanObligationCarrier
+      // Only the provider knows the transitive work and evidence relationships.
+      // A missing or incomplete map cannot narrow the required source.
+      && (carrier[0] !== "interaction_contract" || suggestedIds !== undefined)
       && declaration.outcomes.length > SCOPED_OUTCOME_THRESHOLD
       && declaration.projection_mode !== SCOPED_OUTCOME_PROJECTION_MODE;
     declaration.outcomes.forEach((value, i) => {
       const row = jsonObject(value);
-      if (!row || !known(row, ["id", "owner_agent_id", "declaration_owner_agent_id", "objective", "revision", "requirements", "todo_ids", "sources", "basis_digest", "work"])
+      if (!row || !known(row, ["id", "owner_agent_id", "declaration_owner_agent_id", "owner_registration_missing",
+            "objective", "revision", "requirements", "todo_ids", "sources", "basis_digest", "work"])
+          || (row.owner_registration_missing !== undefined && row.owner_registration_missing !== true)
           || (row.declaration_owner_agent_id !== undefined && !isGoalOutcomeIdentifier(row.declaration_owner_agent_id))
           || typeof row.id !== "string" || typeof row.objective !== "string" || !Array.isArray(row.requirements)
           || !Array.isArray(row.sources) || row.sources.some(value => {
@@ -1008,9 +1015,12 @@ export function progressiveContextPlan(request: JsonObject,
       }
       const parent = [...path, "outcomes", i];
       const index_key = "supporting_material_pointer";
-      const isActiveOutcome = suggestedIds?.has(row.id) === true
-        || gapOutcomeIds.has(row.id)
-        || (Array.isArray(row.todo_ids) && row.todo_ids.some(id => typeof id === "string" && relevantTodoIds.has(id)));
+      // An outcome without a verified work link may still constrain this
+      // task. Missing links do not establish that its criteria are historical.
+      const isActiveOutcome = !Array.isArray(row.todo_ids) || row.todo_ids.length === 0
+        || row.todo_ids.some(id => typeof id !== "string" || !id.trim() || relevantTodoIds.has(id))
+        || suggestedIds?.has(row.id) === true
+        || gapOutcomeIds.has(row.id);
       if (deferLargeHistoricalOutcomes && !isActiveOutcome) {
         if (row.sources.length) deferred.push({path: [...parent, "sources"], parent, index_key});
         if (row.requirements.length) {
@@ -1086,6 +1096,77 @@ function retainReadyAuthoring(plan: JsonObject): JsonObject {
   return {...plan, deferred, instructions: (plan.instructions as JsonObject[]).filter(edit => !authoringEdit(edit))};
 }
 
+/** Plan the Inbox opening from this capture only. New requests, corrections,
+ * warnings, linked work and result text are needed even after compaction.
+ * A receipt for a prior read never establishes retained model context. */
+function managedInboxPlan(context: JsonObject, scope: JsonObject, identity: ReturnType<typeof contextSourceIdentity>): JsonObject {
+  const deferred: JsonObject[] = [], instructions: JsonObject[] = [];
+  const plan = {deferred, instructions};
+  const paged = Array.isArray(context.pages);
+  if (paged && !known(context, ["pages"]) || !paged && Object.hasOwn(context, "pages")) return plan;
+  const pages = paged ? context.pages as unknown[] : [context];
+  const complete = (page: JsonObject | null) => page?.ok === true && Array.isArray(page.items)
+    && page.context_details === undefined && page.contract_binding === undefined && page.schema_version === undefined
+    && [page, page.peer_returns, page.native_child_results].every(value => {
+      if (value === undefined) return true;
+      const section = jsonObject(value);
+      return section && !section.unavailable_count && section.scan_complete !== false && (!section.has_more || section.next_cursor);
+    });
+  if (!pages.every(page => complete(jsonObject(page)))) return plan;
+  const inspect = (value: unknown, parent: Path, peer: boolean, shared?: unknown) => {
+    const row = jsonObject(value), brief = jsonObject(row?.brief);
+    if (!row || typeof row.request_id !== "string" || !BARE_SHA256_PATTERN.test(row.request_id)
+        || brief?.schema_version !== "collaboration_brief_v0"
+        || !known(brief, ["schema_version", "purpose", "context", "constraints", "acceptance", "return_requirement", "inputs"])
+        || typeof brief.purpose !== "string" || !brief.purpose.trim() || typeof brief.context !== "string"
+        || !Array.isArray(brief.constraints) || !Array.isArray(brief.acceptance)
+        || !Array.isArray(brief.inputs) || typeof brief.return_requirement !== "string") return;
+    const hold = (path: Path) => deferred.push({parent, path: [...parent, ...path], index_key: "supporting_material_pointer"});
+    if (peer) {
+      if (!known(row, ["request_id", "agent_id", "text", "brief", "decision", "parent_request_id",
+        "remaining_work", "created_at", "result_key", "read_token"])
+          || typeof row.text !== "string" || !row.text.trim()
+          || row.read_token !== undefined && (typeof row.read_token !== "string" || !BARE_SHA256_PATTERN.test(row.read_token))) return;
+      // Keep the offered token with the original request. A prior token
+      // cannot be used to acknowledge a result from a different Turn.
+      hold(["brief"]);
+      if (row.read_token !== undefined) hold(["read_token"]);
+      instructions.push({path: [...parent, "purpose"], value: brief.purpose});
+    } else {
+      // The Markdown reader may factor identical guidance out of sibling rows.
+      // Never combine conflicting answers or use guidance from a different page.
+      if (shared !== undefined && row.receiver_followthrough !== undefined) return;
+      const follow = jsonObject(shared === undefined ? row.receiver_followthrough : shared);
+      if (!known(row, ["schema_version", "request_id", "goal_id", "agent_id", "message", "brief", "inbox_state",
+        "recorded_decision", "receiver_decision_recorded", "receiver_followthrough", "remaining_work", "instruction",
+        "next_action", "delivered_at", "latest_result_key", "parent_request_id", "followup_key", "inherited_context",
+        "input_readiness", "source_agent_id", "source_channel", "source_id", "source_kind"])
+          || row.schema_version !== "loopx_manager_context_entry_v1" || row.goal_id !== scope.goal_id
+          || row.agent_id !== scope.agent_id || typeof row.message !== "string"
+          || row.inbox_state !== "awaiting_conclusion" || row.receiver_decision_recorded !== true
+          || follow?.assessment_required !== false || follow.answer_owed !== true
+          || follow.recorded_decision !== row.recorded_decision
+          || !(row.recorded_decision === "adopt" && follow.step === "review_request_work"
+            || row.recorded_decision === "defer" && follow.step === "return_answer")) return;
+      hold(["message"]);
+      hold(["brief", "context"]);
+    }
+    // A change to a deferred field must be visible in the row's file delta.
+    const body = identity(brief, ["context", ...parent, "brief"]);
+    instructions.push({path: [...parent, "supporting_material_digest"],
+      value: observedSectionDigest(JSON.stringify([body, row.message]))});
+  };
+  pages.forEach((page, index) => {
+    const base: Path = paged ? ["pages", index] : [];
+    const current = page as JsonObject;
+    const follow = jsonObject(current.shared_item_guidance)?.receiver_followthrough;
+    (current.items as unknown[]).forEach((item, i) => inspect(item, [...base, "items", i], false, follow));
+    const peers = jsonObject(current.peer_returns)?.items;
+    if (Array.isArray(peers)) peers.forEach((item, i) => inspect(item, [...base, "peer_returns", "items", i], true));
+  });
+  return plan;
+}
+
 function requiredNativeContext(request: JsonObject, sourceValues: ProjectionSourceValues, plan: JsonObject):
     {context: JsonObject; tokens: [Path, string][]; projected: boolean} {
   const original = requireJsonObject(request.context, "current projection");
@@ -1093,7 +1174,9 @@ function requiredNativeContext(request: JsonObject, sourceValues: ProjectionSour
   const context = staged ?? original;
   const details = requireJsonObject(request.native_projection, "supporting material reference");
   const identity = contextSourceIdentity(request, request.source_number_tokens);
-  const edits = details.progressive_enabled === false ? {deferred: [], instructions: []} : plan;
+  const inbox = request.surface === "managed_inbox";
+  const edits = details.progressive_enabled === false ? {deferred: [], instructions: []}
+    : inbox ? managedInboxPlan(context, requireJsonObject(request.scope, "Inbox scope"), identity) : plan;
   const deferred = edits.deferred as JsonObject[], references = (edits.references ?? []) as JsonObject[];
   const instructions = edits.instructions as JsonObject[];
   const at = (root: unknown, path: Path): unknown => path.reduce<unknown>((row, key) =>
@@ -1166,18 +1249,24 @@ function requiredNativeContext(request: JsonObject, sourceValues: ProjectionSour
       required.context_details = {path: details.path, sha256: details.sha256,
         ...(typeof details.command_template === "string" ? {command_template: details.command_template} : {}),
         source_path: details.path,
-        outcome_support_from_id: true,
+        ...(!inbox ? {outcome_support_from_id: true} : {}),
       unread_context_index: {
         source: {path: details.path, sha256: details.sha256},
         coverage_confirmed: false,
         read_before_dependent_work: true,
-        pointers: [...new Set(deferred.filter(edit => !hasRead(edit.path as Path)).map(edit => pointer(edit.path as Path)))],
+        pointers: inbox ? [...new Set(deferred.map(edit => pointer(edit.parent as Path)))]
+          : [...new Set(deferred.filter(edit => !hasRead(edit.path as Path)).map(edit => pointer(edit.path as Path)))],
         source_blocks: Array.isArray(sources) ? sources.flatMap((source, i) => {
           const path = [...sourcePath, i, "content"];
           return jsonObject(source)?.content !== undefined && !hasRead(path) ? [pointer(path)] : [];
         }) : [],
       },
-      instruction: deferred.map(edit => typeof edit.read_instruction === "string" ? edit.read_instruction : "").join("")
+      instruction: inbox ? "Rows with supporting_material_pointer are for triage only. Before assessing, working on, linking, "
+        + "replying to or consuming one, read its complete current row with context_details.command_template "
+        + "using that pointer. Follow selected pages through EOF and verify the source SHA-256. Repeat --select to batch. "
+        + "Apply shared_item_guidance from that page. Use only this Turn's peer read_token from its full row. "
+        + "A digest signals a content change, never a read. Missing facts block dependent actions."
+        : deferred.map(edit => typeof edit.read_instruction === "string" ? edit.read_instruction : "").join("")
         + COMPLETE_REQUIREMENTS_CLAUSE + historicalRequirements
         + "Source history, review reasoning and evidence references are supporting material. "
         + "Read them from this same immutable capture when a decision, verification or review depends on them. "

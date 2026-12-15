@@ -1,6 +1,7 @@
 """The managed worker can read a complete current Inbox without another receipt."""
 from functools import partial
 import json
+from pathlib import Path
 import shlex
 
 import pytest
@@ -116,6 +117,7 @@ def test_comparison_publication_failure_reuses_the_current_full_snapshot(tmp_pat
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_required_inbox_and_work_prompt_resume_independently(steward, tmp_path, monkeypatch, provider):
+    monkeypatch.delenv("LOOPX_CONTEXT_PAGE_OUTPUT_BYTES", raising=False)
     service, session, actor, todo, _, capture = managed_fixture(
         steward, tmp_path, monkeypatch, provider=provider, validator=False,
         candidate={"result_kind": "wait", "classification": "observation",
@@ -129,13 +131,35 @@ def test_required_inbox_and_work_prompt_resume_independently(steward, tmp_path, 
                     "context": "Independent observations. " * 24, "constraints": [], "inputs": [],
                     "acceptance": ["Report findings."], "return_requirement": "Return to requester.",
                 })
+    # The fake native server reports compaction while completing the second
+    # request. Both independent input streams must retire their baselines.
+    server = Path(runtime.codex_bin)
+    marker = "        response = 'Visible runtime response."
+    server.write_text(server.read_text().replace(marker, """
+        if turn_count == 2:
+            for event in ("item/started", "item/completed"):
+                print(json.dumps({"method": event, "params": {
+                    "threadId": "durable-thread", "turnId": active_turn,
+                    "item": {"id": "compact", "type": "contextCompaction"}}}), flush=True)
+""" + marker, 1))
     offset = capture.stat().st_size
-    for operation in ("first", "second"):
+    for operation in ("first", "second", "after-compaction", "resumed"):
         turn, created = service.submit(session["session_id"], agent_id=actor["agent_id"],
                                        operation_id=operation, todo_id=todo)
         assert created and finish(runtime, turn)["response"]["native_loopx"]["effects"]["host_invoked"]
     calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
-    first, second = [row["params"]["input"][0]["text"] for row in calls if row["method"] == "turn/start"]
+    first, second, cold, resumed = [
+        row["params"]["input"][0]["text"] for row in calls if row["method"] == "turn/start"
+    ]
+    for prompt in (first, cold):
+        frame = json.loads(prompt.split("# Manager Inbox\n")[-1].split("```json\n")[1].split("\n```")[0])
+        assert "--max-page-output-bytes 64000" in frame["command"]
+    replacement, fresh_digest = _document(cold)
+    following, _ = _document(resumed)
+    assert fresh_digest and len(replacement["items"]) == 7
+    assert following["mode"] == "delta" and following["base"]["sha256"] == fresh_digest
+    assert '"continuity_basis":"captured_file"' not in cold.split("# Manager Inbox")[0]
+    assert '"continuity_basis":"captured_file"' in resumed.split("# Manager Inbox")[0]
     prior, digest = _document(first)
     delta, _ = _document(second)
     assert digest and delta["mode"] == "delta" and delta["base"]["sha256"] == digest
@@ -144,3 +168,215 @@ def test_required_inbox_and_work_prompt_resume_independently(steward, tmp_path, 
     for view in (prior, snapshot):
         assert len(view["items"]) == 7
         assert any(item["request_id"] == rid and item["recorded_decision"] is None for item in view["items"])
+
+
+@pytest.mark.parametrize("provider,version,mode,delta", [
+    ("file", 1, "off", "auto"), ("sqlite", 1, "off", "auto"),
+    ("file", 1, "on", "off"), ("sqlite", 0, "off", "auto"), ("file", 1, "off", "off"),
+])
+def test_machine_preferences_select_inbox_presentation_and_comparison_independently(
+    steward, tmp_path, monkeypatch, provider, version, mode, delta,
+):
+    from test_native_steward_turn_host import cli
+
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    service, session, actor, todo, _, capture = managed_fixture(
+        steward, tmp_path, monkeypatch, provider=provider, validator=False,
+        candidate={"result_kind": "wait", "classification": "observation",
+                   "summary": "Recorded one observation.", "next_action": "Continue observing."})
+    runtime = steward[1]
+    _deliver(runtime, actor)
+    goal, agent = actor["goal_id"], actor["agent_id"]
+    for index in range(2):
+        record = request(runtime.coordination_runtime_root, runtime.registry_path, goal, "peer", agent,
+                         f"inspect-{index}", _large_inbox()["pages"][0]["items"][0]["brief"])
+        cli(runtime, "manager-inbox", "acknowledge", "--goal-id", goal, "--agent-id", agent,
+            "--request-id", record["request_id"], "--decision", "adopt", "--reason", "Check the evidence.")
+    cfg = tmp_path / "preferences.json"
+    cfg.write_text(json.dumps({"schema_version": f"context_delivery_machine_defaults_v{version}",
+                               "mode": mode, "delta_delivery": delta}))
+    options = ["--namespace", "context_delivery", "--config-json", str(cfg)]
+    plan = cli(runtime, "machine-config", "preview", *options)
+    cli(runtime, "machine-config", "apply", *options, "--expected-plan-revision", plan["plan_revision"], "--execute")
+
+    offset = capture.stat().st_size
+    for operation in ("first", "second"):
+        turn, created = service.submit(session["session_id"], agent_id=agent, operation_id=operation, todo_id=todo)
+        assert created and finish(runtime, turn)["response"]["native_loopx"]["effects"]["host_invoked"]
+    calls = map(json.loads, capture.read_bytes()[offset:].splitlines())
+    first, second = [_document(row["params"]["input"][0]["text"])[0] for row in calls if row["method"] == "turn/start"]
+    assert ("context_details" in first) == (mode == "on")
+    assert (second.get("mode") == "delta") == (version == 1 and delta == "auto")
+    if second.get("mode") != "delta":
+        assert ("context_details" in second) == (mode == "on")
+    for row in first["items"]:
+        if row.get("recorded_decision") == "adopt":
+            assert ("message" in row) == (mode == "off")
+        else:
+            assert row["brief"]["purpose"] == "Check the retained artifact"
+
+
+def _large_inbox(note="Original source", generation=1):
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Check the receipt",
+             "context": "Compare against the previous receipt. " * 100,
+             "inputs": [], "acceptance": ["Return the evidence."], "constraints": ["Keep the owner."],
+             "return_requirement": "Return to sender."}
+    incoming = {"schema_version": "loopx_manager_context_entry_v1", "request_id": "a" * 64,
+                "agent_id": "member", "goal_id": "goal", "brief": brief, "message": note * 200,
+                "inbox_state": "awaiting_conclusion", "receiver_decision_recorded": True,
+                "recorded_decision": "adopt", "receiver_followthrough": {
+                    "recorded_decision": "adopt", "assessment_required": False, "answer_owed": True,
+                    "step": "review_request_work", "linked_todos": [], "evidence_refs": []}}
+    peer = {"request_id": "b" * 64, "agent_id": "peer", "text": "One condition is outstanding.",
+            "brief": brief, "result_key": "conclusion", "read_token": str(generation) * 64}
+    return {"pages": [
+        {"ok": True, "items": [incoming], "open_request_summaries": [{"request_id": "c" * 64}]},
+        {"ok": True, "items": [], "peer_returns": {"items": [peer], "next_cursor": None}},
+    ]}
+
+
+def test_stateless_inbox_uses_full_current_capture_on_presentation_failure(tmp_path, monkeypatch):
+    from loopx.control_plane.effect_runtime import EffectRuntimeStartupError
+    from loopx.control_plane.quota import turn_envelope
+
+    attempted = []
+
+    def unavailable(payload, *, surface, **kwargs):
+        attempted.append(surface)
+        raise EffectRuntimeStartupError("Worker unavailable", diagnostic_code="startup_failed")
+
+    monkeypatch.setattr(turn_envelope, "prepare_progressive_context", unavailable)
+    snapshot = _large_inbox()
+    assert _render(tmp_path, "new", snapshot, delta_enabled=False)[0] == snapshot
+    assert attempted == ["managed_inbox"]
+
+
+def test_stateless_inbox_checks_storage_before_pruning_or_writing(tmp_path):
+    root = tmp_path / "context-delivery"
+    root.mkdir()
+    root.chmod(0o755)
+    pruned = []
+    assert managed_session_inbox_delivery(
+        _large_inbox(), 5000, root=root, host="codex", native_session="thread", session_id="session",
+        identity={"agent_id": "member", "goal_id": "goal"}, policy={}, capture_id="opening", epoch="v1",
+        goal_instance_id="original", delta_enabled=False, prune_root=pruned.append,
+    ) is None
+    assert not pruned and not list(root.iterdir())
+
+
+def _check_opening(view, source):
+    first, last = view["pages"]
+    assessed, = first["items"]
+    peer, = last["peer_returns"]["items"]
+    assert assessed["recorded_decision"] == "adopt" and "message" not in assessed
+    assert assessed["brief"]["constraints"] == ["Keep the owner."] and "context" not in assessed["brief"]
+    assert first["open_request_summaries"] == source["pages"][0]["open_request_summaries"]
+    assert peer["text"] == "One condition is outstanding." and "read_token" not in peer
+    details = view["context_details"]
+    assert details["unread_context_index"]["coverage_confirmed"] is False
+    pointers = [assessed["supporting_material_pointer"], peer["supporting_material_pointer"]]
+    assert pointers == ["/pages/0/items/0", "/pages/1/peer_returns/items/0"]
+    assert details["unread_context_index"]["pointers"] == pointers
+    _, _, original = _read(details["command_template"], details["sha256"])
+    assert original == source
+    return pointers
+
+
+def test_current_inbox_rebuilds_once_after_compaction_then_compares_the_new_opening(tmp_path):
+    original = _large_inbox()
+    first, _ = _render(tmp_path, "one", original)
+    _check_opening(first, original)
+    current = _large_inbox("New source", 2)
+    second, digest = _render(tmp_path, "two", current, epoch="compacted")
+    _check_opening(second, current)
+    before = second["pages"][0]["items"][0]["supporting_material_digest"]
+    assert before != first["pages"][0]["items"][0]["supporting_material_digest"]
+    updated = _large_inbox("Changed again", 3)
+    wire, _ = _render(tmp_path, "three", updated, epoch="compacted")
+    assert wire["mode"] == "delta" and wire["base"]["sha256"] == digest
+    recovery = wire["recovery"]
+    _, _, opening = _read(recovery["command"], recovery["sha256"])
+    _check_opening(opening, updated)
+    after = opening["pages"][0]["items"][0]["supporting_material_digest"]
+    assert before != after and after in json.dumps(wire["changes"])
+    assert opening["context_details"]["sha256"] in json.dumps(wire["changes"])
+    assert "Changed again" not in json.dumps(wire)
+
+
+def test_large_delta_never_replaces_either_current_inbox_file(tmp_path):
+    original = _large_inbox()
+    _render(tmp_path, "before", original)
+    current = _large_inbox()
+    current["pages"][0]["items"][0]["remaining_work"] = {"summary": "Pending new evidence. " * 390}
+    wire, stamp = _render(tmp_path, "after", current)
+    assert stamp and wire["mode"] == "delta"
+    recovery = wire["recovery"]
+    current_file, _, opening = _read(recovery["command"], recovery["sha256"])
+    _check_opening(opening, current)
+    assert {p.name for p in current_file.parent.glob("*.json") if ".reader." not in p.name} == {
+        "projection.json", "required-context.json", "delivery.json"}
+    assert opening["pages"][0]["items"][0]["remaining_work"] == current["pages"][0]["items"][0]["remaining_work"]
+    again, _ = _render(tmp_path, "another", current)
+    assert again["base"]["sha256"] == recovery["sha256"]
+
+
+def test_shared_guidance_applies_to_siblings_only(tmp_path):
+    first = _large_inbox()["pages"][0]
+    row, = first["items"]
+    first["items"].append({**row, "request_id": "d" * 64})
+    second = {"ok": True, "items": [{k: v for k, v in row.items() if k != "receiver_followthrough"}]}
+    view, _ = _render(tmp_path, "one", {"pages": [first, second]})
+    page, other = view["pages"]
+    assert page["shared_item_guidance"]["receiver_followthrough"] == row["receiver_followthrough"]
+    assert all("message" not in item for item in page["items"])
+    assert other == second
+    details = view["context_details"]
+    _, _, full = _read(details["command_template"], details["sha256"])
+    assert full["pages"][0]["items"][1]["message"] == row["message"]
+
+
+def test_initial_and_uncertain_requests_keep_complete_source_on_each_page(tmp_path):
+    source = _large_inbox()
+    row = source["pages"][0]["items"][0]
+    for i, extra in enumerate([
+        {"inbox_state": "pending", "recorded_decision": None}, {"warnings": ["Recover original receipt"]},
+        {"receiver_followthrough": {"assessment_required": True}}, {"request_revision": 2},
+        {"schema_version": "future"}, {"return_replies": [{}]}, {"future_control": True},
+        {"brief": {**row["brief"], "new_condition": True}},
+    ]):
+        page = {"ok": True, "items": [{**row, **extra}]}
+        assert _render(tmp_path / str(i), "one", page)[0] == page
+    assert _render(tmp_path, "single", source["pages"][0])[0]["items"][0]["supporting_material_pointer"] == "/items/0"
+
+@pytest.mark.parametrize("limit", [None, 8000, 20000, 30000, "unknown"])
+def test_managed_reader_uses_retained_output_budget_only_for_followup_pages(tmp_path, monkeypatch, limit):
+    from loopx.control_plane.turn_driver.native_context_profile import managed_reader_profile
+
+    monkeypatch.delenv("LOOPX_CONTEXT_PAGE_OUTPUT_BYTES", raising=False)
+    config = {}
+    enabled = managed_reader_profile({"tool_output_token_limit": limit}, config)
+    assert enabled is (limit in (None, 20000, 30000))
+    assert config == ({"tool_output_token_limit": 20000} if limit is None else {})
+    small = {"tool_output_token_limit": 4000}
+    assert not managed_reader_profile({}, small) and small["tool_output_token_limit"] == 4000
+    original = {"ok": True, "items": [{"message": "Review all files. 核对全部记录。" * 3600}]}
+
+    def check(bulk, size):
+        body, ok = _read_markdown(original, runtime_root=tmp_path, bulk_context_reader=bulk)
+        assert ok and len(body.encode()) < 5000
+        opening = json.loads(body.split("```json\n")[1].split("\n```")[0])
+        assert ("max_output_tokens=22000" in opening["instruction"]) == (size == 64000)
+        for key in ("command", "recovery_command"):
+            argv = shlex.split(opening[key])
+            assert argv[argv.index("--page-bytes") + 1] == str(size)
+            assert argv[argv.index("--max-page-output-bytes") + 1] == str(size)
+        assert _document(body)[0] == original
+
+    check(enabled, 64000 if enabled else 5000)
+    check(False, 5000)
+    monkeypatch.setenv("LOOPX_CONTEXT_PAGE_OUTPUT_BYTES", "5000")
+    check(True, 5000)
+    monkeypatch.setenv("LOOPX_CONTEXT_PAGE_OUTPUT_BYTES", "64000")
+    check(False, 5000)
+    check(None, 64000)
+    check(True, 64000)

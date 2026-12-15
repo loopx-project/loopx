@@ -85,7 +85,7 @@ import {
 import {
   WORK_CONTEXT_GOAL_ACCEPTANCE_REF_PATTERN, WORK_CONTEXT_OUTCOME_REQUIREMENTS_REF_PATTERN,
   type ReplanReadPrecision, bindReplanSuccessorContract, deferredReplanWriteback, inlineOutcomeRequirements,
-  hasStagedHostReplan, nativeReplanPresentation, referenceCurrentTaskTitle, referenceExploreGuidance, referenceGoalAcceptance,
+  stagedHostReplanIndex, nativeReplanPresentation, referenceCurrentTaskTitle, referenceExploreGuidance, referenceGoalAcceptance,
   expandCliVisionAuditForRead, referenceReplanAuthoring, referenceVisionContinuation, replanActionPacket, replanAuthoringContract,
   replanCliView, replanGoalContext, replanReadCommands, replanReadPrecision, replanView, replanWorkContext,
   requiredReads, requireCompleteDecisionSource, requireCompleteTurnDecision,
@@ -938,6 +938,9 @@ const THIN_OFFLOAD_TOP_LEVEL_KEYS = [
 
 const THIN_INLINE_SECTION_CAP_BYTES = 1024;
 const THIN_SOURCE_INDEX_LIMIT = 16;
+// Only spend prompt space on the already-selected Quota view when it replaces
+// substantially more mandatory source reads. Larger views keep the original reader.
+const PROJECTED_SOURCE_BUDGET_BYTES = 256_000;
 
 function sectionDigest16(value: unknown): string {
   return canonicalHash(value).slice(7, 23);
@@ -945,6 +948,13 @@ function sectionDigest16(value: unknown): string {
 
 function jsonByteLength(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+function keepProjectedSources(original: unknown[], sources: unknown, projected: boolean): boolean {
+  if (!projected || !Array.isArray(sources) || original === sources || sources.length !== original.length)
+    return false;
+  const bytes = jsonByteLength(sources);
+  return bytes <= PROJECTED_SOURCE_BUDGET_BYTES && 3 * bytes <= 2 * jsonByteLength(original);
 }
 
 function pickTyped(source: JsonObject, spec: Record<string, "string" | "number" | "boolean">): JsonObject {
@@ -960,8 +970,9 @@ function pickTyped(source: JsonObject, spec: Record<string, "string" | "number" 
  * thin view plus exact RFC 6901 pointers and sha256_16 digests for every
  * offloaded section. When no verified capture reader exists, callers skip this
  * helper and retain the full inline view. */
-function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject, request: JsonObject): {
+function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject, request: JsonObject, projected: boolean): {
   view: JsonObject;
+  sourceValues: ReplanReadPrecision["values"] | undefined;
   offloaded_pointers: string[];
   section_digests: Record<string, string>;
 } {
@@ -982,10 +993,22 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   // 1. Offload heavy work_context.sources (keeping metadata + per-source index/digests).
   // Replan turns retain work_context.sources inline so Explore guidance & material readers remain directly readable.
   const isReplanTurn = decision.replan_action_packet != null || decision.autonomous_replan_obligation != null;
-  if (isReplanTurn && hasStagedHostReplan(decision, view, request)) {
+  const precision = decision.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
+    ? replanReadPrecision(decision, request.source_number_tokens) : undefined;
+  const replanIndex = isReplanTurn && stagedHostReplanIndex(decision, view, request, precision);
+  if (replanIndex) {
     const {stride_control, ...packet} = object(view.replan_action_packet);
     recordOffload("/replan_action_packet/stride_control", stride_control);
     thin.replan_action_packet = packet;
+    const obligation = object(view.autonomous_replan_obligation);
+    const review = object(obligation.replan_context);
+    const goal = jsonObject(review.core_goal);
+    const source = object(object(decision.autonomous_replan_obligation).replan_context);
+    const originalGoal = jsonObject(source.core_goal);
+    if (goal && originalGoal) {
+      thin.autonomous_replan_obligation = {...obligation, replan_context: {...review,
+        core_goal: replanIndex(goal, "acceptance_contract", originalGoal)}};
+    }
   }
   const interaction = jsonObject(thin.interaction_contract);
   const agent = jsonObject(interaction?.agent_channel);
@@ -993,7 +1016,8 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   const origWork = jsonObject(jsonObject(jsonObject(decision.interaction_contract)?.agent_channel)?.work_context);
   if (interaction && agent && work) {
     const compactWork: JsonObject = {...work};
-    if (!isReplanTurn && Array.isArray(origWork?.sources) && origWork.sources.length > 0 && Object.hasOwn(compactWork, "sources")) {
+    if (!isReplanTurn && Array.isArray(origWork?.sources) && origWork.sources.length > 0
+        && Object.hasOwn(compactWork, "sources") && !keepProjectedSources(origWork.sources, compactWork.sources, projected)) {
       const origSources = origWork.sources;
       const pointer = "/interaction_contract/agent_channel/work_context/sources";
       recordOffload(pointer, origSources);
@@ -1015,6 +1039,15 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
       if (origSources.length > THIN_SOURCE_INDEX_LIMIT) {
         compactWork.source_index_omitted_count = origSources.length - THIN_SOURCE_INDEX_LIMIT;
       }
+    }
+    const sources = origWork?.sources;
+    if (replanIndex && Array.isArray(work.sources) && Array.isArray(sources) && sources.length === work.sources.length) {
+      compactWork.sources = work.sources.map((row, i) => {
+        const content = jsonObject(row?.content), original = jsonObject(sources[i]?.content);
+        if (row?.source !== "goal_acceptance" || sources[i]?.source !== row.source || !content || !original ||
+            (content.status != null && content.status !== "loaded")) return row;
+        return {...row, content: replanIndex(content, "goal_acceptance_contract", original)};
+      });
     }
     if (Object.hasOwn(compactWork, "user_todos") && jsonByteLength(compactWork.user_todos) > THIN_INLINE_SECTION_CAP_BYTES) {
       const pointer = "/interaction_contract/agent_channel/work_context/user_todos";
@@ -1127,7 +1160,7 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
 
   const offloaded_pointers = [...digests.keys()].sort();
   const section_digests = Object.fromEntries(offloaded_pointers.map(pointer => [pointer, digests.get(pointer)!]));
-  return {view: thin, offloaded_pointers, section_digests};
+  return {view: thin, sourceValues: precision?.values, offloaded_pointers, section_digests};
 }
 
 function hostModelContextChanges(
@@ -1138,6 +1171,7 @@ function hostModelContextChanges(
   section_digests: Record<string, string>;
 } {
   let opening = decision;
+  let projected = false;
   if (canReadOriginal) {
     const capture = object(object(object(request.complete_host_request).detail_ref).captured_decision);
     const source = {surface: "complete_turn", context: decision,
@@ -1145,7 +1179,9 @@ function hostModelContextChanges(
         .map(({path, token}) => [["context", ...path], token]),
       native_projection: {path: capture.path, sha256: capture.sha256,
         command_template: request.model_context_read_command}};
-    opening = statelessProgressiveView(source, completeTurnPresentationPlan(source, decision)).context;
+    const required = statelessProgressiveView(source, completeTurnPresentationPlan(source, decision));
+    opening = required.context;
+    projected = required.projected;
   }
   const context = {...opening};
   // Maintenance warnings are actionable in the operator's quota/status view.
@@ -1218,9 +1254,9 @@ function hostModelContextChanges(
   const ordinary = decision.effective_action === EffectiveAction.NORMAL_RUN && decision.normal_delivery_allowed === true;
   const baseView = ordinary ? omitEmptyTaskTodoLanes(context) : context;
   if (canReadOriginal) {
-    const thin = projectThinCapturedModelContext(decision, baseView, request);
+    const thin = projectThinCapturedModelContext(decision, baseView, request, projected);
     return {
-      projection: contextProjectionChanges(decision, thin.view),
+      projection: contextProjectionChanges(decision, thin.view, thin.sourceValues),
       offloaded_pointers: thin.offloaded_pointers,
       section_digests: thin.section_digests,
     };
@@ -2423,6 +2459,7 @@ function workLaneObligationIdFromParts(parts: {
   lane: JsonObject;
 }): string | null {
   const effectiveAction = typeof parts.effectiveAction === "string" ? parts.effectiveAction : "";
+  if (!Object.hasOwn(SCOPED_WORK_LANE_ACTIONS, effectiveAction)) return null;
   const spec = SCOPED_WORK_LANE_ACTIONS[effectiveAction];
   if (!spec || parts.shouldRun !== true || parts.mustAttempt !== true || parts.deliveryAllowed !== true) {
     return null;

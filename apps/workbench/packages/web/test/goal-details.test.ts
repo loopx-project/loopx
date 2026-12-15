@@ -4,6 +4,7 @@ import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { GoalDetails } from '../src/components/GoalDetails';
 import { GoalDetailPanel } from '../src/components/GoalDetailPanel';
+import { RenameGoalDialog } from '../src/components/RenameGoalDialog';
 import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup';
 import { StewardOverview } from '../src/components/StewardOverview';
 import { parseLoopxStatus, type LoopxGoal } from '../src/loopx/status';
@@ -1128,4 +1129,75 @@ test('The completed work link and the next action retain distinct task identitie
     await act(async () => root.findByProps({ className: 'goal-home-primary' }).props.onClick());
     assert.deepEqual(requests, ['g/agent/past', 'g/agent/pending']);
   } finally { await act(async () => renderer.unmount()); }
+});
+
+test('classic Goal tabs keep one header menu and expose unavailable rename without a mutation callback', async () => {
+  const saved = globalThis.fetch;
+  globalThis.fetch = async () => Response.json(tasks);
+  Object.assign(globalThis, { document: { addEventListener() {}, removeEventListener() {} } });
+  const edits: string[][] = [];
+  const headerSlot = { nodeType: 1, children: [], createNodeMock: () => null } as unknown as HTMLElement;
+  const page = (writable: boolean) => React.createElement(GoalDetails, {
+    goalId: 'g', goal: { ...goal, title: 'Review /workspace/demo/SPEC.md' }, token: 'test', threads: [],
+    headerSlot, directReader: true, section: 'tasks', onBrowseFiles() {},
+    onRenameGoal: writable ? (id, title) => edits.push([id, title]) : undefined,
+  });
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { renderer = create(page(false)); });
+    const menu = renderer!.root.findByProps({ 'data-testid': 'goal-reader-menu' });
+    const item = () => renderer!.root.findByProps({ 'data-testid': 'goal-reader-rename' });
+    await act(async () => { menu.props.onClick(); });
+    assert.equal(item().props.disabled, true);
+    assert.equal(item().props.title, t('loopx.goal.renameUnavailable'));
+    await act(async () => { renderer!.update(page(true)); });
+    await act(async () => { item().props.onClick(); });
+    assert.deepEqual(edits, [['g', 'Review SPEC.md']]);
+    assert.equal(menu.props['aria-expanded'], false);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    Reflect.deleteProperty(globalThis, 'document');
+  }
+});
+
+test('rename dialog retains input on Core failure and requests readback only after a successful retry', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { document: { addEventListener() {}, removeEventListener() {} } });
+  let renderer: ReactTestRenderer | undefined;
+  let resolve!: (response: Response) => void;
+  let fail = true;
+  const events: string[] = [];
+  const proposal = { proposal_id: 'prop-1', action_kind: 'goal.update', normalized_parameters: { goal_id: 'g', title: 'Revised' } };
+  globalThis.fetch = async path => {
+    if (fail) return new Promise<Response>(done => { resolve = done; });
+    const status = String(path).endsWith('/preview') ? 'preview_ready' : 'applied';
+    events.push(status);
+    return Response.json({ proposal: { ...proposal, status } });
+  };
+  try {
+    await act(async () => { renderer = create(React.createElement(RenameGoalDialog, {
+      goalId: 'g', token: 'test', title: 'Current', onClose: () => events.push('closed'), onSaved: () => events.push('refresh'),
+    })); });
+    const input = () => renderer!.root.findByType('input');
+    const save = () => renderer!.root.findByProps({ className: 'primary' });
+    assert.equal(input().props.value, 'Current');
+    assert.equal(input().props.maxLength, 200);
+    await act(async () => { input().props.onChange({ target: { value: '  ' } }); });
+    assert.equal(save().props.disabled, true);
+    await act(async () => { input().props.onChange({ target: { value: 'Revised' } }); });
+    await act(async () => { save().props.onClick(); });
+    assert.equal(save().props.disabled, true);
+    await act(async () => { resolve(Response.json({ error: 'Core offline' }, { status: 502 })); });
+    assert.deepEqual(events, []);
+    assert.equal(input().props.value, 'Revised');
+    assert.match(renderer!.root.findByProps({ role: 'alert' }).children.join(''), /Core offline/);
+    fail = false;
+    await act(async () => { save().props.onClick(); });
+    assert.deepEqual(events, ['preview_ready', 'applied', 'closed', 'refresh']);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    Reflect.deleteProperty(globalThis, 'document');
+  }
 });

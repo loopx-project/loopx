@@ -6,7 +6,7 @@ interface Props {
   title: string;
   message?: string;
   /** When set, the dialog asks for text. The value is passed to onConfirm. */
-  input?: { initial: string; label: string; secret?: boolean };
+  input?: { initial: string; label: string; secret?: boolean; maxLength?: number };
   /** Optional checkboxes, off by default. Their states, in order, are the second argument to onConfirm. */
   options?: Array<{ label: string; hint?: string }>;
   confirmLabel: string;
@@ -78,6 +78,7 @@ export function Dialog({ title, message, input, options = [], confirmLabel, dang
             <span className="sr-only">{input.label}</span>
             <input
               ref={inputRef}
+              maxLength={input.maxLength}
               value={value}
               type={input.secret ? 'password' : undefined}
               autoComplete={input.secret ? 'off' : undefined}

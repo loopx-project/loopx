@@ -5,7 +5,7 @@ These are bounded visible provider values, not LoopX entity or file names.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Mapping, TYPE_CHECKING
+from typing import Any, Mapping, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ...chat_runtime import ChatRuntimeController, ChatRuntimeAdapter
@@ -22,9 +22,12 @@ def native_adapter_configuration(controller: ChatRuntimeController, *, agent_id:
     """Share native-provider selection; the existing manager owner decides policy."""
     from ...chat_manager import (
         MANAGER_AGENT_GOAL_ID,
+        MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
         is_private_global_manager_scope,
         manager_agent_objective,
+        manager_explicit_effort,
         manager_model_config,
+        manager_model_resolution,
     )
     profile = (dict(manager_runtime or controller.manager_runtime_profile())
                if goal_id == MANAGER_AGENT_GOAL_ID else None)
@@ -36,12 +39,83 @@ def native_adapter_configuration(controller: ChatRuntimeController, *, agent_id:
                 raw_scope if isinstance(raw_scope, Mapping) else None
             ),
         )
-    model = (executor_model or manager_model_config(
-        endpoint=agent_id, machine_defaults=controller.steward_executor_defaults())
-        if goal_id == MANAGER_AGENT_GOAL_ID and not execution_mode else executor_model or {})
-    return profile, objective, {**model, **{
+    if goal_id == MANAGER_AGENT_GOAL_ID and not execution_mode and not executor_model:
+        defaults = controller.steward_executor_defaults()
+        model: dict[str, Any] = dict(manager_model_config(endpoint=agent_id, machine_defaults=defaults))
+        _, model_source = manager_model_resolution(endpoint=agent_id, machine_defaults=defaults)
+        if agent_id == "antigravity" and model_source == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT:
+            model["model_source"] = model_source
+            effort = manager_explicit_effort(None, agent_id, defaults)
+            if effort:
+                model["configured_reasoning_effort"] = effort
+    else:
+        model = dict(executor_model or {})
+    overrides = {
         key: agent_config[key] for key in ("model", "reasoning_effort", "service_tier")
-        if agent_config and agent_config.get(key)}}
+        if agent_config and agent_config.get(key)
+    }
+    merged = {**model, **overrides}
+    if overrides.get("model"):
+        merged.pop("model_source", None)
+        merged.pop("preferred_model", None)
+        if agent_id == "antigravity" and model.get("model_source") == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT:
+            if not overrides.get("reasoning_effort") and not model.get("configured_reasoning_effort"):
+                merged.pop("reasoning_effort", None)
+    elif agent_id == "antigravity" and (
+        not merged.get("model") or merged.get("model_source") == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+    ):
+        if overrides.get("reasoning_effort"):
+            merged["configured_reasoning_effort"] = overrides["reasoning_effort"]
+        if agent_config and agent_config.get("preferred_model"):
+            merged["preferred_model"] = agent_config["preferred_model"]
+    return profile, objective, merged
+
+
+def antigravity_resume_config(session: Mapping[str, Any]) -> dict[str, str]:
+    """Share requested pins and observed affinity between preflight and restart."""
+    config = dict(session.get("codex_chat_configuration") or {})
+    if model := session.get("requested_agent_model_id"):
+        config["model"] = model
+    if effort := session.get("requested_agent_reasoning_effort"):
+        config["reasoning_effort"] = effort
+    if session.get("agent_id") == "antigravity" and session.get("agent_model_id"):
+        config["preferred_model"] = session["agent_model_id"]
+    return config
+
+
+def resolve_antigravity_configured_model(
+    model_config: Mapping[str, object] | None,
+    dynamic_configs: Sequence[object] | None,
+) -> tuple[str, str]:
+    """Resolve one configured or vendor-default Antigravity model against live configs."""
+    from ...chat_agent import CodexChatAgentError
+    from ...chat_manager import MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+    from .antigravity_discovery import (
+        ANTIGRAVITY_MODEL_PLACEHOLDERS,
+        resolve_antigravity_model_placeholder,
+    )
+
+    requested = model_config or {}
+    model = str(requested.get("model") or "").strip()
+    effort = requested.get("reasoning_effort")
+    if model and requested.get("model_source") != MANAGER_MODEL_SOURCE_VENDOR_DEFAULT:
+        return resolve_antigravity_model_placeholder(model, effort, dynamic_configs=dynamic_configs)
+
+    # The vendor model carries an inferred tier. Only a configured tier binds
+    # every candidate, including the model observed on the previous connection.
+    if model:
+        effort = requested.get("configured_reasoning_effort")
+    preferred = requested.get("preferred_model") or model
+    for candidate in (preferred, *ANTIGRAVITY_MODEL_PLACEHOLDERS):
+        try:
+            return resolve_antigravity_model_placeholder(candidate, effort, dynamic_configs=dynamic_configs)
+        except CodexChatAgentError as exc:
+            if exc.error_code != "unsupported_configuration":
+                raise
+    raise CodexChatAgentError(
+        "The local Antigravity account did not offer a supported model matching the requested effort.",
+        gate=None, error_code="unsupported_configuration",
+    )
 
 
 def session_model_settings_supported(session: dict[str, Any]) -> bool:
@@ -253,7 +327,9 @@ def observed_model_settings(adapter: ChatRuntimeAdapter, requested_effort: str |
         confirmed_model
         and (
             isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, AntigravityAdapter))
-            or (isinstance(adapter, OarChatAdapter) and adapter.runtime_id == "grok")
+            or (isinstance(adapter, OarChatAdapter) and (
+                adapter.runtime_id == "grok" or adapter.permission_mode == "unrestricted_explicit"
+            ))
         )
         and adapter.current_model_id != confirmed_model
     ):

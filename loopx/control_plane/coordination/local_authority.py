@@ -343,6 +343,7 @@ def read_canonical_todos_if_promoted(
     include_summary: bool = False, rollout_events: Any = None, available_capabilities: Any = None,
     include_contract_rows: bool = False,
     lease_todo_ids: set[str] | None = None,
+    goal_ref: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Read canonical Todos or fail with the native migration/recovery cause.
 
@@ -352,6 +353,8 @@ def read_canonical_todos_if_promoted(
     A lease selection validates the same provider snapshot and returns only
     matching leases. It cannot supply a Todo summary or confirm a writeback.
     """
+    if goal_ref is not None and (include_summary or include_leases or projection_readback is not None):
+        raise ValueError("exact Goal snapshots require a read-only Todo request")
     if lease_todo_ids is not None and (
         not include_leases or include_summary or projection_readback is not None
     ):
@@ -388,6 +391,7 @@ def read_canonical_todos_if_promoted(
             projection_readback=projection_readback,
             timeout=LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS,
             lease_todo_ids=lease_todo_ids,
+            **({"goal_ref": goal_ref} if goal_ref is not None else {}),
         )
     payload = validate_canonical_todo_read(result, goal_id=goal_id, include_leases=include_leases,
         projection_readback=projection_readback, contract_fields=contract_fields,
