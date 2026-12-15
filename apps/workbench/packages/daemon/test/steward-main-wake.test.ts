@@ -2887,6 +2887,49 @@ test('main handoff replay key stays unused if the Goal changes during agent sele
   }
 });
 
+test('parent replacement at turn.started cannot erase a dispatched rework round', async () => {
+  let h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+  try {
+    const main = await h.bindMainThread('goal_original');
+    const original = { ...h.loopx.bindings.get(main.id)!, goalInstanceId: 'ginst_' + 'a'.repeat(32) };
+    h.loopx.bindings.set(main.id, original);
+    const route = { channel: 'main_conversation', goalId: original.goalId, parentThreadId: main.id, originId: main.id };
+    const supervision = h.ledger.supervision;
+    h.workerAdapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'Updated parser. Tests pass.' } });
+      return { stopReason: 'end_turn' };
+    });
+    const { task } = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn', agent: 'codex', cwd: h.ws, title: 'Parser', objective: 'Update parser',
+      doneWhen: ['tests pass'], returnRoute: route,
+    });
+    await waitFor(() => h.ledger.dispatch.getTask(task.id)?.status === 'idle');
+    const replacement = { ...original, goalInstanceId: 'ginst_' + 'b'.repeat(32) };
+    const originalTurn = h.ledger.dispatch.getTask(task.id)!.lastTurnId;
+    h.workerAdapter.enqueue(async () => ({ stopReason: 'end_turn' }));
+    const unsubscribe = h.manager.subscribe(event => {
+      if (event.threadId === task.threadId && event.type === 'turn.started') {
+        h.loopx.bindings.set(main.id, replacement);
+      }
+    });
+    await assert.rejects(supervision.resolveEscalatedReview(task.id, 'rework'), /parent_goal_mismatch/);
+    unsubscribe();
+    await waitFor(() => h.store.getThread(task.threadId!)?.status === 'idle');
+    const dir = h.dir;
+    await h.close(false);
+    h = await createWakeHarness({ dir, wakeEnabled: false, supervisionEnabled: false });
+    h.loopx.bindings.set(main.id, original);
+    const starts = h.turnStartsFor(task.threadId!);
+    assert.equal(starts.length, 2);
+    assert.equal(h.ledger.dispatch.getTask(task.id)?.lastTurnId, starts[1].turnId);
+    const reviews = h.ledger.supervision.listTaskReviews(task.id);
+    assert.deepEqual(reviews.map(r => [r.turnId, r.round, r.verdict]), [[originalTurn, 1, 'rework']]);
+    assert.throws(() => h.ledger.supervision.assertReviewTurn(task.id, originalTurn), /task_review_inactive/);
+  } finally {
+    await h.close(true);
+  }
+});
+
 test('owner review requires the original parent instance even when the worker Turn is unchanged', async () => {
   const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: true });
   try {

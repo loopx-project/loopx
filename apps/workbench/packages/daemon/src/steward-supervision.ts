@@ -2590,6 +2590,7 @@ export class StewardSupervisionService {
       }
     }
 
+    let dispatched: { commit: () => void; checkResponse: () => void } | null = null;
     let commitOwnerAcceptance: (() => void) | null = null;
     if (verdict === 'rework') {
       if (task.readonly) throw new HttpError(409, 'readonly_task');
@@ -2665,21 +2666,30 @@ export class StewardSupervisionService {
               message: reworkPrompt,
               expectedLastTurnId: latestTurnId,
             }, assertReworkActive);
-            assertReworkActive();
-            this.opts.dispatch.markTaskReworkRunning(task.id, sent.turnId ?? latestTurnId);
-            sup.rework_count = round;
-            sup.escalated_at = null;
-            sup.review_status = 'rework_requested';
-            sup.last_reviewed_turn_id = latestTurnId;
-            sup.last_summary = `第 ${round}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
-            sup.last_findings_json = JSON.stringify(findings);
-            sup.updated_at = nowIso;
-            this.upsertTaskSup(sup);
-            this.logEvent('review_rework_sent', sup.last_summary, {
-              taskId: task.id,
-              threadId,
-              turnId: sent.turnId ?? latestTurnId,
-            });
+            // Admission ran immediately before turn.started. A later parent rebind must
+            // block the response without erasing the already dispatched round.
+            if (!sent.turnId || this.opts.store.latestStartedTurn(threadId)?.turnId !== sent.turnId) {
+              assertReworkActive();
+            }
+            const commit = () => {
+              if (this.isTaskReviewInactive(task.id)) throw new HttpError(409, 'task_review_inactive');
+              this.assertTaskReviewLifecycle(task.id);
+              this.opts.dispatch.markTaskReworkRunning(task.id, sent.turnId ?? latestTurnId);
+              sup.rework_count = round;
+              sup.escalated_at = null;
+              sup.review_status = 'rework_requested';
+              sup.last_reviewed_turn_id = latestTurnId;
+              sup.last_summary = `第 ${round}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
+              sup.last_findings_json = JSON.stringify(findings);
+              sup.updated_at = nowIso;
+              this.upsertTaskSup(sup);
+              this.logEvent('review_rework_sent', sup.last_summary, {
+                taskId: task.id,
+                threadId,
+                turnId: sent.turnId ?? latestTurnId,
+              });
+            };
+            dispatched = { commit, checkResponse: assertReworkActive };
           } catch (err) {
             assertReworkActive();
             // 409 user_intervened: owner already replied; do not overwrite or escalate silently.
@@ -2796,6 +2806,13 @@ export class StewardSupervisionService {
           catch { console.warn('Steward accepted task memory projection failed', task.id); }
         }
       }
+    } else if (dispatched) {
+      const { commit, checkResponse } = dispatched;
+      this.opts.store.transaction(() => {
+        commit();
+        persistReviewRecord();
+      });
+      checkResponse();
     } else persistReviewRecord();
 
     return reviewRecord;
@@ -3014,13 +3031,18 @@ export class StewardSupervisionService {
       Boolean(task && this.opts.dispatch.isTaskParentClosed(task));
   }
 
-  private assertTaskReviewActive(taskId: string): void {
+  private assertTaskReviewLifecycle(taskId: string): StewardTaskRecord {
     const task = this.opts.dispatch.getTask(taskId);
     if (!task) throw new HttpError(404, 'task_not_found');
     if (task.supervisionFenced || task.promotedGoalId !== null ||
       (task.threadId && this.opts.dispatch.isThreadFenced(task.threadId))) throw new HttpError(409, 'task_supervision_fenced');
     if (this.getTaskSup(taskId)?.review_status === 'dismissed_by_owner') throw new HttpError(409, 'task_review_dismissed');
     if (this.isTaskReviewInactive(taskId)) throw new HttpError(409, 'task_review_inactive');
+    return task;
+  }
+
+  private assertTaskReviewActive(taskId: string): void {
+    const task = this.assertTaskReviewLifecycle(taskId);
     this.opts.dispatch.assertMainRouteBinding(task.returnRoute);
   }
 
