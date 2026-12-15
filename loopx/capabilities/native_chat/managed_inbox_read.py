@@ -39,6 +39,7 @@ class ManagedInbox:
         self.read_confirmation: str | None = None
         self.confirm_read: Callable[[], None] | None = None
         self.confirmed = False
+        self.deferred_supply = False
         self.items: dict[str, dict[str, Any]] = {}
         self.peer_returns: list[dict[str, Any]] = []
         self.work_turn_key: str | None = None
@@ -187,6 +188,21 @@ class ManagedInbox:
                 or result.get("replayed") is True or result.get("ok") is not True or result.get("result_kind") != self.kind
                 or as_mapping(result.get("effects")).get("host_invoked") is not True or not (accepted or waiting)):
             return None
+        if self.deferred_supply and self.items:
+            from ...control_plane.collaboration.inbox import record_read
+
+            try:
+                recheck()
+                with collaboration_goal_scope(
+                    registry_path, goal_id=str(actor["goal_id"]), agents=(str(actor["agent_id"]),),
+                ) as scope:
+                    if actor.get("goal_instance_id") != scope.goal.get("goal_instance_id"):
+                        return None
+                    rows = [dict(item) for item in self.items.values()]
+                    for start in range(0, len(rows), 20):
+                        record_read(runtime_root, rows[start:start + 20], scope=scope)
+            except (KeyError, OSError, RuntimeError, ValueError, TypeError):
+                return {"decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 1}
         if self.confirmed and self.confirm_read:
             try:
                 recheck()
@@ -288,8 +304,11 @@ def managed_inbox_read(
     if (receiver is not None and isinstance(work_turn_key, str) and work_turn_key
             and isinstance(identity.get("todo_id"), str) and identity["todo_id"]):
         receiver.work_turn_key = work_turn_key
+    if receiver is not None:
+        receiver.deferred_supply = True
     pages = _read_pages(partial(
         read_inbox, runtime_root, registry_path, goal, agent, attention_only=True,
+        defer_request_receipts=receiver is not None,
         include_remaining_briefs=receiver is not None,
         **({"turn_instance_id": receiver.work_turn_key, "private_work_answer": True}
            if receiver is not None and receiver.work_turn_key else {}),
