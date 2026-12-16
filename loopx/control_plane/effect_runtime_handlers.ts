@@ -765,6 +765,7 @@ export function createEffectRuntimeHandlers(
     ["runtime.background.project", lazyHandler(() => import("./runtime/background_services.ts"), ({projectBackgroundServices}) => projectBackgroundServices)],
     ["runtime.execution_identity.codex", lazyHandler(() => import("./runtime/execution_identity.ts"), ({readCodexExecutionIdentity}) => readCodexExecutionIdentity)],
     ["runtime.execution_identity.match", lazyHandler(() => import("./runtime/execution_identity.ts"), ({matchExecutionDeclaration}) => matchExecutionDeclaration)],
+    ["runtime.codex_heartbeat_interrupt.observe", lazyHandler(() => import("./runtime/codex_turn_interrupt.ts"), ({readCodexHeartbeatInterruptObservation}) => readCodexHeartbeatInterruptObservation)],
     [
       "collaboration.goal_instance.decide",
       lazyHandler(() => import("./collaboration/goal_instance_lifecycle.ts"), ({decideCollaborationLifecycle}) => (params) => decideCollaborationLifecycle(params)),

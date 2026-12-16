@@ -21,6 +21,7 @@ from ..work_items.autonomous_replan_obligation import (
 )
 from .effect_program import SettlementIdentity
 from .effective_action import EffectiveAction
+from .states import AutomaticTurnPauseCause
 from .error_codes import HeartbeatReceiptIdentityConflictError
 from .execution_preparation import (
     native_preparation_workspace,
@@ -327,6 +328,16 @@ def quota_rollout_settlement_binding(
     ):
         # A scoped wait can retain a missing Vision obligation for diagnosis.
         # Its receipt grants no replan or Todo settlement identity on replay.
+        return None, None
+
+    if (
+        getattr(args, "quota_command", None) == "should-run"
+        and payload.get("effective_action") == EffectiveAction.QUOTA_SKIP.value
+        and payload.get("pause_cause") == AutomaticTurnPauseCause.HOST_TURN_INTERRUPTED.value
+        and payload.get("should_run") is False
+    ):
+        # A Codex App Stop interrupt preempts any carried-over --todo-id choice.
+        # Keep the pause receipt identity-less so it never claims a Todo binding.
         return None, None
 
     explicit_todo_id = normalize_todo_id(getattr(args, "todo_id", None))
