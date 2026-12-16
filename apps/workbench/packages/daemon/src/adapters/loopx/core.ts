@@ -141,6 +141,17 @@ export interface JoinCoreBindingResult {
   reason?: string;
 }
 
+/** The part of a confirmed Core binding a conversation keeps. */
+export function laneOf(result: JoinCoreBindingResult): Omit<JoinCoreBindingResult, 'hostSurface' | 'threadId'> {
+  const { status, agentId, reason } = result;
+  return { status, agentId, ...(reason ? { reason } : {}) };
+}
+
+/** Whether `loopx` on a hosted session's PATH is the daemon's Core rather than another install. */
+export function sessionCoreCli(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.LOOPX_WORKBENCH_LOOPX_CMD && env.LOOPX_WORKBENCH_LOOPX_REGISTRY);
+}
+
 /** Only Core can verify the binding in both registries. A failed bind leaves the local chat usable. */
 export async function recordWorkbenchThreadBinding(
   cli: LoopxCli, goalId: string, threadId: string, agentId: string,

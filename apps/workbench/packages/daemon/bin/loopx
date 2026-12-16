@@ -1,0 +1,28 @@
+#!/bin/sh
+# Sessions the Workbench hosts reach the Core the Workbench itself talks to, not
+# whichever `loopx` install comes first on PATH. LOOPX_WORKBENCH_LOOPX_CMD,
+# _CWD and _REGISTRY name that Core. A session without them gets the next
+# `loopx` on PATH, with the same registry arguments.
+registry=${LOOPX_WORKBENCH_LOOPX_REGISTRY:-}
+if [ -n "$registry" ]; then
+  set -- --registry "$registry" "$@"
+  case "$registry" in
+    */registry.global.json) set -- --runtime-root "$(dirname "$registry")" "$@" ;;
+  esac
+fi
+cmd=${LOOPX_WORKBENCH_LOOPX_CMD:-}
+# A bare `loopx` here would select this file again.
+if [ -n "$cmd" ] && [ -n "$registry" ] && [ "${cmd%% *}" != loopx ]; then
+  # Core's own directory, as the daemon runs it; relative arguments resolve there.
+  cd "${LOOPX_WORKBENCH_LOOPX_CWD:-.}" || exit 1
+  # The command is space-separated words, the way the daemon splits it.
+  exec $cmd "$@"
+fi
+self=$(cd "$(dirname "$0")" && pwd -P)
+IFS=:
+for dir in $PATH; do
+  [ -n "$dir" ] || continue
+  [ "$(cd "$dir" 2>/dev/null && pwd -P)" != "$self" ] && [ -x "$dir/loopx" ] && exec "$dir/loopx" "$@"
+done
+echo "loopx: this session has no Core to reach (LOOPX_WORKBENCH_LOOPX_CMD) and no other loopx on PATH" >&2
+exit 127

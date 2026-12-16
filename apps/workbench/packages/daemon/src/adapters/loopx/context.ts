@@ -12,16 +12,46 @@ function todoLines(label: string, group: GoalState['agentTodos']): string[] {
   return [`${label}：未完成 ${group.open}/${group.total}${group.complete ? '' : '（列表不完整）'}`, ...open.map((t) => `- ${t.text}`)];
 }
 
+/** What `loopx` on this session's PATH reaches: the daemon's own Core, when it has one. */
+export interface GoalContextOptions {
+  sessionRetrievalEnabled?: boolean;
+  coreCli?: boolean;
+}
+
+/**
+ * The LoopX commands a Goal conversation can run. Reading needs only the Core; advancing Todos needs
+ * Core to have recorded this conversation as an Agent lane, and a permission that writes.
+ */
+function capabilityLines(binding: LoopxBinding, coreCli: boolean): string[] {
+  if (!coreCli) return [];
+  const goal = `--goal-id ${binding.goalId}`;
+  const lines = [
+    'LoopX 能力：本会话 PATH 上的 `loopx` 就是工作台连接的核心，读到的状态和待办与 Goal 页一致。',
+    `- 看状态：\`loopx status ${goal}\``,
+    `- 看待办：\`loopx todo list ${goal} --role agent --status open\``,
+  ];
+  const lane = binding.coreBinding;
+  if (lane?.status !== 'recorded' || binding.permission === 'read_only') return lines;
+  const agent = `--agent-id ${lane.agentId}`;
+  lines.push(
+    `本会话已作为 \`${lane.agentId}\` 登记到这个 Goal，可以推进待办：`,
+    `- 认领：\`loopx todo claim ${goal} --todo-id <todo-id> ${agent} --claimed-by ${lane.agentId}\`，记下返回的 claim_operation_id`,
+    `- 完成：\`loopx todo complete ${goal} --todo-id <todo-id> ${agent} --claim-operation-id <claim_operation_id> --evidence '<证据或结果>'\``,
+  );
+  return lines;
+}
+
 /**
  * The block attached to each message of a Goal conversation (hidden in the UI). It takes the place of
- * what the core's own chat gives its Goal sessions: the Goal's identity, its current state and the
- * boundary the conversation runs under. A state that could not be read is said so, never filled in.
+ * what the core's own chat gives its Goal sessions: the Goal's identity, its current state, the
+ * boundary the conversation runs under and the LoopX commands it can run. A state that could not be
+ * read is said so, never filled in.
  */
 export function goalContextBlock(
   binding: LoopxBinding,
   state: GoalState | null,
   unavailable?: string,
-  opts: { sessionRetrievalEnabled?: boolean } = {},
+  opts: GoalContextOptions = {},
 ): string {
   const lines = [
     '<loopx-context kind="loop">',
@@ -44,10 +74,12 @@ export function goalContextBlock(
   if (opts.sessionRetrievalEnabled) {
     lines.push('需要查看已派子任务的历史证据时，使用 `loopx-context session locate`。后续 timeline、search、read-slice 保留返回的 --binding-ref。默认预览，加 --execute 只读检索。');
   }
-  lines.push(
-    'Goal 的待办、验收和状态由核心维护，这里不要直接改；需要改动时说明你的建议，由用户在 Goal 页确认。',
-    '</loopx-context>',
-    '',
-  );
+  lines.push(...capabilityLines(binding, opts.coreCli === true));
+  if (binding.coreBinding?.status === 'recorded' && binding.permission !== 'read_only' && opts.coreCli) {
+    lines.push('Goal 的待办、验收和状态由核心维护：只通过上面的命令读写，不直接改状态文件；要增删待办或改验收，说明你的建议，由用户在 Goal 页确认。');
+  } else {
+    lines.push('Goal 的待办、验收和状态由核心维护，这里不要直接改；需要改动时说明你的建议，由用户在 Goal 页确认。');
+  }
+  lines.push('</loopx-context>', '');
   return lines.join('\n');
 }

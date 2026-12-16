@@ -10,7 +10,7 @@ import type { ThreadManager, ThreadView } from '../../threads.js';
 import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding, type LoopxPermission } from './binding.js';
 import { imagePathNote } from '../../attachments.js';
 import { goalContextBlock } from './context.js';
-import { applyProposal, boundedVisibleText, defaultGoalTitle, CoreError, coreJson, fitsManagedObjective, goalLocale, managedLaunchLimits, grantedWorkspaces, loadProposal, previewGoalCreate, recordWorkbenchThreadBinding, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
+import { applyProposal, boundedVisibleText, defaultGoalTitle, CoreError, coreJson, fitsManagedObjective, goalLocale, managedLaunchLimits, grantedWorkspaces, loadProposal, previewGoalCreate, recordWorkbenchThreadBinding, registeredGoalRoot, sessionCoreCli, laneOf, workspaceRef, type GoalDraft } from './core.js';
 import { reserveJoin } from './join-receipt.js';
 import { AttachedSessions, handoffHost, nativeHost } from './attached-sessions.js';
 import { ManagedSessions, localCore, type ManagedAddress } from './managed-sessions.js';
@@ -116,6 +116,9 @@ function send(res: ServerResponse, status: number, value: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(value));
 }
+
+/** How long a conversation Core could not bind waits before it is asked again. */
+const LANE_RETRY_MS = 60_000;
 
 /** What only an agent that was asked can produce. Session start-up notices are not among them. */
 const AGENT_OUTPUT = new Set(['message.delta', 'message.replace', 'reasoning.delta', 'tool.start', 'tool.update', 'tool.end',
@@ -451,8 +454,37 @@ export class LoopxService implements LoopxHooks {
     const binding = this.bindings.get(threadId);
     if (!binding) return '';
     const sessionRetrievalEnabled = this.manager?.references.isSessionRetrievalEnabled() === true;
-    try { return goalContextBlock(binding, await this.states.get(binding.goalId), undefined, { sessionRetrievalEnabled }); }
-    catch (err) { return goalContextBlock(binding, null, err instanceof Error ? err.message : String(err), { sessionRetrievalEnabled }); }
+    const opts = { sessionRetrievalEnabled, coreCli: sessionCoreCli() };
+    const current = await this.coreLane(threadId, binding) ?? binding;
+    try { return goalContextBlock(current, await this.states.get(current.goalId), undefined, opts); }
+    catch (err) { return goalContextBlock(current, null, err instanceof Error ? err.message : String(err), opts); }
+  }
+
+  private laneReads = new Map<string, Promise<LoopxBinding | null>>();
+  private laneRefusals = new Map<string, number>();
+
+  /**
+   * Core's record of a conversation that does its own work, as an Agent lane of its Goal. Core is
+   * asked once per conversation and again a minute after a refusal. A conversation Core manages or
+   * hands off executes nothing and is never bound.
+   */
+  private coreLane(threadId: string, binding: LoopxBinding): Promise<LoopxBinding | null> {
+    if (binding.coreBinding || binding.goalMissing || binding.managedLaunch || binding.handoff) return Promise.resolve(null);
+    const refused = this.laneRefusals.get(threadId);
+    if (refused !== undefined && Date.now() - refused < LANE_RETRY_MS) return Promise.resolve(null);
+    let read = this.laneReads.get(threadId);
+    if (!read) {
+      read = recordWorkbenchThreadBinding(this.cli, binding.goalId, threadId, binding.managedAgentId || binding.goalAgentId)
+        .then(result => {
+          if (result.status !== 'recorded') { this.laneRefusals.set(threadId, Date.now()); return null; }
+          if (this.bindings.get(threadId)?.goalId !== binding.goalId) return null;
+          this.bindings.update(threadId, { coreBinding: laneOf(result) });
+          return this.bindings.get(threadId);
+        })
+        .finally(() => { this.laneReads.delete(threadId); });
+      this.laneReads.set(threadId, read);
+    }
+    return read;
   }
 
   refuse(threadId: string, request: ApprovalRequest): { optionId: string } | { cancelled: true } | null {
@@ -972,6 +1004,7 @@ export class LoopxService implements LoopxHooks {
       manager.announceLoopx(thread.id);
       manager.autoHandover.setOverride(thread.id, false);
       const coreBinding = await recordWorkbenchThreadBinding(this.cli, goalId, thread.id, managedAgentId || goalAgentId);
+      if (coreBinding.status === 'recorded') this.bindings.update(thread.id, { coreBinding: laneOf(coreBinding) });
       const started = text ? await manager.startTurn(thread.id, { text, fromUser: true } as never) : null;
       const receipt = { threadId: thread.id, coreBinding, ...(started && 'turnId' in started ? { turnId: started.turnId } : {}) };
       attempt?.complete(receipt);

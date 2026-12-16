@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding } from '../src/adapters/loopx/binding.js';
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
-import { boundedVisibleText, defaultGoalTitle, goalCreateRequest, goalLocale, workspaceRef } from '../src/adapters/loopx/core.js';
+import { boundedVisibleText, defaultGoalTitle, goalCreateRequest, goalLocale, sessionCoreCli, workspaceRef } from '../src/adapters/loopx/core.js';
 import { GoalStateCache, GoalStatusUnavailable, oarRuntimeForAdapter, previewControllerProfile, projectGoalState, readControllerTurn, readGoalState, roleArguments } from '../src/adapters/loopx/status.js';
 
 const payload = (over: Record<string, unknown> = {}) => ({
@@ -99,6 +99,36 @@ test('the Goal context names the boundary and says so when the state could not b
   const without = goalContextBlock(binding, null, 'loopx_unavailable');
   assert.match(without, /读不到（loopx_unavailable）/);
   assert.doesNotMatch(without, /Agent 待办/);
+});
+
+test('the Goal context teaches the LoopX commands the conversation can run', () => {
+  const binding: LoopxBinding = { goalId: 'g1', goalAgentId: 'claude-code', managedAgentId: null, goalInstanceId: null, workspace: '/w', permission: 'workspace_auto' };
+  // Nothing vouches for `loopx` unless the session reaches the daemon's Core.
+  assert.doesNotMatch(goalContextBlock(binding, null), /loopx status|todo claim|todo complete/);
+  const read = goalContextBlock(binding, null, undefined, { coreCli: true });
+  assert.match(read, /loopx status --goal-id g1/);
+  assert.match(read, /loopx todo list --goal-id g1 --role agent --status open/);
+  assert.doesNotMatch(read, /todo claim|todo complete/);
+  assert.match(read, /这里不要直接改/);
+  const lane: LoopxBinding = { ...binding, coreBinding: { status: 'recorded', agentId: 'claude-code' } };
+  const write = goalContextBlock(lane, null, undefined, { coreCli: true });
+  assert.match(write, /`loopx todo claim --goal-id g1 --todo-id <todo-id> --agent-id claude-code --claimed-by claude-code`，记下返回的 claim_operation_id/);
+  assert.match(write, /`loopx todo complete --goal-id g1 --todo-id <todo-id> --agent-id claude-code --claim-operation-id <claim_operation_id> --evidence '<证据或结果>'`/);
+  assert.match(write, /只通过上面的命令读写/);
+  assert.doesNotMatch(write, /这里不要直接改/);
+  // A lane that may not write, or that Core did not confirm, is only told how to read.
+  for (const other of [
+    { ...lane, permission: 'read_only' as const },
+    { ...lane, coreBinding: { status: 'unavailable' as const, agentId: 'claude-code' } },
+  ]) {
+    const context = goalContextBlock(other, null, undefined, { coreCli: true });
+    assert.match(context, /loopx status --goal-id g1/);
+    assert.doesNotMatch(context, /todo claim|todo complete/);
+    assert.match(context, /这里不要直接改/);
+  }
+  assert.equal(sessionCoreCli({}), false);
+  assert.equal(sessionCoreCli({ LOOPX_WORKBENCH_LOOPX_CMD: 'python3 -m loopx.cli' }), false);
+  assert.equal(sessionCoreCli({ LOOPX_WORKBENCH_LOOPX_CMD: 'python3 -m loopx.cli', LOOPX_WORKBENCH_LOOPX_REGISTRY: '/r/registry.json' }), true);
 });
 
 test('the core review request opens no session and uses the dashboard\'s workspace token', () => {

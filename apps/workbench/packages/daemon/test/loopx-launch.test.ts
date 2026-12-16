@@ -371,6 +371,69 @@ test('each joined Workbench thread is recorded under the matching registered Goa
   const named = await service.join({ goalId: 'g-a', agent: 'codex', agentId: 'other' });
   assert.equal(named.coreBinding.status, 'agent_not_registered');
   assert.equal(named.coreBinding.agentId, 'other');
+  // Only a confirmed binding is kept with the conversation.
+  assert.deepEqual(service.bindings.get(first.threadId)?.coreBinding, { status: 'recorded', agentId: 'writer' });
+  assert.equal(service.bindings.get(other.threadId)?.coreBinding, undefined);
+});
+
+test('a Goal conversation that does its own work is recorded in Core when its context is built', async () => {
+  const saved = { cmd: process.env.LOOPX_WORKBENCH_LOOPX_CMD, registry: process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY };
+  // The daemon may itself run inside a Workbench session; the test owns these two variables.
+  delete process.env.LOOPX_WORKBENCH_LOOPX_CMD;
+  delete process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY;
+  const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
+  const registryFile = (goal: Record<string, unknown>) => {
+    const registry = join(mkdtempSync(join(tmpdir(), 'loopx-reg-')), 'registry.global.json');
+    writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-a', repo: granted, coordination: { registered_agents: ['claude-code'] }, ...goal }] }));
+    return registry;
+  };
+  const lane = { goalId: 'g-a', goalAgentId: 'claude-code', managedAgentId: null, goalInstanceId: null, workspace: granted,
+    permission: 'workspace_auto', basis: 'workbench' as const, source: 'launch' };
+  const manager = fakeManager();
+  Object.assign(manager.api, { references: { isSessionRetrievalEnabled: () => false } });
+  try {
+    const { service, cli, dataDir } = harness('none', { registry: registryFile({}), manager });
+    service.bindings.set('launched', lane);
+    // A conversation Core manages executes nothing of its own.
+    service.bindings.set('managed', { ...lane, goalAgentId: 'codex', managedLaunch: {} });
+    assert.doesNotMatch(await service.context('launched'), /loopx status|todo claim/, 'the session reaches no Core');
+    assert.doesNotMatch(await service.context('managed'), /loopx status|todo claim/);
+    assert.deepEqual(service.bindings.get('launched')?.coreBinding, { status: 'recorded', agentId: 'claude-code' });
+    assert.equal(service.bindings.get('managed')?.coreBinding, undefined);
+    assert.deepEqual(JSON.parse(readFileSync(cli.registry, 'utf8')).goals[0].coordination.thread_agent_bindings,
+      [{ host_surface: 'workbench', thread_id: 'launched', agent_id: 'claude-code' }]);
+    // The record survives a restart, so Core is not asked again for this conversation.
+    assert.deepEqual(new LoopxBindings(join(dataDir, 'loopx-threads.json')).get('launched')?.coreBinding, { status: 'recorded', agentId: 'claude-code' });
+
+    process.env.LOOPX_WORKBENCH_LOOPX_CMD = [process.execPath, fake].join(' ');
+    process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY = cli.registry;
+    const block = await service.context('launched');
+    assert.match(block, /loopx status --goal-id g-a/);
+    assert.match(block, /`loopx todo claim --goal-id g-a --todo-id <todo-id> --agent-id claude-code --claimed-by claude-code`/);
+    const managed = await service.context('managed');
+    assert.match(managed, /loopx status --goal-id g-a/);
+    assert.doesNotMatch(managed, /todo claim|todo complete/);
+
+    // Core that refuses is asked once per conversation, not once per message.
+    const log = join(mkdtempSync(join(tmpdir(), 'loopx-count-')), 'binds.log');
+    const counting = join(root, 'count-binds.mjs');
+    writeFileSync(counting, `import { appendFileSync } from 'node:fs'; import { spawnSync } from 'node:child_process';
+if (process.argv.includes('--execute')) appendFileSync(${JSON.stringify(log)}, 'x');
+const run = spawnSync(process.execPath, [${JSON.stringify(fake)}, ...process.argv.slice(2)], { stdio: 'inherit' });
+process.exit(run.status ?? 1);`);
+    const refused = harness('none', { registry: registryFile({ bindFailure: 'exit' }), manager });
+    refused.cli.command = [process.execPath, counting];
+    refused.service.bindings.set('refused', lane);
+    await refused.service.context('refused');
+    await refused.service.context('refused');
+    assert.equal(refused.service.bindings.get('refused')?.coreBinding, undefined);
+    assert.equal(readFileSync(log, 'utf8'), 'x');
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });
 
 test('unverified or failed Core writes keep a usable local chat without claiming registration', async () => {
