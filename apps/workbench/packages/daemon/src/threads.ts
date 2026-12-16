@@ -3188,6 +3188,8 @@ export class ThreadManager {
   }
 
   async createThread(input: {
+    /** Synchronous caller check after async validation and immediately before the first store write. */
+    beforePersist?: () => undefined;
     workMode?: WorkMode;
     speed?: string | null;
     agent: string;
@@ -3260,6 +3262,7 @@ export class ThreadManager {
       : null;
     let thread: ThreadRecord;
     try {
+      input.beforePersist?.();
       thread = this.store.createThread({
         id,
         agent: input.agent,

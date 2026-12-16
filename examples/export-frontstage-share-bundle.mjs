@@ -8,6 +8,8 @@ import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveTestPython } from "../scripts/test-python.mjs";
 import { legacyDashboardDir, legacyDashboardRelpath } from "./legacy-dashboard-paths.mjs";
+import { writePagesSitemap } from "../apps/presentation/site/scripts/seo-build-utils.mjs";
+import { siteUrl } from "../apps/presentation/site/src/page-metadata.ts";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const dashboardRelpath = legacyDashboardRelpath(repoRoot);
@@ -95,7 +97,10 @@ function run(command, args, options = {}) {
 }
 
 async function copyDashboardRoutes(siteDir) {
-  const html = await readFile(resolve(siteDir, "index.html"), "utf8");
+  const rawHtml = await readFile(resolve(siteDir, "index.html"), "utf8");
+  const html = /<meta\b[^>]*\bname=["']robots["']/i.test(rawHtml)
+    ? rawHtml
+    : rawHtml.replace("<head>", '<head>\n  <meta name="robots" content="noindex">');
   const routeDir = resolve(siteDir, "developers/projections");
   await mkdir(routeDir, { recursive: true });
   await writeFile(resolve(routeDir, "index.html"), html);
@@ -111,10 +116,12 @@ async function writeRetiredFrontstageRoutes(siteDir) {
     const routeDir = resolve(siteDir, route);
     await mkdir(routeDir, { recursive: true });
     const target = "../".repeat(route.split("/").length) + destination;
+    const canonical = new URL(destination, siteUrl).href;
     await writeFile(resolve(routeDir, "index.html"), `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
 <title>LoopX — page moved</title><meta http-equiv="refresh" content="0;url=${target}">
-<link rel="canonical" href="${target}"></head><body>
+<link rel="canonical" href="${canonical}"></head><body>
 <p>This page has moved. / 此页面已迁移。</p><a href="${target}">Continue / 继续访问</a>
 </body></html>
 `);
@@ -471,6 +478,7 @@ async function main() {
 
   if (args.restoreCasePages) {
     await copyInteractiveCasePages(siteDir);
+    await writePagesSitemap(siteDir, { repoRoot });
     return;
   }
 
@@ -498,6 +506,7 @@ async function main() {
   await copyHomepage(siteDir, args.base);
   await copyPublicSiteRoutes(siteDir);
   const interactivePages = await copyInteractiveCasePages(siteDir);
+  await writePagesSitemap(siteDir, { repoRoot });
 
   const projectionOutput = run(resolveTestPython(), [resolve(repoRoot, "examples/goal-channel-frontstage-fixture.py"), "--format", "json"], {
     capture: true,

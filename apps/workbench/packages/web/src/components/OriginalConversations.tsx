@@ -1070,11 +1070,13 @@ function AgentConversations({
   </div>;
   // The attachment records the original transfer. Core owns subsequent executor changes.
   const currentRoute = observed && observed.sessionId === selected?.sessionId ? observed : undefined;
-  const routeSlot = currentRoute ? currentRoute.subscriptionSlot : handoff?.subscriptionSlot;
+  const routeSlot = currentRoute ? currentRoute.subscriptionSlot : handoff?.destination ? undefined : handoff?.subscriptionSlot;
   const sourceTools = handoff && source && (
     <>
       <span className="managed-route">
-        <span>{currentRoute?.modelId ?? handoff.model} · {currentRoute?.effort ?? handoff.effort}</span>
+        <span>{(currentRoute ? [currentRoute.executorId, currentRoute.modelId, currentRoute.effort]
+          : handoff.destination ? [handoff.destination.executor, handoff.destination.model, handoff.destination.effort]
+            : [handoff.model, handoff.effort]).filter(Boolean).join(' · ')}</span>
         {!linked && routeSlot && <span>{t('loopx.handoff.subscription')} {routeSlot}</span>}
         {source.cadence && source.cadence.minIntervalMinutes > 0 &&
           <span className="agent-handoff-cadence">{cadenceLabel(source.cadence, { showNext: showCadenceTime })}</span>}
