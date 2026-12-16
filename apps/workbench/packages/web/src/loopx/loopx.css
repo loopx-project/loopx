@@ -1292,6 +1292,9 @@
   padding-bottom: 0;
 }
 .scroller:has(:is(.managed-goal-page, .goal-details > div:not([hidden])) > .goal-files-reader > .original-composer) { overflow: hidden; }
+/* The page keeps the Goal page's width whatever the conversation holds: a column flex item with auto margins
+   would otherwise shrink to its content. */
+.scroller:has(:is(.managed-goal-page, .goal-details > div:not([hidden])) > .goal-files-reader > .original-composer) > .managed-goal-page { width: 100%; }
 .goal-details > .managed-goal-sections { flex: none; }
 .goal-files-reader:has(> .original-composer) { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .goal-files-reader:has(> .original-composer) > .original-transcript {
