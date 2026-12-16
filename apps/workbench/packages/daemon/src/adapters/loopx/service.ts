@@ -945,11 +945,13 @@ export class LoopxService implements LoopxHooks {
         return { ...attempt.receipt, goalId, workspace, permission };
       }
       // A join with a message uses the ordinary first-turn title under the shared Goal.
-      const thread = await manager.createThread({
-        agent: input.agent, cwd: workspace, title: text ? undefined : state.title || goalId, ...threadMode(adapter, permission),
-        beforePersist: () => {
-          // Model discovery can yield to another conversation changing the shared defaults.
-          try {
+      let releaseReservation = attempt?.cancelBeforeCreate;
+      let thread;
+      try {
+        thread = await manager.createThread({
+          agent: input.agent, cwd: workspace, title: text ? undefined : state.title || goalId, ...threadMode(adapter, permission),
+          beforePersist: () => {
+            // Model discovery can yield to another conversation changing the shared defaults.
             const current = resolvePermission(workspace);
             if (current.earlier?.goalInstanceId !== earlier?.goalInstanceId || receiver(current.earlier) !== managedAgentId) {
               throw new HttpError(409, '会话绑定已变化，请重新查看会话列表', { code: 'join_binding_changed' });
@@ -957,13 +959,15 @@ export class LoopxService implements LoopxHooks {
             if (exceedsGoalPermission(permission, current.permission)) {
               throw new HttpError(409, '此 Goal 的权限已收紧，请重新加入', { code: 'permission_mismatch' });
             }
-          } catch (error) {
-            attempt?.cancelBeforeCreate();
-            throw error;
-          }
-        },
-        ...(model ? { model } : {}), ...(effort ? { effort } : {}),
-      });
+            // From here even a rejected create may have stored the thread.
+            releaseReservation = undefined;
+          },
+          ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+        });
+      } catch (error) {
+        releaseReservation?.();
+        throw error;
+      }
       this.bindings.set(thread.id, { ...binding, goalTitle: state.title, basis: 'workbench', source: 'join' });
       manager.announceLoopx(thread.id);
       manager.autoHandover.setOverride(thread.id, false);
