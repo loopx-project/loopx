@@ -449,11 +449,13 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         }
         if initial_worktree is not None:
             from .capabilities.native_chat.managed_worktree import observed_worktree
+            from .chat.endpoint_catalog import OAR_CHAT_ADAPTER_KIND, OAR_MANAGED_UNRESTRICTED_AGENT_IDS
 
             if (not managed_agent_id or not session_id or normalized_mode != CHAT_SESSION_MODE_MANAGED
-                    or normalized_agent_id != "agy-cli" or normalized_executor_endpoint_id != normalized_agent_id
-                    or normalized_adapter_kind != "oar_runtime"):
-                raise ValueError("the initial checkout requires a new managed agy Session")
+                    or normalized_agent_id not in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+                    or normalized_executor_endpoint_id != normalized_agent_id
+                    or normalized_adapter_kind != OAR_CHAT_ADAPTER_KIND):
+                raise ValueError("the initial checkout requires a new managed native CLI Session")
             target, registration, source = initial_worktree
             payload.update(managed_worktree=str(target), managed_worktree_registration=registration,
                            managed_worktree_source=source)
