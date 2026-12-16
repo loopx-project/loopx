@@ -16,11 +16,11 @@ _SNAPSHOT_DIGEST_LOCK = Lock()
 _SNAPSHOT_DIGEST_CACHE: OrderedDict[tuple[str, str | None, bytes, bytes, int], str] = OrderedDict()
 
 
-def manager_tail_marker(store, session_id, session, selection) -> str | None:
+def manager_tail_marker(store, session_id, session, selection, *, bindings=None, known=None) -> str | None:
     """Invalidate an open manager tail without reading its messages. Never a history proof."""
-    from ...chat_manager import MANAGER_CHANNEL_ID
+    from ...chat_manager import MANAGER_AGENT_GOAL_ID, MANAGER_CHANNEL_ID
 
-    if (session.get("channel_id") != MANAGER_CHANNEL_ID or session.get("session_id") != session_id
+    if (session.get("goal_id") != MANAGER_AGENT_GOAL_ID or session.get("session_id") != session_id
             or session.get("managed_agent_id") is not None or session.get("status") == "closed"
             or selection["message_order"] != "tail" or selection["message_cursor"] is not None
             or selection["turn_id"] is not None or selection["report_message_id"] is not None):
@@ -30,7 +30,31 @@ def manager_tail_marker(store, session_id, session, selection) -> str | None:
     public = store.public_session(session)
     basis = [session_id, selection["message_limit"], public["transcript_revision"],
              public["active_turn_id"], public["status"], public["updated_at"]]
-    return hashlib.sha256(json.dumps(basis, separators=(",", ":")).encode()).hexdigest()
+    if session.get("channel_id") == MANAGER_CHANNEL_ID:
+        return hashlib.sha256(json.dumps(basis, separators=(",", ":")).encode()).hexdigest()
+
+    saved = session.get("steward_context")
+    if (not bindings or not isinstance(saved, dict) or saved.get("audience") != "bound_owner"
+            or saved.get("topic_ref") or not saved.get("binding_id")):
+        return None
+    try:
+        state = bindings.read()
+        if state.get("app_steward_binding_id") != saved["binding_id"]:
+            return None
+        basis.extend([state["revision"], saved["binding_id"], session["channel_id"]])
+        marker = hashlib.sha256(json.dumps(basis, separators=(",", ":")).encode()).hexdigest()
+        # An unchanged hint only suppresses output. Reuse the manager-open
+        # authority before publishing any new page, including after revocation.
+        if marker != known:
+            current = bindings.app_steward_session()
+            if not current or any(current.get(k) != session.get(k) for k in
+                                  ("session_id", "channel_id", "steward_context")):
+                return None
+        return marker
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        # An unavailable source cannot opt into passive updates. Preserve the
+        # normal explicit history read without exposing provider diagnostics.
+        return None
 
 
 def select_client_turn(query, *, store, session_id):

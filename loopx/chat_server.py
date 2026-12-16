@@ -73,10 +73,7 @@ from .capabilities.manager_context.roundtrip import (ReturnService, parse_chat_h
 from .control_plane.goals.active_state_metadata import active_state_section_text
 from .control_plane.effect_runtime import effect_runtime_request_scope
 from .control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
-from .control_plane.status.ssh_host_catalog import (
-    SSH_HOST_CATALOG_PATH,
-    ssh_host_catalog_payload,
-)
+from .control_plane.status.ssh_host_catalog import SSH_HOST_CATALOG_PATH, ssh_host_catalog_payload
 from .chat.lark_api import (
     LarkChatRequestMixin,
     build_goal_repository_contexts as build_goal_repository_contexts,
@@ -762,13 +759,17 @@ class ChatRequestHandler(
             selection = parse_chat_history_selection(query, store=store, session_id=session_id)
             session = prepare_chat_history_session(store, session_id, selection,
                 recover_turn=self.server.runtime_controller.recover_exited_turn)
-            marker = manager_tail_marker(store, session_id, session, selection) if directory is None else None
-            if marker and marker == self.headers.get("X-LoopX-If-Manager-Tail"):
+            bindings = getattr(getattr(self.server.runtime_controller, "project_contexts", None), "conversation_bindings", None)
+            known = self.headers.get("X-LoopX-If-Manager-Tail")
+            marker = manager_tail_marker(store, session_id, session, selection,
+                bindings=bindings, known=known) if directory is None else None
+            if marker and marker == known:
                 return self._send_json({"ok": True, "session_id": session_id, "unchanged_manager_tail": marker})
+            if known and not marker and directory is None and session.get("steward_context"):
+                return self._send_error("Manager conversation changed.", status=409)
             media = self.server.private_media_history
-            contexts = getattr(self.server.runtime_controller, "project_contexts", None)
             scoped = selection["turn_id"] is not None or selection["report_message_id"] is not None
-            markers = [] if scoped else media.read(store, getattr(contexts, "conversation_bindings", None), session)
+            markers = [] if scoped else media.read(store, bindings, session)
             payload = read_chat_history_selection(
                 self.server.runtime_controller.coordination_runtime_root, store, session_id,
                 registry=self.server.registry_path, selection=selection,
@@ -777,8 +778,7 @@ class ChatRequestHandler(
                     rows, session_id, store=store, controller=self.server.runtime_controller, source=source),
                 project_provider=lambda rows: self._link_history_images(
                     session_id, session, selection, project_private_reply_history(store, session, rows)))
-            if ("session" in payload and supports_steering_images(session)
-                    and is_loopback_host(str(self.server.server_address[0]))):
+            if "session" in payload and supports_steering_images(session) and is_loopback_host(str(self.server.server_address[0])):
                 payload["session"] = {**payload["session"], "steering_images": True}
             if markers and "session" in payload:
                 payload["session"] = media.summary(payload["session"], markers)
