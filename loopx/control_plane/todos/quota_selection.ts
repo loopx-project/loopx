@@ -23,6 +23,7 @@ import type {HandoffState} from "./succession.ts";
 import {validateTodoClosureSource} from "./succession.ts";
 import {extractTriagedBacklogHygieneDigests, isCleanTodoBacklogHygieneProjection,
   projectTodoBacklogHygieneTriage} from "./backlog_hygiene.ts";
+import {reportReviewDigest} from "../presentation/report_review_binding.ts";
 
 interface Row {
   payload: JsonObject; display: JsonObject; claim: string | null;
@@ -202,7 +203,7 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
   } : null;
   const displayed = userMode ? [...open, ...actions] : open;
   const periodicReportReviewCount = userMode
-    ? actions.filter(row => String(row.payload.action_kind || "").trim() === "review_periodic_report").length
+    ? actions.filter(row => reportReviewDigest(row.payload) !== null).length
     : 0;
   const sourceComplete = request.source_open_count === source.length &&
     (request.source_complete === undefined || requireBoolean(request.source_complete, "source_complete"));

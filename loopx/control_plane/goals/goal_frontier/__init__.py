@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import re
 
 from ...agents.agent_scope import (
     agent_scope_blocking_handoff_gates,
@@ -275,7 +276,18 @@ def autonomous_replan_scope_decision(
     }
 
 
-_PASSIVE_USER_READING_QUEUE_ACTION_KINDS = frozenset({"review_periodic_report"})
+_PERIODIC_REPORT_REVIEW_BINDING_RE = re.compile(r"^periodic-report-review:r[a-f0-9]{64}$")
+
+
+def _is_bound_periodic_report_review_todo(item: PayloadView) -> bool:
+    if str(item.get("role") or "").strip().lower() != "user":
+        return False
+    if str(item.get("task_class") or "").strip() != "user_action":
+        return False
+    if str(item.get("action_kind") or "").strip() != "review_periodic_report":
+        return False
+    binding_ref = item.get("capability_binding_ref")
+    return isinstance(binding_ref, str) and bool(_PERIODIC_REPORT_REVIEW_BINDING_RE.fullmatch(binding_ref))
 
 
 def _blocking_user_open_count(summary: Payload | None) -> int:
@@ -294,7 +306,7 @@ def _frontier_owning_user_open_count(summary: Payload | None) -> int:
     if not isinstance(summary, dict) or open_count <= 0:
         return open_count
     passive_count = summary.get("periodic_report_review_open_count")
-    if isinstance(passive_count, int) and not isinstance(passive_count, bool) and passive_count > 0:
+    if isinstance(passive_count, int) and not isinstance(passive_count, bool) and passive_count >= 0:
         return max(0, open_count - passive_count)
     gate_items = summary.get("gate_open_items")
     action_items = summary.get("user_action_items")
@@ -309,7 +321,7 @@ def _frontier_owning_user_open_count(summary: Payload | None) -> int:
             return len(actionable_gates) + sum(
                 1
                 for item in actionable_actions
-                if str(item.get("action_kind") or "").strip() not in _PASSIVE_USER_READING_QUEUE_ACTION_KINDS
+                if not _is_bound_periodic_report_review_todo(item)
             )
     return open_count
 
