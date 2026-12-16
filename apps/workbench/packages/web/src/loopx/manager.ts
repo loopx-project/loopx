@@ -241,18 +241,30 @@ export async function openManagerSession(
   agentId?: string,
   hostContainer: 'antigravity' | null = detectStewardHostContainer(),
 ): Promise<ManagerSessionSnapshot & { sessionId: string }> {
-  const created = await call<{ session_id: string }>(token, '/api/loopx/api/chat/sessions', {
+  const created = await call<{ session_id: string; session?: unknown }>(token, '/api/loopx/api/chat/sessions', {
     method: 'POST',
     headers: !agentId && hostContainer ? { 'X-LoopX-Host-Container': hostContainer } : undefined,
     body: JSON.stringify({ context_kind: 'manager', ...(agentId ? { agent_id: agentId } : {}) }),
     signal,
   });
   if (!created.session_id) throw new ManagerError(502, 'bad_session_answer', 'the core did not name the manager session');
-  const snapshot = await readManagerSessionSnapshot(token, created.session_id, signal);
+  const openingChannel = created.session == null ? undefined : requireManagerChannel(created.session, created.session_id);
+  const snapshot = await readManagerSessionSnapshot(token, created.session_id, signal, { openingChannel });
   return {
     sessionId: created.session_id,
     ...snapshot,
   };
+}
+
+function requireManagerChannel(raw: unknown, sessionId: string, expected?: string): string {
+  const session = objectRow(raw);
+  const channel = session.channel_id;
+  if (session.session_id !== sessionId || session.goal_id !== 'loopx-manager'
+      || session.status === 'closed' || session.managed_agent_id != null
+      || typeof channel !== 'string' || !channel.trim() || expected && channel !== expected) {
+    throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');
+  }
+  return channel;
 }
 
 function requireGoalCoordinator(raw: unknown, sessionId: string, goalId: string) {
@@ -751,13 +763,15 @@ export async function readManagerSessionSnapshot(
   token: string | undefined,
   sessionId: string,
   signal?: AbortSignal,
-  options: { limit?: number; cursor?: string | null; goalId?: string; afterTurnId?: string } = {},
+  options: { limit?: number; cursor?: string | null; goalId?: string; afterTurnId?: string; openingChannel?: string } = {},
 ): Promise<ManagerSessionSnapshot> {
   const basePath = `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}`;
   const params = managerHistoryQuery(options);
   let snapshot: Record<string, unknown>;
   try {
-    snapshot = await call<Record<string, unknown>>(token, `${basePath}?${params}`, { signal });
+    snapshot = await call<Record<string, unknown>>(token, `${basePath}?${params}`, {
+      signal, ...(options.openingChannel && { priority: 'high' }),
+    });
   } catch (cause) {
     // Older Core services predating `message_order=tail` return HTTP 400; fall back gracefully once.
     if (!params.has('message_cursor') && cause instanceof ManagerError && cause.status === 400) {
@@ -768,6 +782,18 @@ export async function readManagerSessionSnapshot(
   }
   if (options.goalId) requireGoalCoordinator(snapshot.session, sessionId, options.goalId);
   const active = parseManagerActiveTurn(sessionId, snapshot);
+  if (!options.goalId && (options.openingChannel || objectRow(snapshot.session).goal_id === 'loopx-manager')) {
+    const channel = requireManagerChannel(snapshot.session, sessionId, options.openingChannel);
+    // Older paged Core versions lack the private marker. Re-check the selected
+    // original through the read-only entry, never by opening another session.
+    if (channel !== 'manager' && !tailMarker(snapshot)) {
+      const target = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/app-steward', { signal, cache: 'no-store' });
+      if (snapshot.manager_tail !== undefined || target.ok !== true || target.session_id !== sessionId
+          || typeof target.binding_id !== 'string' || !target.binding_id.trim()) {
+        throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');
+      }
+    }
+  }
   if (options.afterTurnId && !options.goalId && active && active.turnId !== options.afterTurnId
     && !isManagerTail(sessionId, snapshot, active)) {
     throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');

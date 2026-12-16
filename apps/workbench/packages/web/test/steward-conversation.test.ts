@@ -2150,3 +2150,61 @@ test('bound steward refreshes require a current Core marker for this session', a
   body = { ...page, manager_tail: undefined, session: { ...session, channel_id: 'manager' } };
   assert.ok(await refreshManagerTail(undefined, 'lobby', signal), 'legacy local managers stay compatible');
 });
+
+test('only a verified private first page can open the steward when the binding changes during a read', async ctx => {
+  const session = { session_id: 'lobby', channel_id: 'private', goal_id: 'loopx-manager', status: 'ready' };
+  const page = { ok: true, session, messages: [{ role: 'agent', text: 'Draft review' }] };
+  const target = { ok: true, session_id: 'lobby', binding_id: 'active' };
+  let selected: unknown = target;
+  let response: unknown = page;
+  const seen: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    const path = url.split('/').at(-1)!.split('?')[0];
+    seen.push(path);
+    if (path === 'sessions') return json({ session_id: session.session_id, session });
+    if (path === 'app-steward') return json(selected);
+    return json(response);
+  });
+  response = { ...page, manager_tail: 'b'.repeat(64) };
+  assert.equal((await openManagerSession('reader')).messages[0].text, 'Draft review');
+  assert.deepEqual(seen.splice(0), ['sessions', 'lobby']);
+  response = page;
+  assert.equal((await openManagerSession('reader')).messages[0].text, 'Draft review');
+  assert.deepEqual(seen.splice(0), ['sessions', 'lobby', 'app-steward']);
+  for (selected of [{ ...target, binding_id: null }, { ...target, session_id: 'other' }, { ok: false }]) {
+    await assert.rejects(openManagerSession('reader'), ManagerError);
+  }
+  selected = target;
+  for (const change of [{ session_id: 'other' }, { channel_id: 'manager' }, { goal_id: 'other' }, { status: 'closed' }]) {
+    response = { ...page, session: { ...session, ...change }, manager_tail: 'b'.repeat(64) };
+    await assert.rejects(openManagerSession('reader'), ManagerError);
+  }
+});
+
+test('a stale retry cannot replace another reader or release its first-page priority', async ctx => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const reads: ((value: Response) => void)[] = [];
+  const ready: string[] = [];
+  let attempt = 0;
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/sessions')) return ++attempt === 1
+      ? new Response('{}', { status: 503 }) : json({ session_id: 'main' });
+    if (url.includes('/sessions/main?')) return new Promise<Response>(resolve => reads.push(resolve));
+    return json({});
+  });
+  const page = (user: string) => createElement(StewardPage, { token: user, failure: null, onOpened: () => ready.push(user) });
+  const response = (text: string) => json({ messages: [{ role: 'agent', text }] });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(page('first'), { createNodeMock: () => ({ scrollIntoView() {} }) }); await tick(); });
+  ctx.after(async () => { await act(async () => ui.unmount()); });
+  assert.deepEqual(ready, ['first'], 'an open error releases the board');
+  await act(async () => { ui.root.findByProps({ className: 'steward-chat-failure-actions' }).findAllByType('button')[0].props.onClick(); await tick(); });
+  await act(async () => { ui.update(page('second')); await tick(); });
+  assert.equal(reads.length, 2);
+  assert.deepEqual(ready, ['first']);
+  await act(async () => { reads[1](response('Current answer')); await tick(); });
+  await act(async () => { reads[0](response('Stale answer')); await tick(); });
+  assert.deepEqual(ready, ['first', 'second']);
+  assert.match(JSON.stringify(ui.toJSON()), /Current answer/);
+  assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Stale answer/);
+});

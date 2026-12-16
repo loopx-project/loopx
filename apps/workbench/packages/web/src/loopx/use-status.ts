@@ -71,8 +71,8 @@ export function useGoalDialogs(read: Pick<ReturnType<typeof useLoopxStatus>, 'st
 
 /** Give the visible conversation first use of the browser's connection pool.
  * A failed, missing or slow reader must never prevent the board from loading. */
-export function useConversationOpening(sessionId: string | null) {
-  const request = useMemo(() => sessionId ? { sessionId } : null, [sessionId]);
+export function useConversationOpening(owner: string | object | null) {
+  const request = useMemo(() => owner ? {} : null, [owner]);
   const [settled, setSettled] = useState<typeof request>(null);
   const pending = request !== null && request !== settled;
   const finish = useCallback(() => setSettled(request), [request]);
@@ -201,7 +201,7 @@ export function useStewardLedger(api: Pick<Api, 'demo' | 'stewardLedger'>, token
   }, [scope]);
   const stewardLedger = result?.scope === scope ? result.snapshot : null;
   const initial = useRef<(() => void) | null>(null);
-  const deferLedger = !onSteward && (!threadsKnown || opening && !stewardLedger);
+  const deferLedger = onSteward ? opening : !threadsKnown || opening && !stewardLedger;
   useEffect(() => {
     const active = ledger.current;
     if (deferLedger || !active) return;
