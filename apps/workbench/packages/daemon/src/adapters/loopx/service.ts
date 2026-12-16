@@ -11,6 +11,7 @@ import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor,
 import { imagePathNote } from '../../attachments.js';
 import { goalContextBlock } from './context.js';
 import { applyProposal, boundedVisibleText, defaultGoalTitle, CoreError, coreJson, fitsManagedObjective, goalLocale, managedLaunchLimits, grantedWorkspaces, loadProposal, previewGoalCreate, recordWorkbenchThreadBinding, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
+import { reserveJoin } from './join-receipt.js';
 import { AttachedSessions, handoffHost, nativeHost } from './attached-sessions.js';
 import { ManagedSessions, localCore, type ManagedAddress } from './managed-sessions.js';
 import { AgentHandoff } from './agent-handoff.js';
@@ -901,22 +902,41 @@ export class LoopxService implements LoopxHooks {
     const workspace = await this.resolveGoalWorkspace(goalId, [input.cwd]);
     try {
       const text = typeof input.text === 'string' ? input.text.trim() : '';
-      // A join with a message uses the ordinary first-turn title under the shared Goal.
-      const thread = await manager.createThread({
-        agent: input.agent, cwd: workspace, title: text ? undefined : state.title || goalId, ...threadMode(adapter, permission),
-        ...(typeof input.model === 'string' && input.model ? { model: input.model } : {}),
-        ...(typeof input.effort === 'string' && input.effort ? { effort: input.effort } : {}),
-      });
       const namedManagedAgentId = typeof input.managedAgentId === 'string' && input.managedAgentId.trim()
         ? input.managedAgentId.trim()
         : (typeof input.agentId === 'string' && input.agentId.trim() ? input.agentId.trim() : null);
       const managedAgentId = namedManagedAgentId ?? (earlier?.goalAgentId === goalAgentId ? earlier.managedAgentId : null);
-      this.bindings.set(thread.id, { goalId, goalAgentId, managedAgentId, goalInstanceId: earlier?.goalInstanceId ?? null, workspace, permission, goalTitle: state.title, basis: 'workbench', source: 'join' });
+      const goalInstanceId = earlier?.goalInstanceId ?? null;
+      const model = typeof input.model === 'string' && input.model ? input.model : undefined;
+      const effort = typeof input.effort === 'string' && input.effort ? input.effort : undefined;
+      const binding = { goalId, goalAgentId, managedAgentId, goalInstanceId, workspace, permission };
+      const attempt = input.clientRequestId === undefined ? undefined : reserveJoin(this.deps.dataDir, input.clientRequestId, {
+        ...binding, registry: this.cli.registry, agent: input.agent, model, effort, text,
+      });
+      if (attempt?.receipt) {
+        const { threadId } = attempt.receipt;
+        const current = this.bindings.get(threadId);
+        const thread = manager.threadView(threadId);
+        if (!current || current.goalMissing || current.goalId !== goalId || current.goalInstanceId !== goalInstanceId
+          || current.goalAgentId !== goalAgentId || current.managedAgentId !== managedAgentId || current.workspace !== workspace
+          || current.permission !== permission || thread.agent !== input.agent || thread.cwd !== workspace) {
+          throw new HttpError(409, '上次创建的会话绑定已变化，请重新查看会话列表', { code: 'join_binding_changed' });
+        }
+        return { ...attempt.receipt, goalId, workspace, permission };
+      }
+      // A join with a message uses the ordinary first-turn title under the shared Goal.
+      const thread = await manager.createThread({
+        agent: input.agent, cwd: workspace, title: text ? undefined : state.title || goalId, ...threadMode(adapter, permission),
+        ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+      });
+      this.bindings.set(thread.id, { ...binding, goalTitle: state.title, basis: 'workbench', source: 'join' });
       manager.announceLoopx(thread.id);
       manager.autoHandover.setOverride(thread.id, false);
       const coreBinding = await recordWorkbenchThreadBinding(this.cli, goalId, thread.id, managedAgentId || goalAgentId);
       const started = text ? await manager.startTurn(thread.id, { text, fromUser: true } as never) : null;
-      return { threadId: thread.id, goalId, workspace, permission, coreBinding, ...(started && 'turnId' in started ? { turnId: started.turnId } : {}) };
+      const receipt = { threadId: thread.id, coreBinding, ...(started && 'turnId' in started ? { turnId: started.turnId } : {}) };
+      attempt?.complete(receipt);
+      return { ...receipt, goalId, workspace, permission };
     } catch (err) { return this.fail(err); }
   }
 

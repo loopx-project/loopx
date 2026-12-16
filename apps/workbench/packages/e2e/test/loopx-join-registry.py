@@ -71,11 +71,16 @@ def test_join_registry_encodings_preserve_root_and_read_only(authority, tmp_path
     assert status.returncode == 0, status.stderr or status.stdout
     assert json.loads(status.stdout)["run_history"]["goals"][0]["registry_member"] is True
     base = {"goalId": "goal-a", "agent": "codex"}
+    intent = {**base, "clientRequestId": "join-registry-attempt"}
     result = join_http(tmp_path, registry, [project.parent, tmp_path], [
-        {**base, "permission": "workspace_auto"}, {**base, "cwd": str(tmp_path)}, base,
+        {**intent, "permission": "workspace_auto"}, {**intent, "cwd": str(tmp_path)}, intent,
+        intent, {**intent, "text": "Changed"}, {**intent, "permission": "workspace_auto"},
     ])
-    denied, mismatch, joined = result["responses"]
+    denied, mismatch, joined, replay, changed, still_denied = result["responses"]
     assert joined["status"] == 200, joined
+    assert replay == joined
+    assert (changed["status"], changed["body"]["code"]) == (409, "join_unconfirmed")
+    assert still_denied == denied
     assert (denied["status"], denied["body"]["code"]) == (409, "permission_mismatch")
     assert (mismatch["status"], mismatch["body"]["code"]) == (409, "workspace_mismatch")
     assert joined["body"]["workspace"] == str(project.resolve())
