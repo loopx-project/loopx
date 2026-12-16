@@ -50,7 +50,8 @@ def retry_candidate(
     native = (prior.get("response") or {}).get("native_loopx") or {}
     preparing = prior.get("status") == "failed" and prior.get("error_code") == "model_auth_unavailable"
     if not preparing and (prior.get("status") != "completed" or native.get("ok") is not False
-            or not (native.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code)
+            or not (native.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code,
+                                                 "stale_goal_authority")
                     or native.get("result_kind") == "host_failure")):
         return None, prior
     if operation.endswith((ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX, ADVANCEMENT_ADMISSION_RETRY_SUFFIX)):
@@ -174,6 +175,55 @@ def _settled_selection_events(
     )
 
 
+def _refused_launch_facts(
+    registry: Path, root: Path, request: Mapping[str, Any], key: str,
+) -> dict[str, Any] | None:
+    """Correlate a refused launch with its exact Turn and independent settlement readback."""
+    from ...cli_commands.turn_settlement_probes import read_original_settlement
+    from ...control_plane.effect_program import SettlementIdentity
+    from ...control_plane.turn_driver.journal_store import (
+        find_loopx_turn_keys_by_instance, load_turn_journal, turn_journal_path,
+    )
+
+    actor = request["actor"]
+    goal, agent = actor["goal_id"], actor["agent_id"]
+    instance = request["turn_instance_id"]
+    try:
+        keys = find_loopx_turn_keys_by_instance(
+            root, goal_id=goal, agent_id=agent, turn_instance_ids=[instance, instance + ".replan"],
+        )
+        if keys != {instance: key, instance + ".replan": None}:
+            return None
+        journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
+        if (not journal or journal["turn_key"] != key or journal["host"]["kind"] != request["host"]
+                or journal["host"]["executable"] != "built-in" or journal.get("host_attempt_usage") != {}):
+            return None
+        plan = journal["plan"]
+        bound = SettlementIdentity(goal, agent, request["todo_id"], instance)
+        if (plan["transaction"]["settlement_plan"]["identity"] != bound.as_dict()
+                or (plan.get("goal_ref") or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
+            return None
+        evidence = read_original_settlement(
+            runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"), settlement_identity=bound,
+        )
+        if evidence.identity.value != bound or evidence.replay_phase is None:
+            return None
+        return {
+            "turn_key": key, "attempts": journal["host_attempt_count"],
+            "result_present": any(k in journal for k in (
+                "host_result", "host_failure", "host_session_candidate", "native_revert_anchor",
+                "task_validation", "receipt", "effect_attempts", "settlement_result", "controller_observation",
+            )),
+            "settlement_phase": evidence.replay_phase.value,
+            "recorded": any(row is not None for row in (
+                evidence.writeback_run, evidence.writeback_event, evidence.spend_run, evidence.spend_event,
+                evidence.completion_event, evidence.supersede_event,
+            )),
+        }
+    except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+        return None
+
+
 def recovery_probe(
     service: Any, actor: dict[str, Any], *, todo_id: str | None = None,
     watch: dict[str, Any] | None = None, choices: dict[str, str] | None = None,
@@ -210,6 +260,8 @@ def recovery_probe(
         )
         preparing = prior.get("status") == "failed"
         native = (prior.get("response") or {}).get("native_loopx") or {}
+        refused = (native.get("error_code") == "stale_goal_authority" and bool(todo_id)
+                   and not preparing and choices is None and watch is None and obligation is None)
         # A missing/extra event or any upstream start leaves the original attempt in place.
         if preparing:
             kinds = [e.get("kind") for e in events]
@@ -217,19 +269,27 @@ def recovery_probe(
                     or events[-1]["payload"].get("error_code") != prior.get("error_code")):
                 return False
         elif (not _only_selection_or_preparation(events, native)
-              or classify_native_payload_effects(native) != "zero_write" or not _unmodified_turn_start(native)
+              or classify_native_payload_effects(native) != ("unknown" if refused else "zero_write")
+              or not _unmodified_turn_start(native)
               or events[-1].get("payload") != {"response": prior.get("response")}):
             return False
-        _, root = native_goal_source(service.controller, actor["goal_id"])
+        registry, root = native_goal_source(service.controller, actor["goal_id"])
         if root is None:
             return False
         key = native.get("resume_turn_key")
-        journal = _inspect_turn_native_journals(root, actor=actor, turn=prior,
-            attempt_turn_instance_id=request["turn_instance_id"], primary_resume_keys=[key] if key else [],
-            replan_resume_keys=[], exact_attempt=True)
+        launch = None
+        if refused:
+            if (not isinstance(key, str) or registry is None or
+                    (launch := _refused_launch_facts(registry, root, request, key)) is None):
+                return False
+            journal = "unknown"  # Never reclassify an interrupted journal as a terminal failure.
+        else:
+            journal = _inspect_turn_native_journals(root, actor=actor, turn=prior,
+                attempt_turn_instance_id=request["turn_instance_id"], primary_resume_keys=[key] if key else [],
+                replan_resume_keys=[], exact_attempt=True)
         inspection = None
         idle_thread = None
-        if obligation and journal == "zero_write" and key:
+        if key and (launch or (obligation and journal == "zero_write")):
             inspection = inspect_loopx_turn_journal(root, goal_id=actor["goal_id"],
                 agent_id=actor["agent_id"], turn_key=key, retry_failed=True)
             session = service.store.load_session(sid) or {}
@@ -257,6 +317,7 @@ def recovery_probe(
             "error_code", "agent_selection", "receipt", "resume_turn_key", "quota_slot_spend_count",
         ) if k in native}}
         result = service.admit(request, continuation_retry={"prior": observed, "cooled": True,
+            **({"refused_launch": launch, "observation": native.get("journal_observation")} if launch else {}),
             "before_start": True, "journal": journal, "inspection": inspection, "obligation": obligation,
             "idle_thread": idle_thread})
         return result.get("retry_allowed") is True

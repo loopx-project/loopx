@@ -1,0 +1,79 @@
+"""Qualify an automatic start refusal against real Chat, Turn and Quota state."""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta
+
+import pytest
+
+from loopx import codex_app_thread_activity
+from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_retry
+from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
+from test_managed_progress_recovery import _managed_progress
+from test_native_steward_private import finish, steward as steward_fixture
+
+steward = steward_fixture
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_refused_managed_launch_requires_independent_idle_evidence(steward, tmp_path, monkeypatch, provider):
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+
+    def refuse(adapter, *args, **kwargs):
+        with adapter.session._launch_guard():
+            raise FirstPartyHostRuntimeRejected("stale_goal_authority")
+
+    def starts():
+        return sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes().splitlines())
+
+    before = starts()
+    with monkeypatch.context() as patch:
+        patch.setattr(CodexAppServerAdapter, "start_native_task_turn", refuse)
+        refused = finish(runtime, continuation.advance_idle_session(service, actor))
+    original = refused["response"]["native_loopx"]
+    assert original.get("error_code") == "stale_goal_authority", sorted(original)
+    assert original["journal_observation"]["recovery_decision"]["reason"] == "host_outcome_unknown"
+    assert refused["loopx_request"]["todo_id"] == task
+    assert starts() == before
+    assert continuation.advance_idle_session(service, actor) is None
+    monkeypatch.setattr(managed_retry, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
+    session = store.load_session(sid)
+    thread = session["upstream_thread_id"]
+    trace = tmp_path / "observations.jsonl"
+    monkeypatch.setattr(codex_app_thread_activity, "indexed_active_codex_rollout",
+                        lambda home, selected: trace if selected == thread else None)
+    start = datetime.fromisoformat(refused["created_at"])
+
+    def record(seconds, kind, **fields):
+        return json.dumps({"timestamp": (start + timedelta(seconds=seconds)).isoformat(),
+                           "type": "session_meta" if kind == "session_meta" else "event_msg",
+                           "payload": {"type": kind, **fields}}) + "\n"
+
+    history = (record(-10, "session_meta", id=thread) + record(-5, "task_started", turn_id="old")
+               + record(-3, "task_complete", turn_id="old"))
+    trace.write_text(history + record(0, "task_started", turn_id="lost"))
+    assert continuation.advance_idle_session(service, actor) is None
+    assert starts() == before
+    trace.write_text(history)
+    operation = refused["client_turn_id"].removeprefix("managed.")
+    probe = managed_retry.recovery_probe(service, actor, todo_id=task)
+    assert probe(operation, refused)
+    assert not probe(operation, {**refused, "_automatic_continuation": False})
+    with monkeypatch.context() as patch:
+        from loopx.control_plane.turn_driver import journal_store
+
+        load = journal_store.load_turn_journal
+        for change in ({"host_attempt_usage": {"1": {}}}, {"host_result": {}}, {"host_attempt_count": 2}):
+            patch.setattr(journal_store, "load_turn_journal", lambda path, delta=change: {**load(path), **delta})
+            assert not probe(operation, refused)
+    retry = continuation.advance_idle_session(service, actor)
+    assert retry, continuation.continuation_status(runtime, store.load_session(sid))
+    assert retry["client_turn_id"] == refused["client_turn_id"] + ".precommit-retry"
+    recovered = finish(runtime, retry)["response"]["native_loopx"]
+    assert recovered["status"] == "committed" and recovered["quota_slot_spend_count"] == 1
+    assert managed_retry.retry_candidate(store, actor, operation, refused, probe)[0] is None
+    assert starts() == before + 1
+    assert store.load_turn(sid, refused["turn_id"])["response"]["native_loopx"] == original
