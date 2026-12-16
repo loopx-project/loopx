@@ -22,20 +22,20 @@ class ManagerTail:
     digest: str
     binding_revision: int | None = None
 
-    def publish(self, payload, session, bindings) -> bool:
+    def publish(self, payload, session, bindings, *, recheck=None) -> bool:
         """Finish the read against the same private grant, after page projection."""
         if self.binding_revision is not None:
             rendered = payload.get("session")
-            if not isinstance(rendered, dict) or not self._current(rendered, session, bindings):
+            if not isinstance(rendered, dict) or not self._current(rendered, session, bindings, recheck):
                 return False
         payload["manager_tail"] = self.digest
         return True
 
-    def _current(self, rendered, session, bindings) -> bool:
+    def _current(self, rendered, session, bindings, recheck) -> bool:
         try:
             # Manager open already fences the fresh session and rechecks the
             # grant. Also reject a deselect/reselect during this history read.
-            current = bindings.app_steward_session()
+            current = (recheck or bindings.app_steward_session)()
             identity = ("session_id", "channel_id", "goal_id", "managed_agent_id")
             if not current or current.get("steward_context") != session.get("steward_context"):
                 return False
@@ -45,6 +45,28 @@ class ManagerTail:
             return bindings.read()["revision"] == self.binding_revision
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             return False
+
+
+class StewardPageChanged(ValueError):
+    """The first page no longer matches the selected conversation."""
+
+
+def open_steward_page(controller, render, result, selected, recheck):
+    """Opt-in first page, using the same projection and publication fence as GET."""
+    from .roundtrip import parse_chat_history_selection, prepare_chat_history_session
+
+    store = controller.store
+    sid = selected["session_id"]
+    bindings = controller.project_contexts.conversation_bindings
+    selection = parse_chat_history_selection({"message_limit": ["30"], "message_order": ["tail"]})
+    session = prepare_chat_history_session(store, sid, selection, recover_turn=controller.recover_exited_turn)
+    marker = manager_tail_marker(store, sid, session, selection, bindings=bindings)
+    if not marker or marker.binding_revision is None or session.get("steward_context") != selected.get("steward_context"):
+        raise StewardPageChanged()
+    page = render(sid, session, selection, bindings)
+    if not marker.publish(page, selected, bindings, recheck=recheck):
+        raise StewardPageChanged()
+    result["history"] = page
 
 
 def manager_tail_marker(store, session_id, session, selection, *, bindings=None) -> ManagerTail | None:
