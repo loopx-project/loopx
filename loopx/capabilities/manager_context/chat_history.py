@@ -16,6 +16,23 @@ _SNAPSHOT_DIGEST_LOCK = Lock()
 _SNAPSHOT_DIGEST_CACHE: OrderedDict[tuple[str, str | None, bytes, bytes, int], str] = OrderedDict()
 
 
+def manager_tail_marker(store, session_id, session, selection) -> str | None:
+    """Invalidate an open manager tail without reading its messages. Never a history proof."""
+    from ...chat_manager import MANAGER_CHANNEL_ID
+
+    if (session.get("channel_id") != MANAGER_CHANNEL_ID or session.get("session_id") != session_id
+            or session.get("managed_agent_id") is not None or session.get("status") == "closed"
+            or selection["message_order"] != "tail" or selection["message_cursor"] is not None
+            or selection["turn_id"] is not None or selection["report_message_id"] is not None):
+        return None
+    # Observe before rendering. An append racing this read can cause an extra refresh,
+    # but the prior page can never acknowledge a revision newer than its messages.
+    public = store.public_session(session)
+    basis = [session_id, selection["message_limit"], public["transcript_revision"],
+             public["active_turn_id"], public["status"], public["updated_at"]]
+    return hashlib.sha256(json.dumps(basis, separators=(",", ":")).encode()).hexdigest()
+
+
 def select_client_turn(query, *, store, session_id):
     """Resolve a lost POST acknowledgement within one Session before any recovery or paging."""
     clients = query["client_turn_id"]

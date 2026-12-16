@@ -16,6 +16,7 @@ const {
   ManagerError,
   detectStewardHostContainer,
   openManagerSession,
+  readManagerSessionSnapshot,
   selectUnconfiguredStewardAutoRecovery,
   switchManagerAgent,
 } = await import('../src/loopx/manager.js');
@@ -1975,4 +1976,154 @@ test('a live steward answer follows the tail without pulling a reader out of an 
   assert.equal(scroller.scrollTop, 4300);
   await act(async () => { toggle().props.onClick(); });
   assert.equal(resize, undefined);
+});
+
+test('settled board refreshes follow only the visible manager tail, retaining drafts and leaving older reading alone', async ctx => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  ctx.after(() => {
+    if (ui) act(() => ui.unmount());
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+  let visible = 'visible';
+  let now = 10_000;
+  ctx.mock.method(Date, 'now', () => now);
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: {
+    get visibilityState() { return visible; }, addEventListener() {}, removeEventListener() {},
+  } });
+  ctx.after(() => {
+    if (prior) Object.defineProperty(globalThis, 'document', prior);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  const marker = 'a'.repeat(64);
+  const session = { session_id: 'main', channel_id: 'manager', status: 'ready' };
+  const record = (n: number) => ({ role: 'agent', message_id: 'm' + n, text: 'Report ' + n });
+  const initial = Array.from({ length: 30 }, (_, i) => record(i + 1));
+  const page = (n: number) => ({ ok: true, session, manager_tail: marker,
+    message_page: { order: 'tail', offset: n - 30, total: n },
+    messages: n === 30 ? initial : [...initial.slice(1), record(n)],
+  });
+  const reads: (string | null)[] = [];
+  const streams: string[] = [];
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  let pending!: (response: Response) => void;
+  ctx.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (String(path).endsWith('/sessions')) return json({ session_id: 'main' });
+    const pathname = new URL(String(path), location.origin).pathname;
+    if (pathname.endsWith('/events')) {
+      streams.push(pathname);
+      return new Response(new ReadableStream({ start(controller) {
+        stream = controller;
+      } }));
+    }
+    assert.match(path, /sessions\/main\?message_limit=30&message_order=tail$/);
+    reads.push(new Headers(init.headers).get('X-LoopX-If-Manager-Tail'));
+    if (reads.length === 1) return json(page(30));
+    return new Promise<Response>(resolve => { pending = resolve; });
+  });
+  const box = { scrollHeight: 500, clientHeight: 200, scrollTop: 300,
+    getBoundingClientRect: () => ({ top: 0, bottom: 0 }),
+    style: { setProperty() {}, getPropertyValue: () => '0' } };
+  let followed = 0;
+  let anchored = false;
+  const onRefreshSurface = () => {};
+  const view = () => createElement(StewardPage, { token: 'global', failure: null, onRefreshSurface,
+    surface: { generatedAt: String(now), inlineCards: [], inProgress: [], stewardReviewing: [], concerns: [], followups: [],
+      counts: { needsYou: 0, inProgress: 0, stewardReviewing: 0, openConcerns: 0, dueFollowups: 0 } },
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(view(), { createNodeMock: () => ({ ...box, get scrollTop() { return box.scrollTop; },
+      getBoundingClientRect() {
+        if (anchored) { box.scrollTop = 222; anchored = false; }
+        return box.getBoundingClientRect();
+      },
+      scrollIntoView() { followed++; box.scrollTop = 300; } }) });
+    await tick();
+  });
+  const pulse = async () => { now += 4000; await act(async () => { ui.update(view()); await tick(); }); };
+  const finish = async (body: object) => { await act(async () => { pending(json(body)); await tick(); }); };
+  const editor = () => ui.root.findByType('textarea').props;
+  await act(async () => { editor().onChange({ target: { value: 'Not sent' } }); });
+  visible = 'hidden';
+  await pulse();
+  visible = 'visible';
+  box.scrollTop = 175;
+  await pulse();
+  assert.deepEqual(reads, [null]);
+  box.scrollTop = 300;
+  await pulse();
+  await pulse();
+  assert.deepEqual(reads, [null, marker]);
+  await finish({ ok: true, session_id: 'main', unchanged_manager_tail: marker });
+  await pulse();
+  await finish({ ...page(31), session: { ...session, session_id: 'other' } });
+  await pulse();
+  box.scrollTop = 175;
+  await finish(page(31));
+  assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Report 31/);
+  box.scrollTop = 300;
+  const priorScrolls = followed;
+  await pulse();
+  anchored = true;
+  await finish(page(31));
+  anchored = false;
+  assert.match(JSON.stringify(ui.toJSON()), /Report 31/);
+  assert.ok(followed > priorScrolls, 'the last message changed even though there are still 30 rows');
+  assert.equal(editor().value, 'Not sent');
+  await pulse();
+  await finish({ ...page(32), active_turn: { turn_id: 'incoming', events_url: '/api/chat/sessions/other/turns/incoming/events' } });
+  assert.equal(streams.length, 0);
+  await pulse();
+  await finish({ ...page(31), active_turn: { turn_id: 'incoming', status: 'running' } });
+  assert.equal(streams.length, 1);
+  await pulse();
+  assert.equal(reads.length, 7);
+  await act(async () => { stream.close(); await tick(); });
+  const whenSettling = followed;
+  anchored = true;
+  const successor = {
+    ...page(32), manager_tail: 'b'.repeat(64),
+    session: { ...session, status: 'busy', active_turn_id: 'successor' },
+    active_turn: { turn_id: 'successor', status: 'running' },
+  };
+  await finish(successor);
+  anchored = false;
+  assert.match(JSON.stringify(ui.toJSON()), /Report 32/);
+  assert.ok(followed > whenSettling);
+  assert.deepEqual(streams, [
+    '/api/loopx/api/chat/sessions/main/turns/incoming/events',
+    '/api/loopx/api/chat/sessions/main/turns/successor/events',
+  ]);
+  const readsDuringStream = reads.length;
+  await pulse();
+  assert.equal(reads.length, readsDuringStream);
+  await act(async () => { stream.close(); await tick(); });
+  // A delayed release can still list the stream we just finished.
+  await finish(successor);
+  assert.equal(streams.length, 2);
+  await pulse();
+  assert.equal(reads.at(-1), successor.manager_tail);
+  await finish(page(33));
+  assert.match(JSON.stringify(ui.toJSON()), /Report 33/);
+  assert.equal(editor().value, 'Not sent');
+});
+
+
+test('settlement never follows an external turn from a different session or mismatched stream', async ctx => {
+  const session = { session_id: 'main', channel_id: 'manager', status: 'busy', active_turn_id: 'next' };
+  const active = { turn_id: 'next', status: 'running' };
+  const source = { ok: true, messages: [], session, active_turn: active };
+  for (const body of [
+    { ...source, session: { ...session, session_id: 'other' } },
+    { ...source, session: { ...session, active_turn_id: 'another' } },
+    { ...source, active_turn: { ...active, events_path: '/api/chat/sessions/other/turns/next/events' } },
+  ]) {
+    const request = ctx.mock.method(globalThis, 'fetch', async () => json(body));
+    await assert.rejects(readManagerSessionSnapshot(undefined, 'main', undefined, { afterTurnId: 'previous' }),
+      (error: unknown) => error instanceof ManagerError && error.status === 409);
+    request.mock.restore();
+  }
 });
