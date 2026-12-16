@@ -1,13 +1,16 @@
 import { useEffect, useState } from 'react';
 import { t } from '../i18n';
-import { bridgeExecutors, bridgeModels, readStewardModel, saveStewardModel } from '../loopx/executor-model';
+import {
+  bridgeExecutorOptions, bridgeModels, readStewardExecutorCatalog, readStewardModel, saveStewardModel,
+  validateStewardPool, type ExecutorOption, type StewardExecutorCatalog,
+} from '../loopx/executor-model';
 import { connectLarkBridge, type LarkBridgeConnection, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
 import { getLoopxHostId } from '../loopx/host-url';
 import { IconCheck, IconChevron } from './icons';
 import { SettingsSection, usePageDraft } from './PageNavigation';
 import { Popover } from './Popover';
 
-type Option = { value: string; label: string };
+type Option = { value: string; label: string; hint?: string; disabled?: boolean };
 function Field({ label, options, value, select }: {
   label: string; options: Option[]; value: string; select: (next: string) => void;
 }) {
@@ -17,12 +20,29 @@ function Field({ label, options, value, select }: {
     <Popover label={label} triggerLabel={label + ' · ' + display} triggerClassName="bridge-model-choice"
       disabled={!options.length} trigger={<><span>{display || '—'}</span><IconChevron size={14} /></>}>
       {close => options.map(item => <button type="button" className="pop-item compact" key={item.value}
-        role="menuitemradio" aria-checked={value === item.value} onClick={() => { select(item.value); close(); }}>
-        <span className="pop-item-label">{item.label}</span>
+        role="menuitemradio" aria-checked={value === item.value} disabled={item.disabled}
+        onClick={() => { select(item.value); close(); }}>
+        <span className="pop-item-text">
+          <span className="pop-item-label">{item.label}</span>
+          {item.hint && <span className="pop-item-hint">{item.hint}</span>}
+        </span>
         {value === item.value && <span className="pop-item-check"><IconCheck size={16} /></span>}
       </button>)}
     </Popover>
   </div>;
+}
+
+function executorHint(row: ExecutorOption): string {
+  if (row.status === 'uninstalled' && row.executable) return t('loopx.bridge.executorNotInstalled', row.executable);
+  if (row.status === 'unconfigured' && row.environmentVariable) return t('loopx.bridge.executorUnconfigured', row.environmentVariable);
+  if (row.status === 'restricted') return t('loopx.bridge.executorManagedGoalOnly');
+  return t('loopx.bridge.executorUnavailable');
+}
+
+function policyLabel(value: string): string {
+  return value === 'preferred' ? t('loopx.bridge.policyPreferred')
+    : value === 'pinned' ? t('loopx.bridge.policyPinned')
+    : value === 'flexible' ? t('loopx.bridge.policyFlexible') : value;
 }
 
 type HostProps = { token?: string; hostId: string | null };
@@ -42,11 +62,16 @@ type EditorProps = HostProps & ({
   onBusy: (busy: boolean) => void; onSaved: (label: string, next: LarkBridgeSnapshot) => void; onClose: () => void;
 } | { project?: undefined });
 
+const EMPTY_CATALOG: StewardExecutorCatalog = { endpointOptions: [], policyOptions: [] };
+
 export function ExecutorModelEditor(props: EditorProps) {
   const { project, token, hostId } = props;
   const [saved, setSaved] = useState('');
   const [source, setSource] = useState<Awaited<ReturnType<typeof readStewardModel>>>();
-  const [executors, setExecutors] = useState<Option[]>([]);
+  const [executors, setExecutors] = useState<ExecutorOption[]>([]);
+  const [catalog, setCatalog] = useState<StewardExecutorCatalog>(EMPTY_CATALOG);
+  const [policy, setPolicy] = useState('preferred');
+  const [pool, setPool] = useState<string[]>([]);
   const [models, setModels] = useState<Awaited<ReturnType<typeof bridgeModels>>>();
   const [endpoint, setEndpoint] = useState('');
   const [model, setModel] = useState('');
@@ -58,28 +83,54 @@ export function ExecutorModelEditor(props: EditorProps) {
   const original = project?.executorModel ?? config?.executor_model;
   const originalEffort = project?.executorEffort ?? config?.executor_reasoning_effort;
   const originalEndpoint = project?.executorEndpointId ?? config?.executor_endpoint;
+  const originalPolicy = config?.selection_policy ?? 'preferred';
+  const originalPool = config?.eligible_endpoints ?? [];
   const levels = models?.find(m => m.value === model)?.efforts ?? [];
-  const changed = !!endpoint && (endpoint !== originalEndpoint || model !== (original ?? '') || effort !== (originalEffort ?? ''));
+  // The vocabulary Core publishes for the machine default; without it the editor
+  // degrades to the historical behavior and the save surfaces the core's verdict.
+  const vocabulary = catalog.endpointOptions.length ? catalog.endpointOptions : executors.filter(row => row.available).map(row => row.value);
+  const policyChanged = !project && (policy !== originalPolicy || pool.join(',') !== originalPool.join(','));
+  const changed = !!endpoint && (endpoint !== originalEndpoint || model !== (original ?? '') || effort !== (originalEffort ?? '') || policyChanged);
   usePageDraft(changed, saving);
   const blocked = project && props.blocked;
-  const ready = !blocked && changed && levels.includes(effort) && executors.some(item => item.value === endpoint);
+  const poolError = project ? null : validateStewardPool(pool, endpoint, policy);
+  const ready = !blocked && changed && levels.includes(effort) && !poolError
+    && (project ? executors.some(item => item.value === endpoint && item.available) : vocabulary.includes(endpoint));
 
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    Promise.all([bridgeExecutors(token, hostId, signal), project ? undefined : readStewardModel(token, hostId, signal)])
-      .then(([options, settings]) => {
+    if (project) {
+      Promise.all([
+        bridgeExecutorOptions(token, hostId, signal),
+        readStewardExecutorCatalog(token, hostId, signal),
+      ]).then(([options, editorCatalog]) => {
         if (signal.aborted) return;
-        const defaults = settings?.config;
-        const available = defaults?.selection_policy === 'flexible'
-          ? options.filter(item => defaults.eligible_endpoints?.includes(item.value)) : options;
-        if (!available.length) throw new Error(t('pickers.noModels'));
-        setExecutors(available);
-        setSource(settings);
-        setEndpoint(project?.executorEndpointId ?? defaults?.executor_endpoint ?? '');
-        setModel(project?.executorModel ?? defaults?.executor_model ?? '');
-        setEffort(project?.executorEffort ?? defaults?.executor_reasoning_effort ?? '');
+        if (!options.length) throw new Error(t('pickers.noModels'));
+        setExecutors(options);
+        setCatalog(editorCatalog);
+        setEndpoint(project.executorEndpointId ?? '');
+        setModel(project.executorModel ?? '');
+        setEffort(project.executorEffort ?? '');
       }).catch(err => { if (!signal.aborted) setError(err.message); });
+      return () => controller.abort();
+    }
+    Promise.all([
+      bridgeExecutorOptions(token, hostId, signal),
+      readStewardModel(token, hostId, signal),
+    ]).then(([options, settings]) => {
+      if (signal.aborted) return;
+      if (!options.length) throw new Error(t('pickers.noModels'));
+      const defaults = settings.config;
+      setExecutors(options);
+      setCatalog(settings.catalog);
+      setSource(settings);
+      setPolicy(defaults.selection_policy ?? 'preferred');
+      setPool(defaults.eligible_endpoints ?? []);
+      setEndpoint(defaults.executor_endpoint ?? '');
+      setModel(defaults.executor_model ?? '');
+      setEffort(defaults.executor_reasoning_effort ?? '');
+    }).catch(err => { if (!signal.aborted) setError(err.message); });
     return () => controller.abort();
   }, [token, hostId, project?.bindingId, attempt]);
 
@@ -108,7 +159,8 @@ export function ExecutorModelEditor(props: EditorProps) {
         });
         if (getLoopxHostId() === hostId) props.onSaved(label, next);
       } else if (source) {
-        const next = await saveStewardModel(token, source, { endpoint, model, effort });
+        const next = await saveStewardModel(token, source, { endpoint, model, effort },
+          { selection_policy: policy, eligible_endpoints: policy === 'flexible' ? pool : [] });
         if (getLoopxHostId() === hostId) {
           setSource(next);
           setSaved(label);
@@ -123,11 +175,23 @@ export function ExecutorModelEditor(props: EditorProps) {
     }
   };
 
+  const executorOptions: Option[] = executors.map(row => {
+    const selectable = project ? row.available : vocabulary.includes(row.value);
+    const hint = project
+      ? (row.available ? undefined : executorHint(row))
+      : (vocabulary.includes(row.value)
+        ? (row.available ? undefined : executorHint(row))
+        : (row.managedGoalOnly ? t('loopx.bridge.executorManagedGoalOnly') : t('loopx.bridge.executorSessionOnly')));
+    return { value: row.value, label: row.label, hint, disabled: !selectable };
+  });
+  const policyOptions: Option[] = catalog.policyOptions.map(value => ({ value, label: policyLabel(value) }));
+
   return <div className="bridge-model-editor" role="group" aria-label={t('pickers.modelAndEffort')}>
     <fieldset disabled={saving} className="bridge-model-fields" aria-busy={!models && !error}>
-      <Field label={t('loopx.bridge.executor')} options={executors} value={endpoint} select={next => {
+      <Field label={t('loopx.bridge.executor')} options={executorOptions} value={endpoint} select={next => {
         if (next === endpoint) return;
         setError(''); setModels(undefined); setEndpoint(next);
+        if (!project && policy === 'flexible') setPool(prev => prev.includes(next) ? prev : [...prev, next]);
         setModel(next === originalEndpoint ? original ?? '' : config?.endpoint_models?.[next]?.model ?? '');
         setEffort((next === originalEndpoint ? originalEffort : config?.endpoint_models?.[next]?.reasoning_effort) ?? originalEffort ?? '');
       }} />
@@ -139,6 +203,25 @@ export function ExecutorModelEditor(props: EditorProps) {
       <Field label={t('effort.label')} options={levels.map(value => ({ value, label: value }))}
         value={levels.includes(effort) ? effort : ''} select={setEffort} />
     </fieldset>
+    {!project && <details className="bridge-model-advanced">
+      <summary>{t('loopx.bridge.advanced')}</summary>
+      <Field label={t('loopx.bridge.selectionPolicy')} options={policyOptions} value={policy} select={next => {
+        if (next === policy) return;
+        setError(''); setPolicy(next);
+        if (next === 'flexible') setPool(prev => prev.includes(endpoint) ? prev : [...prev, endpoint].filter(Boolean));
+        else setPool([]);
+      }} />
+      {policy === 'flexible' && <div className="bridge-model-pool" role="group" aria-label={t('loopx.bridge.poolTitle')}>
+        {vocabulary.map(id => {
+          const row = executors.find(item => item.value === id);
+          return <label key={id}><input type="checkbox" checked={pool.includes(id)} disabled={saving}
+            onChange={e => { setError(''); setPool(prev => e.target.checked ? [...prev, id] : prev.filter(x => x !== id)); }} />
+            <span>{row?.label ?? id}{row && !row.available ? ` · ${executorHint(row)}` : ''}</span></label>;
+        })}
+        <p className="bridge-model-pool-note">{poolError === 'poolEmpty' ? t('loopx.bridge.poolEmpty')
+          : poolError === 'poolMissingPrimary' ? t('loopx.bridge.poolMissingPrimary') : t('loopx.bridge.poolHint')}</p>
+      </div>}
+    </details>}
     <p className="loopx-notify-note">{project ? t('loopx.bridge.modelProject') : t('loopx.bridge.modelShared')}</p>
     {error && <p role="alert" className="personal-warning">{error}</p>}
     {saved && !changed && !error && <p className="bridge-model-saved" role="status">{t('loopx.bridge.modelSaved', saved)}</p>}
@@ -149,6 +232,8 @@ export function ExecutorModelEditor(props: EditorProps) {
         setEndpoint(originalEndpoint ?? '');
         setModel(original ?? '');
         setEffort(originalEffort ?? '');
+        setPolicy(originalPolicy);
+        setPool(originalPool);
         setSaved('');
       }}>{t('common.cancel')}</button>}
       {error ? <button type="button" className="ghost" onClick={() => {
