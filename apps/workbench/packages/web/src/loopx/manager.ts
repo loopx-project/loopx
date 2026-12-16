@@ -241,14 +241,27 @@ export async function openManagerSession(
   agentId?: string,
   hostContainer: 'antigravity' | null = detectStewardHostContainer(),
 ): Promise<ManagerSessionSnapshot & { sessionId: string }> {
-  const created = await call<{ session_id: string; session?: unknown }>(token, '/api/loopx/api/chat/sessions', {
+  const created = await call<{ session_id: string; session?: unknown; history?: unknown }>(token, '/api/loopx/api/chat/sessions', {
     method: 'POST',
-    headers: !agentId && hostContainer ? { 'X-LoopX-Host-Container': hostContainer } : undefined,
+    headers: agentId ? undefined : {
+      'X-LoopX-Manager-Tail': String(DEFAULT_MANAGER_HISTORY_LIMIT),
+      ...(hostContainer && { 'X-LoopX-Host-Container': hostContainer }),
+    },
     body: JSON.stringify({ context_kind: 'manager', ...(agentId ? { agent_id: agentId } : {}) }),
     signal,
   });
   if (!created.session_id) throw new ManagerError(502, 'bad_session_answer', 'the core did not name the manager session');
   const openingChannel = created.session == null ? undefined : requireManagerChannel(created.session, created.session_id);
+  if (created.history !== undefined) {
+    const page = objectRow(created.history);
+    const active = parseManagerActiveTurn(created.session_id, page);
+    if (agentId || !openingChannel || openingChannel === 'manager'
+        || !isManagerTail(created.session_id, page, active)
+        || objectRow(page.session).channel_id !== openingChannel) {
+      throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');
+    }
+    return { sessionId: created.session_id, ...parseSessionPage(page, active) };
+  }
   const snapshot = await readManagerSessionSnapshot(token, created.session_id, signal, { openingChannel });
   return {
     sessionId: created.session_id,
