@@ -1983,3 +1983,99 @@ def test_proactive_ambient_intent_bound_and_full_approval_summary_visibility(
                 proposed_intent=overlong,
                 execute=True,
             )
+
+
+@pytest.mark.parametrize("other_decisions", [199, 200])
+def test_reopen_request_id_stays_unique_across_history_pruning_and_blocks_stale_denial_replay(
+    tmp_path: Path,
+    other_decisions: int,
+) -> None:
+    """Reopening after 199 or 200 other settled decisions must mint a distinct ID immune to stale denial replay."""
+    store_path = tmp_path / f"joined-chat-speak-policy-prune-{other_decisions}.json"
+    chat_a = "oc_fixture_prune_chat_a"
+    chat_b = "oc_fixture_prune_chat_b"
+    owner_id = "ou_fixture_owner_prune"
+    intent_a = "Share weekly release checkpoint with stakeholders"
+
+    first = request_speak_grant(
+        store_path,
+        chat_id=chat_a,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=None,
+        proposed_intent=intent_a,
+        execute=True,
+    )
+    first_id = first["request"]["request_id"]
+    denied_first = decide_speak_grant(
+        store_path,
+        request_id=first_id,
+        decision=DECISION_DENY,
+        actor_id=owner_id,
+        execute=True,
+    )
+    assert denied_first["ok"] is True and denied_first["action"] == "speak_grant_decided"
+
+    for idx in range(other_decisions):
+        req_b = request_speak_grant(
+            store_path,
+            chat_id=chat_b,
+            trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+            message_id=None,
+            proposed_intent=f"Other chat update number {idx}",
+            execute=True,
+        )
+        decide_speak_grant(
+            store_path,
+            request_id=req_b["request"]["request_id"],
+            decision=DECISION_DENY,
+            actor_id=owner_id,
+            execute=True,
+        )
+
+    reopened = request_speak_grant(
+        store_path,
+        chat_id=chat_a,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=None,
+        proposed_intent=intent_a,
+        reopen=True,
+        execute=True,
+    )
+    assert reopened["ok"] is True and reopened["action"] == "speak_grant_requested"
+    reopened_id = reopened["request"]["request_id"]
+    assert reopened_id != first_id
+
+    # Retrying the same pending intent deduplicates to reopened_id.
+    retry_pending = request_speak_grant(
+        store_path,
+        chat_id=chat_a,
+        trigger_kind=TRIGGER_PROACTIVE_AMBIENT,
+        message_id=None,
+        proposed_intent=intent_a,
+        execute=True,
+    )
+    assert retry_pending["action"] == "already_pending"
+    assert retry_pending["request"]["request_id"] == reopened_id
+
+    # Replaying the stale denial against first_id must NOT decide or clear reopened_id.
+    if other_decisions < 200:
+        stale_replay = decide_speak_grant(
+            store_path,
+            request_id=first_id,
+            decision=DECISION_DENY,
+            actor_id=owner_id,
+            execute=True,
+        )
+        assert stale_replay["action"] == "already_decided"
+    else:
+        with pytest.raises(ValueError, match="speak_grant_request not found"):
+            decide_speak_grant(
+                store_path,
+                request_id=first_id,
+                decision=DECISION_DENY,
+                actor_id=owner_id,
+                execute=True,
+            )
+
+    status = inspect_joined_chat_speak_status(store_path)
+    assert [row["request_id"] for row in status["pending_requests"]] == [reopened_id]

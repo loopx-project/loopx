@@ -227,6 +227,8 @@ def _empty_store() -> dict[str, Any]:
     return {
         "schema_version": JOINED_CHAT_SPEAK_POLICY_SCHEMA_VERSION,
         "updated_at": _utc_now(),
+        "next_request_seq": 0,
+        "pruned_request_count": 0,
         "chats": {},
         "requests": [],
     }
@@ -243,26 +245,50 @@ def _load_store(store_path: Path) -> dict[str, Any]:
         raise ValueError("joined chat speak policy store schema_version mismatch")
     chats = raw.get("chats") if isinstance(raw.get("chats"), dict) else {}
     requests = raw.get("requests") if isinstance(raw.get("requests"), list) else []
+    parsed_requests = [dict(r) for r in requests if isinstance(r, Mapping)]
+    raw_seq = raw.get("next_request_seq")
+    max_seen_seq = max((int(r.get("request_seq") or 0) for r in parsed_requests), default=0)
+    next_request_seq = max(
+        int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0 else 0,
+        len(parsed_requests),
+        max_seen_seq,
+    )
+    raw_pruned = raw.get("pruned_request_count")
+    pruned_request_count = (
+        int(raw_pruned)
+        if isinstance(raw_pruned, int) and not isinstance(raw_pruned, bool) and raw_pruned >= 0
+        else 0
+    )
     return {
         "schema_version": JOINED_CHAT_SPEAK_POLICY_SCHEMA_VERSION,
         "updated_at": str(raw.get("updated_at") or _utc_now()),
+        "next_request_seq": next_request_seq,
+        "pruned_request_count": pruned_request_count,
         "chats": {str(k): dict(v) for k, v in chats.items() if isinstance(v, Mapping)},
-        "requests": [dict(r) for r in requests if isinstance(r, Mapping)],
+        "requests": parsed_requests,
     }
 
 
-def _prune_requests(requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _prune_requests(requests: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
     pending = [r for r in requests if r.get("status") == "pending"]
     settled = [r for r in requests if r.get("status") != "pending"]
+    dropped = 0
     if len(settled) > _MAX_RETAINED_REQUESTS:
+        dropped = len(settled) - _MAX_RETAINED_REQUESTS
         settled = settled[-_MAX_RETAINED_REQUESTS:]
-    return settled + pending
+    return settled + pending, dropped
 
 
 def _save_store(store_path: Path, state: dict[str, Any]) -> None:
     store_path.parent.mkdir(parents=True, exist_ok=True)
     state["updated_at"] = _utc_now()
-    state["requests"] = _prune_requests(state.get("requests") or [])
+    pruned_list, dropped = _prune_requests(state.get("requests") or [])
+    state["requests"] = pruned_list
+    state["pruned_request_count"] = int(state.get("pruned_request_count") or 0) + dropped
+    state["next_request_seq"] = max(
+        int(state.get("next_request_seq") or 0),
+        len(pruned_list),
+    )
     write_private_json_atomic(store_path, state)
 
 
@@ -373,11 +399,17 @@ def _record_or_reuse_speak_request(
         return "already_decided", matching[-1]
 
     generation = max((int(r.get("generation") or 1) for r in matching), default=0) + 1
-    req_id = effective_key if generation == 1 else f"{effective_key}-g{generation}"
+    seq = max(int(state.get("next_request_seq") or 0), len(state["requests"])) + 1
+    pruned_count = int(state.get("pruned_request_count") or 0)
+    if pruned_count > 0:
+        req_id = f"{effective_key}-s{seq}"
+    else:
+        req_id = effective_key if generation == 1 else f"{effective_key}-g{generation}"
     record = {
         "request_id": req_id,
         "request_key": effective_key,
         "generation": generation,
+        "request_seq": seq,
         "chat_id": chat_id,
         "route_key": row["route_key"],
         "trigger_kind": trigger_kind,
@@ -392,6 +424,7 @@ def _record_or_reuse_speak_request(
         "decided_by": None,
     }
     if execute:
+        state["next_request_seq"] = seq
         state["requests"].append(record)
         row["updated_at"] = _utc_now()
     return "speak_grant_requested", record
