@@ -1703,6 +1703,7 @@ export const en: Messages = {
   'dir.expand': (name: string) => `Open ${name}`,
   'dir.collapse': (name: string) => `Close ${name}`,
   'dir.go': 'Go',
+  'dir.home': 'Home',
   'dir.selectFolder': (name: string) => `Use ${name}`,
 
   // Overview page
@@ -1905,6 +1906,7 @@ export const en: Messages = {
   'projects.fixed': 'Startup setting',
   'projects.pathPlaceholder': '/full/path',
   'projects.addPath': 'Directory to add',
+  'projects.rootsBrowse': 'Browse…',
 
   // Usage and diagnostics
   'obs.estimated': 'est.',

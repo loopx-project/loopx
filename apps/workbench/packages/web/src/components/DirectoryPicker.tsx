@@ -152,7 +152,14 @@ export function DirectoryPicker({ api, allowedOnly = false, defaultDirectory, ro
     primed.current = key;
     const start = initialSelected || '';
     if (start) { void reveal(start); return; }
-    if (roots[0]) void load(roots[0]);
+    if (roots[0]) { void load(roots[0]); return; }
+    // Nothing configured and nothing picked yet: open the tree on the home directory, where
+    // every project begins, so choosing one needs no typed address. An older daemon without
+    // the endpoint leaves the tree empty; the typed address and the manual form still work.
+    void api.projectDirectories().then((info) => {
+      if (alive.current) return reveal(info.path);
+      return undefined;
+    }).catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, initialSelected, rootsKey]);
 
@@ -360,6 +367,7 @@ export function DirectoryPicker({ api, allowedOnly = false, defaultDirectory, ro
         </div>
         <div className="project-browser-foot">
           <div className="project-browser-foot-links">
+            <button disabled={busy} type="button" className="ghost" onClick={() => void jump('~')}>{t('dir.home')}</button>
             {roots.length > 0 && (
               <button disabled={busy} type="button" className="ghost" onClick={resetToRoots}>{t('dir.available')}</button>
             )}
