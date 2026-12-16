@@ -433,6 +433,9 @@ def host_result_contract_retry_remediation(
             )
             return (
                 f"Prior host_result_contract failed on a Todo-less autonomous_replan Turn{detail}. "
+                "Do not replay the rejected JSON unchanged: fix the rejected fields before returning the JSON result. "
+                "Replace absolute local paths or private identifiers in evidence with workspace-relative paths or "
+                "logical artifact labels. "
                 f"For material results set result_kind='replan_required'. {successor}{MATERIAL_REPLAN_OUTCOME_RULE} "
                 "With agent_vision_json leave vision_unchanged_reason='' and omit unsupported previous_review "
                 "fields. For an unchanged path without new vision, leave agent_vision_json='' and set "

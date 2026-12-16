@@ -288,3 +288,104 @@ def test_resolve_turn_host_execution_binding_wires_remediate_contract(tmp_path: 
     repaired = runner.remediate_contract({"turn_key": "tk-1"}, {"bad": True}, "fix fields")
     assert repaired == {"remediated": True, "turn_key": "tk-1", "hint": "fix fields"}
     assert seen == [("native_conversation_turn_launch", True)]
+
+
+def test_ark_ma_candidate_serializes_nested_json_object_fields_before_validation() -> None:
+    from loopx.capabilities.native_chat.steward_turn_execution import _finalize_candidate_and_build_result
+    from loopx.chat.ark_ma_chat_adapter import ArkMaChatAdapter
+
+    class _StubHost:
+        def _normalize_steward_actions(self, _candidate: Any, _context: Any) -> dict[str, Any]:
+            return {}
+
+    payload = {
+        "result_kind": "replan_required",
+        "classification": "replan_recorded",
+        "next_action": "Continue next bounded slice.",
+        "path_delta_mode": "material_replan",
+        "agent_vision_json": {"schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed"},
+        "replan_successor_json": {"mode": "create_successor", "text": "[P1] Next bounded slice."},
+        "progress_observation_json": {"result_class": "advanced"},
+        "summary": "Replan recorded cleanly.",
+    }
+    native_request = {
+        "turn_key": "sha256:test-ark-ma-nested-json",
+        "goal_id": "goal-alpha",
+        "agent_id": "agent-alpha",
+        "route": "replan_required",
+    }
+    ark_ma_adapter = object.__new__(ArkMaChatAdapter)
+    built_ark_ma = _finalize_candidate_and_build_result(
+        _StubHost(),  # type: ignore[arg-type]
+        native_request=native_request,
+        response={"message": json.dumps(payload)},
+        actor={"goal_id": "goal-alpha", "agent_id": "agent-alpha"},
+        request={},
+        context={},
+        adapter=ark_ma_adapter,
+        reports=None,
+        governance_work=False,
+        report_work=False,
+        managed_turn_active=False,
+        steward_advancement=False,
+        steward_actions_state={},
+        current_fn=lambda _val: None,
+        normalize_advancement=lambda val: dict(val),
+        normalize_report=lambda val: dict(val),
+    )
+    assert isinstance(built_ark_ma["agent_vision_json"], str)
+    assert json.loads(built_ark_ma["agent_vision_json"]) == payload["agent_vision_json"]
+    assert isinstance(built_ark_ma["replan_successor_json"], str)
+    assert json.loads(built_ark_ma["replan_successor_json"]) == payload["replan_successor_json"]
+    assert isinstance(built_ark_ma["progress_observation_json"], str)
+    assert json.loads(built_ark_ma["progress_observation_json"]) == payload["progress_observation_json"]
+
+    built_other = _finalize_candidate_and_build_result(
+        _StubHost(),  # type: ignore[arg-type]
+        native_request=native_request,
+        response={"message": json.dumps(payload)},
+        actor={"goal_id": "goal-alpha", "agent_id": "agent-alpha"},
+        request={},
+        context={},
+        adapter=object(),
+        reports=None,
+        governance_work=False,
+        report_work=False,
+        managed_turn_active=False,
+        steward_advancement=False,
+        steward_actions_state={},
+        current_fn=lambda _val: None,
+        normalize_advancement=lambda val: dict(val),
+        normalize_report=lambda val: dict(val),
+    )
+    assert isinstance(built_other["agent_vision_json"], dict)
+
+
+def test_autonomous_replan_remediation_includes_private_evidence_scrubbing_guidance() -> None:
+    replan_plan = {
+        "goal_id": "goal-alpha",
+        "agent_id": "agent-alpha",
+        "transaction": {
+            "settlement_plan": {
+                "identity": {
+                    "binding_kind": "autonomous_replan",
+                    "goal_id": "goal-alpha",
+                    "agent_id": "agent-alpha",
+                    "replan_obligation_id": "replan-test-1",
+                }
+            }
+        },
+        "route": {"selected_todo": None},
+        "work_contract": {"selected_todo": None},
+    }
+    guidance = host_result_contract_retry_remediation(
+        {
+            "plan": replan_plan,
+            "validation_stage": "host_result_contract",
+            "reason": "host_result.validation_evidence[1] contains a private-looking value; keep raw evidence in private payloads",
+        }
+    )
+    assert guidance is not None
+    assert "Todo-less autonomous_replan Turn" in guidance
+    assert "Do not replay the rejected JSON unchanged" in guidance
+    assert "Replace absolute local paths or private identifiers in evidence" in guidance

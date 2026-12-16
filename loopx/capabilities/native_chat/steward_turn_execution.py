@@ -116,6 +116,11 @@ def _finalize_candidate_and_build_result(
 
     candidate = parse_model_json(str(response.get("message") or ""))
     kernel_candidate = as_dict(candidate) if isinstance(candidate, Mapping) else None
+    if isinstance(adapter, ArkMaChatAdapter) and kernel_candidate is not None:
+        for json_field in ("agent_vision_json", "replan_successor_json", "progress_observation_json"):
+            raw_value = kernel_candidate.get(json_field)
+            if isinstance(raw_value, Mapping):
+                kernel_candidate[json_field] = json.dumps(raw_value, ensure_ascii=False, separators=(",", ":"))
     if kernel_candidate is not None and actor.get("schema_version") == "loopx_managed_session_actor_v0":
         kernel_candidate.pop("inbox_actions", None)
         kernel_candidate.pop("inbox_read", None)
