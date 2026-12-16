@@ -1238,6 +1238,29 @@ def test_installed_core_goal_lifecycle_respects_outer_controller(core_python, ta
     assert _spends(runtime) == 0 and not (workspace / "host-invocations").exists()
 
 
+def _run_installed_turn_memory(core_python, task):
+    from tests.capabilities.test_turn_memory_capability import _consent, _install
+
+    workspace, root, registry, arguments = task
+    # Seed identical local grants and a standalone JSON executable in both
+    # environments. The isolated CLI must never import the checkout.
+    log = _install(root)
+    _consent(root, GOAL, AGENT, capture=["managed_turn"])
+    prefix = ["--registry", str(registry), "--runtime-root", str(root), "--format", "json"]
+    record = json.loads(_run(core_python, [*prefix, "capability", "show", "turn-memory"], workspace).stdout)
+    result = json.loads(_run(core_python, arguments, workspace).stdout)
+    _assert_committed(core_python, workspace, root, result)
+    sync = result["post_settlement"]["results"]["turn-memory.settlement"]
+    return record["capability"]["provider_state"]["ready"], sync, log
+
+
+def test_installed_core_reports_optional_turn_recall_for_bound_memory(core_python, task):
+    ready, sync, log = _run_installed_turn_memory(core_python, task)
+    assert ready is False
+    assert sync["status"] == "runtime_unavailable" and sync["external_writes_performed"] is False
+    assert not log.exists()
+
+
 @pytest.mark.parametrize("ingest", [False, True])
 def test_installed_core_completes_turn_with_configured_optional_recall(core_python, task, ingest):
     from tests.control_plane.reward_memory_host_fixture import enable_live_memory

@@ -19,6 +19,7 @@ from tests.test_core_distribution import (
     _environment,
     _prepare_module,
     _run,
+    _run_installed_turn_memory,
     _spends,
     core_python as core_python,
     task as task,
@@ -87,32 +88,17 @@ else:
     return trace, guidance
 
 
-@pytest.mark.skipif(os.environ.get("LOOPX_RECALL_TEST_ENABLED") not in {"0", "1"},
-                    reason="set LOOPX_RECALL_TEST_ENABLED=0 for Core only or 1 for the matching recall wheel")
+@pytest.mark.skipif(os.environ.get("LOOPX_RECALL_TEST_ENABLED") != "1",
+                    reason="requires a disposable Core environment with the matching recall wheel")
 def test_installed_turn_memory_respects_companion_boundary(core_python, task):
-    from tests.capabilities.test_turn_memory_capability import _consent, _events, _install
+    from tests.capabilities.test_turn_memory_capability import _events
 
-    workspace, root, registry, arguments = task
-    ready = os.environ["LOOPX_RECALL_TEST_ENABLED"] == "1"
-    # Seed identical local grants and a standalone JSON executable in both
-    # environments. The isolated CLI must never import the checkout.
-    log = _install(root)
-    _consent(root, GOAL, AGENT, capture=["managed_turn"])
-    prefix = ["--registry", str(registry), "--runtime-root", str(root), "--format", "json"]
-    record = json.loads(_run(core_python, [*prefix, "capability", "show", "turn-memory"], workspace).stdout)
-    assert record["capability"]["provider_state"]["ready"] is ready
-    result = json.loads(_run(core_python, arguments, workspace).stdout)
-    _assert_committed(core_python, workspace, root, result)
-    sync = result["post_settlement"]["results"]["turn-memory.settlement"]
-    if ready:
-        assert sync["status"] == "captured"
-        before, after = _events(log)
-        assert (before["operation"], after["operation"]) == ("recall", "capture")
-        assert "squares" in before["content"]["query"]
-        assert after["content"]["outbound"] == "Produced squared integers zero through seven."
-    else:
-        assert sync["status"] == "runtime_unavailable" and sync["external_writes_performed"] is False
-        assert not log.exists()
+    ready, sync, log = _run_installed_turn_memory(core_python, task)
+    assert ready is True and sync["status"] == "captured"
+    before, after = _events(log)
+    assert (before["operation"], after["operation"]) == ("recall", "capture")
+    assert "squares" in before["content"]["query"]
+    assert after["content"]["outbound"] == "Produced squared integers zero through seven."
 
 
 @pytest.mark.skipif(os.environ.get("LOOPX_RECALL_TEST_ENABLED") != "1",
