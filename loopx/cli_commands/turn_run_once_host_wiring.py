@@ -119,7 +119,7 @@ def resolve_turn_host_execution_binding(
                     request,
                     rejected_result,
                     remediation,
-                    lambda: native_admission.launch_lifetime(
+                    lambda: native_admission.running_lifetime(
                         operation="native_conversation_turn_launch"
                     ),
                 )

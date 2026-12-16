@@ -244,9 +244,12 @@ def test_resolve_turn_host_execution_binding_wires_remediate_contract(tmp_path: 
             return self
 
         def launch_lifetime(self, *, operation: str) -> Any:
-            seen.append((operation, True))
+            seen.append((f"launch:{operation}", True))
             return nullcontext()
 
+        def running_lifetime(self, *, operation: str) -> Any:
+            seen.append((f"running:{operation}", True))
+            return nullcontext()
     def native_runner(request: dict[str, Any], _launch: Any) -> dict[str, Any]:
         return {"ok": True, "turn_key": request["turn_key"]}
 
@@ -287,7 +290,7 @@ def test_resolve_turn_host_execution_binding_wires_remediate_contract(tmp_path: 
     assert runner.remediate_contract is not None
     repaired = runner.remediate_contract({"turn_key": "tk-1"}, {"bad": True}, "fix fields")
     assert repaired == {"remediated": True, "turn_key": "tk-1", "hint": "fix fields"}
-    assert seen == [("native_conversation_turn_launch", True)]
+    assert seen == [("running:native_conversation_turn_launch", True)]
 
 
 def test_ark_ma_candidate_serializes_nested_json_object_fields_before_validation() -> None:
