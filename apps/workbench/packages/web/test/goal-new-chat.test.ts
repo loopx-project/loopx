@@ -170,6 +170,71 @@ test('manual retry after an unknown POST result reuses only the unchanged dialog
   assert.equal(new Set(keys).size, 3);
 });
 
+for (const recover of [true, false]) {
+  test(`a lost join stays with its agent until ${recover ? 'it returns' : 'the user chooses another'}`, async context => {
+    const posted: { agent: string; clientRequestId: string }[] = [];
+    context.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+      posted.push(JSON.parse(String(init.body)));
+      throw new Error('lost response');
+    });
+    const dialog = (available: boolean) => h(NewGoalChatDialog, {
+      goal, recent, agents, api: { thread: async () => recent }, onCreated() {}, onClose() {},
+      capabilities: capabilities.map(cap => cap.agent === 'account' ? { ...cap, available } : cap),
+    });
+    let ui!: ReactTestRenderer;
+    await act(async () => { ui = create(dialog(true)); });
+    context.after(() => act(async () => ui.unmount()));
+    const submit = () => ui.root.findByProps({ className: 'primary' });
+    await act(async () => ui.root.findByType('textarea').props.onChange({ target: { value: 'Keep this draft' } }));
+    await act(async () => submit().props.onClick());
+    await act(async () => ui.update(dialog(false)));
+    assert.equal(submit().props.disabled, true);
+    assert.ok(ui.root.findAllByProps({ role: 'alert' }).some(row => row.children.includes(t('loopx.newChat.agentChanged'))));
+    assert.equal(ui.root.findAllByProps({ 'aria-pressed': true }).length, 0);
+    assert.equal(ui.root.findByType('textarea').props.value, 'Keep this draft');
+    await act(async () => submit().props.onClick());
+    assert.equal(posted.length, 1);
+    if (recover) await act(async () => ui.update(dialog(true)));
+    else await act(async () => ui.root.findByProps({ 'aria-pressed': false }).props.onClick());
+    assert.equal(submit().props.disabled, false);
+    await act(async () => submit().props.onClick());
+    assert.deepEqual(posted.map(p => p.agent), ['account', recover ? 'account' : 'codex']);
+    assert.equal(posted[0]!.clientRequestId === posted[1]!.clientRequestId, recover);
+  });
+}
+
+test('a receipt keeps the original agent, workspace and launch permission when only readback remains', async context => {
+  let posts = 0, reads = 0;
+  const opened: string[] = [];
+  context.mock.method(globalThis, 'fetch', async () => {
+    posts++;
+    return Response.json({ goalId: 'g', threadId: 'joined', workspace: '/approved', permission: 'read_only' });
+  });
+  const api = { thread: async (id: string) => {
+    if (++reads === 1) throw new Error('read failed');
+    return { ...recent, id };
+  } };
+  const dialog = (available: AgentInfo[]) => h(NewGoalChatDialog, {
+    goal, recent, agents: available, capabilities, api, onCreated: thread => opened.push(thread.id), onClose() {},
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(dialog(agents)); });
+  context.after(() => act(async () => ui.unmount()));
+  const submit = () => ui.root.findByProps({ className: 'primary' });
+  await act(async () => submit().props.onClick());
+  await act(async () => ui.update(dialog([agents[0]!])));
+  assert.ok(submit().children.includes(t('loopx.newChat.retryOpen')));
+  const details = ui.root.findAllByType('dd').map(cell => cell.children.join(''));
+  assert.ok(details.includes('/approved'));
+  assert.ok(details.includes('ACCOUNT'));
+  assert.ok(details.includes(t('loopx.goal.perm.read_only')));
+  assert.equal(ui.root.findAllByProps({ 'aria-pressed': true }).length, 0);
+  assert.equal(submit().props.disabled, false);
+  await act(async () => submit().props.onClick());
+  assert.deepEqual(opened, ['joined']);
+  assert.equal(posts, 1);
+});
+
 for (const stage of ['join', 'readback']) {
   test(`stalled ${stage} releases the editor without automatically repeating a write`, async context => {
     const keys: string[] = [], opened: string[] = [];
