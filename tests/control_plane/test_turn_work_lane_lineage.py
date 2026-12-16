@@ -169,6 +169,29 @@ def test_signed_work_lane_turn_plans_with_agent_scope_across_hosts(
     assert parsed.todo_id is None
 
 
+def test_inherited_property_is_not_a_work_lane_action() -> None:
+    source = _work_lane_decision(effective_action="lark_inbox_reply_due", with_settlement_plan=False)
+    source["effective_action"] = "constructor"
+    del source["work_lane_contract"]["lane"], source["work_lane_contract"]["obligation"]
+    assert work_lane_obligation_id_for_decision(source) is None
+
+
+def test_work_lane_launch_scope_requires_the_same_turn_and_obligation() -> None:
+    source = _work_lane_decision(effective_action="lark_inbox_reply_due")
+    decision = compose_turn_decision(source)
+    obligation = work_lane_obligation_id_for_decision(source)
+    assert obligation
+    args = dict(host="oar", requested_session_scope=None, decision=decision,
+                expected_turn_instance_id="turn-wl-fixture-01", expected_work_lane_obligation_id=obligation)
+    assert resolve_turn_session_scope(**args) == "agent"
+    for mismatch in (
+        {"expected_turn_instance_id": "another-turn"},
+        {"expected_work_lane_obligation_id": obligation + "-other"},
+        {"requested_session_scope": "todo"},
+    ):
+        assert resolve_turn_session_scope(**(args | mismatch)) == "todo"
+
+
 def test_tampered_or_unbound_work_lane_decisions_fail_closed() -> None:
     tampered = _work_lane_decision(
         effective_action="lark_inbox_reply_due",

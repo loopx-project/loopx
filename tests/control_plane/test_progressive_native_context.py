@@ -582,14 +582,39 @@ def _check_captured_turn_sources(run, tmp_path, expected, archived, plan, naviga
             root=tmp_path / "continuity", host="codex", native_session="thread", session_id="managed",
             identity=authority["_work_identity"], policy={"type": "readOnly"}, capture_id=capture_id, epoch=epoch))
 
+    def check_opening(shown):
+        # The opening can reference its pointer list. Restore it from this
+        # invocation's public reader before comparing every field.
+        header, packet = shown.split("Turn request:\n", 1)
+        original_header, original = render_prompt(authority).split("Turn request:\n", 1)
+        assert header == original_header
+        received = json.loads(packet)
+        index = received["task_context"]["context_details"]["unread_context_index"]
+        if "pointers_command" in index:
+            args = shlex.split(index.pop("pointers_command"))
+            pin = args[args.index("--capture-sha256") + 1]
+            data = bytearray()
+            while True:
+                code, page = run(*args[args.index("quota"):])
+                assert code == 0 and page["sha256"] == pin and page["offset"] == len(data)
+                data.extend(page["content"].encode())
+                if page["eof"]:
+                    break
+                args = shlex.split(page["next_command"])
+            assert hashlib.sha256(data).hexdigest() == page["selection_sha256"]
+            selection, = json.loads(data)["selections"]
+            assert selection["pointer"] == "/request/task_context/context_details/unread_context_index/pointers"
+            index["pointers"] = selection["value"]
+        assert received == json.loads(original)
+
     cold = render("first", "before")
-    assert cold == render_prompt(authority)
+    check_opening(cold)
     for text in constraints:
         assert text in cold
     warm = render("second", "before")
     assert len(warm.encode()) < len(cold.encode()) / 2
     assert json.loads(warm.split("\n", 1)[1])["mode"] == "delta"
-    assert render("third", "after-compaction") == cold
+    check_opening(render("third", "after-compaction"))
 
 
 def _choice_fixture():

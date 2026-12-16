@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {resolveQuotaRunDecision} from "../../loopx/control_plane/quota/run_decision.ts";
+import {replanFollowup, resolveQuotaRunDecision} from "../../loopx/control_plane/quota/run_decision.ts";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/quota_run_decision.json", import.meta.url), "utf8"));
@@ -72,3 +72,30 @@ for (const scenario of [
     assert.deepEqual(decision.goal_route_hint_override, scenario.expected);
   });
 }
+
+test("Quota distinguishes new replan evidence from quiet waits and repeated rejections", () => {
+  const decision = {
+    effective_action: "autonomous_replan_required", should_run: true, scheduler_hint: {action: "run_now"},
+    autonomous_replan_obligation: {obligation_id: "o", replan_context: {context_id: "new"}},
+    replan_action_packet: {obligation_id: "o", stride_control: {
+      reference_context_id: "new", reference_obligation_id: "o",
+    }},
+  };
+  const rejected = {obligation: "o", deliveredObligation: "o", context: "old", deliveredContext: "old"};
+  assert.deepEqual(replanFollowup(decision, 1, rejected), {recheck_after_seconds: 0});
+  assert.deepEqual(replanFollowup(decision, 1, null), {recheck_after_seconds: 60});
+  for (const prior of [null, rejected]) {
+    assert.deepEqual(replanFollowup(decision, 2, prior), {recheck_after_seconds: 120});
+    assert.deepEqual(replanFollowup(decision, 12, prior), {recheck_after_seconds: 3600});
+    for (const n of [0, null, 1.2, Number.MAX_SAFE_INTEGER + 1]) {
+      assert.deepEqual(replanFollowup(decision, n, prior), {});
+    }
+    for (const patch of [{should_run: false}, {effective_action: "normal_run"}, {scheduler_hint: {action: "wait"}}]) {
+      assert.deepEqual(replanFollowup({...decision, ...patch}, 1, prior), {});
+    }
+  }
+  for (const patch of [{context: "new", deliveredContext: "new"}, {context: "", deliveredContext: ""},
+    {deliveredContext: "other"}, {obligation: "other"}, {deliveredObligation: "other"}]) {
+    assert.deepEqual(replanFollowup(decision, 1, {...rejected, ...patch}), {});
+  }
+});
