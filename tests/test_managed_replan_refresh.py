@@ -135,6 +135,30 @@ def _assert_replan_boundaries(runtime, actor, done, previous, current):
     assert follow(current, [original], wait_count=3) == [{"recheck_after_seconds": 240}]
     assert follow(current, [original], wait_count=25) == [{"recheck_after_seconds": 3600}]
 
+    hook_mutated = original._replace(
+        execution={
+            **failed,
+            "effects": {**failed["effects"], "state_written": True},
+            "turn_start_capability_hook_dispatch": {
+                "schema_version": "loopx_turn_start_capability_hook_dispatch_v1",
+                "phase": "turn_start",
+                "registered_count": 1,
+                "invoked_count": 1,
+                "results": [
+                    {
+                        "schema_version": "loopx_turn_start_capability_hook_result_v0",
+                        "hook_id": "lark.turn_start_inbox_sync",
+                        "capability_id": "lark-event-inbox",
+                        "phase": "turn_start",
+                        "status": "ok",
+                        "local_private_state_mutated": True,
+                    }
+                ],
+            },
+        }
+    )
+    assert follow(current, [hook_mutated]) == [{"recheck_after_seconds": 0}]
+
     def change(**facts):
         return original._replace(review_observation={**proof, **facts})
 
@@ -145,6 +169,25 @@ def _assert_replan_boundaries(runtime, actor, done, previous, current):
         change(inspection={**proof["inspection"], "journal_consistent": False}),
         change(inspection={**proof["inspection"], "recorded_effects": {
             **proof["inspection"]["recorded_effects"], "state_written": True}}),
+        hook_mutated._replace(review_observation={
+            **proof,
+            "inspection": {
+                **proof["inspection"],
+                "recorded_effects": {**proof["inspection"]["recorded_effects"], "state_written": True},
+            },
+        }),
+        original._replace(execution={**failed, "effects": {**failed["effects"], "state_written": True}}),
+        original._replace(execution={
+            **failed,
+            "effects": {**failed["effects"], "state_written": True},
+            "turn_start_capability_hook_dispatch": {
+                "schema_version": "loopx_turn_start_capability_hook_dispatch_v1",
+                "phase": "turn_start",
+                "registered_count": 1,
+                "invoked_count": 1,
+                "results": [{"hook_id": "noop", "local_private_state_mutated": False}],
+            },
+        }),
         change(delivered_obligation="other"), change(context="invented"),
         original._replace(execution={**failed, "quota_slot_spend_count": 1}),
         original._replace(execution={**failed, "effects": {**failed["effects"], "quota_spent": True}}),

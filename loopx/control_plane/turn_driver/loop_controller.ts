@@ -597,13 +597,24 @@ function failedBeforeTaskValidation(result: JsonObject, observed: JsonObject): b
     && !has(observed, "task_validation") && result.validation == null;
 }
 
+function turnStartHookExplainsStateWritten(result: JsonObject): boolean {
+  const dispatch = object(result.turn_start_capability_hook_dispatch);
+  if (dispatch.schema_version !== "loopx_turn_start_capability_hook_dispatch_v1"
+      || dispatch.phase !== "turn_start"
+      || dispatch.uncertain_local_effects === true) return false;
+  const rows = Array.isArray(dispatch.results) ? dispatch.results : [];
+  return rows.some(row => object(row).local_private_state_mutated === true);
+}
+
 function provenReplanRejection(result: JsonObject, observed: JsonObject, obligation: unknown): boolean {
   const recovery = object(observed.recovery);
   const receipt = object(result.receipt), eligibility = object(receipt.commit_eligibility);
   const effects = object(result.effects), binding = unspentBinding(result, observed);
+  const unspentStateWritten = effects.state_written === false
+    || (effects.state_written === true && turnStartHookExplainsStateWritten(result));
   if (result.status !== "failed" || result.mode !== "run_once"
       || result.resume_turn_key !== receipt.turn_key || result.agent_selection != null || result.quota_slot_spend_count !== 0
-      || effects.state_written !== false || effects.quota_spent !== false || effects.scheduler_acknowledged !== false
+      || !unspentStateWritten || effects.quota_spent !== false || effects.scheduler_acknowledged !== false
       || eligibility.writeback !== false || eligibility.quota_spend !== false || eligibility.scheduler_ack !== false
       || observed.automatic !== true
       || object(observed.route).kind !== "replan_required" || object(observed.route).selected_todo != null
