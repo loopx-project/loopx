@@ -5,6 +5,42 @@ import {planStewardReport} from "../../loopx/control_plane/collaboration/steward
 import {admitManagedSessionIdentity, admitManagedSessionTurn, admitStewardManagedTurn, bindStewardManagedActor, observeManagedWork} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
 import {resolveConversationScope} from "../../loopx/control_plane/collaboration/conversation_scope.ts";
 
+test("an executor handoff keeps the same registered conversation and requires the receiving access", () => {
+  const goal = {goal_id: "project", goal_instance_id: "original", registered_agents: ["writer", "peer"], workspace_path: "/workspace"};
+  const input = {goal, goal_active: true, workspace_path: goal.workspace_path, managed_agent_id: "writer"};
+  const identity = admitManagedSessionIdentity(input);
+  const endpoints = ["codex", "agy-cli", "pi", "opencode"];
+  for (const from of endpoints) for (const to of endpoints) {
+    const session = {...identity, goal_id: goal.goal_id, session_id: "a".repeat(32), session_mode: "managed_runtime",
+      agent_id: from, executor_endpoint_id: from, adapter_kind: from === "codex" ? "codex_app_server" : "oar_runtime",
+      managed_workspace_path: goal.workspace_path, managed_worktree: "/worktrees/project",
+      managed_worktree_registration: "b".repeat(64), status: "ready", updated_at: "revision",
+      upstream_mode: from === "codex" ? "chat" : "default"};
+    const handoff = {managed_agent_id: "writer", goal_id: goal.goal_id, goal_instance_id: goal.goal_instance_id,
+      session_id: session.session_id, from_executor: from, executor: to, confirm_unrestricted: to !== "codex",
+      if_permission_mode: to === "codex" ? "workspace_write" : "unrestricted_explicit",
+      if_session_updated_at: session.updated_at};
+    const request = {...input, session, handoff};
+    if (from === to) {
+      assert.throws(() => admitManagedSessionIdentity(request));
+      continue;
+    }
+    assert.deepEqual(admitManagedSessionIdentity(request), {...identity, executor: to});
+    for (const change of [{goal_instance_id: "later"}, {if_session_updated_at: "old"}, {from_executor: to},
+      {session_id: "d".repeat(32)}, {managed_agent_id: "peer"}, {executor: "custom"}, {executor: "ark-managed-agent"},
+      {if_permission_mode: "read_only"}, {if_permission_mode: undefined},
+      {confirm_unrestricted: !handoff.confirm_unrestricted}, ...(to === "codex" ? [] : [{subscription_slot: "a"}])]) {
+      assert.throws(() => admitManagedSessionIdentity({...request, handoff: {...handoff, ...change}}));
+    }
+    for (const change of [{status: "busy"}, {active_turn_id: "busy"}, {session_mode: "attached_host"},
+      {managed_worktree_registration: undefined}, {executor_endpoint_id: "other"}, {parked_native_working: {}},
+      {managed_workspace_path: "/other"}, {upstream_mode: "goal"}, {channel_id: "agent.peer"}]) {
+      assert.throws(() => admitManagedSessionIdentity({...request, session: {...session, ...change}}));
+    }
+    assert.throws(() => admitManagedSessionIdentity({...request, goal_active: false}));
+  }
+});
+
 test("a managed work identity is registration-bound and never chosen from the executor or legacy history", () => {
   const goal = {goal_id: "project", goal_instance_id: "original", registered_agents: ["writer", "reviewer"], workspace_path: "/workspace"};
   const input = {goal, goal_active: true, workspace_path: "/workspace", managed_agent_id: "writer"};
@@ -1030,6 +1066,37 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
   const choice = "advancement.choice." + digest;
   const original = {...request, advancement_choices: revisions, turn_instance_id: "managed-session." + choice};
   const before = {...prior, client_turn_id: "managed." + choice, loopx_request: original, automatic_advancement: true};
+  // A selector may reserve its interval without binding work. A stop on
+  // the current generation never grants another start.
+  const ended = "2026-01-01T00:30:00Z", started = "2026-01-01T00:00:00Z";
+  const predecessor = {thread_id: "native", agent_id: "codex", handoff_at: "2026-01-01T01:00:00Z"};
+  const receiver = {...session, agent_id: "agy-cli", executor_endpoint_id: "agy-cli", adapter_kind: "oar_runtime",
+    status: "ready", upstream_thread_id: "new", upstream_context_history: [predecessor]};
+  const selection = {ok: false, mode: "run_once", schema_version: "loopx_turn_execution_v0",
+    agent_selection: {host_invoked: true, todo_id: null}, effects_scope: "current_invocation",
+    effects: {...effects, host_invoked: true, state_written: true}};
+  const cut = {...before, completed_at: ended, started_at: started, first_event_at: started,
+    status: "interrupted", response: null, has_error: false, error_code: null};
+  const resume = (sessionChange = {}, priorChange = {}, change = {}) => admitManagedSessionTurn({
+    goal, session: {...receiver, ...sessionChange}, goal_active: true, queued_turn_count: 0,
+    request: {...original, host: "oar"},
+    continuation_retry: {prior: {...cut, ...priorChange}, cooled: true, before_start: true, journal: "absent",
+      selection_event: selection, ...change},
+  }).retry_allowed;
+  assert.equal(resume(), true);
+  assert.throws(() => resume({active_turn_id: "busy"}), /busy/u);
+  for (const patch of [{upstream_context_history: []}, {upstream_thread_id: "native"},
+      {upstream_context_history: [{...predecessor, handoff_at: started}]}]) assert.equal(resume(patch), false);
+  for (const patch of [{journal: "unknown"}, {journal: "zero_write"}, {cooled: false},
+      ...[{receipt: {}}, {resume_turn_key: "bound"}, {agent_selection: {host_invoked: true, todo_id: "todo_a"}},
+        {effects: {...selection.effects, scheduler_acknowledged: true}}].map(p => ({selection_event: {...selection, ...p}}))]) {
+    assert.equal(resume({}, {}, patch), false);
+  }
+  const oar = {loopx_request: {...original, host: "oar"}};
+  const fromPeer = {...predecessor, agent_id: "pi"};
+  assert.equal(resume({upstream_context_history: [fromPeer]}, oar), true);
+  assert.equal(resume({upstream_context_history: [{...fromPeer, handoff_at: undefined}]}, oar), false);
+  assert.equal(resume({}, oar), false);
   const migrated = (priorChange = {}, change = {}, sessionChange = {}) => admitManagedSessionTurn({
     goal, session: {...moved, ...sessionChange}, goal_active: true, queued_turn_count: 0, observed_worktree: path,
     request: {...original, actor: {...actor, workspace_path: path}},

@@ -42,6 +42,21 @@ def _review_needs_journal(execution: Mapping[str, Any]) -> bool:
     return execution.get("result_kind") in ("validation_failed", "writeback_failed")
 
 
+def _retry_across_executors(
+    store: Any, actor: Mapping[str, Any], original: Mapping[str, Any], current: Mapping[str, Any],
+) -> bool:
+    """Recognize an adjacent recorded transition, including after subsequent handoffs."""
+    from .steward_managed_mode import MANAGED_SESSION_EXECUTOR_HOSTS
+
+    if original.get("actor") != actor or {**original, "host": current.get("host")} != current:
+        return False
+    session = store.load_session(actor["session_id"]) or {}
+    chain = [*(session.get("upstream_context_history") or []), session]
+    hosts = [MANAGED_SESSION_EXECUTOR_HOSTS.get(row.get("agent_id")) for row in chain]
+    return any(source and target and (source, target) == (original.get("host"), current.get("host"))
+               for source, target in zip(hosts, hosts[1:]))
+
+
 def retry_candidate(
     store: Any, actor: Mapping[str, Any], operation: str, prior: Mapping[str, Any],
     recover: Recover | None,
@@ -49,7 +64,13 @@ def retry_candidate(
     """Use the same stable suffix across polls and restarts, including after a successful retry."""
     native = (prior.get("response") or {}).get("native_loopx") or {}
     preparing = prior.get("status") == "failed" and prior.get("error_code") == "model_auth_unavailable"
-    if not preparing and (prior.get("status") != "completed" or native.get("ok") is not False
+    selecting = (operation.startswith("advancement.choice.") and prior.get("_automatic_continuation") is True
+                 and (prior.get("status") == "interrupted" or (
+                     prior.get("status") == "completed" and native.get("ok") is False
+                     and native.get("error_code") in (None, "action_selection_required")
+                     and isinstance(native.get("agent_selection"), Mapping)
+                     and native["agent_selection"].get("todo_id") is None)))
+    if not preparing and not selecting and (prior.get("status") != "completed" or native.get("ok") is not False
             or not (native.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code,
                                                  "stale_goal_authority")
                     or native.get("result_kind") == "host_failure")):
@@ -80,6 +101,11 @@ def retry_candidate(
             original = retained_choice_owner(store, store.load_session(actor["session_id"]) or {}, actor, previous)
             if original != actor and expected.get("actor") == original:
                 expected["actor"] = actor
+        actual = existing.get("loopx_request")
+        if (actual != expected and isinstance(actual, Mapping) and operation.startswith("advancement.")
+                and previous.get("_automatic_continuation") is True and existing.get("_automatic_continuation") is True
+                and _retry_across_executors(store, actor, expected, actual)):
+            expected["host"] = actual["host"]
         if (existing.get("session_id") != actor["session_id"] or existing.get("origin") != "native_loopx"
                 or existing.get("client_turn_id") != "managed." + retry or existing.get("loopx_request") != expected):
             raise ValueError("the prior managed retry has a different original request")
@@ -125,12 +151,17 @@ def _unmodified_turn_start(result: Mapping[str, Any]) -> bool:
     )
 
 
-def _only_selection_or_preparation(events: list[Any], result: Mapping[str, Any]) -> bool:
+def _only_selection_or_preparation(
+    events: list[Any], result: Mapping[str, Any], *, interrupted: bool = False,
+) -> bool:
+    tail = (["turn.interrupt_requested", "native_loopx.result", "turn.interrupted"] if interrupted
+            else ["native_loopx.result", "turn.completed"])
     return (
         [event.get("kind") for event in events]
-        == ["turn.queued", "agent.phase", "manager.context", "native_loopx.result", "turn.completed"]
+        == ["turn.queued", "agent.phase", "manager.context", *tail]
+        and (not interrupted or all(events[i].get("payload") == {} for i in (0, 3, 5)))
         and all(row.get("sequence") == i and row.get("event_id") == str(i)
-                for i, row in enumerate(events, 1))
+                and "step_outcomes" not in row for i, row in enumerate(events, 1))
         and isinstance(events[1].get("payload"), Mapping)
         and events[1]["payload"].get("phase") == "manager_context"
         and events[-2].get("payload") == result
@@ -249,17 +280,33 @@ def recovery_probe(
             request["idle_delegation"] = evidence
         if actor != request["actor"]:
             return False
-        if prior.get("loopx_request") != request:
+        submitted = prior.get("loopx_request")
+        if not isinstance(submitted, Mapping):
+            return False
+        if submitted != request and not _retry_across_executors(service.store, actor, submitted, request):
             # Re-observe the registered checkout. The prior request stays
             # untouched so the admission owner can compare both identities.
             original = retained_choice_owner(service.store, service.store.load_session(sid) or {}, actor, prior)
-            if prior.get("loopx_request") != {**request, "actor": original}:
+            if submitted != {**request, "actor": original}:
                 return False
         events = service.store.recovery_events(
             sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
         )
         preparing = prior.get("status") == "failed"
+        interrupted = prior.get("status") == "interrupted"
         native = (prior.get("response") or {}).get("native_loopx") or {}
+        if interrupted:
+            if (not choices or prior.get("response") is not None or len(events) != 6
+                    or not isinstance(events[-2].get("payload"), Mapping)):
+                return False
+            native = events[-2]["payload"]
+        # The selector may have recorded a model start and its cadence.
+        # Never classify that as zero writes or fabricate a completed reply.
+        selection_only = bool(choices and native.get("agent_selection") and set(native) <= {
+            "ok", "schema_version", "mode", "error", "effects", "effects_scope", "agent_selection",
+            "turn_start_capability_hook_dispatch", "error_code", "selection_required", "turn_instance_id",
+            "action_portfolio",
+        } and native.get("error_code") in (None, "action_selection_required"))
         refused = (native.get("error_code") == "stale_goal_authority" and bool(todo_id)
                    and not preparing and choices is None and watch is None and obligation is None)
         # A missing/extra event or any upstream start leaves the original attempt in place.
@@ -268,10 +315,11 @@ def recovery_probe(
             if (prior.get("response") is not None or kinds != ["turn.queued", "turn.failed"]
                     or events[-1]["payload"].get("error_code") != prior.get("error_code")):
                 return False
-        elif (not _only_selection_or_preparation(events, native)
-              or classify_native_payload_effects(native) != ("unknown" if refused else "zero_write")
+        elif (not _only_selection_or_preparation(events, native, interrupted=interrupted)
+              or (not selection_only and (interrupted
+                  or classify_native_payload_effects(native) != ("unknown" if refused else "zero_write")))
               or not _unmodified_turn_start(native)
-              or events[-1].get("payload") != {"response": prior.get("response")}):
+              or (not interrupted and events[-1].get("payload") != {"response": prior.get("response")})):
             return False
         registry, root = native_goal_source(service.controller, actor["goal_id"])
         if root is None:
@@ -322,18 +370,21 @@ def recovery_probe(
         # Omit raw prompts, hook dispatches, message bodies and provider diagnostics.
         observed = {key: prior.get(key) for key in (
             "session_id", "client_turn_id", "origin", "loopx_execution", "status", "loopx_request",
-            "delta_count", "upstream_turn_id", "started_at", "first_event_at", "error_code",
+            "delta_count", "upstream_turn_id", "started_at", "first_event_at", "error_code", "completed_at",
         )}
         observed["has_error"] = prior.get("error") is not None
         # Retaining an ambiguous wait and authorizing a retry require
         # different evidence. Do not infer automatic origin from a caller ID.
         if "_automatic_continuation" in prior:
             observed["automatic_advancement"] = prior["_automatic_continuation"] is True
-        observed["response"] = None if preparing else {"native_loopx": {k: native[k] for k in (
+        projected = {k: native[k] for k in (
             "ok", "schema_version", "mode", "status", "result_kind", "replayed", "effects", "effects_scope",
             "error_code", "agent_selection", "receipt", "resume_turn_key", "quota_slot_spend_count",
-        ) if k in native}}
+            "selection_required", "turn_instance_id",
+        ) if k in native}
+        observed["response"] = None if preparing or interrupted else {"native_loopx": projected}
         result = service.admit(request, continuation_retry={"prior": observed, "cooled": True,
+            **({"selection_event": projected} if selection_only else {}),
             **({"refused_launch": launch, "observation": native.get("journal_observation")} if launch else {}),
             "before_start": True, "journal": journal, "inspection": inspection, "obligation": obligation,
             "idle_thread": idle_thread})
