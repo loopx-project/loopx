@@ -16,6 +16,7 @@ const {
   ManagerError,
   detectStewardHostContainer,
   openManagerSession,
+  readManagerSessionSnapshot,
   selectUnconfiguredStewardAutoRecovery,
   switchManagerAgent,
 } = await import('../src/loopx/manager.js');
@@ -2005,13 +2006,14 @@ test('settled board refreshes follow only the visible manager tail, retaining dr
     messages: n === 30 ? initial : [...initial.slice(1), record(n)],
   });
   const reads: (string | null)[] = [];
-  let streams = 0;
+  const streams: string[] = [];
   let stream!: ReadableStreamDefaultController<Uint8Array>;
   let pending!: (response: Response) => void;
   ctx.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
     if (String(path).endsWith('/sessions')) return json({ session_id: 'main' });
-    if (new URL(String(path), location.origin).pathname.endsWith('/turns/incoming/events')) {
-      streams++;
+    const pathname = new URL(String(path), location.origin).pathname;
+    if (pathname.endsWith('/events')) {
+      streams.push(pathname);
       return new Response(new ReadableStream({ start(controller) {
         stream = controller;
       } }));
@@ -2035,7 +2037,7 @@ test('settled board refreshes follow only the visible manager tail, retaining dr
   await act(async () => {
     ui = create(view(), { createNodeMock: () => ({ ...box, get scrollTop() { return box.scrollTop; },
       getBoundingClientRect() {
-        if (anchored) box.scrollTop = 222;
+        if (anchored) { box.scrollTop = 222; anchored = false; }
         return box.getBoundingClientRect();
       },
       scrollIntoView() { followed++; box.scrollTop = 300; } }) });
@@ -2073,18 +2075,55 @@ test('settled board refreshes follow only the visible manager tail, retaining dr
   assert.equal(editor().value, 'Not sent');
   await pulse();
   await finish({ ...page(32), active_turn: { turn_id: 'incoming', events_url: '/api/chat/sessions/other/turns/incoming/events' } });
-  assert.equal(streams, 0);
+  assert.equal(streams.length, 0);
   await pulse();
   await finish({ ...page(31), active_turn: { turn_id: 'incoming', status: 'running' } });
-  assert.equal(streams, 1);
+  assert.equal(streams.length, 1);
   await pulse();
   assert.equal(reads.length, 7);
   await act(async () => { stream.close(); await tick(); });
   const whenSettling = followed;
   anchored = true;
-  await finish(page(32));
+  const successor = {
+    ...page(32), manager_tail: 'b'.repeat(64),
+    session: { ...session, status: 'busy', active_turn_id: 'successor' },
+    active_turn: { turn_id: 'successor', status: 'running' },
+  };
+  await finish(successor);
   anchored = false;
   assert.match(JSON.stringify(ui.toJSON()), /Report 32/);
   assert.ok(followed > whenSettling);
+  assert.deepEqual(streams, [
+    '/api/loopx/api/chat/sessions/main/turns/incoming/events',
+    '/api/loopx/api/chat/sessions/main/turns/successor/events',
+  ]);
+  const readsDuringStream = reads.length;
+  await pulse();
+  assert.equal(reads.length, readsDuringStream);
+  await act(async () => { stream.close(); await tick(); });
+  // A delayed release can still list the stream we just finished.
+  await finish(successor);
+  assert.equal(streams.length, 2);
+  await pulse();
+  assert.equal(reads.at(-1), successor.manager_tail);
+  await finish(page(33));
+  assert.match(JSON.stringify(ui.toJSON()), /Report 33/);
   assert.equal(editor().value, 'Not sent');
+});
+
+
+test('settlement never follows an external turn from a different session or mismatched stream', async ctx => {
+  const session = { session_id: 'main', channel_id: 'manager', status: 'busy', active_turn_id: 'next' };
+  const active = { turn_id: 'next', status: 'running' };
+  const source = { ok: true, messages: [], session, active_turn: active };
+  for (const body of [
+    { ...source, session: { ...session, session_id: 'other' } },
+    { ...source, session: { ...session, active_turn_id: 'another' } },
+    { ...source, active_turn: { ...active, events_path: '/api/chat/sessions/other/turns/next/events' } },
+  ]) {
+    const request = ctx.mock.method(globalThis, 'fetch', async () => json(body));
+    await assert.rejects(readManagerSessionSnapshot(undefined, 'main', undefined, { afterTurnId: 'previous' }),
+      (error: unknown) => error instanceof ManagerError && error.status === 409);
+    request.mock.restore();
+  }
 });
