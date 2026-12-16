@@ -27,12 +27,12 @@ import { storedTurnWork } from './StoredTurnWork';
 import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
   hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, openGoalStewardSession, openManagerSession,
-  readManagerCapabilities, readManagerSessionSnapshot, reconcileManagerSnapshot,
+  readManagerCapabilities, readManagerSessionSnapshot, reconcileManagerSnapshot, refreshManagerTail,
   restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
   streamManagerEvents, switchManagerAgent,
   ManagerError, TRUSTED_OWNER_ENDPOINTS,
   type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent,
-  type ManagerHistoryGap, type ManagerHistoryPage,
+  type ManagerHistoryGap, type ManagerHistoryPage, type ManagerSessionSnapshot,
   type ManagerDelegation, type ManagerMessage, type ManagerTurn,
 } from '../loopx/manager';
 import type { LoopxStatusFailure } from '../loopx/status';
@@ -56,6 +56,9 @@ function folderTail(cwd: string): string {
 }
 
 const FOREGROUND_SYNC_THROTTLE_MS = 1000;
+function atTail(box: HTMLDivElement | null) {
+  return !box || box.scrollHeight - box.scrollTop - box.clientHeight <= 4;
+}
 const SUPPORTS_FIELD_SIZING =
   typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
 
@@ -382,6 +385,8 @@ export function StewardConversation({
   const streamAbort = useRef<AbortController | null>(null);
   const foregroundSyncAbort = useRef<AbortController | null>(null);
   const lastForegroundSyncAt = useRef(0);
+  const tail = useRef<{ id: string; marker?: string; checked: number }>();
+  const rememberTail = (id: string, marker?: string) => { tail.current = { id, marker, checked: Date.now() }; };
   const attachActiveTurnRef = useRef<(id: string, activeTurn: ManagerActiveTurn) => void>(() => undefined);
   const scrollAnchor = useRef<HTMLDivElement | null>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
@@ -466,6 +471,7 @@ export function StewardConversation({
         if (signal?.aborted) return null;
         selectedAgentRef.current = autoTarget.agentId;
         sessionRef.current = opened.sessionId;
+        rememberTail(opened.sessionId, opened.managerTail);
         openedFor.current = token;
         expandedOlderRef.current = false;
         historyGapRef.current = null;
@@ -508,6 +514,7 @@ export function StewardConversation({
       historyGapRef.current = null;
       lastForegroundSyncAt.current = 0;
       sessionRef.current = null;
+      tail.current = undefined;
       openedFor.current = null;
       setSessionId(null);
       updateHistoryPage(null);
@@ -530,9 +537,10 @@ export function StewardConversation({
     setCapabilities(null);
     if (!sessionRef.current) setMessages(null);
     openSession(controller.signal)
-      .then(({ sessionId: id, messages: history, activeTurn, historyPage: page }) => {
+      .then(({ sessionId: id, messages: history, activeTurn, historyPage: page, managerTail }) => {
         if (!alive) return;
         sessionRef.current = id;
+        rememberTail(id, managerTail);
         openedFor.current = token;
         expandedOlderRef.current = false;
         historyGapRef.current = null;
@@ -578,7 +586,7 @@ export function StewardConversation({
     previousEnd.current = { sessionId, top };
     return top;
   }, [sessionId]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     measureComposerClearance();
     const container = messagesRef.current;
     if (!container) return;
@@ -590,7 +598,7 @@ export function StewardConversation({
     }
     if (prior?.sessionId === sessionId && container.scrollTop < Math.min(prior.top, top) - 4) return;
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
-  }, [sessionId, messages?.length, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount, recordScrollEnd]);
+  }, [sessionId, messages?.length, messages?.at(-1)?.id, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount, recordScrollEnd]);
   useEffect(() => {
     measureComposerClearance();
   }, [collapsed, notes.length, draft]);
@@ -600,7 +608,7 @@ export function StewardConversation({
       const messages = messagesRef.current;
       if (!messages) return;
       const clearance = parseFloat(messages.style.getPropertyValue('--steward-composer-clearance')) || 0;
-      const atEnd = messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 4;
+      const atEnd = atTail(messages);
       const answerBottom = scrollAnchor.current?.getBoundingClientRect().bottom;
       const followingAnswer = answerBottom !== undefined && Math.abs(answerBottom - (messages.getBoundingClientRect().bottom - clearance)) <= 4;
       measureComposerClearance();
@@ -619,7 +627,34 @@ export function StewardConversation({
     olderAbortRef.current?.abort();
   }, []);
 
-  const syncOnForeground = React.useCallback(() => {
+  const adoptTail = React.useCallback((id: string, snapshot: ManagerSessionSnapshot, settled = false) => {
+    rememberTail(id, snapshot.managerTail);
+    const reconciled = reconcileManagerSnapshot({
+      existing: messagesStateRef.current,
+      currentHistoryPage: historyPageRef.current,
+      gap: historyGapRef.current,
+      expandedOlder: expandedOlderRef.current,
+      snapshotMessages: snapshot.messages,
+      snapshotHistoryPage: snapshot.historyPage,
+    });
+    expandedOlderRef.current = reconciled.expandedOlder;
+    historyGapRef.current = reconciled.gap;
+    const changed = settled || !sameManagerMessages(messagesStateRef.current, reconciled.messages);
+    const pageChanged = settled || historyPageRef.current?.prevCursor !== reconciled.historyPage?.prevCursor
+      || historyPageRef.current?.offset !== reconciled.historyPage?.offset
+      || historyPageRef.current?.total !== reconciled.historyPage?.total;
+    if (changed) {
+      // A rolling page removes the first row. Capture the reader's intent
+      // before browser scroll anchoring moves the viewport up.
+      if (atTail(messagesRef.current)) previousEnd.current = null;
+      setMessages(reconciled.messages);
+    }
+    if (pageChanged) updateHistoryPage(reconciled.historyPage);
+    if (settled || (!snapshot.activeTurn && turnRef.current?.state === 'idle' && (changed || pageChanged))) showTurn(null);
+    return changed;
+  }, [showTurn, updateHistoryPage]);
+
+  const syncOnForeground = React.useCallback((passive = false) => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     if (coreDown || openingSession.current) return;
     const id = sessionRef.current;
@@ -629,36 +664,27 @@ export function StewardConversation({
     if (foregroundSyncAbort.current) return;
     const now = Date.now();
     if (now - lastForegroundSyncAt.current < FOREGROUND_SYNC_THROTTLE_MS) return;
+    const prior = tail.current;
+    if (passive) {
+      if (goalId || prior?.id !== id || !atTail(messagesRef.current)) return;
+      // A paged Core without conditional reads gets a slower bounded refresh.
+      if (!prior.marker && !historyPageRef.current) return;
+      if (now - prior.checked < (prior.marker ? 3500 : 30_000)) return;
+      prior.checked = now;
+    }
     lastForegroundSyncAt.current = now;
     const controller = new AbortController();
     foregroundSyncAbort.current = controller;
-    void readManagerSessionSnapshot(token, id, controller.signal, { goalId })
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
+    const read = passive ? refreshManagerTail(token, id, signal, prior?.marker)
+      : readManagerSessionSnapshot(token, id, signal, { goalId });
+    void read
       .then(snapshot => {
-        if (controller.signal.aborted || sessionRef.current !== id) return;
+        if (!snapshot || signal.aborted || sessionRef.current !== id) return;
+        if (passive && (document.visibilityState !== 'visible' || !atTail(messagesRef.current))) return;
         const currentTurn = turnRef.current;
         if (currentTurn && currentTurn.state !== 'idle') return;
-        const reconciled = reconcileManagerSnapshot({
-          existing: messagesStateRef.current,
-          currentHistoryPage: historyPageRef.current,
-          gap: historyGapRef.current,
-          expandedOlder: expandedOlderRef.current,
-          snapshotMessages: snapshot.messages,
-          snapshotHistoryPage: snapshot.historyPage ?? null,
-        });
-        const messagesChanged = !sameManagerMessages(messagesStateRef.current, reconciled.messages);
-        const pageChanged = historyPageRef.current?.prevCursor !== reconciled.historyPage?.prevCursor
-          || historyPageRef.current?.offset !== reconciled.historyPage?.offset
-          || historyPageRef.current?.total !== reconciled.historyPage?.total;
-        expandedOlderRef.current = reconciled.expandedOlder;
-        historyGapRef.current = reconciled.gap;
-        if (messagesChanged || pageChanged) {
-          if (messagesChanged) setMessages(reconciled.messages);
-          if (pageChanged) updateHistoryPage(reconciled.historyPage);
-          if (!snapshot.activeTurn && currentTurn?.state === 'idle') {
-            showTurn(null);
-          }
-          if (messagesChanged) refreshSurface();
-        }
+        if (adoptTail(id, snapshot) && !passive) refreshSurface();
         if (snapshot.activeTurn) {
           attachActiveTurnRef.current(id, snapshot.activeTurn);
         }
@@ -667,7 +693,14 @@ export function StewardConversation({
       .finally(() => {
         if (foregroundSyncAbort.current === controller) foregroundSyncAbort.current = null;
       });
-  }, [token, goalId, coreDown, refreshSurface, showTurn, updateHistoryPage]);
+  }, [token, goalId, coreDown, refreshSurface, adoptTail]);
+
+  // Reuse settled board refreshes while the global steward stays open. A
+  // refreshed card is a wake-up only; the original session owns the transcript.
+  useEffect(() => {
+    if (surface && !goalScope && !deferSessionOpen && !loadingOlder
+      && typeof document !== 'undefined' && document.visibilityState === 'visible') syncOnForeground(true);
+  }, [surface, goalScope, deferSessionOpen, loadingOlder, syncOnForeground]);
 
   // The shared Goal directory supplies a fresh snapshot on its existing cadence.
   // Reuse the visible-session read and its in-flight guards, never open a turn.
@@ -677,6 +710,7 @@ export function StewardConversation({
 
   useEffect(() => {
     if (typeof document === 'undefined' && typeof window === 'undefined') return;
+    const onFocus = () => syncOnForeground();
     const onVisibility = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         syncOnForeground();
@@ -686,7 +720,7 @@ export function StewardConversation({
       document.addEventListener('visibilitychange', onVisibility);
     }
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('focus', syncOnForeground);
+      window.addEventListener('focus', onFocus);
     }
     return () => {
       foregroundSyncAbort.current?.abort();
@@ -695,7 +729,7 @@ export function StewardConversation({
         document.removeEventListener('visibilitychange', onVisibility);
       }
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('focus', syncOnForeground);
+        window.removeEventListener('focus', onFocus);
       }
     };
   }, [syncOnForeground]);
@@ -839,22 +873,20 @@ export function StewardConversation({
     if (!ended || attemptRef.current !== attempt || sessionRef.current !== id) return;
     // The stored history is the truth; the live turn is only its preview. Read it back once.
     const stillCurrent = () => attemptRef.current === attempt && sessionRef.current === id && turnRef.current?.turnId === ended.turnId;
-    readManagerSessionSnapshot(token, id, undefined, { goalId })
+    readManagerSessionSnapshot(token, id, undefined, { goalId, afterTurnId: ended.turnId })
       .then(snapshot => {
         if (stillCurrent()) {
-          const reconciled = reconcileManagerSnapshot({
-            existing: messagesStateRef.current,
-            currentHistoryPage: historyPageRef.current,
-            gap: historyGapRef.current,
-            expandedOlder: expandedOlderRef.current,
-            snapshotMessages: snapshot.messages,
-            snapshotHistoryPage: snapshot.historyPage ?? null,
-          });
-          expandedOlderRef.current = reconciled.expandedOlder;
-          historyGapRef.current = reconciled.gap;
-          setMessages(reconciled.messages);
-          updateHistoryPage(reconciled.historyPage);
-          showTurn(null);
+          adoptTail(id, snapshot, true);
+          // The authoritative read can already contain the next external turn.
+          // Its marker will intentionally suppress subsequent unchanged reads.
+          const next = snapshot.activeTurn;
+          if (!goalId && next && next.turnId !== ended.turnId) {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+              lastForegroundSyncAt.current = 0;
+            } else {
+              attachActiveTurnRef.current(id, next);
+            }
+          }
           refreshSurface();
         }
       })
@@ -1023,6 +1055,7 @@ export function StewardConversation({
       }
       if (controller.signal.aborted) return;
       sessionRef.current = opened.sessionId;
+      rememberTail(opened.sessionId, opened.managerTail);
       openedFor.current = token;
       expandedOlderRef.current = false;
       historyGapRef.current = null;
@@ -1088,8 +1121,9 @@ export function StewardConversation({
         <button type="button" disabled={switchingAgent !== null} onClick={() => {
           setError(null); setMessages(null); setCapabilities(null);
           openSession()
-            .then(({ sessionId: id, messages: history, activeTurn, historyPage: page }) => {
+            .then(({ sessionId: id, messages: history, activeTurn, historyPage: page, managerTail }) => {
               sessionRef.current = id;
+              rememberTail(id, managerTail);
               openedFor.current = token;
               expandedOlderRef.current = false;
               historyGapRef.current = null;
@@ -1117,9 +1151,10 @@ export function StewardConversation({
             <button key={alt.agentId} type="button" disabled={switchingAgent !== null} onClick={() => {
               setSwitchingAgent(alt.agentId); setError(null); setMessages(null);
               switchManagerAgent(token, alt.agentId, capabilities)
-                .then(({ sessionId: id, messages: history, activeTurn, historyPage: page }) => {
+                .then(({ sessionId: id, messages: history, activeTurn, historyPage: page, managerTail }) => {
                   selectedAgentRef.current = alt.agentId;
                   sessionRef.current = id;
+                  rememberTail(id, managerTail);
                   openedFor.current = token;
                   expandedOlderRef.current = false;
                   historyGapRef.current = null;
