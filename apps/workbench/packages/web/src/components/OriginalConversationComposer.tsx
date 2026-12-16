@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { prepareImage } from '../images';
 import { Lightbox } from './Lightbox';
-import { IconClose, IconImage, IconTarget } from './icons';
+import { IconClose, IconImage, IconRefresh, IconSend, IconTarget } from './icons';
 import {
   originalHistory,
   OriginalSteerRefused,
@@ -242,6 +242,11 @@ export function OriginalConversationComposer({
     }
   }
 
+  // The button keeps its arrow while it simply sends. A state that changes what it does keeps its word.
+  const action = busy ? t('composer.sendingEllipsis') : accepted ? t('loopx.goal.refresh') : retry ? t('common.retry') : steeringActive ? t('loopx.original.steer')
+    : messageReadOnly ? t('loopx.original.askReadOnly') : t('common.send');
+  const labelled = accepted || Boolean(retry) || steeringActive || messageReadOnly;
+
   return <form className="original-composer" data-original-composer-mode={steeringActive ? 'steer' : 'send'} onSubmit={e => { e.preventDefault(); return submit(); }}>
     <ConversationImages images={images} remove={index => {
       if (canEditImages) setImages(prev => prev.filter((_, i) => i !== index));
@@ -252,17 +257,9 @@ export function OriginalConversationComposer({
       <input ref={picker} hidden type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple
         onChange={event => { void pick(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
     </>}
-    <div className="original-composer-pill">
-      {!messageReadOnly && !steeringActive && !retry && <button type="button"
-        className={`original-dispatch-toggle${dispatchActive ? ' active' : ''}`}
-        aria-pressed={dispatchActive} aria-label={t('composerMenu.dispatch')} title={t('composerMenu.dispatchHint')}
-        disabled={busy}
-        onClick={() => { setDispatchActive(value => !value); setError(null); }}>
-        <IconTarget size={15} /><span>{t('composerMenu.dispatchPill')}</span>
-      </button>}
-      {imagesEnabled && !dispatchActive && <button type="button" className="icon-btn original-composer-image" disabled={!canPick || images.length >= 4}
-        aria-label={t('loopx.original.addImage')} title={t('loopx.original.addImage')}
-        onClick={() => picker.current?.click()}><IconImage size={18} /></button>}
+    {/* The same composer as every other conversation: the message above a compact toolbar, actions at
+        the left, Send at the lower right. A state that changes what the button does keeps its word. */}
+    <div className="composer-box original-composer-box">
       <textarea
         rows={1}
         onPaste={event => {
@@ -278,13 +275,30 @@ export function OriginalConversationComposer({
         readOnly={Boolean(retry)} disabled={busy || accepted || storageFailed}
         onChange={e => { setDraft(e.target.value); setSteeredNotice(null); }}
       />
-      <button type="submit" className={`${messageReadOnly ? 'ghost' : 'primary'} original-composer-submit`} disabled={disabled}>
-        {busy ? t('composer.sendingEllipsis') : dispatchActive ? t('composerMenu.dispatch') : accepted ? t('loopx.goal.refresh') : retry ? t('common.retry') : steeringActive ? t('loopx.original.steer')
-          : messageReadOnly ? t('loopx.original.askReadOnly') : t('common.send')}
-      </button>
-      {retry && !busy && !accepted && <button type="button" className="ghost original-composer-discard" onClick={forgetAttempt}>
-        {t('loopx.original.discardAttempt')}
-      </button>}
+      <div className="composer-bar">
+        {!messageReadOnly && !steeringActive && !retry && <button type="button"
+          className={`original-dispatch-toggle ${dispatchActive ? 'plan-pill dispatch-pill' : 'tool-btn'}`}
+          aria-pressed={dispatchActive}
+          aria-label={dispatchActive ? t('composerMenu.dispatchExit') : t('composerMenu.dispatch')}
+          title={dispatchActive ? t('composerMenu.dispatchExit') : t('composerMenu.dispatchHint')}
+          disabled={busy}
+          onClick={() => { setDispatchActive(value => !value); setError(null); }}>
+          <IconTarget size={15} /><span>{t('composerMenu.dispatchPill')}</span>
+          {dispatchActive && <IconClose size={13} />}
+        </button>}
+        {imagesEnabled && !dispatchActive && <button type="button" className="tool-btn icon-only original-composer-image" disabled={!canPick || images.length >= 4}
+          aria-label={t('loopx.original.addImage')} title={t('loopx.original.addImage')}
+          onClick={() => picker.current?.click()}><IconImage size={18} /></button>}
+        {retry && !busy && !accepted && <button type="button" className="tool-btn original-composer-discard" onClick={forgetAttempt}>
+          {t('loopx.original.discardAttempt')}
+        </button>}
+        <div className="spacer" />
+        <button type="submit" className={`send-btn${labelled ? ' labelled' : ''}${busy ? ' sending' : ''}`}
+          disabled={disabled} aria-label={action} title={action}>
+          {busy ? <span className="send-spinner" aria-hidden="true" /> : accepted ? <IconRefresh size={16} /> : <IconSend size={16} />}
+          {labelled && action}
+        </button>
+      </div>
     </div>
     {dispatchReceipt && <p role="status" className="original-dispatch-receipt">{t('dispatch.receiptStarted', dispatchReceipt)}</p>}
     {missingImages && !error && <p role="status" className="original-steer-notice">{t('loopx.original.reselectImages')}</p>}
