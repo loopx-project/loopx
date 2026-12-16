@@ -61,6 +61,18 @@ def test_refused_managed_launch_requires_independent_idle_evidence(steward, tmp_
     operation = refused["client_turn_id"].removeprefix("managed.")
     probe = managed_retry.recovery_probe(service, actor, todo_id=task)
     assert probe(operation, refused)
+    prepared = refused["native_context_preparation"]
+    for change in ({"source_thread_id": "other"}, {"planned_method": "thread/fork"}, {"planned_method": "thread/start"}):
+        assert not probe(operation, {**refused, "native_context_preparation": {**prepared, **change}})
+    warm = {k: v for k, v in refused.items() if k != "native_context_preparation"}
+    with monkeypatch.context() as patch:
+        adjacent = {"native_context_preparation": prepared, "upstream_turn_id": "old", "status": "completed"}
+        patch.setattr(store, "previous_reply_turn", lambda *a, **kw: adjacent)
+        assert probe(operation, warm)
+        adjacent["upstream_turn_id"] = "unrelated"
+        assert not probe(operation, warm)
+        adjacent.clear()
+        assert not probe(operation, warm)
     assert not probe(operation, {**refused, "_automatic_continuation": False})
     with monkeypatch.context() as patch:
         from loopx.control_plane.turn_driver import journal_store

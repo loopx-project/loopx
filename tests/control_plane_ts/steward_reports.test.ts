@@ -1080,7 +1080,8 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
   const hostUsage = {recorded_attempts: 1, measurements: [], unobserved_attempts: 1};
   const currentRead = {...unresolved, schema_version: "loopx_turn_journal_inspection_v1", ok: true,
     goal_matches: true, owner_matches: true, turn_key_matches: true, host_attempt_usage: hostUsage};
-  const launch = {turn_key: key, attempts: 1, result_present: false, settlement_phase: "open", recorded: false};
+  const launch = {turn_key: key, attempts: 1, result_present: false, settlement_phase: "open", recorded: false,
+    source_thread_id: "native"};
   const refusal = {...lock, error_code: "stale_goal_authority", resume_turn_key: key,
     effects: {host_invoked: null, state_written: null, quota_spent: null, scheduler_acknowledged: null}};
   const revision = revisions.todo_a + ".progress.7";
@@ -1096,6 +1097,8 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
   for (const change of [
     {idle_thread: null}, {idle_thread: "other"}, {journal: "absent"}, {obligation: "due"},
     {refused_launch: null}, {inspection: null}, {observation: null}, {cooled: false},
+    {refused_launch: {...launch, source_thread_id: "other"}},
+    {refused_launch: {...launch, source_thread_id: null}},
     {inspection: {...currentRead, owner_matches: false}}, {inspection: {...currentRead, host_attempt_usage: null}},
     {inspection: {...currentRead, host_attempt_usage: {...hostUsage, measurements: [{}]}}},
     ...[{attempts: 2}, {result_present: true}, {settlement_phase: "spent"}, {recorded: true}, {turn_key: "other"}]

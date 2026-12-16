@@ -606,7 +606,8 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       && isDeepStrictEqual(effects, {host_invoked: null, state_written: null, quota_spent: null, scheduler_acknowledged: null})
       && typeof basis.idle_thread === "string" && !!basis.idle_thread && session.upstream_thread_id === basis.idle_thread
       && typeof result.resume_turn_key === "string" && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key)
-      && launch?.turn_key === result.resume_turn_key && launch.attempts === 1 && launch.result_present === false
+      && launch?.source_thread_id === basis.idle_thread && launch.turn_key === result.resume_turn_key
+      && launch.attempts === 1 && launch.result_present === false
       && launch.settlement_phase === "open" && launch.recorded === false
       && original?.scope === "original_turn" && original.status === "observed" && unresolvedHostStart(original)
       && current?.schema_version === "loopx_turn_journal_inspection_v1" && current.ok === true

@@ -294,10 +294,27 @@ def recovery_probe(
                 agent_id=actor["agent_id"], turn_key=key, retry_failed=True)
             session = service.store.load_session(sid) or {}
             thread, home = session.get("upstream_thread_id"), session.get("codex_home")
+            preceding = None
+            if launch:
+                # A warm adapter may not need preparation on this Turn. In that
+                # case bind its adjacent reply to the last completed native task.
+                anchor = prior
+                if "native_context_preparation" not in prior:
+                    anchor = service.store.previous_reply_turn(sid, before_turn_id=prior["turn_id"]) or {}
+                    preceding = anchor.get("upstream_turn_id")
+                    if anchor.get("status") != "completed" or not isinstance(preceding, str) or not preceding:
+                        return False
+                prepared = anchor.get("native_context_preparation")
+                if (not isinstance(prepared, Mapping)
+                        or prepared.get("schema_version") != "codex_native_context_preparation_v0"
+                        or prepared.get("planned_method") != "thread/resume"):
+                    return False
+                launch["source_thread_id"] = prepared.get("source_thread_id")
             start, end = parse_timestamp(prior.get("created_at")), parse_timestamp(prior.get("completed_at"))
             try:
                 if (thread and home and start and end and codex_thread_idle_during(
-                        Path(home), thread_id=thread, started_at=start, completed_at=end)):
+                        Path(home), thread_id=thread, started_at=start, completed_at=end,
+                        preceding_turn_id=preceding)):
                     idle_thread = thread
             except (OSError, ValueError):
                 # Rotation, a partial write or a read timeout leaves dispatch unknown.
