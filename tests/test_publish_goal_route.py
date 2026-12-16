@@ -1,0 +1,226 @@
+"""``publish-goal-route`` gives Goals held only by the shared registry a project route.
+
+A Goal registered through the shared registry alone has no ``source_registry``: host
+threads cannot bind to it and ``/loopx`` reads it as orphaned. The command appends each
+such Goal to the registry of its project, and the ordinary sync records the route.
+"""
+import json
+import re
+import shlex
+from pathlib import Path
+
+import pytest
+
+from loopx.bootstrap import bootstrap_project
+from loopx.configure_goal import configure_goal
+from tests.control_plane.canonical_authority_fixture import (
+    isolate_sqlite_runtime,
+    run_json_cli_inprocess,
+)
+
+OBJECTIVE = "Deliver the report."
+
+
+@pytest.fixture
+def served(tmp_path, monkeypatch):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime = tmp_path / "runtime"
+    project = tmp_path / "project"
+    project.mkdir()
+    return runtime / "registry.global.json", project, runtime
+
+
+def legacy(served_registry: Path, project: Path, runtime: Path, goal_id: str) -> dict:
+    """Register a Goal the way the shared registry held it before it published project routes."""
+    receipt = bootstrap_project(
+        project=project, registry_path=served_registry, runtime_root=runtime, goal_id=goal_id,
+        objective=OBJECTIVE, domain="project-goal-control-plane", role="primary", parent_goal_id=None,
+        state_file=None, goal_doc=None, adapter_kind="generic_project_goal_v0", adapter_status="connected",
+        next_probe=None, spawn_allowed=False, max_children=0, allowed_domains=[], write_scope=[],
+        preserve_todos=True, force=False, dry_run=False, sync_global=False,
+        creation_operation_id=f"operation-{goal_id}",
+    )
+    assert receipt["ok"], receipt
+    # Chat registered the creating Agent on the Goal it held in the shared registry.
+    configured = configure_goal(
+        registry_path=served_registry, goal_id=goal_id, registered_agents=["claude-code"], execute=True,
+    )
+    assert configured.get("ok", True), configured
+    return entry(served_registry, goal_id)
+
+
+def entry(registry: Path, goal_id: str) -> dict:
+    return next(row for row in json.loads(registry.read_text())["goals"] if row["id"] == goal_id)
+
+
+def publish(*args: str, served_registry: Path, runtime: Path) -> tuple[int, dict]:
+    return run_json_cli_inprocess(
+        "publish-goal-route", *args, registry_path=served_registry, runtime_root=runtime,
+    )
+
+
+def test_publishing_a_goal_lets_a_host_thread_bind(served):
+    served_registry, project, runtime = served
+    assert "source_registry" not in legacy(served_registry, project, runtime, "legacy")
+    project_registry = project / ".loopx" / "registry.json"
+
+    code, refused = run_json_cli_inprocess(
+        "bind-agent-thread", "--goal-id", "legacy", "--thread-id", "thread-1",
+        "--host-surface", "workbench", "--agent-id", "claude-code",
+        registry_path=served_registry, runtime_root=runtime,
+    )
+    assert "publish-goal-route" in refused["error"]
+
+    code, preview = publish("--goal-id", "legacy", served_registry=served_registry, runtime=runtime)
+    assert code == 0 and preview["ok"] is True and preview["dry_run"] is True
+    assert preview["routed_goal_ids"] == ["legacy"] and preview["written"] is False
+    assert preview["results"][0]["action"] == "appended"
+    assert not project_registry.exists() and "source_registry" not in entry(served_registry, "legacy")
+
+    code, published = publish(
+        "--goal-id", "legacy", "--execute", served_registry=served_registry, runtime=runtime,
+    )
+    assert code == 0 and published["ok"] is True and published["written"] is True, published
+    published_entry = entry(project_registry, "legacy")
+    assert published_entry["repo"] == str(project)
+    assert published_entry["creation_operation_id"] == "operation-legacy"
+    assert "source_registry" not in published_entry
+    assert entry(served_registry, "legacy")["source_registry"] == str(project_registry.resolve())
+
+    code, bound = run_json_cli_inprocess(
+        "bind-agent-thread", "--goal-id", "legacy", "--thread-id", "thread-1",
+        "--host-surface", "workbench", "--agent-id", "claude-code", "--execute",
+        registry_path=served_registry, runtime_root=runtime,
+    )
+    assert code == 0 and bound["ok"] is True, bound
+    code, pack = run_json_cli_inprocess(
+        "bootstrap-command-pack", "--project", str(project), "--goal-id", "legacy",
+        "--host-surface", "claude-code", "--thread-id", "thread-1",
+        registry_path=served_registry, runtime_root=runtime,
+    )
+    assert code == 0 and pack["ok"] is True, pack
+    assert pack["project_connection"]["connection_state"] == "connected"
+    assert pack["safety_contract"].get("orphaned_goal_state_blocks_continuation") is not True
+
+    code, repeated = publish(
+        "--goal-id", "legacy", "--execute", served_registry=served_registry, runtime=runtime,
+    )
+    assert code == 0 and repeated["results"][0]["action"] == "already-routed"
+    assert repeated["written"] is False
+
+
+def test_the_bind_refusal_names_a_repair_command_the_cli_accepts(served):
+    """A person copies the hint into a shell: the global ``--registry`` comes before the subcommand."""
+    served_registry, project, runtime = served
+    legacy(served_registry, project, runtime, "hinted")
+    code, refused = run_json_cli_inprocess(
+        "bind-agent-thread", "--goal-id", "hinted", "--thread-id", "thread-1",
+        "--host-surface", "workbench", "--agent-id", "claude-code",
+        registry_path=served_registry, runtime_root=runtime,
+    )
+    program, *tokens = shlex.split(re.search(r"`(loopx [^`]+)`", refused["error"]).group(1))
+    assert program == "loopx" and tokens[:3] == ["--registry", "@host-global", "publish-goal-route"]
+    # The host selector resolves through this test's runtime root; the subcommand takes the rest.
+    code, published = run_json_cli_inprocess(
+        *tokens[2:], "--execute", registry_path=Path(tokens[1]), runtime_root=runtime,
+    )
+    assert code == 0 and published["ok"] is True and published["routed_goal_ids"] == ["hinted"], published
+
+
+def test_without_goal_ids_every_unrouted_goal_is_selected_once(served):
+    served_registry, project, runtime = served
+    for goal_id in ("first", "second"):
+        legacy(served_registry, project, runtime, goal_id)
+
+    code, published = publish("--execute", served_registry=served_registry, runtime=runtime)
+    assert code == 0 and sorted(published["routed_goal_ids"]) == ["first", "second"]
+    assert [row["id"] for row in json.loads((project / ".loopx" / "registry.json").read_text())["goals"]] == [
+        "first", "second",
+    ]
+
+    code, again = publish(served_registry=served_registry, runtime=runtime)
+    assert code == 0 and again["ok"] is True and again["selected_goal_ids"] == []
+
+
+def test_a_goal_whose_project_is_gone_is_refused_and_the_rest_are_published(served):
+    served_registry, project, runtime = served
+    legacy(served_registry, project, runtime, "kept")
+    gone = legacy(served_registry, project, runtime, "gone")
+    registry = json.loads(served_registry.read_text())
+    registry["goals"] = [gone | {"repo": str(project.parent / "removed")} if row["id"] == "gone" else row for row in registry["goals"]]
+    served_registry.write_text(json.dumps(registry))
+
+    code, preview = publish(served_registry=served_registry, runtime=runtime)
+    assert code == 1 and preview["ok"] is False
+    assert preview["routed_goal_ids"] == ["kept"] and preview["unrouted_goal_ids"] == ["gone"]
+    assert "project directory does not exist" in preview["results"][1]["error"]
+
+    code, published = publish("--execute", served_registry=served_registry, runtime=runtime)
+    assert code == 1 and published["written"] is True
+    assert [row["id"] for row in json.loads((project / ".loopx" / "registry.json").read_text())["goals"]] == ["kept"]
+    assert "source_registry" not in entry(served_registry, "gone")
+
+
+def test_a_project_registry_under_another_runtime_root_is_left_alone(served, tmp_path):
+    served_registry, project, runtime = served
+    legacy(served_registry, project, runtime, "legacy")
+    other_runtime = tmp_path / "other-runtime"
+    project_registry = project / ".loopx" / "registry.json"
+    project_registry.write_text(json.dumps({
+        "schema_version": "0.1", "common_runtime_root": str(other_runtime),
+        "goals": [{"id": "earlier", "repo": str(project)}],
+    }))
+    before = project_registry.read_text()
+
+    code, preview = publish("--goal-id", "legacy", served_registry=served_registry, runtime=runtime)
+    assert code == 1 and "routes its Goals to" in preview["results"][0]["error"]
+    code, published = publish(
+        "--goal-id", "legacy", "--execute", served_registry=served_registry, runtime=runtime,
+    )
+    assert code == 1 and published["written"] is False
+    assert project_registry.read_text() == before
+    assert "source_registry" not in entry(served_registry, "legacy")
+
+
+def test_one_project_directory_must_own_every_named_goal(served, tmp_path):
+    served_registry, project, runtime = served
+    legacy(served_registry, project, runtime, "here")
+    legacy(served_registry, project, runtime, "elsewhere")
+    registry = json.loads(served_registry.read_text())
+    other_project = tmp_path / "other-project"
+    other_project.mkdir()
+    registry["goals"] = [row | {"repo": str(other_project)} if row["id"] == "elsewhere" else row for row in registry["goals"]]
+    served_registry.write_text(json.dumps(registry))
+
+    code, published = publish(
+        "--goal-id", "here", "--goal-id", "elsewhere", "--project", str(project), "--execute",
+        served_registry=served_registry, runtime=runtime,
+    )
+    assert code == 1 and published["routed_goal_ids"] == ["here"]
+    assert "is not registered in this project" in published["results"][1]["error"]
+    assert not (other_project / ".loopx").exists()
+
+
+def test_a_project_registry_is_not_the_shared_read_model(served):
+    served_registry, project, runtime = served
+    legacy(served_registry, project, runtime, "legacy")
+    publish("--goal-id", "legacy", "--execute", served_registry=served_registry, runtime=runtime)
+
+    code, refused = run_json_cli_inprocess(
+        "publish-goal-route", "--goal-id", "legacy",
+        registry_path=project / ".loopx" / "registry.json", runtime_root=runtime,
+    )
+    assert code == 1 and refused["ok"] is False
+    assert "is a project registry" in refused["error"]
+
+
+def test_an_unknown_goal_id_is_reported_before_any_write(served):
+    served_registry, project, runtime = served
+    legacy(served_registry, project, runtime, "legacy")
+
+    code, refused = publish(
+        "--goal-id", "missing", "--execute", served_registry=served_registry, runtime=runtime,
+    )
+    assert code == 1 and refused["ok"] is False
+    assert refused["error"] == "shared registry does not contain: missing"
+    assert not (project / ".loopx" / "registry.json").exists()

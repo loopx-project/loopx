@@ -863,6 +863,23 @@ class ChatActionService(
                 "outcome": "goal_completion_recorded", "goal_id": goal_id,
                 "operation_id": basis["operationId"], "provider_revision": retained["provider_revision"],
             })
+        # The shared registry is a read model: without its project route no host thread can bind to this Goal.
+        from .bootstrap import publish_created_goal_route
+
+        try:
+            publish_created_goal_route(
+                registry=self._registry(), registry_path=self.registry_path,
+                runtime_root=runtime_root, project=project, goal_id=goal_id,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ProtectedActionGate(
+                "goal.create",
+                gate={
+                    "kind": "goal_bootstrap_blocked",
+                    "summary": f"The Goal is registered; its project registry route was not published: {exc}",
+                    "next_action": "Repair the project registry write path, then retry to publish this Goal's route.",
+                },
+            ) from exc
         projected = self._goal(goal_id)
         if agent_id and agent_id not in registered_agent_ids_for_goal(projected):
             raise ValueError("Goal projection did not retain the selected Agent binding")

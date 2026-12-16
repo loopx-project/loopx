@@ -4,6 +4,7 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 
+from ..bootstrap import publish_goal_routes, render_goal_route_markdown
 from ..global_registry import (
     render_global_goal_retirement_markdown,
     render_global_sync_markdown,
@@ -45,6 +46,7 @@ REGISTRY_LIFECYCLE_COMMANDS = {
     "retire-global-goal",
     "uninstall-project",
     "sync-global",
+    "publish-goal-route",
     "migrate-state",
     "migrate-local-state",
 }
@@ -140,6 +142,28 @@ def register_registry_lifecycle_commands(
         help="Allow replacing an existing global route and write a backup before doing so.",
     )
     sync_global_parser.add_argument("--dry-run", action="store_true", help="Preview the global registry merge.")
+
+    publish_goal_route_parser = subparsers.add_parser(
+        "publish-goal-route",
+        help=(
+            "Give Goals that only the shared registry holds their project registry entry, "
+            "so host threads can bind to them. Defaults to dry-run."
+        ),
+    )
+    publish_goal_route_parser.add_argument(
+        "--goal-id",
+        action="append",
+        help="Goal id in the shared registry. Repeatable; defaults to every Goal without a source registry.",
+    )
+    publish_goal_route_parser.add_argument(
+        "--project",
+        help="Project directory that owns every selected Goal. Defaults to each Goal's own repo.",
+    )
+    publish_goal_route_parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Append the project registry entries and sync each one to the shared registry.",
+    )
 
     migrate_state_parser = subparsers.add_parser(
         "migrate-state",
@@ -346,6 +370,27 @@ def handle_registry_lifecycle_command(
                 **({"error_code": exc.code, **getattr(exc, "payload", {})} if isinstance(getattr(exc, "code", None), str) else {}),
             }
         print_payload(payload, args.format, render_global_sync_markdown)
+        return 0 if payload.get("ok") else 1
+
+    if args.command == "publish-goal-route":
+        try:
+            payload = publish_goal_routes(
+                registry_path=registry_path,
+                runtime_root_override=args.runtime_root,
+                goal_ids=args.goal_id or None,
+                project=Path(args.project).expanduser() if args.project else None,
+                execute=bool(args.execute),
+            )
+        except Exception as exc:
+            payload = {
+                "ok": False,
+                "schema_version": "loopx_goal_route_publication_v0",
+                "dry_run": not bool(args.execute),
+                "registry": str(registry_path),
+                "error": str(exc),
+                **({"error_code": exc.code, **getattr(exc, "payload", {})} if isinstance(getattr(exc, "code", None), str) else {}),
+            }
+        print_payload(payload, args.format, render_goal_route_markdown)
         return 0 if payload.get("ok") else 1
 
     if args.command == "migrate-state":

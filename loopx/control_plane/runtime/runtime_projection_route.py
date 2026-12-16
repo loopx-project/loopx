@@ -78,6 +78,14 @@ def _registry_is_global(
     )
 
 
+def registry_is_global(registry_path: Path, runtime_root: Path, registry: dict[str, Any] | None = None) -> bool:
+    """Whether a served registry is the shared read model instead of a project source."""
+    return _registry_is_global(
+        registry if registry is not None else load_registry(registry_path),
+        registry_path=registry_path, runtime_root=runtime_root,
+    )
+
+
 def _registry_runtime_root(
     registry: dict[str, Any],
     *,
