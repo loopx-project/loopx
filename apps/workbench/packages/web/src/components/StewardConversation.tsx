@@ -873,10 +873,20 @@ export function StewardConversation({
     if (!ended || attemptRef.current !== attempt || sessionRef.current !== id) return;
     // The stored history is the truth; the live turn is only its preview. Read it back once.
     const stillCurrent = () => attemptRef.current === attempt && sessionRef.current === id && turnRef.current?.turnId === ended.turnId;
-    readManagerSessionSnapshot(token, id, undefined, { goalId })
+    readManagerSessionSnapshot(token, id, undefined, { goalId, afterTurnId: ended.turnId })
       .then(snapshot => {
         if (stillCurrent()) {
           adoptTail(id, snapshot, true);
+          // The authoritative read can already contain the next external turn.
+          // Its marker will intentionally suppress subsequent unchanged reads.
+          const next = snapshot.activeTurn;
+          if (!goalId && next && next.turnId !== ended.turnId) {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+              lastForegroundSyncAt.current = 0;
+            } else {
+              attachActiveTurnRef.current(id, next);
+            }
+          }
           refreshSurface();
         }
       })

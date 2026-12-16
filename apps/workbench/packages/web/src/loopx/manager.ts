@@ -751,7 +751,7 @@ export async function readManagerSessionSnapshot(
   token: string | undefined,
   sessionId: string,
   signal?: AbortSignal,
-  options: { limit?: number; cursor?: string | null; goalId?: string } = {},
+  options: { limit?: number; cursor?: string | null; goalId?: string; afterTurnId?: string } = {},
 ): Promise<ManagerSessionSnapshot> {
   const basePath = `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}`;
   const params = managerHistoryQuery(options);
@@ -767,7 +767,12 @@ export async function readManagerSessionSnapshot(
     }
   }
   if (options.goalId) requireGoalCoordinator(snapshot.session, sessionId, options.goalId);
-  return parseSessionPage(sessionId, snapshot, options.goalId);
+  const active = parseManagerActiveTurn(sessionId, snapshot);
+  if (options.afterTurnId && !options.goalId && active && active.turnId !== options.afterTurnId
+    && !isManagerTail(sessionId, snapshot, active)) {
+    throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');
+  }
+  return parseSessionPage(snapshot, active, options.goalId);
 }
 
 /** Passive reads must never negotiate an older Core down to unbounded history. */
@@ -779,22 +784,25 @@ export async function refreshManagerTail(
     signal, cache: 'no-store', headers: known ? { 'X-LoopX-If-Manager-Tail': known } : {},
   });
   if (known && snapshot.ok === true && snapshot.session_id === sessionId && snapshot.unchanged_manager_tail === known) return null;
+  const active = parseManagerActiveTurn(sessionId, snapshot);
+  return isManagerTail(sessionId, snapshot, active) ? parseSessionPage(snapshot, active) : null;
+}
+
+function isManagerTail(sessionId: string, snapshot: Record<string, unknown>, active: ManagerActiveTurn | null): boolean {
   const session = snapshot.session as Record<string, unknown> | null;
   if (snapshot.ok !== true || session?.session_id !== sessionId || session.channel_id !== 'manager'
     || session.managed_agent_id != null || session.status === 'closed' || !Array.isArray(snapshot.messages)
-    || snapshot.messages.length > DEFAULT_MANAGER_HISTORY_LIMIT) return null;
-  const page = parseSessionPage(sessionId, snapshot);
-  const active = page.activeTurn;
-  if (active && active.eventsPath !== buildManagerTurnEventsPath(sessionId, active.turnId)) return null;
-  return page;
+    || snapshot.messages.length > DEFAULT_MANAGER_HISTORY_LIMIT) return false;
+  return !active || ((session.active_turn_id == null || session.active_turn_id === active.turnId)
+    && active.eventsPath === buildManagerTurnEventsPath(sessionId, active.turnId));
 }
 
-function parseSessionPage(sessionId: string, snapshot: Record<string, unknown>, goalId?: string): ManagerSessionSnapshot {
+function parseSessionPage(snapshot: Record<string, unknown>, activeTurn: ManagerActiveTurn | null, goalId?: string): ManagerSessionSnapshot {
   const marker = snapshot.manager_tail;
   return {
     ...(typeof marker === 'string' && /^[a-f0-9]{64}$/.test(marker) && { managerTail: marker }),
     messages: parseManagerHistory(snapshot.messages, { goalId }),
-    activeTurn: parseManagerActiveTurn(sessionId, snapshot),
+    activeTurn,
     historyPage: parseManagerHistoryPage(snapshot.message_page),
   };
 }
