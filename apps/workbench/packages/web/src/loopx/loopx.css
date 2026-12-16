@@ -61,23 +61,29 @@
 .composer-loopx-label { font-size: 12.5px; font-weight: 600; }
 .composer-goal-permission { width: auto !important; padding: 0 10px; gap: 6px; }
 .composer-goal-permission-name { font-size: 12.5px; }
-.composer-bar .original-continue-toggle {
-  margin-inline-start: 8px;
+.composer-continue-exception {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px 0 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
   color: var(--muted);
-  font-size: 12.5px;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
   white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
 }
-.composer-bar .original-continue-toggle::before {
-  content: "";
-  width: 1px;
-  height: 14px;
-  background: var(--border-strong);
-  margin-inline-end: 6px;
+.composer-continue-exception:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
 }
-@media (max-width: 480px) {
-  .composer-bar:has(.original-continue-toggle) .composer-goal-permission-name { display: none; }
-  .composer-bar .original-continue-toggle { margin-inline-start: 0; }
-}
+.composer-continue-exception:disabled { opacity: 0.5; cursor: default; }
+.pop-item-check.is-positive { color: var(--positive); }
 .loopx-controller-notice { display: grid; gap: 4px; padding: 6px 14px; font-size: 12.5px; color: var(--muted); }
 .loopx-controller-notice p { margin: 0; }
 .loopx-controller-stop { justify-self: start; width: auto; padding-inline: 8px; }
@@ -170,6 +176,28 @@
 .goal-confirm-advanced-body { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
 .goal-confirm-note { margin: 0; font-size: 12.5px; color: var(--muted); }
 .goal-confirm-note.ok { color: var(--loopx-blue); }
+/* Persona-style restrained switch inside GoalConfirm so the primary confirm button stays the sole high-contrast anchor. */
+.goal-confirm .original-continue-toggle {
+  min-height: 28px;
+  justify-content: space-between;
+  gap: 10px;
+}
+.goal-confirm .original-continue-toggle .personal-switch {
+  width: 38px;
+  height: 22px;
+  padding: 2px;
+  background: color-mix(in srgb, var(--muted) 28%, transparent);
+  transition: background 0.15s;
+}
+.goal-confirm .original-continue-toggle .personal-switch span {
+  width: 18px;
+  height: 18px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+}
+.goal-confirm .original-continue-toggle .personal-switch[aria-checked='true'] {
+  background: var(--positive);
+}
 .goal-controller-profile { margin: 0; }
 .goal-controller-profile-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(7.5rem, 0.6fr); gap: 10px; }
 .goal-controller-profile-action { display: flex; flex-wrap: wrap; gap: 8px; }
