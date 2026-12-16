@@ -7,7 +7,7 @@ import pytest
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_progress as progress
 from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
 from loopx.control_plane.effect_program import SettlementIdentity
-from test_managed_progress_recovery import _expired_turn, steward_fixture
+from test_managed_progress_recovery import _check_recovered_view, _expired_turn, steward_fixture
 from test_native_steward_turn_host import cli
 
 steward = steward_fixture
@@ -57,6 +57,62 @@ def test_sibling_does_not_orphan_validated_progress(steward, tmp_path, monkeypat
     events = store.events_after(sid, first["turn_id"], None)
     assert sum(e["kind"] == "native_loopx.result" and e["payload"].get("status") == "committed"
                for e in events) == 1
+    _check_recovered_view(store, runtime, first, independent=True)
+    _check_displaced_summary(store, runtime, first, messages, events, monkeypatch)
+    assert store.previous_reply_turn(sid) == latest and store.messages(sid) == messages
+    assert capture.read_bytes() == saved
+
+
+def _check_displaced_summary(store, runtime, turn, messages, events, monkeypatch):
+    from loopx.capabilities.native_chat.turn_feedback import project_native_turn_feedback
+
+    sid, tid = turn["session_id"], turn["turn_id"]
+    event = deepcopy(next(e for e in events if e["kind"] == "native_loopx.result"
+                          and e["payload"].get("status") == "committed"))
+    event["payload"]["summary"] = "Not an original answer."
+    original = next(row for row in messages if row.get("message_id") == f"managed.{tid}.completed")
+    reads = []
+    load = progress.load_turn_journal
+
+    def capture(path):
+        reads.append(load(path))
+        return reads[-1]
+
+    def project(source=messages):
+        answer, = project_native_turn_feedback([original], sid, source=source, store=store, controller=runtime)
+        assert "Not an original answer." not in answer["text"]
+        return answer
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the projector must reuse the existing history and skip already delivered answers")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "messages", unexpected)
+        patch.setattr(store, "read_history_message", unexpected)
+        patch.setattr(store, "events_after", lambda *args: [event])
+        patch.setattr(progress, "load_turn_journal", unexpected)
+        # No answer lookup for scheduling or when the separate delivery is on another page.
+        assert progress.recovered_progress(store, turn, controller=runtime)
+        settled = {"role": "agent", "origin": "native_loopx", "message_id": "settled." + tid, "turn_id": tid}
+        assert "progress_summary" not in project([*messages, settled])
+        patch.setattr(progress, "load_turn_journal", capture)
+        assert project()["progress_summary"] == "Verified the original readiness signal."
+        journal, = reads
+        plan = journal["plan"]
+        for changed in (
+            None, {**journal, "status": "failed"}, {**journal, "turn_key": "other"},
+            {**journal, "goal_id": "other"}, {**journal, "host": {"kind": "other"}},
+            {**journal, "plan": {**plan, "goal_ref": {"goal_instance_id": "other"}}},
+            {**journal, "receipt": {}},
+            {**journal, "receipt": {**journal["receipt"], "settlement_effect_id": "other"}},
+            {**journal, "host_result": {**journal["host_result"], "summary": "x" * 401}},
+        ):
+            patch.setattr(progress, "load_turn_journal", lambda path, candidate=changed: candidate)
+            answer = project()
+            assert answer["progress_recovered"] and "progress_summary" not in answer
+        patch.setattr(progress, "load_turn_journal", unexpected)
+        event["payload"]["receipt"] = {}
+        assert project() == original
 
 
 def _active(service, actor):
@@ -149,9 +205,26 @@ def test_displaced_publication_retry_uses_the_committed_journal(steward, tmp_pat
     assert service.store.previous_reply_turn(first["session_id"]) == latest
 
 
+def _select_task(monkeypatch, todo_id):
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+
+    calls = []
+    launch = CodexAppServerAdapter.start_native_task_turn
+
+    def select(adapter, prompt, sink, policy, **kwargs):
+        calls.append(policy["type"])
+        if policy["type"] == "readOnly" and "Steward governance replan context" not in prompt:
+            assert "action_portfolio" in prompt
+            with adapter.session._launch_guard():
+                return {"message": json.dumps({"todo_id": todo_id})}
+        return launch(adapter, prompt, sink, policy, **kwargs)
+
+    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", select)
+    return calls
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_recovered_sibling_preserves_the_selection_that_displaced_progress(steward, tmp_path, monkeypatch, provider):
-    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.managed_retry import choice_operation
     from loopx.capabilities.native_chat.steward_monitor_pump import clear_steward_monitor_check_hints
     from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
@@ -163,17 +236,8 @@ def test_recovered_sibling_preserves_the_selection_that_displaced_progress(stewa
     sibling = _add_sibling(runtime, actor)
     offered = _active(service, actor)
     assert set(offered) == {first["loopx_request"]["todo_id"], sibling}
-    calls = []
-    launch = CodexAppServerAdapter.start_native_task_turn
+    calls = _select_task(monkeypatch, sibling)
     commit = spend_commit.effect_runtime_result
-
-    def select(adapter, prompt, sink, policy, **kwargs):
-        calls.append(policy["type"])
-        if policy["type"] == "readOnly":
-            assert "action_portfolio" in prompt
-            with adapter.session._launch_guard():
-                return {"message": json.dumps({"todo_id": sibling})}
-        return launch(adapter, prompt, sink, policy, **kwargs)
 
     def lose_confirmation(method, request, **kwargs):
         if method != "quota.spend.commit" or request.get("execute") is not True:
@@ -183,7 +247,6 @@ def test_recovered_sibling_preserves_the_selection_that_displaced_progress(stewa
         commit(method, request, **kwargs)
         raise EffectRuntimeResponseAmbiguous(method, timeout=10)
 
-    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", select)
     with monkeypatch.context() as patch:
         patch.setattr(spend_commit, "effect_runtime_result", lose_confirmation)
         accepted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id=choice_operation(offered),
@@ -208,3 +271,62 @@ def test_recovered_sibling_preserves_the_selection_that_displaced_progress(stewa
     charges = [row["effect_ref"] for line in index.read_text().splitlines()
                if (row := json.loads(line))["classification"] == "quota_slot_spent"]
     assert charges == [value["receipt"]["settlement_effect_id"] + "#quota_spend" for value in (confirmed, result)]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_automatic_choice_keeps_leased_sibling_out_until_release(steward, tmp_path, monkeypatch, provider):
+    from test_native_steward_turn_host import managed_fixture
+
+    service, session, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    sid, agent = session["session_id"], owner["agent_id"]
+    cli(runtime, "handoff-mode", "set", "--goal-id", owner["goal_id"], "--mode", "hard_lease")
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+    sibling = _add_sibling(runtime, actor)
+    guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+    assert continuation.action_portfolio_requires_explicit_selection(guard)
+    available = guard["selected_todo"]["todo_id"]
+    (held,) = {task, sibling} - {available}
+    target = ["--goal-id", owner["goal_id"], "--todo-id", held]
+    lease = cli(runtime, "task-lease", "acquire", *target, "--owner", agent,
+                "--idempotency-key", "managed-session.earlier")["lease"]
+    before = capture.read_bytes()
+    offered = []
+
+    def observe(*args, **kwargs):
+        offered.append(kwargs)
+        return {}, False
+
+    # Observe the actual handoff before any choice prompt can consume an attempt.
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "submit", observe)
+        for _ in range(2):
+            assert continuation.advance_idle_session(service, actor) is None
+        assert [row.get("todo_id") for row in offered] == [available, available]
+        assert offered[0]["operation_id"] == offered[1]["operation_id"]
+        assert all("_advancement_choices" not in row for row in offered)
+        assert cli(runtime, "task-lease", "inspect", *target)["lease"] == lease
+        released = cli(runtime, "task-lease", "release", *target, "--owner", agent,
+            "--expected-version", str(lease["version"]), "--idempotency-key", lease["idempotency_key"])
+        assert continuation.advance_idle_session(service, actor) is None
+        choices = offered[-1]["_advancement_choices"]
+        assert set(choices) == {task, sibling}
+        assert continuation.current_advancement_choice(store, runtime, actor, choices, held, guard)
+        # Recheck the offered revision when a different Turn takes it
+        # between opening the choice and binding the selected work.
+        cli(runtime, "task-lease", "acquire", *target, "--owner", agent,
+            "--idempotency-key", "managed-session.later", "--expected-version", str(released["lease"]["version"]))
+        assert not continuation.current_advancement_choice(store, runtime, actor, choices, held, guard)
+        assert continuation.current_advancement_choice(store, runtime, actor, choices, available, guard)
+    assert capture.read_bytes() == before
+
+    # A real preparatory claim on the free sibling is still transferable.
+    cli(runtime, "todo", "claim", "--goal-id", owner["goal_id"], "--todo-id", available,
+        "--agent-id", agent, "--claimed-by", agent)
+    turn = continuation.advance_idle_session(service, actor)
+    assert turn and turn["loopx_request"]["todo_id"] == available
+    done = runtime.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=45)
+    result = done["response"]["native_loopx"]
+    assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+    assert cli(runtime, "task-lease", "inspect", *target)["lease"]["idempotency_key"] == "managed-session.later"

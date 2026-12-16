@@ -57,6 +57,7 @@ from ..control_plane.turn_driver.recovery import CliStartReplay
 from ..control_plane.turn_driver.transaction import LoopXTurnResultKind
 from ..quota import spend_quota_slot as spend_quota_slot
 from ..state_refresh import refresh_state_run
+from .refresh_settlement import refresh_from_current_source
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
 from ..control_plane.turn_driver.codex_sessions import adopt_native_session_candidate
 from .turn_cadence import managed_cadence_start as managed_cadence_start
@@ -293,34 +294,18 @@ def execute_turn_run_once(
             else None
         )
 
-        def require_effect_ref(
-            effect_ref: str,
-            step_kind: SettlementStepKind,
-        ) -> None:
-            require_settlement_effect_ref(
-                effect_ref, step_kind, settlement_identity=settlement_identity
-            )
-
-        def append_settlement_event(
-            effect_payload: Mapping[str, object],
-            *,
-            event_kind: str,
-            status: str,
-            details: Mapping[str, object],
-        ) -> None:
-            append_turn_settlement_event(
-                effect_payload,
-                event_kind=event_kind,
-                status=status,
-                details=details,
-                goal_id=args.goal_id,
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                runtime_root_arg=runtime_root_arg,
-                goal_ref=goal_ref,
-                settlement_identity=settlement_identity,
-                append_cli_rollout_event=append_cli_rollout_event,
-            )
+        require_effect_ref = partial(require_settlement_effect_ref, settlement_identity=settlement_identity)
+        append_settlement_event = partial(
+            append_turn_settlement_event,
+            goal_id=args.goal_id, registry_path=registry_path,
+            runtime_root=runtime_root, runtime_root_arg=runtime_root_arg,
+            goal_ref=goal_ref, settlement_identity=settlement_identity,
+            append_cli_rollout_event=append_cli_rollout_event,
+        )
+        finish_explore_delivery = partial(
+            finish_turn_explore_delivery, registry_path=registry_path,
+            runtime_root=runtime_root, settlement_identity=settlement_identity,
+        )
 
         writeback_contract = execution_context["writeback"]
         selected_todo_workspace_causality = (
@@ -372,14 +357,6 @@ def execute_turn_run_once(
 
             task_validator = validate_delivered_revision
 
-        def finish_explore_delivery(refresh: dict[str, object]) -> dict[str, object]:
-            return finish_turn_explore_delivery(
-                refresh,
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                settlement_identity=settlement_identity,
-            )
-
         def split_candidate_vision(
             result: dict[str, object],
         ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
@@ -404,7 +381,9 @@ def execute_turn_run_once(
         ) -> dict[str, object]:
             return refresh_turn_candidate(
                 result,
-                refresh_state_fn=refresh_state_run,
+                refresh_state_fn=lambda **params: refresh_from_current_source(
+                    refresh_state_run, original=settlement_identity, root=runtime_root, **params,
+                ),
                 split_vision_fn=split_candidate_vision,
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
@@ -846,6 +825,7 @@ def execute_turn_run_once(
             goal_ref=goal_ref,
             delivery_workspace_path=delivery_workspace_path,
             settlement_identity=settlement_identity,
+            native_task=native_host_runner is not None,
             replan_guard_scoped=replan_guard_scoped,
             replan_obligation_id=replan_obligation_id,
             task_lease_proof=lambda: task_lease_proof,

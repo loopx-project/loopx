@@ -1084,6 +1084,45 @@ available through the same progressive reader, without a full-read obligation.
 Each base is a full saved version,
 so selective reading never creates a requirement to replay a chain of deltas.
 
+Managed Turns and verified native Quota Markdown openings share one Inbox
+reader. Read new and changed messages. Revisit older items as needed.
+On a bound Quota work or review Turn, repeat the original Markdown
+`manager-inbox read --attention-only` command with `--confirm-read <read_confirmation>`
+after reading the entire opening. A stale or repeated confirmation fails.
+JSON, explicit cursor and exact request reads keep their existing scope.
+
+For an idle member, Quota and Turn both prefer an incoming request revision
+that has not yet reached its recipient over older pending requests. A member
+whose ordinary attempts are all held can review that request without
+restarting the held work. A runnable sibling still goes first. Delivery
+alone does not confirm a complete read or accept work.
+
+The initial Inbox Markdown stays within 5,000 bytes. A local managed Codex
+session with the native output budget can read subsequent pages of up to
+64,000 bytes, including the JSON wrapper. A smaller or unverified budget
+keeps the short reader. Recover a truncated range from the same capture.
+
+On managed Codex, return the current
+`read_confirmation` as `inbox_read` in the final JSON. Omit it when unsure.
+Only a successful original Turn or deliberate wait can confirm the read.
+A host fetch, failed validation or replay cannot. A read never adopts a
+request, returns an answer or consumes a peer result.
+
+The private checkpoint holds version digests for this Goal lifetime, member
+and host session. Compaction does not reset it. A missing checkpoint
+requires a fresh read. The current agenda still includes unfinished work.
+For older rows substitute `previously_read.index_pointer` into
+`previously_read.select_command`, then select the desired row's pointer.
+Check the digest and read the full current row before using it, including
+this Turn's peer token. A changed brief, status, linked work or result
+requires attention again. Token rotation alone does not.
+
+File comparison has a separate Inbox cursor. When a delta's base is
+uncertain, recover the current view first. For a row marked with
+`supporting_material_pointer`, use the current
+`context_details.command_template`. Verify the source digest, follow
+selected pages through EOF and apply that page's shared guidance.
+Never repeat the Inbox read to recover a page.
 The model chooses the changes and details its current decision needs. It must
 understand applicable Goal intent, acceptance criteria, constraints and stops
 before dependent work, and the relevant operation/settlement contract before
@@ -1426,6 +1465,35 @@ SSH Goal 使用 `--runtime-profile codex_app_ssh_goal` 生成 context-config 和
 基线缺失、损坏、不安全或不兼容时回退当前完整文件入口；超出 JavaScript 精确范围的
 整数也回退，以保留原值。每个基线都是完整保存版本，无须因选读而重放差分链。
 
+托管 Turn 与已核验身份的原生 Quota 共用收件箱读取逻辑。新增和变更消息必读，
+已读消息可按需回看。Quota 的 Markdown 视图全部读完后，用原来的
+`manager-inbox read --attention-only` 命令追加 `--confirm-read <read_confirmation>` 确认。
+过期或重复确认会被拒绝。JSON、指定游标和按请求编号读取沿用原范围。
+
+成员空闲时，Quota 和 Turn 都优先处理还没交给接收方的新委派或新修订。
+如果原有任务都在等待，成员可以单独复盘新委派，原任务保持等待。
+还有可执行任务时，先按原规则选题。送达和确认读完、接单分别记录。
+
+收件箱 Markdown 首屏仍限 5,000 字节。确认支持原生输出预算的本地托管 Codex
+会话可按每页最多 64,000 字节读取后续内容，包含 JSON 封装。预算较小或无法核实时
+沿用小页。如果输出被截断，从同一份快照补读缺失的范围。
+
+托管 Codex 全部读完后，
+在最终 JSON 的 `inbox_read` 字段填入本轮的 `read_confirmation`。没有读完或
+不确定就省略。只有原轮次成功提交或明确选择等待时才记录已读。后台预取、
+校验失败和重放都不会标记已读。已读不代表接单、答复或采纳同伴的交付。
+
+已读记录仅保存消息版本摘要，按目标实例、成员和宿主会话隔离。上下文压缩不会
+重置已读状态。记录缺失时重新阅读。未完成的工作仍在本轮待办里。查旧消息时，
+将 `previously_read.index_pointer` 代入 `previously_read.select_command`，
+再用索引里的指针选读原文。处理前核验摘要并读完本轮完整记录，包括同伴回传
+的本轮凭据。委派要求、状态、关联工作或回传变化时重新列为必读。仅凭据轮换
+不触发重读。
+
+收件箱的文件差分另有独立游标。无法确认差分基线时，先恢复本轮视图。
+处理带有 `supporting_material_pointer` 的记录前，先把指针代入本轮
+`context_details.command_template`，核验原文摘要，读完选中行的全部分页，并应用
+所在页的共享指引。恢复分页时不要再次调用收件箱读取命令。
 模型自主选择本次决策需要的变化和详情：依赖性工作前理解适用的 Goal 意图、验收标准、
 约束及停止条件，执行副作用前理解相关操作/结算契约，验证时按需查证材料。
 不要求把整包、基线或差分读完才能工作。压缩后仅从同一当前捕获恢复缺失的必要事实，

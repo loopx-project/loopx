@@ -1,0 +1,187 @@
+import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { LoopxBindings } from '../src/adapters/loopx/binding.js';
+import assert from 'node:assert/strict';
+import { actionGate, coreTurns, mergeTurns, workbenchGate, workbenchTurn } from '../src/adapters/loopx/inline-turns.js';
+import type { StewardTaskRecord } from '../src/steward-dispatch.js';
+
+// The package's node:test sweep and Vitest exercise the same contract.
+const { test } = process.env.VITEST ? await import('vitest') : await import('node:test');
+
+test('slots are not tokens and unknown, partial and zero usage stay distinct', () => {
+  const project = (quota?: object) => mergeTurns({ quota }, {}, undefined, [], []).budget;
+  assert.equal(project().quotaAvailable, false);
+  assert.deepEqual(project({ allowed_slots: 12, spent_slots: 7 }), {
+    completedTodos: 0, totalTodos: 0, autoTurnCount: 0, coCreateRoundCount: 0, tokensUsed: null, tokenBudget: null,
+    budgetRatio: null, stopConditions: [], quotaAvailable: true,
+  });
+  assert.equal(project({ tokens_used: 0, token_budget: 4 }).budgetRatio, 0);
+  assert.equal(project({ tokens_used: 40 }).budgetRatio, null);
+  assert.equal(project({ tokens_used: -1, token_budget: '100' }).tokensUsed, null);
+});
+
+test('runs exclude foreign or ungoverned rows and merge matching receipts once, preserving chronology', () => {
+  const past = { turn_id: 'one', generated_at: '2026-03-02T04:00:00Z', goal_id: 'g', todo_id: 'todo',
+    lifecycle_phase: 'verify', result_status: 'committed', run_id: 'run', evidence_summary: 'Accepted', tokens_used: 30 };
+  const runs = [past, { ...past, run_id: 'earlier', turn_id: 'two', generated_at: '2026-03-02T10:00:00+08:00' },
+    { ...past, turn_id: 'foreign', goal_id: 'other' }, { ...past, turn_id: undefined }];
+  const auto = coreTurns({ id: 'g', latest_runs: runs }, {}, [
+    { session: { session_id: 's' }, messages: [{ origin: 'native_loopx', role: 'user', turn_id: 'one', created_at: past.generated_at }] },
+  ], []);
+  const { turns } = mergeTurns({}, {}, undefined, auto, []);
+  assert.deepEqual(turns.map(t => [t.turnNumber, t.runId]), [[1, 'earlier'], [2, 'run']]);
+  assert.equal(turns[1].evidenceSummary, 'Accepted');
+  assert.equal(turns[1].status, 'verified');
+  assert.equal(turns[1].tokensUsed, 30);
+});
+
+test('local completed workbench tasks remain completed without a verification receipt', () => {
+  const task = { id: 'synthetic-task', title: 'Synthetic task', status: 'completed', createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:01:00Z', settledAt: '2026-01-01T00:01:00Z' } as unknown as StewardTaskRecord;
+  assert.equal(workbenchTurn(task, {} as never, null).status, 'completed');
+});
+
+test('gate reasons follow typed signals and the current turn even with misleading prompt text', () => {
+  const title = 'permission_escalation money plan';
+  const task = { id: 't', threadId: 'child', lastTurnId: 'now', status: 'running' } as StewardTaskRecord;
+  const current = { threadId: 'child', turnId: 'now', approvalId: 'a', title };
+  const pending = (kind: string, input = false) => workbenchGate(task, {
+    listPendingApprovals: () => [{ ...current, turnId: 'old' }, ...(input ? [] : [{ ...current, kind }])],
+    inputs: { listPending: () => [{ ...current, inputId: 'i', request: { kind, title, questions: [] } }] },
+  } as never);
+  assert.equal(pending('command')?.reasonCode, 'tool_approval');
+  assert.equal(pending('permission_escalation')?.reasonCode, 'permission_escalation');
+  assert.equal(pending('cwd_outside_goal_workspace')?.reasonCode, 'workspace_boundary');
+  assert.equal(pending('plan', true)?.reasonCode, 'plan_confirmation');
+  assert.equal(pending('question', true)?.reasonCode, 'user_decision');
+  const proposal = { proposal_id: 'p', status: 'pending', context: { goal_id: 'g' }, summary: title };
+  assert.equal(actionGate(proposal, 'g')?.reasonCode, 'user_decision');
+  assert.equal(actionGate({ ...proposal, gate: { kind: 'permission_escalation' } }, 'g')?.reasonCode, 'permission_escalation');
+  assert.equal(actionGate(proposal, 'other'), null);
+});
+
+test('read-only and missing one-shot options never manufacture a tool grant or deferral', () => {
+  const task = { id: 't', threadId: 'child', lastTurnId: 'now', status: 'running' } as StewardTaskRecord;
+  for (const readonly of [true, false]) for (const kind of ['allow_once', 'reject_once', 'allow_always']) {
+    const gate = workbenchGate({ ...task, readonly }, { listPendingApprovals: () => [{
+      threadId: 'child', turnId: 'now', approvalId: 'a', title: 'May I?', options: [{ kind }],
+    }] } as never);
+    assert.deepEqual(gate?.supportedActions, kind === 'reject_once' ? ['reject'] : kind === 'allow_once' && !readonly ? ['approve'] : []);
+  }
+  const proposal = { proposal_id: 'p', context: { goal_id: 'g' }, status: 'preview_ready', summary: 'Proceed?' };
+  assert.deepEqual(actionGate({ ...proposal, supported_actions: ['apply'] }, 'g')?.supportedActions, ['approve']);
+  assert.equal(actionGate({ ...proposal, stale: true }, 'g'), null);
+  assert.equal(actionGate({ ...proposal, action_kind: 'operation.execute' }, 'g'), null);
+});
+
+function interruptedProgress() {
+  const session = { session_id: 'thread', managed_agent_id: 'writer', goal_id: 'g', goal_instance_id: 'edition',
+    session_mode: 'managed_runtime', channel_id: 'agent.writer', status: 'ready' };
+  const request = { turn_id: 't', origin: 'native_loopx', role: 'user', created_at: '2026-03-02T04:00:00Z' };
+  const answer = { turn_id: 't', role: 'agent', message_id: 'managed.t.completed', progress_recovered: true,
+    created_at: '2026-03-02T04:01:00Z', text: 'Original write interrupted' };
+  const summary = { ...request, role: 'agent', message_id: 'settled.t', text: 'Saved output', created_at: '2026-03-02T04:02:00Z' };
+  const terminal = { turn_id: 't', origin: 'native_loopx', status: 'completed', updated_at: answer.created_at,
+    response: { native_loopx: { ok: false, status: 'failed', validation: { summary: 'Stale failure' } } } };
+  const goal = { id: 'g', goal_instance_id: 'edition', coordination: { registered_agents: ['writer'] } };
+  return { goal, session, request, answer, summary, terminal };
+}
+
+test('the current projection wins over a cached original terminal without granting verification', async () => {
+  const { ManagedGoals } = await import('../src/adapters/loopx/managed-goals.js');
+  const { goal, session, request, answer, summary, terminal } = interruptedProgress();
+  const bindings = new LoopxBindings(join(tmpdir(), randomUUID(), 'threads.json'));
+  const reader = new ManagedGoals(new URL('https://example.invalid'), { command: [] }, bindings);
+  reader.status = async () => ({ goal, attention: {}, agents: ['writer'] });
+  reader.quota = async () => undefined;
+  reader.sessions = async () => [session];
+  const saved = globalThis.fetch;
+  let recovered = false, hasSummary = false, terminalReads = 0;
+  globalThis.fetch = async input => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/api/actions') return Response.json({});
+    if (path.endsWith('/events')) {
+      terminalReads++;
+      return new Response('data: ' + JSON.stringify({ kind: 'turn.completed', created_at: terminal.updated_at,
+        session_id: session.session_id, turn_id: 't', payload: { response: terminal.response } }));
+    }
+    assert.equal(path, '/api/chat/sessions/thread');
+    return Response.json({ ok: true, session, messages: [request, { ...answer, progress_recovered: recovered },
+      ...(hasSummary ? [summary] : [])] });
+  };
+  const read = async () => (await reader.read('g', {} as never)).turns[0];
+  try {
+    assert.equal((await read()).status, 'failed');
+    recovered = true;
+    const first = await read();
+    assert.equal(first.status, 'idle');
+    assert.equal(first.progressRecovered, true);
+    assert.equal(first.evidenceSummary, undefined);
+    hasSummary = true;
+    const current = await read();
+    assert.equal(current.updatedAt, summary.created_at);
+    assert.equal(current.evidenceSummary, summary.text);
+    assert.equal(current.progressRecovered, true);
+    recovered = false;
+    assert.equal((await read()).status, 'failed');
+    assert.equal(terminalReads, 1);
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test('recovery stays with the original native answer, session and lifetime', () => {
+  const { goal, session, request, answer, summary, terminal } = interruptedProgress();
+  const check = (reply: object, changes = {}) => coreTurns(goal, {}, [
+    { session, messages: [request, reply, summary], turns: [terminal], ...changes },
+  ], [])[0];
+  for (const bad of [{ origin: 'native_loopx' }, { role: 'user' }, { session_id: 'other' },
+    { message_id: 'managed.other.completed' }, { turn_id: 'another' }, { progress_recovered: 'true' }]) {
+    assert.equal(check({ ...answer, ...bad })?.progressRecovered, undefined);
+  }
+  for (const changed of [{ goal_instance_id: 'old' }, { active_turn_id: 't' }]) {
+    assert.equal(check(answer, { session: { ...session, ...changed } }).progressRecovered, undefined);
+  }
+  assert.equal(check(answer, { messages: [answer, request, summary] }).progressRecovered, undefined);
+  assert.equal(check(answer, { messages: [{ ...request, origin: 'user' }, answer, summary] })?.progressRecovered, undefined);
+  for (const bad of [{ origin: 'external' }, { session_id: 'other' }, { message_id: 'settled.other' },
+    { created_at: request.created_at }]) {
+    assert.equal(check(answer, { messages: [request, answer, { ...summary, ...bad }] }).evidenceSummary, undefined);
+  }
+  const independent = { ...answer, progress_summary: 'Saved at the original Turn.' };
+  const projected = (row: object) => check(row, { messages: [request, row] });
+  assert.equal(projected(independent).evidenceSummary, independent.progress_summary);
+  assert.equal(check(independent).evidenceSummary, summary.text);
+  for (const phase of ['scheduler_apply', 'quota_spend', 'durable_writeback']) {
+    const staged = { ...independent, progress_recovery_phase: phase };
+    assert.equal(check(staged).progressRecoveryPhase, phase);
+    assert.equal(projected(staged).progressRecoveryPhase, phase);
+    assert.equal(check({ ...staged, progress_recovered: false }).progressRecoveryPhase, undefined);
+  }
+  assert.equal(check({ ...answer, progress_recovery_phase: 'unknown' }).progressRecoveryPhase, undefined);
+  for (const bad of [{ progress_recovered: false }, { session_id: 'other' }, { message_id: 'other' }]) {
+    assert.notEqual(projected({ ...independent, ...bad }).evidenceSummary, independent.progress_summary);
+  }
+  const lockFailure = { ...terminal, response: { native_loopx: { ok: false } } };
+  assert.equal(check({ ...answer, progress_recovered: false }, { turns: [lockFailure] }).status, 'failed');
+  assert.equal(check(answer, { turns: [lockFailure] }).progressRecovered, true);
+  const split = coreTurns(goal, {}, [
+    { session, messages: [request], turns: [terminal] },
+    { session: { ...session, session_id: 'other' }, messages: [answer, summary] },
+  ], []);
+  assert.equal(split[0].progressRecovered, undefined);
+  assert.equal(split[0].status, 'failed');
+  const cancel = { ...terminal, status: 'interrupted' };
+  assert.equal(check(answer, { turns: [cancel] }).status, 'cancelled');
+  assert.equal(check(answer, { turns: [cancel] }).progressRecovered, undefined);
+  const snapshot = { session, messages: [request, answer, summary], turns: [terminal] };
+  const run = { turn_id: 't', session_id: 'thread', result_status: 'failed', evidence_summary: 'Another failure' };
+  const project = (changes: object) => coreTurns({ ...goal, latest_runs: [{ ...run, ...changes }] }, {}, [snapshot], [])[0];
+  assert.equal(project({ generated_at: answer.created_at }).progressRecovered, true);
+  const later = { generated_at: '2026-03-02T04:03:00Z' };
+  assert.equal(project({ ...later, session_id: 'another' }).progressRecovered, true);
+  assert.equal(project(later).status, 'failed');
+  assert.equal(project(later).progressRecovered, undefined);
+  assert.equal(project(later).evidenceSummary, run.evidence_summary);
+});

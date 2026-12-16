@@ -35,6 +35,7 @@ def install_env(root: Path) -> dict[str, str]:
         "LOOPX_SHELL_PROFILE": str(home / ".zshrc"),
         "LOOPX_INSTALL_CANARY": "0",
         "LOOPX_INSTALL_SKILL": "0",
+        "LOOPX_INSTALL_WORKBENCH": "0",
         "LOOPX_INSTALL_SLASH_COMMANDS": "0",
         "LOOPX_PROMOTE_DEFAULT": "1",
         "LOOPX_PYTHON": sys.executable,
@@ -97,6 +98,14 @@ def assert_install_waits_for_promotion_guard(root: Path) -> None:
     # Record preparation without skipping the real guard, manifest, or install.
     python_wrapper.write_text(
         "#!/bin/sh\n"
+        # The provider resolver now hands off to the selected interpreter.
+        # Keep observing that interpreter until the real bundle command runs.
+        "case \"${3:-}\" in\n"
+        "  */native_provider_distribution.py)\n"
+        "    \"$LOOPX_TEST_REAL_PYTHON\" \"$@\" >\"$0.selected\" || exit $?\n"
+        "    printf '%s\\n' \"$0\"; exit 0 ;;\n"
+        "esac\n"
+        "if [ -s \"$0.selected\" ]; then LOOPX_TEST_REAL_PYTHON=$(cat \"$0.selected\"); fi\n"
         "if [ \"${1:-}\" = \"-\" ]; then\n"
         "  source=$(cat)\n"
         "  case \"$source\" in\n"

@@ -647,6 +647,7 @@ class ChatActionNormalizationMixin:
                     "completion_criteria",
                     "execution_boundary",
                     "agent_id",
+                    "managed_agent_id",
                     "workspace_ref",
                     "workspace_path",
                     "workspace_root_ref",
@@ -692,7 +693,7 @@ class ChatActionNormalizationMixin:
             ):
                 if values.get(field):
                     result[field] = _text(values[field], field=field, limit=1000)
-            if "permission" in values or "start_execution" in values:
+            if "permission" in values or "start_execution" in values or "managed_agent_id" in values:
                 from ..control_plane.effect_runtime import effect_runtime_result
                 result.update(effect_runtime_result("goal.creation.execution.normalize", values))
             if result.get("open_session") is False and result.get("start_execution"):
@@ -819,11 +820,19 @@ class ChatActionNormalizationMixin:
             )
             goal_id = _opaque(values.get("goal_id"), field="goal_id")
             self._goal(goal_id)
+            if set(values) == {"goal_id", "title"}:
+                title = _text(values.get("title"), field="title", limit=200)
+                if not isinstance(values["title"], str) or not any(c.isprintable() and not c.isspace() for c in title):
+                    raise ValueError("title must be bounded visible text")
+                return {"goal_id": goal_id, "title": title}
+            # Keep every supplied field so a mixed request cannot become a rename.
             result = {"goal_id": goal_id}
             for field in ("title", "objective", "status"):
-                if values.get(field):
-                    result[field] = _text(values[field], field=field, limit=1000)
-            if values.get("write_scope") is not None:
+                if field in values:
+                    result[field] = _text(values[field], field=field, limit=1000) if values[field] else None
+            if "write_scope" in values and values["write_scope"] is None:
+                result["write_scope"] = None
+            elif "write_scope" in values:
                 if not isinstance(values["write_scope"], list):
                     raise ValueError("write_scope must be a list")
                 result["write_scope"] = [

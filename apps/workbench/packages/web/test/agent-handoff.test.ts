@@ -31,7 +31,7 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
     if (path.endsWith('/native-turn') && init.method === 'POST') {
       rechecks.push(JSON.parse(String(init.body)));
-      return Response.json({ ok: true, continue_goal: true, reply_routes: ['group_a', 'group_b'] });
+      return Response.json({ ok: true, session_id: 'received', managed_agent_id: 'editor', continue_goal: true, reply_routes: ['group_a', 'group_b'] });
     }
     assert.equal(init.method ?? 'GET', 'GET');
     reads.push(path);
@@ -210,7 +210,7 @@ test('the managed reader keeps the receiver status and its actions together outs
     if (init.method === 'POST') {
       assert.equal(path, '/api/loopx/api/chat/sessions/received/native-turn');
       enabled = JSON.parse(String(init.body)).continue_goal;
-      return Response.json({ ok: true, continue_goal: enabled });
+      return Response.json({ ok: true, session_id: 'received', managed_agent_id: 'editor', continue_goal: enabled });
     }
     assert.equal(init.method ?? 'GET', 'GET');
     if (path === '/api/loopx/agent-handoff/external') return Response.json({
@@ -333,10 +333,11 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   });
 
   let opened = false;
+  let accessOpened = false;
   let ui!: ReactTestRenderer;
   await act(async () => { ui = create(React.createElement(ManagedConversation, {
     threadId: 'old', handoff: { ...handoff, priorPreparationTurnIds: ['earlier'], subscriptionSlot: 'private-slot' },
-    active: true, readOnly: true, token: 'test', onOpened: () => { openedCount++; }, onSource: () => { opened = true; },
+    active: true, readOnly: true, token: 'test', onOpenAccess: () => { accessOpened = true; }, onOpened: () => { openedCount++; }, onSource: () => { opened = true; },
   })); });
   t.after(async () => { await act(async () => ui.unmount()); });
   const text = () => JSON.stringify(ui.toJSON());
@@ -347,6 +348,13 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   assert.deepEqual(foreground, [reads[0].slice(4), base + '/received']);
   assert.ok(text().includes(tr('loopx.handoff.turnLimit', 8)));
   assert.ok(text().includes(tr('loopx.handoff.linkReadOnly')));
+  const techFold = ui.root.findByProps({ className: 'original-tech-fold' });
+  await act(async () => techFold.props.onToggle({ currentTarget: { open: true } }));
+  assert.equal(ui.root.findAllByProps({ className: 'oar-session-status' }).length, 0);
+  assert.equal(ui.root.findAllByProps({ className: 'original-task' }).length, 0,
+    'a linked read-only session mounts neither OAR status nor managed tasks');
+  ui.root.findAllByType('button').find(b => b.children.includes(tr('loopx.handoff.replyAccess')))!.props.onClick();
+  assert.equal(accessOpened, true);
   assert.doesNotMatch(text(), /internal-route|private-slot|Initial preparation|Receiver instructions|HANDOFF_READ|data-managed-(continue|advance)/);
   assert.equal(ui.root.findAllByType('textarea').length, 0);
   const sourceButton = ui.root.findByProps({ role: 'group', 'aria-label': tr('loopx.handoff.managed') });
@@ -361,15 +369,50 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   assert.match(text(), /Latest chapter delivered/);
 
   const binding = { ...source, goalAgentId: 'source', managedAgentId: 'editor', workspace: 'book', permission: 'workspace_auto' as const };
-  const launch = (sessionId?: string) => React.createElement(LaunchedConversation, {
-    binding: { ...binding, managedLaunch: { sessionId } }, active: true, readOnly: true, token: 'test',
+  // Operators can reply to a confirmed session without owner controls or a directory.
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const ownerKey = JSON.stringify(['loopx.original.send', 'book', 'edition', 'editor', 'received']);
+  const readsOfAttempts: string[] = [];
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem(key: string) {
+      readsOfAttempts.push(key);
+      return key === ownerKey ? JSON.stringify({ message: 'private draft', id: 'owner' }) : null;
+    },
+  } });
+  t.after(() => {
+    if (previousStorage) Object.defineProperty(globalThis, 'sessionStorage', previousStorage);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
+  });
+  const operator = (readOnly = false, operatorLinkId = 'reader') => React.createElement(ManagedConversation, {
+    threadId: 'old', handoff: { ...handoff, subscriptionSlot: 'private-slot' },
+    active: true, operatorLinkId, readOnly, token: 'test',
+  });
+  await act(async () => { ui.update(operator()); });
+  assert.equal(ui.root.findAllByType('textarea').length, 1);
+  assert.ok(!text().includes(tr('loopx.handoff.linkReadOnly')));
+  assert.doesNotMatch(text(), /internal-route|private-slot|data-managed-(controls|continue|advance)|original-task/);
+  assert.equal(ui.root.findByType('textarea').props.value, '');
+  await act(async () => { ui.update(operator(false, 'second')); });
+  assert.equal(readsOfAttempts.length, 2);
+  assert.equal(new Set(readsOfAttempts).size, 2);
+  assert.equal(readsOfAttempts.includes(ownerKey), false);
+  await act(async () => { ui.update(operator(true)); });
+  assert.equal(ui.root.findAllByType('textarea').length, 0);
+
+  const launch = (sessionId?: string, operator = false) => React.createElement(LaunchedConversation, {
+    binding: { ...binding, managedLaunch: { sessionId } }, active: true, readOnly: !operator, operatorLinkId: operator ? 'reader' : undefined, token: 'test',
   });
   await act(async () => { ui.update(launch('received')); });
   assert.match(text(), /Latest chapter delivered/);
   assert.equal(ui.root.findAllByType('textarea').length, 0);
+  await act(async () => { ui.update(launch('received', true)); });
+  assert.equal(ui.root.findAllByType('textarea').length, 1);
+  assert.doesNotMatch(text(), /internal-route|data-managed-controls|original-task/);
   const allowed = ['?goal_id=book&managed_agent_id=editor&session_id=received', '/received', '/received/native-turn?agent_id=editor'].map(p => 'GET ' + base + p);
   assert.deepEqual(new Set(reads), new Set(allowed));
   reads.length = 0;
+  await act(async () => { ui.update(launch(undefined, true)); });
+  assert.equal(ui.toJSON(), null);
   await act(async () => { ui.update(launch()); });
   assert.equal(ui.toJSON(), null);
   assert.deepEqual(reads, []);
@@ -400,4 +443,243 @@ test('replacing an owner credential clears its privileges before the link check 
   assert.equal(seen.at(-1), 'pending');
   await act(async () => { respond(Response.json({ auth_error: 'link_expired' }, { status: 401 })); });
   assert.equal(seen.at(-1), 'link_expired');
+});
+
+for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched', 'operator']) {
+  test(`linked receiver handles a stalled ${stall} read without widening access`, async t => {
+    const { ManagedConversation } = await import('../src/components/OriginalConversations');
+    const { t: tr } = await import('../src/i18n');
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
+    Object.assign(globalThis, { React });
+    const base = '/api/loopx/api/chat/sessions';
+    const directory = base + '?goal_id=book&managed_agent_id=editor&session_id=received';
+    const reads: string[] = [];
+    let checks = 0;
+    let blocked = true;
+    let denied = false;
+    const stalled: AbortSignal[] = [];
+    t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+      reads.push((init.method ?? 'GET') + ' ' + path);
+      const signal = init.signal!;
+      const hang = () => new Promise<never>((_, reject) => {
+        stalled.push(signal);
+        if (stall !== 'body') signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+      if (path === directory) {
+        checks++;
+        if (blocked && (stall === 'persistent' || (checks === 1 && stall !== 'body'))) return hang();
+        if (denied || stall === 'revoked') return new Response(null, { status: 403 });
+        return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
+          managed_agent_id: 'editor', goal_instance_id: 'edition', sessions: [session] });
+      }
+      if (path === base + '/received') {
+        if (stall === 'body' && checks === 1) return { ok: true, status: 200, json: hang };
+        return Response.json({ ok: true, session, schema_version: 'loopx_chat_store_v1', messages: [
+          { role: 'user', turn_id: 'receipt', message_id: 'setup', text: 'Hidden preparation' },
+          { role: 'agent', turn_id: 'later', message_id: 'reply', text: 'Verified result' },
+        ] });
+      }
+      return Response.json({ ok: true, available: true, session_id: 'received', managed_agent_id: 'editor' });
+    });
+    let ui!: ReactTestRenderer;
+    await act(async () => { ui = create(React.createElement(ManagedConversation, {
+      handoff, active: true, readOnly: stall !== 'operator', token: 'test',
+      operatorLinkId: stall === 'operator' ? 'reader' : undefined,
+    })); });
+    t.after(async () => {
+      await act(async () => ui.unmount());
+      if (prior) Object.defineProperty(globalThis, 'React', prior);
+      else Reflect.deleteProperty(globalThis, 'React');
+    });
+    const text = () => JSON.stringify(ui.toJSON());
+    assert.ok(text().includes(tr('common.loading')));
+    if (stall === 'switched') await act(async () => ui.update(React.createElement('div')));
+    await act(async () => t.mock.timers.tick(5_000));
+    assert.equal(checks, 1, 'do not duplicate a slow projection at five seconds');
+    assert.equal(stalled[0].aborted, stall === 'switched');
+    if (stall === 'switched') {
+      assert.deepEqual(reads, ['GET ' + directory]);
+      return;
+    }
+    await act(async () => t.mock.timers.tick(10_000));
+    assert.equal(stalled[0].aborted, true);
+    const retry = ui.root.findByProps({ role: 'alert' }).findByType('button');
+    if (stall === 'directory') await act(async () => t.mock.timers.tick(20_000));
+    else await act(async () => retry.props.onClick());
+    assert.equal(checks, 2, 'recheck registration before retrying the transcript');
+    if (stall === 'persistent' || stall === 'revoked') {
+      await act(async () => t.mock.timers.tick(15_000));
+      const alert = ui.root.findByProps({ role: 'alert' });
+      assert.ok(!text().includes(tr('common.loading')));
+      assert.deepEqual(reads, ['GET ' + directory, 'GET ' + directory]);
+      if (stall === 'revoked') return;
+      assert.equal(stalled[1].aborted, true);
+      blocked = false;
+      await act(async () => alert.findByType('button').props.onClick());
+    }
+    assert.match(text(), /Verified result/);
+    assert.doesNotMatch(text(), /Hidden preparation|data-managed-(advance|continue)/);
+    assert.equal(ui.root.findAllByType('textarea').length, stall === 'operator' ? 1 : 0);
+    assert.deepEqual(new Set(reads), new Set(['GET ' + directory, 'GET ' + base + '/received',
+      'GET ' + base + '/received/native-turn?agent_id=editor']));
+
+    // A recovered read is not a grant to keep showing the transcript after revocation.
+    const priorChecks = checks;
+    denied = true;
+    await act(async () => t.mock.timers.tick(10_000));
+    assert.equal(checks, priorChecks + 1);
+    assert.doesNotMatch(text(), /Verified result/);
+    assert.equal(ui.root.findAllByType('textarea').length, 0);
+    assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+    await act(async () => t.mock.timers.tick(60_000));
+    assert.equal(checks, priorChecks + 1, 'a denial stops background polling');
+  });
+}
+
+test('operator link loads inline history once and loses both reply and text on revocation', async t => {
+  const { ManagedConversation } = await import('../src/components/OriginalConversations');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  Object.assign(globalThis, { React });
+  const reads: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    reads.push(path);
+    if (path.includes('native-turn?')) return Response.json({
+      ok: true, available: true, session_id: 'received', managed_agent_id: 'editor',
+    });
+    if (reads.length > 1) return new Response(null, { status: 403 });
+    assert.equal(new Headers(init.headers).get('X-LoopX-Managed-History'), '"edition"');
+    return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
+      managed_agent_id: 'editor', goal_instance_id: 'edition', sessions: [session],
+      history: { ok: true, session, schema_version: 'loopx_chat_store_v1', messages: [
+        { role: 'user', turn_id: 'receipt', message_id: 'prep', text: 'Private setup' },
+        { role: 'agent', turn_id: 'later', message_id: 'result', text: 'Visible chapter' },
+      ] } });
+  });
+  let ui!: ReactTestRenderer;
+  t.after(async () => {
+    await act(async () => ui?.unmount());
+    if (prior) Object.defineProperty(globalThis, 'React', prior);
+    else Reflect.deleteProperty(globalThis, 'React');
+  });
+  await act(async () => { ui = create(React.createElement(ManagedConversation, {
+    handoff, active: true, operatorLinkId: 'reader', token: 'test',
+  })); });
+  const text = () => JSON.stringify(ui.toJSON());
+  assert.match(text(), /Visible chapter/);
+  assert.doesNotMatch(text(), /Private setup|data-managed-controls/);
+  assert.equal(ui.root.findAllByType('textarea').length, 1);
+  assert.equal(reads.filter(path => !path.includes('native-turn?')).length, 1);
+  await act(async () => t.mock.timers.tick(10_000));
+  assert.doesNotMatch(text(), /Visible chapter|textarea/);
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+});
+
+test('a linked receiver opens the tail, checks identity on paging, and keeps expanded rows across refresh', async t => {
+  const { ManagedConversation } = await import('../src/components/OriginalConversations');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  Object.assign(globalThis, { React });
+  const base = '/api/loopx/api/chat/sessions';
+  const page = base + '/received?message_limit=20&message_order=tail';
+  const requests: string[] = [];
+  let fail = false;
+  let replaced = false;
+  let changed = false;
+  const snapshot = (start: number, end: number, older: string | null) => ({
+    ok: true, session, schema_version: 'loopx_chat_store_v1',
+    messages: Array.from({ length: end - start }, (_, i) => ({
+      role: 'agent', message_id: String(i + start), text: 'Chapter-' + (i + start),
+    })),
+    message_page: { total: changed ? 44 : 43, offset: start, order: 'tail', prev_cursor: older },
+  });
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (path.includes('native-turn?')) return Response.json({ ok: true, available: true });
+    requests.push(path);
+    if (path.startsWith(base + '?')) {
+      const headers = new Headers(init.headers);
+      const inline = headers.has('X-LoopX-Managed-History');
+      if (inline) assert.equal(headers.get('X-LoopX-Managed-History-Limit'), '20');
+      return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
+        managed_agent_id: 'editor', goal_instance_id: 'edition', sessions: [
+          { ...session, transcript_revision: changed ? 'two' : 'one', ...(replaced && { session_id: 'other' }) },
+        ], ...(inline && { history: snapshot(23, 43, 'before #23') }) });
+    }
+    if (path === page) return Response.json(snapshot(24, 44, 'before #24'));
+    assert.equal(path, page + '&message_cursor=before+%2323');
+    if (fail) return new Response(null, { status: 503 });
+    return Response.json(snapshot(3, 23, 'before #3'));
+  });
+  let ui!: ReactTestRenderer;
+  t.after(async () => {
+    await act(async () => ui?.unmount());
+    if (prior) Object.defineProperty(globalThis, 'React', prior);
+    else Reflect.deleteProperty(globalThis, 'React');
+  });
+  await act(async () => { ui = create(React.createElement(ManagedConversation, {
+    handoff, active: true, readOnly: true, token: 'test',
+  })); });
+  const text = () => JSON.stringify(ui.toJSON());
+  const rows = () => Array.from(text().matchAll(/Chapter-(\d+)/g), match => Number(match[1]));
+  const earlier = () => act(async () => ui.root.findByProps({ 'data-original-load-earlier': 'true' }).props.onClick());
+  const sequence = (start: number, end: number) => Array.from({ length: end - start }, (_, i) => i + start);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(rows(), sequence(23, 43));
+  fail = true;
+  await earlier();
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+  assert.deepEqual(rows(), sequence(23, 43));
+  fail = false;
+  await earlier();
+  assert.deepEqual(rows(), sequence(3, 43));
+  changed = true;
+  await act(async () => t.mock.timers.tick(10_000));
+  assert.equal(requests.at(-1), page);
+  assert.deepEqual(rows(), sequence(3, 44));
+  assert.equal(ui.root.findAllByType('textarea').length, 0);
+  replaced = true;
+  const before = requests.length;
+  await earlier();
+  assert.equal(requests.length, before + 1, 'registration loss must prevent a cursor read');
+  assert.deepEqual(rows(), []);
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+});
+
+test('a late response cannot replace a new Goal incarnation with the same receiver ID', async t => {
+  const { ManagedConversation } = await import('../src/components/OriginalConversations');
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  Object.assign(globalThis, { React });
+  let settle!: (response: Response) => void;
+  const delayed = new Promise<Response>(resolve => { settle = resolve; });
+  let requests = 0;
+  const directory = (instance: string) => {
+    const row = { ...session, goal_instance_id: instance };
+    return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
+      managed_agent_id: 'editor', goal_instance_id: instance, sessions: [row],
+      history: { ok: true, session: row, schema_version: 'loopx_chat_store_v1', messages: [
+        { role: 'agent', message_id: 'same', text: 'Reply for ' + instance },
+      ] } });
+  };
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path.includes('native-turn?')) return Response.json({ ok: true, available: true });
+    return ++requests === 1 ? delayed : directory('replacement');
+  });
+  const render = (goalInstanceId: string) => React.createElement(ManagedConversation, {
+    handoff: { ...handoff, source: { ...source, goalInstanceId } }, active: true, readOnly: true, token: 'test',
+  });
+  let ui!: ReactTestRenderer;
+  t.after(async () => {
+    await act(async () => ui?.unmount());
+    if (prior) Object.defineProperty(globalThis, 'React', prior);
+    else Reflect.deleteProperty(globalThis, 'React');
+  });
+  await act(async () => { ui = create(render('edition')); });
+  await act(async () => ui.update(render('edition')));
+  assert.equal(requests, 1);
+  await act(async () => ui.update(render('replacement')));
+  await act(async () => settle(directory('edition')));
+  assert.equal(requests, 2);
+  assert.match(JSON.stringify(ui.toJSON()), /Reply for replacement/);
+  assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Reply for edition/);
 });

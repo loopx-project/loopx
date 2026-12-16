@@ -14,7 +14,7 @@ from .states import quota_item_is_paused
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from ...rollout_event_log import RolloutAppendPreconditionChanged
 from ..effect_runtime import (
@@ -23,6 +23,7 @@ from ..effect_runtime import (
     effect_runtime_request_scope,
     effect_runtime_result,
 )
+from ..runtime.time import now_local_iso
 from ..scheduler.arbitration import SchedulerArbitration
 from ..scheduler.execution_context import SchedulerExecutionContextResolution
 from ..agents.agent_scope_frontier import AgentScopeFrontierAction
@@ -172,12 +173,19 @@ def restore_receipt_bound_todo_source(
     return payload
 
 
+class _CloseoutPreflight(NamedTuple):
+    candidate: dict[str, Any]
+    missing_receipts: list[str]
+    monitor_poll: dict[str, Any]
+    admissions: dict[str, Any]
+    auto_stale_turn: bool
+
+
 def _prior_closeout_preflight(
     *, runtime_root: Path, goal_id: str, agent_id: str, current_turn_instance_id: str | None,
     registry_path: Path | None = None, goal_ref: Mapping[str, Any] | None = None,
     owner_action_id: str | None = None, inspect_current_execution_loss: bool = False,
-    archival_out: dict[str, Any] | None = None,
-) -> tuple[dict[str, Any], list[str], dict[str, Any], dict[str, Any]] | None:
+) -> _CloseoutPreflight | None:
     """Ask the typed owner which prior Turn must still be closed out.
 
     The preflight reads the goal's persisted guards and the selected Turn's
@@ -192,7 +200,7 @@ def _prior_closeout_preflight(
             runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
             current_turn_instance_id=current_turn_instance_id, goal_ref=goal_ref,
             owner_action_id=owner_action_id, inspect_current_execution_loss=inspect_current_execution_loss,
-            source_admission=source_admission, archival_out=archival_out,
+            source_admission=source_admission,
         )
 
 
@@ -227,8 +235,8 @@ def _read_prior_closeout_preflight(
     *, runtime_root: Path, goal_id: str, agent_id: str, current_turn_instance_id: str | None,
     goal_ref: Mapping[str, Any] | None, owner_action_id: str | None,
     source_admission: Mapping[str, Any] | None, borrow_source_admission: bool = False,
-    inspect_current_execution_loss: bool = False, archival_out: dict[str, Any] | None = None,
-) -> tuple[dict[str, Any], list[str], dict[str, Any], dict[str, Any]] | None:
+    inspect_current_execution_loss: bool = False,
+) -> _CloseoutPreflight | None:
     try:
         request_runtime_root = runtime_root.expanduser().resolve() if source_admission is not None else runtime_root.expanduser()
         result = effect_runtime_result(
@@ -237,6 +245,7 @@ def _read_prior_closeout_preflight(
                 "schema_version": PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
                 "runtime_root": str(request_runtime_root), "goal_id": goal_id, "agent_id": agent_id,
                 "exclude_turn_instance_id": current_turn_instance_id,
+                "observed_at": now_local_iso(timespec="microseconds"),
                 **({"inspect_current_execution_loss": True} if inspect_current_execution_loss else {}),
                 "owner_action_id": owner_action_id,
                 **({"goal_ref": dict(goal_ref)} if goal_ref is not None else {}),
@@ -269,11 +278,12 @@ def _read_prior_closeout_preflight(
         raise RuntimeError("TypeScript closeout preflight result shape mismatch")
     if monitor_poll is not None and not isinstance(monitor_poll, Mapping):
         raise RuntimeError("TypeScript closeout monitor-poll fact shape mismatch")
-    if archival_out is not None and isinstance(result.get("archival_eligibility"), Mapping):
-        archival_out.update(dict(result["archival_eligibility"]))
-    return (
+    archival = result.get("archival_eligibility")
+    return _CloseoutPreflight(
         dict(candidate), [str(name) for name in missing_receipts],
         dict(monitor_poll) if isinstance(monitor_poll, Mapping) else {}, dict(result["recovery_admissions"]),
+        isinstance(archival, Mapping) and archival.get("side_effect_free") is True
+        and archival.get("auto_stale_turn") is True,
     )
 
 
@@ -324,8 +334,8 @@ def recovery_admission_append_precondition(
                     inspect_current_execution_loss=(recovery.get("repair") == "execution_loss_closeout"
                         and recovery.get("prior_turn_instance_id") == turn_instance_id),
                 )
-                if (current is None or current[3]["checkpoint"] != recovery["admission_checkpoint"]
-                        or current[3]["count"] != recovery["admissions_without_progress"]):
+                if (current is None or current.admissions["checkpoint"] != recovery["admission_checkpoint"]
+                        or current.admissions["count"] != recovery["admissions_without_progress"]):
                     raise RolloutAppendPreconditionChanged("The recovery admission basis changed before append.")
 
             yield check
@@ -338,23 +348,22 @@ def _unsettled_host_turn_recovery(
 ) -> dict[str, Any] | None:
     if not agent_id:
         return None
-    archival_info: dict[str, Any] = {}
     preflight = _prior_closeout_preflight(
         runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
         current_turn_instance_id=current_turn_instance_id, registry_path=registry_path,
         goal_ref=goal_ref, owner_action_id=owner_action_id,
-        inspect_current_execution_loss=inspect_current_execution_loss, archival_out=archival_info,
+        inspect_current_execution_loss=inspect_current_execution_loss,
     )
     if preflight is None:
         return None
-    selected, missing_receipts, monitor_poll, recovery_admissions = preflight
+    selected = preflight.candidate
     todo_id = (str(selected.get("binding_id") or "") if selected.get("binding_kind") == "todo" else "") or None
     todo_item = _bound_todo_item(registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id)
-    binding_facts: dict[str, Any] = {"status": "read", "todo": _todo_binding_facts(todo_item), "committed_monitor_poll": monitor_poll}
+    binding_facts: dict[str, Any] = {"status": "read", "todo": _todo_binding_facts(todo_item), "committed_monitor_poll": preflight.monitor_poll}
     verdict = effect_runtime_result(UNSETTLED_HOST_TURN_RECOVERY_METHOD, {
         "schema_version": UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA, "goal_id": goal_id, "agent_id": agent_id,
-        "candidate": selected, "missing_receipts": missing_receipts,
-        "binding_facts": binding_facts, "recovery_admissions": recovery_admissions,
+        "candidate": selected, "missing_receipts": preflight.missing_receipts,
+        "binding_facts": binding_facts, "recovery_admissions": preflight.admissions,
     })
     if not isinstance(verdict, Mapping) or verdict.get("schema_version") != UNSETTLED_HOST_TURN_RECOVERY_RESULT_SCHEMA:
         raise RuntimeError("TypeScript recovery result shape mismatch")
@@ -369,23 +378,8 @@ def _unsettled_host_turn_recovery(
         raise RuntimeError("TypeScript recovery result shape mismatch")
     return {
         "recovery": dict(recovery), "obligation": dict(obligation),
-        **({"archival_eligibility": archival_info} if archival_info else {}),
+        "auto_stale_turn": preflight.auto_stale_turn,
     }
-
-
-def _is_stale_archival_candidate(archival: Any) -> bool:
-    if not isinstance(archival, Mapping) or archival.get("side_effect_free") is not True:
-        return False
-    raw_ts = archival.get("prior_recorded_at")
-    if not isinstance(raw_ts, str) or not raw_ts.strip():
-        return False
-    from datetime import datetime, timezone
-    from ..runtime.time import now_utc
-    try:
-        recorded = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    return recorded.tzinfo is not None and (now_utc() - recorded.astimezone(timezone.utc)).total_seconds() >= 14400
 
 
 def apply_unsettled_host_turn_recovery_if_required(
@@ -404,24 +398,22 @@ def apply_unsettled_host_turn_recovery_if_required(
 
     with effect_runtime_request_scope():
         archived: list[dict[str, Any]] = []
-        verdict: dict[str, Any] | None = None
-        for _ in range(8):
+        while True:
             verdict = _unsettled_host_turn_recovery(
                 registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
                 current_turn_instance_id=current_turn_instance_id, goal_ref=goal_ref,
                 owner_action_id=owner_action_id, inspect_current_execution_loss=inspect_current_execution_loss,
             )
-            if verdict is None:
-                if archived:
-                    payload["auto_archived_unsettled_turns"] = archived
-                return False
+            # Bound writes, but always read the remaining debt after the last commit.
+            if verdict is None or len(archived) >= 8:
+                break
             recovery = verdict["recovery"]
             prior_turn = recovery.get("prior_turn_instance_id")
             binding_kind, binding_id = recovery.get("binding_kind"), recovery.get("binding_id")
             if (not agent_id or not current_turn_instance_id or prior_turn == current_turn_instance_id
                     or binding_kind not in ("todo", "autonomous_replan") or not isinstance(binding_id, str)
                     or not isinstance(prior_turn, str) or recovery.get("repair") == "execution_loss_closeout"
-                    or not _is_stale_archival_candidate(verdict.get("archival_eligibility"))):
+                    or verdict.get("auto_stale_turn") is not True):
                 break
             try:
                 res = commit_side_effect_free_turn_archival(
@@ -442,7 +434,8 @@ def apply_unsettled_host_turn_recovery_if_required(
             })
         if archived:
             payload["auto_archived_unsettled_turns"] = archived
-        assert verdict is not None
+        if verdict is None:
+            return False
         arbitration = _apply_recovery_projection(
             payload, verdict=verdict, registry_path=registry_path, runtime_root=runtime_root,
             current_turn_instance_id=current_turn_instance_id, available_capabilities=available_capabilities,

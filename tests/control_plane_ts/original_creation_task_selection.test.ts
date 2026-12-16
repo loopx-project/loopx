@@ -56,7 +56,7 @@ for (const scope of ["cart.py", "outputs/**"]) test(`narrow ${scope} approval ca
   assert.deepEqual(canonicalNativeTaskSandboxPolicy(input), {type: "readOnly", networkAccess: false});
 });
 
-test("the original admitted Task uses the already approved workspace with network and temp writes disabled", () => {
+test("an older host without a network policy signal keeps workspace writes offline", () => {
   const input = policyInput();
   input.authority.goal_boundary = {checkpointed_boundary_authority: {
     schema_version: "checkpointed_boundary_authority_v0", active_count: 1, active_write_scope: ["**"]}};
@@ -65,6 +65,37 @@ test("the original admitted Task uses the already approved workspace with networ
   assert.deepEqual(canonicalNativeTaskSandboxPolicy(input), expected);
   input.task_lease.write_scopes = ["**"];
   assert.deepEqual(canonicalNativeTaskSandboxPolicy(input), expected);
+});
+
+test("a network-capable Codex host only gets network on the admitted writable task", () => {
+  const base = policyInput();
+  const selected = {task_class: "advancement_task", todo_id: "original", agent_id: "agent", claimed_by: "agent"};
+  const input = {...base, host_network_disabled: false, authority: {...base.authority, selected_todo: selected}};
+  input.authority.goal_boundary = {write_scope: ["**"]};
+  const expected = {type: "workspaceWrite", writableRoots: ["/exercise"], networkAccess: true,
+    excludeTmpdirEnvVar: true, excludeSlashTmp: true};
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy(input), expected);
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy({...input, validation: {todo_id: "original", state: "unbound",
+    reason: "no_declaration", source: null, canonical_done: false, effects: []}}), expected);
+  for (const change of [{task_class: "continuous_monitor"}, {agent_id: "peer"}, {claimed_by: "other"}, {todo_id: "other"}]) {
+    const authority = {...input.authority, selected_todo: {...selected, ...change}};
+    assert.deepEqual(canonicalNativeTaskSandboxPolicy({...input, authority}), {...expected, networkAccess: false});
+  }
+  // Equality alone must not admit a blank identity repeated across every proof.
+  const blank = JSON.parse(JSON.stringify(input, (_, value) => value === "agent" ? " " : value));
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy(blank), {...expected, networkAccess: false});
+  for (const restriction of [true, null, 0, "false"]) {
+    assert.deepEqual(canonicalNativeTaskSandboxPolicy({...input, host_network_disabled: restriction}),
+      {...expected, networkAccess: false});
+  }
+  for (const narrower of [{creation_read_only: true}, {registered_watch: {todo_id: "original"}},
+    {task_lease: {...input.task_lease, write_scopes: ["docs/**"]}},
+    {authority: {...input.authority, goal_boundary: {write_scope: []}}}]) {
+    assert.deepEqual(canonicalNativeTaskSandboxPolicy({...input, ...narrower}), {type: "readOnly", networkAccess: false});
+  }
+  for (const stale of [{owner: "peer"}, {status: "released"}, {todo_id: "other"}]) {
+    assert.throws(() => canonicalNativeTaskSandboxPolicy({...input, task_lease: {...input.task_lease, ...stale}}));
+  }
 });
 
 for (const scope of ["src/*.py", "src/[ab].py", "../outside/**", "/outside/file"]) {

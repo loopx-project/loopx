@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ...control_plane.turn_driver.transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION
+
+if TYPE_CHECKING:
+    from .steward_monitor_turns import StewardControllerProtocol
 
 TURN_DELIVERY_EFFECT_FIELDS = ("state_written", "quota_spent", "scheduler_acknowledged")
 
@@ -114,6 +118,29 @@ def _inspect_turn_native_events(
     if primary_verdicts and all(verdict == "zero_write" for verdict in primary_verdicts):
         return "zero_write", primary_keys, replan_keys
     return "absent", primary_keys, replan_keys
+
+
+def resolve_followup_journal_runtime_root(
+    controller: StewardControllerProtocol | None,
+    actor: Mapping[str, object],
+) -> tuple[Path | None, bool]:
+    """Return (runtime_root, lookup_failed) for native Turn journal reconciliation."""
+    raw_registry = getattr(controller, "registry_path", None)
+    raw_runtime_root = getattr(controller, "coordination_runtime_root", None)
+    goal_id = actor.get("goal_id")
+    if isinstance(raw_registry, Path):
+        if not isinstance(goal_id, str) or not goal_id:
+            return None, True
+        from .steward_commands import native_goal_source
+
+        try:
+            _, goal_root = native_goal_source(controller, goal_id)
+            return goal_root, False
+        except (OSError, ValueError, RuntimeError):
+            return None, True
+    if isinstance(raw_runtime_root, Path):
+        return raw_runtime_root, False
+    return None, False
 
 
 def _inspect_turn_native_journals(

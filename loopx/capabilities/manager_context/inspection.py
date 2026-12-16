@@ -472,6 +472,7 @@ STEWARD_TASK_REVIEW_TOOL: dict[str, Any] = {
     "name": STEWARD_TASK_REVIEW_TOOL_NAME,
     "description": (
         "Review one local task against its criteria and evidence. Without an independent decision it can stay pending. "
+        "For a verdict, pass the reviewed task's lastTurnId from steward_task_list as expected_last_turn_id. "
         "Acceptance completes it. A rework verdict may send a new turn to a writable worker."
     ),
     "inputSchema": {
@@ -479,6 +480,7 @@ STEWARD_TASK_REVIEW_TOOL: dict[str, Any] = {
         "additionalProperties": False,
         "properties": {
             "task_id": {"type": "string", "minLength": 1},
+            "expected_last_turn_id": {"type": "string", "minLength": 1},
             "verdict": {"type": "string", "enum": ["accepted", "rework"]},
             "summary": {"type": "string", "minLength": 1, "maxLength": 500},
             "findings": {"type": "array", "maxItems": 12},

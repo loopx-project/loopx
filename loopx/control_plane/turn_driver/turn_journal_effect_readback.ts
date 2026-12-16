@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { blockedCloseout } from "./blocked_closeout.ts";
 /** Lower-bound observations of the original Turn, never new execution effects. */
 export interface RecordedTurnEffects {
@@ -12,6 +13,84 @@ type JsonObject = Record<string, unknown>;
 function object(value: unknown): JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as JsonObject : {};
+}
+
+export function selectedOriginalTask(todo: unknown, original: JsonObject): boolean {
+  const selection = object(original.agent_selection);
+  return typeof todo === "string" && !!todo.trim()
+    && selection.host_invoked === true && selection.todo_id === todo;
+}
+
+/** Reconcile the request, the pre-execution choice and the actual journal
+ * binding. A revision digest alone does not bind a choice to a Todo key. */
+export function matchesOriginalTask(todo: unknown, request: JsonObject, original: JsonObject, automatic: unknown): boolean {
+  if (typeof todo !== "string" || !todo.trim()) return false;
+  if (Object.hasOwn(request, "advancement_choices")) {
+    return request.todo_id === null && Object.hasOwn(object(request.advancement_choices), todo)
+      && selectedOriginalTask(todo, original);
+  }
+  if (Object.hasOwn(original, "agent_selection") && !selectedOriginalTask(todo, original)) return false;
+  // A manual single Turn can leave the choice to the Turn planner.
+  return request.todo_id === todo || (request.todo_id === null && automatic !== true);
+}
+
+/** An unresolved first launch cannot by itself authorize another execution. */
+export function unresolvedHostStart(observation: JsonObject): boolean {
+  const decision = object(observation.recovery_decision);
+  return observation.journal_status === "in_progress" && observation.journal_consistent === true
+    && isDeepStrictEqual(observation.completed_phases, [])
+    && decision.action === "blocked" && decision.reason === "host_outcome_unknown"
+    && decision.resume_from === "host_execute" && decision.can_continue === false && decision.reinvoke_host === false
+    && isDeepStrictEqual(observation.recorded_effects, {host_invoked: null, state_written: false,
+      quota_spent: false, scheduler_acknowledged: false});
+}
+
+export function preparedWriteback(observation: JsonObject): boolean {
+  const decision = object(observation.recovery_decision);
+  const recorded = object(observation.recorded_effects);
+  return observation.journal_status === "in_progress" && observation.journal_consistent === true
+    && decision.action === "continue" && decision.can_continue === true && decision.reinvoke_host === false
+    && decision.resume_from === "durable_writeback" && decision.reason === "resolve_prepared_effect"
+    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation"])
+    && recorded.host_invoked === true && recorded.state_written === null
+    && recorded.quota_spent === false && recorded.scheduler_acknowledged === false;
+}
+
+export function reachedSpend(observation: JsonObject): boolean {
+  const recorded = object(observation.recorded_effects);
+  const decision = object(observation.recovery_decision);
+  return observation.journal_consistent === true && decision.reinvoke_host === false
+    && decision.resume_from === "quota_spend" && recorded.host_invoked === true
+    && recorded.state_written === true && recorded.scheduler_acknowledged === false
+    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation", "durable_writeback"]);
+}
+
+export function preparedSpend(observation: JsonObject): boolean {
+  const decision = object(observation.recovery_decision);
+  return observation.journal_status === "in_progress" && reachedSpend(observation)
+    && decision.action === "continue" && decision.can_continue === true && decision.reason === "resolve_prepared_effect"
+    && object(observation.recorded_effects).quota_spent === null;
+}
+
+/** Only the read-only scheduler projection may remain after the original debit. */
+export function awaitingScheduler(observation: JsonObject): boolean {
+  const decision = object(observation.recovery_decision);
+  const recorded = object(observation.recorded_effects);
+  return observation.journal_status === "in_progress" && observation.journal_consistent === true
+    && decision.action === "continue" && decision.can_continue === true && decision.reinvoke_host === false
+    && decision.resume_from === "scheduler_apply" && decision.reason === "resume_in_progress"
+    && isDeepStrictEqual(observation.completed_phases, [
+      "host_execute", "typed_result", "validation", "durable_writeback", "quota_spend",
+    ])
+    && recorded.host_invoked === true && recorded.state_written === true
+    && recorded.quota_spent === true && recorded.scheduler_acknowledged === null;
+}
+
+export function interruptedSchedulerRead(failure: JsonObject): boolean {
+  const observed = object(failure.journal_observation);
+  return failure.error_code === "quota_canonical_source_changed"
+    && failure.status === undefined && failure.result_kind === undefined
+    && observed.scope === "original_turn" && observed.status === "observed" && awaitingScheduler(observed);
 }
 
 export function recordedTurnEffects(

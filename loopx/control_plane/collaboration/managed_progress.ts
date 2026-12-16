@@ -6,37 +6,13 @@ import {settlementIdentity, settlementIdentityFromPlan} from "../effect_program.
 import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
+import {
+  awaitingScheduler, interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, reachedSpend,
+} from "../turn_driver/turn_journal_effect_readback.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 
 function observedTime(value: unknown): Date | null {
   return typeof value === "string" ? parseIsoTimestamp(value) : null;
-}
-
-function preparedWriteback(observation: JsonObject): boolean {
-  const decision = jsonObject(observation.recovery_decision);
-  const recorded = jsonObject(observation.recorded_effects);
-  return observation.journal_status === "in_progress" && observation.journal_consistent === true
-    && decision?.action === "continue" && decision.can_continue === true && decision.reinvoke_host === false
-    && decision.resume_from === "durable_writeback" && decision.reason === "resolve_prepared_effect"
-    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation"])
-    && recorded?.host_invoked === true && recorded.state_written === null
-    && recorded.quota_spent === false && recorded.scheduler_acknowledged === false;
-}
-
-function reachedSpend(observation: JsonObject): boolean {
-  const recorded = jsonObject(observation.recorded_effects);
-  const decision = jsonObject(observation.recovery_decision);
-  return observation.journal_consistent === true && decision?.reinvoke_host === false
-    && decision.resume_from === "quota_spend" && recorded?.host_invoked === true
-    && recorded.state_written === true && recorded.scheduler_acknowledged === false
-    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation", "durable_writeback"]);
-}
-
-function preparedSpend(observation: JsonObject): boolean {
-  const decision = jsonObject(observation.recovery_decision);
-  return observation.journal_status === "in_progress" && reachedSpend(observation)
-    && decision?.action === "continue" && decision.can_continue === true && decision.reason === "resolve_prepared_effect"
-    && jsonObject(observation.recorded_effects)?.quota_spent === null;
 }
 
 function rejectedSpend(failure: JsonObject, original: JsonObject): boolean {
@@ -124,7 +100,7 @@ export function recoverableProgress(
       || recovery?.reinvoke_host !== false || recorded?.host_invoked !== true
       || identity?.goal_id !== actor.goal_id || identity?.agent_id !== actor.agent_id
       || identity?.turn_instance_id !== request.turn_instance_id || typeof identity?.todo_id !== "string"
-      || request.todo_id !== null && request.todo_id !== identity.todo_id
+      || !matchesOriginalTask(identity.todo_id, request, failure, prior._automatic_continuation)
       || selected?.todo_id !== identity.todo_id || selected.agent_id !== actor.agent_id) return null;
 
   const leaseFailure = failure.error_code === "refresh_task_lease_unavailable";
@@ -132,9 +108,10 @@ export function recoverableProgress(
   const observed = original?.scope === "original_turn" && original.status === "observed";
   const contended = failure.error_code === "lock_acquire_timeout" && failure.status === undefined
     && failure.result_kind === undefined && observed && preparedWriteback(original);
+  const schedulerRead = interruptedSchedulerRead(failure);
   // A definitive rejection is never authority to retry a debit here. An
   // explicit repair can leave a committed journal behind the original reply.
-  if (!leaseFailure && !contended && !(observed
+  if (!leaseFailure && !contended && !schedulerRead && !(observed
       && (preparedSpend(original) || (journal.status === "committed" && rejectedSpend(failure, original))))) return null;
 
   const displaced = facts.later !== undefined;
@@ -144,6 +121,15 @@ export function recoverableProgress(
   if (journal.status === "committed") {
     return recovery.action === "return_existing" && inspection.replay_legal === true
       && recorded.state_written === true && recorded.quota_spent === true ? {} : null;
+  }
+  if (schedulerRead || awaitingScheduler(inspection)) {
+    // A fresh scheduler read may never move the journal backwards to a debit.
+    const bound = settlementIdentityFromPlan({settlement_plan: {identity}}).value;
+    const run = jsonObject(facts.spend_run);
+    return schedulerRead && awaitingScheduler(inspection) && facts.settled === true && bound?.binding_kind === "todo"
+      && journal.scheduler === undefined && journal.effect_attempts === undefined
+      && run?.classification === "quota_slot_spent" && run.effect_ref === bound.effect_id + "#quota_spend"
+      && run.goal_id === actor.goal_id && run.agent_id === actor.agent_id ? {} : null;
   }
   if (preparedSpend(inspection)) {
     // A lost reply can also interrupt the spend after lease recovery.

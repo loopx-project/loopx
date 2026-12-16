@@ -23,11 +23,7 @@ def test_subscription_reference_is_an_exact_lowercase_bare_digest():
             pins.binding({**pin, "account_ref": invalid})
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("selection", ["explicit", "config", "effort", "host"])
-def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_path, monkeypatch, provider, selection):  # noqa: F811
-    original, other, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
-    store, controller, *_ = steward
+def _subscription_host(controller, capture, monkeypatch, selection):
     fake = Path(controller.codex_bin)
     source = fake.read_text().replace('active_turn = None', 'signed = False\nactive_turn = None', 1)
     source = source.replace('    elif method in {"thread/start", "thread/resume"}:', '''    elif method == "config/read":
@@ -79,6 +75,109 @@ def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_p
                 read=lambda: {"accessToken": "synthetic-proof", "chatgptAccountId": "synthetic"})
 
     monkeypatch.setattr(pins, "import_module", lambda _: SimpleNamespace(NativeAccounts=Owner))
+    return fake, source, missing, methods, reference, active, calls
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_conditional_member_launch_across_controllers(steward, tmp_path, monkeypatch, provider):  # noqa: F811
+    from concurrent.futures import ThreadPoolExecutor
+
+    from loopx.chat_runtime import ChatRuntimeController
+    from test_native_steward_managed_mode import original, storage
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    store, runtime, _, _, binding, capture, _ = steward
+    sid, managed = original(steward)
+    storage(runtime, provider)
+    preview = managed.prepare(binding["binding_id"], session_id=sid)
+    actor = managed.prepare(binding["binding_id"], session_id=sid,
+        expected_plan_id=preview["plan"]["plan_id"], execute=True)["actor"]
+    args = {"goal_id": actor["goal_id"], "managed_agent_id": actor["agent_id"], "agent_id": "codex",
+            "agent_model_id": "example", "mode": "new", "subscription_slot": "approved",
+            "if_no_managed_session": {"goal_instance_id": actor["goal_instance_id"]}}
+
+    def request(controller, body):
+        handler = ChatRequestHandler.__new__(ChatRequestHandler)
+        handler.server = SimpleNamespace(registry_path=runtime.registry_path, chat_store=store,
+                                         selected_goal_id=actor["goal_id"], runtime_controller=controller)
+        handler.headers = {}
+        handler._read_json = lambda: body
+        replies = []
+        handler._send_json = lambda payload, status=200: replies.append((status, payload))
+        handler._create_session()
+        return replies[0]
+
+    prior = capture.stat().st_size
+    # An intentionally unpinned handoff uses the same lock. Dropping a pin or
+    # mixing the two request forms must fail before invoking the executor.
+    unpinned = {k: v for k, v in args.items() if k not in ("subscription_slot", "agent_model_id")}
+    condition = {**args["if_no_managed_session"], "subscription_slot": None}
+    unpinned["if_no_managed_session"] = condition
+    assert request(runtime, {**args, "if_no_managed_session": condition})[0] == 400
+    # A conditional launch must never take the server's currently selected Goal.
+    assert request(runtime, {k: v for k, v in unpinned.items() if k != "goal_id"})[0] == 400
+    assert request(runtime, {**unpinned, "agent_id": ""})[0] == 400
+    assert request(runtime, {**unpinned, "mode": "resume_latest"})[0] == 400
+    assert request(runtime, {**unpinned, "if_no_managed_session": {**condition, "subscription_slot": "other"}})[0] == 400
+    assert capture.stat().st_size == prior
+    status, opened = request(runtime, unpinned)
+    assert status == 201 and "subscription_slot" not in opened["session"]
+    assert request(runtime, unpinned)[0] == 409
+    # A different executor must see the same member reservation before opening its own adapter.
+    assert request(runtime, {**unpinned, "agent_id": "agy-cli"})[0] == 409
+    assert request(runtime, args)[0] == 409
+    assert store.close_managed_session(opened["session_id"])
+
+    _, _, _, methods, reference, active, calls = _subscription_host(runtime, capture, monkeypatch, "host")
+    before = len(capture.read_bytes())
+    for invalid in (None, {}, {**args["if_no_managed_session"], "extra": True}):
+        assert request(runtime, {**args, "if_no_managed_session": invalid})[0] == 400
+    assert request(runtime, {k: v for k, v in args.items() if k != "subscription_slot"})[0] == 400
+    assert request(runtime, {**args, "mode": "resume_latest"})[0] == 400
+    assert request(runtime, {**args, "if_no_managed_session": {"goal_instance_id": "replaced"}})[0] == 409
+    assert not calls and not methods(before)
+    active[0] = ""
+    assert request(runtime, args)[0] == 424
+    active[0] = reference
+    peer = ChatRuntimeController(store=store, registry_path=runtime.registry_path, codex_bin=runtime.codex_bin)
+    barrier = threading.Barrier(2)
+
+    def launch(controller):
+        barrier.wait(timeout=10)
+        return request(controller, args)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replies = sorted(pool.map(launch, (runtime, peer)), key=lambda row: row[0])
+        assert [status for status, _ in replies] == [201, 409], replies
+        result, conflict = [data for _, data in replies]
+        assert result["session"]["subscription_slot"] == "approved" and not result["resumed"]
+        assert conflict["error_code"] == "managed_session_conflict" and "session" not in conflict
+        assert request(peer, args)[0] == 409  # lost response, stale empty directory
+        assert methods(before).count("thread/start") == 1 and "turn/start" not in methods(before)
+        assert reference not in json.dumps(replies)
+        rows = store.list_sessions(goal_id=actor["goal_id"], channel_id="agent." + actor["agent_id"])
+        assert [row["session_id"] for row in rows if row["status"] != "closed"] == [result["session_id"]]
+        assert request(peer, unpinned)[0] == 409
+        # An explicit additional conversation is still allowed without the condition.
+        explicit = {k: v for k, v in args.items() if k != "if_no_managed_session"}
+        status, other = request(runtime, explicit)
+        assert status == 201 and other["session_id"] != result["session_id"]
+        assert store.close_managed_session(other["session_id"])
+        assert request(peer, args)[0] == 409
+        assert store.close_managed_session(result["session_id"])
+        assert request(peer, args)[0] == 201
+    finally:
+        peer.close()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("selection", ["explicit", "config", "effort", "host"])
+def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_path, monkeypatch, provider, selection):  # noqa: F811
+    original, other, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    store, controller, *_ = steward
+    fake, source, missing, methods, reference, active, calls = _subscription_host(controller, capture, monkeypatch, selection)
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.runtime_controller, server.chat_store, server.verbose = controller, store, False
     server.registry_path, server.selected_goal_id = controller.registry_path, actor["goal_id"]

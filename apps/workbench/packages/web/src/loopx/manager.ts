@@ -1,4 +1,4 @@
-import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, type ManagerWorkStep } from './manager-steps';
+import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, workActions, type ManagerWorkStep } from './manager-steps';
 import { loopxApiPath } from './host-url';
 
 /**
@@ -100,7 +100,7 @@ export interface ManagerHistoryPage {
 export interface ManagerSessionSnapshot {
   messages: ManagerMessage[];
   activeTurn: ManagerActiveTurn | null;
-  historyPage?: ManagerHistoryPage | null;
+  historyPage: ManagerHistoryPage | null;
 }
 
 /** Number of recent messages loaded on initial Steward open and refresh. */
@@ -252,7 +252,7 @@ export async function openManagerSession(
     sessionId: created.session_id,
     messages: snapshot.messages,
     activeTurn: snapshot.activeTurn,
-    historyPage: snapshot.historyPage ?? null,
+    historyPage: snapshot.historyPage,
   };
 }
 
@@ -739,6 +739,14 @@ export function applyOlderManagerHistoryPage(state: {
   };
 }
 
+export function managerHistoryQuery(options: { limit?: number; cursor?: string | null }) {
+  const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? DEFAULT_MANAGER_HISTORY_LIMIT)));
+  const cursor = options.cursor?.trim() || null;
+  const params = new URLSearchParams({ message_limit: String(limit), message_order: 'tail' });
+  if (cursor) params.set('message_cursor', cursor);
+  return params;
+}
+
 /** Read the stored conversation and any currently running turn from `GET /api/chat/sessions/:id`. */
 export async function readManagerSessionSnapshot(
   token: string | undefined,
@@ -746,17 +754,14 @@ export async function readManagerSessionSnapshot(
   signal?: AbortSignal,
   options: { limit?: number; cursor?: string | null; goalId?: string } = {},
 ): Promise<ManagerSessionSnapshot> {
-  const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? DEFAULT_MANAGER_HISTORY_LIMIT)));
-  const cursor = options.cursor?.trim() || null;
   const basePath = `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}`;
-  const params = new URLSearchParams({ message_limit: String(limit), message_order: 'tail' });
-  if (cursor) params.set('message_cursor', cursor);
+  const params = managerHistoryQuery(options);
   let snapshot: Record<string, unknown>;
   try {
     snapshot = await call<Record<string, unknown>>(token, `${basePath}?${params}`, { signal });
   } catch (cause) {
     // Older Core services predating `message_order=tail` return HTTP 400; fall back gracefully once.
-    if (!cursor && cause instanceof ManagerError && cause.status === 400) {
+    if (!params.has('message_cursor') && cause instanceof ManagerError && cause.status === 400) {
       snapshot = await call<Record<string, unknown>>(token, basePath, { signal });
     } else {
       throw cause;
@@ -780,7 +785,7 @@ export async function loadOlderManagerHistory(
   goalId?: string,
 ): Promise<{ messages: ManagerMessage[]; historyPage: ManagerHistoryPage | null }> {
   const snapshot = await readManagerSessionSnapshot(token, sessionId, signal, { limit, cursor, goalId });
-  return { messages: snapshot.messages, historyPage: snapshot.historyPage ?? null };
+  return { messages: snapshot.messages, historyPage: snapshot.historyPage };
 }
 
 /** The stored conversation, oldest first, ready to render before any new turn runs. */
@@ -941,11 +946,12 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
   });
   if (!completed || signal.aborted) throw new Error('Incomplete turn history');
   const steps = [...actions.values()];
+  const commandsAndTools = workActions(steps);
   if (steps.length || !summary?.count) summary = undefined;
   return {
     steps, partial: partial || workWindow.partial, startedAt, endedAt, outcomes: Boolean(summary),
-    count: summary?.count ?? steps.length,
-    failed: summary?.failed ?? steps.filter(step => step.state === 'failed').length,
+    count: summary?.count ?? commandsAndTools.length,
+    failed: summary?.failed ?? commandsAndTools.filter(step => step.state === 'failed').length,
   };
 }
 

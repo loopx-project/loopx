@@ -36,7 +36,14 @@ class RuntimeBundleBuildTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        provider = "packages/loopx-codex-provider-routing"
+        self.provider_files = {
+            f"{provider}/pyproject.toml": '[project]\nname = "loopx-codex-provider-routing"\nversion = "1.0.0"\n',
+            f"{provider}/README.md": "Synthetic provider\n",
+            f"{provider}/src/loopx_codex_provider_routing/__init__.py": "# Committed provider\n",
+        }
         fixture_files = {
+            **self.provider_files,
             "loopx/presentation/chat_bundle.py": "# Synthetic frontend contract\n",
             "scripts/chat_bundle.py": "# Synthetic frontend preparation\n",
             "scripts/install-local.sh": "#!/bin/sh\n",
@@ -87,6 +94,18 @@ class RuntimeBundleBuildTests(unittest.TestCase):
         identity.write_bytes(b"previous identity")
         return archive, identity
 
+    def test_changed_input_cannot_replace_a_published_pair(self):
+        archive, identity = self.previous_outputs()
+        (self.root / "loopx/web/chat/bundle-manifest.json").write_text(
+            json.dumps({"source_revision": self.revision, "source_files": {
+                "README.md": hashlib.sha256(b"new frontend").hexdigest(),
+            }}), encoding="utf-8",
+        )
+        with self.assertRaisesRegex(RuntimeError, "desktop build input differs from committed source: README.md"):
+            bundle.build(self.root)
+        self.assertEqual(archive.read_bytes(), b"previous archive")
+        self.assertEqual(identity.read_bytes(), b"previous identity")
+
     def test_unqualified_default_keeps_previous_archive_and_identity(self):
         archive, identity = self.previous_outputs()
         with patch.object(bundle, "observe_default_contract", return_value={"surface": "unsupported"}):
@@ -103,12 +122,16 @@ class RuntimeBundleBuildTests(unittest.TestCase):
         archive, identity_file = self.previous_outputs()
         (self.root / "README.md").write_text("Uncommitted source\n", encoding="utf-8")
         (self.root / "NOTICE").write_text("Uncommitted notice\n", encoding="utf-8")
+        for name in self.provider_files:
+            (self.root / name).write_text("Uncommitted provider\n", encoding="utf-8")
 
         def observe(source: Path):
             self.assertEqual((source / "README.md").read_text(), "Synthetic runtime\n")
             self.assertEqual((source / "LICENSE").read_bytes(), b"license\n")
             self.assertEqual((source / "NOTICE").read_bytes(), b"notice\n")
             self.assertEqual((source / "LICENSE-MIT").read_bytes(), b"historical license\n")
+            for name, committed in self.provider_files.items():
+                self.assertEqual((source / name).read_text(encoding="utf-8"), committed)
             return PUBLIC_DEFAULT_CONTRACT
 
         with patch.object(bundle, "observe_default_contract", side_effect=observe):

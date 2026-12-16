@@ -22,7 +22,12 @@ from .journal_store import (
     project_host_attempt_usage,
     turn_journal_path,
 )
-from .replan_successor import is_todoless_autonomous_replan_plan, validation_retry_reinvokes_host
+from .replan_successor import (
+    REPLAN_SUCCESSOR_TEXT_MAX_CHARS,
+    is_todoless_autonomous_replan_plan,
+    plan_requires_replan_successor,
+    validation_retry_reinvokes_host,
+)
 from .session_recovery import (
     SessionBindingResolver,
     assess_failed_turn_retry_request,
@@ -416,13 +421,22 @@ def host_result_contract_retry_remediation(
         if autonomous_replan:
             if not (isinstance(plan, Mapping) and is_todoless_autonomous_replan_plan(plan)):
                 return None
+            from ..quota.execution_prompt_rules import MATERIAL_REPLAN_OUTCOME_RULE
+
+            successor = (
+                "Supply replan_successor_json with mode='create_successor' "
+                f"(text <= {REPLAN_SUCCESSOR_TEXT_MAX_CHARS} chars) when useful work remains. "
+                "Use mode='settle_no_followup' only when all Goal requirements are satisfied or exhausted, "
+                "with path_delta_mode=material_replan, agent_vision.state='no_followup' and path_delta.outcome='stop'. "
+                if plan_requires_replan_successor(plan)
+                else 'For an admitted outcome needing no successor, leave replan_successor_json="". '
+            )
             return (
                 f"Prior host_result_contract failed on a Todo-less autonomous_replan Turn{detail}. "
-                "Set result_kind='replan_required' and supply a valid replan_successor_json "
-                "(mode='create_successor' with concise text <= 600 chars, or mode='settle_no_followup' "
-                "with agent_vision.state='no_followup' and path_delta.outcome='stop'; when supplying "
-                "agent_vision_json leave vision_unchanged_reason='' and omit unsupported previous_review "
-                "fields, or leave agent_vision_json='' and set vision_unchanged_reason)."
+                f"For material results set result_kind='replan_required'. {successor}{MATERIAL_REPLAN_OUTCOME_RULE} "
+                "With agent_vision_json leave vision_unchanged_reason='' and omit unsupported previous_review "
+                "fields. For an unchanged path without new vision, leave agent_vision_json='' and set "
+                "vision_unchanged_reason."
             )
         return (
             f"Prior host_result_contract failed{detail}. "

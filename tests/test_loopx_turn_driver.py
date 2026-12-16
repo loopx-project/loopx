@@ -986,6 +986,14 @@ def test_signed_governance_can_run_while_normal_delivery_remains_withheld(hold):
     assert plan["route"]["selected_todo"] is None
     assert not any(plan["effects"].values())
     if hold is None:
+        from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+        from loopx.control_plane.turn_driver.driver import resolve_turn_session_scope
+
+        args = dict(host="oar", requested_session_scope=None, decision=compose_turn_decision(decision),
+                    expected_turn_instance_id="fixture.replan", expected_replan_obligation_id=obligation)
+        assert resolve_turn_session_scope(**args) == "agent"
+        assert resolve_turn_session_scope(**(args | {"expected_replan_obligation_id": "other"})) == "todo"
+        assert resolve_turn_session_scope(**(args | {"expected_turn_instance_id": "other"})) == "todo"
         assert plan["route"]["kind"] == "replan_required"
         assert plan["transaction"]["settlement_plan"]["identity"]["replan_obligation_id"] == obligation
 
@@ -1247,15 +1255,12 @@ def test_default_agent_session_reuses_planning_across_completed_todos(tmp_path, 
 
 @pytest.mark.parametrize("provider", ["sqlite"])
 def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch, provider):
-    from types import SimpleNamespace
-
     from loopx.cli_commands import turn_dsh_host
     from loopx.control_plane.turn_driver.codex_sessions import (
         _session_path,
         _store_codex_cli_session,
         load_codex_cli_session,
     )
-    from loopx.hosts.dsh import session_profile
 
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     monkeypatch.chdir(project)
@@ -1284,9 +1289,6 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch,
     operation_path = _session_path(runtime, lineage)
     original_operation = operation_path.read_bytes()
     assert session_action() == "start_new"
-    monkeypatch.setattr(session_profile, "version", lambda _distribution: "0.2.3a3")
-    monkeypatch.setitem(sys.modules, "deepseek_harness",
-                        SimpleNamespace(DeepSeekHarness=SimpleNamespace(resume_session=lambda _id: None)))
     request = {"work_contract": {}, "session": {"action": "start_new", "context_policy": {"mode": "resume"}}}
     profile = {
         "provider": "deepseek-official", "model": "fixture-model", "reasoning_effort": "high",
@@ -2517,6 +2519,88 @@ def test_builtin_dsh_session_selection_after_failed_start(tmp_path, monkeypatch,
         assert first[1] != retry[1]
         assert not first[2] and not retry[2]
         assert (successor[0], successor[2]) == (retry[1], True)
+
+
+@pytest.mark.parametrize("provider,late_swap", [("file", False), ("sqlite", True)])
+def test_dsh_retry_requires_original_native_session(tmp_path, monkeypatch, capsys, provider, late_swap):
+    from loopx.cli_commands import turn_dsh_host
+    from loopx.control_plane.runtime.document_io import atomic_write_private_json
+    from loopx.control_plane.turn_driver import host_binding
+    from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+    from loopx.hosts.dsh import turn_host_adapter
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _: True)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-only")
+    calls = []
+
+    def start(**options):
+        calls.append((options["session_id"], options["prompt"]))
+        if len(calls) == 2:
+            raise BuiltInHostError("fixture_capacity", failure_kind="provider_capacity")
+        if confirm := options.get("confirm_resume"):
+            confirm()
+        if store := options.get("store_created_session"):
+            store("native-original")
+        return json.dumps({"result_kind": "iteration_failed", "classification": "fixture_stop",
+                           "summary": "Fixture completed its observation.", "next_action": "Await next Turn."})
+
+    monkeypatch.setattr(turn_host_adapter, "run_dsh_turn", start)
+
+    def cli(command, *flags):
+        code = cli_main([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "turn", command, "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture", *flags,
+        ])
+        return code, json.loads(capsys.readouterr().out)
+
+    launch = ["--host", "dsh", "--project", str(project), "--no-global-sync", "--execute"]
+    assert cli("run-once", *launch, "--turn-instance-id", "first")[0] == 0
+    code, failure = cli("run-once", *launch, "--turn-instance-id", "second")
+    assert code == 1 and failure["status"] == "failed"
+    key = failure["resume_turn_key"]
+    goal = runtime / "goals" / "loopx-turn-fixture"
+    journal = goal / "turns" / (key.removeprefix("sha256:") + ".json")
+    path, = (goal / "turn-sessions").glob("*.dsh-sdk.json")
+    original = json.loads(path.read_bytes())
+    retry = [*launch, "--resume-turn-key", key, "--retry-failed-turn"]
+
+    def inspection():
+        before = journal.read_bytes(), path.read_bytes()
+        code, result = cli("inspect-journal", "--turn-key", key, "--retry-failed-turn")
+        assert code == 0 and result["effects"] == []
+        assert before == (journal.read_bytes(), path.read_bytes())
+        return result["recovery_decision"]["can_continue"]
+
+    def replace():
+        atomic_write_private_json(path, {**original, "session_id": "native-replacement"})
+
+    assert inspection()
+    if late_swap:
+        prepare = turn_dsh_host._prepare_dsh_session
+
+        def swap_before_launch(*args, **kwargs):
+            replace()
+            return prepare(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(turn_dsh_host, "_prepare_dsh_session", swap_before_launch)
+            assert cli("run-once", *retry)[0] != 0
+    else:
+        replace()
+    assert not inspection()
+    assert cli("run-once", *retry)[0] != 0
+    assert [sid for sid, _ in calls] == [None, "native-original"]
+    failed = json.loads(journal.read_bytes())
+    assert failed["host_attempt_count"] == (2 if late_swap else 1)
+    witness = failed["host_recovery"]["native_session_sha256"]
+    atomic_write_private_json(path, original)
+    assert inspection()
+    code, restored = cli("run-once", *retry)
+    assert code == 0 and restored["status"] == "stopped" and not restored["effects"]["quota_spent"]
+    assert len(calls) == 3 and calls[-1][0] == "native-original"
+    assert witness not in calls[-1][1]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native pages use a verified private POSIX capture")
@@ -3946,9 +4030,14 @@ def test_turn_run_once_cli_resumes_session_from_recoverable_failed_turn(
     assert session_sources[0] == session_sources[1]
 
 
-@pytest.mark.parametrize("replacement_stage", ["before_launch"])
-def test_failed_codex_turn_cannot_resume_a_replacement_native_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement_stage: str,
+@pytest.mark.parametrize(("failure", "replacement_stage"), [
+    ("capacity", "before_launch"),
+    ("contract", "before_launch"),
+    ("contract", "before_retry"),
+    ("contract", None),
+])
+def test_failed_codex_turn_resumes_only_the_original_native_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, replacement_stage: str | None,
 ) -> None:
     from loopx.control_plane.runtime.document_io import atomic_write_private_json
     from tests.test_loopx_turn_codex_cli import _fake_codex
@@ -3956,14 +4045,27 @@ def test_failed_codex_turn_cannot_resume_a_replacement_native_session(
     project, runtime, registry = _write_live_fixture(tmp_path)
     executable, log = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
-    monkeypatch.setenv("FAKE_CODEX_FAIL", "1")
-    monkeypatch.setenv("FAKE_CODEX_FAILURE_CATEGORY", "capacity-stderr")
+    if failure == "capacity":
+        monkeypatch.setenv("FAKE_CODEX_FAIL", "1")
+        monkeypatch.setenv("FAKE_CODEX_FAILURE_CATEGORY", "capacity-stderr")
+    else:
+        monkeypatch.setenv("FAKE_CODEX_RESULT_FIELDS", json.dumps({
+            "path_delta_mode": "unchanged", "vision_unchanged_reason": "",
+        }))
     argv = [
         "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
         "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
         "--host", "codex-cli", "--codex-bin", str(executable), "--project", str(project),
         "--no-global-sync", "--execute",
     ]
+
+    if failure == "contract":
+        validator = (
+            "import json,pathlib,sys; json.load(sys.stdin); "
+            "calls = pathlib.Path(sys.argv[1]).read_text().splitlines(); "
+            "assert len(calls) == 2 and 'resume' in json.loads(calls[-1])"
+        )
+        argv.extend(["--validation-command-json", json.dumps([sys.executable, "-c", validator, str(log)])])
 
     def invoke(extra: list[str]) -> tuple[int, dict[str, object]]:
         output = io.StringIO()
@@ -3972,7 +4074,12 @@ def test_failed_codex_turn_cannot_resume_a_replacement_native_session(
         return exit_code, json.loads(output.getvalue())
 
     failed_code, failed = invoke([])
-    assert failed_code == 1 and failed["reason"] == "codex_cli_provider_overloaded"
+    assert failed_code == 1
+    if failure == "capacity":
+        assert failed["reason"] == "codex_cli_provider_overloaded"
+    else:
+        assert failed["validation_stage"] == "host_result_contract"
+        monkeypatch.delenv("FAKE_CODEX_RESULT_FIELDS")
     journal = _turn_journal(runtime)
     witness = journal["host_recovery"]
     assert isinstance(witness, dict) and witness["native_session_sha256"]
@@ -3982,6 +4089,15 @@ def test_failed_codex_turn_cannot_resume_a_replacement_native_session(
     def replace() -> None:
         atomic_write_private_json(binding_path, {**original, "session_id": "newer-session"})
 
+    retry = ["--resume-turn-key", str(failed["resume_turn_key"]), "--retry-failed-turn"]
+    if replacement_stage is None:
+        code, result = invoke(retry)
+        assert code == 0 and result["status"] == "committed", result.get("reason") or result.get("error")
+        assert result["resume_turn_key"] == failed["resume_turn_key"]
+        first, second = map(json.loads, log.read_text().splitlines())
+        assert "resume" not in first and second[second.index("resume") + 1] == original["session_id"]
+        assert "host_recovery" not in _turn_journal(runtime)
+        return
     if replacement_stage == "before_retry":
         replace()
     else:
@@ -3993,7 +4109,6 @@ def test_failed_codex_turn_cannot_resume_a_replacement_native_session(
 
         monkeypatch.setattr(turn_run_once_command, "run_codex_cli_host", replace_and_launch)
 
-    retry = ["--resume-turn-key", str(failed["resume_turn_key"]), "--retry-failed-turn"]
     retry_code, _ = invoke(retry)
     assert retry_code != 0
     assert len(log.read_text().splitlines()) == 1

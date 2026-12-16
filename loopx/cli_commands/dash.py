@@ -13,10 +13,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from ..control_plane.coordination.local_authority import (
+    LocalCoordinationAuthorityUnavailable,
+)
 from ..dash_server import (
     DEFAULT_DASH_HOST,
     DEFAULT_DASH_PORT,
     DEFAULT_DASH_REFRESH_SECONDS,
+    normalize_dash_goal_id,
     serve_dash,
 )
 from ..presentation.projections.session_dash import (
@@ -46,6 +50,8 @@ def _render_markdown(payload: dict[str, object]) -> str:
         "html_bytes",
         "boundary_ok",
         "write_performed",
+        "error_code",
+        "error",
     ):
         if key in payload:
             lines.append(f"- **{key}**: `{payload[key]}`")
@@ -153,12 +159,27 @@ def _handle_serve(
     output_format: FormatSelector,
 ) -> int:
     try:
+        focus_goal_id = normalize_dash_goal_id(args.goal_id)
+    except ValueError as exc:
+        print_payload(
+            {
+                "ok": False,
+                "mode": "serve",
+                "registry": str(registry_path),
+                "error_code": "invalid_goal_id",
+                "error": str(exc),
+            },
+            output_format(args),
+            _render_markdown,
+        )
+        return 1
+    try:
         serve_dash(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
             host=args.host,
             port=args.port,
-            goal_id=args.goal_id,
+            goal_id=focus_goal_id,
             refresh_seconds=args.refresh_seconds,
             verbose=bool(args.verbose),
         )
@@ -184,26 +205,74 @@ def _handle_generate(
     print_payload: PrintPayload,
     output_format: FormatSelector,
 ) -> int:
-    status_payload = collect_status(
-        registry_path=registry_path,
-        runtime_root_override=runtime_root_arg,
-        limit=20,
-        goal_id=args.goal_id,
-    )
+    try:
+        focus_goal_id = normalize_dash_goal_id(args.goal_id)
+    except ValueError as exc:
+        print_payload(
+            {
+                "ok": False,
+                "mode": "generate",
+                "focus_goal_id": None,
+                "error_code": "invalid_goal_id",
+                "error": str(exc),
+                "write_performed": False,
+            },
+            output_format(args),
+            _render_markdown,
+        )
+        return 1
+    try:
+        status_payload = collect_status(
+            registry_path=registry_path,
+            runtime_root_override=runtime_root_arg,
+            limit=20,
+            goal_id=focus_goal_id,
+        )
+    except LocalCoordinationAuthorityUnavailable as exc:
+        print_payload(
+            {
+                "ok": False,
+                "mode": "generate",
+                "focus_goal_id": focus_goal_id,
+                "error_code": exc.code,
+                "error": str(exc),
+                "write_performed": False,
+            },
+            output_format(args),
+            _render_markdown,
+        )
+        return 1
     projection = build_session_dash_projection(
         status_payload=status_payload,
         run_history=_as_mapping(status_payload.get("run_history")),
         todo_index=_as_mapping(status_payload.get("todo_index")),
         agent_management=_as_mapping(status_payload.get("agent_management_projection")),
         usage_summary=_as_mapping(status_payload.get("usage_summary")),
-        focus_goal_id=args.goal_id,
+        focus_goal_id=focus_goal_id,
         generated_at=_as_mapping(status_payload.get("usage_summary") or {}).get(
             "generated_at"
         ),
     )
     if not projection.get("sessions") and not projection.get("unassigned_goals"):
+        error_payload: dict[str, object]
+        if focus_goal_id:
+            error = (
+                f"goal '{focus_goal_id}' is unavailable in status projection"
+                if status_payload.get("ok") is False
+                else f"goal '{focus_goal_id}' not found in status projection"
+            )
+            error_payload = {
+                "ok": False,
+                "focus_goal_id": focus_goal_id,
+                "error": error,
+            }
+        else:
+            error_payload = {
+                "ok": False,
+                "error": "no active goals found; pass --goal-id",
+            }
         print_payload(
-            {"ok": False, "error": "no active goals found; pass --goal-id"},
+            error_payload,
             output_format(args),
             _render_markdown,
         )
