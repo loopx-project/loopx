@@ -8,8 +8,9 @@ from typing import Any
 import pytest
 
 from loopx.capabilities.native_chat.codex_adapter import start_attachment_turn
-from loopx.chat.ark_ma_chat_adapter import ArkMaChatAdapter
+from loopx.chat.ark_ma_chat_adapter import ArkMaChatAdapter, ark_ma_supports_image_attachments
 from loopx.control_plane.turn_driver.ark_ma_http_transport import ArkMaHttpClient
+from loopx.control_plane.turn_driver.ark_ma_turn_host import ArkMaSubprocessClient
 from loopx.extensions.lark.managed_inbox_steering import (
     _extract_group_mention_image_attachments,
 )
@@ -125,7 +126,12 @@ def test_ark_ma_start_turn_with_attachments_rejects_invalid_data_url(tmp_path: P
         )
 
 
-def test_extract_group_mention_image_attachments_downloads_and_fails_open(tmp_path: Path) -> None:
+def test_extract_group_mention_image_attachments_downloads_and_fails_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LOOPX_ARK_MA_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("ARK_API_KEY", "test-key")
+    monkeypatch.delenv("LOOPX_ARK_MA_CLI", raising=False)
     inbox_dir = tmp_path / ".loopx" / "inbox" / "lark"
     inbox_dir.mkdir(parents=True)
     cfg_path = tmp_path / "route.json"
@@ -202,3 +208,111 @@ def test_extract_group_mention_image_attachments_downloads_and_fails_open(tmp_pa
     )
     assert fallback_item is img_item
     assert fallback_att is None
+
+
+def test_ark_ma_cli_transport_preserves_group_text_and_recovers_queued_lark_attachments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LOOPX_ARK_MA_CLI", "/usr/bin/false")
+    monkeypatch.delenv("LOOPX_ARK_MA_BASE_URL", raising=False)
+    assert ark_ma_supports_image_attachments() is False
+
+    (tmp_path / ".loopx" / "inbox" / "lark").mkdir(parents=True)
+    cfg_path = tmp_path / "route.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_inbox_config_v0",
+                "enabled": True,
+                "inbox_dir": ".loopx/inbox/lark",
+                "capture_scope": "configured_chat_all",
+                "reply": {
+                    "enabled": True,
+                    "sender_profile": "bot-profile",
+                    "sender_identity": "bot",
+                    "bot_display_name": "Fixture Bot",
+                    "chat_id": "oc_synthetic_group",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cli_calls: list[dict[str, Any]] = []
+
+    class _StubCliClient(ArkMaSubprocessClient):
+        def send_turn_events(self, **kwargs: Any) -> list[dict[str, Any]]:
+            cli_calls.append(kwargs)
+            return [
+                {"id": "e1", "type": "agent.message", "content": [{"type": "text", "text": "Text reply OK"}]},
+                {"id": "e2", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+            ]
+
+    cli_adapter = ArkMaChatAdapter(
+        work_dir=tmp_path,
+        ark_agent_id="agent-cli",
+        environment_id="env-cli",
+        session_id="sesn-cli",
+        client=_StubCliClient(cli_executable="/usr/bin/false"),
+    )
+    cli_adapter._primed = True
+    assert cli_adapter.capabilities()["image_attachments"] is False
+    assert ark_ma_supports_image_attachments(adapter=cli_adapter) is False
+
+    # 1. CLI transport skips downloading group mention images and keeps text intact.
+    download_calls: list[list[str]] = []
+    img_item = {
+        "message_id": "om_cli_img",
+        "message_type": None,
+        "attachment_count": 0,
+        "content": "@Bot please check ![Image](img_v3_cli)",
+    }
+    out_item, out_att = _extract_group_mention_image_attachments(
+        img_item,
+        project=tmp_path,
+        config_path=cfg_path,
+        session={"adapter_kind": "ark_managed_agent"},
+        live_adapter=cli_adapter,
+        runner=lambda args, cwd=None: download_calls.append(list(args)) or {"returncode": 0, "stdout": "{}"},
+    )
+    assert out_item is img_item
+    assert out_att is None
+    assert download_calls == []
+
+    # 2. Already-queued Lark turn with attachments degrades cleanly to text delivery under CLI transport.
+    attachments = [
+        {
+            "id": "lark-image-1",
+            "name": "image-1",
+            "mime_type": "image/png",
+            "data_url": f"data:image/png;base64,{_TINY_PNG_B64}",
+            "size": len(_TINY_PNG),
+        }
+    ]
+    session = {
+        "session_id": "s-cli",
+        "agent_id": "ark-managed-agent",
+        "adapter_kind": "ark_managed_agent",
+        "session_mode": "managed_runtime",
+    }
+    recovered = start_attachment_turn(
+        cli_adapter,
+        session,
+        {"origin": "lark"},
+        "Queued Lark text [图片 1]",
+        lambda _k, _p: None,
+        attachments,
+    )
+    assert recovered["message"] == "Text reply OK"
+    assert len(cli_calls) == 1
+    assert cli_calls[0]["text"] == "Queued Lark text [图片 1]"
+
+    # 3. Non-Lark web turns still fail closed on CLI transport.
+    with pytest.raises(ValueError, match="HTTP transport"):
+        start_attachment_turn(
+            cli_adapter,
+            session,
+            {"origin": "web"},
+            "Web image",
+            lambda _k, _p: None,
+            attachments,
+        )

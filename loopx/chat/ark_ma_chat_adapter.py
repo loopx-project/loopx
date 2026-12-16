@@ -268,6 +268,7 @@ class ArkMaChatAdapter:
             "steering": False,
             "tool_calls": True,
             "self_hosted_tools": self.self_hosted_tools,
+            "image_attachments": not isinstance(self.client, ArkMaSubprocessClient),
         }
 
     def _ensure_session(self) -> str:
@@ -548,3 +549,24 @@ class ArkMaChatAdapter:
     def healthcheck(self) -> bool:
         with self.lock:
             return not self._closed and not self._unhealthy and bool(self.session_id)
+
+
+def ark_ma_supports_image_attachments(
+    *,
+    adapter: object | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True iff the active or configured Ark MA transport can send image blocks."""
+    if isinstance(adapter, ArkMaChatAdapter):
+        return not isinstance(adapter.client, ArkMaSubprocessClient)
+    if adapter is not None and hasattr(adapter, "capabilities"):
+        caps = adapter.capabilities()
+        if isinstance(caps, Mapping) and "image_attachments" in caps:
+            return bool(caps.get("image_attachments"))
+    try:
+        resolved = resolve_ark_ma_client_from_env(
+            environ=environ if environ is not None else os.environ,
+        )
+    except Exception:  # noqa: BLE001 - fail closed to text-only on unavailable transport config
+        return False
+    return resolved is not None and not isinstance(resolved, ArkMaSubprocessClient)

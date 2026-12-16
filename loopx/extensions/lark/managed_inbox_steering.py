@@ -62,12 +62,18 @@ def _extract_group_mention_image_attachments(
     project: Path,
     config_path: Path,
     session: Mapping[str, Any],
+    live_adapter: object | None = None,
     runner: CommandRunner | None = None,
 ) -> tuple[Mapping[str, Any], list[dict[str, Any]] | None]:
     """Download bounded Lark image attachments for group mentions on multimodal sessions."""
     adapter_kind = str(session.get("adapter_kind") or "").strip()
     if adapter_kind not in _SESSION_IMAGE_ATTACHMENT_ADAPTERS:
         return item, None
+    if adapter_kind == "ark_managed_agent":
+        from ...chat.ark_ma_chat_adapter import ark_ma_supports_image_attachments
+
+        if not ark_ma_supports_image_attachments(adapter=live_adapter):
+            return item, None
     content = str(item.get("content") or "")
     message_type = str(item.get("message_type") or "").strip().lower()
     if message_type != "image" and not _LARK_IMAGE_PATTERN.search(content):
@@ -627,6 +633,7 @@ def steer_running_inbox(
                     project=project,
                     config_path=ref,
                     session=current,
+                    live_adapter=live_adapter,
                     runner=runner,
                 )
             message = format_mention_steering_message(
@@ -832,11 +839,14 @@ def deliver_idle_mention(
             runner=runner,
             fail_open=True,
         )
+        adapter_map = getattr(service.controller, "adapters", None)
+        live_adapter = adapter_map.get(sid) if isinstance(adapter_map, Mapping) else None
         effective_item, mention_attachments = _extract_group_mention_image_attachments(
             item,
             project=project,
             config_path=ref,
             session=current,
+            live_adapter=live_adapter,
             runner=runner,
         )
         message = format_mention_steering_message(
