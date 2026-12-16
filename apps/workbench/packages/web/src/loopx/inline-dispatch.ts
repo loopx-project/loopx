@@ -1,0 +1,187 @@
+import { createGoalTodoOneClick } from './tasks';
+import { t } from '../i18n';
+import {
+  OriginalTaskDeclined,
+  originalTaskTurn,
+  readManagedDirectory,
+  type OriginalConversation,
+} from './original-conversations';
+
+export interface InlineDispatchBinding {
+  goalId?: string | null;
+  managedAgentId?: string | null;
+  goalInstanceId?: string | null;
+  permission?: string | null;
+  managedLaunch?: { sessionId?: string | null } | null;
+  handoff?: { phase?: string | null; sessionId?: string | null } | null;
+}
+
+export type InlineDispatchErrorCode =
+  | 'no_goal'
+  | 'no_agent'
+  | 'read_only'
+  | 'text_too_long'
+  | 'no_session'
+  | 'ambiguous_session'
+  | 'instance_changed'
+  | 'todo_missing'
+  | 'start_unavailable';
+
+export class InlineDispatchError extends Error {
+  constructor(readonly code: InlineDispatchErrorCode) {
+    super(code);
+    this.name = 'InlineDispatchError';
+  }
+}
+
+export function inlineDispatchErrorMessage(cause: unknown): string {
+  const code = cause instanceof InlineDispatchError ? cause.code : null;
+  if (code === 'text_too_long') return t('dispatch.error.textTooLong');
+  if (code === 'no_agent' || code === 'no_goal') return t('dispatch.error.noAgent');
+  if (code === 'read_only') return t('dispatch.error.readOnly');
+  if (code === 'no_session' || code === 'ambiguous_session') return t('dispatch.error.session');
+  if (code === 'instance_changed') return t('dispatch.error.instance');
+  if (code === 'start_unavailable') return t('dispatch.error.startUnavailable');
+  if (cause instanceof Error && cause.message.trim()) return cause.message;
+  return t('dispatch.error.generic');
+}
+
+/** The local thread's explicit Core receiver, when a completed handoff or launch recorded one. */
+export function explicitCoreSessionId(binding: InlineDispatchBinding): string | null {
+  const handoff = binding.handoff;
+  if (handoff?.phase === 'completed' && handoff.sessionId?.trim()) return handoff.sessionId.trim();
+  return binding.managedLaunch?.sessionId?.trim() || null;
+}
+
+export function canDispatchInline(binding: InlineDispatchBinding | null | undefined): boolean {
+  return Boolean(binding?.goalId && binding?.managedAgentId && binding.permission !== 'read_only');
+}
+
+/**
+ * Resolve the exact member conversation to advance. A local Workbench thread does not carry a
+ * verified Core session id, so an unmarked thread is accepted only when the Goal has exactly one
+ * live member Session. Multiple candidates require an explicit launch/handoff pointer.
+ */
+export function selectInlineDispatchTarget(
+  rows: readonly OriginalConversation[],
+  directoryInstance: string | null,
+  binding: InlineDispatchBinding,
+): OriginalConversation {
+  if (binding.goalInstanceId && directoryInstance && binding.goalInstanceId !== directoryInstance) {
+    throw new InlineDispatchError('instance_changed');
+  }
+  const explicit = explicitCoreSessionId(binding);
+  if (explicit) {
+    const target = rows.find(row => row.sessionId === explicit);
+    if (!target) throw new InlineDispatchError('no_session');
+    if (binding.goalInstanceId && target.instance && binding.goalInstanceId !== target.instance) {
+      throw new InlineDispatchError('instance_changed');
+    }
+    return target;
+  }
+  if (rows.length === 1) return rows[0]!;
+  if (rows.length === 0) throw new InlineDispatchError('no_session');
+  throw new InlineDispatchError('ambiguous_session');
+}
+
+interface PendingAttempt {
+  text: string;
+  todo: string;
+  operation: string;
+}
+
+function pendingKey(goalId: string, agentId: string, sessionId: string): string {
+  return `loopx.inlineDispatch.${goalId}.${agentId}.${sessionId}`;
+}
+
+function readPending(key: string, text: string): PendingAttempt | null {
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (!raw) return null;
+    const value = JSON.parse(raw) as Partial<PendingAttempt>;
+    if (value.text !== text || typeof value.todo !== 'string' || !value.todo
+      || typeof value.operation !== 'string' || !/^[\w.:-]{1,100}$/.test(value.operation)) return null;
+    return { text, todo: value.todo, operation: value.operation };
+  } catch {
+    return null;
+  }
+}
+
+function writePending(key: string, attempt: PendingAttempt | null): void {
+  try {
+    if (attempt) sessionStorage.setItem(key, JSON.stringify(attempt));
+    else sessionStorage.removeItem(key);
+  } catch {
+    // The in-flight attempt still works without reload recovery when storage is unavailable.
+  }
+}
+
+function newOperationId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  return `wb-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+export interface InlineDispatchResult {
+  todoId: string;
+  sessionId: string;
+  turnId: string;
+  status: string;
+}
+
+/**
+ * Create and assign one Todo, then submit its task turn on the current verified member Session.
+ * The same operation id is retained until Core acknowledges the turn, so an uncertain response
+ * can be reconciled without creating a second Todo or operation.
+ */
+export async function dispatchInlineTask(input: {
+  token: string | undefined;
+  binding: InlineDispatchBinding;
+  text: string;
+  signal: AbortSignal;
+}): Promise<InlineDispatchResult> {
+  const { token, binding, signal } = input;
+  const goalId = binding.goalId?.trim();
+  const agentId = binding.managedAgentId?.trim();
+  if (!goalId) throw new InlineDispatchError('no_goal');
+  if (!agentId) throw new InlineDispatchError('no_agent');
+  if (binding.permission === 'read_only') throw new InlineDispatchError('read_only');
+  const text = input.text.trim();
+  if (!text || Array.from(text).length > 400) throw new InlineDispatchError('text_too_long');
+
+  const explicit = explicitCoreSessionId(binding);
+  const directory = await readManagedDirectory(
+    goalId, agentId, token, signal, undefined, explicit ?? undefined, binding.goalInstanceId ?? undefined,
+  );
+  const target = selectInlineDispatchTarget(directory.rows, directory.instance, binding);
+  const key = pendingKey(goalId, agentId, target.sessionId);
+  let attempt = readPending(key, text);
+
+  if (!attempt) {
+    const created = await createGoalTodoOneClick(token, {
+      goalId, text, role: 'agent', claimedBy: agentId,
+    }, signal);
+    const todoId = created.todo?.todoId;
+    if (!todoId) throw new InlineDispatchError('todo_missing');
+    attempt = { text, todo: todoId, operation: newOperationId() };
+    writePending(key, attempt);
+  }
+
+  try {
+    const receipt = await originalTaskTurn(
+      target, token, signal, { todo: attempt.todo, operation: attempt.operation }, true,
+      () => writePending(key, attempt),
+    );
+    if (!receipt?.turnId) throw new InlineDispatchError('start_unavailable');
+    writePending(key, null);
+    return {
+      todoId: attempt.todo,
+      sessionId: target.sessionId,
+      turnId: receipt.turnId,
+      status: receipt.status,
+    };
+  } catch (error) {
+    if (error instanceof InlineDispatchError) throw error;
+    if (error instanceof OriginalTaskDeclined) throw new InlineDispatchError('start_unavailable');
+    throw error;
+  }
+}

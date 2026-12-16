@@ -57,3 +57,10 @@ test('the phone keeps the unfocused pill whole and the viewport is followed on w
   assert.match(surface, /\.composer-slot::after \{\n  display: none !important;\n\}/, 'no gradient layer under the box on a phone');
   assert.match(surface, /@media \(max-height: 580px\) \{[\s\S]*\.loop-starter-card \{\n    height: 36px;/, 'a short viewport tightens the new-loop page');
 });
+
+test('task dispatch is an explicit composer mode, not the ordinary send path', () => {
+  assert.match(composerBlock, /dispatchMode=\{dispatchComposer && binding/, 'the plus menu receives Goal-scoped dispatch capability');
+  assert.match(composerBlock, /: dispatchSendActive \? dispatchSend : send\}/, 'only active dispatch sends create a Todo and managed task turn');
+  assert.match(app, /dispatchInlineTask\(\{ token, binding, text, signal: abort\.signal \}\)/, 'App uses the typed inline dispatch owner');
+  assert.match(app, /setDispatchReceipt\(\{ todoId: result\.todoId \}\)/, 'the created Todo is read back in the composer banner');
+});

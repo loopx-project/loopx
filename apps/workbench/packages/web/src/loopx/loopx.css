@@ -1280,6 +1280,21 @@
 }
 .original-composer-pill textarea:focus { box-shadow: none; }
 .original-composer-image { flex: none; width: 32px; height: 32px; border: 0; }
+.original-dispatch-toggle {
+  flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  height: 30px; padding: 0 9px; border: 0; border-radius: 999px; background: transparent;
+  color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap;
+}
+.original-dispatch-toggle:hover { background: var(--hover); color: var(--text); }
+.original-dispatch-toggle.active {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent); font-weight: 600;
+}
+.original-dispatch-receipt { margin: 0; color: var(--text); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+  .original-dispatch-toggle { width: 32px; padding: 0; }
+  .original-dispatch-toggle > span { display: none; }
+}
 .original-composer-submit { flex: none; min-height: 34px; padding: 5px 13px; border-radius: 999px; white-space: nowrap; }
 .original-composer-submit:disabled { background: var(--hover); color: var(--muted); opacity: 1; }
 .original-composer-discard { flex: none; min-height: 30px; padding: 4px 8px; white-space: nowrap; }

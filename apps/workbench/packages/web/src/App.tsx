@@ -173,6 +173,7 @@ import { EMPTY_DISPATCH_PRESET_SETTINGS, type DispatchPresetSettings } from '../
 import { isSubagentRefreshTool } from '../../daemon/src/subagent-tool';
 import type { EntityLinkItem } from './markdown-links';
 import { fetchGoalTasks, type Task as LoopxTodoTask } from './loopx/tasks';
+import { dispatchInlineTask, inlineDispatchErrorMessage } from './loopx/inline-dispatch';
 import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
 import { recordLoopTaskSeen, useLoopMatterState } from './loopx/supervision';
@@ -688,16 +689,25 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   }, [api]);
   useEffect(() => { setPersonal(null); reloadPersonal(); }, [reloadPersonal]);
   const [todosKey, setTodosKey] = useState(0);
+  const [dispatchActive, setDispatchActive] = useState(false);
+  const [dispatchPending, setDispatchPending] = useState(false);
+  const [dispatchReceipt, setDispatchReceipt] = useState<{ todoId: string } | null>(null);
   /** The same, for the open scheduled-task page. */
   const [schedulesKey, setSchedulesKey] = useState(0);
   // Explicit navigation wins even when the startup preference or thread list arrives late.
   const startupPending = useRef(!demo && !showcase && start === undefined && (!window.location.hash || Boolean(update?.goalId)));
   const [startupSettings, setStartupSettings] = useState<GeneralSettings | null>(null);
   const [selectedId, setSelectedIdState] = useState<string | null>(typeof start === 'object' && 'thread' in start ? start.thread : showcase?.initialThreadId ?? null);
+  const selectedIdRef = useRef(selectedId);
+  useEffect(() => { selectedIdRef.current = selectedId; }, [selectedId]);
   const setSelectedId = useCallback((id: string | null) => {
     startupPending.current = false;
     setSelectedIdState(id);
   }, []);
+  useEffect(() => {
+    setDispatchActive(false);
+    setDispatchReceipt(null);
+  }, [selectedId, api]);
   useEffect(() => {
     if (api.demo || !startupPending.current || update?.goalId) return;
     let live = true;
@@ -3977,6 +3987,40 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     stewardSurfaceState.reload();
     void refreshThreads();
   };
+  const dispatchSend = async (text: string, images: PreparedImage[], mentions?: AgentMention[], videos: PreparedVideo[] = [],
+    _onCreated?: (draftKey: string | null) => void, references: string[] = []) => {
+    if (images.length || mentions?.length || videos.length || references.length) {
+      const error = new Error(t('dispatch.textOnly'));
+      handleError(error);
+      throw error;
+    }
+    if (!binding?.goalId) {
+      const error = new Error(t('dispatch.error.noAgent'));
+      handleError(error);
+      throw error;
+    }
+    const abort = new AbortController();
+    const timer = window.setTimeout(() => abort.abort(), 120_000);
+    setDispatchPending(true);
+    setError(null);
+    try {
+      const result = await dispatchInlineTask({ token, binding, text, signal: abort.signal });
+      if (selectedIdRef.current === selectedId) setDispatchReceipt({ todoId: result.todoId });
+      goalsChanged();
+    } catch (cause) {
+      const error = new Error(inlineDispatchErrorMessage(cause));
+      handleError(error);
+      throw error;
+    } finally {
+      window.clearTimeout(timer);
+      setDispatchPending(false);
+      // A confirmed Todo exists even when its first managed Turn could not start.
+      setTodosKey(key => key + 1);
+      void reloadTodos();
+    }
+  };
+  const dispatchComposer = !controller.turn && !draftMain && !draftTeam && Boolean(binding?.goalId);
+  const dispatchSendActive = dispatchComposer && dispatchActive;
   // The conversation's turns, for naming the section each change belongs to in the diff dialog.
   const turnOrder = useMemo(() => {
     const seen = new Set<string>();
@@ -5275,10 +5319,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           voiceControls={voice.state.active ? <VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={() => void voice.stop()} /> : undefined}
           running={voice.state.active || controller.turn ? false : running}
           disabled={modeBusy || Boolean(controller.turn && !controller.canSend)}
-          sendDisabled={activeCliMissing || (activeInstallDraft !== null && !activeAgentInfo?.available) || controller.discovering || controller.unavailable || (controller.turn ? !controller.canSend : !selected && ((!draftCwd && (!draftScratch || draftMain)) || modelPreferences.status !== 'ready'))}
+          sendDisabled={dispatchSendActive && (running || dispatchPending) ? true : activeCliMissing || (activeInstallDraft !== null && !activeAgentInfo?.available) || controller.discovering || controller.unavailable || (controller.turn ? !controller.canSend : !selected && ((!draftCwd && (!draftScratch || draftMain)) || modelPreferences.status !== 'ready'))}
           sendLabel={controller.turn ? () => t('loopx.controller.send') : undefined}
           delivery={controller.delivery}
-          placeholder={controller.turn ? t(controller.canSend ? 'loopx.controller.placeholder' : 'loopx.controller.readOnly') : externalAppDriven && activeAgentInfo?.capabilities.cliInstall && !('configuredExecutable' in activeAgentInfo.capabilities.cliInstall) ? t('agentInstall.externalAppPlaceholder', activeAgentInfo.capabilities.cliInstall.name) : voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : selectedMainGoalId ? t('mainConv.continueLoop') : t('app.placeholder.continue')) : draftMain ? t('mainConv.draftPlaceholder') : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(draftCwd))}
+          placeholder={dispatchSendActive ? t('dispatch.placeholder') : controller.turn ? t(controller.canSend ? 'loopx.controller.placeholder' : 'loopx.controller.readOnly') : externalAppDriven && activeAgentInfo?.capabilities.cliInstall && !('configuredExecutable' in activeAgentInfo.capabilities.cliInstall) ? t('agentInstall.externalAppPlaceholder', activeAgentInfo.capabilities.cliInstall.name) : voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : selectedMainGoalId ? t('mainConv.continueLoop') : t('app.placeholder.continue')) : draftMain ? t('mainConv.draftPlaceholder') : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(draftCwd))}
           onSend={controller.turn ? async (text, images, mentions, videos = [], _created, refs, identity) => {
             try {
               if (images.length || mentions?.length || videos.length || refs?.length) throw new Error(t('loopx.controller.textOnly'));
@@ -5290,7 +5334,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           } : voice.state.active ? async (text, images, _mentions, videos = []) => {
             try { await voice.appendText(text, images.map(img => ({ data: img.data, mimeType: img.mimeType })), await Promise.all(videos.map(async video => (await api.uploadVideo(selectedId!, video.file)).id))); }
             catch (error) { handleError(error); throw error; }
-          } : send}
+          } : dispatchSendActive ? dispatchSend : send}
           referenceSource={!controller.turn && !demo && !voice.state.active ? { api, cwd: activeCwd, threadId: selected?.id, sourceId: selected?.forkedFrom ?? selected?.handover?.sourceId } : undefined}
           reference={messageReference?.scope === composerScope ? messageReference : null}
           onReferenceConsumed={id => setMessageReference(current => current?.value.id === id ? null : current)}
@@ -5310,12 +5354,29 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           header={header}
           writingMode={draftTeam || controller.turn ? undefined : { active: !!writing, disabled: writingBusy, onChange: active => void changeWriting(active ? 'draft' : null) }}
           takeover={!controller.turn && outOfPlan && !voice.state.active ? { from: agentLabel(selected!.agent), current: selected!.agent, go: (agent, note) => threadActions.forkContinue(selected!, { agent }, note || undefined) } : undefined}
-          banner={controller.turn || controller.unavailable ? <ControllerTurnNotice token={token} {...controller} /> : <>{!selected && draftMain && goalCap && !goalCap.available && <p className="main-draft-hint" role="status">{t('mainConv.agentHint', goalCap.reason ?? '')}</p>}{selected && !api.demo && drivenByApp(selected.loopxInfo, selected.origin) && <p className="loopx-driven" role="status">{t('loopx.driven')}</p>}{writing && !draftTeam && <WritingBar writing={writing} busy={writingBusy} onStage={stage => void changeWriting(stage)} onEnd={() => void changeWriting(null)}
+          banner={controller.turn || controller.unavailable ? <ControllerTurnNotice token={token} {...controller} /> : <>{dispatchReceipt && <div className="dispatch-receipt-banner" role="status">
+            <span>{t('dispatch.receiptStarted', dispatchReceipt.todoId)}</span>
+            <button type="button" className="icon-btn" aria-label={t('dispatch.receiptClose')} title={t('dispatch.receiptClose')} onClick={() => setDispatchReceipt(null)}><IconClose size={14} /></button>
+          </div>}{!selected && draftMain && goalCap && !goalCap.available && <p className="main-draft-hint" role="status">{t('mainConv.agentHint', goalCap.reason ?? '')}</p>}{selected && !api.demo && drivenByApp(selected.loopxInfo, selected.origin) && <p className="loopx-driven" role="status">{t('loopx.driven')}</p>}{writing && !draftTeam && <WritingBar writing={writing} busy={writingBusy} onStage={stage => void changeWriting(stage)} onEnd={() => void changeWriting(null)}
             onOpen={file => void openFileLink(file).catch(handleError)}
             habits={habitsPath ? { path: habitsPath, ready: habitsReady } : null}
             onCheckHabits={() => void checkWritingHabits()}
             onOpenHabits={path => void openFileLink(path).catch(handleError)} />}</>}
-          planMode={!controller.turn && !draftTeam && !draftMain && activeCaps?.workModes?.includes('plan') ? { active: workMode === 'plan', disabled: running || modeBusy, onChange: active => void changeWorkMode(active ? 'plan' : 'execute') } : undefined}
+          planMode={!controller.turn && !draftTeam && !draftMain && activeCaps?.workModes?.includes('plan') ? { active: workMode === 'plan', disabled: running || modeBusy, onChange: active => {
+            if (active) setDispatchActive(false);
+            void changeWorkMode(active ? 'plan' : 'execute');
+          } } : undefined}
+          dispatchMode={dispatchComposer && binding ? {
+            active: dispatchActive,
+            disabled: dispatchPending || running || modeBusy || binding.permission === 'read_only' || !binding.managedAgentId,
+            hint: !binding.managedAgentId ? t('composerMenu.dispatchNoAgent')
+              : binding.permission === 'read_only' ? t('composerMenu.dispatchReadOnly')
+              : running ? t('composerMenu.afterTurn') : undefined,
+            onChange: active => {
+              if (active && workMode === 'plan') void changeWorkMode('execute');
+              setDispatchActive(active);
+            },
+          } : undefined}
           left={draftTeam || controller.turn ? undefined : left}
           right={draftTeam || controller.turn ? undefined : right}
           composerActions={controller.turn ? undefined : <>
@@ -5339,8 +5400,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           hiddenCommands={hiddenCommands}
           onAction={runHubAction}
           uploadsBlocked={!selected && draftTeam ? t('teams.attachments') : undefined}
-          attachBlocked={controller.turn ? t('loopx.controller.textOnly') : attachBlocked}
-          attachmentsBlocked={controller.turn ? t('loopx.controller.textOnly') : undefined}
+          attachBlocked={dispatchSendActive ? t('dispatch.textOnly') : controller.turn ? t('loopx.controller.textOnly') : attachBlocked}
+          attachmentsBlocked={dispatchSendActive ? t('dispatch.textOnly') : controller.turn ? t('loopx.controller.textOnly') : undefined}
           attachNote={imagesNote(models, model)}
           onError={setError}
           queued={controller.turn ? [] : selected?.queued ?? []}

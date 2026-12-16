@@ -15,7 +15,7 @@ import { MAX_IMAGES, prepareImage, restoreImage, type PreparedImage } from '../i
 import { channelRows, childTaskReportSummary, withNotes, type Note, type NoteSource } from '../timeline';
 import { usePendingReferences, useReferencePaste } from '../reference-input';
 import { Popover } from './Popover';
-import { ComposerMenu, goalMenuActions, type GoalAction, type GoalCapability, type WritingMode } from './ComposerMenu';
+import { ComposerMenu, goalMenuActions, type DispatchMode, type GoalAction, type GoalCapability, type WritingMode } from './ComposerMenu';
 import { GoalCard } from './GoalCard';
 import { Lightbox } from './Lightbox';
 import { VideoPreview } from './VideoPreview';
@@ -271,6 +271,8 @@ interface Props {
   header: ReactNode;
   /** Native planning is offered in the add menu only when the agent supports it. */
   planMode?: { active: boolean; disabled: boolean; onChange: (active: boolean) => void };
+  /** Goal member task dispatch is explicit; ordinary sends remain unchanged. */
+  dispatchMode?: DispatchMode;
   /** Writing mode, offered next to plan mode. */
   writingMode?: WritingMode;
   /**
@@ -377,6 +379,7 @@ export function Composer({
   onStop,
   header,
   planMode,
+  dispatchMode,
   writingMode,
   banner,
   takeover,
@@ -552,6 +555,7 @@ export function Composer({
     const additions: HubAction[] = [{ id: 'composer:attach', label: t('composerMenu.attach'), hint: '', keywords: ['attach', 'image', 'video', 'file', '附件', '文件'] }];
     if (referenceSource) additions.push({ id: 'composer:reference', label: t('references.add'), hint: '', keywords: ['reference', '引用', '目录', '会话'] });
     if (collaboration) additions.push({ id: 'composer:collaboration', label: t('app.collab'), hint: '', keywords: ['collaboration', 'agents', '协作'] });
+    if (dispatchMode) additions.push({ id: 'composer:dispatch', label: t('composerMenu.dispatch'), hint: dispatchMode.disabled ? dispatchMode.hint ?? '' : t('composerMenu.dispatchHint'), keywords: ['dispatch', 'assign', 'todo', 'task', '派活', '指派', '待办'], disabled: dispatchMode.disabled });
     if (planMode) additions.push({ id: 'composer:plan', label: t('composerMenu.planMode'), hint: planMode.disabled ? t('composer.planAfterTurn') : planMode.active ? t('composer.planActive') : t('composerMenu.planOn'), keywords: ['plan', '计划'], disabled: planMode.disabled });
     if (writingMode) additions.push({ id: 'composer:writing', label: t('writing.mode'), hint: writingMode.active ? t('writing.off') : t('writing.modeHint'), keywords: ['writing', 'write', '写作', '文章'], disabled: writingMode.disabled });
     if (goal) {
@@ -565,7 +569,7 @@ export function Composer({
       ...(!narrow ? group(t('composer.add'), additions) : []),
       ...searchCommands(query, actions, commands, hiddenCommands),
     ];
-  }, [addOpen, addQuery, catalog, text, narrow, actions, commands, hiddenCommands, planMode, writingMode, goal, running, collaboration, referenceSource]);
+  }, [addOpen, addQuery, catalog, text, narrow, actions, commands, hiddenCommands, dispatchMode, planMode, writingMode, goal, running, collaboration, referenceSource]);
   const selectable = useMemo(() => rows.filter((r): r is Selectable => r.type !== 'heading' && !(r.type === 'action' && r.action.disabled)), [rows]);
   const menuOpen = addOpen || (rows.length > 0 && !dismissed);
 
@@ -952,6 +956,7 @@ export function Composer({
       if (id === 'composer:attach') fileRef.current?.click();
       else if (id === 'composer:reference') openReferences();
       else if (id === 'composer:collaboration') setCollaborationSignal(value => value + 1);
+      else if (id === 'composer:dispatch') dispatchMode?.onChange(!dispatchMode.active);
       else if (id === 'composer:plan') planMode?.onChange(!planMode.active);
       else if (id === 'composer:writing') writingMode?.onChange(!writingMode.active);
       else if (id.startsWith('composer:goal:')) chooseGoal(id.slice('composer:goal:'.length) as GoalAction);
@@ -1698,7 +1703,7 @@ export function Composer({
               trigger={<IconPlus size={19} />}
               disabled={disabled || menuBusy || busy}
             >
-              {close => <ComposerMenu close={close} commands={commands} planMode={planMode} writingMode={writingMode} goal={goal} running={running}
+              {close => <ComposerMenu close={close} commands={commands} dispatchMode={dispatchMode} planMode={planMode} writingMode={writingMode} goal={goal} running={running}
                 collaboration={collaboration ? { active: !!collaborationActive, open: () => setCollaborationSignal(value => value + 1) } : undefined}
                 attachDisabled={Boolean(attachmentsBlocked)}
                 attachTitle={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('composer.attachHint')}
@@ -1713,6 +1718,19 @@ export function Composer({
             </Popover>}
             {!collapsed && (typeof left === 'function' ? left(text, !!(images.length || videos.length), busy) : left)}
             {/* Only active modes take space; their compact marks can turn them off. */}
+            {dispatchMode?.active && (
+              <button
+                type="button"
+                className="plan-pill dispatch-pill"
+                aria-label={t('composerMenu.dispatchExit')}
+                title={t('composerMenu.dispatchExit')}
+                onClick={() => dispatchMode.onChange(false)}
+              >
+                <IconTarget size={15} />
+                <span>{t('composerMenu.dispatchPill')}</span>
+                <IconClose size={13} />
+              </button>
+            )}
             {planMode?.active && (
               <button
                 type="button"
