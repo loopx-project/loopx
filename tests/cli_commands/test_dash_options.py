@@ -74,18 +74,33 @@ def test_generate_preserves_goal_selection(options):
 def test_cli_serve_defaults_to_deprecation_and_legacy_dispatches_to_server(
     tmp_path: Path, monkeypatch, capsys
 ):
+    import shlex
+
     captured = {}
     monkeypatch.setattr(dash, "serve_dash", lambda **kwargs: captured.update(kwargs))
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
 
-    # Default `loopx dash` and `loopx dash serve` refuse polling startup and emit migration guidance.
+    # Without explicit global source overrides, suggested commands stay concise.
+    empty_dir = tmp_path / "empty-default"
+    empty_dir.mkdir()
+    monkeypatch.chdir(empty_dir)
+    assert main(["dash", "--format", "json"]) == 1
+    concise = json.loads(capsys.readouterr().out)
+    assert concise["recommended_command"] == "loopx workbench start --with-core"
+    assert concise["static_export_command"] == "loopx dash generate"
+    assert concise["legacy_fallback_command"] == "loopx dash serve --legacy"
+
+    registry = tmp_path / "registry.json"
+    runtime = tmp_path / "runtime"
+    # Default `loopx dash` and `loopx dash serve` refuse polling startup and preserve explicit global sources.
     for argv in (
         ["dash", "--format", "json"],
         ["dash", "--goal-id", "sample-goal", "serve", "--format", "json"],
     ):
         result = main(
             [
-                "--registry", str(tmp_path / "registry.json"),
-                "--runtime-root", str(tmp_path / "runtime"),
+                "--registry", str(registry),
+                "--runtime-root", str(runtime),
                 *argv,
             ]
         )
@@ -97,28 +112,37 @@ def test_cli_serve_defaults_to_deprecation_and_legacy_dispatches_to_server(
         assert payload["deprecated"] is True
         assert payload["started"] is False
         assert payload["error_code"] == "dash_serve_deprecated"
-        assert payload["recommended_command"] == "loopx workbench start --with-core"
-        assert "loopx dash generate" in payload["static_export_command"]
-        assert "loopx dash serve --legacy" in payload["legacy_fallback_command"]
+        expected_prefix = ["loopx", "--registry", str(registry), "--runtime-root", str(runtime)]
+        assert shlex.split(payload["recommended_command"]) == [
+            *expected_prefix, "workbench", "start", "--with-core"
+        ]
+        assert shlex.split(payload["static_export_command"])[:len(expected_prefix) + 2] == [
+            *expected_prefix, "dash", "generate"
+        ]
+        assert shlex.split(payload["legacy_fallback_command"])[:len(expected_prefix) + 3] == [
+            *expected_prefix, "dash", "serve", "--legacy"
+        ]
 
     md_rc = main(
         [
-            "--registry", str(tmp_path / "registry.json"),
-            "--runtime-root", str(tmp_path / "runtime"),
+            "--registry", str(registry),
+            "--runtime-root", str(runtime),
             "dash",
         ]
     )
     assert md_rc == 1
     md_out = capsys.readouterr().out
-    assert "loopx workbench start --with-core" in md_out
-    assert "loopx dash generate" in md_out
+    assert "workbench start --with-core" in md_out
+    assert "dash generate" in md_out
+    assert str(registry) in md_out
+    assert str(runtime) in md_out
     assert captured == {}
 
     # Explicit `--legacy` (on parent or subcommand) dispatches options to `serve_dash`.
     result = main(
         [
-            "--registry", str(tmp_path / "registry.json"),
-            "--runtime-root", str(tmp_path / "runtime"),
+            "--registry", str(registry),
+            "--runtime-root", str(runtime),
             "dash", "--legacy", "--goal-id", "sample-goal", "--host", "localhost",
             "--port", "19001", "--refresh-seconds", "5", "--verbose", "serve",
         ]
@@ -130,6 +154,93 @@ def test_cli_serve_defaults_to_deprecation_and_legacy_dispatches_to_server(
     assert captured["port"] == 19001
     assert captured["refresh_seconds"] == 5
     assert captured["verbose"] is True
+
+
+def test_dash_serve_suggested_commands_execute_with_same_explicit_registry_from_empty_cwd(
+    tmp_path: Path, monkeypatch, capsys
+):
+    import shlex
+
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    goals = []
+    for goal_id in ("sample-a", "sample-b"):
+        project = tmp_path / goal_id
+        state = project / ".codex" / "goals" / goal_id / "ACTIVE_GOAL_STATE.md"
+        state.parent.mkdir(parents=True)
+        state.write_text(
+            "---\nstatus: active-read-only\nowner_mode: goal\n"
+            'objective: "Read the synthetic sample."\n---\n\n'
+            f"# {goal_id}\n\n## Agent Todo\n\n- [ ] Inspect the sample.\n",
+            encoding="utf-8",
+        )
+        goals.append(
+            {
+                "id": goal_id,
+                "status": "active-read-only",
+                "repo": str(project),
+                "state_file": str(state.relative_to(project)),
+                "adapter": {
+                    "kind": "read_only_project_map_v0",
+                    "status": "connected-read-only",
+                },
+                "coordination": {
+                    "registered_agents": [f"{goal_id}-agent"],
+                    "agent_model": "peer_v1",
+                },
+                "authority_sources": [],
+            }
+        )
+    registry = tmp_path / "registry.json"
+    runtime = tmp_path / "runtime"
+    registry.write_text(
+        json.dumps({"schema_version": "0.1", "goals": goals}), encoding="utf-8"
+    )
+    for goal in goals:
+        initialize_canonical_source_fixture(
+            runtime,
+            goal["id"],
+            state_path=Path(goal["repo"]) / goal["state_file"],
+        )
+
+    empty_cwd = tmp_path / "isolated-empty-cwd"
+    empty_cwd.mkdir()
+    monkeypatch.chdir(empty_cwd)
+
+    rc = entrypoint_main(
+        [
+            "--registry", str(registry),
+            "--runtime-root", str(runtime),
+            "--format", "json",
+            "dash", "serve", "--goal-id", "sample-a",
+        ]
+    )
+    assert rc == 1
+    deprecation = json.loads(capsys.readouterr().out)
+    assert deprecation["error_code"] == "dash_serve_deprecated"
+    assert deprecation["focus_goal_hash"] == "#/goals/sample-a/overview"
+
+    # Execute the exact suggested static_export_command verbatim from empty_cwd.
+    export_tokens = shlex.split(deprecation["static_export_command"])
+    assert export_tokens[0] == "loopx"
+    export_rc = entrypoint_main([*export_tokens[1:], "--format", "json"])
+    export_payload = json.loads(capsys.readouterr().out)
+    assert export_rc == 0
+    assert export_payload["ok"] is True
+    assert export_payload["boundary_ok"] is True
+    assert export_payload["focus_goal_id"] == "sample-a"
+    assert export_payload["projection"]["overview"]["goal_count"] == 1
+    assert "sample-a" in export_payload["html"]
+    assert "sample-b" not in export_payload["html"]
+
+    # Execute the exact suggested legacy_fallback_command verbatim from empty_cwd.
+    captured_legacy: dict[str, object] = {}
+    monkeypatch.setattr(dash, "serve_dash", lambda **kwargs: captured_legacy.update(kwargs))
+    legacy_tokens = shlex.split(deprecation["legacy_fallback_command"])
+    assert legacy_tokens[0] == "loopx"
+    assert entrypoint_main(legacy_tokens[1:]) == 0
+    assert captured_legacy["registry_path"] == registry
+    assert captured_legacy["runtime_root_override"] == str(runtime)
+    assert captured_legacy["goal_id"] == "sample-a"
 
 
 @pytest.mark.parametrize(

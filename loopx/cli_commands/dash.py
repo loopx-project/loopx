@@ -11,8 +11,11 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable
 from pathlib import Path
+import shlex
 from typing import Any
+from urllib.parse import quote
 
+from ..command_invocation import cli_option_args, explicit_global_cli_argv
 from ..control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityUnavailable,
 )
@@ -46,6 +49,7 @@ def _render_markdown(payload: dict[str, object]) -> str:
         "deprecated",
         "started",
         "focus_goal_id",
+        "focus_goal_hash",
         "recommended_command",
         "static_export_command",
         "legacy_fallback_command",
@@ -169,12 +173,20 @@ def handle_dash_command(
     runtime_root_arg: str | None,
     print_payload: PrintPayload,
     output_format: FormatSelector,
+    registry_was_supplied: bool = False,
 ) -> int | None:
     if args.command != DASH_COMMAND:
         return None
     command = str(args.dash_command or "serve")
     if command == "serve":
-        return _handle_serve(args, registry_path=registry_path, runtime_root_arg=runtime_root_arg, print_payload=print_payload, output_format=output_format)
+        return _handle_serve(
+            args,
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+            registry_was_supplied=registry_was_supplied,
+            print_payload=print_payload,
+            output_format=output_format,
+        )
     if command == "generate":
         return _handle_generate(args, registry_path=registry_path, runtime_root_arg=runtime_root_arg, print_payload=print_payload, output_format=output_format)
     print_payload(
@@ -192,6 +204,7 @@ def _handle_serve(
     runtime_root_arg: str | None,
     print_payload: PrintPayload,
     output_format: FormatSelector,
+    registry_was_supplied: bool = False,
 ) -> int:
     try:
         focus_goal_id = normalize_dash_goal_id(args.goal_id)
@@ -209,35 +222,56 @@ def _handle_serve(
         )
         return 1
     if not bool(getattr(args, "legacy", False)):
-        import shlex
-
-        recommended_command = "loopx workbench start --with-core"
-        export_parts = ["loopx", "dash", "generate"]
-        legacy_parts = ["loopx", "dash", "serve", "--legacy"]
+        global_prefix = explicit_global_cli_argv(
+            args,
+            registry_path=registry_path,
+            registry_was_supplied=registry_was_supplied,
+            runtime_root_override=runtime_root_arg,
+        )
+        recommended_command = shlex.join([*global_prefix, "workbench", "start", "--with-core"])
+        export_parts = [*global_prefix, "dash", "generate"]
+        legacy_parts = [*global_prefix, "dash", "serve", "--legacy"]
         if focus_goal_id:
-            export_parts.extend(["--goal-id", focus_goal_id])
-            legacy_parts.extend(["--goal-id", focus_goal_id])
+            export_parts.extend(cli_option_args("--goal-id", focus_goal_id))
+            legacy_parts.extend(cli_option_args("--goal-id", focus_goal_id))
+        if getattr(args, "host", DEFAULT_DASH_HOST) != DEFAULT_DASH_HOST:
+            legacy_parts.extend(cli_option_args("--host", args.host))
+        if getattr(args, "port", DEFAULT_DASH_PORT) != DEFAULT_DASH_PORT:
+            legacy_parts.extend(["--port", str(args.port)])
+        if getattr(args, "refresh_seconds", DEFAULT_DASH_REFRESH_SECONDS) != DEFAULT_DASH_REFRESH_SECONDS:
+            legacy_parts.extend(["--refresh-seconds", str(args.refresh_seconds)])
+        if bool(getattr(args, "verbose", False)):
+            legacy_parts.append("--verbose")
         static_export_command = shlex.join(export_parts)
         legacy_fallback_command = shlex.join(legacy_parts)
+        focus_goal_hash = (
+            f"#/goals/{quote(focus_goal_id, safe='')}/overview"
+            if focus_goal_id
+            else None
+        )
+        payload: dict[str, object] = {
+            "ok": False,
+            "mode": "serve",
+            "deprecated": True,
+            "started": False,
+            "focus_goal_id": focus_goal_id,
+            "registry": str(registry_path),
+            "error_code": "dash_serve_deprecated",
+            "recommended_command": recommended_command,
+            "static_export_command": static_export_command,
+            "legacy_fallback_command": legacy_fallback_command,
+        }
+        if focus_goal_hash is not None:
+            payload["focus_goal_hash"] = focus_goal_hash
+        payload["error"] = (
+            "`loopx dash` live polling panel is deprecated and does not start by default. "
+            f"Use `{recommended_command}` for live fleet and single-Goal progress"
+            + (f" (`{focus_goal_hash}`)" if focus_goal_hash else "")
+            + f", `{static_export_command}` for a one-shot offline snapshot, "
+            f"or `{legacy_fallback_command}` as an explicit temporary fallback."
+        )
         print_payload(
-            {
-                "ok": False,
-                "mode": "serve",
-                "deprecated": True,
-                "started": False,
-                "focus_goal_id": focus_goal_id,
-                "registry": str(registry_path),
-                "error_code": "dash_serve_deprecated",
-                "recommended_command": recommended_command,
-                "static_export_command": static_export_command,
-                "legacy_fallback_command": legacy_fallback_command,
-                "error": (
-                    "`loopx dash` live polling panel is deprecated and does not start by default. "
-                    f"Use `{recommended_command}` for live fleet and single-Goal progress, "
-                    f"`{static_export_command}` for a one-shot offline snapshot, "
-                    f"or `{legacy_fallback_command}` as an explicit temporary fallback."
-                ),
-            },
+            payload,
             output_format(args),
             _render_markdown,
         )

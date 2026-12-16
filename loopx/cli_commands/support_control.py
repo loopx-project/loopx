@@ -12,6 +12,7 @@ from ..cli_runtime import (
     _register_registry_inspection_commands,
     _standalone_core,
 )
+from ..command_invocation import cli_option_args, explicit_global_cli_argv
 from ..chat.server_defaults import DEFAULT_CHAT_HOST, DEFAULT_CHAT_PORT
 from ..dashboard_launcher import launch_dashboard
 from ..runtime_activation import replace_managed_loopx_chat as replace_existing_loopx_chat
@@ -220,40 +221,124 @@ def _workbench_bundle_installed() -> bool:
     return any((candidate / "packages" / "daemon" / "package.json").is_file() for candidate in candidates)
 
 
+def _is_eligible_workbench_workdir(raw_path: str) -> bool:
+    """Return True iff `raw_path` satisfies Workbench `projectDirectory()` rules.
+
+    `loopx workbench start --workdir` requires an existing individual project
+    directory (never a regular file, missing path, filesystem root, `$HOME`,
+    ancestor of `$HOME`, comma-containing path, or leading/trailing whitespace).
+    File `--scan-path` inputs keep exact file scan semantics and never widen to
+    their parent directory.
+    """
+    if not raw_path or raw_path.strip() != raw_path:
+        return False
+    try:
+        expanded = Path(raw_path).expanduser()
+        if not expanded.exists() or not expanded.is_dir():
+            return False
+        resolved = expanded.resolve(strict=True)
+        home = Path.home().expanduser().resolve(strict=True)
+    except OSError:
+        return False
+    resolved_str = str(resolved)
+    home_str = str(home)
+    if (
+        not resolved.is_dir()
+        or "," in resolved_str
+        or resolved_str.strip() != resolved_str
+        or resolved == resolved.parent
+        or resolved == home
+        or home_str.startswith(resolved_str.rstrip(os.sep) + os.sep)
+    ):
+        return False
+    return True
+
+
 def _inspect_dashboard_migration(
     args: argparse.Namespace,
-) -> tuple[bool, bool, str, str, str]:
+    *,
+    registry_path: Path | None = None,
+    registry_was_supplied: bool = False,
+) -> dict[str, object]:
+    from urllib.parse import quote
     from ..python_install_owner import split_cli_compatibility_ready
 
     workbench_cli_available = not (_standalone_core() and not split_cli_compatibility_ready())
     workbench_installed = workbench_cli_available and _workbench_bundle_installed()
     scan_paths = [str(item) for item in (getattr(args, "scan_path", []) or []) if str(item).strip()]
+    workbench_workdir_compatible = all(_is_eligible_workbench_workdir(item) for item in scan_paths)
     goal_id = getattr(args, "goal_id", None)
+    use_global_registry = bool(getattr(args, "global_registry", False))
+    global_prefix = explicit_global_cli_argv(
+        args,
+        registry_path=registry_path,
+        registry_was_supplied=registry_was_supplied,
+    )
+    focus_goal_hash = (
+        f"#/goals/{quote(str(goal_id).strip(), safe='')}/overview"
+        if isinstance(goal_id, str) and goal_id.strip()
+        else None
+    )
+    file_check_command: str | None = None
 
-    if workbench_cli_available:
-        rec_parts = ["loopx", "workbench", "start", "--with-core"]
+    if workbench_cli_available and workbench_workdir_compatible:
+        rec_parts = [*global_prefix, "workbench", "start", "--with-core"]
+        if use_global_registry and "--registry" not in global_prefix and not any(
+            part.startswith("--registry=") for part in global_prefix
+        ):
+            rec_parts.extend(["--registry", "@host-global"])
         for item in scan_paths:
-            rec_parts.extend(["--workdir", item])
+            rec_parts.extend(cli_option_args("--workdir", item))
         recommended_command = shlex.join(rec_parts)
     else:
-        rec_parts = ["loopx", "chat"]
+        rec_parts = [*global_prefix, "chat"]
+        if use_global_registry:
+            rec_parts.append("--global-registry")
         if goal_id:
-            rec_parts.extend(["--goal-id", str(goal_id)])
+            rec_parts.extend(cli_option_args("--goal-id", str(goal_id)))
         for item in scan_paths:
-            rec_parts.extend(["--scan-path", item])
+            rec_parts.extend(cli_option_args("--scan-path", item))
+        if getattr(args, "host", DEFAULT_CHAT_HOST) != DEFAULT_CHAT_HOST:
+            rec_parts.extend(cli_option_args("--host", str(args.host)))
+        if getattr(args, "port", DEFAULT_CHAT_PORT) != DEFAULT_CHAT_PORT:
+            rec_parts.extend(["--port", str(args.port)])
+        if getattr(args, "no_open", False):
+            rec_parts.append("--no-open")
         recommended_command = shlex.join(rec_parts)
+        if not workbench_workdir_compatible and scan_paths:
+            check_parts = [*global_prefix, "check"]
+            for item in scan_paths:
+                check_parts.extend(cli_option_args("--scan-path", item))
+            file_check_command = shlex.join(check_parts)
 
-    legacy_parts = ["loopx", "dashboard", "--legacy"]
+    legacy_parts = [*global_prefix, "dashboard", "--legacy"]
+    if use_global_registry:
+        legacy_parts.append("--global-registry")
     if goal_id:
-        legacy_parts.extend(["--goal-id", str(goal_id)])
+        legacy_parts.extend(cli_option_args("--goal-id", str(goal_id)))
     for item in scan_paths:
-        legacy_parts.extend(["--scan-path", item])
+        legacy_parts.extend(cli_option_args("--scan-path", item))
+    if getattr(args, "host", DEFAULT_CHAT_HOST) != DEFAULT_CHAT_HOST:
+        legacy_parts.extend(cli_option_args("--host", str(args.host)))
+    if getattr(args, "port", DEFAULT_CHAT_PORT) != DEFAULT_CHAT_PORT:
+        legacy_parts.extend(["--port", str(args.port)])
     if getattr(args, "no_open", False):
         legacy_parts.append("--no-open")
     legacy_fallback_command = shlex.join(legacy_parts)
 
-    if workbench_cli_available and workbench_installed:
-        next_action = f"Run `{recommended_command}` to open LoopX Workbench."
+    if not workbench_workdir_compatible:
+        next_action = (
+            "`--scan-path` includes a file or non-project path that `loopx workbench start --workdir` "
+            f"cannot accept without widening scope; run `{recommended_command}` to preserve the exact "
+            f"`--scan-path` target in Goal Studio"
+            + (f", `{file_check_command}` for a one-shot boundary check" if file_check_command else "")
+            + f", or `{legacy_fallback_command}` as an explicit temporary fallback."
+        )
+    elif workbench_cli_available and workbench_installed:
+        next_action = (
+            f"Run `{recommended_command}` to open LoopX Workbench"
+            + (f" (focus `{focus_goal_hash}`)." if focus_goal_hash else ".")
+        )
     elif workbench_cli_available:
         next_action = (
             f"Workbench app bundle was not found in default paths; install Workbench or pass "
@@ -265,13 +350,19 @@ def _inspect_dashboard_migration(
             f"or install the full LoopX release for `loopx workbench start --with-core`."
         )
 
-    return (
-        workbench_cli_available,
-        workbench_installed,
-        recommended_command,
-        legacy_fallback_command,
-        next_action,
-    )
+    result: dict[str, object] = {
+        "workbench_cli_available": workbench_cli_available,
+        "workbench_installed": workbench_installed,
+        "workbench_workdir_compatible": workbench_workdir_compatible,
+        "recommended_command": recommended_command,
+        "legacy_fallback_command": legacy_fallback_command,
+        "next_action": next_action,
+    }
+    if file_check_command is not None:
+        result["file_check_command"] = file_check_command
+    if focus_goal_hash is not None:
+        result["focus_goal_hash"] = focus_goal_hash
+    return result
 
 
 def _dashboard_deprecated_markdown(payload: dict[str, object]) -> str:
@@ -281,6 +372,8 @@ def _dashboard_deprecated_markdown(payload: dict[str, object]) -> str:
         f"- recommended command: `{payload.get('recommended_command')}`",
         f"- error: {payload.get('error')}",
     ]
+    if payload.get("file_check_command"):
+        lines.append(f"- file boundary check: `{payload['file_check_command']}`")
     if payload.get("next_action"):
         lines.append(f"- next action: {payload['next_action']}")
     if payload.get("legacy_fallback_command"):
@@ -441,24 +534,20 @@ def handle_support_control_command(
     if args.command == "dashboard":
         fmt = output_format(args)
         if not bool(getattr(args, "legacy", False)):
-            (
-                workbench_cli_available,
-                workbench_installed,
-                recommended_command,
-                legacy_fallback_command,
-                next_action,
-            ) = _inspect_dashboard_migration(args)
+            migration = _inspect_dashboard_migration(
+                args,
+                registry_path=registry_path,
+                registry_was_supplied=registry_was_supplied,
+            )
+            recommended_command = str(migration["recommended_command"])
+            legacy_fallback_command = str(migration["legacy_fallback_command"])
             payload = {
                 "ok": False,
                 "schema_version": "loopx_dashboard_start_v0",
                 "deprecated": True,
                 "started": False,
                 "error_code": "dashboard_deprecated",
-                "workbench_cli_available": workbench_cli_available,
-                "workbench_installed": workbench_installed,
-                "recommended_command": recommended_command,
-                "legacy_fallback_command": legacy_fallback_command,
-                "next_action": next_action,
+                **migration,
                 "error": (
                     f"`loopx dashboard` is deprecated and does not start the legacy browser UI by default. "
                     f"Use `{recommended_command}` instead, or pass `--legacy` (`{legacy_fallback_command}`) "

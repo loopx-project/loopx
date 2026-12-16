@@ -10,8 +10,50 @@ import pytest
 from loopx.command_invocation import (
     command_argv,
     current_loopx_cli_argv,
+    explicit_global_cli_argv,
     resolve_command_path,
 )
+
+
+def test_explicit_global_cli_argv_preserves_explicit_sources_and_omits_defaults(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from loopx.command_invocation import loopx_cli_route
+
+    default_args = SimpleNamespace(registry=str(tmp_path / ".loopx" / "registry.json"), runtime_root=None)
+    assert explicit_global_cli_argv(
+        default_args,
+        registry_path=tmp_path / ".loopx" / "registry.json",
+        registry_was_supplied=False,
+        env={},
+    ) == ["loopx"]
+
+    reg = tmp_path / "custom" / "registry.json"
+    rt = tmp_path / "custom" / "runtime"
+    explicit_args = SimpleNamespace(registry=str(reg), runtime_root=str(rt))
+    assert explicit_global_cli_argv(
+        explicit_args,
+        registry_path=reg,
+        registry_was_supplied=True,
+        env={},
+    ) == ["loopx", "--registry", str(reg), "--runtime-root", str(rt)]
+
+    host_global_args = SimpleNamespace(registry="@host-global", runtime_root=str(rt))
+    assert explicit_global_cli_argv(
+        host_global_args,
+        registry_path=rt / "registry.global.json",
+        registry_was_supplied=True,
+        env={},
+    ) == ["loopx", "--registry", "@host-global", "--runtime-root", str(rt)]
+
+    with loopx_cli_route("/opt/loopx/bin/loopx"):
+        assert explicit_global_cli_argv(
+            default_args,
+            registry_path=reg,
+            registry_was_supplied=False,
+            env={"LOOPX_REGISTRY": str(reg)},
+        ) == ["/opt/loopx/bin/loopx", "--cli-bin", "/opt/loopx/bin/loopx", "--registry", str(reg)]
 
 
 def test_recovery_route_preserves_the_verb_and_quoted_arguments() -> None:

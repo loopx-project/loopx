@@ -207,6 +207,7 @@ def test_dashboard_command_defaults_to_deprecation_guidance_and_legacy_flag_runs
     monkeypatch.setattr(support_control, "_standalone_core", lambda: False)
     monkeypatch.setattr(support_control, "_workbench_bundle_installed", lambda: True)
 
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
     assert main(["dashboard"]) == 1
     assert calls == []
     markdown_out = capsys.readouterr().out
@@ -215,6 +216,7 @@ def test_dashboard_command_defaults_to_deprecation_guidance_and_legacy_flag_runs
     assert "loopx dashboard --legacy" in markdown_out
 
     proj_dir = tmp_path / "demo-proj"
+    proj_dir.mkdir()
     assert (
         main(
             [
@@ -238,6 +240,8 @@ def test_dashboard_command_defaults_to_deprecation_guidance_and_legacy_flag_runs
     assert payload["error_code"] == "dashboard_deprecated"
     assert payload["workbench_cli_available"] is True
     assert payload["workbench_installed"] is True
+    assert payload["workbench_workdir_compatible"] is True
+    assert payload["focus_goal_hash"] == "#/goals/demo-goal/overview"
     assert f"loopx workbench start --with-core --workdir {proj_dir}" in str(
         payload["recommended_command"]
     )
@@ -266,6 +270,202 @@ def test_dashboard_command_defaults_to_deprecation_guidance_and_legacy_flag_runs
     # Explicit `--legacy` runs the legacy launcher emergency fallback.
     assert main(["dashboard", "--legacy"]) == 23
     assert len(calls) == 1
+
+
+def test_dashboard_single_file_and_directory_migration_commands_execute_with_exact_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    import shlex
+    from loopx.control_plane.runtime.node_probe import node_typescript_flags, probe_node
+
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    monkeypatch.setattr(support_control, "_standalone_core", lambda: False)
+    monkeypatch.setattr(support_control, "_workbench_bundle_installed", lambda: True)
+
+    chat_calls: list[dict[str, object]] = []
+    dash_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(support_control, "serve_chat", lambda **kwargs: chat_calls.append(kwargs))
+    monkeypatch.setattr(
+        support_control,
+        "launch_dashboard",
+        lambda **kwargs: dash_calls.append(kwargs) or 23,
+        raising=False,
+    )
+
+    registry = tmp_path / "explicit-registry.json"
+    registry.write_text('{"schema_version": "0.1", "goals": []}\n', encoding="utf-8")
+    runtime_root = tmp_path / "explicit-runtime"
+    runtime_root.mkdir()
+
+    scan_container = tmp_path / "scan-container"
+    scan_container.mkdir()
+    notes_file = scan_container / "notes.txt"
+    notes_file.write_text("public single-file scan target\n", encoding="utf-8")
+    proj_dir = tmp_path / "valid-project-dir"
+    proj_dir.mkdir()
+
+    empty_cwd = tmp_path / "isolated-cwd"
+    empty_cwd.mkdir()
+    monkeypatch.chdir(empty_cwd)
+
+    # 1. Single-file --scan-path must NOT be forwarded as `workbench start --workdir` or widened to parent.
+    assert (
+        main(
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime_root),
+                "dashboard",
+                "--format",
+                "json",
+                "--goal-id",
+                "file-goal",
+                "--scan-path",
+                str(notes_file),
+                "--no-open",
+            ]
+        )
+        == 1
+    )
+    file_payload = json.loads(capsys.readouterr().out)
+    assert file_payload["workbench_workdir_compatible"] is False
+    assert "--workdir" not in str(file_payload["recommended_command"])
+    assert "workbench start" not in str(file_payload["recommended_command"])
+    assert str(notes_file) in str(file_payload["file_check_command"])
+
+    # Execute the suggested single-file recommended_command verbatim and verify exact file scope & sources.
+    rec_file_tokens = shlex.split(str(file_payload["recommended_command"]))
+    assert rec_file_tokens[0] == "loopx"
+    assert main(rec_file_tokens[1:]) == 0
+    assert len(chat_calls) == 1
+    assert chat_calls[-1]["registry_path"] == registry
+    assert chat_calls[-1]["runtime_root_override"] == str(runtime_root)
+    assert chat_calls[-1]["goal_id"] == "file-goal"
+    assert chat_calls[-1]["scan_roots"] == [notes_file]
+    assert scan_container not in chat_calls[-1]["scan_roots"]
+
+    # Execute the suggested legacy_fallback_command verbatim as well.
+    legacy_file_tokens = shlex.split(str(file_payload["legacy_fallback_command"]))
+    assert legacy_file_tokens[0] == "loopx"
+    assert main(legacy_file_tokens[1:]) == 23
+    assert len(dash_calls) == 1
+    assert dash_calls[-1]["registry_path"] == registry
+    assert dash_calls[-1]["runtime_root_override"] == str(runtime_root)
+    assert dash_calls[-1]["scan_roots"] == [notes_file]
+
+    # 2. Valid project directory --scan-path maps to `workbench start --with-core --workdir` with explicit sources.
+    assert (
+        main(
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime_root),
+                "dashboard",
+                "--format",
+                "json",
+                "--scan-path",
+                str(proj_dir),
+            ]
+        )
+        == 1
+    )
+    dir_payload = json.loads(capsys.readouterr().out)
+    assert dir_payload["workbench_workdir_compatible"] is True
+    rec_dir_tokens = shlex.split(str(dir_payload["recommended_command"]))
+    assert rec_dir_tokens[0] == "loopx"
+    parsed_wb = build_parser().parse_args(rec_dir_tokens[1:])
+    assert parsed_wb.command == "workbench"
+    assert parsed_wb.workbench_action == "start"
+    assert parsed_wb.with_core is True
+    assert Path(parsed_wb.registry) == registry
+    assert Path(parsed_wb.runtime_root) == runtime_root
+    assert parsed_wb.workdir == [str(proj_dir.resolve())]
+
+    # Validate against the real TypeScript `prepareLaunch` path validator using a minimal Workbench bundle stub.
+    probe = probe_node()
+    if probe.ready and probe.executable:
+        import tempfile
+
+        stub_app = tmp_path / "stub-workbench"
+        (stub_app / "packages" / "daemon" / "dist").mkdir(parents=True)
+        (stub_app / "packages" / "web" / "dist").mkdir(parents=True)
+        (stub_app / "node_modules").mkdir(parents=True)
+        (stub_app / "packages" / "daemon" / "package.json").write_text(
+            '{"name": "stub-workbench-daemon", "type": "module"}\n',
+            encoding="utf-8",
+        )
+        (stub_app / "packages" / "daemon" / "dist" / "index.js").write_text("export {};\n", encoding="utf-8")
+        (stub_app / "packages" / "daemon" / "dist" / "workbench-lifecycle.js").write_text(
+            "export const configuredOarSessionOwner = () => 'core';\n",
+            encoding="utf-8",
+        )
+        (stub_app / "packages" / "daemon" / "dist" / "config.js").write_text(
+            "export const adoptLegacyEnv = () => {};\n",
+            encoding="utf-8",
+        )
+        (stub_app / "packages" / "web" / "dist" / "index.html").write_text("<!doctype html>\n", encoding="utf-8")
+        repo_root = Path(__file__).resolve().parents[1]
+        workbench_ts = repo_root / "loopx" / "control_plane" / "runtime" / "workbench.ts"
+        script = (
+            "import { pathToFileURL } from 'node:url';\n"
+            "const mod = await import(pathToFileURL(process.env.WB_TS).href);\n"
+            "const ok = await mod.prepareLaunch(process.env.WB_STATE, {\n"
+            "  action: 'start',\n"
+            "  appDir: process.env.WB_APP,\n"
+            "  registry: process.env.WB_REG,\n"
+            "  workdirs: [process.env.WB_DIR],\n"
+            "  withCore: true,\n"
+            "  sourceRoot: process.env.WB_ROOT,\n"
+            "}, true);\n"
+            "let fileRejected = false;\n"
+            "try {\n"
+            "  await mod.prepareLaunch(process.env.WB_STATE, {\n"
+            "    action: 'start',\n"
+            "    appDir: process.env.WB_APP,\n"
+            "    workdirs: [process.env.WB_FILE],\n"
+            "    sourceRoot: process.env.WB_ROOT,\n"
+            "  }, false);\n"
+            "} catch (err) {\n"
+            "  fileRejected = String(err?.message || err).includes('project directory');\n"
+            "}\n"
+            "console.log(JSON.stringify({ coreScanRoots: ok.coreScanRoots, registry: ok.env.LOOPX_WORKBENCH_LOOPX_REGISTRY, fileRejected }));\n"
+        )
+        short_tmp_root = "/tmp" if Path("/tmp").is_dir() else None
+        with tempfile.TemporaryDirectory(dir=short_tmp_root, prefix="lxwb-") as short_state:
+            proc = subprocess.run(
+                [
+                    probe.executable,
+                    "--no-warnings",
+                    "--experimental-strip-types",
+                    *node_typescript_flags(),
+                    "--input-type=module",
+                    "-e",
+                    script,
+                ],
+                env={
+                    **os.environ,
+                    "WB_TS": str(workbench_ts),
+                    "WB_STATE": short_state,
+                    "WB_APP": str(stub_app),
+                    "WB_REG": str(Path(parsed_wb.registry).resolve()),
+                    "WB_DIR": parsed_wb.workdir[0],
+                    "WB_FILE": str(notes_file),
+                    "WB_ROOT": str(repo_root),
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        assert proc.returncode == 0, proc.stderr
+        ts_result = json.loads(proc.stdout)
+        assert ts_result["coreScanRoots"] == [str(proj_dir.resolve())]
+        assert ts_result["registry"] == str(registry.resolve())
+        assert ts_result["fileRejected"] is True
 
 
 def test_dashboard_goal_subagent_configuration_is_default_off_and_explicitly_enabled(
