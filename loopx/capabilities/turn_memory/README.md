@@ -13,7 +13,7 @@ text to its own service. Install only a trusted extension.
 | `managed_turn` | After successful writeback and quota settlement | The bound action and result summary |
 | `quota` | Committed, delivery-authorized `refresh-state` | Work ID, classification, outcome, summary and recommended action |
 | `direct_chat` | Completed managed web conversation | The single displayed user and Agent text pair |
-| `lark_mention` | Verified reply to an authorized bound mention | That mention and the delivered reply |
+| `lark_mention` | Verified reply to an authorized bound mention | Text of that mention and reply, excluding Lark image references |
 
 Quota spend never initiates delivery. Suppressed refreshes require the existing
 resume acknowledgement. Chat attachments, other messages, transcripts, local

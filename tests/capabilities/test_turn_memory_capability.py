@@ -377,15 +377,17 @@ def test_lark_captures_only_the_bound_delivered_mention(tmp_path, monkeypatch, r
     _consent(root, "demo", "worker", recall=False, capture=["lark_mention"])
     _, inbox, _, _ = _write_multi_route_collector(project)
     inbound = "@Context Bot verify a sample"
+    post = f"{inbound} ![Image](img_v3_sample) [Image: img_v3_detail]"
+    messages = [post, "@Context Bot second sample", "![Image](img_v3_only)", "@Context Bot unrelated mention"]
     ingest_lark_event_inbox(
         project=project, config_path=inbox, live_received_at_ms=int(time.time() * 1000), execute=True,
         events=[{"schema_version": "lark_event_inbox_event_v0", "event_id": f"evt_{i}",
                  "message_id": f"om_msg_{i}", "route_key": "group_a", "chat_type": "group",
                  "thread_id": "omt_thread_a", "sender_type": "user", "content": text,
                  "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}]}
-                for i, text in enumerate([inbound, "@Context Bot second sample", "@Context Bot unrelated mention"])],
+                for i, text in enumerate(messages)],
     )
-    for i in range(2):
+    for i in range(3):
         steering._record_managed_delivery_binding(
             runtime_root=root, session_id="session", turn_id="turn", goal_id="demo", agent_id="worker",
             kind="live_steer", route="group_a", message_id=f"om_msg_{i}", client_ingress_id=f"ingress_{i}",
@@ -407,15 +409,17 @@ def test_lark_captures_only_the_bound_delivered_mention(tmp_path, monkeypatch, r
     def deliver():
         return steering.finalize_managed_inbox_mention_turn(
             controller, session=session, turn={"turn_id": "turn", "message": "unrelated task"},
-            response="Sample verified", runner=runner,
+            response="Sample verified ![Image](img_v3_sample)", runner=runner,
         )
 
     assert deliver() == [] and not log.exists()
     session["continuation_reply_route"] = "group_a"
-    assert [reply["delivered"] for reply in deliver()] == [True, True]
+    assert [reply["delivered"] for reply in deliver()] == [True, True, True]
     assert deliver() == []
     requests = _events(log)
     expected = [inbound] if revoke_after_first else [inbound, "@Context Bot second sample"]
     assert [r["content"]["inbound"] for r in requests] == expected
     assert all(r["content"]["source"] == "lark_mention" for r in requests)
+    assert all(r["content"]["outbound"] == "Sample verified" for r in requests)
+    assert "img_v3_" not in str(requests)
     assert "unrelated" not in str(requests)

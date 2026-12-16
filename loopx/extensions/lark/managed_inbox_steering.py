@@ -45,7 +45,7 @@ from .event_inbox import (
     load_lark_event_inbox_config,
 )
 from .inbox_reply import CommandRunner, _default_runner
-from .private_images import _IMAGE as _LARK_IMAGE_PATTERN, private_message_images
+from .private_images import _IMAGE as _LARK_IMAGE_PATTERN, private_message_caption, private_message_images
 from .private_json import write_private_json_atomic
 from .routed_inbox import resolve_routed_lark_inbox_route
 
@@ -1039,6 +1039,8 @@ def _capture_delivered_mentions(
     binding = chat_binding(root, session, "lark_mention")
     if not binding:
         return
+    # The inbox keeps transport image keys even after the host receives the attachments.
+    reply = private_message_caption(answer)
     for inbox, message_id in mentions:
         if not MESSAGE_ID_PATTERN.fullmatch(message_id):
             continue
@@ -1046,7 +1048,7 @@ def _capture_delivered_mentions(
         if event and event.get("content") and not event.get("historical_context_only"):
             capture(
                 binding, turn=message_id, session=str(session["session_id"]),
-                inbound=event["content"], outbound=answer,
+                inbound=private_message_caption(event["content"]), outbound=reply,
             )
 
 
