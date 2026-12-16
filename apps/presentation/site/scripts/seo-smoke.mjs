@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { access, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 import { readLoopxVersion } from "./seo-build-utils.mjs";
 
 const directory = resolve(process.argv[2] ?? fileURLToPath(new URL("../dist", import.meta.url)));
@@ -255,12 +256,21 @@ if (withDocs) {
   for (const [, url] of index.matchAll(/<loc>(.*?)<\/loc>/g)) {
     const childRel = url.slice(origin.length);
     const childXml = await readFile(resolve(directory, childRel), "utf8");
+    if (childRel.startsWith("docs/")) {
+      const compressed = await readFile(resolve(directory, childRel + ".gz"));
+      assert(gunzipSync(compressed).equals(Buffer.from(childXml)), `${childRel}: compressed sitemap differs`);
+    }
     for (const [, childLoc] of childXml.matchAll(/<loc>(.*?)<\/loc>/g)) {
-      const prior = seenAcrossSitemaps.get(childLoc);
-      assert(!prior || prior === childRel, `duplicate URL across ${childRel} and ${prior}: ${childLoc}`);
-      if (!prior) seenAcrossSitemaps.set(childLoc, childRel);
+      const target = childLoc.replace(/\/index\.html$/, "/");
+      const prior = seenAcrossSitemaps.get(target);
+      assert(!prior, `duplicate target in ${childRel} and ${prior}: ${childLoc}`);
+      seenAcrossSitemaps.set(target, childRel);
     }
   }
+  assert(!existsSync(resolve(directory, "docs/overrides/main.html")), "MkDocs theme sources stay private to the build");
+  const architecture = await readFile(resolve(directory, "docs/architecture/index.html"), "utf8");
+  assert(architecture.includes('href="https://github.com/loopx-project/loopx/edit/main/docs/architecture.md"'),
+    "the architecture directory must serve the navigation target, not its README");
   for (const docsHtmlRel of ["docs/index.html", "docs/book/index.html", "docs/book/en/index.html"]) {
     const docsHtml = await readFile(resolve(directory, docsHtmlRel), "utf8");
     assert(docsHtml.includes(`property="og:image" content="${expectedSocialPreviewUrl}"`), `${docsHtmlRel}: og:image`);

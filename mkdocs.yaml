@@ -8,8 +8,11 @@ site_dir: output/docs-site
 use_directory_urls: true
 exclude_docs: |
   /README.md
+  # The navigation target architecture.md owns /docs/architecture/.
+  /architecture/README.md
   archive/**
   book/**
+  overrides/**
   research/long-horizon-agent-benchmarks/*.json
   showcases/**/*.html
   showcases/showcase-animation-prototype.html

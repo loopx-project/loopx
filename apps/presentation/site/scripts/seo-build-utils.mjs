@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { relative, resolve, sep } from "node:path";
+import { gzipSync } from "node:zlib";
 import { blogFeeds, siteUrl, socialPreviewImageUrl } from "../src/page-metadata.ts";
 
 const ENGLISH_MONTHS = {
@@ -469,15 +470,18 @@ export async function writePagesSitemap(siteDir, { repoRoot }) {
 
   await collect(siteDir);
 
+  // Restoring the standalone index replaces the MkDocs directory page.
+  // Keep both representations of the MkDocs sitemap in sync on every restore.
   const docsSitemapPath = resolve(siteDir, "docs/sitemap.xml");
   if (existsSync(docsSitemapPath) && urlToLastmod.has(`${siteUrl}docs/showcases/index.html`)) {
     const docsSitemap = await readFile(docsSitemapPath, "utf8");
-    const cleaned = docsSitemap.replace(
-      /\s*<url>\s*<loc>https:\/\/loopx-project\.github\.io\/loopx\/docs\/showcases\/<\/loc>[\s\S]*?<\/url>/g,
-      "",
-    );
+    const replaced = `<loc>${siteUrl}docs/showcases/</loc>`;
+    const cleaned = docsSitemap.replace(/\s*<url>[\s\S]*?<\/url>/g, entry => entry.includes(replaced) ? "" : entry);
     if (cleaned !== docsSitemap) {
       await writeFile(docsSitemapPath, cleaned, "utf8");
+    }
+    if (existsSync(docsSitemapPath + ".gz")) {
+      await writeFile(docsSitemapPath + ".gz", gzipSync(cleaned));
     }
   }
 
