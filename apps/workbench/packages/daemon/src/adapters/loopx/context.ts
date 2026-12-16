@@ -17,7 +17,12 @@ function todoLines(label: string, group: GoalState['agentTodos']): string[] {
  * what the core's own chat gives its Goal sessions: the Goal's identity, its current state and the
  * boundary the conversation runs under. A state that could not be read is said so, never filled in.
  */
-export function goalContextBlock(binding: LoopxBinding, state: GoalState | null, unavailable?: string): string {
+export function goalContextBlock(
+  binding: LoopxBinding,
+  state: GoalState | null,
+  unavailable?: string,
+  opts: { sessionRetrievalEnabled?: boolean } = {},
+): string {
   const lines = [
     '<loopx-context kind="loop">',
     '这是 LoopX Goal 的执行会话。沿用当前 Goal 的待办和回传路径。',
@@ -31,6 +36,13 @@ export function goalContextBlock(binding: LoopxBinding, state: GoalState | null,
     lines.push(...todoLines('Agent 待办', state.agentTodos), ...todoLines('用户待办', state.userTodos));
   } else {
     lines.push(`Goal 状态暂时读不到（${unavailable ?? '未知原因'}）。不要凭记忆说明进度，需要时请用户刷新。`);
+  }
+  if (opts.sessionRetrievalEnabled && binding.goalInstanceId && !binding.goalMissing &&
+      (binding.basis === 'workbench' || binding.basis === 'core')) {
+    lines.push('同一 Goal 实例中，使用 `loopx-context session locate --scope peers --execute` 查看已授权的对话引用。后续 timeline、search、read-slice 均保留 --scope peers 和返回的会话或执行绑定。');
+  }
+  if (opts.sessionRetrievalEnabled) {
+    lines.push('需要查看已派子任务的历史证据时，使用 `loopx-context session locate`。后续 timeline、search、read-slice 保留返回的 --binding-ref。默认预览，加 --execute 只读检索。');
   }
   lines.push(
     'Goal 的待办、验收和状态由核心维护，这里不要直接改；需要改动时说明你的建议，由用户在 Goal 页确认。',

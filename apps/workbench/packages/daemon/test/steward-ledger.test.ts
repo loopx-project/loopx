@@ -1,6 +1,7 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
+import { gzipSync } from 'node:zlib';
 import type { AddressInfo } from 'node:net';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -878,4 +879,416 @@ test('readLedger() synthesizes Core Goals + supervised tasks + local sessions, d
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+async function pairedLedger(t: TestContext, core: ReturnType<typeof createServer>) {
+  const dir = mkdtempSync(join(tmpdir(), 'ledger-read-'));
+  const store = new Store(dir);
+  const adapters = new Map();
+  const dirs = new Workdirs([dir], join(dir, 'dirs.json'), join(dir, 'scratch'));
+  const manager = new ThreadManager(store, adapters, dirs, new AttachmentStore(dir));
+  const localSessions = new LocalSessions({
+    adapters, workdirs: () => [dir], hidden: () => [], importedSessions: () => store.agentSessionOwners(), instances: () => [],
+  }, { enabled: false });
+  const ledger = new StewardLedgerService({ store, manager, localSessions, adapters, dataDir: dir });
+  let joined = Promise.withResolvers<void>();
+  const read = ledger.readLedger.bind(ledger);
+  t.mock.method(ledger, 'readLedger', (opts: Parameters<typeof read>[0]) => {
+    if (opts?.directory) {
+      joined.resolve();
+      joined = Promise.withResolvers<void>();
+    }
+    return read(opts);
+  });
+  await new Promise<void>(r => core.listen(0, '127.0.0.1', r));
+  const coreUrl = new URL('http://127.0.0.1:' + (core.address() as AddressInfo).port);
+  const token = crypto.randomUUID();
+  const loopx = new LoopxService({ dataDir: dir, adapters, dirs, core: coreUrl });
+  loopx.attach(manager);
+  const hub = createHttpServer({ manager, loopx, localSessions, stewardLedger: ledger, token, webDir: null, version: 'test', coreUrl });
+  await new Promise<void>(r => hub.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    for (const server of [hub, core]) { server.closeAllConnections(); server.close(); }
+    await manager.shutdown();
+    ledger.dispose();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const base = 'http://127.0.0.1:' + (hub.address() as AddressInfo).port;
+  const id = crypto.randomUUID();
+  const headers = { Authorization: 'Bearer ' + token };
+  return { base, headers, id, hub, ledger, manager, loopx, dir, coreUrl, get joined() { return joined.promise; } };
+}
+
+test('a global status response commits all changed titles before the first announcement', async t => {
+  const goals = [
+    { id: 'g', display_name: 'First' }, { goal_id: 'other', title: 'Second' },
+    { id: 'excluded', title: 'Ignore', registry_member: false }, { id: 'blank', title: ' ' },
+    { id: 'stable', title: 'Original' },
+  ];
+  const body = JSON.stringify({ run_history: { goals } });
+  const core = createServer((_req, res) => res.end(body));
+  const { base, headers, loopx, manager, dir } = await pairedLedger(t, core);
+  const file = join(dir, 'loopx-threads.json');
+  const initial = Object.fromEntries(['g', 'other', 'g', 'excluded', 'blank', 'stable'].map((goalId, i) => {
+    const binding = { goalId, goalTitle: 'Original', goalInstanceId: 'instance-' + goalId, workspace: dir,
+      managedAgentId: null, goalAgentId: 'codex', permission: 'read_only' as const };
+    loopx.bindings.set(String(i), binding);
+    return [String(i), binding];
+  }));
+  const expected = { ...initial,
+    0: { ...initial[0], goalTitle: 'First' }, 1: { ...initial[1], goalTitle: 'Second' },
+    2: { ...initial[2], goalTitle: 'First' },
+  };
+  const views: Array<{ id: string; saved: unknown }> = [];
+  t.mock.method(manager, 'announceLoopx', (id: string) => {
+    views.push({ id, saved: JSON.parse(readFileSync(file, 'utf8')) });
+  });
+  const refresh = async () => {
+    const response = await fetch(base + '/api/loopx/status.json', {
+      headers: { ...headers, 'X-LoopX-Directory-Read': crypto.randomUUID() },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), body);
+  };
+
+  // A failed atomic write cannot leak speculative names or break forwarding.
+  mkdirSync(file + '.tmp');
+  await refresh();
+  assert.deepEqual(Object.fromEntries(loopx.bindings.entries()), initial);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), initial);
+  assert.equal(views.length, 0);
+  rmSync(file + '.tmp', { recursive: true });
+
+  await refresh();
+  assert.deepEqual(views.map(v => v.id).sort(), ['0', '1', '2']);
+  for (const view of views) assert.deepEqual(view.saved, expected);
+  assert.deepEqual(Object.fromEntries(loopx.bindings.entries()), expected);
+
+  utimesSync(file, 1, 1);
+  await refresh();
+  assert.equal(views.length, 3);
+  assert.equal(statSync(file).mtimeMs, 1000);
+});
+
+test('a late directory cannot undo an applied rename or suppress a different Goal', { timeout: 5000 }, async t => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let verified = false;
+  let polls = 0;
+  const core = createServer(async (req, res) => {
+    if (req.url === '/api/actions/p1/apply') {
+      res.end(JSON.stringify({ proposal: { action_kind: 'goal.update', status: 'applied', receipt: {
+        outcome: 'goal_renamed', projection_verified: verified, resource_ids: { goal_id: 'g', title: 'Renamed' },
+      } } }));
+      return;
+    }
+    const first = ++polls === 1;
+    if (first) {
+      entered.resolve();
+      await release.promise;
+    }
+    res.end(JSON.stringify({ goals: [{ id: 'g', title: first ? 'Old' : 'Later' }, { id: 'other', title: 'Fresh' }] }));
+  });
+  const { base, headers, loopx, dir } = await pairedLedger(t, core);
+  t.after(() => release.resolve());
+  for (const goalId of ['g', 'other']) loopx.bindings.set(goalId, {
+    goalId, goalTitle: 'Original', goalInstanceId: null, workspace: dir,
+    managedAgentId: null, goalAgentId: 'codex', permission: 'read_only',
+  });
+  const status = () => fetch(base + '/api/loopx/status.json', { headers }).then(r => r.json());
+  const apply = () => fetch(base + '/api/loopx/api/actions/p1/apply', { method: 'POST', headers, body: '{}' }).then(r => r.json());
+  const late = status();
+  await entered.promise;
+  try {
+    await apply();
+    assert.equal(loopx.binding('g')?.goalTitle, 'Original');
+    verified = true;
+    await apply();
+    assert.equal(loopx.binding('g')?.goalTitle, 'Renamed');
+  } finally { release.resolve(); }
+  assert.equal((await late).goals[0].title, 'Old');
+  assert.equal(loopx.binding('g')?.goalTitle, 'Renamed');
+  assert.equal(loopx.binding('other')?.goalTitle, 'Fresh');
+  await status();
+  assert.equal(loopx.binding('g')?.goalTitle, 'Later');
+});
+
+test('only the paired owner ledger can join a live global directory read', { timeout: 10000 }, async t => {
+  const entered = Promise.withResolvers<void>();
+  const seen: unknown[] = [];
+  const scoped = Promise.withResolvers<void>();
+  const releaseScope = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let calls = 0;
+  const core = createServer(async (req, res) => {
+    if (req.url === '/status.json?goal_id=g5') {
+      scoped.resolve();
+      await releaseScope.promise;
+      res.end(JSON.stringify({ run_history: { goals: [{ id: 'scoped' }] } }));
+      return;
+    }
+    seen.push(req.headers['x-loopx-directory-read']);
+    const id = ++calls;
+    if (id === 1) {
+      entered.resolve();
+      await release.promise;
+    }
+    res.end(JSON.stringify({ run_history: { goals: [{ id: 'g' + id, status: 'active' }] } }));
+  });
+  const { base, headers, id, ledger, coreUrl, joined } = await pairedLedger(t, core);
+  t.after(() => { release.resolve(); releaseScope.resolve(); });
+  const status = fetch(base + '/api/loopx/status.json', { headers: { ...headers, 'X-LoopX-Directory-Read': id } });
+  await entered.promise;
+  const path = base + '/api/steward/ledger?directoryRead=';
+  const goal = async (suffix: string) => {
+    const response = await fetch(path + suffix, { headers });
+    const snapshot = await response.json();
+    assert.equal(snapshot.coverage.coreGoals, 'complete');
+    return snapshot.items[0].goalId;
+  };
+  assert.equal((await fetch(path + id)).status, 401);
+  assert.equal(await goal(crypto.randomUUID()), 'g2');
+  const paired = goal(id + '&limit=60');
+  await joined;
+  release.resolve();
+  assert.equal((await (await status).json()).run_history.goals[0].id, 'g1');
+  assert.equal(await paired, 'g1');
+  assert.equal(calls, 2);
+  assert.equal(await goal(id), 'g3', 'no reuse after completion');
+  assert.deepEqual(seen, [undefined, undefined, undefined], 'pairing keys stay in the daemon');
+
+  const fallback = await ledger.readLedger({ coreUrl, directory: Promise.resolve(undefined) });
+  assert.equal(fallback.items[0].goalId, 'g4', 'a failed proxy still allows an independent read');
+  const timeout = await ledger.readLedger({ coreUrl, directory: new Promise(() => {}), timeoutMs: 10 });
+  assert.equal(timeout.coverage.coreGoals, 'unavailable');
+  assert.equal(timeout.sourceHealth.coreGoals.status, 'unavailable');
+  assert.equal(calls, 4, 'no second deadline or request after timeout');
+  const detail = fetch(base + '/api/loopx/status.json?goal_id=g5', { headers: { ...headers, 'X-LoopX-Directory-Read': id } });
+  await scoped.promise;
+  assert.equal(await goal(id), 'g5', 'a scoped response cannot stand in for the directory');
+  releaseScope.resolve();
+  assert.equal((await (await detail).json()).run_history.goals[0].id, 'scoped');
+});
+
+test('the ledger can recover before an unusable directory finishes streaming', async t => {
+  const limit = 8 * 1024 * 1024;
+  const json = (id: string) => JSON.stringify({ run_history: { goals: [{ id, status: 'active' }] } });
+  for (const mode of ['declared oversized', 'chunked oversized', 'upstream error', 'gzip', 'both failed', 'exact limit']) {
+    await t.test(mode, { timeout: 5000 }, async t => {
+      const release = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<void>();
+      const shareable = mode === 'exact limit';
+      const unavailable = mode === 'both failed';
+      const code = unavailable || mode === 'upstream error' ? 503 : 200;
+      const body = json('original').padEnd(code === 503 || mode === 'gzip' ? 128 : limit + (shareable ? 0 : 1));
+      const wire = mode === 'gzip' ? gzipSync(body) : Buffer.from(body);
+      let calls = 0;
+      let expired = false;
+      const core = createServer(async (_req, res) => {
+        if (++calls > 1) {
+          if (unavailable) res.writeHead(503);
+          return res.end(json('independent'));
+        }
+        entered.resolve();
+        await joined;
+        if (mode === 'gzip') res.setHeader('Content-Encoding', 'gzip');
+        res.writeHead(code, mode === 'chunked oversized' ? {} : { 'Content-Length': wire.length });
+        if (mode === 'chunked oversized') res.write(wire);
+        else res.flushHeaders();
+        if (!shareable) {
+          // Break a deadlock on regression so both HTTP requests can finish before teardown.
+          const watchdog = setTimeout(() => { expired = true; release.resolve(); }, 2000);
+          await release.promise;
+          clearTimeout(watchdog);
+        }
+        res.end(mode === 'chunked oversized' ? '' : wire);
+      });
+      const { base, headers, id, joined } = await pairedLedger(t, core);
+      t.after(() => release.resolve());
+      const status = fetch(base + '/api/loopx/status.json', {
+        headers: { ...headers, 'X-LoopX-Directory-Read': id },
+      }).then(async response => ({ code: response.status, body: await response.text() }));
+      await entered.promise;
+      const response = await fetch(base + '/api/steward/ledger?directoryRead=' + id, { headers });
+      const snapshot = await response.json();
+      release.resolve();
+      const forwarded = await status;
+      assert.equal(expired, false, 'ledger waited for the response to end');
+      if (unavailable) {
+        assert.equal(snapshot.coverage.coreGoals, 'unavailable');
+        assert.equal(snapshot.sourceHealth.coreGoals.status, 'unavailable');
+        assert.equal(snapshot.items.length, 0);
+      } else {
+        assert.equal(snapshot.coverage.coreGoals, 'complete');
+        assert.equal(snapshot.items[0].goalId, shareable ? 'original' : 'independent');
+      }
+      assert.equal(calls, shareable ? 1 : 2);
+      assert.equal(forwarded.code, code);
+      assert.ok(forwarded.body === body);
+    });
+  }
+});
+
+test('a cancelled directory releases its ledger and a retry with the same key reads fresh Goals', { timeout: 5000 }, async t => {
+  const closed = Promise.withResolvers<void>();
+  const finishRetry = Promise.withResolvers<void>();
+  const json = (id: string) => JSON.stringify({ run_history: { goals: [{ id, status: 'active' }] } });
+  let calls = 0;
+  const core = createServer(async (_req, res) => {
+    switch (++calls) {
+      case 1:
+        res.once('close', () => closed.resolve());
+        res.write(json('discarded').slice(0, -1));
+        return;
+      case 2:
+        return res.end(json('fallback'));
+      case 3:
+        res.write(json('fresh').slice(0, -1));
+        await finishRetry.promise;
+        return res.end('}');
+      default:
+        return res.end(json('unexpected'));
+    }
+  });
+  const fixture = await pairedLedger(t, core);
+  t.after(() => finishRetry.resolve());
+  const { base, id, headers } = fixture;
+  const directory = (signal?: AbortSignal) => fetch(base + '/api/loopx/status.json', {
+    signal, headers: { ...headers, 'X-LoopX-Directory-Read': id },
+  });
+  const ledgerGoal = async () => {
+    const response = await fetch(base + '/api/steward/ledger?directoryRead=' + id, { headers });
+    assert.equal(response.status, 200);
+    const snapshot = await response.json();
+    assert.equal(snapshot.coverage.coreGoals, 'complete');
+    return snapshot.items.map((item: { goalId: string }) => item.goalId);
+  };
+  const controller = new AbortController();
+  const partial = await directory(controller.signal);
+  const firstJoin = fixture.joined;
+  const fallback = ledgerGoal();
+  await firstJoin;
+  assert.equal(calls, 1);
+  controller.abort();
+  await assert.rejects(partial.text(), { name: 'AbortError' });
+  await closed.promise;
+  assert.deepEqual(await fallback, ['fallback']);
+  const retry = await directory();
+  const secondJoin = fixture.joined;
+  const fresh = ledgerGoal();
+  await secondJoin;
+  finishRetry.resolve();
+  assert.equal(await retry.text(), json('fresh'));
+  assert.deepEqual(await fresh, ['fresh']);
+  assert.equal(calls, 3);
+});
+
+test('only a disconnected ledger frees its place on the live directory read', { timeout: 10000 }, async t => {
+  for (const failed of [false, true]) {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    let calls = 0;
+    const core = createServer(async (_req, res) => {
+      const n = ++calls;
+      if (n === 1) {
+        entered.resolve();
+        await release.promise;
+        if (failed) res.statusCode = 503;
+      }
+      res.end(JSON.stringify({ run_history: { goals: [{ id: 'g' + n, status: 'active' }] } }));
+    });
+    const fixture = await pairedLedger(t, core);
+    const { base, headers, id, hub } = fixture;
+    t.after(() => release.resolve());
+    const status = fetch(base + '/api/loopx/status.json', { headers: { ...headers, 'X-LoopX-Directory-Read': id } });
+    await entered.promise;
+    const url = base + '/api/steward/ledger?directoryRead=' + id;
+    const controller = new AbortController();
+    hub.once('request', (_req, res) => res.once('close', () => closed.resolve()));
+    const joined = fixture.joined;
+    const first = fetch(url, { headers, signal: controller.signal });
+    await joined;
+    const goal = async () => {
+      const snapshot = await (await fetch(url, { headers })).json();
+      assert.equal(snapshot.coverage.coreGoals, 'complete');
+      return snapshot.items.map((item: { goalId: string }) => item.goalId);
+    };
+    assert.deepEqual(await goal(), ['g2'], 'a simultaneous ledger must read independently');
+    controller.abort();
+    await assert.rejects(first, { name: 'AbortError' });
+    await closed.promise;
+    const rejoined = fixture.joined;
+    const retry = goal();
+    const paired = await Promise.race([rejoined.then(() => true), retry.then(() => false)]);
+    release.resolve();
+    assert.equal((await status).status, failed ? 503 : 200);
+    assert.equal(paired, true, 'the replacement can still join before the directory finishes');
+    assert.deepEqual(await retry, [failed ? 'g3' : 'g1']);
+    assert.equal(calls, failed ? 3 : 2, 'a disconnected ledger never starts a fallback');
+    assert.deepEqual(await goal(), [failed ? 'g4' : 'g3'], 'no reuse once the directory is closed');
+  }
+});
+
+test('the paired ledger decodes the same UTF-8 directory as fetch across split characters', { timeout: 5000 }, async t => {
+  const goalId = '目标🌍';
+  const wire = Buffer.from('\uFEFF' + JSON.stringify({ run_history: { goals: [{ id: goalId, status: 'active' }] } }));
+  const cut = wire.indexOf('🌍') + 2;
+  const resume = Promise.withResolvers<void>();
+  let calls = 0;
+  const core = createServer(async (_req, res) => {
+    if (++calls > 1) return res.end('{"goals":[]}');
+    res.write(wire.subarray(0, cut));
+    await resume.promise;
+    res.end(wire.subarray(cut));
+  });
+  const { base, headers, id, joined } = await pairedLedger(t, core);
+  t.after(() => resume.resolve());
+  const response = await fetch(base + '/api/loopx/status.json', {
+    headers: { ...headers, 'X-LoopX-Directory-Read': id },
+  });
+  const reader = response.body!.getReader();
+  const ledger = fetch(base + '/api/steward/ledger?directoryRead=' + id, { headers });
+  await joined;
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    received += value.length;
+    if (received === cut) resume.resolve();
+  }
+  assert.deepEqual(Buffer.concat(chunks), wire);
+  const snapshot = await (await ledger).json();
+  assert.equal(calls, 1);
+  assert.equal(snapshot.coverage.coreGoals, 'complete');
+  assert.equal(snapshot.items[0].goalId, goalId);
+});
+
+test('a warm ledger follows Goal title and attention changes with an unchanged Core timestamp', async t => {
+  const { ledger, coreUrl } = await pairedLedger(t, createServer());
+  t.mock.method(Date, 'now', () => Date.parse('2026-01-01T00:00:01Z'));
+  const read = (title: string, action: string, waiting = 'agent') => ledger.readLedger({
+    coreUrl,
+    directory: Promise.resolve({
+      run_history: { goals: [{ id: 'export', display_name: title, updated_at: '2025-12-31T00:00:00Z' }] },
+      attention_queue: { items: [{ goal_id: 'export', active_state_next_action: action, waiting_on: waiting }] },
+    }),
+  });
+  const first = await read('Draft', 'Check totals');
+  assert.equal(first.items[0].title, 'Draft');
+  const renamed = await read('Final', 'Check totals');
+  assert.equal(renamed.items[0].goalTitle, 'Final');
+  assert.notEqual(renamed.revision, first.revision);
+  const changed = await read('Final', 'Review: totals');
+  assert.equal(changed.items[0].summary, 'Review: totals');
+  assert.notEqual(changed.revision, renamed.revision);
+  const waiting = await read('Final', 'Review: totals', 'peer');
+  assert.equal(waiting.items[0].coreGoal?.waitingOn, 'peer');
+  assert.notEqual(waiting.revision, changed.revision);
+  const same = await read('Final', 'Review: totals', 'peer');
+  assert.equal(same.cacheHit, true);
+  assert.equal(same.revision, waiting.revision);
 });

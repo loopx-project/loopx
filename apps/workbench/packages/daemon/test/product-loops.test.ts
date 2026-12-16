@@ -13,6 +13,8 @@ import {
   type ProbeResult,
   type UpdateLoopPatch,
 } from '../src/product-loops.js';
+import { Store } from '../src/store.js';
+import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import type { ThreadManager } from '../src/threads.js';
 import { createStitchToolBridge, STITCH_TOOL_NAMES } from '../src/stitch-tool-bridge.js';
 import { runProbeForTemplate } from '../src/product-loop-probes.js';
@@ -36,6 +38,28 @@ function git(cwd: string, ...args: string[]): string {
     encoding: 'utf8',
   }).trim();
 }
+
+test('conversation-only progress stays scoped without dispatch and does not invent a Core pack', t => {
+  const dataDir = join(scratch, 'plain');
+  const store = new Store(dataDir);
+  t.after(() => store.close());
+  const bindings = new LoopxBindings(join(dataDir, 'loopx-threads.json'));
+  const loops = new ProductLoopsService({ dataDir, store, bindings });
+  for (const id of ['older', 'current']) {
+    store.createThread({ id, agent: 'test', cwd: scratch, title: id, permissionMode: 'ask', model: null, effort: null });
+    bindings.set(id, { goalId: 'g', goalAgentId: 'test', managedAgentId: null, goalInstanceId: null, permission: 'read_only', workspace: scratch });
+    store.db.prepare("INSERT INTO turn_text VALUES (?, 'answer', 'assistant', '01', ?)").run(id,
+      'intro'.repeat(600) + '\n[进度] ' + id + ' /data00/example/test ' + 'report '.repeat(55));
+  }
+  assert.equal(loops.buildGoalSurfaceDataModel('g', { acceptanceRead: true }).latestProgress, undefined);
+  bindings.delete('older');
+  const model = loops.buildGoalSurfaceDataModel('g', { acceptanceRead: true });
+  assert.equal(model.latestProgress?.length, 220);
+  assert.match(model.latestProgress!, /^current report/);
+  assert.equal(model.verifySummary?.packStatus, 'absent');
+  assert.equal(model.mountedVerifyTree, undefined);
+  assert.equal(loops.buildGoalSurfaceDataModel('other').latestProgress, undefined);
+});
 
 function makeRepo(): string {
   const dir = join(scratch, `repo-${++repoCount}`);

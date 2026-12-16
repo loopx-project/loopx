@@ -1,0 +1,60 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createHttpServer } from '../src/http.js';
+import { LinkTokens } from '../src/link-tokens.js';
+import { proxyToCore } from '../src/adapters/loopx/proxy.js';
+
+test('managed handoff requires a local owner and does not change ordinary session access', async ctx => {
+  const run = async (server: Server) => {
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    ctx.after(() => { server.close(); });
+    return 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  };
+  const received: string[] = [];
+  const coreUrl = new URL(await run(createServer((req, res) => {
+    assert.equal(req.headers.authorization, undefined);
+    received.push(req.url!);
+    res.writeHead(409).end();
+  })));
+  const dir = mkdtempSync(join(tmpdir(), 'workbench-managed-'));
+  const linkTokens = new LinkTokens(dir);
+  ctx.after(async () => { await linkTokens.flush(); rmSync(dir, { recursive: true, force: true }); });
+  const { token: reader } = await linkTokens.issue();
+  const { token: operator } = await linkTokens.issue(1, 'operator');
+  const token = randomUUID();
+  const remote = ctx.mock.fn(() => { throw new Error('unexpected remote handoff'); });
+  const options = { token, coreUrl, linkTokens, version: 'test', webDir: null, manager: {},
+    hosts: { proxy: remote } } as unknown as Parameters<typeof createHttpServer>[0];
+  const hub = await run(createHttpServer(options));
+  const node = await run(createHttpServer({ ...options, trusted: true }));
+  const session = '/api/chat/sessions/member';
+  const handoff = session + '/managed-handoff';
+  const path = '/api/loopx' + handoff;
+  const post = async (url: string, bearer?: string) => (await fetch(url, {
+    method: 'POST', headers: bearer ? { Authorization: 'Bearer ' + bearer } : {}, body: '{}',
+  })).status;
+  for (const link of [reader, operator]) {
+    assert.equal(await post(hub + path, link), 403);
+    assert.equal(await post(hub + path + '/?view=current', link), 403);
+  }
+  assert.equal(await post(node + path), 403);
+  assert.equal(await post(node + path, token), 403);
+  assert.equal(await post(hub + '/api/hosts/other/proxy' + path.slice(4), token), 403);
+  const attached = '/api/loopx/agent-handoff/thread/managed-handoff';
+  assert.equal(await post(node + attached, token), 403);
+  assert.equal(await post(hub + attached, operator), 403);
+  assert.equal(await post(hub + '/api/hosts/other/proxy' + attached.slice(4), token), 403);
+  assert.equal(remote.mock.callCount(), 0);
+  const bare = await run(createServer((req, res) => void proxyToCore(req, res, handoff, '', coreUrl)));
+  assert.equal(await post(bare), 403);
+  assert.deepEqual(received, []);
+  assert.equal(await post(hub + path, token), 409);
+  assert.equal(await post(hub + '/api/loopx' + session + '/turns', operator), 409);
+  assert.deepEqual(received, [handoff, session + '/turns']);
+});

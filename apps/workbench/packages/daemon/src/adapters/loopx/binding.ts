@@ -28,7 +28,7 @@ export const fromCorePermission = (p: unknown): LoopxPermission | null =>
  */
 export interface LoopxBinding {
   goalId: string;
-  /** The agent the Goal registered with LoopX (codex, claude-code), not this daemon's instance name. */
+  /** Core executor endpoint. The registered member may have a different identity. */
   goalAgentId: string;
   /** The core's address of this Agent's conversation channel, kept so a thread can be matched to its Goal. */
   managedAgentId: string | null;
@@ -57,6 +57,8 @@ export interface LoopxBinding {
   /** Only on live views. Retained checkpoints never hold a service restart. */
   handoffInProgress?: boolean;
   nativeHistory?: boolean;
+  /** Read projection only. Null means absent from a complete Core attachment scan. */
+  attachedAgentId?: string | null;
 }
 
 /** Bindings live in their own file, so removing this adapter leaves the thread store untouched. */
@@ -83,6 +85,41 @@ export class LoopxBindings {
 
   threadsOf(goalId: string): string[] {
     return [...this.map].filter(([, b]) => b.goalId === goalId).map(([id]) => id);
+  }
+
+  /** An unscoped reader must not borrow a sibling's transcript or model. */
+  only(goalId: string) {
+    const ids = this.threadsOf(goalId);
+    return ids.length === 1 ? { threadId: ids[0], binding: this.map.get(ids[0])! } : undefined;
+  }
+
+  /** Never let insertion order pick a new conversation's authority or receiver. */
+  joinDefaults(goalId: string) {
+    const matches = [...this.map.values()].filter(b => b.goalId === goalId && !b.goalMissing);
+    const first = matches[0];
+    if (!first || matches.some(b => b.goalInstanceId !== first.goalInstanceId || b.workspace !== first.workspace)) {
+      return undefined;
+    }
+    const permission = matches.reduce((level, b) =>
+      exceedsGoalPermission(level, b.permission) ? b.permission : level, first.permission);
+    const sameAgent = matches.every(b => b.goalAgentId === first.goalAgentId && b.managedAgentId === first.managedAgentId);
+    return { workspace: first.workspace, goalInstanceId: first.goalInstanceId, permission, goalAgentId: first.goalAgentId,
+      managedAgentId: sameAgent ? first.managedAgentId : null };
+  }
+
+  /** A directory refresh changes only titles. Persist once before readers see any changes. */
+  syncTitles(titles: ReadonlyMap<string, string>): string[] {
+    const changed: string[] = [];
+    let next: Map<string, LoopxBinding> | undefined;
+    for (const [id, binding] of this.map) {
+      const title = titles.get(binding.goalId);
+      if (title === undefined || title === binding.goalTitle) continue;
+      next ??= new Map(this.map);
+      next.set(id, { ...binding, goalTitle: title });
+      changed.push(id);
+    }
+    if (next) this.save(next);
+    return changed;
   }
 
   byProposal(proposalId: string): string | null {

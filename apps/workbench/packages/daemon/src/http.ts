@@ -42,7 +42,7 @@ import type { VoiceService } from './voice-service.js';
 import { sendToolArtifact } from './borrowing-server.js';
 import { PetService } from './pets.js';
 import { CoreError, coreJson } from './adapters/loopx/core.js';
-import { corePath, coreUrl, proxyToCore } from './adapters/loopx/proxy.js';
+import { attachedHandoff, corePath, coreUrl, isManagedHandoff, proxyToCore } from './adapters/loopx/proxy.js';
 import { isLoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { isLinkTokenScope, linkTokenDenial, LinkTokens, type LinkTokenScope } from './link-tokens.js';
@@ -51,6 +51,8 @@ import { teamMessage } from './teams.js';
 import type { LoopDiscovery } from './loop-discovery.js';
 import type { LoopGoalDraft } from './loop-goal-draft.js';
 import type { ProductLoopsService } from './product-loops.js';
+import type { SurfaceListener } from './a2ui-goal-surface.js';
+import type { GoalSurfaceGenerator } from './goal-surface-generator.js';
 import { createStitchLoopRouter, type GoalDetailLoader } from './stitch-loop-routes.js';
 
 export interface HttpDeps {
@@ -59,6 +61,7 @@ export interface HttpDeps {
   loopGoalDraft?: LoopGoalDraft;
   /** Local product-loop state and A2UI Goal surfaces. Routes stay available without Core. */
   loops?: ProductLoopsService;
+  generator?: GoalSurfaceGenerator;
   /** Best-effort native Goal title/todo/acceptance projection; failures degrade to local data. */
   goalDetailLoader?: GoalDetailLoader;
   /** Optional explicit LoopX Core URL override (defaults to `loopx.coreEndpoint` when attached). */
@@ -439,12 +442,44 @@ function serveDownload(
   createReadStream(file.path, { start, end }).pipe(res);
 }
 
+// The network server and private socket share one loop service. Preview has none.
+const streamClients = new WeakMap<ProductLoopsService, Map<string, number>>();
+
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const previewAllowedOrigins = normalizePreviewOrigins(deps.previewAllowedOrigins);
   const pets = deps.pets ?? new PetService();
+  // Per daemon, permanent owner only. No completed responses or action reads.
+  type DirectoryRead = { endpoint: string; deliver?: (value?: unknown) => void };
+  const directoryReads = new Map<string, DirectoryRead>();
+  const viewers = (deps.loops && streamClients.get(deps.loops)) ?? new Map<string, number>();
+  if (deps.loops) streamClients.set(deps.loops, viewers);
+  const activeStreamClients = (goalId: string) => viewers.get(goalId) ?? 0;
+  const subscribeSurfaces = (goalId: string | undefined, listener: SurfaceListener) => {
+    const off = deps.loops?.subscribeSurface(listener, deps.generator);
+    // Only explicitly scoped viewers count towards reactive refresh eligibility.
+    if (goalId) viewers.set(goalId, activeStreamClients(goalId) + 1);
+    return () => {
+      if (goalId) {
+        const remaining = activeStreamClients(goalId) - 1;
+        if (remaining > 0) viewers.set(goalId, remaining);
+        else viewers.delete(goalId);
+      }
+      off?.();
+    };
+  };
   const stitchLoopRouter = createStitchLoopRouter({
     loops: deps.loops,
+    generator: deps.generator,
+    activeStreamClients,
+    surfaceEvents(req, res, goalId) {
+      openSse(res, true);
+      finishStream(req, res, subscribeSurfaces(goalId, change => {
+        if (change.goalId !== goalId) return;
+        const event = change.status === 'ready' || change.status === 'reset' ? 'surface_updated' : 'generation';
+        res.write(`event: ${event}\ndata: ${JSON.stringify(change)}\n\n`);
+      }));
+    },
     goalDetailLoader: deps.goalDetailLoader,
     readJson,
     sendJson,
@@ -456,7 +491,6 @@ export function createHttpServer(deps: HttpDeps): Server {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const path = url.pathname;
     const method = req.method ?? 'GET';
-
     if (path.startsWith('/pets/') && (method === 'GET' || method === 'HEAD') && pets.serve(path, res)) return;
     if (!path.startsWith('/api/')) {
       if (webDir && (method === 'GET' || method === 'HEAD')) {
@@ -686,15 +720,64 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
 
     // LoopX core (goals, todos, steward, status): forwarded behind this hub's auth and workdir guard.
-    if ((path.startsWith('/api/loopx/agent-handoff/') || path.startsWith('/api/loopx/session-reader/')) && !authCtx.isPermanentToken) {
+    if ((path.startsWith('/api/loopx/agent-handoff/') || path.startsWith('/api/loopx/session-reader/'))
+      && (!authCtx.isPermanentToken || (trusted && attachedHandoff(path)?.[2]))) {
       return sendJson(res, 403, { error: 'Owner access required', code: 'handoff_owner' });
     }
     const core = corePath(path);
     if (core !== null) {
       const allowedWorkdirs = Array.isArray(manager.allowedWorkdirs) ? manager.allowedWorkdirs : [];
-      return proxyToCore(req, res, core, url.search, deps.coreUrl ?? deps.loopx?.coreEndpoint, { allowedWorkdirs });
+      const endpoint = deps.coreUrl ?? deps.loopx?.coreEndpoint;
+      const options = {
+        localOwner: authCtx.isPermanentToken && !trusted,
+        allowedWorkdirs,
+        onGoalTitle: deps.loopx?.syncGoalTitle.bind(deps.loopx),
+        observeGoalTitles: deps.loopx?.observeGoalTitles.bind(deps.loopx),
+      };
+      const key = req.headers['x-loopx-directory-read'];
+      if (method !== 'GET' || core !== '/status.json' || url.search || !authCtx.isPermanentToken
+        || endpoint?.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1' || endpoint.username || endpoint.password
+        || typeof key !== 'string' || !/^[a-f0-9-]{36}$/.test(key) || directoryReads.has(key) || directoryReads.size >= 64) {
+        return proxyToCore(req, res, core, url.search, endpoint, options);
+      }
+      // Observe the same bounded JSON used for titles without holding up the
+      // proxy. On disconnect, malformed, oversized or failed responses, let
+      // the ledger use its ordinary independent read within its own deadline.
+      const pending: DirectoryRead = { endpoint: endpoint.href };
+      const close = (value?: unknown) => {
+        if (directoryReads.get(key) !== pending) return;
+        directoryReads.delete(key);
+        pending.deliver?.(value);
+      };
+      directoryReads.set(key, pending);
+      res.once('close', close);
+      try {
+        await proxyToCore(req, res, core, url.search, endpoint, { ...options, onDirectory: close });
+      } finally {
+        close();
+      }
+      return;
     }
-    if (path.startsWith('/api/loopx/') && deps.loopx && await deps.loopx.handle(req, res, path, url)) return;
+    if (method === 'POST' && /^\/api\/loopx\/(?:goal\/[^/]+\/permission|goals\/[^/]+\/gates\/[^/]+\/resolve)$/.test(path)
+      && !authCtx.isPermanentToken && !authCtx.isLinkToken) throw new HttpError(401, 'unauthorized');
+    const permission = /^\/api\/loopx\/goals\/([^/]+)\/permission$/.exec(path);
+    if (permission && method === 'POST') {
+      // As for one-shot escalations, a local transport alone cannot grant a wider sandbox.
+      if (!authCtx.isPermanentToken && !authCtx.isLinkToken) throw new HttpError(401, 'unauthorized');
+      try {
+        if (!deps.loopx) throw new HttpError(409, 'goal_binding_unavailable');
+        const id = decodeURIComponent(permission[1]);
+        if (!/^[\w][\w.-]{0,159}$/.test(id)) throw new HttpError(400, 'invalid_goal_id');
+        const body = await readJson(req, 1024);
+        return sendJson(res, 200, await deps.loopx.setGoalPermission(id, body));
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : err instanceof URIError ? 400 : 409;
+        const code = status === 400 ? 'invalid_goal_permission_request'
+          : err instanceof HttpError ? err.message : 'goal_permission_change_failed';
+        return sendJson(res, status, { ok: false, code, error: err instanceof HttpError ? err.message : code });
+      }
+    }
+    if (path.startsWith('/api/loopx/') && deps.loopx && await deps.loopx.handle(req, res, path, url, authCtx.isPermanentToken)) return;
 
     const parts = path.split('/').filter(Boolean); // ['api', ...]
     /** Everything that would break if this instance disappeared from the registry. */
@@ -911,7 +994,9 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (parts[2] && parts[3] === 'proxy' && parts[4]) {
         if (parts[4] === 'hosts') throw new HttpError(400, 'a machine does not pass requests on to others');
         const rest = path.slice(`/api/hosts/${parts[2]}/proxy/`.length);
-        return hosts.proxy(decodeURIComponent(parts[2]), `/api/${rest}${url.search}`, req, res);
+        const target = `/api/${rest}`;
+        if (isManagedHandoff(corePath(target)) || attachedHandoff(target)?.[2]) throw new HttpError(403, 'Local owner access required');
+        return hosts.proxy(decodeURIComponent(parts[2]), target + url.search, req, res);
       }
     }
 
@@ -1289,7 +1374,23 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward ledger unavailable');
       const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
       const core = deps.coreUrl ?? deps.loopx?.coreEndpoint;
+      const key = url.searchParams.get('directoryRead');
+      const pending = key && authCtx.isPermanentToken ? directoryReads.get(key) : undefined;
+      let directory: Promise<unknown> | undefined;
+      if (pending && pending.endpoint === core?.href && !pending.deliver) {
+        // List updates can cancel the ledger while its directory is still loading.
+        // Keep one reader at a time and never start a fallback for a lost client.
+        directory = new Promise((resolve, reject) => {
+          pending.deliver = resolve;
+          res.once('close', () => {
+            if (res.writableFinished || pending.deliver !== resolve) return;
+            delete pending.deliver;
+            reject(new Error('Ledger client disconnected'));
+          });
+        });
+      }
       return sendJson(res, 200, await deps.stewardLedger.readLedger({
+        directory,
         cursor: url.searchParams.get('cursor'),
         limit,
         includeDoneSince: url.searchParams.get('includeDoneSince'),
@@ -1699,7 +1800,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward review unavailable');
       const body = await readJson(req);
       return sendJson(res, 200, await deps.stewardLedger.supervision.reviewTasksBatch({
-        taskIds: body.taskIds, action: body.action, reason: body.reason,
+        taskIds: body.taskIds, action: body.action, reason: body.reason, expectedLastTurnIds: body.expectedLastTurnIds,
       }));
     }
 
@@ -1714,6 +1815,9 @@ export function createHttpServer(deps: HttpDeps): Server {
       }
       if (method === 'POST' && stewardTaskReviewMatch[2] === 'review') {
         const body = await readJson(req);
+        if (body.expectedLastTurnId !== undefined) {
+          deps.stewardLedger.supervision.assertReviewTurn(taskId, body.expectedLastTurnId);
+        }
         if (body.action === 'accept' || body.action === 'rework') {
           return sendJson(
             res,
@@ -1798,6 +1902,11 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
 
     // GET /api/threads, POST /api/threads
+    if (method === 'GET' && path === '/api/threads/subagents') {
+      const rawIds = url.searchParams.get('ids');
+      const ids = rawIds === null ? undefined : rawIds.split(',').map(id => id.trim()).filter(Boolean).slice(0, 64);
+      return sendJson(res, 200, await manager.listThreadSubagents(ids));
+    }
     if (path === '/api/threads') {
       if (method === 'GET') {
         return sendJson(res, 200, manager.listThreads({ archived: url.searchParams.get('archived') === '1' }));
@@ -1981,7 +2090,14 @@ export function createHttpServer(deps: HttpDeps): Server {
       const offExtensions = extensions?.onChange(() =>
         writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'extensions.changed', ts: new Date().toISOString(), data: {} }),
       );
+      const offGoals = deps.loopx?.inlineTurns?.subscribe(goalId =>
+        writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'goal_inline_turns.updated', ts: new Date().toISOString(), data: { goalId } }));
+      const goals = url.searchParams.getAll('goalId');
+      const offSurfaces = subscribeSurfaces(goals.length === 1 ? goals[0] : undefined, data =>
+        writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'goal_surface.changed', ts: new Date().toISOString(), data }));
       return finishStream(req, res, () => {
+        offGoals?.();
+        offSurfaces();
         offThreads();
         offActivity?.();
         offSchedules?.();
@@ -2015,6 +2131,10 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (parts[0] === 'api' && parts[1] === 'threads' && parts[2]) {
       const threadId = parts[2];
       const sub = parts[3];
+
+      if (method === 'GET' && sub === 'subagents' && parts.length === 4) {
+        return sendJson(res, 200, { threadId, subagents: await manager.threadSubagents(threadId) });
+      }
 
       if (sub === 'preview-notes') {
         if (!parts[4] && method === 'GET') return sendJson(res, 200, manager.previewNotes.list(threadId, url.searchParams.get('page')));

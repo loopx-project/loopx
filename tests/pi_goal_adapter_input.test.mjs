@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire, registerHooks, syncBuiltinESMExports } from "node:module";
@@ -94,6 +95,97 @@ async function harness(t, { prime = true } = {}) {
   return {directory, ctx, delivery, emit, command, read, settle, outgoing, notices,
     restart: async () => { await emit("session_shutdown"); extension(pi); },
     busy: () => { idle = false; }, probes: () => probes};
+}
+
+async function saveCapture(directory, name, data) {
+  const file = path.join(directory, name);
+  const raw = JSON.stringify(data);
+  await fs.writeFile(file, raw, {mode: 0o600});
+  const ref = {path: file, sha256: createHash("sha256").update(raw).digest("hex")};
+  const reader = file + ".reader.json";
+  const reference = {schema_version: "context_capture_read_reference_v1", ...ref};
+  await fs.writeFile(reader, JSON.stringify(reference), {mode: 0o600});
+  return {ref, reader, reference};
+}
+
+const scope = {goal_id: "synthetic-goal", agent_id: "synthetic-agent"};
+const delta = {mode: "delta", continuity_basis: "captured_file"};
+
+for (const outcome of ["current", "stop", "foreign", "admitted", "stale", "tampered"]) {
+  test(`Pi uses only the pinned current quota decision after a file delta (${outcome})`, async t => {
+    const h = await harness(t, {prime: false});
+    const current = await saveCapture(h.directory, "current", {
+      ok: true, should_run: true, goal_id: scope.goal_id,
+      agent_identity: {agent_id: outcome === "foreign" ? "other" : scope.agent_id},
+      ...(outcome === "admitted" ? {heartbeat_receipt: {turn_instance_id: "prior"}} : {}),
+      ...(outcome === "stop" ? {scheduler_hint: {action: "stop_until_explicit_resume"}} : {}),
+    });
+    const wire = await saveCapture(h.directory, "delta", {schema_version: "context_delivery_v1", ...delta,
+      target: scope, recovery: current.ref, changes: {}});
+    if (outcome === "tampered") await fs.appendFile(current.ref.path, " ");
+    const stale = await saveCapture(h.directory, "baseline", {ok: true, should_run: true, ...scope});
+    let calls = 0;
+    cliReply = () => {
+      calls++;
+      return {schema_version: "context_capture_navigation_v1", ...delta, ok: true,
+        reference_file: wire.reader, baseline_reference: {reference_file: stale.reader},
+        recovery: {reference_file: outcome === "stale" ? stale.reader : current.reader}};
+    };
+    await h.settle();
+    assert.equal(calls, 1);
+    assert.deepEqual(h.outgoing, outcome === "current" ? ["Synthetic task body"] : []);
+  });
+}
+
+for (const transport of ["delta", "reference", "navigation", "direct", "nonzero"]) {
+  for (const [identity, target] of Object.entries({
+    current: scope, otherGoal: {...scope, goal_id: "other-goal"}, otherAgent: {...scope, agent_id: "other-agent"},
+  })) {
+    for (const terminal of [false, true]) {
+      test(`Pi stop ownership: ${transport} ${identity} ${terminal ? "terminal" : "pause"}`, async t => {
+        const h = await harness(t, {prime: false});
+        const before = await h.read();
+        const stop = terminal ? {
+          effective_action: "terminal_no_followup",
+          goal_frontier_projection: {
+            terminal_state: {schema_version: "goal_terminal_state_v0", kind: "no_followup",
+              derived: true, source: "validated_goal_closure"},
+            source_completeness: {schema_version: "goal_terminal_source_completeness_v0",
+              user_todos: "valid", agent_todos: "valid"},
+          },
+        } : {scheduler_hint: {action: "stop_until_explicit_resume"}};
+        let reply = {ok: true, should_run: false, ...target, ...stop};
+        if (["delta", "reference", "navigation"].includes(transport)) {
+          const current = await saveCapture(h.directory, "current", {
+            ok: true, should_run: false, goal_id: target.goal_id, agent_identity: {agent_id: target.agent_id}, ...stop,
+          });
+          reply = transport === "navigation"
+            ? {schema_version: "context_capture_navigation_v1", ok: true, reference_file: current.reader}
+            : current.reference;
+          if (transport === "delta") {
+            // Both files agree, even when the decision belongs to a different session.
+            const wire = await saveCapture(h.directory, "delta", {schema_version: "context_delivery_v1",
+              ...delta, target, recovery: current.ref, changes: {}});
+            reply = {schema_version: "context_capture_navigation_v1", ...delta, ok: true,
+              reference_file: wire.reader, recovery: {reference_file: current.reader}};
+          }
+        }
+        let calls = 0;
+        cliReply = () => {
+          calls++;
+          if (transport === "nonzero") throw Object.assign(new Error("denied"), {code: 1, stdout: JSON.stringify(reply)});
+          return reply;
+        };
+        await h.settle();
+        assert.equal(calls, 1);
+        assert.deepEqual(h.outgoing, []);
+        const after = await h.read();
+        assert.equal(after.autoResume, identity !== "current");
+        assert.equal(after.terminal, identity === "current" && terminal);
+        if (identity !== "current") assert.deepEqual(after, before);
+      });
+    }
+  }
 }
 
 function workbenchEnvironment(t) {

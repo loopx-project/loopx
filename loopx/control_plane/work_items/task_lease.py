@@ -5,8 +5,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ...history import load_registry
 from ...paths import resolve_runtime_root
+from ..projects.registry_codec import load_registry
 from ..runtime.time import now_utc as runtime_now_utc
 from ..runtime.time import parse_timestamp, utc_isoformat
 from ..coordination.authority_core import (

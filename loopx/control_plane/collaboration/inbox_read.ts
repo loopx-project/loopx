@@ -359,6 +359,15 @@ function settledAttentionItem(source: InboxSource, row: JsonObject, state: JsonO
     next_action: RETURN_RECONCILIATION_GUIDANCE + " The conclusion is recorded. Do not reopen the request or publish it again."};
 }
 
+// Supply to the receiver and confirmation of a complete read are distinct.
+// Reuse the scoped revision receipt for scheduling and the Inbox opening.
+function receiverSupply(source: InboxSource, row: JsonObject, control: JsonObject | null) {
+  if (control) return control.read_readback;
+  const read = observe(join(source.root, "reads", requestId(row.request_id) + ".json"));
+  if (read.state === "absent") return "not_recorded";
+  return legacyReceiverReadAt(jsonObject(read.value), row) !== null ? "recorded" : "unavailable";
+}
+
 function incomingAttentionEntry(source: InboxSource, row: JsonObject, state: JsonObject,
     boundReader: boolean, reads?: ResultReads): {item: JsonObject; summary: boolean} | null {
   if (state.kind === "settled") {
@@ -371,9 +380,7 @@ function incomingAttentionEntry(source: InboxSource, row: JsonObject, state: Jso
   if (control?.active_reservation != null || jsonObject(jsonObject(state.readback)?.read)?.status === "unavailable") {
     return full;
   }
-  const alreadyRead = boundReader && state.recorded_decision != null && (control
-    ? control.read_readback === "recorded"
-    : legacyReceiverReadAt(jsonObject(observe(join(source.root, "reads", requestId(row.request_id) + ".json")).value), row) !== null);
+  const alreadyRead = boundReader && state.recorded_decision != null && receiverSupply(source, row, control) === "recorded";
   if (!state.remaining_work && !alreadyRead) return full;
   const links = linksReceipt(source.root, row);
   try {
@@ -443,7 +450,7 @@ async function pendingPage(source: InboxSource, params: JsonObject, boundReader:
   const includeSettled = source.recipient ? params.include_settled === true : attentionOnly && boundReader;
   // The replan reader can reuse incoming summaries without acquiring result
   // offers or changing which settled requests belong to its attention list.
-  const summarizeAssessed = boundReader || params.operation === "receiver_read"
+  const summarizeAssessed = (boundReader && params.include_remaining_briefs !== true) || params.operation === "receiver_read"
     && params.summarize_assessed_requests === true;
   const entries: {item: JsonObject; summary: boolean}[] = [];
   let nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
@@ -888,7 +895,13 @@ function observeDelegation(source: InboxSource, direction: "incoming" | "outgoin
   let results: JsonObject[] = [], evidenceUnavailable = links.unavailable;
   try { results = agendaResults(source.root, row, undefined, reads); }
   catch (error) { if (!recordFailure(error)) throw error; evidenceUnavailable = true; }
-  return delegationObservation(direction, row, state, links, results, evidenceUnavailable);
+  const observation = delegationObservation(direction, row, state, links, results, evidenceUnavailable);
+  if (direction === "incoming" && state.kind === "pending" && !evidenceUnavailable
+      && Array.isArray(state.warnings) && !state.warnings.length
+      && Array.isArray(observation.todo_ids) && !observation.todo_ids.length) {
+    observation.unsupplied = receiverSupply(source, row, jsonObject(state.request_control_view)) === "not_recorded";
+  }
+  return observation;
 }
 
 async function outgoingSummaryPage(source: InboxSource, scope: string, after: string, limit: number) {
@@ -967,6 +980,12 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
     if (Object.entries(identity(source)).some(([key, value]) => !equal(row[key], value))) fail("context receipt scope mismatch");
     entry(source, id);
     lifecycle(source, "read_record", row);
+    // A host composing an opening has not yet supplied the requests. Keep
+    // the page and peer delivery contracts; admit these exact revisions later.
+    if (params.defer_request_receipts === true) {
+      receipts.push(null);
+      continue;
+    }
     const readPath = join(source.root, "reads", id + ".json");
     const lock = source.exact ? join(source.root, "request-locks", id) : readPath.slice(0, -5) + ".lock";
     receipts.push(await withFileMutationLock(lock, async () => {
@@ -1011,7 +1030,7 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
       let plan: ReturnType<typeof planPeerDelivery>;
       try {
         plan = planPeerDelivery(stored, key, reply, present(path) ? readRecord(path) : null,
-          turn, params, params.operation === "returns");
+          turn, params, params.operation === "returns" || params.private_work_answer === true);
       } catch (error) {
         // Keep the invalid receipt for recovery. Storage, locking and
         // original-conversation failures still reject the read operation.

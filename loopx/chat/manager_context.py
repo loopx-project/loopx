@@ -663,7 +663,7 @@ def manager_turn_context(
                             or ""
                         ),
                         protected_paths=[Path(str(goal.get("repo") or "."))],
-                    )[:100]
+                    )[:200 if goal.get("display_name") else 100]
     except (OSError, ValueError, TypeError):
         pass
     rows = []

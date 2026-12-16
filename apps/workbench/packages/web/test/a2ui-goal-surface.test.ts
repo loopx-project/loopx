@@ -3,20 +3,23 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer, type ReactTestRendererJSON, type ReactTestRendererNode } from 'react-test-renderer';
+import { projectSurfaceTrees } from '../../daemon/src/a2ui-verify-tree';
 import { Api, ApiError } from '../src/api';
 import type { ReactTestInstance } from 'react-test-renderer';
 import {
   A2UI_CATALOG_ID, A2UI_VERSION, CATALOG_SPEC, GOAL_SURFACE_MODE_KEY, GOAL_SURFACE_STAGES, MAX_SURFACE_COMPONENTS,
-  bind, catalogDescription, catalogRoleLabel, describeSurfaceIssue, historyTailState, measuredSamples, metricReadingState,
-  nextGoalSurfaceStage, parseStitchLoop, parseStitchLoops, readGoalSurfaceAction, readGoalSurfaceDocument, readGoalSurfaceMode, resolveBinding,
+  bind, catalogDescription, catalogRoleLabel, describeSurfaceAction, describeSurfaceIssue, historyTailState, measuredSamples, metricReadingState,
+  nextGoalSurfaceStage, parseStitchLoop, parseStitchLoops, readGoalSurfaceAction, readGoalSurfaceChangedEvent, readGoalSurfaceDocument, readGoalSurfaceMode, resolveBinding,
   resolveJsonPointer, stageFromCycleStage, synthesizeLocalGoalSurface, validateA2UISurface, validateGoalSurfaceDataModel, writeGoalSurfaceMode,
   type A2UIComponent, type A2UIIssueCode, type A2UISurfaceSpec, type A2UIValidationIssue, type GoalSurfaceDocument,
-  type GoalSurfaceLoopState, type GoalSurfaceMetric, type GoalSurfaceStage, type StitchLoop,
+  type GoalSurfaceChangedEvent, type GoalSurfaceLoopState, type GoalSurfaceMetric, type GoalSurfaceStage, type StitchLoop,
 } from '../src/a2ui/goal-surface';
 import GoalSurfaceRenderer, { GoalSurfaceCanvas } from '../src/components/GoalSurfaceRenderer';
 import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from '../src/components/GoalSurfaceInspector';
 import { SurfaceNode, type SurfaceContext } from '../src/components/GoalSurfaceCatalog';
 import { GoalDetails } from '../src/components/GoalDetails';
+import { GoalItemActions } from '../src/components/GoalItemActions';
+import { IconSparkle } from '../src/components/icons';
 import { DemoApi, DemoError } from '../src/demo/DemoApi';
 import { demoData } from '../src/demo/data';
 import { setLocale, t } from '../src/i18n';
@@ -56,8 +59,9 @@ test('the validator accepts a well-formed tree and refuses everything outside th
   refuses(spec([{ id: 'root', type: 'ActionBar', actions: [{ actionId: 'merge_pr' as never }] }]), 'action_not_allowed');
   // The action is read from a literal: data cannot choose it either.
   refuses(spec([{ id: 'root', type: 'ActionBar', actions: [{ actionId: bind('/goal/action') as never }] }]), 'action_not_allowed');
-  assert.deepEqual(validateA2UISurface(spec([{ id: 'root', type: 'Stack', children: ['a', 'b'] }, { id: 'a', type: 'Stack', children: ['b'] }, { id: 'b', type: 'MetricCard' }])), [], 'a shared child is a legal DAG');
-  refuses(spec([{ id: 'root', type: 'Stack' }, { id: 'root', type: 'MetricCard' }]), 'duplicate_id');
+  refuses(spec([{ id: 'root', type: 'Callout', title: 'Notice', actions: [{ actionId: 'reset_surface' }] } as A2UIComponent]), 'field_shape');
+  assert.deepEqual(validateA2UISurface(spec([{ id: 'root', type: 'Stack', children: ['a', 'b'] }, { id: 'a', type: 'Stack', children: ['b'] }, { id: 'b', type: 'MetricCard', value: bind('/metric/current') }])), [], 'a shared child is a legal DAG');
+  refuses(spec([{ id: 'root', type: 'Stack' }, { id: 'root', type: 'MetricCard', value: bind('/metric/current') }]), 'duplicate_id');
   refuses(spec([{ id: 'root', type: 'Stack', children: ['ghost'] }]), 'child_dangling');
   refuses({ ...valid(), version: 'a2ui/0.8' }, 'version_unsupported');
   refuses({ ...valid(), catalogId: 'someone-elses-catalog' }, 'catalog_unsupported');
@@ -223,6 +227,8 @@ test('a trend keeps its gaps: a missing sample is neither a point nor a zero', a
   const gappedPath = line(gapped);
   assert.equal(points(gappedPath), 3);
   assert.equal((gappedPath.match(/M/g) ?? []).length, 2);
+  const fill = gapped.root.findByProps({ className: 'gs-chart-area' }).props.d;
+  assert.equal((fill.match(/Z/g) ?? []).length, 2, 'the area also breaks across missing samples');
   assert.match(words(gapped.toJSON()), new RegExp(t('a2ui.trend.outage')), 'the chart says the series has a gap');
   // Fewer than two samples: the chart says it cannot draw one.
   const empty = await render(canvas({ surface: surface, ctx: context(dataModel({ history: [null, 0.21] })), fallback: null }));
@@ -278,6 +284,16 @@ const typesOf = (surface: A2UISurfaceSpec): string[] => {
   };
   return walk(surface.rootId).filter(type => type !== 'Stack');
 };
+
+test('dispatch counts cannot replace Goal status or Todo progress in a generated layout', () => {
+  const goal = detail({ status: 'completed' });
+  const baseline = synthesizeLocalGoalSurface(goal, 'watch').dataModel;
+  const observed = synthesizeLocalGoalSurface(goal, 'watch', null, { ...baseline,
+    executionTasks: { total: 7, completed: 6, awaitingReview: 0, failed: 1, running: 0, updatedAt: 'now', items: [] },
+  }).dataModel;
+  assert.equal(observed.goal.status, baseline.goal.status);
+  assert.equal(observed.goal.todoProgress, baseline.goal.todoProgress);
+});
 
 test('the default layout is a valid surface for every stage, built only from what the Goal says', () => {
   const expected: Record<GoalSurfaceStage, string[]> = {
@@ -350,11 +366,13 @@ test('every stage of the default layout draws, with live controls where the hub 
     const box = renderer.root.findAll(child => child.type === 'input' && child.props.type === 'checkbox')[0];
     await act(async () => { box.props.onChange(); });
     assert.equal(runs.at(-1), `toggle_checklist:${JSON.stringify({ itemId: 'u1', done: true })}`);
-    // Where the hub takes no action the same layout is a view: every control is disabled.
+    // Where the hub takes no action, task state is readable without a dead control.
     const view = await render(canvas({ surface: document.surface, ctx: { ...context(document.dataModel), writable: false }, fallback: null }));
     const controls = view.root.findAll(child => child.type === 'button' && typeof child.props['data-action'] === 'string');
     assert.equal(controls.length, 0, `${stage}: ${controls.map(button => `${button.props['data-action']} ${button.props.className}`).join(', ')}`);
-    assert.ok(view.root.findAll(child => child.type === 'input' && child.props.type === 'checkbox').every(child => child.props.disabled));
+    assert.equal(view.root.findAllByProps({ type: 'checkbox' }).length, 0);
+    assert.deepEqual(view.root.findAllByProps({ className: 'gs-check-state' }).map(says),
+      [t('loopx.tasks.state.open'), t('loopx.tasks.state.open'), t('loopx.tasks.state.done')]);
   }
   // A layout that fails the catalog is never drawn, wherever it came from.
   const refused = await render(canvas({ surface: spec([{ id: 'root', type: 'Stack', children: ['frame'] }, { id: 'frame', type: 'Script' } as unknown as A2UIComponent]), ctx: context({ goal: { id: 'g', title: '' } }), fallback: React.createElement('p', { className: 'refused' }, 'refused') }));
@@ -383,6 +401,8 @@ test('the hub envelope is read whole or not at all', () => {
     [{ dataModel: { goal: { id: 'foreign', title: 'T' } } }, '/dataModel/goal/id'],
     [{ stage: 'unknown' }, '/stage'], [{ source: 'something-else' }, '/source'],
     [{ stage: 'review', dataModel: { goal: { id: 'g', title: 'T', stage: 'watch' } } }, '/dataModel/goal/stage'],
+    [{ revision: -1 }, '/revision'], [{ authoredBy: 7 }, '/authoredBy'], [{ reactive: 1 }, '/reactive'],
+    [{ generation: { status: 'reset' } }, '/generation'], [{ stateHash: {} }, '/stateHash'],
     [{ toast: { text: 'success' } }, '/toast'], [{ updatedAt: 7 }, '/updatedAt'],
   ] as const) {
     const result = readGoalSurfaceDocument({ surface, dataModel, ...extra }, 'g', 'explore');
@@ -414,29 +434,30 @@ test('the hub envelope is read whole or not at all', () => {
 test('the Surface / classic choice is kept per Goal and per host, and never trusts what it reads', () => {
   const store = new Map<string, string>();
   const storage = { getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => { store.set(key, value); } };
-  assert.equal(readGoalSurfaceMode(storage, 'host-a', 'g1'), false, 'off until asked for');
+  assert.equal(readGoalSurfaceMode(storage, 'host-a', 'g1'), true, 'live surface by default');
   writeGoalSurfaceMode(storage, 'host-a', 'g1', true);
   assert.equal(readGoalSurfaceMode(storage, 'host-a', 'g1'), true);
-  assert.equal(readGoalSurfaceMode(storage, 'host-b', 'g1'), false, 'another host is untouched');
-  assert.equal(readGoalSurfaceMode(storage, 'host-a', 'g2'), false, 'another Goal is untouched');
+  assert.equal(readGoalSurfaceMode(storage, 'host-b', 'g1'), true, 'another host is untouched');
+  assert.equal(readGoalSurfaceMode(storage, 'host-a', 'g2'), true, 'another Goal is untouched');
   writeGoalSurfaceMode(storage, 'host-a', 'g2', true);
   writeGoalSurfaceMode(storage, 'host-a', 'g1', false);
-  assert.deepEqual(JSON.parse(store.get(GOAL_SURFACE_MODE_KEY) ?? '{}'), { on: { 'host-a:g2': true } });
+  assert.equal(readGoalSurfaceMode(storage, 'host-a', 'g1'), false);
+  assert.deepEqual(JSON.parse(store.get(GOAL_SURFACE_MODE_KEY) ?? '{}'), { on: { 'host-a:g1': false } });
   for (const corrupt of ['{not json', 'null', '[]', '{"on":[]}', '{"on":"yes"}', '{"on":{"host-a:g2":"true"}}']) {
     storage.setItem(GOAL_SURFACE_MODE_KEY, corrupt);
-    assert.equal(readGoalSurfaceMode(storage, 'host-a', 'g2'), false, corrupt);
+    assert.equal(readGoalSurfaceMode(storage, 'host-a', 'g2'), true, corrupt);
   }
   // A Goal id is whatever the core says: it stays one own key and never a prototype.
   writeGoalSurfaceMode(null, 'h', 'g', true);
-  assert.equal(readGoalSurfaceMode(null, 'h', 'g'), false);
+  assert.equal(readGoalSurfaceMode(null, 'h', 'g'), true);
   storage.setItem(GOAL_SURFACE_MODE_KEY, '{"on":{"__proto__":{"polluted":true}}}');
-  assert.equal(readGoalSurfaceMode(storage, 'h', 'g'), false);
-  assert.equal(readGoalSurfaceMode(storage, 'h', '__proto__'), false, 'an inherited shape is not a choice');
+  assert.equal(readGoalSurfaceMode(storage, 'h', 'g'), true);
+  assert.equal(readGoalSurfaceMode(storage, 'h', '__proto__'), true, 'an inherited shape is not a choice');
   writeGoalSurfaceMode(storage, 'h', '__proto__', true);
   writeGoalSurfaceMode(storage, 'h', 'constructor', true);
   assert.equal(readGoalSurfaceMode(storage, 'h', '__proto__'), true);
   assert.equal(readGoalSurfaceMode(storage, 'h', 'constructor'), true);
-  assert.equal(readGoalSurfaceMode(storage, 'h', 'g'), false);
+  assert.equal(readGoalSurfaceMode(storage, 'h', 'g'), true);
   assert.equal(({} as { polluted?: unknown }).polluted, undefined);
 });
 
@@ -456,7 +477,7 @@ test('every refusal and every catalog entry has words in every language', () => 
         assert.ok(words.trim().length > 0, `${locale} ${code}`);
         if (detail) assert.ok(words.includes(detail), `${locale} ${code}: "${words}" names "${detail}"`);
       }
-      assert.equal(CATALOG_SPEC.length, 15);
+      assert.equal(CATALOG_SPEC.length, 22);
       for (const entry of CATALOG_SPEC) {
         assert.ok(catalogDescription(entry.type).trim().length > 0, `${locale} ${entry.type}`);
         assert.ok(catalogRoleLabel(entry.role).trim().length > 0, `${locale} ${entry.role}`);
@@ -464,6 +485,30 @@ test('every refusal and every catalog entry has words in every language', () => 
         assert.deepEqual(validateA2UISurface(spec([{ id: 'root', type: 'Stack', children: ['insert'] }, { ...entry.sample, id: 'insert' }])), [], entry.type);
       }
     }
+  } finally { setLocale('zh'); }
+});
+
+test('stock receipts retain the result and custom feedback stays verbatim', () => {
+  try {
+    setLocale('zh');
+    assert.equal(describeSurfaceAction('resume_loop', 'Loop resumed'), '巡检已恢复');
+    assert.equal(describeSurfaceAction('toggle_checklist', 'Checklist item reopened'), '已取消勾选');
+    assert.equal(describeSurfaceAction('toggle_checklist', 'Checklist item marked done'), '检查项已勾选');
+    assert.equal(describeSurfaceAction('select_solution', 'Solution direction recorded'), '已记录所选方案');
+    assert.match(describeSurfaceAction('dismiss_cycle', 'Cycle dismissed and saved to RewardMemory'), /已放弃.*保存/);
+    assert.match(describeSurfaceAction('start_build', 'Build failed; no pull request was opened'), /构建失败.*未创建 PR/);
+    assert.match(describeSurfaceAction('start_build', 'Verified local branch ready; PR creation unavailable'), /本地分支.*无法创建 PR/);
+    assert.match(describeSurfaceAction('start_build', 'PR opened; human review and merge required'), /已创建 PR.*人工审核/);
+    assert.match(describeSurfaceAction('run_probe', 'Probe complete: 0 ms'), /巡检完成.*0 ms/);
+    assert.match(describeSurfaceAction('run_probe', 'Probe unavailable; no healthy value was substituted'), /巡检不可用/);
+    assert.match(describeSurfaceAction('refresh_reflect', 'Reflection: improved'), /有效/);
+    assert.equal(describeSurfaceAction('refresh_reflect', 'Reflection: unknown'), 'Reflection: unknown');
+    assert.equal(describeSurfaceAction('run_probe', 'Probe complete: custom note'), 'Probe complete: custom note');
+    assert.equal(describeSurfaceAction('resume_loop', 'Loop paused'), 'Loop paused');
+    setLocale('ja');
+    assert.equal(describeSurfaceAction('pause_loop', 'Loop paused'), 'ループを一時停止しました');
+    setLocale('en');
+    assert.equal(describeSurfaceAction('reset_surface', 'Synthesized surface restored'), 'Synthesized surface restored');
   } finally { setLocale('zh'); }
 });
 
@@ -518,6 +563,7 @@ test('the demo answers from its fixtures, which are valid surfaces, and refuses 
     assert.deepEqual((await api.getStitchLoop('loop-checkout')).id, 'loop-checkout');
     assert.deepEqual(await api.listStitchLoops('another-goal'), []);
     const writes: Array<[string, () => Promise<unknown>]> = [
+      ['generateGoalSurface', () => api.generateGoalSurface('demo-checkout', { stage: 'decide' })],
       ['putGoalSurface', () => api.putGoalSurface('demo-checkout', valid())],
       ['resetGoalSurface', () => api.resetGoalSurface('demo-checkout')],
       ['dispatchGoalSurfaceAction', () => api.dispatchGoalSurfaceAction('demo-checkout', 'start_build', { solutionId: 'sol-a' })],
@@ -625,7 +671,7 @@ const goal = { goalId: 'g', title: 'Proposal', status: 'connected_without_run', 
 const switchButtons = (renderer: ReactTestRenderer) => renderer.root.findAll(node => node.props['data-testid'] === 'managed-goal-surface');
 const toggles = (renderer: ReactTestRenderer) => renderer.root.findAll(node => node.props.className === 'goal-detail-toggle');
 
-test('the classic tabs are the default, and the surface is read only for a Goal that was switched to it', async context => {
+test('the surface opens first, with explicit details and direct task links still available', async context => {
   context.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'not found' }, { status: 404 }));
   const store = new Map<string, string>();
   const savedWindow = (globalThis as { window?: unknown }).window;
@@ -640,11 +686,19 @@ test('the classic tabs are the default, and the surface is read only for a Goal 
   assert.equal(renderer.root.findAll(node => typeof node.props.className === 'string' && node.props.className.includes('gs-')).length, 0);
   await act(async () => renderer.unmount());
 
-  // With one, the only addition is the switch, off.
-  renderer = await render(details({ goalId: "g", goal: goal, threads: [], onBrowseFiles: () => {}, surfaceApi: new Api('token') }));
-  assert.equal(switchButtons(renderer).length, 1);
-  assert.equal(switchButtons(renderer)[0].props['aria-pressed'], false);
-  assert.equal(toggles(renderer).length, 8, 'every classic section is still there');
+  renderer = await render(details({ goalId: 'g', goal, threads: [], onBrowseFiles() {}, surfaceApi: new Api('token') }));
+  await settle();
+  assert.equal(switchButtons(renderer)[0].props['aria-pressed'], true);
+  assert.equal(toggles(renderer).length, 0);
+  await act(async () => switchButtons(renderer)[0].props.onClick());
+  assert.equal(toggles(renderer).length, 8);
+  const surfaceApi = new Api('token');
+  for (const goalId of ['g', 'other']) {
+    const surfaceEvent = { goalId, source: 'agent_override', status: 'ready', revision: 2, stage: 'explore' } as const;
+    await act(async () => renderer.update(details({ goalId: 'g', goal, threads: [], onBrowseFiles() {}, surfaceApi, surfaceEvent })));
+    assert.equal(switchButtons(renderer)[0].props['data-has-override'], goalId === 'g' ? 'true' : undefined);
+    assert.equal(switchButtons(renderer)[0].props['aria-pressed'], false);
+  }
   assert.deepEqual(toggles(renderer).map(button => button.props['aria-expanded']), [false, false, false, false, false, false, false, false]);
   assert.equal(renderer.root.findAll(node => typeof node.props.className === 'string' && node.props.className.includes('gs-')).length, 0);
   await act(async () => renderer.unmount());
@@ -657,23 +711,25 @@ test('the classic tabs are the default, and the surface is read only for a Goal 
     assert.equal(switchButtons(surfaced)[0].props['aria-pressed'], true);
     assert.equal(toggles(surfaced).length, 0, 'the classic sections are not mounted');
     assert.equal(surfaced.root.findAll(node => node.props.className === 'gs').length, 1, 'the surface is');
-    // The switch goes back in one click and forgets the choice.
+    // The switch remembers an explicit preference for details.
     await act(async () => { switchButtons(surfaced)[0].props.onClick(); });
     assert.equal(switchButtons(surfaced)[0].props['aria-pressed'], false);
     assert.equal(toggles(surfaced).length, 8);
     assert.equal(surfaced.root.findAll(node => node.props.className === 'gs').length, 0);
-    assert.deepEqual(JSON.parse(store.get(GOAL_SURFACE_MODE_KEY) ?? '{}'), { on: {} });
+    assert.deepEqual(JSON.parse(store.get(GOAL_SURFACE_MODE_KEY) ?? '{}'), { on: { g: false } });
     await act(async () => surfaced.unmount());
     // Another Goal on the same device is untouched.
     store.set(GOAL_SURFACE_MODE_KEY, JSON.stringify({ on: { g: true } }));
     surfaced = await render(details({ goalId: "other", goal: { ...goal, goalId: 'other' }, threads: [], onBrowseFiles: () => {}, surfaceApi: new Api('token') }));
-    assert.equal(switchButtons(surfaced)[0].props['aria-pressed'], false);
-    assert.equal(toggles(surfaced).length, 8);
+    assert.equal(switchButtons(surfaced)[0].props['aria-pressed'], true);
+    assert.equal(toggles(surfaced).length, 0);
     await act(async () => surfaced.unmount());
     // A link that names a section opens that section, even for a Goal switched to the surface.
     surfaced = await render(details({ goalId: "g", goal: goal, threads: [], onBrowseFiles: () => {}, surfaceApi: new Api('token'), section: "tasks" }));
     assert.equal(switchButtons(surfaced)[0].props['aria-pressed'], false);
     assert.deepEqual(toggles(surfaced).map(button => button.props['aria-expanded']), [false, true, false, false, false, false, false, false]);
+    await act(async () => { switchButtons(surfaced)[0].props.onClick(); });
+    assert.equal(switchButtons(surfaced)[0].props['aria-pressed'], true, 'a drawer opened at Tasks can switch to the surface');
     await unmountAll();
   });
 });
@@ -733,7 +789,10 @@ test('the page draws what the daemon sends, repeats its reason for a refused lay
   try {
     const api = new Api('token', 'http://hub.test');
     let changed = 0;
-    const renderer = await render(React.createElement(GoalSurfaceRenderer, { api, goalId: 'g', onClassic: () => {}, onChanged: () => { changed += 1; } }));
+    const renderer = await render(React.createElement(GoalSurfaceRenderer, {
+      api, goalId: 'g', onClassic: () => {}, onChanged: () => { changed += 1; },
+      renderExploration: detail => 'Explore ' + detail.goalId,
+    }));
     await settle();
     const shown = () => words(renderer.toJSON());
     const stageButton = (name: GoalSurfaceStage) => renderer.root.findAll(node => node.props['data-testid'] === `goal-surface-stage-${name}`)[0];
@@ -741,6 +800,7 @@ test('the page draws what the daemon sends, repeats its reason for a refused lay
     const surfaceReads = () => calls.filter(call => call.startsWith('GET /api/loopx/goal-surfaces/g'));
 
     // The daemon's layout is drawn as sent, under its reason for refusing the saved one.
+    assert.equal(renderer.root.findAllByType('details').length, 0);
     assert.equal(renderer.root.findAll(node => node.props.className === 'gs-refused').length, 1);
     assert.ok(shown().includes(t('a2ui.issue.hub_refused', REFUSED)), shown().slice(0, 400));
     assert.equal(renderer.root.findAll(node => node.props.className === 'gs-canvas').length, 1);
@@ -756,10 +816,59 @@ test('the page draws what the daemon sends, repeats its reason for a refused lay
     answers['POST /api/loopx/goal-surfaces/g/action'] = () => { refused = false; return { ...made(stage), toast: 'Synthesized surface restored' }; };
     await act(async () => { buttonSaying(renderer, t('a2ui.confirm.reset.ok')).props.onClick(); });
     await settle();
-    assert.deepEqual(calls.filter(call => call.startsWith('POST')), ['POST /api/loopx/goal-surfaces/g/action {"actionId":"reset_surface"}']);
+    assert.deepEqual(calls.filter(call => call.startsWith('POST')), ['POST /api/loopx/goal-surfaces/g/action {"actionId":"reset_surface","payload":{"stage":"explore"}}']);
     assert.equal(renderer.root.findAll(node => node.props.className === 'gs-refused').length, 0);
-    assert.ok(shown().includes('Synthesized surface restored'));
+    assert.match(shown(), /已恢复默认工作面/);
+    assert.doesNotMatch(shown(), /Synthesized surface restored/);
     const posts = () => calls.filter(call => call.startsWith('POST')).slice(1);
+
+    // No telemetry: real Goal actions first, native controls still reachable on demand.
+    const monitoring = () => renderer.root.findAllByProps({ className: 'goal-home-monitoring' });
+    assert.equal(shown().includes('Explore g'), false);
+    await act(async () => renderer.root.findByProps({ className: 'gs-tool gs-explore' }).props.onClick());
+    assert.ok(shown().includes('Explore g'));
+    assert.equal(monitoring()[0].props.hidden, true);
+    assert.equal(monitoring()[0].findAllByProps({ 'data-action': 'run_probe' }).length, 1);
+    const fixture = made('explore');
+    const readSurface = answers['GET /api/loopx/goal-surfaces/g'];
+    const refresh = async (override: object) => {
+      answers['GET /api/loopx/goal-surfaces/g'] = () => ({ ...fixture, ...override });
+      await act(async () => { renderer.root.findByProps({ 'aria-label': t('a2ui.refresh') }).props.onClick(); });
+      await settle();
+    };
+    const detailPath = 'GET /api/loopx/status.json?goal_id=g';
+    const readDetail = answers[detailPath];
+    answers[detailPath] = () => Response.json({}, { status: 502 });
+    await refresh({});
+    assert.ok(shown().includes(t('loopx.home.readFailed')));
+    assert.ok(!shown().includes('Explore g'));
+    assert.equal(byAction(renderer, 'run_probe').length, 1, 'the independent, valid surface remains available');
+    answers[detailPath] = readDetail;
+    await act(async () => buttonSaying(renderer, t('common.retry')).props.onClick());
+    await settle();
+    assert.ok(shown().includes('Explore g'));
+    assert.ok(!shown().includes(t('loopx.home.readFailed')));
+    assert.equal(posts().length, 0);
+    await refresh({ source: 'agent_override' });
+    assert.equal(monitoring().length, 0);
+    assert.equal(byAction(renderer, 'run_probe').length, 1);
+    assert.equal(renderer.root.findAllByProps({ className: 'gs-refused' }).length, 0);
+    for (const change of [
+      { loop: { id: 'loop' } }, { activeCycle: { id: 'active' } },
+      { dataModel: { ...fixture.dataModel, evidence: [{ source: 'review', severity: 'low', title: 'Checked', detail: 'Notes' }] } },
+      { dataModel: { ...fixture.dataModel, metric: { ...fixture.dataModel.metric, current: 0 } } },
+      { dataModel: { ...fixture.dataModel, metric: { ...fixture.dataModel.metric, history: [null, 0] } } },
+    ]) {
+      await refresh(change);
+      assert.equal(monitoring().length, 1);
+      assert.equal(monitoring()[0].props.hidden, true);
+      assert.equal(monitoring()[0].findAllByProps({ 'data-action': 'run_probe' }).length, 1);
+      assert.equal(monitoring()[0].findAllByProps({ 'data-action': 'advance_stage' }).length, 1);
+      assert.equal(renderer.root.findAllByProps({ className: 'gs-refused' }).length, 0);
+    }
+    await refresh({ dataModel: { ...fixture.dataModel, checklist: [{ id: 'item', text: 'Read the draft', owner: 'user', done: false }] } });
+    assert.equal(monitoring().length, 1);
+    answers['GET /api/loopx/goal-surfaces/g'] = readSurface;
 
     // A probe needs a loop: on a Goal that has none, the way to attach one opens instead of a failed request.
     await act(async () => { byAction(renderer, 'run_probe')[0].props.onClick(); });
@@ -776,7 +885,7 @@ test('the page draws what the daemon sends, repeats its reason for a refused lay
     await act(async () => { buttonSaying(renderer, t('a2ui.confirm.advance.ok')).props.onClick(); });
     await settle();
     assert.deepEqual(posts(), ['POST /api/loopx/goal-surfaces/g/action {"actionId":"advance_stage"}']);
-    assert.ok(shown().includes('Switched to decide'), 'the daemon\'s words for what it did are said');
+    assert.match(shown(), /已切换到「拍板」/);
     assert.equal(stageButton('decide').props['data-current'], true, 'the Goal is followed to its new stage');
     assert.equal(renderer.root.findAll(node => node.props.className === 'gs-refused').length, 0, 'the refusal belonged to the stage left behind');
     assert.equal(surfaceReads().at(-1), 'GET /api/loopx/goal-surfaces/g', 'read back as the Goal stands, not as the page was looking at it');
@@ -853,6 +962,7 @@ test('inspector preserves per-stage drafts across preview switches and never sav
   };
   let storedStage: GoalSurfaceStage = 'explore';
   const puts: Array<{ stage: GoalSurfaceStage; surfaceId: string; title: string }> = [];
+  let nextLoops: Promise<Response> | undefined;
 
   context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
     const url = new URL(String(input));
@@ -861,7 +971,7 @@ test('inspector preserves per-stage drafts across preview switches and never sav
       return Response.json({ goal_filter: 'g', attention_queue: { items: [{ goal_id: 'g', status: 'active_state_agent_todo', activation_state: 'active' }] } });
     }
     if (method === 'GET' && url.pathname === '/api/loopx/stitch-loops') {
-      return Response.json({ ok: true, loops: [] });
+      return nextLoops ?? Response.json({ ok: true, loops: [] });
     }
     if (method === 'GET' && url.pathname === '/api/loopx/goal-surfaces/g') {
       const requested = (url.searchParams.get('stage') as GoalSurfaceStage | null) ?? storedStage;
@@ -883,7 +993,7 @@ test('inspector preserves per-stage drafts across preview switches and never sav
   await settle();
 
   const stageBtn = (name: GoalSurfaceStage) => renderer.root.findAll(node => node.props['data-testid'] === `goal-surface-stage-${name}`)[0];
-  const inspectorToggle = () => renderer.root.findAll(node => node.props.className === 'gs-tool')[0];
+  const inspectorToggle = () => renderer.root.findByProps({ 'aria-label': t('a2ui.inspector.open') });
   const textarea = () => renderer.root.findAll(node => node.type === 'textarea' && node.props.className === 'gs-json')[0];
   const saveButton = () => renderer.root.findAll(node => node.props['data-testid'] === 'gs-inspector-save')[0];
   const stageBadge = () => renderer.root.findAll(node => node.props['data-testid'] === 'gs-inspector-stage')[0];
@@ -898,6 +1008,27 @@ test('inspector preserves per-stage drafts across preview switches and never sav
   await act(async () => { textarea().props.onChange({ target: { value: prettyJson(exploreDraft) } }); });
   assert.equal(saveButton().props.disabled, false);
   assert.equal(saveButton().props['data-stage'], 'explore');
+
+  // A manual reload blocks writes. A superseding Goal update also hides stale data.
+  let finish!: (response: Response) => void;
+  nextLoops = new Promise(resolve => { finish = resolve; });
+  await act(async () => renderer.root.findByProps({ 'aria-label': t('a2ui.refresh') }).props.onClick());
+  assert.equal(saveButton().props.disabled, true);
+  await act(async () => saveButton().props.onClick());
+  await act(async () => renderer.update(React.createElement(GoalSurfaceRenderer, {
+    api, hostId: 'local', goalId: 'g', refreshKey: 1, onClassic: () => {},
+  })));
+  assert.equal(textarea(), undefined);
+  assert.equal(saveButton(), undefined);
+  assert.equal(renderer.root.findAllByProps({ className: 'gs-canvas' }).length, 0);
+  await act(async () => finish(Response.json({}, { status: 503 })));
+  await settle();
+  assert.equal(saveButton(), undefined);
+  nextLoops = undefined;
+  await act(async () => buttonSaying(renderer, t('common.retry')).props.onClick());
+  await settle();
+  assert.equal(textarea().props.value, prettyJson(exploreDraft), 'draft survives refresh and retry');
+  assert.equal(puts.length, 0);
 
   // Switch preview to Decide while Explore has an unsaved draft.
   await act(async () => { stageBtn('decide').props.onClick(); });
@@ -990,7 +1121,7 @@ test('in-flight inspector save completing after switching stage never clobbers t
   const stageBadge = () => renderer.root.findAll(node => node.props['data-testid'] === 'gs-inspector-stage')[0];
   const footStatus = () => renderer.root.findAll(node => node.props.className === 'gs-inspector-foot')[0].findAll(node => node.props.role === 'status')[0];
 
-  await act(async () => { renderer.root.findAll(node => node.props.className === 'gs-tool')[0].props.onClick(); });
+  await act(async () => { renderer.root.findByProps({ 'aria-label': t('a2ui.inspector.open') }).props.onClick(); });
 
   // Start a slow save on Explore.
   const exploreSaved = stageSpec('explore-slow', 'Explore Slow Saved');
@@ -1101,4 +1232,749 @@ test('inspector isolates drafts and in-flight saves across host and goal switche
   assert.equal(textarea().props.value, prettyJson(hostAGoal2), 'completing g-1 save does not clobber g-2 editor');
   assert.equal(says(footStatus()), '', 'completing g-1 save does not overwrite g-2 status');
   await unmountAll();
+});
+
+test('live metadata and stream data are checked independently of the surface layout', async context => {
+  const generation = { status: 'ready', agent: 'writer', model: null, startedAt: 'start', finishedAt: 'finish' };
+  const meta = { generation, authoredBy: 'writer', revision: 3, reactive: true, stateHash: 'a', overrideStateHash: 'b' };
+  const envelope = { ...stageEnvelope('g/a', 'review', valid()), ...meta };
+  const read = readGoalSurfaceDocument(envelope, 'g/a', 'explore');
+  assert.ok('document' in read);
+  for (const [key, value] of Object.entries(meta)) assert.deepEqual(read.document[key as keyof GoalSurfaceDocument], value);
+  const event = { goalId: 'g/a', stage: null, status: 'reset', revision: 0, source: 'synthesized' };
+  assert.deepEqual(readGoalSurfaceChangedEvent({ ...event, surface: valid(), get error() { throw new Error('accessor'); } }), event);
+  for (const patch of [{ goalId: '' }, { stage: 'unknown' }, { revision: 0.1 }, { status: 'idle' }, { source: null }, { error: {} }, { detail: [] }]) {
+    assert.equal(readGoalSurfaceChangedEvent({ ...event, ...patch }), null);
+  }
+  const opts = { stage: 'review', instruction: 'Show changes', agent: 'writer', model: null, reactive: false } as const;
+  const signal = new AbortController().signal;
+  context.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    assert.equal(path, '/api/loopx/goal-surfaces/g%2Fa/generate');
+    assert.equal(init.method, 'POST');
+    assert.deepEqual(JSON.parse(String(init.body)), opts);
+    assert.equal(init.signal, signal);
+    return Response.json(envelope);
+  });
+  assert.deepEqual(await new Api('').generateGoalSurface('g/a', opts, signal), envelope);
+});
+
+test('opening and refreshing a persisted reactive layout never opts the reader into paid refreshes', async context => {
+  const api = new Api('');
+  const calls: string[] = [];
+  context.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    calls.push(init.method + ' ' + path);
+    return Response.json({ goalId: 'g', reactive: true });
+  });
+  const stream = context.mock.method(api, 'stream', async () => {});
+  for (let i = 0; i < 2; i++) await api.getGoalSurface('g', undefined, new AbortController().signal);
+  assert.deepEqual(calls, Array(2).fill('GET /api/loopx/goal-surfaces/g'));
+  assert.equal(stream.mock.callCount(), 0);
+});
+
+test('Goal Home swaps the editorial view for a visible custom layout and resets only its stage', async context => {
+  const globals = globalThis as Record<string, unknown>;
+  const savedDocument = globals.document;
+  globals.document = { addEventListener() {}, removeEventListener() {}, body: { style: {} }, activeElement: null };
+  context.after(async () => { await unmountAll(); globals.document = savedDocument; });
+  let revision = 0;
+  let generation = 0;
+  let answer!: () => void;
+  const posts: unknown[] = [];
+  const envelope = () => ({
+    ...stageEnvelope('g', 'explore', revision ? spec([
+      { id: 'root', type: 'Stack', children: ['banner', 'grid', 'checks', 'actions'] },
+      { id: 'banner', type: 'StatusBanner', title: bind('/goal/title'), subtitle: bind('/goal/recommendedAction') },
+      { id: 'grid', type: 'Grid', columns: 3, children: ['failed', 'review', 'done'] },
+      { id: 'failed', type: 'MetricCard', label: '失败任务', value: bind('/executionTasks/failed') },
+      { id: 'review', type: 'MetricCard', label: '待验收', value: bind('/executionTasks/awaitingReview') },
+      { id: 'done', type: 'MetricCard', label: '已完成', value: bind('/executionTasks/completed') },
+      { id: 'checks', type: 'DeliveryChecks', checks: bind('/deliveryChecks') },
+      { id: 'actions', type: 'ActionBar', actions: [
+        { actionId: 'regenerate_surface', label: 'Try', payload: { stage: 'watch', reactive: true, agent: 'foreign' } },
+      ] },
+    ]) : valid()),
+    dataModel: { ...stageEnvelope('g', 'explore', valid()).dataModel, executionTasks: {
+      total: 10, completed: 8, awaitingReview: 2, running: 0, failed: 0, updatedAt: 'now', items: [],
+    } },
+    revision, source: revision ? 'agent_override' : 'synthesized', authoredBy: revision ? 'writer' : null,
+    stateHash: 'new', overrideStateHash: revision ? 'old' : null, reactive: false, generation: { status: 'idle' },
+  });
+  context.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (path.includes('status.json')) return Response.json({ goal_filter: 'g', attention_queue: { items: [{ goal_id: 'g', activation_state: 'active' }] } });
+    if (path.includes('stitch-loops')) return Response.json({ ok: true, loops: [] });
+    if (init.method === 'POST') {
+      posts.push([path, JSON.parse(String(init.body))]);
+      if (path.endsWith('/generate')) {
+        generation++;
+        if (generation === 1) await new Promise<void>(resolve => { answer = resolve; });
+        if (generation === 2) return Response.json({ error: 'generation_timeout' }, { status: 504 });
+        revision++;
+        return Response.json({ ...envelope(), toast: 'Goal surface generated' });
+      } else revision = 0;
+    }
+    return Response.json(envelope());
+  });
+  const renderer = await render(details({ goalId: 'g', goal, directReader: true, surfaceApi: new Api(''), threads: [], onBrowseFiles() {} }));
+  const click = async (button: ReactTestInstance) => { await act(async () => { button.props.onClick(); }); await settle(); };
+  const tool = (id: string) => renderer.root.findByProps({ 'data-testid': 'goal-surface-' + id });
+  const home = () => renderer.root.findAllByProps({ className: 'gs-tool gs-explore' })[0];
+  const bar = () => renderer.root.findByProps({ className: 'gs' });
+  await settle();
+  assert.deepEqual(posts, []);
+  const editorial = () => renderer.root.findAllByProps({ className: 'gs-overview' });
+  const caption = () => renderer.root.findByProps({ className: 'gs-caption' });
+  assert.equal(editorial().length, 1);
+  assert.ok(editorial()[0].findByProps({ className: 'gs-focus' }));
+  assert.ok(says(caption()).includes(t('loopx.home.live')));
+  const initial = home();
+  assert.ok(initial);
+  await click(tool('regenerate'));
+  assert.equal(home(), initial);
+  assert.equal(bar().props['data-generating'], 'true');
+  const progress = bar().findByProps({ className: 'gs-generating', role: 'status' });
+  assert.equal(says(progress), t('a2ui.generation.running'));
+  assert.ok(progress.findByType(IconSparkle));
+  assert.equal(tool('regenerate').props.disabled, true);
+  assert.equal(tool('regenerate').props['aria-label'], t('a2ui.action.regenerate_surface'));
+  await click(tool('regenerate'));
+  assert.deepEqual(posts, [['/api/loopx/goals/g/surface/generate', { stage: 'explore', reactive: false, async: true }]]);
+  await act(async () => answer());
+  await settle();
+  assert.equal(editorial().length, 0);
+  assert.equal(renderer.root.findAllByProps({ className: 'gs-focus' }).length, 0);
+  const canvas = renderer.root.findByProps({ className: 'gs-canvas' });
+  for (let node: ReactTestInstance | null = canvas; node; node = node.parent) assert.ok(!node.props.hidden);
+  assert.match(says(canvas.findByType('h1')), /Goal g/);
+  assert.deepEqual(canvas.findAllByProps({ className: 'gs-metric-num' }).map(says), ['0', '2', '8']);
+  assert.ok(canvas.findByProps({ 'data-testid': 'goal-delivery' }));
+  assert.ok(home(), 'exploration is available without replacing the primary layout');
+  await click(home());
+  assert.equal(renderer.root.findAllByProps({ className: 'gs-agent-surface' }).length, 0);
+  assert.ok(renderer.root.findByProps({ className: 'goal-home' }));
+  await click(home());
+  assert.match(says(renderer.root.findByProps({ className: 'gs-agent-surface' })), /失败任务/);
+  assert.match(says(caption()), /r1 \(writer\)/);
+  assert.equal(caption().findByProps({ 'data-testid': 'goal-surface-reset' }), tool('reset'));
+  assert.match(says(renderer.root), /已生成工作面/);
+  assert.ok(says(renderer.root).includes(t('a2ui.source.stale')));
+  assert.match(renderer.root.findByProps({ className: 'gs-source' }).props.title, /writer/);
+  assert.equal(byAction(renderer, 'regenerate_surface').length, 0, 'a layout cannot add a second regeneration control');
+  await click(tool('regenerate'));
+  assert.deepEqual(posts[1], posts[0]);
+  assert.ok(says(renderer.root).includes(t('a2ui.generation.timeout')));
+  await click(tool('regenerate'));
+  assert.match(says(renderer.root), /r2/);
+  await click(tool('reset'));
+  assert.equal(editorial().length, 1);
+  assert.ok(editorial()[0].findByProps({ className: 'gs-hero' }));
+  assert.ok(says(caption()).includes(t('loopx.home.live')));
+  assert.doesNotMatch(says(renderer.root), /失败任务|writer/);
+  assert.deepEqual(posts[3], ['/api/loopx/goal-surfaces/g/action', { actionId: 'reset_surface', payload: { stage: 'explore' } }]);
+  assert.ok(home());
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-surface-reset' }).length, 0);
+});
+
+test('the reader offers visible agents on demand, retries a failed choice and clears it on a different Goal', async context => {
+  context.after(unmountAll);
+  const api = new Api('');
+  const agents = context.mock.method(api, 'agents', async () => [
+    { id: 'codex', label: 'Codex', available: true }, { id: 'hidden', hidden: true, available: true }, { id: 'missing', available: false },
+  ]);
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  context.mock.method(api, 'getGoalDetail', async (goalId: string) => detail({ goalId }));
+  context.mock.method(api, 'getGoalSurface', async (id: string) => ({ ...stageEnvelope(id, 'explore', valid()), generation: { status: 'idle' } }));
+  const requests: Parameters<Api['generateGoalSurface']>[1][] = [];
+  context.mock.method(api, 'generateGoalSurface', async (id: string, opts: Parameters<Api['generateGoalSurface']>[1]) => {
+    requests.push(opts);
+    if (requests.length === 1) throw new ApiError('generation_failed', { code: 'generation_failed', detail: 'codex: adapter exited' }, 502);
+    return { ...stageEnvelope(id, 'explore', valid()), source: 'agent_override', generation: { status: 'ready' } };
+  });
+  const page = (goalId: string) => React.createElement(GoalSurfaceRenderer, { api, goalId, onClassic() {} });
+  const renderer = await render(page('g'));
+  const click = async (button: ReactTestInstance) => { await act(async () => button.props.onClick()); await settle(); };
+  await click(renderer.root.findByProps({ 'data-testid': 'goal-reader-menu' }));
+  assert.equal(agents.mock.callCount(), 0);
+  await click(renderer.root.findByProps({ className: 'gs-agent' }));
+  const items = renderer.root.findAllByProps({ role: 'menuitemradio' });
+  assert.equal(items.length, 2);
+  assert.match(says(items[1]), /Codex/);
+  await click(items[1]);
+  assert.equal(requests.length, 0);
+  await click(buttonSaying(renderer, t('loopx.home.redraw')));
+  assert.match(says(renderer.root.findByProps({ role: 'alert' })), /codex: adapter exited/);
+  await click(buttonSaying(renderer, t('common.retry')));
+  assert.doesNotMatch(says(renderer.root), /adapter exited/);
+  assert.deepEqual(requests, Array(2).fill({ stage: 'explore', reactive: false, agent: 'codex', async: true }));
+  await act(async () => renderer.update(page('other')));
+  await settle();
+  await click(renderer.root.findByProps({ 'data-testid': 'goal-surface-regenerate' }));
+  assert.equal(requests[2]?.agent, undefined);
+});
+
+test('202 leaves the current Goal interactive until SSE replaces it, with scoped polling for missed events', async context => {
+  context.after(unmountAll);
+  context.mock.timers.enable({ apis: ['setInterval'] });
+  const api = new Api('');
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  context.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g' }));
+  let generation: GoalSurfaceDocument['generation'] = { status: 'idle' };
+  let revision = 0, polls = 0, reads = 0, posts = 0;
+  const current = () => ({
+    ...stageEnvelope('g', 'explore', revision ? stageSpec('next', 'Layout ' + revision) : valid()),
+    source: revision ? 'agent_override' : 'synthesized', generation, revision,
+  });
+  context.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (init.method === 'POST') {
+      posts++;
+      assert.equal(path, '/api/loopx/goals/g/surface/generate');
+      assert.deepEqual(JSON.parse(String(init.body)), { stage: 'explore', reactive: false, async: true });
+      generation = { status: 'generating' };
+      if (posts === 2) return Response.json({ code: 'generation_conflict' }, { status: 409 });
+      return Response.json({ ...current(), accepted: true, surface: stageSpec('old', 'Partial receipt') }, { status: 202 });
+    }
+    if (path === '/api/loopx/goal-surfaces/g?stage=explore&generation=1') {
+      if (++polls === 1) throw new TypeError('Load failed');
+      return Response.json({ goalId: 'g', stage: 'explore', generation });
+    }
+    reads++;
+    return Response.json(current());
+  });
+  const page = (surfaceEvent?: GoalSurfaceChangedEvent) => React.createElement(GoalSurfaceRenderer, {
+    api, goalId: 'g', surfaceEvent, onClassic() {},
+  });
+  const renderer = await render(page());
+  const shown = () => says(renderer.root);
+  const click = async (label: string) => { await act(async () => buttonSaying(renderer, label).props.onClick()); await settle(); };
+  const advance = async (ms: number) => { await act(async () => context.mock.timers.tick(ms)); await settle(); };
+  const canvas = renderer.root.findByProps({ className: 'gs-canvas' });
+  await click(t('a2ui.action.regenerate_surface'));
+  assert.equal(renderer.root.findByProps({ className: 'gs-canvas' }), canvas);
+  assert.equal(byAction(renderer, 'advance_stage')[0].props.disabled, false);
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'goal-surface-stage-watch' }).props.disabled, false);
+  assert.ok(shown().includes(t('a2ui.generation.running')));
+  assert.doesNotMatch(shown(), /Partial receipt/);
+  generation = { status: 'ready' };
+  revision++;
+  await act(async () => renderer.update(page({ goalId: 'g', stage: 'explore', status: 'ready', revision, source: 'agent_override' })));
+  await settle();
+  assert.match(shown(), /Layout 1/);
+  assert.ok(shown().includes(t('loopx.home.cached', revision)));
+  assert.ok(renderer.root.findByProps({ className: 'gs-caption' }).findByProps({ 'data-testid': 'goal-surface-reset' }));
+  await advance(6000);
+  assert.deepEqual([polls, reads], [0, 2]);
+  await click(t('a2ui.action.regenerate_surface'));
+  assert.ok(shown().includes(t('a2ui.generation.conflict')));
+  await advance(3000);
+  assert.match(shown(), /Layout 1/);
+  assert.deepEqual([polls, reads], [1, 2]);
+  generation = { status: 'failed', error: 'generation_failed', detail: 'alpha: exit 1' };
+  await advance(3000);
+  assert.match(shown(), /alpha: exit 1/);
+  assert.match(shown(), /Layout 1/);
+  assert.ok(!shown().includes(t('a2ui.generation.conflict')));
+  await advance(6000);
+  assert.equal(polls, 2);
+  await click(t('common.retry'));
+  generation = { status: 'ready' };
+  revision++;
+  await advance(3000);
+  assert.match(shown(), /Layout 2/);
+  assert.ok(!shown().includes(t('a2ui.generation.running')));
+  await advance(6000);
+  assert.deepEqual([polls, posts], [3, 3]);
+});
+
+test('a lost POST receipt and offline read keep the last layout until recovery, without resubmitting', async context => {
+  context.after(unmountAll);
+  context.mock.timers.enable({ apis: ['setInterval'] });
+  const api = new Api('');
+  let online = true;
+  let posts = 0;
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  context.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g' }));
+  context.mock.method(api, 'getGoalSurface', async () => {
+    if (!online) throw new TypeError('Load failed');
+    return { ...stageEnvelope('g', 'explore', stageSpec('banner', posts ? 'Recovered' : 'Original')), generation: { status: 'ready' } };
+  });
+  context.mock.method(api, 'generateGoalSurface', async () => {
+    posts++;
+    online = false;
+    throw new TypeError('Load failed');
+  });
+  context.mock.method(api, 'getGoalSurfaceGeneration', async () => ({ goalId: 'g', stage: 'explore', generation: { status: 'ready' } }));
+  const renderer = await render(React.createElement(GoalSurfaceRenderer, { api, goalId: 'g', onClassic() {} }));
+  await act(async () => buttonSaying(renderer, t('a2ui.action.regenerate_surface')).props.onClick());
+  await settle();
+  assert.match(says(renderer.root), /Original/);
+  assert.equal(renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+  online = true;
+  await act(async () => context.mock.timers.tick(3000));
+  await settle();
+  assert.match(says(renderer.root), /Recovered/);
+  assert.equal(posts, 1);
+});
+
+test('external updates only refresh the matching Goal, preserve the view on failure and reject bad layouts', async context => {
+  context.after(unmountAll);
+  const api = new Api('');
+  let reads = 0;
+  let next: unknown = stageEnvelope('g', 'explore', stageSpec('first', 'First layout'));
+  let pending: Promise<void> | undefined;
+  context.mock.method(api, 'getGoalSurface', async () => {
+    reads++;
+    await pending;
+    return next;
+  });
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  context.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g' }));
+  const element = (surfaceEvent?: GoalSurfaceChangedEvent) => React.createElement(GoalSurfaceRenderer, {
+    api, goalId: 'g', reader: { goal, tree: null, onOpen() {} }, onClassic() {}, renderExploration: () => 'Default Home', surfaceEvent,
+  });
+  const renderer = await render(element());
+  const update = async (patch: Partial<GoalSurfaceChangedEvent>) => {
+    await act(async () => renderer.update(element({ goalId: 'g', stage: 'explore', source: 'agent_override', revision: 1, status: 'ready', ...patch })));
+    await settle();
+  };
+  const shown = () => says(renderer.root);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-surface-regenerate' }).length, 0, 'legacy hub');
+  await update({ goalId: 'other' });
+  await update({ status: 'generating', stage: 'watch' });
+  assert.equal(reads, 1);
+  assert.doesNotMatch(shown(), new RegExp(t('a2ui.generation.running')));
+  await update({ status: 'generating' });
+  assert.match(shown(), /First layout/);
+  assert.ok(shown().includes(t('a2ui.generation.running')));
+  await update({ status: 'failed', error: 'No local model' });
+  assert.match(shown(), /No local model/);
+  await update({ status: 'failed', error: 'generation_failed', detail: 'codex: adapter exited' });
+  assert.match(shown(), /codex: adapter exited/);
+  assert.ok(buttonSaying(renderer, t('common.retry')));
+  assert.ok(renderer.root.findByProps({ 'data-testid': 'goal-surface-regenerate' }));
+  assert.match(shown(), /First layout/);
+  assert.equal(reads, 1);
+  let release!: () => void;
+  pending = new Promise(resolve => { release = resolve; });
+  next = stageEnvelope('g', 'explore', spec([{ id: 'root', type: 'Callout', title: 'Second layout', tone: 'info' }]));
+  await update({ revision: 2 });
+  assert.equal(reads, 2);
+  assert.match(shown(), /First layout/);
+  await act(async () => release());
+  await settle();
+  assert.match(shown(), /Second layout/);
+  assert.match(says(renderer.root.findByProps({ className: 'gs-agent-surface' })), /Second layout/);
+  assert.equal(renderer.root.findAllByProps({ className: 'gs-overview' }).length, 0);
+  next = { ...stageEnvelope('g', 'explore', stageSpec('bad', 'Untrusted layout')), validationError: 'Rejected' };
+  await update({ revision: 3 });
+  assert.ok(shown().includes(t('a2ui.rejected.title')));
+  assert.doesNotMatch(shown(), /Untrusted layout/);
+  assert.equal(renderer.root.findAllByProps({ className: 'gs-caption' }).length, 0);
+  next = stageEnvelope('g', 'explore', { ...valid(), rootId: 'missing' });
+  await update({ revision: 4 });
+  assert.ok(shown().includes(t('a2ui.rejected.title')));
+  assert.ok(buttonSaying(renderer, t('a2ui.action.reset_surface')), 'local rejection retains a scoped recovery path');
+  assert.doesNotMatch(shown(), /Second layout/);
+  context.mock.method(api, 'getGoalSurface', async () => ({ ...stageEnvelope('g', 'explore', valid()), source: 'synthesized' }));
+  await update({ status: 'reset', stage: null, revision: 0, source: 'synthesized' });
+  assert.ok(renderer.root.findByProps({ className: 'gs-tool gs-explore' }));
+});
+
+test('a confirmed pause keeps the same canvas through its own readback only', async context => {
+  const globals = globalThis as Record<string, unknown>;
+  const savedDocument = globals.document;
+  globals.document = { addEventListener() {}, removeEventListener() {}, body: { style: {} } };
+  context.after(async () => { await unmountAll(); globals.document = savedDocument; });
+  const api = new Api('');
+  const layout = spec([{ id: 'root', type: 'ActionBar', actions: [{ actionId: 'pause_loop' }] }]);
+  let pending: Promise<void> | undefined;
+  context.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g' }));
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  context.mock.method(api, 'getGoalSurface', async () => {
+    await pending;
+    return { ...stageEnvelope('g', 'explore', layout), generation: { status: 'idle' } };
+  });
+  context.mock.method(api, 'dispatchGoalSurfaceAction', async () => ({ stage: 'explore', message: 'Loop paused' }));
+  const page = (refreshKey: number) => details({ goalId: 'g', goal, directReader: true, surfaceApi: api, threads: [], refreshKey, onBrowseFiles() {} });
+  const renderer = await render(page(0));
+  await settle();
+  const canvas = renderer.root.findByProps({ className: 'gs-canvas' });
+  const regenerate = renderer.root.findByProps({ 'data-testid': 'goal-surface-regenerate' });
+  await act(async () => byAction(renderer, 'pause_loop')[0].props.onClick());
+  let release!: () => void;
+  pending = new Promise(resolve => { release = resolve; });
+  await act(async () => buttonSaying(renderer, t('a2ui.confirm.pause.ok')).props.onClick());
+  await settle();
+  assert.equal(renderer.root.findByType(GoalSurfaceRenderer).props.refreshKey, 1);
+  assert.equal(renderer.root.findByProps({ className: 'gs' }).props['data-busy'], 'true');
+  assert.equal(renderer.root.findByProps({ className: 'gs-canvas' }), canvas);
+  assert.equal(regenerate.props.disabled, true);
+  assert.match(says(renderer.root), /巡检已暂停/);
+  assert.doesNotMatch(says(renderer.root), /Loop paused|正在读取工作面/);
+  await act(async () => renderer.update(page(1)));
+  assert.equal(renderer.root.findAllByProps({ className: 'gs-canvas' }).length, 0);
+  await act(async () => release());
+  await settle();
+  assert.ok(renderer.root.findByProps({ className: 'gs-canvas' }));
+});
+
+test('layout buttons use the displayed loop and cycle, ask before writes and read back the outcome', async context => {
+  const globals = globalThis as Record<string, unknown>;
+  const savedDocument = globals.document;
+  globals.document = { addEventListener() {}, removeEventListener() {}, body: { style: {} } };
+  context.after(async () => { await unmountAll(); globals.document = savedDocument; });
+  const api = new Api('');
+  const actions = ['run_probe', 'select_solution', 'dismiss_cycle', 'start_build', 'refresh_reflect', 'pause_loop', 'resume_loop', 'toggle_checklist', 'reset_surface'] as const;
+  const layout = spec([{ id: 'root', type: 'ActionBar', actions: actions.map(actionId => ({
+    actionId, payload: actionId === 'toggle_checklist' ? { itemId: 'item', done: true }
+      : { loopId: 'foreign', cycleId: 'wrong', ...(actionId === 'select_solution' && { solutionId: 's' }) },
+  })) }]);
+  const requests: { actionId: string; payload: Record<string, unknown> }[] = [];
+  let reads = 0;
+  context.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g' }));
+  context.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (path.includes('stitch-loops')) return Response.json({ loops: [{
+      id: 'local', goalId: 'g', name: 'Guard', state: 'watching', template: 'custom', cycle: { id: 'current', stage: 'suggested' },
+    }] });
+    if (init.method === 'POST') {
+      assert.equal(path, '/api/loopx/goal-surfaces/g/action');
+      requests.push(JSON.parse(String(init.body)));
+      return Response.json({ ok: true, toast: 'Receipt ' + requests.length, stage: 'explore' });
+    }
+    reads++;
+    return Response.json(stageEnvelope('g', 'explore', layout));
+  });
+  const renderer = await render(React.createElement(GoalSurfaceRenderer, { api, goalId: 'g', onClassic() {} }));
+  for (const [index, action] of actions.entries()) {
+    const before = reads;
+    await act(async () => byAction(renderer, action)[0].props.onClick());
+    if (!['run_probe', 'refresh_reflect', 'toggle_checklist'].includes(action)) {
+      assert.equal(requests.length, index);
+      const dialog = renderer.root.findByProps({ role: 'dialog' });
+      if (action === 'dismiss_cycle') await act(async () => dialog.findByType('input').props.onChange({ target: { value: 'Duplicate' } }));
+      await act(async () => dialog.findByProps({ className: 'dialog-actions' }).findAllByType('button').at(-1)!.props.onClick());
+    }
+    await settle();
+    const expected = action === 'reset_surface' ? { stage: 'explore' } : action === 'toggle_checklist' ? { itemId: 'item', done: true } : {
+      loopId: 'local', cycleId: 'current', ...(action === 'select_solution' && { solutionId: 's' }),
+      ...(action === 'dismiss_cycle' && { reason: 'Duplicate' }),
+    };
+    assert.deepEqual(requests[index], { actionId: action, payload: expected });
+    assert.ok(reads > before);
+    assert.ok(says(renderer.root).includes('Receipt ' + (index + 1)));
+  }
+});
+
+test('a later reset supersedes an in-flight generation and a mismatched preview is never actionable', async context => {
+  const api = new Api('');
+  context.after(unmountAll);
+  const envelope = { ...stageEnvelope('g', 'explore', valid()), generation: { status: 'idle' as const } };
+  context.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g' }));
+  context.mock.method(api, 'getGoalSurface', async () => ({ ...envelope, source: 'synthesized' }));
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  let finish!: () => void;
+  context.mock.method(api, 'generateGoalSurface', async () => {
+    await new Promise<void>(resolve => { finish = resolve; });
+    return { ...envelope, revision: 1 };
+  });
+  const element = (surfaceEvent?: GoalSurfaceChangedEvent) => React.createElement(GoalSurfaceRenderer, {
+    api, goalId: 'g', surfaceEvent, onClassic() {}, renderExploration: () => 'Default Home',
+  });
+  const renderer = await render(element());
+  await act(async () => renderer.root.findByProps({ 'data-testid': 'goal-surface-regenerate' }).props.onClick());
+  await act(async () => renderer.update(element({ goalId: 'g', stage: 'explore', revision: 0, source: 'synthesized', status: 'reset' })));
+  await act(async () => finish());
+  assert.ok(renderer.root.findByProps({ className: 'gs-tool gs-explore' }));
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-surface-reset' }).length, 0);
+  await act(async () => renderer.root.findByProps({ 'data-testid': 'goal-surface-stage-watch' }).props.onClick());
+  assert.ok(buttonSaying(renderer, t('common.retry')));
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-surface-regenerate' }).length, 0);
+});
+
+const treeLayout = spec([
+  { id: 'root', type: 'Stack', children: ['tree', 'packs'] },
+  { id: 'tree', type: 'AcceptanceTreeCard', tree: { $bind: '/acceptanceTree' }, compact: true },
+  { id: 'packs', type: 'VerifyTreeExplorer', mounted: { $bind: '/mountedVerifyTree' } },
+]);
+
+function reviewTrees() {
+  const trees = projectSurfaceTrees('g', {
+    goal_acceptance_contract: { acceptance_tree: {
+      schema_version: 'loopx_goal_acceptance_tree_v0', revision: 7,
+      capability_profile: { paired_abba_active: true },
+      gates: [
+        ...Array.from({ length: 6 }, (_, i) => ({ id: 'check' + i, verdict: 'passed' })),
+        { id: 'recall', title: 'Recall below target', verdict: 'failed', check_argv: ['verify'] },
+      ],
+      metrics: [{ id: 'latency', title: 'Latency', unit: 'ms', ratchet: { baseline_value: 12, best_value: 8 },
+        history: [
+          { value: 12, status: 'promoted' }, { value: 8, status: 'promoted' },
+          { value: 3, status: 'diagnostic_only', failing_gate_ids: ['recall'] },
+        ] }],
+      pending_owner_gate: { gate_id: 'owner', reason: 'Review threshold' },
+    } },
+    mounted_verify_tree: { schema_version: 'mounted_verify_tree_explorer_v0',
+      public_pack: { pack_id: 'public-checks', suites: [{ id: 'baseline', domain: 'logic' }] },
+      external_packs: [{ pack_id: 'extra', tiers: ['L2'], bound_gate_id: 'recall', bound_gate_verdict: 'failed',
+        suites: [{ id: 'coverage', domain: 'retrieval', path: 'cases/coverage', sha256_verified: true }] },
+        { pack_id: 'other' }], unbound_external_pack_ids: ['other'] },
+  });
+  return JSON.parse(JSON.stringify({ ...stageEnvelope('g', 'review', treeLayout).dataModel, ...trees }));
+}
+
+test('tree components reject forged bindings, write controls and malformed readbacks', () => {
+  assert.deepEqual(validateA2UISurface(treeLayout), []);
+  for (const [index, fields] of [
+    [1, { tree: { $bind: '/mountedVerifyTree' } }], [1, { compact: 'false' }], [1, { props: { writable: true } }],
+    [1, { tree: { revision: 5 } }], [1, { onResolveOwnerGate: 'approve' }], [1, { props: { onRunTree: 'run-tree' } }],
+    [2, { mounted: { $bind: '/mountedVerifyTree/externalPacks' } }], [2, { compact: false }],
+    [2, { onBindMountedPacks: true }], [2, { actions: [{ actionId: 'advance_stage' }] }],
+  ] as const) {
+    const components = treeLayout.components.map((c, i) => index === i ? { ...c, ...fields } : c);
+    assert.ok(codes({ ...treeLayout, components }).includes('field_shape'));
+  }
+  for (const actionId of ['resolve-tree-gate', 'bind-mounted-packs', 'run-tree']) {
+    assert.ok(codes({ ...treeLayout, components: [{ id: 'root', type: 'ActionBar', actions: [{ actionId }] }] }).includes('action_not_allowed'));
+  }
+  const data = reviewTrees();
+  assert.deepEqual(validateGoalSurfaceDataModel(data), []);
+  const { acceptanceTree, mountedVerifyTree } = data;
+  for (const patch of [
+    { acceptanceTree: { ...acceptanceTree, gates: Array(65).fill(acceptanceTree.gates[0]) } },
+    { acceptanceTree: { ...acceptanceTree, metrics: [{ ...acceptanceTree.metrics[0], history: [null] }] } },
+    { mountedVerifyTree: { ...mountedVerifyTree, externalPacks: Array(17).fill(mountedVerifyTree.externalPacks[0]) } },
+    { mountedVerifyTree: { ...mountedVerifyTree, publicPack: { ...mountedVerifyTree.publicPack, repository: '/private/repo' } } },
+  ]) assert.ok(validateGoalSurfaceDataModel({ ...data, ...patch }).length);
+});
+
+test('a ready event replaces the review layout with native ratchet and pack widgets without write authority', async context => {
+  context.after(unmountAll);
+  const api = new Api('');
+  let next: unknown = stageEnvelope('g', 'review', stageSpec('old', 'Old layout'));
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  context.mock.method(api, 'getGoalSurface', async () => next);
+  context.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g' }));
+  const element = (revision?: number) => React.createElement(GoalSurfaceRenderer, {
+    api, goalId: 'g', reader: { goal, tree: null, onOpen() {} }, onClassic() {},
+    surfaceEvent: revision ? { goalId: 'g', stage: 'review', revision, status: 'ready', source: 'agent_override' } : undefined,
+  });
+  const renderer = await render(element());
+  await settle();
+  assert.match(says(renderer.root), /Old layout/);
+  next = { ...stageEnvelope('g', 'review', treeLayout), revision: 2, stateHash: 'new', overrideStateHash: 'old', dataModel: reviewTrees() };
+  await act(async () => renderer.update(element(2)));
+  await settle();
+  const root = renderer.root;
+  const card = root.findByProps({ 'data-testid': 'acceptance-tree-card' });
+  assert.match(card.props.className, /is-compact/);
+  assert.match(card.findByProps({ className: 'curve-ratchet' }).props.d, /^M .* H .* V /);
+  assert.equal(card.findAllByType('circle').length, 3);
+  assert.equal(card.findByProps({ 'data-testid': 'acceptance-tree-gates' }).findAllByType('li').length, 4);
+  assert.ok(says(card).includes(t('loopx.accept.tree.badgeAbba')));
+  assert.ok(says(card).includes(t('loopx.accept.tree.m1Voided', 1)));
+  assert.match(says(card), /Review threshold/);
+  assert.match(says(card), /Recall below target/);
+  const explorer = root.findByProps({ 'data-testid': 'unified-verify-tree-explorer' });
+  assert.match(says(explorer), /public-checks.*logic.*baseline/);
+  assert.match(says(explorer), /extra.*retrieval.*coverage/);
+  assert.equal(root.findByProps({ className: 'gs-canvas' }).findAllByType('button').length, 0);
+  assert.ok(says(root).includes(t('a2ui.source.stale')));
+  assert.doesNotMatch(says(root), /Old layout/);
+  next = stageEnvelope('g', 'review', treeLayout);
+  await act(async () => renderer.update(element(3)));
+  await settle();
+  assert.ok(says(root).includes(t('a2ui.acceptance.unavailable')));
+  assert.ok(says(root).includes(t('a2ui.verify.unavailable')));
+  assert.doesNotMatch(says(root), /Review threshold|public-checks/);
+});
+
+for (const customTitle of [true, false]) test('a stored layout rebinds live Goal fields once with ' +
+  (customTitle ? 'custom headings' : 'bound headings'), async context => {
+  context.after(unmountAll);
+  const api = new Api('');
+  const layout = spec([
+    { id: 'root', type: 'Stack', children: ['progress', 'tasks'] },
+    { id: 'progress', type: 'StatusBanner', title: bind(customTitle ? '/goal/title' : '/goal/status'), subtitle: bind('/goal/recommendedAction') },
+    { id: 'tasks', type: 'Checklist', title: customTitle ? 'Review queue' : bind('/goal/todoProgress'), items: bind('/checklist') },
+  ]);
+  const stored = stageEnvelope('g', 'explore', layout);
+  const current = detail({ goalId: 'g' });
+  context.mock.method(api, 'getGoalDetail', async () => structuredClone(current));
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  context.mock.method(api, 'getGoalSurface', async () => ({ ...stored, generation: { status: 'idle' } }));
+  const generate = context.mock.method(api, 'generateGoalSurface', async () => assert.fail('reading must not call the Agent'));
+  const page = (refreshKey: number) => React.createElement(GoalSurfaceRenderer, { api, goalId: 'g', refreshKey, onClassic() {} });
+  const renderer = await render(page(0));
+  await settle();
+  assert.equal(says(renderer.root).match(/1\/3/g)?.length, 1);
+  assert.equal(says(renderer.root).split(t('loopx.goalsPage.filterNeedsYou')).length, 2);
+  assert.match(says(renderer.root), /Pick a direction/);
+  current.nextAction = 'Verify signatures';
+  current.agentTodos = { total: 2, done: 2, open: 0, complete: true,
+    items: [{ id: 'a1', status: 'verified', text: 'Original task', evidence: 'PR #42 accepted' }] };
+  await act(async () => renderer.update(page(1)));
+  await settle();
+  const shown = says(renderer.root);
+  assert.equal(shown.match(/2\/3/g)?.length, 1);
+  if (customTitle) assert.match(shown, /Review queue/);
+  assert.match(shown, /Verify signatures/);
+  assert.ok(shown.includes('PR #42 accepted') && shown.indexOf('PR #42 accepted') < shown.indexOf('Original task'));
+  assert.doesNotMatch(shown, /Pick a direction|Reproduce the bug/);
+  assert.equal(renderer.root.findAllByProps({ type: 'checkbox' }).length, 0);
+  assert.equal(generate.mock.callCount(), 0);
+});
+
+test('the default reader pins progress above the synthesized layout, drafts a single row and reads renewed Core evidence', async context => {
+  context.after(unmountAll);
+  const api = new Api('');
+  const current = detail({ goalId: 'g', title: goal.title, status: 'connected_without_run', waitingOn: null, monitors: [],
+    recommendedAction: null, userTodos: { items: [], total: 0, open: 0, done: 0, complete: true },
+    agentTodos: { items: [{ id: 't', text: '[P1] 推进目标直到满足：Proposal', status: 'open' }],
+      total: 1, open: 1, done: 0, complete: true },
+  });
+  const make = (id: string, status: 'failed' | 'running' | 'idle' | 'completed') => ({
+    id, title: id, status, agent: 'dev', model: null, updatedAt: 'now', settledAt: null,
+    errorMessage: status === 'failed' ? 'Export timed out' : null,
+    resultSummary: status === 'idle' ? 'Screenshots ready' : null, awaitingReview: status === 'idle',
+  });
+  const items = [make('Sync', 'running'), make('Preview', 'idle'), make('Export', 'failed'), make('Index', 'completed')];
+  const executionTasks = { items, total: 4, completed: 1, awaitingReview: 1, failed: 1, running: 1, updatedAt: 'now' };
+  const model = { goal: { id: 'g', title: goal.title }, deliveryChecks: [], executionTasks,
+    latestProgress: 'Testing export', ...projectSurfaceTrees('g', { acceptanceRead: true }) };
+  const envelope = { ...stageEnvelope('g', 'explore', valid()), source: 'synthesized' };
+  let data = model;
+  context.mock.method(api, 'getGoalDetail', async () => current);
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  context.mock.method(api, 'getGoalSurface', async () => ({ ...envelope, dataModel: data }));
+  const drafts: string[] = [];
+  const view = (refreshKey: number) => React.createElement(GoalItemActions.Provider, { value: { discuss: text => drafts.push(text) } },
+    React.createElement(GoalSurfaceRenderer, { api, goalId: 'g', reader: { goal, tree: null, onOpen() {} }, refreshKey, onClassic() {} }));
+  const page = await render(view(0));
+  const hero = () => says(page.root.findByProps({ className: 'gs-hero' }));
+  const focus = () => says(page.root.findByProps({ className: 'gs-focus' }));
+  assert.match(hero(), /Testing export/);
+  assert.match(hero(), /1\/4/);
+  assert.doesNotMatch(hero() + focus(), /已关联|待办 0\/1|拆出一个/);
+  assert.match(focus(), /Export/);
+  const tree = page.root.findByProps({ 'data-testid': 'goal-delivery' });
+  assert.match(says(tree), /Export timed out/);
+  assert.match(says(tree), /Screenshots ready/);
+  assert.match(says(tree), /尚未挂载/);
+  const discussion = tree.findByProps({ 'data-group': 'awaitingReview' }).findByProps({ className: 'goal-discuss' });
+  assert.deepEqual(drafts, []);
+  await act(async () => discussion.props.onClick());
+  assert.equal(drafts.length, 1);
+  assert.match(drafts[0], /Preview.*待验收/);
+  data = { ...model, executionTasks: { ...executionTasks, items: items.slice(0, 2), total: 2, completed: 0, failed: 0 } };
+  await act(async () => page.update(view(1)));
+  assert.match(focus(), /验收.*Preview/);
+  data = { ...model, executionTasks: { ...executionTasks, items: items.slice(0, 1), total: 1, completed: 0, failed: 0, awaitingReview: 0 } };
+  await act(async () => page.update(view(2)));
+  assert.match(focus(), /跟进.*Sync/);
+  data = { ...data, ...reviewTrees(), goal: model.goal };
+  await act(async () => page.update(view(3)));
+  assert.equal(page.root.findByProps({ 'data-testid': 'acceptance-tree-gates' }).findAllByType('li').length, 7);
+  assert.equal(page.root.findAllByProps({ 'data-testid': 'unified-verify-tree-explorer' }).length, 1);
+  assert.match(focus(), new RegExp(t('loopx.home.owner')));
+  assert.ok(validateGoalSurfaceDataModel({ ...model, latestProgress: '/data00/example/test' }).length);
+  assert.ok(validateGoalSurfaceDataModel({ ...model, executionTasks: { ...executionTasks, items: Array(21).fill(items[0]) } }).length);
+});
+
+test('a sparse reader keeps task context behind one disclosure and only drafts from an explicit click', async test => {
+  test.after(unmountAll);
+  const api = new Api('');
+  const title = '/workspace/demo/docs/HANDOFF.md Review the release';
+  const raw = '[P1] 推进目标：' + title;
+  const short = '/workspace/demo/docs/HANDOFF.md Review…';
+  const current = detail({ goalId: 'g', title: short, status: 'connected_without_run', waitingOn: null, monitors: [],
+    recommendedAction: raw, userTodos: { items: [], total: 0, open: 0, done: 0, complete: true },
+    agentTodos: { items: [{ id: 'task', text: raw, status: 'open' }], total: 1, open: 1, done: 0, complete: true },
+  });
+  test.mock.method(api, 'getGoalDetail', async () => current);
+  test.mock.method(api, 'listStitchLoops', async () => []);
+  test.mock.method(api, 'getGoalSurface', async () => synthesizeLocalGoalSurface(current, 'explore'));
+  const generate = test.mock.method(api, 'generateGoalSurface', async () => assert.fail('unexpected generation'));
+  const drafts: string[] = [];
+  const page = await render(React.createElement(GoalItemActions.Provider, { value: { discuss: text => drafts.push(text) } },
+    details({ goalId: 'g', goal: { ...goal, title: short, objective: title }, threads: [], directReader: true, surfaceApi: api, onBrowseFiles() {} })));
+  await settle();
+  const reader = page.root.findByProps({ className: 'gs-overview' });
+  assert.equal(says(reader.findByType('h1')), 'HANDOFF.md Review the release');
+  assert.equal(reader.findAllByProps({ className: 'gs-banner' }).length, 0);
+  assert.doesNotMatch(says(reader.findByProps({ className: 'gs-focus' })), /HANDOFF|workspace|\[P1\]/);
+  const row = reader.findByProps({ className: 'gs-check-text' });
+  assert.equal(row.type, 'details');
+  assert.ok(!row.props.open && says(row).includes(raw));
+  assert.doesNotMatch(says(row.findByType('summary')), /workspace|HANDOFF|\[P1\]/);
+  assert.equal(reader.findAllByProps({ className: 'goal-discuss' }).length, 1);
+  assert.equal(drafts.length, 0);
+  await act(async () => row.findByProps({ className: 'goal-discuss' }).props.onClick());
+  assert.match(drafts[0], /HANDOFF.md/);
+  const idea = reader.findByProps({ className: 'gs-ideas' }).findAllByType('button')[0];
+  await act(async () => idea.props.onClick());
+  assert.ok(drafts[1].includes(says(idea)));
+  assert.equal(generate.mock.callCount(), 0);
+});
+
+test('only a fresh, matching reflection supplies a comparison baseline, even with a rolling history', async test => {
+  test.after(unmountAll);
+  const watch = { beforeValue: 186, afterValue: 42, cycleId: 'c1', verdict: 'improved', freshness: 'fresh' } as const;
+  for (const cycleId of ['c1', 'other']) {
+    const data = { ...dataModel({ unit: 'ms', target: 80, current: 42, history: [90, 42], watch }),
+      loop: { id: 'p95', template: 'custom', autonomyMode: 'observe', state: 'watching', cycleId, cycleStage: null } };
+    const view = await render(canvas({ surface: metricSurface(), ctx: context(data) }));
+    const reading = says(view.root.findByProps({ className: 'gs-metric-num' }));
+    assert.equal(reading, '42');
+    if (cycleId === 'c1') assert.match(says(view.root), /↓ 77\.4%.*186 ms/);
+    else assert.doesNotMatch(says(view.root), /77\.4|186 ms/);
+  }
+});
+
+test('briefing takes precedence over exploration, rebinds live counts and only drafts the chosen discussion', async context => {
+  context.after(unmountAll);
+  const api = new Api('');
+  const layout = spec([
+    { id: 'root', type: 'Stack', children: ['headline', 'live', 'track', 'matrix', 'deck'] },
+    { id: 'headline', type: 'StatusBanner', title: 'Export ready for review', subtitle: 'Confirm rollout', tone: 'warning' },
+    { id: 'live', type: 'MetricCard', label: 'Completed', value: bind('/executionTasks/completed') },
+    { id: 'track', type: 'MilestoneTrack', title: 'Stages', subtitle: 'One release', items: [
+      { title: 'Batch export', status: 'done', summary: 'Measured', badge: 'Merged', ref: 'PR #42' },
+      { title: 'Pilot', status: 'active' }, { title: 'Docs', status: 'pending' }, { title: 'Upload', status: 'blocked' },
+    ] },
+    { id: 'matrix', type: 'ComparisonMatrix', title: 'Timing', columns: ['Before', 'After'],
+      rows: [{ label: 'Runtime', cells: ['8s', '2s'], highlight: 'positive', badge: 'Faster' }] },
+    { id: 'deck', type: 'InsightDeck', title: 'Decisions', items: [
+      { kind: 'conclusion', title: 'Export accelerated' }, { kind: 'risk', title: 'Upload paused' },
+      { kind: 'decision', title: 'Expand the pilot?', detail: 'Choose a cohort', actionPrompt: 'Review the pilot', actionLabel: 'Discuss rollout' },
+    ] },
+  ]);
+  const stored = stageEnvelope('g', 'explore', layout);
+  context.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g' }));
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  let completed = 7;
+  context.mock.method(api, 'getGoalSurface', async () => ({
+    ...stored, revision: 5, authoredBy: 'writer', dataModel: { ...stored.dataModel, latestProgress: 'Verbose raw progress',
+      executionTasks: { total: 10, completed, running: 0, failed: 0, awaitingReview: 10 - completed, updatedAt: 'now', items: [] } },
+  }));
+  const drafts: string[] = [];
+  const view = (refreshKey: number, enabled = true) => React.createElement(GoalItemActions.Provider,
+    { value: enabled ? { discuss: text => drafts.push(text) } : null },
+    React.createElement(GoalSurfaceRenderer, { api, goalId: 'g', refreshKey, onClassic() {}, renderExploration: () => 'Explore instead' }));
+  const page = await render(view(0));
+  await settle();
+  const canvas = () => page.root.findByProps({ className: 'gs-agent-surface' });
+  assert.ok(page.root.findByProps({ className: 'gs-tool gs-explore' }));
+  assert.match(says(canvas()), /Export ready for review.*Batch export.*PR #42.*Timing.*Runtime.*8s.*2s.*Expand the pilot.*Choose a cohort/);
+  assert.doesNotMatch(says(page.root), /Explore instead|Verbose raw progress/);
+  assert.equal(canvas().findAllByProps({ className: 'gs-attribution' }).length, 3);
+  assert.equal(says(canvas().findByProps({ className: 'gs-metric-num' })), '7');
+  assert.match(says(page.root.findByProps({ className: 'gs-caption' })), /r5 \(writer\)/);
+  assert.deepEqual(drafts, []);
+  await act(async () => canvas().findAllByProps({ className: 'gs-track-discuss' })[0].props.onClick());
+  await act(async () => buttonSaying(page, 'Discuss rollout').props.onClick());
+  assert.deepEqual(drafts, [t('loopx.tasks.about', 'Batch export · PR #42', t('loopx.tasks.state.done')), 'Review the pilot']);
+  completed = 9;
+  await act(async () => page.update(view(1, false)));
+  await settle();
+  assert.equal(says(canvas().findByProps({ className: 'gs-metric-num' })), '9');
+  assert.equal(canvas().findAllByProps({ className: 'gs-track-discuss' }).length, 0);
+  assert.doesNotMatch(says(canvas()), /Discuss rollout/);
 });

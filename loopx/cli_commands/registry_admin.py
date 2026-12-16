@@ -20,9 +20,11 @@ from ..control_plane.runtime.runtime_projection_route import resolve_goal_source
 from ..file_lock import lock_timeout_error_fields
 from ..global_registry import sync_project_registry_to_global
 from ..history import load_registry
+from ..paths import global_registry_path
 from ..registry import registry_goals
 from ..registry_writability import probe_registry_write_path
 from ..thread_agent_binding import (
+    AgentNotRegisteredError,
     bind_thread_agent_in_registry,
     resolve_thread_agent_binding,
     unbind_thread_agent_in_registry,
@@ -253,6 +255,12 @@ def register_agent_via_source_registry(
         goal_id=goal_id,
         undeclared_runtime_root=global_path.parent,
     )
+    if route["status"] == "source_registry":
+        # Chat may keep its sessions under a different runtime. Refresh the
+        # projection that supplied the Goal, never a sibling Chat registry.
+        global_path = Path(route["invoked_registry"])
+        if global_path != global_registry_path(global_path.parent):
+            raise ValueError("agent registration requires the canonical shared registry")
     source_registry_path = Path(route["source_registry"])
     if route["status"] == "global_runtime" or source_registry_path == global_path.resolve():
         raise ValueError(
@@ -963,6 +971,8 @@ def handle_registry_admin_command(
                 "error": str(exc),
                 **lock_timeout_error_fields(exc),
             }
+            if isinstance(exc, AgentNotRegisteredError):
+                payload["error_kind"] = exc.error_kind
         print_payload(payload, args.format, render_register_agent_markdown)
         return 0 if payload.get("ok") else 1
 

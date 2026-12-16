@@ -14,7 +14,7 @@ from loopx.capabilities.machine_configuration.builtins import build_builtin_mach
 from loopx.capabilities.configuration_ui import build_capability_configuration_catalog
 from loopx.capabilities.machine_configuration.goal_storage import normalize_goal_storage_defaults
 from loopx.control_plane.effect_runtime import restart_effect_runtime
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, run_json_cli_inprocess
 
 
 @pytest.fixture
@@ -34,10 +34,16 @@ def environment(tmp_path, monkeypatch):
         }
         config.write_text(json.dumps({"schema_version": "loopx_machine_configuration_v0", "namespaces": {
             "goal_storage": defaults}}))
-    def bootstrap(goal="first", *extra, expected_code=0):
-        result = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--registry", str(project / ".loopx/registry.json"),
-            "--runtime-root", str(runtime), "--format", "json", "bootstrap", "--project", str(project), "--goal-id", goal,
-            "--objective", "Validate a new project", "--no-global-sync", *extra], capture_output=True, text=True, timeout=60)
+    def bootstrap(goal="first", *extra, expected_code=0, in_process=False):
+        registry = project / ".loopx/registry.json"
+        command = ["bootstrap", "--project", str(project), "--goal-id", goal,
+                   "--objective", "Validate a new project", "--no-global-sync", *extra]
+        if in_process:
+            code, payload = run_json_cli_inprocess(*command, registry_path=registry, runtime_root=runtime)
+            assert code == expected_code, payload
+            return payload
+        result = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
+            "--runtime-root", str(runtime), "--format", "json", *command], capture_output=True, text=True, timeout=60)
         assert result.returncode == expected_code, result.stdout + result.stderr
         return json.loads(result.stdout)
     def marker(goal="first"):

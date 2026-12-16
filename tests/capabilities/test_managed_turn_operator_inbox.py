@@ -15,6 +15,28 @@ from test_native_steward_turn_host import cli, managed_fixture
 steward = steward_fixture
 
 
+def _read_pages(opening):
+    reader = opening["command"]
+    raw = bytearray()
+    while reader:
+        part = json.loads(subprocess.check_output(shlex.split(reader), timeout=30))
+        assert part["ok"] and part["sha256"] == opening["sha256"]
+        assert part["offset"] == len(raw)
+        raw.extend(part["content"].encode())
+        assert len(raw) == (part["total_bytes"] if part["eof"] else part["next_offset"])
+        reader = None if part["eof"] else part["next_command"]
+    assert hashlib.sha256(raw).hexdigest() == opening["sha256"].removeprefix("sha256:")
+    return json.loads(raw)
+
+
+def _worker_inbox(prompt):
+    """Resolve only the Inbox actually offered to this worker, including a paged opening."""
+    _, marker, body = prompt.partition("# Manager Inbox\n")
+    assert marker
+    opening = json.loads(body.split("\n```json\n", 1)[1].split("\n```", 1)[0])
+    return json.dumps(_read_pages(opening) if opening.get("read_complete") is False else opening)
+
+
 def _deliver(runtime, actor, *, allow_workspace=False):
     registry = json.loads(runtime.registry_path.read_text())
     goal = next(row for row in registry["goals"] if row["id"] == actor["goal_id"])
@@ -58,7 +80,7 @@ def test_required_read_reaches_the_worker_without_writable_control_state(steward
         assert not result["response"]["native_loopx"]["effects"]["quota_spent"]
     else:
         assert invocation["sandboxPolicy"]["type"] == "workspaceWrite"
-    text = invocation["input"][0]["text"]
+    text = _worker_inbox(invocation["input"][0]["text"])
     assert incoming["request_id"] in text
     assert "Compare both readings against the independent receipt" in text
     replay, _ = service.submit(sid, agent_id=agent, operation_id="check-inbox", todo_id=None if replan else todo)
@@ -111,7 +133,7 @@ def test_choice_sees_only_the_bounded_incoming_agenda_before_worker_read(
     assert incoming["request_id"] in selection and "Check the retained artifact" in selection
     assert facts["incoming_delegations"]["items"][0]["step"] == "assess_request"
     assert "Compare both readings against the independent receipt" not in selection
-    assert "Compare both readings against the independent receipt" in task
+    assert "Compare both readings against the independent receipt" in _worker_inbox(task)
     assert first != second and second in task
 
 
@@ -125,13 +147,28 @@ def _with_actions(runtime, actions, *, kind="validated_completion"):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("env_offline, host_config, expected_network", [
+    (False, {}, True),
+    (True, {}, False),
+    (False, {"default_permissions": "isolated", "permissions": {"isolated": {"network": {"enabled": False}}}}, False),
+])
 def test_managed_receiver_can_act_on_the_request_delivered_to_this_turn(
-    steward, tmp_path, monkeypatch, provider,
+    steward, tmp_path, monkeypatch, provider, env_offline, host_config, expected_network,
 ):
     from loopx.capabilities.manager_context.tracking import query
 
     service, session, actor, todo, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     _, runtime, *_ = steward
+    fake = Path(runtime.codex_bin)
+    fake.write_text(fake.read_text().replace('    elif method == "turn/start":',
+        f'    elif method == "config/read":\n        result = {{"config": {host_config!r}}}\n    elif method == "turn/start":'))
+    # Only the scripted transport observes this simulated host capability.
+    from loopx.capabilities.native_chat import codex_adapter
+
+    if env_offline:
+        monkeypatch.setenv("LOOPX_OFFLINE", "1")
+    else:
+        monkeypatch.setattr(codex_adapter, "host_network_sandbox_disabled", lambda: False)
     incoming = _deliver(runtime, actor, allow_workspace=True)
     rid = incoming["request_id"]
     private_reason = "The current check also verifies the retained source."
@@ -147,7 +184,9 @@ def test_managed_receiver_can_act_on_the_request_delivered_to_this_turn(
     assert result["response"]["native_loopx"]["status"] == "committed"
     call, = [call["params"] for line in capture.read_bytes()[before:].splitlines()
              if (call := json.loads(line))["method"] == "turn/start"]
-    assert call["sandboxPolicy"]["networkAccess"] is False
+    assert call["sandboxPolicy"]["networkAccess"] is expected_network
+    assert f"networkAccess={json.dumps(expected_network)}" in call["input"][0]["text"]
+    assert "default_permissions" not in call["sandboxPolicy"]
     assert str(runtime.coordination_runtime_root) not in call["sandboxPolicy"]["writableRoots"]
     assert "inbox_actions" in call["input"][0]["text"]
     assert result["response"]["native_loopx"]["receiver_followthrough"] == {
@@ -198,7 +237,9 @@ def test_replan_can_return_an_adopted_request_after_reopening_the_session(stewar
     second, _ = service.submit(sid, agent_id=agent, operation_id="return-on-replan")
     native = finish(runtime, second)["response"]["native_loopx"]
     assert native["status"] == "stopped" and not native["effects"]["quota_spent"]
-    assert b"Compare both readings against the independent receipt" in capture.read_bytes()[before:]
+    calls = [json.loads(line) for line in capture.read_bytes()[before:].splitlines()]
+    prompt, = [call["params"]["input"][0]["text"] for call in calls if call["method"] == "turn/start"]
+    assert "Compare both readings against the independent receipt" in _worker_inbox(prompt)
     assert native["receiver_followthrough"] == {"decisions": 0, "linked": 0, "queued": 1, "unconfirmed": 0}
     row, = query(runtime.coordination_runtime_root, runtime.registry_path, goal_ids=[goal],
                  owner_scope=True, request_id=rid)["rows"]
@@ -541,15 +582,5 @@ def test_private_capture_reads_the_complete_snapshot_without_reopening_inbox(ste
     prompt = inbox.managed_inbox_read(actor=actor, **scope)
     opening = json.loads(prompt.split("\n```json\n")[1].split("\n```")[0])
     assert "original Inbox command" not in opening["instruction"]
-    reader = opening["command"]
-    raw = bytearray()
-    while reader:
-        part = json.loads(subprocess.check_output(shlex.split(reader), timeout=30))
-        assert part["ok"] and part["sha256"] == opening["sha256"]
-        assert part["offset"] == len(raw)
-        raw.extend(part["content"].encode())
-        assert len(raw) == (part["total_bytes"] if part["eof"] else part["next_offset"])
-        reader = None if part["eof"] else part["next_command"]
-    assert hashlib.sha256(raw).hexdigest() == opening["sha256"].removeprefix("sha256:")
-    assert json.loads(raw) == {"pages": [first, second]}
+    assert _read_pages(opening) == {"pages": [first, second]}
     assert calls == [None, "next"]

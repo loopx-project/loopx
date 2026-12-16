@@ -1719,6 +1719,8 @@ def test_project_filesystem_scope_is_verified_on_start_resume_and_pinned_per_tur
         assert Path(env["CODEX_HOME"]) != tmp_path / "account-codex"
         environment = params["config"]["shell_environment_policy"]
         assert environment["inherit"] == "none"
+        assert session.bulk_context_reader is verify_managed_reader
+        assert params["config"].get("tool_output_token_limit") == (20000 if verify_managed_reader else None)
         transport_key = "LOOPX_EFFECT_RUNTIME_TRANSPORT"
         assert environment["include_only"] == ["PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] + (
             [transport_key] if verify_managed_reader else []

@@ -10,7 +10,7 @@ from typing import Required, TypedDict, cast
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
 from ...feedback import validate_local_control_text
 from ...file_lock import exclusive_cross_runtime_file_lock
-from ...history import load_index, load_registry
+from ...history import load_index_snapshot, load_registry
 from ...registry import registry_goals
 from ...state_projection import active_state_next_action_entries
 from ..agents.agent_lane_recommendation import build_agent_lane_next_action
@@ -43,6 +43,7 @@ class RefreshPlanningSource:
     events: list[dict[str, object]]
     todo_fields: dict[str, object]
     canonical_snapshot: dict[str, object]
+    staged_successor_id: str | None = None
 
 
 class LaneRecommendationContext(TypedDict, total=False):
@@ -134,15 +135,18 @@ def recommendation_source_context(
 
 
 def recommendation_runs(runtime_root: Path, goal_id: str) -> list[dict[str, object]]:
-    rows, _ = load_index(runtime_root / "goals" / goal_id / "runs" / "index.jsonl")
-    return [
-        dict(row)
-        for _, row in sorted(
-            enumerate(rows),
-            key=lambda item: (*chronology_key(item[1].get("generated_at")), item[0]),
-            reverse=True,
-        )
-    ]
+    # Resolve overlays across the entire journal before filtering. Decisions
+    # bind to recorded paths, independent of current artifact availability.
+    rows = load_index_snapshot(
+        runtime_root / "goals" / goal_id / "runs" / "index.jsonl",
+        include_artifact_status=False,
+    ).records
+    # Stable sort in reverse source order keeps the later run first on ties.
+    return sorted(
+        (row for row in reversed(rows) if "recommended_action_resolution" in row),
+        key=lambda row: chronology_key(row.get("generated_at")),
+        reverse=True,
+    )
 
 
 def recommendation_run_decision(row: Mapping[str, object]) -> dict[str, object] | None:

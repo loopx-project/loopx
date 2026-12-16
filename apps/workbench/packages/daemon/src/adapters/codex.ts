@@ -1,6 +1,6 @@
 import { CodexVoiceTransport, peerTransport } from './codex-realtime.js';
 import type { VoiceContext, VoiceTransport } from '../voice-sessions.js';
-import type { SessionHooks } from './types.js';
+import type { SessionHooks, SubagentObservation } from './types.js';
 import { nativeQuestions } from './questions.js';
 import type { WorkMode } from './types.js';
 import { CodexUsage } from './usage.js';
@@ -25,6 +25,7 @@ import { configDirectory, findSessionFile, quoteArg } from './session-location.j
 import { codexSystemPromptMeta, scanJsonl } from './system-prompt.js';
 import { installTomlMcpServer, removeTomlMcpServer, tomlMcpServers } from '../mcp-format.js';
 import { JsonRpcPeer, RpcError } from './jsonrpc.js';
+import { CodexLiveSubagentStore, mergeObservedCodexSubagents, observeCodexSubagentsFromDisk, projectCodexCollabEnd, projectCodexCollabStart } from './codex-subagents.js';
 import type {
   AgentAdapter,
   AgentSession,
@@ -152,6 +153,9 @@ function fileChangeTitle(item: any): string {
  */
 export function mapCodexItemStart(item: any): EmittedEvent | null {
   switch (item?.type) {
+    case 'collabAgentToolCall':
+    case 'collab_tool_call':
+      return projectCodexCollabStart(item);
     case 'contextCompaction':
       return { type: 'context.compaction', data: { id: item.id, status: 'in_progress' } };
     case 'commandExecution':
@@ -219,14 +223,26 @@ export function mapCodexItemStart(item: any): EmittedEvent | null {
 export function mapCodexItemEnd(item: any): EmittedEvent | null {
   const base = { id: item?.id };
   switch (item?.type) {
+    case 'collabAgentToolCall':
+    case 'collab_tool_call':
+      return projectCodexCollabEnd(item);
     case 'contextCompaction':
       return { type: 'context.compaction', data: { ...base, status: 'completed' } };
     case 'commandExecution': {
-      const failed = item.status !== 'completed' || (typeof item.exitCode === 'number' && item.exitCode !== 0);
-      const output = [item.aggregatedOutput, failed && typeof item.exitCode === 'number' ? `(exit ${item.exitCode})` : null]
+      const exitCode = typeof item.exitCode === 'number' && Number.isFinite(item.exitCode) ? Math.trunc(item.exitCode) : undefined;
+      const failed = item.status !== 'completed' || (exitCode !== undefined && exitCode !== 0);
+      const output = [item.aggregatedOutput, failed && exitCode !== undefined ? `(exit ${exitCode})` : null]
         .filter((s): s is string => typeof s === 'string' && s.length > 0)
         .join('\n');
-      return { type: 'tool.end', data: { ...base, status: failed ? 'failed' : 'completed', ...(output ? { output } : {}) } };
+      return {
+        type: 'tool.end',
+        data: {
+          ...base,
+          status: failed ? 'failed' : 'completed',
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(output ? { output } : {}),
+        },
+      };
     }
     case 'fileChange': {
       const diffs = (item.changes ?? []).map(codexDiff).filter(Boolean);
@@ -535,11 +551,18 @@ class CodexSession implements AgentSession {
     private readonly computer?: BrowserComputer,
     /** Send image bytes when this server's CDN upload references are unusable. */
     private readonly inlineImages = false,
+    private readonly onCollabItem?: (item: unknown, phase: 'started' | 'completed') => void,
   ) { this.defaultModel = initialModel ?? ''; this.defaultEffort = initialEffort ?? null; }
 
   /** Called by the peer for every notification. Ignores anything about another thread. */
   onNotification(method: string, params: any): void {
     if (params?.threadId !== undefined && params.threadId !== this.agentSessionId) return;
+    const collabItem = params?.item?.type === 'collabAgentToolCall' || params?.item?.type === 'collab_tool_call'
+      ? params.item : undefined;
+    if ((method === 'item/started' || method === 'item/completed') && collabItem) {
+      const sender = collabItem.senderThreadId ?? collabItem.sender_thread_id;
+      if (sender !== undefined && sender !== null && sender !== '' && sender !== this.agentSessionId) return;
+    }
     const nativeId = params?.turnId ?? (method === 'turn/started' || method === 'turn/completed' ? params?.turn?.id : undefined);
     if (nativeId && this.finishedTurns.has(String(nativeId))) return;
     if (method.startsWith('thread/realtime/')) {
@@ -603,6 +626,7 @@ class CodexSession implements AgentSession {
         this.finishGoalIfIdle();
         break;
       case 'item/started': {
+        if (collabItem) this.onCollabItem?.(collabItem, 'started');
         if (params?.item?.type === 'agentMessage' && typeof params.item.id === 'string') {
           this.messageSoFar.set(params.item.id, '');
         }
@@ -614,6 +638,7 @@ class CodexSession implements AgentSession {
         break;
       }
       case 'item/completed': {
+        if (collabItem) this.onCollabItem?.(collabItem, 'completed');
         if (params?.item?.type === 'agentMessage' && typeof params.item.text === 'string'
           && typeof params.item.id === 'string') {
           const id = params.item.id;
@@ -1137,6 +1162,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
   };
 
   private modelProbe: Promise<ModelOption[]> | null = null;
+  private readonly liveSubagents = new CodexLiveSubagentStore();
 
   constructor(
     private readonly command: string[],
@@ -1237,6 +1263,17 @@ export class CodexAppServerAdapter implements AgentAdapter {
     const sessionPath = await findSessionFile(join(configDir, 'sessions'), agentSessionId, 3, matches)
       ?? await findSessionFile(join(configDir, 'archived_sessions'), agentSessionId, 3, matches);
     return { configDir, sessionPath, ...(agentSessionId ? { resumeCommand: `env CODEX_HOME=${quoteArg(configDir)} codex resume ${quoteArg(agentSessionId)}` } : {}) };
+  }
+
+  async observeSubagents(agentSessionId: string, cwd: string): Promise<SubagentObservation> {
+    const configDir = configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd);
+    const [diskRows, liveRows] = await Promise.all([
+      observeCodexSubagentsFromDisk(configDir, agentSessionId),
+      this.liveSubagents.snapshot(agentSessionId),
+    ]);
+    // Live rows still identify those children during rotation. They cannot
+    // settle any child last observed only in the unavailable disk snapshot.
+    return { rows: mergeObservedCodexSubagents(diskRows ?? [], liveRows), complete: diskRows !== null };
   }
 
   /** The rollout's first record names who started it: `originator` (Codex Desktop, codex_cli_rs, …) and `source`. */
@@ -1474,7 +1511,8 @@ export class CodexAppServerAdapter implements AgentAdapter {
         }
       }
 
-      const session = new CodexSession(threadId, peer, opts.cwd, nativeModel, nativeEffort, this.name, computer, this.inlineImages);
+      const session = new CodexSession(threadId, peer, opts.cwd, nativeModel, nativeEffort, this.name, computer, this.inlineImages,
+        (item, phase) => this.liveSubagents.recordItem(threadId, item, phase));
       holder.session = session;
       session.onGoal = opts.onGoal;
       // An ordinary prompt can also continue a persisted native goal. Older servers omit it.

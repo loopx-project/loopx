@@ -418,6 +418,20 @@ while an older complete snapshot can still be filtered locally.
 不匹配时显示失败，可重新展开重试。新分页客户端需要配套服务端；旧版完整快照仍可在
 本地筛选。此路径不新增权限、缓存、执行入口或独立能力。
 
+A resumed local managed Codex member can receive the changes to a large
+Inbox after the host follows every cursor. Quota verifies the previous file
+and reconstructs the current view before offering a comparison. Use it only
+with the fully read base identified by its SHA-256. After compaction or any
+uncertainty, read the current full Inbox with `recovery.command` through EOF
+and verify its digest. Review each complete item and its page guidance before
+acting. A new session, Goal lifetime or grant starts cold. Small reads, other
+hosts and the standalone CLI retain their existing views.
+
+本地托管 Codex 在同一会话续跑时，宿主仍读完收件箱的所有分页。大收件箱可复用
+Quota 核验过的文件差异。只有已读完摘要匹配的上一份原文时，才能沿用未变内容。
+压缩后或有疑问时，用 `recovery.command` 读完本轮原文并核对摘要。处理前要看完整
+条目和所在页的共享说明。切换会话、目标实例或授权后重新读取全量内容。
+
 The automatic agenda is a partial read (`read_complete=false`): it cannot fulfill
 the full Inbox read or replace its requirements. Before acting, read the current
 brief and independently assess its authority, evidence and constraints. The
@@ -432,9 +446,12 @@ up to four matching incoming summaries, including any linked Todo IDs. The
 selector only proposes an eligible Todo. The host supplies the full scoped
 Inbox read before work. A private Task answer can propose up to four
 `inbox_actions` for those briefs. Each names a `request_id`. Pending requests
-need a `decision` and `reason`. A receiver can link its current Todo to an
-adopted, unversioned request with `link_current_todo`, or propose a return
-with `phase` and `reply_text`. Use `phase=decision` once for a private
+need a `decision` and `reason`. For adopted, unversioned requests, use
+`link_current_todo` for the current Todo or `related_todo_ids` for 1–16
+distinct existing Todos you own. A committed replan can name existing work
+even without a current Todo. The same Core writer as `manager-inbox link`
+checks ownership and preserves earlier links. Linking grants no work access.
+Propose a return with `phase` and `reply_text`. Use `phase=decision` once for a private
 acknowledgement. For verified progress on adopted work use `phase=conclusion`
 with `remaining_work` containing `summary` and `resume_when` (1–600 characters
 each). The managed reader supplies the full brief again for that outstanding
@@ -447,13 +464,33 @@ private owner route. Check the delivery receipt separately. On interruption
 or an uncertain write, reconcile the original receipts at the next full read.
 
 托管 Codex 轮次选题时复用 Quota 的委派摘要，最多显示四条。选题不算已读或采纳。
-执行前读取完整委派，接收方可随本轮结果提出评估、关联当前任务和回报。宿主核对本轮
+执行前读取完整委派，接收方可随本轮结果提出评估、关联任务和回报。对已采纳且无修订号的
+委派，可用 `link_current_todo` 关联当前任务，或用 `related_todo_ids` 指定自己名下
+1–16 个不同的已有任务。复盘提交后即使没有当前任务，也可以指定已有任务。两种方式
+和 `manager-inbox link` 共用 Core 的归属校验，保留已有关系，不授予执行权限。宿主核对本轮
 结果、会话授权及委派版本后才写入。主动等待时可评估，不消耗额度或关联任务。
 私聊用 `phase=decision` 确认一次接单。同伴只收 `phase=conclusion`。已采纳的工作有
 阶段成果时，用 `phase=conclusion` 回报，并在 `remaining_work` 里写明剩余工作
 `summary` 和继续条件 `resume_when`，每项 1–600 字符。下轮仍可读完整委派。宿主核对
 原回执仍为最新才追加更新，最终结论省略 `remaining_work`。排队和送达分别核验，
 中断或写入不确定时按原记录恢复。
+
+When a managed Codex worker receives a peer conclusion on a selected Todo,
+it can include a disposition in the same four private `inbox_actions`.
+Check the full result against the request and the underlying evidence. Return
+exactly `request_id`, `result_key` (use `conclusion` if omitted), `read_token`
+from that result, and `disposition` (`accepted`, `deferred` or `rejected`).
+Keep the read token out of summaries and evidence. The host records a choice
+only after matching progress or completion commits. Deferred or unreviewed
+results remain pending. Replans, waits, failed writes and replay cannot
+acknowledge a peer result. Acknowledging it leaves task acceptance unchanged.
+
+托管 Codex 成员在执行选中的 Todo 时，可以用同一组 `inbox_actions` 处理同伴回报，
+每轮总计最多四项。先对照原请求和实际证据核验完整结果，再在私有回答里填写
+`request_id`、`result_key`（缺省时填 `conclusion`）、该结果的 `read_token` 和
+`disposition`（`accepted`、`deferred` 或 `rejected`）。摘要和证据里不要写读取凭据。
+宿主只在对应工作的进展或完成记录提交后写回。延期与未评估的结果下轮仍可见。
+复盘、等待、写入失败或重放都不能确认同伴回报。确认回报不会改变任务验收状态。
 
 The progressive quota hook's required command requests the Inbox Markdown view.
 When every item on a page has the same `instruction`, `next_action` or

@@ -1,3 +1,4 @@
+import type { TurnActions } from './GoalInlineTurns';
 import { referencePreview, splitReferences, withReferences } from '../context-references';
 import { parseReferenceDraft } from '../reference-drafts';
 import { ReferenceChips } from './ContextReferences';
@@ -19,7 +20,7 @@ import { EntityJump, entityLinkLabel, type EntityTarget } from './EntityMarkdown
 import { renderTimelineOverlayEntries } from './TimelineLoopCards';
 import { usePathLinks, type AskPaths } from '../path-presence';
 import { OPTIMISTIC_THREAD_PREFIX } from '../optimistic';
-import { findPathRefs, splitAtRefs, uniquePaths, type PathRef } from '../path-refs';
+import { findMessageRefs, findPathRefs, splitAtRefs, uniquePaths } from '../path-refs';
 import { MARKDOWN_REHYPE_PLUGINS, MARKDOWN_SANITIZE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
 import { remarkLatexMath } from '../markdown-math';
 import { placeImages, stripPaths } from '../image-places';
@@ -61,6 +62,7 @@ import {
   stepCommand,
   stepTitle,
   stepStatusLabel,
+  noteImageKey,
   workHasFollowingOutput,
   workSections,
   mergeWorkEntries,
@@ -72,6 +74,7 @@ import {
   type ImageRef,
   type Item,
   type Note,
+  type NoteImage,
   type Step,
   type Thought,
   type WorkSection,
@@ -79,6 +82,7 @@ import {
 import { VoiceCloud } from './VoiceOrb';
 import { Lightbox, type LightboxImage } from './Lightbox';
 import { ImageStrip } from './ImageStrip';
+import { ImageQuoteOverlay, PictureQuotes } from './NoteImageThumb';
 import { extractWorkImagePaths } from '../work-images';
 import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
 import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconPaperclip, IconQuote, IconRead, IconSparkle, IconTray, IconWorktree } from './icons';
@@ -119,6 +123,10 @@ interface Props {
   /** Opens the "Continue in new chat" composer sheet from the reply's overflow / context menu. */
   onHandoff?: () => void;
   onQuote?: (text: string, turnId: string, threadId?: string) => void;
+  /** Quotes an image out of the conversation into the active composer. */
+  onQuoteImage?: (image: NoteImage) => void;
+  /** Maps `noteImageKey(img)` -> 1-based note index for images currently quoted in the draft. */
+  quotedImageNumbers?: Map<string, number>;
   onMessageContext?: (text: string, turnId: string, threadId?: string) => Promise<void>;
   onAskGoalSteward?: (text: string) => void;
   onHandToAssistant?: (text: string, turnId: string, threadId?: string) => Promise<void>;
@@ -168,6 +176,8 @@ interface Props {
   onOpenEntity?: (target: EntityTarget) => void;
   /** Existing local task receipts interleaved chronologically into the conversation. */
   loopOverlays?: {
+    parentThreadId?: string | null;
+    goalTurns?: Pick<TurnActions, 'control' | 'onExpand'>;
     tasks: readonly ClassifiedLoopTask[];
     agents: readonly AgentInfo[];
     onOpenChildThread: (threadId: string) => void;
@@ -187,7 +197,7 @@ const NEAR_TOP_PX = 600;
 /** Nearest scrollable container for a thread: panel scrollers first, falling back to the main page scroller. */
 const THREAD_SCROLLER = '.chat-flow, .agent-panel-body, .thread-peek-body, .side-chat-body, .scroller';
 
-export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onMessageContext, onHandToAssistant, onAskGoalSteward, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, memberThreadId, onOpenMemberThread, threads, onOpenThread, entities, onOpenEntity, loopOverlays }: Props) {
+export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onQuoteImage, quotedImageNumbers, onMessageContext, onHandToAssistant, onAskGoalSteward, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, memberThreadId, onOpenMemberThread, threads, onOpenThread, entities, onOpenEntity, loopOverlays }: Props) {
   const machineId = useReferenceMachine(historyApi?.demo ? null : historyApi);
   const sourceTitle = historyTitle ?? threads?.find(thread => thread.id === historyThreadId)?.title ?? historyThreadId ?? '';
   const [selection, setSelection] = useState<{ text: string; turnId: string } | null>(null);
@@ -236,8 +246,8 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     return client;
   }, [historyApi, historyThreadId]);
   const items = useMemo(() => loadedFiles.client === historyClient ? hydrateHistoryFiles(originalItems, loadedFiles.files) : originalItems, [originalItems, loadedFiles, historyClient]);
-  const [lightbox, setLightbox] = useState<{ url?: string; name?: string; images?: LightboxImage[]; initialIndex?: number } | null>(null);
-  const show = useCallback((url: string, name?: string) => setLightbox({ url, name }), []);
+  const [lightbox, setLightbox] = useState<{ url?: string; name?: string; quoteImage?: NoteImage; images?: LightboxImage[]; initialIndex?: number } | null>(null);
+  const show = useCallback((url: string, name?: string, quoteImage?: NoteImage) => setLightbox({ url, name, quoteImage }), []);
   const openGallery = useCallback((images: LightboxImage[], initialIndex = 0) => setLightbox({ images, initialIndex }), []);
   // A picture opened from a link in an answer is fetched for the occasion, and let go of when it is closed.
   const fetched = useRef<string | null>(null);
@@ -254,12 +264,14 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
       const url = await pictureUrl(await loadFile(path));
       release();
       fetched.current = url;
-      setLightbox({ url, name: path });
+      setLightbox({ url, name: path, quoteImage: { kind: 'file', path } });
     },
     [loadFile],
   );
   useEffect(() => release, []);
   const pictures = useMemo(() => ({ openFile: openPicture, show, openText: onOpenFile, openPreview: onPreview }), [openPicture, show, onOpenFile, onPreview]);
+  const pictureQuotes = useMemo(() => ({ quoteImage: onQuoteImage, quotedImageNumbers }), [onQuoteImage, quotedImageNumbers]);
+  const isQuoted = useCallback((image: NoteImage) => Boolean(quotedImageNumbers?.has(noteImageKey(image))), [quotedImageNumbers]);
   const groups = useMemo(() => groupByTurn(items), [items]);
   // "Show everything" is remembered per thread; switching threads starts folded again. Not keyed
   // on the first item: an earlier page put in front would fold away what is being read.
@@ -274,8 +286,9 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   const hiddenCount = folded ? groups.length - shown.length : 0;
   const hiddenMessages = folded ? groups.slice(0, -RECENT_TURNS).reduce((n, g) => n + g.items.length, 0) : 0;
   const overlayPlan = useMemo(
-    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks) : null),
-    [loopOverlays, shown],
+    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks, loopOverlays.goalTurns?.control.turns,
+      loopOverlays.parentThreadId ?? historyThreadId) : null),
+    [loopOverlays, shown, historyThreadId],
   );
 
   // Scrolling up near the top brings in what is above, like Codex: first the folded turns, then
@@ -404,13 +417,14 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
             <div key={item.key} className={`row user${item.voice ? ' voice' : ''}${item.streaming ? ' draft' : ''}`} data-turn={item.turnId} data-message-key={item.key} {...(item.optimistic ? { 'data-optimistic': 'true' } : {})}>
               {item.images.length > 0 && (
                 <div className="sent-images">
-                  {item.images.map((img) => (
-                    <SentImage key={img.id} image={img} load={loadImage} onOpen={show} />
-                  ))}
+                  {item.images.map((img) => {
+                    const quoted: NoteImage = { kind: 'attachment', id: img.id };
+                    return <SentImage key={img.id} image={img} load={loadImage} onOpen={url => show(url, undefined, quoted)} onQuoteImage={onQuoteImage} quotedNumber={quotedImageNumbers?.get(noteImageKey(quoted))} />;
+                  })}
                 </div>
               )}
               <ReferenceChips references={draft.references} />
-              {draft.notes.length > 0 && <SentNotes notes={draft.notes} />}
+              {draft.notes.length > 0 && <SentNotes notes={draft.notes} loadFile={loadFile} loadImage={loadImage} onOpen={show} />}
               {item.videos?.map(video => <SentVideo key={video.id} video={video} load={loadImage} />)}
               {quote !== null && (
                 <div className="bubble-quote" title={quote}>
@@ -546,6 +560,10 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
 
   const overlayRenderOpts = loopOverlays
     ? {
+        goalTurns: loopOverlays.goalTurns && {
+          ...loopOverlays.goalTurns, onOpenFile, onOpenChildThread: loopOverlays.onOpenChildThread,
+          onOpenTask: onOpenEntity ? (id: string) => onOpenEntity({ kind: 'task', id }) : undefined,
+        },
         agents: loopOverlays.agents,
         onOpenChildThread: loopOverlays.onOpenChildThread,
         onOpenEntity,
@@ -558,6 +576,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
       <HistoryContext.Provider key={historyClient?.identity ?? historyThreadId} value={historyClient}>
       <ThreadJump.Provider value={jump}>
       <EntityJump.Provider value={entityJump}>
+      <PictureQuotes.Provider value={pictureQuotes}>
       <Pictures.Provider value={pictures}>
         {/* Scrolling up loads these on its own; the buttons stay for keyboards and screen readers. */}
         {folded && (
@@ -588,6 +607,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           </Fragment>
         ))}
       </Pictures.Provider>
+      </PictureQuotes.Provider>
       </EntityJump.Provider>
       </ThreadJump.Provider>
       </HistoryContext.Provider>
@@ -597,6 +617,9 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           name={lightbox.name}
           images={lightbox.images}
           initialIndex={lightbox.initialIndex}
+          quoteImage={lightbox.quoteImage}
+          onQuote={onQuoteImage}
+          isQuoted={quotedImageNumbers ? isQuoted : undefined}
           onClose={closeLightbox}
         />
       )}
@@ -1003,8 +1026,39 @@ const MAX_HIGHLIGHTED_BLOCK = 20_000;
  * browser (it is a file on the agent's host), so it is left out here and shown after its passage.
  */
 function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
+  const pictures = useContext(Pictures);
+  const quotes = useContext(PictureQuotes);
+  const [canOverlay, setCanOverlay] = useState(false);
   if (!src || !/^(https?:|data:image\/)/i.test(src)) return null;
-  return <img src={src} alt={alt ?? ''} loading="lazy" />;
+  const quotable: NoteImage | undefined = /^https?:\/\//i.test(src) ? { kind: 'url', url: src } : undefined;
+  const quotedNumber = quotable ? quotes?.quotedImageNumbers?.get(noteImageKey(quotable)) : undefined;
+  // Where quoting is not wired, the picture stays exactly the plain inline image it was.
+  if (!pictures || !quotable || !quotes?.quoteImage) return <img src={src} alt={alt ?? ''} loading="lazy" />;
+  return (
+    <span className={`img-frame${quotedNumber !== undefined ? ' is-quoted' : ''}`}>
+      <button
+        type="button"
+        className="img-open md-image-open"
+        aria-label={t('view.enlarge')}
+        onClick={() => pictures.show(src, alt || undefined, quotable)}
+      >
+        <img
+          src={src}
+          alt={alt ?? ''}
+          loading="lazy"
+          onLoad={(e) => setCanOverlay(e.currentTarget.clientWidth >= 64 && e.currentTarget.clientHeight >= 56)}
+        />
+      </button>
+      {quotable && quotes?.quoteImage && (canOverlay || quotedNumber !== undefined) && (
+        <ImageQuoteOverlay
+          quotedNumber={quotedNumber}
+          downloadUrl={src}
+          downloadName={alt || undefined}
+          onQuote={() => quotes.quoteImage!(quotable)}
+        />
+      )}
+    </span>
+  );
 }
 
 /**
@@ -1015,7 +1069,7 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
  */
 const Pictures = createContext<{
   openFile: (path: string) => Promise<void>;
-  show: (url: string, name?: string) => void;
+  show: (url: string, name?: string, quoteImage?: NoteImage) => void;
   /** Opens any other file in the file viewer; rejects when the thread cannot show it. */
   openText?: (path: string) => Promise<void>;
   /** Opens an HTML page directly in the isolated-origin sandbox preview panel. */
@@ -1225,16 +1279,6 @@ interface AssistantProps {
 /** Where the paths a message names are asked about: a machine and a conversation, and the way to ask. */
 interface PathSource { scope: string; ask: AskPaths }
 
-/** A web address in plain text, as a person writes it: up to the first space or closing mark. */
-const WEB_ADDRESS = /https?:\/\/[^\s<>()\[\]{}'"`，。；！？、）】》]+/gi;
-const addressRefs = (text: string): PathRef[] =>
-  [...text.matchAll(WEB_ADDRESS)].map(match => {
-    // A sentence's stop after it is not part of the address.
-    let end = match.index! + match[0].length;
-    while (end > match.index! && /[.,;:!?]/.test(text[end - 1]!)) end--;
-    return { start: match.index!, end, path: '', text: text.slice(match.index!, end) + (match[0].endsWith(')') ? ')' : ''), url: text.slice(match.index!, end) };
-  });
-
 /**
  * Parsing Markdown is the costly part of rendering a thread, and every streamed event re-renders
  * the list. Memoising on the props means only the message being written is parsed again.
@@ -1277,7 +1321,7 @@ function UserMessageText({ text, paths }: { text: string; paths: PathSource | nu
 }
 
 const MessageText = memo(function MessageText({ text, paths }: { text: string; paths: PathSource | null | undefined }) {
-  const refs = useMemo(() => [...addressRefs(text), ...findPathRefs(text)].sort((a, b) => a.start - b.start || b.end - a.end), [text]);
+  const refs = useMemo(() => findMessageRefs(text), [text]);
   const { linkable } = usePathLinks(paths?.scope, useMemo(() => uniquePaths(refs), [refs]), paths?.ask);
   const parts = useMemo(() => splitAtRefs(text, refs, ref => ref.url !== undefined || linkable(ref.path)), [text, refs, linkable]);
   return <>{parts.map((part, index) => typeof part === 'string' ? part : <MarkdownLink key={index} href={part.url ?? `file://${part.path}`}>{part.text}</MarkdownLink>)}</>;
@@ -1540,9 +1584,10 @@ function PlanCard({ item }: { item: Extract<Item, { kind: 'plan' }> }) {
   );
 }
 
-function SentImage({ image, load, onOpen }: { image: ImageRef; load: (id: string) => Promise<Blob>; onOpen: (url: string) => void }) {
+function SentImage({ image, load, onOpen, onQuoteImage, quotedNumber }: { image: ImageRef; load: (id: string) => Promise<Blob>; onOpen: (url: string) => void; onQuoteImage?: (image: NoteImage) => void; quotedNumber?: number }) {
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [canOverlay, setCanOverlay] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -1562,10 +1607,19 @@ function SentImage({ image, load, onOpen }: { image: ImageRef; load: (id: string
 
   if (failed) return <div className="sent-image missing">{t('view.imageFailed')}</div>;
   if (!url) return <div className="sent-image loading" aria-label={t('view.imageLoading')} />;
-  return (
-    <button type="button" className="sent-image" onClick={() => onOpen(url)} aria-label={t('view.enlarge')}>
-      <img src={url} alt={t('view.sentImage')} />
+  const button = (
+    <button type="button" className="sent-image img-open" onClick={() => onOpen(url)} aria-label={t('view.enlarge')}>
+      <img src={url} alt={t('view.sentImage')} onLoad={(e) => setCanOverlay(e.currentTarget.clientWidth >= 64 && e.currentTarget.clientHeight >= 56)} />
     </button>
+  );
+  if (!onQuoteImage) return button;
+  return (
+    <span className={`img-frame${quotedNumber !== undefined ? ' is-quoted' : ''}`}>
+      {button}
+      {(canOverlay || quotedNumber !== undefined) && (
+        <ImageQuoteOverlay quotedNumber={quotedNumber} downloadUrl={url} onQuote={() => onQuoteImage({ kind: 'attachment', id: image.id })} />
+      )}
+    </span>
   );
 }
 

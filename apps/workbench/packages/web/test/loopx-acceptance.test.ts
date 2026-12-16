@@ -5,6 +5,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance, UnifiedVerifyTreeExplorer } from '../src/components/GoalAcceptance.js';
 import { GoalDetails } from '../src/components/GoalDetails.js';
 import { criterionStates, displayStatus, parseContract, parseMountedVerifyTree, parseObservation, pickPreparedPlan, resolveAcceptanceTreeView, type Checks } from '../src/loopx/acceptance.js';
+import { t } from '../src/i18n';
 import type { LoopxGoal } from '../src/loopx/status.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -2186,4 +2187,27 @@ test('UnifiedVerifyTreeExplorer keys suite rows by relative path and removes del
   } finally {
     await act(async () => renderer?.unmount());
   }
+});
+
+test('a failed plan read can be retried without treating the proposal as absent or executing checks', async context => {
+  let attempts = 0;
+  context.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    assert.notEqual(init?.method, 'POST');
+    if (path.includes('goal-acceptance')) return Response.json({
+      ok: true, goal_id: 'g', provider_revision: 'r', goal_acceptance_contract: { acceptance_tree: rawQuantitativeTree },
+    });
+    return ++attempts === 1 ? Response.json({}, { status: 502 }) : Response.json({ proposals: [proposal()] });
+  });
+  const goal: LoopxGoal = { goalId: 'g', title: 'Guide', status: 'active', activationState: 'active',
+    objective: 'Review the guide', parentId: null, agents: [], lifecyclePhase: null, updatedAt: null };
+  let renderer!: ReactTestRenderer;
+  await act(async () => { renderer = create(React.createElement(GoalAcceptance, { token: undefined, goal })); });
+  context.after(async () => { await act(async () => renderer.unmount()); });
+  assert.ok(renderer.root.findByProps({ 'data-testid': 'acceptance-tree-card' }));
+  const alert = renderer.root.findByProps({ role: 'alert' });
+  assert.ok(alert.children.includes(t('loopx.accept.plan.unavailable')));
+  await act(async () => alert.findByType('button').props.onClick());
+  assert.equal(renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+  assert.ok(renderer.root.find(n => n.type === 'button' && n.children.includes(t('loopx.accept.plan.adopt'))));
+  assert.equal(attempts, 2);
 });
