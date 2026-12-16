@@ -33,13 +33,19 @@ _EN_INTERROGATIVE_START_RE = re.compile(
     r"^\s*(?:what|which|who|whom|whose|where|when|why|how|is|are|was|were|do|does|did|can|could|should|would|will|have|has)\b",
     re.IGNORECASE,
 )
-_ZH_INTERROGATIVE_RE = re.compile(
-    r"(?:哪个|哪种|哪一个|哪些|什么|怎么|怎样|如何|是否|是不是|能不能|可不可以|可以吗|对吗|行吗|请问|[吗呢么](?:[？?]|$))"
+_ZH_DIRECT_QUESTION_EDGE_RE = re.compile(
+    r"(?:^\s*请问|(?:可以吗|对吗|行吗|[吗呢么])(?:[？?。！!]|$))"
+)
+_ZH_INTERROGATIVE_TOKEN_RE = re.compile(
+    r"(?:哪个|哪种|哪一个|哪些|什么|怎么|怎样|如何|是否|是不是|能不能|可不可以)"
+)
+_ZH_IMPERATIVE_REPORTING_DIRECTIVE_RE = re.compile(
+    r"(?:必须|务必|请记住|记住|禁止|不要|写明|说明|注明|标注|解释|汇报|报告|列出)"
 )
 
 
 def _is_question_clause(clause: str) -> bool:
-    """Identify inquiry/question clauses so asking about existing settings never records a new shared rule."""
+    """Identify direct inquiry clauses while preserving imperative instructions containing indirect questions."""
     stripped = clause.strip()
     if not stripped:
         return True
@@ -47,47 +53,18 @@ def _is_question_clause(clause: str) -> bool:
         return True
     if _EN_INTERROGATIVE_START_RE.search(stripped) is not None:
         return True
-    if _ZH_INTERROGATIVE_RE.search(stripped) is not None:
+    if _ZH_DIRECT_QUESTION_EDGE_RE.search(stripped) is not None:
         return True
+    interrogative_match = _ZH_INTERROGATIVE_TOKEN_RE.search(stripped)
+    if interrogative_match is not None:
+        prefix = stripped[: interrogative_match.start()]
+        if _ZH_IMPERATIVE_REPORTING_DIRECTIVE_RE.search(prefix) is None:
+            return True
     return False
 
 
 def _strip_quoted_and_code_examples(text: str) -> str:
-    """Remove fenced code blocks, blockquotes, and quoted examples before signal matching."""
-    non_quoted_lines: list[str] = []
-    active_fence_char: str | None = None
-    active_fence_len = 0
-    for line in str(text or "").splitlines():
-        stripped = line.lstrip()
-        if active_fence_char is not None:
-            if stripped.startswith(active_fence_char * active_fence_len) and stripped.strip(active_fence_char).strip() == "":
-                active_fence_char = None
-                active_fence_len = 0
-            continue
-        fence_match = _FENCE_OPEN_RE.match(line)
-        if fence_match is not None:
-            fence_token = fence_match.group(1)
-            fence_info = fence_match.group(2)
-            # Backtick info strings cannot contain backticks in CommonMark; inline triple-backtick spans close on same line.
-            if fence_token[0] == "`" and fence_token in fence_info:
-                cleaned_inline = re.sub(r"`{3,}[^`\n]*`{3,}", " ", line)
-                if cleaned_inline.strip() and not cleaned_inline.lstrip().startswith(">"):
-                    non_quoted_lines.append(cleaned_inline)
-                continue
-            active_fence_char = fence_token[0]
-            active_fence_len = len(fence_token)
-            continue
-        if stripped.startswith(">") or line.startswith("    ") or line.startswith("\t"):
-            continue
-        non_quoted_lines.append(line)
-    joined = " ".join(non_quoted_lines)
-    joined = _INLINE_CODE_RE.sub(" ", joined)
-    joined = _QUOTED_SEGMENT_RE.sub(" ", joined)
-    return " ".join(joined.split())
-
-
-def _strip_quoted_and_code_examples_preserve_lines(text: str) -> str:
-    """Preserve clause boundaries (newlines/punctuation) while stripping fences, quotes, and blockquotes."""
+    """Single owner for stripping fenced code blocks, blockquotes, and quoted examples while keeping line boundaries."""
     kept_lines: list[str] = []
     active_fence_char: str | None = None
     active_fence_len = 0
@@ -122,7 +99,7 @@ def _strip_quoted_and_code_examples_preserve_lines(text: str) -> str:
 
 def detect_preference_or_feedback_signal(text: str) -> bool:
     """Detect explicit standing-rule, style, or workflow feedback in an inbound message."""
-    preserved = _strip_quoted_and_code_examples_preserve_lines(text)
+    preserved = _strip_quoted_and_code_examples(text)
     if len(preserved.strip()) < 4:
         return False
     for match in _CLAUSE_SPLIT_RE.finditer(preserved):

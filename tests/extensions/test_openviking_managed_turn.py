@@ -4047,6 +4047,10 @@ def test_quoted_and_tilde_fenced_examples_stay_personal_while_explicit_rules_sha
             ("en_question_always_use", "Do we always use plain text?", False),
             ("en_question_sample_outdated", "Is the sample outdated?", False),
             ("zh_explicit_rule_short_headings", "以后必须使用简短标题。", True),
+            ("zh_explicit_indirect_question_verified", "后续必须写明是否已验证。", True),
+            ("zh_explicit_indirect_question_repro", "以后必须说明如何复现问题。", True),
+            ("zh_explicit_indirect_question_module", "以后每次汇报都要写明哪个模块受影响。", True),
+            ("en_explicit_indirect_question", "From now on always explain whether checks passed and how to verify.", True),
             ("explicit_rule", "From now on always use plain text in updates.", True),
             ("explicit_contraction", "Please don't leak internal IDs in reports.", True),
         ]
