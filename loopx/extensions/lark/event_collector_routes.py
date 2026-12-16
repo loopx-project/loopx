@@ -150,8 +150,12 @@ def _paths_refer_to_same_file(candidate: Path | None, target: Path) -> bool:
         return True
     try:
         return os.path.samefile(candidate, target)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError as exc:
+        raise ValueError(
+            f"unable to verify collector file identity for registry binding: {exc}"
+        ) from exc
 
 
 def _assert_no_hardlinked_alias_bindings(
@@ -161,18 +165,24 @@ def _assert_no_hardlinked_alias_bindings(
 ) -> None:
     """Fail closed before replacing a file referenced through a distinct hardlinked path alias."""
     resolved_target = target_collector_path.expanduser().resolve()
+    has_distinct_path_alias = any(
+        (resolved_ref := _resolve_relative_config_path(repo_root, config_ref)) is not None
+        and resolved_ref != resolved_target
+        for _, repo_root, config_ref in matches
+    )
+    if not has_distinct_path_alias:
+        return
     try:
         link_count = resolved_target.stat().st_nlink
-    except OSError:
-        return
+    except OSError as exc:
+        raise ValueError(
+            f"unable to verify collector link count for aliased registry binding: {exc}"
+        ) from exc
     if link_count <= 1:
         return
-    for _, repo_root, config_ref in matches:
-        resolved_ref = _resolve_relative_config_path(repo_root, config_ref)
-        if resolved_ref is not None and resolved_ref != resolved_target:
-            raise ValueError(
-                "collector config is referenced by a hardlinked path alias that atomic replacement cannot update safely"
-            )
+    raise ValueError(
+        "collector config is referenced by a hardlinked path alias that atomic replacement cannot update safely"
+    )
 
 
 def _matching_registry_inbox_bindings(

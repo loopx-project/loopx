@@ -2103,21 +2103,23 @@ def test_collector_route_reconcile_rejects_explicit_blank_goal_id_without_mutati
     assert registry_path.read_bytes() == registry_before
 
 
-def test_collector_route_reconcile_detects_samefile_case_alias_without_false_positive_on_distinct_files(
+def test_collector_route_reconcile_detects_samefile_alias_eio_and_distinct_files(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import errno
     from loopx.control_plane.operator_inbox_binding import local_private_config_digest
 
     project, collector_lower, _, _ = _two_route_config(tmp_path)
     inbox_b = _write_inbox(project, name="route-alias-b", chat_id="oc_alias0002")
-    collector_upper = collector_lower.parent / "Collector.json"
-    os.link(collector_lower, collector_upper)
+    collector_hardlink = collector_lower.parent / "collector-hardlink.json"
+    os.link(collector_lower, collector_hardlink)
 
     lower_rel = str(collector_lower.relative_to(project))
-    upper_rel = str(collector_upper.relative_to(project))
+    hardlink_rel = str(collector_hardlink.relative_to(project))
     digest_lower = local_private_config_digest(project=project, config_path=lower_rel)
-    digest_upper = local_private_config_digest(project=project, config_path=upper_rel)
-    assert digest_lower is not None and digest_lower == digest_upper
+    digest_hardlink = local_private_config_digest(project=project, config_path=hardlink_rel)
+    assert digest_lower is not None and digest_lower == digest_hardlink
 
     registry_path = tmp_path / "registry.json"
     registry_path.write_text(
@@ -2145,8 +2147,8 @@ def test_collector_route_reconcile_detects_samefile_case_alias_without_false_pos
                             "lark_event_inboxes": {
                                 "agent-beta": {
                                     "enabled": True,
-                                    "config_path": upper_rel,
-                                    "config_digest": digest_upper,
+                                    "config_path": hardlink_rel,
+                                    "config_digest": digest_hardlink,
                                 }
                             }
                         },
@@ -2158,7 +2160,7 @@ def test_collector_route_reconcile_detects_samefile_case_alias_without_false_pos
         encoding="utf-8",
     )
     lower_before = collector_lower.read_bytes()
-    upper_before = collector_upper.read_bytes()
+    hardlink_before = collector_hardlink.read_bytes()
     registry_before = registry_path.read_bytes()
 
     for execute in (False, True):
@@ -2186,13 +2188,40 @@ def test_collector_route_reconcile_detects_samefile_case_alias_without_false_pos
                 sync_registry_binding=True,
             )
     assert collector_lower.read_bytes() == lower_before
-    assert collector_upper.read_bytes() == upper_before
+    assert collector_hardlink.read_bytes() == hardlink_before
     assert registry_path.read_bytes() == registry_before
 
-    # Replacing Collector.json with a distinct file on a case-sensitive volume must allow narrow alpha sync.
-    collector_upper.unlink()
-    collector_upper.write_bytes(upper_before)
-    assert not os.path.samefile(collector_lower, collector_upper)
+    # EIO on samefile identity check must fail closed on both preview and execute without mutating files.
+    orig_samefile = os.path.samefile
+
+    def _eio_samefile(a: Any, b: Any) -> bool:
+        if Path(a) == collector_hardlink.resolve() or Path(b) == collector_hardlink.resolve():
+            raise OSError(errno.EIO, "simulated identity probe failure")
+        return orig_samefile(a, b)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os.path, "samefile", _eio_samefile)
+        for execute in (False, True):
+            with pytest.raises(ValueError, match="unable to verify collector file identity"):
+                reconcile_lark_event_collector_route(
+                    project=project,
+                    config_path=collector_lower,
+                    route_key="route-b",
+                    chat_id="oc_alias0002",
+                    event_inbox_config=inbox_b,
+                    execute=execute,
+                    registry_path=registry_path,
+                    sync_registry_binding=True,
+                    goal_id="goal-alpha",
+                )
+    assert collector_lower.read_bytes() == lower_before
+    assert collector_hardlink.read_bytes() == hardlink_before
+    assert registry_path.read_bytes() == registry_before
+
+    # Replacing collector-hardlink.json with a distinct file copy must allow narrow alpha sync.
+    collector_hardlink.unlink()
+    collector_hardlink.write_bytes(hardlink_before)
+    assert not os.path.samefile(collector_lower, collector_hardlink)
 
     result = reconcile_lark_event_collector_route(
         project=project,
@@ -2207,7 +2236,7 @@ def test_collector_route_reconcile_detects_samefile_case_alias_without_false_pos
     )
     assert result["status"] == "applied"
     assert result["registry_binding_sync"]["updated_binding_count"] == 1
-    assert collector_upper.read_bytes() == upper_before
+    assert collector_hardlink.read_bytes() == hardlink_before
     updated_registry = json.loads(registry_path.read_text(encoding="utf-8"))
     alpha_binding = updated_registry["goals"][0]["control_plane"]["lark_event_inboxes"]["agent-alpha"]
     beta_binding = updated_registry["goals"][1]["control_plane"]["lark_event_inboxes"]["agent-beta"]
@@ -2216,4 +2245,30 @@ def test_collector_route_reconcile_detects_samefile_case_alias_without_false_pos
         config_path=lower_rel,
     )
     assert alpha_binding["config_digest"] != digest_lower
-    assert beta_binding["config_digest"] == digest_upper
+    assert beta_binding["config_digest"] == digest_hardlink
+
+    # On native case-insensitive filesystems, Collector.json resolves to collector.json without os.link.
+    native_case_alias = collector_lower.parent / "Collector.json"
+    if native_case_alias.exists() and os.path.samefile(collector_lower, native_case_alias):
+        native_rel = str(native_case_alias.relative_to(project))
+        alpha_digest = local_private_config_digest(project=project, config_path=lower_rel)
+        assert alpha_digest is not None
+        updated_registry["goals"][1]["control_plane"]["lark_event_inboxes"]["agent-beta"] = {
+            "enabled": True,
+            "config_path": native_rel,
+            "config_digest": alpha_digest,
+        }
+        registry_path.write_text(json.dumps(updated_registry, indent=2), encoding="utf-8")
+        inbox_c = _write_inbox(project, name="route-alias-c", chat_id="oc_alias0003")
+        with pytest.raises(ValueError, match="outside the requested goal_id"):
+            reconcile_lark_event_collector_route(
+                project=project,
+                config_path=collector_lower,
+                route_key="route-c",
+                chat_id="oc_alias0003",
+                event_inbox_config=inbox_c,
+                execute=True,
+                registry_path=registry_path,
+                sync_registry_binding=True,
+                goal_id="goal-alpha",
+            )
