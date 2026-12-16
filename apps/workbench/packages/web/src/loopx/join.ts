@@ -10,6 +10,7 @@ import { goalConversation } from './goal-navigation';
 import { loopxApiPath } from './host-url';
 
 export interface JoinGoalInput {
+  clientRequestId?: string;
   goalId: string;
   agent: string;
   /** The first message; when empty the thread opens with an empty composer, as a new thread does. */
@@ -48,7 +49,10 @@ export async function joinGoalConversation(token: string | undefined, input: Joi
   const res = await fetch(loopxApiPath('/api/loopx/launch/join'), {
     method: 'POST', signal,
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ goalId: input.goalId, agent: input.agent, ...(input.text ? { text: input.text } : {}), ...(input.cwd ? { cwd: input.cwd } : {}) }),
+    body: JSON.stringify({
+      goalId: input.goalId, agent: input.agent, clientRequestId: input.clientRequestId,
+      ...(input.text ? { text: input.text } : {}), ...(input.cwd ? { cwd: input.cwd } : {}),
+    }),
   });
   const json = (await res.json().catch(() => null) ?? {}) as Record<string, unknown>;
   if (!res.ok || typeof json.threadId !== 'string' || !json.threadId.trim()) {

@@ -94,7 +94,7 @@ test('the dialog falls back to an offered agent and disables creation when none 
 });
 
 test('new Goal chat stays open on refusal and retries readback without joining twice', async context => {
-  const requests: unknown[] = [];
+  const requests: { clientRequestId: string }[] = [];
   const opened: string[] = [];
   let reads = 0;
   context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
@@ -121,7 +121,9 @@ test('new Goal chat stays open on refusal and retries readback without joining t
   assert.equal(options[1].findByType('small').children[0], t('loopx.newChat.registered'));
   const submit = () => act(async () => { await root.findByProps({ className: 'primary' }).props.onClick(); });
   await submit();
-  assert.deepEqual(requests, [{ agent: 'account', goalId: 'g' }]);
+  const key = requests[0]!.clientRequestId;
+  assert.match(key, /^[a-f0-9]{32}$/);
+  assert.deepEqual(requests, [{ agent: 'account', goalId: 'g', clientRequestId: key }]);
   assert.equal(root.findByProps({ role: 'alert' }).children[0], 'Workspace unavailable');
   assert.deepEqual(opened, []);
   await act(async () => {
@@ -130,10 +132,42 @@ test('new Goal chat stays open on refusal and retries readback without joining t
   });
   await submit();
   assert.equal(root.findByProps({ role: 'alert' }).children[0], 'Read failed');
-  assert.deepEqual(requests[1], { agent: 'codex', goalId: 'g', text: 'check this' });
+  const second = requests[1]!.clientRequestId;
+  assert.notEqual(second, key);
+  assert.deepEqual(requests[1], { agent: 'codex', goalId: 'g', text: 'check this', clientRequestId: second });
   await submit();
   assert.deepEqual(opened, ['created']);
   assert.equal(requests.length, 2);
+});
+
+test('manual retry after an unknown POST result reuses only the unchanged dialog intent', async context => {
+  const keys: string[] = [];
+  context.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    keys.push(JSON.parse(String(init.body)).clientRequestId);
+    throw new Error('response lost');
+  });
+  const dialog = (key: string) => h(NewGoalChatDialog, {
+    key, goal, recent, agents, capabilities, api: { thread: async () => recent }, onCreated() {}, onClose() {},
+  });
+  let renderer: ReactTestRenderer;
+  await act(async () => { renderer = create(dialog('first')); });
+  context.after(() => act(async () => renderer.unmount()));
+  const submit = () => act(async () => renderer.root.findByProps({ className: 'primary' }).props.onClick());
+  const edit = (value: string) => act(async () => renderer.root.findByType('textarea').props.onChange({ target: { value } }));
+  await submit();
+  await act(async () => renderer.update(dialog('first')));
+  await submit();
+  await edit('Updated');
+  await submit();
+  await edit(' Updated ');
+  await submit();
+  await act(async () => renderer.update(dialog('second')));
+  await edit('Updated');
+  await submit();
+  assert.equal(keys.length, 5);
+  assert.equal(keys[0], keys[1]);
+  assert.equal(keys[2], keys[3]);
+  assert.equal(new Set(keys).size, 3);
 });
 
 test('join accepts typed Core results only for the returned Workbench thread and supports older daemons', async context => {
@@ -151,7 +185,7 @@ test('join accepts typed Core results only for the returned Workbench thread and
 });
 
 test('a directory outage pauses the editor and preserves a successful join for readback only', async context => {
-  const posts: unknown[] = [];
+  const posts: { clientRequestId: string }[] = [];
   const opened: string[] = [];
   let reads = 0;
   let code: number | 'offline' | 'interrupted' | 'invalid' | 'other' = 200;
@@ -221,7 +255,9 @@ test('a directory outage pauses the editor and preserves a successful join for r
   await send();
   assert.deepEqual(opened, ['joined']);
   assert.equal(reads, 2);
-  assert.deepEqual(posts, [{ goalId: 'g', agent: 'account', text: 'Check this' }]);
+  const clientRequestId = posts[0]!.clientRequestId;
+  assert.match(clientRequestId, /^[a-f0-9]{32}$/);
+  assert.deepEqual(posts, [{ goalId: 'g', agent: 'account', text: 'Check this', clientRequestId }]);
 
   await act(async () => dialogs.closeGoalDialog());
   await act(async () => dialogs.openRenameGoal!('g', goal.title));

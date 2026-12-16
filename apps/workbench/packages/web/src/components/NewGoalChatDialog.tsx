@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import type { AgentInfo, Api, Thread } from '../api';
 import type { GoalDirectoryError } from '../loopx/use-status';
 import { t } from '../i18n';
@@ -32,14 +32,19 @@ export function NewGoalChatDialog({ api, token, goal, recent, agents, capabiliti
   const [error, setError] = useState('');
   // Retry a failed readback without creating another thread or sending the first message twice.
   const [created, setCreated] = useState<JoinGoalResult>();
+  // A lost POST response leaves no thread ID. Keep the same intent until the draft changes or the dialog closes.
+  const attempt = useRef<{ goalId: string; agent: string; text: string; clientRequestId: string }>();
   const submit = async () => {
     if (busy || !agent || directoryError) return;
     setBusy(true);
     setError('');
     try {
-      const joined = created ?? await joinGoalConversation(token, {
-        goalId, agent: agent.id, ...(text.trim() ? { text: text.trim() } : {}),
-      });
+      const prompt = text.trim();
+      if (!attempt.current || attempt.current.goalId !== goalId || attempt.current.agent !== agent.id || attempt.current.text !== prompt) {
+        const clientRequestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+        attempt.current = { goalId, agent: agent.id, text: prompt, clientRequestId };
+      }
+      const joined = created ?? await joinGoalConversation(token, attempt.current);
       setCreated(joined);
       onCreated(await readJoinedThread(api, goalId, joined), joined);
     } catch (cause) {
