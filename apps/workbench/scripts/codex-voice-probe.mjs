@@ -8,9 +8,12 @@ import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { browserTestBlocker } from './browser-preflight.mjs';
 
 /** Silent synthetic track: tests transport without requesting a person's microphone. */
 async function webrtcProbe() {
+  const blocker = browserTestBlocker();
+  if (blocker) throw new Error('WebRTC probe browser unavailable');
   const { chromium } = await import('playwright-core');
   const candidates = [undefined, join(homedir(), '.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'), '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable'];
   let browser;

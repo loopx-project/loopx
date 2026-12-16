@@ -82,7 +82,7 @@
     window.dataLayer = window.dataLayer || [];
     function gtag() { window.dataLayer.push(arguments); }
     const originOnly = (url) => { try { return new URL(url).origin; } catch { return ""; } };
-    let previous = "";
+    let previous;
     const pageFields = () => {
       const canonical = document.querySelector('link[rel="canonical"]')?.href;
       if (!canonical) return null;
@@ -101,10 +101,17 @@
       allow_google_signals: false, allow_ad_personalization_signals: false });
     const pageView = () => {
       const fields = pageFields();
-      if (choice !== "granted" || !fields || fields.page_location === previous) return;
-      previous = fields.page_location;
+      if (choice !== "granted" || !fields || fields.page_location === previous?.location) return;
+      // Only coalesce the declared translations of this document. A new
+      // canonical from Material navigation still starts a separate view.
+      const translated = document.head.querySelector('link[rel="alternate"][hreflang="zh-CN"]')?.href;
+      const identity = fields.page_location === translated
+        ? document.head.querySelector('link[rel="alternate"][hreflang="en"]')?.href ?? translated
+        : fields.page_location;
+      const sameView = previous?.identity === identity;
+      previous = { location: fields.page_location, identity };
       gtag("set", fields);
-      gtag("event", "page_view", fields);
+      if (!sameView) gtag("event", "page_view", fields);
     };
     pageView();
     const tag = document.createElement("script");
