@@ -186,5 +186,5 @@ def attach_reward_memory_recall_after_should_run(
         agent_id=agent_id,
         decision=payload if decision is None else decision,
         turn_instance_id=heartbeat_turn_id,
-        runtime_root=runtime_root,
+        **({"runtime_root": runtime_root} if runtime_root is not None else {}),
     )
