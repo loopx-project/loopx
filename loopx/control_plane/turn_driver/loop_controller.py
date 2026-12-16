@@ -269,6 +269,22 @@ def reviewed_work(
     return set(result["todo_ids"])
 
 
+def _turn_start_hook_facts(execution: Mapping[str, Any]) -> dict[str, Any] | None:
+    hook_dispatch = execution.get("turn_start_capability_hook_dispatch")
+    if not isinstance(hook_dispatch, Mapping):
+        return None
+    return {
+        "schema_version": hook_dispatch.get("schema_version"),
+        "phase": hook_dispatch.get("phase"),
+        "uncertain_local_effects": bool(hook_dispatch.get("uncertain_local_effects")),
+        "results": [
+            {"local_private_state_mutated": row.get("local_private_state_mutated")}
+            for row in (hook_dispatch.get("results") or [])
+            if isinstance(row, Mapping)
+        ],
+    }
+
+
 class ScheduledTurnCheck(NamedTuple):
     """Keep a later settlement distinct from the invocation that selected the work."""
 
@@ -289,22 +305,14 @@ class ScheduledTurnCheck(NamedTuple):
             for optional_key in ("host_failure", "validation_stage", "validation", "admission"):
                 if optional_key in self.execution:
                     result[optional_key] = self.execution[optional_key]
+        if self.stop_observation or self.watch_observation or self.review_observation:
+            hook_facts = _turn_start_hook_facts(self.execution)
+            if hook_facts is not None:
+                result["turn_start_capability_hook_dispatch"] = hook_facts
         if self.watch_observation:
             check["watch_observation"] = self.watch_observation
         if self.review_observation:
             result["error_code"] = self.execution.get("error_code")
-            hook_dispatch = self.execution.get("turn_start_capability_hook_dispatch")
-            if isinstance(hook_dispatch, Mapping):
-                result["turn_start_capability_hook_dispatch"] = {
-                    "schema_version": hook_dispatch.get("schema_version"),
-                    "phase": hook_dispatch.get("phase"),
-                    "uncertain_local_effects": bool(hook_dispatch.get("uncertain_local_effects")),
-                    "results": [
-                        {"local_private_state_mutated": row.get("local_private_state_mutated")}
-                        for row in (hook_dispatch.get("results") or [])
-                        if isinstance(row, Mapping)
-                    ],
-                }
             check["review_observation"] = self.review_observation
         if self.recovered_progress:
             result.update({k: self.execution.get(k) for k in ("mode", "effects_scope", "resume_turn_key")})

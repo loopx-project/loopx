@@ -527,6 +527,34 @@ function unspentBinding(result: JsonObject, evidence: unknown) {
     ? binding : null;
 }
 
+function turnStartHookExplainsStateWritten(result: JsonObject): boolean {
+  const dispatch = object(result.turn_start_capability_hook_dispatch);
+  if (dispatch.schema_version !== "loopx_turn_start_capability_hook_dispatch_v1"
+      || dispatch.phase !== "turn_start"
+      || dispatch.uncertain_local_effects === true) return false;
+  const rows = Array.isArray(dispatch.results) ? dispatch.results : [];
+  return rows.some(row => object(row).local_private_state_mutated === true);
+}
+
+function unspentStateWritten(result: JsonObject): boolean {
+  const effects = object(result.effects);
+  return effects.state_written === false
+    || (effects.state_written === true && turnStartHookExplainsStateWritten(result));
+}
+
+function hookStoppedBeforeWriteback(result: JsonObject, evidence: unknown): boolean {
+  if (!turnStartHookExplainsStateWritten(result)) return false;
+  const binding = unspentBinding(result, evidence);
+  const lineage = object(object(result.receipt).lineage);
+  if (binding?.binding_kind === "autonomous_replan") {
+    return lineage.todo_id === "" && binding.replan_obligation_id === lineage.replan_obligation_id;
+  }
+  if (binding?.binding_kind === "todo") {
+    return binding.todo_id === lineage.todo_id;
+  }
+  return false;
+}
+
 function stoppedBeforeWriteback(result: JsonObject, evidence: unknown): boolean {
   const binding = unspentBinding(result, evidence);
   return binding?.binding_kind === "todo" && binding.todo_id === object(object(result.receipt).lineage).todo_id
@@ -539,7 +567,9 @@ function unspentStop(result: JsonObject, evidence: unknown): boolean {
   return result.status === "stopped" && result.quota_slot_spend_count === 0
     && effects.quota_spent === false && effects.scheduler_acknowledged === false
     && object(receipt.commit_eligibility).writeback === false && object(receipt.commit_eligibility).quota_spend === false
-    && (effects.state_written === false || effects.state_written === true && stoppedBeforeWriteback(result, evidence));
+    && (effects.state_written === false
+      || (effects.state_written === true
+        && (stoppedBeforeWriteback(result, evidence) || hookStoppedBeforeWriteback(result, evidence))));
 }
 
 /** A resumed settlement has no second host call or selection. Keep the
@@ -597,24 +627,13 @@ function failedBeforeTaskValidation(result: JsonObject, observed: JsonObject): b
     && !has(observed, "task_validation") && result.validation == null;
 }
 
-function turnStartHookExplainsStateWritten(result: JsonObject): boolean {
-  const dispatch = object(result.turn_start_capability_hook_dispatch);
-  if (dispatch.schema_version !== "loopx_turn_start_capability_hook_dispatch_v1"
-      || dispatch.phase !== "turn_start"
-      || dispatch.uncertain_local_effects === true) return false;
-  const rows = Array.isArray(dispatch.results) ? dispatch.results : [];
-  return rows.some(row => object(row).local_private_state_mutated === true);
-}
-
 function provenReplanRejection(result: JsonObject, observed: JsonObject, obligation: unknown): boolean {
   const recovery = object(observed.recovery);
   const receipt = object(result.receipt), eligibility = object(receipt.commit_eligibility);
   const effects = object(result.effects), binding = unspentBinding(result, observed);
-  const unspentStateWritten = effects.state_written === false
-    || (effects.state_written === true && turnStartHookExplainsStateWritten(result));
   if (result.status !== "failed" || result.mode !== "run_once"
       || result.resume_turn_key !== receipt.turn_key || result.agent_selection != null || result.quota_slot_spend_count !== 0
-      || !unspentStateWritten || effects.quota_spent !== false || effects.scheduler_acknowledged !== false
+      || !unspentStateWritten(result) || effects.quota_spent !== false || effects.scheduler_acknowledged !== false
       || eligibility.writeback !== false || eligibility.quota_spend !== false || eligibility.scheduler_ack !== false
       || observed.automatic !== true
       || object(observed.route).kind !== "replan_required" || object(observed.route).selected_todo != null
@@ -665,10 +684,10 @@ function closedWatch(result: JsonObject, evidence: unknown, decision: JsonObject
       || object(result.scheduler).completed === true
       || !originalScheduledExecution(result, actor, !failed) || result.mode !== "run_once"
       || result.agent_selection != null || result.settlement_result != null || result.quota_slot_spend_count !== 0
-      || object(result.effects).state_written !== false || object(result.effects).quota_spent !== false
+      || !unspentStateWritten(result) || object(result.effects).quota_spent !== false
       || object(result.effects).scheduler_acknowledged !== false
       || object(receipt.commit_eligibility).scheduler_ack !== false) return false;
-  if (!failed) return result.result_kind === "wait" && unspentStop(result, null);
+  if (!failed) return result.result_kind === "wait" && unspentStop(result, facts.journal ?? null);
   const observed = object(facts.journal), binding = unspentBinding(result, observed);
   if (binding?.binding_kind !== "todo" || binding.todo_id !== source.todo_id
       || result.status !== "failed" || result.resume_turn_key !== receipt.turn_key

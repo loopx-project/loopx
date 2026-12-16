@@ -759,9 +759,22 @@ def next_replan_attempt(
             if not completed or not execution:
                 return None, None
             observation = None
+            stop_observation = None
             if _review_needs_journal(execution):
                 observation = _journal_observation(service.controller, actor, previous, execution, review=True)
-            waits.append(ScheduledTurnCheck(execution, review_observation=observation))
+            elif (
+                execution.get("status") == "stopped"
+                and isinstance(execution.get("effects"), Mapping)
+                and execution["effects"].get("state_written") is True
+            ):
+                stop_observation = _journal_observation(service.controller, actor, previous, execution)
+            waits.append(
+                ScheduledTurnCheck(
+                    execution,
+                    stop_observation=stop_observation,
+                    review_observation=observation,
+                )
+            )
             ends.append(completed.timestamp())
             attempt += 1
         checks = scheduled_turn_followups(
