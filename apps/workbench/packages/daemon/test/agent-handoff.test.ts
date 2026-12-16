@@ -100,9 +100,11 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
       case '/api/chat/capabilities':
         return ok({ adapters: [{ agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only',
           managed_session_supported: true, source: 'builtin', managed_handoff_supported: facts.transfer,
+          managed_handoff_permission: 'workspace_write', managed_handoff_permissions: ['workspace_write'],
           ...(facts.guardReading && { supports_turn_precondition: true }) },
           ...(facts.transfer ? [{ agent_id: 'agy-cli', oar_runtime_id: 'antigravity', source: 'builtin_oar', adapter_kind: 'oar_runtime',
             available: false, unavailable_reason: 'oar_read_only_unavailable', managed_unrestricted_available: !facts.denyTransfer, tool_calls: true,
+            managed_handoff_permission: 'unrestricted_explicit', managed_handoff_permissions: ['unrestricted_explicit'],
             managed_session_supported: true, managed_handoff_supported: true, trust_scope: 'unrestricted_native' }] : [])] });
       case '/api/chat/managed-subscriptions':
         return facts.subscription ? ok({ slots: [facts.subscription] }) : res.writeHead(404).end();
@@ -148,7 +150,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         assert.equal(facts.prepares, facts.reread ? 2 : 1);
         assert.deepEqual(body, { goal_id: 'book', goal_instance_id: 'edition', managed_agent_id: 'writer',
           from_executor: 'codex', executor: 'agy-cli', agent_model_id: 'carbon',
-          agent_reasoning_effort: 'medium', confirm_unrestricted: true, if_session_updated_at: facts.reread ? 'verified-again' : 'verified' });
+          agent_reasoning_effort: 'medium', if_permission_mode: 'unrestricted_explicit', confirm_unrestricted: true, if_session_updated_at: facts.reread ? 'verified-again' : 'verified' });
         facts.transfers++;
         Object.assign(target, { agent_id: 'agy-cli', executor_endpoint_id: 'agy-cli', agent_model_id: 'carbon',
           agent_reasoning_effort: 'medium', updated_at: 'new-stamp', subscription_slot: undefined,
@@ -1133,7 +1135,7 @@ test('a declined enable with unchanged Pi history reuses the same proof', async 
   assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 1, 1]);
 });
 
-const destination = { executor: 'agy-cli', model: 'carbon', effort: 'medium', confirmUnrestricted: true };
+const destination = { executor: 'agy-cli', model: 'carbon', effort: 'medium', permissionMode: 'unrestricted_explicit', confirmUnrestricted: true };
 
 for (const autoContinue of [false, true]) test('attached transfer preserves proof and uses only the new stamp, continue=' + autoContinue, async t => {
   const { facts, manager, call, selection, target, link } = await setup(t);
@@ -1162,6 +1164,7 @@ test('attached handoff checks receiver consent, models and live availability bef
   t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
   const base = await selection();
   for (const change of [{ executor: 'foreign' }, { model: 'unknown' }, { effort: null }, { confirmUnrestricted: false },
+    { permissionMode: undefined }, { permissionMode: 'workspace_write' },
     { subscriptionSlot: 'primary' }]) {
     assert.equal((await call({ ...base, destination: { ...destination, ...change } })).status, 409);
   }

@@ -25,10 +25,13 @@ const session = {
 };
 const option = { value: 'carbon', label: 'Carbon', effort: 'high' };
 const codex = { agent_id: 'codex', source: 'builtin', adapter_kind: 'codex_app_server', available: true,
+  managed_handoff_supported: true, managed_handoff_permission: 'workspace_write', managed_handoff_permissions: ['workspace_write'],
   managed_subscription_supported: true, managed_session_supported: true, tool_calls: true, trust_scope: 'read_only' };
 const destination = { id: 'agy-cli', label: 'Antigravity CLI', available: true, supported: true, from: 'codex',
-  unrestricted: true, subscriptions: false, legacy: true };
+  unrestricted: true, subscriptions: false, reviewed: true, currentPermission: 'workspace_write',
+  permissionMode: 'unrestricted_explicit', lowersPermission: false } as const;
 const adapter = {
+  managed_handoff_permission: 'unrestricted_explicit', managed_handoff_permissions: ['unrestricted_explicit'],
   oar_runtime_id: 'antigravity',
   agent_id: 'agy-cli', display_name: 'Antigravity CLI', managed_handoff_supported: true,
   adapter_kind: 'oar_runtime', source: 'builtin_oar', trust_scope: 'unrestricted_native', tool_calls: true,
@@ -100,17 +103,20 @@ test('confirmation pins the original lifetime, version, model and effort and acc
     assert.deepEqual(JSON.parse(String(init.body)), {
       goal_id: 'site', goal_instance_id: 'first', managed_agent_id: 'writer', if_session_updated_at: source.updatedAt,
       from_executor: 'codex', executor: 'agy-cli', agent_model_id: 'carbon', agent_reasoning_effort: 'high',
-      confirm_unrestricted: true,
+      if_permission_mode: 'unrestricted_explicit', confirm_unrestricted: true,
     });
     return Response.json({ ok: true, session: reply });
   });
+  await assert.rejects(handoffManagedSession({ ...source, requiredMode: 'read_only' }, destination, option, 'test', signal));
+  await assert.rejects(handoffManagedSession(source, { ...destination, unrestricted: false }, option, 'test', signal));
   await assert.rejects(handoffManagedSession(source, destination, { ...option, effort: '' }, 'test', signal));
   await assert.rejects(handoffManagedSession(source, destination, option, 'test', AbortSignal.abort()));
   assert.equal(mock.mock.callCount(), 0);
   for (const delta of [{ goal_instance_id: null }, { session_id: 'another' }, { goal_id: 'other' },
     { managed_agent_id: 'other' }, { channel_id: 'agent.other' }, { status: 'closed' }, { agent_id: 'codex' },
     { executor_endpoint_id: 'codex' }, { subscription_slot: 'primary' }, { agent_model_id: 'old' },
-    { agent_reasoning_effort: 'medium' }]) {
+    { managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: 'read_only' } },
+    { managed_permission: { required_mode: 'read_only' } }, { agent_reasoning_effort: 'medium' }]) {
     reply = { ...session, ...delta };
     await assert.rejects(handoffManagedSession(source, destination, option, 'test', signal));
   }
@@ -144,8 +150,10 @@ async function review(ctx: TestContext) {
   await act(async () => { ui = create(view(false)); });
   const dialog = () => ui.root.findByType(Dialog).props;
   assert.equal(dialog().confirmDisabled, true);
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.minimum')));
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.full')));
   const picker = ui.root.findByType(HandoffChoice).props;
-  assert.deepEqual(picker.items.map((x: { label: string }) => x.label), ['Carbon · medium', 'Carbon · high']);
+  assert.deepEqual(picker.items.map((x: { label: string }) => x.label), ['Carbon · medium', 'Carbon · high', 'fixed']);
   act(() => picker.onChange(picker.items[1].id));
   assert.equal(dialog().confirmDisabled, false);
   return { ui, dialog, view, posts, pending, onRead };
@@ -307,7 +315,7 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
   await act(async () => { refresh.resolve(new Response()); });
   checkDraft();
   assert.match(JSON.stringify(ui.toJSON()), /carbon/);
-  assert.equal(ui.root.findAllByProps({ 'data-managed-handoff': 'true' }).length, 0);
+  assert.equal(ui.root.findByProps({ 'data-managed-handoff': 'true' }).children.join(''), t('loopx.switch.open', 'codex'));
   const send = () => ui.root.findByProps({ type: 'submit' });
   assert.equal(send().props.disabled, true);
   act(() => ui.root.findByProps({ className: 'attachment-remove' }).props.onClick());
@@ -338,6 +346,9 @@ test('the same capability contract offers reverse handoff only for native endpoi
   const [back, alternative] = await detect();
   assert.equal(back.id, 'codex');
   assert.equal(back.subscriptions, true);
+  assert.equal(back.lowersPermission, true);
+  assert.equal(alternative.lowersPermission, false);
+  assert.equal(alternative.permissionMode, alternative.currentPermission);
   assert.equal(alternative.id, 'pi');
   const current = { ...source, executorId: 'agy-cli' };
   const fixed = { value: 'fixed', label: 'Fixed' };
@@ -346,12 +357,47 @@ test('the same capability contract offers reverse handoff only for native endpoi
   await assert.rejects(handoffManagedSession(current, alternative, fixed, 'test', signal, 'secondary'));
   const expected = { goal_id: 'site', goal_instance_id: 'first', managed_agent_id: 'writer',
     if_session_updated_at: source.updatedAt, from_executor: 'agy-cli', executor: 'codex',
-    agent_model_id: 'fixed', agent_reasoning_effort: null, confirm_unrestricted: false };
+    agent_model_id: 'fixed', agent_reasoning_effort: null, if_permission_mode: 'workspace_write', confirm_unrestricted: false };
   assert.equal((await send()).effort, 'high');
   slot = 'secondary';
   assert.equal((await send(slot)).subscriptionSlot, slot);
   assert.deepEqual(posts, [expected, { ...expected, subscription_slot: slot }]);
   await assert.rejects(send());
   for (adapters of [[native, adapter, adapter], [native, { ...adapter, source: 'registered' }], [native, native, adapter],
-    [native, { ...adapter, oar_runtime_id: 'pi' }], [adapter, codex]]) assert.deepEqual(await detect(), []);
+    [native, { ...adapter, oar_runtime_id: 'pi' }], [adapter, { ...codex, managed_handoff_supported: undefined }]]) assert.deepEqual(await detect(), []);
+});
+
+test('permissions preserve the source when possible and do not infer a legacy or ambiguous grant', async ctx => {
+  let adapters: unknown[] = [];
+  ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, adapters }));
+  const detect = (mode?: OriginalConversation['requiredMode']) => managedHandoffDestinations('codex', 'test', signal, mode);
+  const scoped = { ...adapter, available: true, managed_handoff_permission: 'read_only',
+    managed_handoff_permissions: ['unrestricted_explicit', 'read_only', 'workspace_write'] };
+  adapters = [codex, scoped];
+  const [keep] = await detect();
+  assert.equal(keep.permissionMode, 'workspace_write');
+  assert.equal(keep.unrestricted, false);
+  assert.equal((await detect('read_only'))[0].permissionMode, 'read_only');
+  assert.deepEqual(await detect(null), []);
+  adapters = [codex, adapter];
+  assert.equal((await detect('read_only'))[0].permissionMode, 'unrestricted_explicit');
+  adapters = [codex, { ...scoped, managed_handoff_permissions: ['read_only', 'unrestricted_explicit'] }];
+  assert.deepEqual(await detect(), []);
+  for (const delta of [{ managed_handoff_permissions: [] }, { managed_handoff_permissions: undefined },
+    { managed_handoff_permission: 'read_only' }, { managed_handoff_permissions: ['workspace_write', 'custom'] },
+    { managed_handoff_supported: undefined }]) {
+    adapters = [{ ...codex, ...delta }, adapter];
+    assert.deepEqual(await detect(), []);
+  }
+});
+
+test('contradictory observed permissions require a new read instead of enabling a transfer', async ctx => {
+  const probe = ctx.mock.method(globalThis, 'fetch');
+  const ui = create(React.createElement(ManagedHandoffOwner.Provider, { value: true },
+    React.createElement(ManagedExecutorHandoff, { source: { ...source, requiredMode: null }, token: 'test',
+      blocked: false, onPending() {}, onRead: assert.fail })));
+  assert.equal(probe.mock.callCount(), 0);
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.permissionChanged')));
+  assert.equal(ui.root.findAllByType('button').length, 0);
+  act(() => ui.unmount());
 });
