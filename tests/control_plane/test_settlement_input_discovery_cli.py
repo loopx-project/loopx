@@ -212,9 +212,13 @@ def test_todoless_periodic_review_uses_default_authoring_and_settles_once(tmp_pa
     assert "evidence" in rejected["error"].lower(), rejected
     vision["path_delta"]["evidence_refs"] = ["validation:no-runnable-fixture"]
     path.write_text(json.dumps(vision))
+    rc, hold = run(*command)
+    assert rc != 0 and "runnable" in hold["error"] and _spend_run_count(runtime) == 1, hold
+    command.extend(["--progress-result-class", "blocked", "--progress-blocker-id", "fixture-needs-input",
+                    "--progress-evidence-id", "validation:no-runnable-fixture"])
     rc, accepted = run(*command)
     assert rc == 0 and accepted["settlement_identity"] == identity, json.dumps(accepted)
-    assert accepted["autonomous_replan_ack"]["semantic_delta"]["satisfying_outcomes"] == ["fresh_vision_path_outcome"]
+    assert accepted["autonomous_replan_ack"]["semantic_delta"]["satisfying_outcomes"] == ["new_concrete_blocker"]
     for replay in (False, True):
         rc, spent = _run_generated_cli(accepted["settlement_owed"]["command"], registry_path=registry)
         assert rc == 0 and spent["appended"] is not replay, spent
@@ -254,13 +258,18 @@ def test_replan_authoring_example_links_actual_subsequent_work(tmp_path, monkeyp
         if stage == "review":
             channel = guard["interaction_contract"]["agent_channel"]
             assert channel["must_attempt"] and not channel["delivery_allowed"]
-            read_command = guard["replan_action_packet"]["writeback"]
-            result = subprocess.run(
-                shlex.split(read_command), cwd=project, capture_output=True, text=True, check=True, timeout=60,
-            )
-            staged = json.loads(result.stdout)
-            assert staged["obligation_id"] == guard["replan_action_packet"]["obligation_id"], staged
-            writeback = staged["writeback"]
+            # The CLI may deliver authoring inline or stage the same bounded read.
+            staged = guard["replan_action_packet"]
+            if "writeback" in staged:
+                result = subprocess.run(
+                    shlex.split(staged["writeback"]), cwd=project, capture_output=True,
+                    text=True, check=True, timeout=60,
+                )
+                staged = json.loads(result.stdout)
+                assert staged["obligation_id"] == guard["replan_action_packet"]["obligation_id"], staged
+                writeback = staged["writeback"]
+            else:
+                writeback = guard["interaction_contract"]["cli_channel"]
             assert writeback["settlement_plan"]["identity"] == guard["heartbeat_receipt"]["settlement_identity"]
             steps = writeback["settlement_plan"]["ordered_steps"]
             authoring = next(step["vision_authoring"] for step in steps if step["kind"] == "durable_writeback")

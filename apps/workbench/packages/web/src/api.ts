@@ -2048,12 +2048,12 @@ export class Api {
     return this.request('GET', `/api/threads${opts.archived ? '?archived=1' : ''}`);
   }
 
-  async threadSubagents(ids?: readonly string[]): Promise<{ byThread: Record<string, ObservedHostSubagent[]>; observedThreadIds: string[] }> {
+  async threadSubagents(ids?: readonly string[], signal?: AbortSignal): Promise<{ byThread: Record<string, ObservedHostSubagent[]>; observedThreadIds: string[] }> {
     const empty = { byThread: {}, observedThreadIds: [] };
     if (this.demo || ids && ids.length === 0) return empty;
     const suffix = ids ? `?ids=${encodeURIComponent(ids.slice(0, 64).join(','))}` : '';
     try {
-      return await this.request('GET', `/api/threads/subagents${suffix}`);
+      return await this.request('GET', `/api/threads/subagents${suffix}`, undefined, { signal });
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) return empty;
       throw error;

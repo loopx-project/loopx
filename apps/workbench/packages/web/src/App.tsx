@@ -32,7 +32,7 @@ import { historyPage, mergeHistory, mergeHistoryPage, peekCachedPage, prependHis
 import { isOptimisticThreadId, mergeOptimisticEvents, mergeServerThreads, runOptimisticMainSend, useOptimisticTurns, type PendingThreadCreation } from './optimistic';
 import { cachedRouterThreadId, rememberRouterThreadId } from './history-cache';
 import { useReadingPosition } from './use-reading-position';
-import type { ObservedHostSubagent, WorkMode, WritingStage } from './api';
+import type { WorkMode, WritingStage } from './api';
 import { forkBlocked, isGoalMainConversationThread, useThreadActions } from './components/ThreadActions';
 import { HandoffComposer, type HandoffTarget } from './components/HandoffComposer';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ComponentProps, type ReactNode } from 'react';
@@ -140,6 +140,7 @@ import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal }
 import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
 import { useManagedSidebar } from './loopx/use-managed-sidebar';
+import { ManagedHandoffOwner } from './components/ManagedExecutorHandoff';
 import { ContinuationSwitch, LaunchedConversation, ManagedConversation, OriginalConversations } from './components/OriginalConversations';
 import { AttachedHistory } from './components/AttachedHistory';
 import { AgentHandoffDialog } from './components/AgentHandoffDialog';
@@ -161,7 +162,8 @@ import { LoopStarters } from './components/LoopStarters';
 import { createGoalFromComposer, OneClickError, type CreatedLoop, type OneClickAttempt } from './loopx/one-click';
 import type { GoalPrefill } from './loopx/starter-templates';
 import { GoalDispatchOverview } from './components/GoalDispatchedAgentsStrip';
-import { extractHostSubagentsFromEvents, isAsyncSubagentHost, isDispatchEvent, type ObservedThreadSubagents } from './loopx/goal-dispatch-activity';
+import { extractHostSubagentsFromEvents, isAsyncSubagentHost, isDispatchEvent } from './loopx/goal-dispatch-activity';
+import { useGoalSubagents } from './loopx/use-goal-subagents';
 import type { ManagerDelegation } from './loopx/manager';
 import { MainConversationDock, type MainDockTab } from './components/MainConversationDock';
 import { EntityDetailDrawer } from './components/EntityDetailDrawer';
@@ -1075,14 +1077,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     });
   }, [api]);
 
-  const [observedHostSubagentsState, setObservedHostSubagentsState] = useState<{
-    api: Api;
-    byThread: Record<string, ObservedHostSubagent[]>;
-    observedThreadIds: string[];
-  }>();
-  const observedSubagents: ObservedThreadSubagents | undefined = observedHostSubagentsState?.api === api
-    ? observedHostSubagentsState : undefined;
-
   const threadsByGoal = useMemo(() => {
     const grouped = new Map<string, Thread[]>();
     for (const thread of threads) {
@@ -1094,12 +1088,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     return grouped;
   }, [threads]);
   const goalSubagentThreads = useMemo(() => [...threadsByGoal.values()].flat(), [threadsByGoal]);
-  const goalThreadSignature = useMemo(() => JSON.stringify(goalSubagentThreads.map(thread => [
-    thread.id, thread.agentSessionId, thread.status, thread.doneAt, thread.archivedAt,
-  ])), [goalSubagentThreads]);
-  const goalThreadIds = useMemo(() => goalSubagentThreads.filter(thread => thread.agentSessionId)
-    .map(thread => thread.id).slice(0, 64), [goalSubagentThreads]);
-  const goalThreadIdsKey = JSON.stringify(goalThreadIds);
   const selectedSubagentRefreshEvent = useMemo(() => {
     if (!selected?.agentSessionId) return '';
     const subagentIds = new Set<string>();
@@ -1121,33 +1109,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     }
     return last ? `${last.threadId}:${last.seq}:${last.type}` : '';
   }, [events, selected]);
-  const subagentFetchGeneration = useRef(0);
-  const refreshGoalSubagents = useCallback(async () => {
-    const generation = ++subagentFetchGeneration.current;
-    if (demo) {
-      setObservedHostSubagentsState({ api, byThread: {}, observedThreadIds: [] });
-      return;
-    }
-    try {
-      const result = await api.threadSubagents(JSON.parse(goalThreadIdsKey) as string[]);
-      if (generation === subagentFetchGeneration.current) setObservedHostSubagentsState({ api, ...result });
-    } catch { /* a missed observation does not establish that native work ended */ }
-  }, [api, demo, goalThreadIdsKey]);
-  useEffect(() => {
-    void refreshGoalSubagents();
-  }, [refreshGoalSubagents, goalThreadSignature, selectedSubagentRefreshEvent]);
-  const observedRunningSubagent = Object.values(observedSubagents?.byThread ?? {}).some(rows => rows.some(row => row.status === 'running'));
-  const subagentPollMs = goalSubagentThreads.some(thread => thread.status === 'running') || observedRunningSubagent ? 3_000 : 10_000;
-  useEffect(() => {
-    if (demo || !goalSubagentThreads.length) return;
-    const poll = () => { if (!document.hidden) void refreshGoalSubagents(); };
-    const timer = window.setInterval(poll, subagentPollMs);
-    document.addEventListener('visibilitychange', poll);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', poll);
-    };
-  }, [api, demo, goalSubagentThreads.length, subagentPollMs, refreshGoalSubagents]);
+  const observedSubagents = useGoalSubagents(api, goalSubagentThreads, selectedSubagentRefreshEvent);
   // Only the selected thread streams. Do not fetch history or reuse an older turn for a running thread.
   const dispatchEventsByGoal = useMemo(() => {
     const grouped = new Map<string, StoredEvent[]>();
@@ -4305,6 +4267,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   );
 
   return (
+    <ManagedHandoffOwner.Provider value={ownerView}>
     <GoalItemActions.Provider value={readerGoalId ? (joinAgent ? { discuss: openReaderChat } : goalItemActions(readerGoalId, readerGoalBoundThread))
       : goalItemActions(conversationGoalId, selected)}>
     <QuotaNavigation.Provider value={() => openSettings('quota')}><div
@@ -5896,5 +5859,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       />
     </div></QuotaNavigation.Provider>
     </GoalItemActions.Provider>
+    </ManagedHandoffOwner.Provider>
   );
 }

@@ -10,6 +10,18 @@ import tarfile
 from pathlib import Path
 
 
+# Non-LoopX workers stage only these paths; keep this list closed over the
+# native Host and process-cleanup imports (see the staged-source test).
+NATIVE_GOAL_SOURCE_PATHS = (
+    "benchmark/runtime",
+    "loopx/capabilities/benchmark_toolkit/native_codex_goal.py",
+    "loopx/capabilities/benchmark_toolkit/native_codex_process.py",
+    "loopx/control_plane/turn_driver/codex_stdio.py",
+    "loopx/extensions/process_runtime.py",
+    "loopx/hosts/codex_exec.py",
+)
+
+
 def checked_revision(source: Path, expected: str | None = None) -> str:
     head = subprocess.check_output(
         ["git", "-C", str(source), "rev-parse", "HEAD"], text=True

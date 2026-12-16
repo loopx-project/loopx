@@ -6,6 +6,7 @@ import { settlementIdentityFromPlan } from "../effect_program.ts";
 import { jsonObject, type JsonObject } from "../runtime_decode.ts";
 import { COMPLETE_TURN_DECISION_VERSION, completePlanningFacts,
   turnEnvelopeRoute as typedTurnRoute } from "../quota/turn_envelope.ts";
+import { replanFollowup } from "../quota/run_decision.ts";
 import { requireAgentCadenceReadback } from "../quota/automation_cadence.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { stripPythonWhitespace } from "../coordination/todo_agents.ts";
@@ -563,23 +564,9 @@ function exhaustedRecovery(original: JsonObject, value: unknown, actor: JsonObje
   return qualifyExecution(run).status === "committed" ? {exclude_todo_id: selection.todo_id} : {};
 }
 
-/** Compare Quota's current basis with the original admitted plan. A typed
- * answer must separately prove its citation in changedReview. */
-function changedReviewBasis(observed: JsonObject, decision: JsonObject, obligation: unknown): boolean {
-  const live = object(decision.autonomous_replan_obligation);
-  const context = object(live.replan_context).context_id;
-  const stride = object(object(decision.replan_action_packet).stride_control);
-  return live.obligation_id === obligation && stride.reference_obligation_id === obligation
-    && observed.obligation === obligation
-    && observed.delivered_obligation === obligation
-    && typeof context === "string" && !!context && context === stride.reference_context_id
-    && typeof observed.context === "string" && !!observed.context && observed.context !== context
-    && observed.context === observed.delivered;
-}
-
-// A stale review can be rejected between validation and writeback. Only a
-// definitive rejection permits a fresh review. Never replay the stale payload.
-function rejectedReviewWriteback(result: JsonObject, observed: JsonObject, recovery: JsonObject): boolean {
+// A stale replan can be rejected between validation and writeback. Only a
+// definitive rejection permits a fresh replan. Never replay the stale payload.
+function rejectedReplanWriteback(result: JsonObject, observed: JsonObject, recovery: JsonObject): boolean {
   const settlement = object(result.settlement_result), failure = object(settlement.failure);
   const receipt = object(result.receipt), validation = object(result.validation);
   const steps = settlement.receipts;
@@ -610,9 +597,8 @@ function failedBeforeTaskValidation(result: JsonObject, observed: JsonObject): b
     && !has(observed, "task_validation") && result.validation == null;
 }
 
-function changedReview(result: JsonObject, evidence: unknown, decision: JsonObject, obligation: unknown): boolean {
-  const observed = object(evidence), recovery = object(observed.recovery);
-  if (!changedReviewBasis(observed, decision, obligation)) return false;
+function provenReplanRejection(result: JsonObject, observed: JsonObject, obligation: unknown): boolean {
+  const recovery = object(observed.recovery);
   const receipt = object(result.receipt), eligibility = object(receipt.commit_eligibility);
   const effects = object(result.effects), binding = unspentBinding(result, observed);
   if (result.status !== "failed" || result.mode !== "run_once"
@@ -637,7 +623,7 @@ function changedReview(result: JsonObject, evidence: unknown, decision: JsonObje
   if (observed.validation_stage !== "task_postcondition" || observed.host_kind !== "replan_required"
       || observed.cited_obligation !== obligation || observed.cited !== observed.context
       || !isDeepStrictEqual(observed.validation, result.validation)) return false;
-  if (result.result_kind === "writeback_failed") return rejectedReviewWriteback(result, observed, recovery);
+  if (result.result_kind === "writeback_failed") return rejectedReplanWriteback(result, observed, recovery);
   if (result.result_kind !== "validation_failed" || result.settlement_result != null || observed.settlement_matches === true
       || recovery.reinvoke_host !== true || recovery.resume_from !== "host_execute") return false;
   try {
@@ -719,13 +705,13 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
     const obligation = object(decision.replan_action_packet).obligation_id;
     if (!obligation || origin.todo_id !== "" || origin.replan_obligation_id !== obligation
         || requestedObligation !== obligation) return {};
-    if (!(stopped && result.result_kind === "wait")
-        && !changedReview(result, params.review_observation, decision, obligation)) return {};
-    // Repeat quiet stops back off on the scheduler's one-minute poll scale.
-    // The owner's cadence is an additional lower bound, including after restart.
-    const n = waitCount;
-    if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) return {};
-    return {recheck_after_seconds: 60 * Math.min(60, 2 ** Math.min(n - 1, 6))};
+    if (stopped && result.result_kind === "wait") return replanFollowup(decision, waitCount, null);
+    const observed = object(params.review_observation);
+    if (!provenReplanRejection(result, observed, obligation)) return {};
+    return replanFollowup(decision, waitCount, {
+      obligation: observed.obligation, deliveredObligation: observed.delivered_obligation,
+      context: observed.context, deliveredContext: observed.delivered,
+    });
   }
   if (decision.effective_action !== EffectiveAction.NORMAL_RUN || requestedObligation != null
       || !origin.todo_id || object(result.agent_selection).todo_id !== origin.todo_id) return {};
