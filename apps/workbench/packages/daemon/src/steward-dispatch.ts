@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
 import type { AgentAdapter, UserQuestion } from './adapters/types.js';
 import { mergeQuestionCompanions } from './adapters/questions.js';
-import { isLoopxPermission, type LoopxPermission } from './adapters/loopx/binding.js';
+import { isLoopxPermission, type LoopxBinding, type LoopxPermission } from './adapters/loopx/binding.js';
 import type {
   LoopxService,
   PendingGoalCreatePromotion,
@@ -1172,8 +1172,19 @@ export class StewardDispatchService {
       .run(now, taskId);
   }
 
-  private completePromotedTask(taskId: string, goalId: string, promotedAt = new Date().toISOString()): string {
-    const { store } = this.deps;
+  private isPromotionAttach(binding: LoopxBinding): boolean {
+    return binding.basis === 'workbench' && binding.source === 'promote_attach';
+  }
+
+  private completePromotedTask(task: StewardTaskRecord, goalId: string): string {
+    const { store, manager, loopx } = this.deps;
+    const { id: taskId, threadId } = task;
+    // A crash or failed settings write can leave the new binding with the old
+    // handover policy. Finish that step before committing the ledger on recovery.
+    if (threadId && loopx?.binding(threadId)?.goalId === goalId && manager.autoHandover.view(threadId).override !== false) {
+      manager.autoHandover.setOverride(threadId, false);
+    }
+    const promotedAt = new Date().toISOString();
     // Keep the original fence and recovery evidence if either write fails.
     store.transaction(() => {
       store.db.prepare(
@@ -1226,11 +1237,11 @@ export class StewardDispatchService {
         // Only attach can finish between writing the binding and recording the
         // promotion without a create journal. Discovery is not a handoff.
         const binding = task.threadId ? this.deps.loopx?.binding(task.threadId) : null;
-        if (binding?.basis !== 'workbench' || binding.source !== 'promote_attach') {
+        if (!binding || !this.isPromotionAttach(binding)) {
           this.clearPendingPromotionAndUnfence(task.id);
           return null;
         }
-        this.completePromotedTask(task.id, binding.goalId);
+        this.completePromotedTask(task, binding.goalId);
         return {
           outcome: 'applied',
           goalId: binding.goalId,
@@ -1256,7 +1267,7 @@ export class StewardDispatchService {
       if (this.disposed) return result;
 
       if (result.outcome === 'applied') {
-        this.completePromotedTask(task.id, result.goalId);
+        this.completePromotedTask(task, result.goalId);
       } else if (result.outcome === 'not_applied') {
         this.clearPendingPromotionAndUnfence(task.id);
       }
@@ -1412,11 +1423,10 @@ export class StewardDispatchService {
       const binding = existing.threadId ? loopx.binding(existing.threadId) : null;
       if (binding) {
         // Reject before completing the task: completion also revokes its supervision grant.
-        if (mode !== 'attach' || binding.goalId !== requestedGoalId ||
-            binding.basis !== 'workbench' || binding.source !== 'promote_attach') {
+        if (mode !== 'attach' || binding.goalId !== requestedGoalId || !this.isPromotionAttach(binding)) {
           throw new HttpError(409, 'task_not_promotable:thread_already_bound', { code: 'task_not_promotable' });
         }
-        this.completePromotedTask(existing.id, binding.goalId);
+        this.completePromotedTask(existing, binding.goalId);
         return resolveAlreadyPromoted(this.getTask(existing.id)!);
       }
 
@@ -1491,7 +1501,10 @@ export class StewardDispatchService {
       } catch (err) {
         const pendingAfterErr = this.getPendingPromotion(existing.id);
         if (!pendingAfterErr) {
-          this.clearPendingPromotionAndUnfence(existing.id);
+          // Attach has no proposal journal. The binding can already be durable
+          // when a notification or the handover settings write fails.
+          const binding = mode === 'attach' && existing.threadId ? loopx.binding(existing.threadId) : null;
+          if (!binding || !this.isPromotionAttach(binding)) this.clearPendingPromotionAndUnfence(existing.id);
           throw err;
         }
 
@@ -1511,7 +1524,7 @@ export class StewardDispatchService {
       }
 
       // A local commit failure must leave the confirmed handoff recoverable.
-      const promotedAt = this.completePromotedTask(existing.id, goalId);
+      const promotedAt = this.completePromotedTask(existing, goalId);
       const updated = this.getTask(existing.id)!;
       return {
         task: updated,

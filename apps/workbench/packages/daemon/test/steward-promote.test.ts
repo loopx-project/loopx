@@ -573,7 +573,12 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
 
     // A local write can fail after the binding is durable. The handoff must
     // stay fenced and retryable until the task and grant agree.
-    for (const recoverOnStartup of [false, true]) {
+    for (const { failure, recoverOnStartup } of [
+      { failure: 'grant', recoverOnStartup: false },
+      { failure: 'grant', recoverOnStartup: true },
+      { failure: 'handover', recoverOnStartup: false },
+      { failure: 'handover', recoverOnStartup: true },
+    ]) {
       const plan = await ledger.dispatch.taskPlan({
         tasks: [{ title: 'Review', objective: 'Check the plan', cwd: workdir, doneWhen: ['Reviewed'] }],
       });
@@ -581,16 +586,22 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
       await waitFor(() => ledger.dispatch.getTask(id)?.status === 'idle');
       const grant = ledger.supervision.grantTaskSupervision(id);
       const attach = () => ledger.dispatch.promoteTaskToGoal(id, { mode: 'attach', goalId: 'goal-existing-2' });
-      store.db.exec(`CREATE TEMP TRIGGER interrupt_revoke BEFORE UPDATE OF revoked_at ON steward_supervision_grants
-        BEGIN SELECT RAISE(ABORT, 'grant write interrupted'); END`);
+      manager.autoHandover.setOverride(threadId!, true);
+      const interrupt = failure === 'grant'
+        ? 'BEFORE UPDATE OF revoked_at ON steward_supervision_grants'
+        : "BEFORE INSERT ON hub_settings WHEN NEW.key = 'handover.threads'";
+      store.db.exec(`CREATE TEMP TRIGGER interrupt_promotion ${interrupt}
+        BEGIN SELECT RAISE(ABORT, 'promotion write interrupted'); END`);
       try {
-        await assert.rejects(attach(), /grant write interrupted/);
+        await assert.rejects(attach(), /promotion write interrupted/);
+        assert.equal(ledger.dispatch.getTask(id)?.supervisionFenced, true);
+        await assert.rejects(attach(), /promotion write interrupted/);
         assert.equal(loopx.binding(threadId!)?.goalId, 'goal-existing-2');
         assert.equal(ledger.dispatch.getTask(id)?.promotedGoalId, null);
         assert.equal(ledger.dispatch.getTask(id)?.supervisionFenced, true);
         assert.deepEqual(ledger.supervision.getTaskGrant(id), grant);
       } finally {
-        store.db.exec('DROP TRIGGER interrupt_revoke');
+        store.db.exec('DROP TRIGGER interrupt_promotion');
       }
       if (recoverOnStartup) await ledger.dispatch.reconcilePendingPromotions();
       else await attach();
@@ -598,7 +609,11 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
       assert.equal(recovered.promotedGoalId, 'goal-existing-2');
       assert.equal(ledger.supervision.getTaskGrant(id)?.revokedReason, 'promoted_to_goal');
       assert.equal(ledger.supervision.getTaskGrant(id)?.revokedAt, recovered.promotedAt);
+      assert.equal(manager.autoHandover.view(threadId!).override, false);
+      // A replay after completion must respect later settings.
+      manager.autoHandover.setOverride(threadId!, true);
       assert.equal((await attach()).promotedAt, recovered.promotedAt);
+      assert.equal(manager.autoHandover.view(threadId!).override, true);
     }
 
     // 6. Mode 'create' via Workbench HTTP endpoint (human confirmation path): invalid permission -> 400; Core apply fail -> rollback; success -> bound!
@@ -1419,6 +1434,7 @@ test('S4 crash/lost-reply recovery reconciles confirmed Core goal.create on star
     assert.equal(d2.ledger.dispatch.getTask(task2.id)?.pendingPromotionProposalId, 'proposal-recover-2');
 
     // Binding persisted before crash, with a later permission reduction.
+    d2.manager.autoHandover.setOverride(task2.threadId!, true);
     d2.loopx.bindings.set(task2.threadId!, {
       goalId: 'goal-recovered-2', goalAgentId: 'codex', managedAgentId: 'managed-codex-2', goalInstanceId: 'gi-2',
       workspace: realWorkdir, permission: 'read_only', basis: 'workbench', source: 'promote_create',
@@ -1432,6 +1448,7 @@ test('S4 crash/lost-reply recovery reconciles confirmed Core goal.create on star
     d3 = await bootDaemon();
     await waitFor(() => d3!.ledger.dispatch.getTask(task2.id)?.promotedGoalId === 'goal-recovered-2');
     const autoRecovered = d3.ledger.dispatch.getTask(task2.id)!;
+    assert.equal(d3.manager.autoHandover.view(task2.threadId!).override, false);
     assert.equal(autoRecovered.promotedGoalId, 'goal-recovered-2');
     assert.equal(autoRecovered.supervisionFenced, true);
     assert.equal(autoRecovered.pendingPromotionProposalId, undefined);
