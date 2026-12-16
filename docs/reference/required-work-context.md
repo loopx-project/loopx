@@ -1091,6 +1091,13 @@ On a bound Quota work or review Turn, repeat the original Markdown
 after reading the entire opening. A stale or repeated confirmation fails.
 JSON, explicit cursor and exact request reads keep their existing scope.
 
+Before a managed member chooses a Todo, a local reader can show the same
+incoming request summaries and relevant Goal requirements across executors.
+Large selections link to a private copy of the filtered choices. The member
+can read supporting details by pointer. Selection leaves the full Inbox read
+and a fresh Quota decision for the chosen Todo in place. Remote observers
+receive no local capture paths.
+
 For an idle member, Quota and Turn both prefer an incoming request revision
 that has not yet reached its recipient over older pending requests. A member
 whose ordinary attempts are all held can review that request without
