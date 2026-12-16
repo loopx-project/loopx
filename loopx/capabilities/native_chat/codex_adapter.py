@@ -1344,10 +1344,13 @@ def start_attachment_turn(adapter: object, session: JsonDict, turn: JsonMap, mes
                           event_sink: EventSink, attachments: list[JsonDict]) -> JsonDict:
     """Keep attachment support and recovered source-route checks at the adapter."""
     from ...chat.attachments import require_text_document_route
+    from ...chat.ark_ma_chat_adapter import ArkMaChatAdapter
     from .antigravity_adapter import AntigravityAdapter
     require_text_document_route(session, attachments, origin=str(turn.get("origin") or "web"))
-    if not isinstance(adapter, (CodexAppServerAdapter, AntigravityAdapter)):
-        raise ValueError("attachments currently require the Codex or Antigravity Agent endpoint")
+    if not isinstance(adapter, (CodexAppServerAdapter, AntigravityAdapter, ArkMaChatAdapter)):
+        raise ValueError(
+            "attachments currently require the Codex, Antigravity, or Ark Managed Agent endpoint"
+        )
     return adapter.start_turn_with_attachments(message, event_sink, attachments)
 
 

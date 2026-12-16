@@ -340,6 +340,7 @@ class ArkMaChatAdapter:
         *,
         raw_prompt: bool = False,
         read_only_tools: bool = False,
+        content_blocks: Sequence[Mapping[str, Any]] | None = None,
         on_usage: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if self._closed:
@@ -391,8 +392,11 @@ class ArkMaChatAdapter:
                     cancel_event=cancel_event,
                     tool_executor=executor,
                     launch_guard=self._launch_guard,
+                    content_blocks=content_blocks,
                 )
             elif isinstance(self.client, ArkMaSubprocessClient):
+                if content_blocks:
+                    raise ValueError("image attachments require the Ark Managed Agent HTTP transport")
                 events = self.client.send_turn_events(
                     session_id=session_id,
                     text=prompt,
@@ -403,12 +407,15 @@ class ArkMaChatAdapter:
             else:
                 guard_ctx = self._launch_guard() if self._launch_guard is not None else nullcontext()
                 with guard_ctx:
-                    events = self.client.send_turn_events(
-                        session_id=session_id,
-                        text=prompt,
-                        session_thread_id=self._session_thread_id,
-                        timeout_seconds=self.timeout_sec,
-                    )
+                    kwargs: dict[str, Any] = {
+                        "session_id": session_id,
+                        "text": prompt,
+                        "session_thread_id": self._session_thread_id,
+                        "timeout_seconds": self.timeout_sec,
+                    }
+                    if content_blocks:
+                        kwargs["content_blocks"] = content_blocks
+                    events = self.client.send_turn_events(**kwargs)
         except ArkMaClientError as exc:
             if exc.failure_kind == "executor_timeout":
                 raise CodexChatTimeoutError(str(exc), gate=None) from exc
@@ -472,6 +479,37 @@ class ArkMaChatAdapter:
             message,
             event_sink,
             raw_prompt=False,
+            on_usage=on_usage or on_usage_observed,
+        )
+
+    def start_turn_with_attachments(
+        self,
+        message: str,
+        event_sink: EventSink | None = None,
+        attachments: Sequence[Mapping[str, Any]] | None = None,
+        *,
+        on_usage: Callable[[dict[str, Any]], None] | None = None,
+        on_usage_observed: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        from .attachments import normalize_chat_image_attachments
+
+        normalized = normalize_chat_image_attachments(list(attachments or []))
+        content_blocks: list[dict[str, Any]] = [
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": str(row["mime_type"]),
+                    "data": str(row["data_url"]).split(",", 1)[1],
+                },
+            }
+            for row in normalized
+        ]
+        return self._run_turn(
+            message,
+            event_sink,
+            raw_prompt=False,
+            content_blocks=content_blocks or None,
             on_usage=on_usage or on_usage_observed,
         )
 
