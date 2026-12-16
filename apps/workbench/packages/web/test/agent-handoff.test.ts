@@ -348,6 +348,11 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   assert.deepEqual(foreground, [reads[0].slice(4), base + '/received']);
   assert.ok(text().includes(tr('loopx.handoff.turnLimit', 8)));
   assert.ok(text().includes(tr('loopx.handoff.linkReadOnly')));
+  const techFold = ui.root.findByProps({ className: 'original-tech-fold' });
+  await act(async () => techFold.props.onToggle({ currentTarget: { open: true } }));
+  assert.equal(ui.root.findAllByProps({ className: 'oar-session-status' }).length, 0);
+  assert.equal(ui.root.findAllByProps({ className: 'original-task' }).length, 0,
+    'a linked read-only session mounts neither OAR status nor managed tasks');
   ui.root.findAllByType('button').find(b => b.children.includes(tr('loopx.handoff.replyAccess')))!.props.onClick();
   assert.equal(accessOpened, true);
   assert.doesNotMatch(text(), /internal-route|private-slot|Initial preparation|Receiver instructions|HANDOFF_READ|data-managed-(continue|advance)/);

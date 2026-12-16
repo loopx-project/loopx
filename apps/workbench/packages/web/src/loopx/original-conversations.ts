@@ -10,6 +10,8 @@ import {
 import { getLoopxHostId, loopxApiPath } from './host-url';
 import { fetchGoalCapabilities } from './launch';
 import type { HostTurnObservation } from './status';
+import type { AgentMarkInfo } from '../thread-cache';
+import { t } from '../i18n';
 
 export interface OriginalConversation {
   sessionId: string;
@@ -27,6 +29,37 @@ export interface OriginalConversation {
   subscriptionSlot?: string;
   unrestricted?: { confirmed: boolean };
   continueGoal?: boolean;
+}
+
+const GENERIC_MANAGED_AGENTS = new Set([
+  'antigravity', 'agy', 'codex', 'claude', 'claude-code', 'pi', 'gemini', 'default', 'agent',
+]);
+
+const MANAGED_EXECUTOR_LABELS: Readonly<Record<string, string>> = {
+  antigravity: 'Antigravity',
+  agy: 'Antigravity',
+  codex: 'Codex',
+  claude: 'Claude Code',
+  'claude-code': 'Claude Code',
+  pi: 'Pi',
+  gemini: 'Gemini',
+};
+
+function managedIdLabel(id: string | null | undefined, agents?: readonly AgentMarkInfo[] | null): string | undefined {
+  if (!id) return undefined;
+  return agents?.find(agent => agent.id === id)?.label || MANAGED_EXECUTOR_LABELS[id.toLowerCase()];
+}
+
+export function formatManagedOriginalLabel(
+  row: Pick<OriginalConversation, 'agentId' | 'executorId'>,
+  agents?: readonly AgentMarkInfo[] | null,
+): string {
+  const agentLabel = managedIdLabel(row.agentId, agents);
+  const executorLabel = managedIdLabel(row.executorId, agents);
+  if (GENERIC_MANAGED_AGENTS.has(row.agentId.toLowerCase())) {
+    return t('loopx.original.managedSessionNamed', executorLabel ?? agentLabel ?? row.agentId);
+  }
+  return executorLabel ? `${row.agentId} · ${executorLabel}` : row.agentId;
 }
 
 export interface ManagedExecutorOption {
