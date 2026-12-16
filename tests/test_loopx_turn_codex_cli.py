@@ -2346,6 +2346,7 @@ def test_checkpointed_write_approval_is_scoped_and_absent_by_default():
     }
     prompt = _prompt(request)
     assert "only within its active_write_scope" in prompt
+    assert "branch push" in prompt and "Local write access grants no publication" in prompt
     assert "publish, and production actions retain their gates" in prompt
 
 
