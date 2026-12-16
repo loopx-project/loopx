@@ -8,7 +8,9 @@ import { GoalDetails } from '../src/components/GoalDetails';
 import { NewGoalChatDialog } from '../src/components/NewGoalChatDialog';
 import { t } from '../src/i18n';
 import { joinGoalConversation } from '../src/loopx/join';
-import type { LoopxGoal } from '../src/loopx/status';
+import { RenameGoalDialog } from '../src/components/RenameGoalDialog';
+import { useGoalDialogs, useLoopxStatus } from '../src/loopx/use-status';
+import type { LoopxGoal, LoopxStatus } from '../src/loopx/status';
 
 Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
 const h = React.createElement;
@@ -146,4 +148,129 @@ test('join accepts typed Core results only for the returned Workbench thread and
   for (coreBinding of [null, 'recorded', { ...binding, status: 'other' }, { ...binding, status: 'recorded', threadId: 'other' }]) {
     assert.equal(await read(), null);
   }
+});
+
+test('a directory outage pauses the editor and preserves a successful join for readback only', async context => {
+  const posts: unknown[] = [];
+  const opened: string[] = [];
+  let reads = 0;
+  let code: number | 'offline' | 'interrupted' | 'invalid' | 'other' = 200;
+  context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url === '/api/loopx/status.json') {
+      if (code === 'offline') throw new TypeError('No response');
+      if (code === 'interrupted') return new Response(new ReadableStream({
+        start(controller) { controller.error(new TypeError('Stream interrupted')); },
+      }));
+      if (code === 'invalid') return new Response('{');
+      if (code === 'other') throw new Error('No response');
+      return Response.json({ run_history: { goals: [{ id: 'g', title: goal.title, activation_state: 'active' }] } }, { status: code });
+    }
+    if (url === '/api/loopx/goal-surfaces') return Response.json({ goals: [] });
+    posts.push(JSON.parse(String(init.body)));
+    return Response.json({ goalId: 'g', threadId: 'joined' });
+  });
+  const api = { thread: async (id: string) => {
+    if (++reads === 1) throw new Error('Read failed');
+    return { ...recent, id };
+  } };
+  let dialogs!: ReturnType<typeof useGoalDialogs>, read!: ReturnType<typeof useLoopxStatus>;
+  function Page() {
+    read = useLoopxStatus('session');
+    dialogs = useGoalDialogs(read, 'session', null, true, true);
+    const common = { directoryError: dialogs.directoryError, onClose: dialogs.closeGoalDialog };
+    if (dialogs.renameTarget) return h(RenameGoalDialog, {
+      ...common, ...dialogs.renameTarget, token: 'session', onSaved() {},
+    });
+    return dialogs.newChatGoal ? h(NewGoalChatDialog, {
+      ...common, goal: dialogs.newChatGoal, agents, capabilities, api, recent, onCreated: thread => opened.push(thread.id),
+    }) : null;
+  }
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(h(Page)); });
+  context.after(() => act(async () => ui.unmount()));
+  const submit = () => ui.root.findByProps({ className: 'primary' });
+  const send = () => act(async () => { await submit().props.onClick(); });
+  const refresh = (status: typeof code) => act(async () => { code = status; read.reload(); });
+  await act(async () => dialogs.openNewChat('g'));
+  await act(async () => ui.root.findByType('textarea').props.onChange({ target: { value: 'Check this' } }));
+  await refresh(503);
+  await send();
+  assert.equal(posts.length, 0);
+  await refresh(200);
+  assert.equal(ui.root.findByType('textarea').props.value, 'Check this');
+  await send();
+  assert.equal(reads, 1);
+  await refresh('offline');
+  assert.equal(submit().props.disabled, true);
+  await send();
+  assert.equal(reads, 1);
+  await refresh('interrupted');
+  assert.equal(submit().props.disabled, true);
+  await refresh(503);
+  assert.equal(read.status, null);
+  assert.equal(submit().props.disabled, true);
+  assert.equal(ui.root.findByType('textarea').props.value, 'Check this');
+  await send();
+  assert.equal(reads, 1);
+  await act(async () => {
+    code = 200;
+    ui.root.findAllByType('button').find(button => button.children.includes(t('loopx.goal.refreshState')))!.props.onClick();
+  });
+  assert.equal(reads, 1);
+  assert.equal(ui.root.findByType('textarea').props.disabled, true);
+  await send();
+  assert.deepEqual(opened, ['joined']);
+  assert.equal(reads, 2);
+  assert.deepEqual(posts, [{ goalId: 'g', agent: 'account', text: 'Check this' }]);
+
+  await act(async () => dialogs.closeGoalDialog());
+  await act(async () => dialogs.openRenameGoal!('g', goal.title));
+  await act(async () => ui.root.findByType('input').props.onChange({ target: { value: 'New name' } }));
+  await refresh(502);
+  await refresh('offline');
+  assert.equal(submit().props.disabled, true);
+  await send();
+  await refresh(200);
+  assert.equal(ui.root.findByType('input').props.value, 'New name');
+  assert.equal(submit().props.disabled, false);
+  assert.equal(posts.length, 1);
+  for (const failure of [401, 403, 404, 'invalid', 'other'] as const) {
+    await refresh('offline');
+    assert.equal(submit().props.disabled, true);
+    await refresh(failure);
+    assert.equal(ui.root.findAllByType('input').length, 0);
+    await refresh(200);
+    assert.equal(ui.root.findAllByType('input').length, 0);
+    await act(async () => dialogs.openRenameGoal!('g', goal.title));
+  }
+});
+
+test('a dismissed or invalid Goal editor stays closed after recovery and cannot close a later editor', async context => {
+  let dialogs!: ReturnType<typeof useGoalDialogs>;
+  function Page({ token = 'one', host = null, writable = true, goals = [goal] }: {
+    token?: string; host?: string | null; writable?: boolean; goals?: LoopxGoal[];
+  }) {
+    dialogs = useGoalDialogs({ status: { goals } as LoopxStatus, failure: null, reload() {} }, token, host, writable, writable);
+    return null;
+  }
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(h(Page)); });
+  context.after(() => act(async () => ui.unmount()));
+  for (const change of [{ token: 'two' }, { host: 'other' }, { writable: false }, { goals: [] },
+    { goals: [{ ...goal, activationState: 'inactive' }] }]) {
+    await act(async () => dialogs.openNewChat('g'));
+    assert.equal(dialogs.newChatGoal?.goalId, 'g');
+    await act(async () => ui.update(h(Page, change)));
+    assert.equal(dialogs.newChatGoal, undefined);
+    await act(async () => ui.update(h(Page)));
+    assert.equal(dialogs.newChatGoal, undefined);
+  }
+  await act(async () => dialogs.openRenameGoal!('g', goal.title));
+  const lateClose = dialogs.closeGoalDialog;
+  await act(async () => ui.update(h(Page, { goals: [] })));
+  await act(async () => ui.update(h(Page)));
+  assert.equal(dialogs.renameTarget, undefined);
+  await act(async () => dialogs.openNewChat('g'));
+  await act(async () => lateClose());
+  assert.equal(dialogs.newChatGoal?.goalId, 'g');
 });

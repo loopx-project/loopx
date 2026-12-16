@@ -2078,11 +2078,12 @@ export class Api {
 
   generalSettings(): Promise<GeneralSettings> { return this.request('GET', '/api/general-settings'); }
   saveGeneralSettings(value: GeneralSettings): Promise<GeneralSettings> { return this.request('PUT', '/api/general-settings', value); }
-  stewardLedger(opts: { cursor?: string | null; limit?: number; includeDoneSince?: string } = {}, signal?: AbortSignal): Promise<StewardLedgerSnapshot> {
+  stewardLedger(opts: { directoryRead?: string; cursor?: string | null; limit?: number; includeDoneSince?: string } = {}, signal?: AbortSignal): Promise<StewardLedgerSnapshot> {
     const q = new URLSearchParams();
     if (opts.cursor) q.set('cursor', opts.cursor);
     if (opts.limit !== undefined) q.set('limit', String(opts.limit));
     if (opts.includeDoneSince) q.set('includeDoneSince', opts.includeDoneSince);
+    if (opts.directoryRead) q.set('directoryRead', opts.directoryRead);
     const suffix = q.toString();
     return this.request('GET', `/api/steward/ledger${suffix ? `?${suffix}` : ''}`, undefined, { signal });
   }

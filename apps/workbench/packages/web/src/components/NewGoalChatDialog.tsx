@@ -1,17 +1,19 @@
 import { useId, useState } from 'react';
 import type { AgentInfo, Api, Thread } from '../api';
+import type { GoalDirectoryError } from '../loopx/use-status';
 import { t } from '../i18n';
 import { joinGoalConversation, readJoinedThread, type JoinGoalResult } from '../loopx/join';
 import type { GoalAgentCapability } from '../loopx/launch';
-import type { LoopxGoal } from '../loopx/status';
+import { failureLabel, type LoopxGoal } from '../loopx/status';
 import { DialogSurface } from './Dialog';
 import { AgentMark, IconCheck } from './icons';
 import { offeredAgents } from './Pickers';
 
-export function NewGoalChatDialog({ api, token, goal, recent, agents, capabilities, onCreated, onClose }: {
+export function NewGoalChatDialog({ api, token, goal, recent, agents, capabilities, directoryError, onCreated, onClose }: {
   api: Pick<Api, 'thread'>;
   token?: string;
-  goal: LoopxGoal;
+  goal: Pick<LoopxGoal, 'goalId' | 'title' | 'registeredAgents'>;
+  directoryError?: GoalDirectoryError;
   recent: Thread | null;
   agents: AgentInfo[];
   capabilities: GoalAgentCapability[];
@@ -31,7 +33,7 @@ export function NewGoalChatDialog({ api, token, goal, recent, agents, capabiliti
   // Retry a failed readback without creating another thread or sending the first message twice.
   const [created, setCreated] = useState<JoinGoalResult>();
   const submit = async () => {
-    if (busy || !agent) return;
+    if (busy || !agent || directoryError) return;
     setBusy(true);
     setError('');
     try {
@@ -67,10 +69,13 @@ export function NewGoalChatDialog({ api, token, goal, recent, agents, capabiliti
       <textarea rows={3} value={text} disabled={busy || !!created} onChange={e => setText(e.target.value)}
         placeholder={t('loopx.newChat.promptPlaceholder')} />
     </label>
+    {directoryError && <p className="goal-failure" role="alert">
+      {failureLabel(directoryError.failure)} <button className="ghost" onClick={directoryError.retry}>{t('loopx.goal.refreshState')}</button>
+    </p>}
     {error && <p className="goal-failure" role="alert">{error}</p>}
     <div className="dialog-actions">
       <button type="button" className="ghost" disabled={busy} onClick={onClose}>{t('common.cancel')}</button>
-      <button type="button" className="primary" disabled={busy || !agent} onClick={submit}>
+      <button type="button" className="primary" disabled={busy || !agent || !!directoryError} onClick={submit}>
         {t(busy ? 'loopx.newChat.creating' : created ? 'common.retry' : 'loopx.newChat.submit')}
       </button>
     </div>
