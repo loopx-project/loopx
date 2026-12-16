@@ -170,6 +170,55 @@ test('manual retry after an unknown POST result reuses only the unchanged dialog
   assert.equal(new Set(keys).size, 3);
 });
 
+for (const stage of ['join', 'readback']) {
+  for (const outage of ['closed', 'paused', 'recovered']) {
+    test(`late ${stage} cannot navigate after the editor was ${outage}`, async context => {
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let posts = 0, reads = 0;
+      const opened: string[] = [];
+      context.mock.method(globalThis, 'fetch', async () => {
+        posts++;
+        if (stage === 'join') await held;
+        return Response.json({ goalId: 'g', threadId: 'joined' });
+      });
+      const api = { thread: async (id: string) => {
+        reads++;
+        if (stage === 'readback') await held;
+        return { ...recent, id };
+      } };
+      const dialog = (paused = false) => h(NewGoalChatDialog, {
+        goal, recent, agents, capabilities, api, onCreated: thread => opened.push(thread.id), onClose() {},
+        directoryError: paused ? { failure: { kind: 'unavailable', detail: '503', retryable: true }, retry() {} } : undefined,
+      });
+      let ui!: ReactTestRenderer;
+      await act(async () => { ui = create(dialog()); });
+      context.after(() => act(async () => ui.unmount()));
+      const submit = () => ui.root.findByProps({ className: 'primary' });
+      await act(async () => ui.root.findByType('textarea').props.onChange({ target: { value: 'Check status' } }));
+      let flight!: Promise<void>;
+      await act(async () => { flight = submit().props.onClick(); });
+      assert.equal(posts, 1);
+      assert.equal(reads, stage === 'join' ? 0 : 1);
+      await act(async () => ui.update(outage === 'closed' ? h('div') : dialog(true)));
+      if (outage === 'recovered') await act(async () => ui.update(dialog()));
+      await act(async () => { release(); await flight; });
+      assert.deepEqual(opened, []);
+      assert.equal(reads, stage === 'join' ? 0 : 1);
+      if (outage === 'closed') return;
+      assert.equal(submit().props.disabled, outage === 'paused');
+      await act(async () => ui.update(dialog()));
+      assert.equal(ui.root.findByType('textarea').props.value, 'Check status');
+      assert.equal(ui.root.findByType('textarea').props.disabled, true);
+      assert.equal(submit().props.disabled, false);
+      await act(async () => submit().props.onClick());
+      assert.deepEqual(opened, ['joined']);
+      assert.equal(posts, 1);
+      assert.equal(reads, stage === 'join' ? 1 : 2);
+    });
+  }
+}
+
 test('join accepts typed Core results only for the returned Workbench thread and supports older daemons', async context => {
   const input = { agent: 'codex', goalId: 'g' };
   const binding = { threadId: 'created', agentId: 'codex', status: 'unavailable', hostSurface: 'workbench', reason: 'bind_failed' };

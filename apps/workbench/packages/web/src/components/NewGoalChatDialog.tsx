@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 import type { AgentInfo, Api, Thread } from '../api';
 import type { GoalDirectoryError } from '../loopx/use-status';
 import { t } from '../i18n';
@@ -34,8 +34,14 @@ export function NewGoalChatDialog({ api, token, goal, recent, agents, capabiliti
   const [created, setCreated] = useState<JoinGoalResult>();
   // A lost POST response leaves no thread ID. Keep the same intent until the draft changes or the dialog closes.
   const attempt = useRef<{ goalId: string; agent: string; text: string; clientRequestId: string }>();
+  // A directory outage invalidates navigation, even if it clears before the response arrives.
+  // Do not cancel a submitted join: a paused dialog still needs its receipt for a read-only retry.
+  const opening = useRef(false);
+  const paused = !!directoryError;
+  useLayoutEffect(() => () => { opening.current = false; }, [goalId, token, paused]);
   const submit = async () => {
-    if (busy || !agent || directoryError) return;
+    if (busy || opening.current || !agent || paused) return;
+    opening.current = true;
     setBusy(true);
     setError('');
     try {
@@ -46,9 +52,13 @@ export function NewGoalChatDialog({ api, token, goal, recent, agents, capabiliti
       }
       const joined = created ?? await joinGoalConversation(token, attempt.current);
       setCreated(joined);
-      onCreated(await readJoinedThread(api, goalId, joined), joined);
+      if (!opening.current) return;
+      const thread = await readJoinedThread(api, goalId, joined);
+      if (opening.current) onCreated(thread, joined);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      opening.current = false;
       setBusy(false);
     }
   };
@@ -80,7 +90,7 @@ export function NewGoalChatDialog({ api, token, goal, recent, agents, capabiliti
     {error && <p className="goal-failure" role="alert">{error}</p>}
     <div className="dialog-actions">
       <button type="button" className="ghost" disabled={busy} onClick={onClose}>{t('common.cancel')}</button>
-      <button type="button" className="primary" disabled={busy || !agent || !!directoryError} onClick={submit}>
+      <button type="button" className="primary" disabled={busy || !agent || paused} onClick={submit}>
         {t(busy ? 'loopx.newChat.creating' : created ? 'common.retry' : 'loopx.newChat.submit')}
       </button>
     </div>
