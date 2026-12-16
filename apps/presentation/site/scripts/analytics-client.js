@@ -82,6 +82,7 @@
     window.dataLayer = window.dataLayer || [];
     function gtag() { window.dataLayer.push(arguments); }
     const originOnly = (url) => { try { return new URL(url).origin; } catch { return ""; } };
+    const logicalPagePath = (pathname) => pathname.replace(/^\/loopx\/zh(?=\/)/, "/loopx");
     let previous = "";
     const pageFields = () => {
       const canonical = document.querySelector('link[rel="canonical"]')?.href;
@@ -101,8 +102,10 @@
       allow_google_signals: false, allow_ad_personalization_signals: false });
     const pageView = () => {
       const fields = pageFields();
-      if (choice !== "granted" || !fields || fields.page_location === previous) return;
-      previous = fields.page_location;
+      if (choice !== "granted" || !fields) return;
+      const pageKey = logicalPagePath(new URL(fields.page_location).pathname);
+      if (pageKey === previous) return;
+      previous = pageKey;
       gtag("set", fields);
       gtag("event", "page_view", fields);
     };

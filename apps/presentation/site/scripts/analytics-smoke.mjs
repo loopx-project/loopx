@@ -100,6 +100,20 @@ try {
     await page.evaluate(() => document.querySelector(".hero-download")?.addEventListener("click", (event) => event.preventDefault()));
     await page.locator(".hero-download").click();
     await page.locator(".language-toggle").click();
+    const zhToggledHead = await page.evaluate(() => ({
+      lang: document.documentElement.lang,
+      canonical: document.querySelector('link[rel="canonical"]')?.href,
+      feedHref: document.querySelector('link[rel="alternate"][type="application/atom+xml"]')?.href,
+      ogLocale: document.querySelector('meta[property="og:locale"]')?.getAttribute("content"),
+      jsonLdLang: JSON.parse(document.querySelector('script[type="application/ld+json"]')?.textContent ?? "{}").inLanguage,
+    }));
+    assert.deepEqual(zhToggledHead, {
+      lang: "zh-CN",
+      canonical: "https://loopx-project.github.io/loopx/zh/",
+      feedHref: "https://loopx-project.github.io/loopx/blog/zh/feed.xml",
+      ogLocale: "zh_CN",
+      jsonLdLang: "zh-CN",
+    });
     const rows = await page.evaluate(() => window.dataLayer.map((args) => [...args]));
     assert.equal(rows.filter((r) => r[0] === "event" && r[1] === "page_view").length, 1);
     assert.equal(rows.filter((r) => r[0] === "event" && r[1] === "setup_open").length, 1);
@@ -134,6 +148,55 @@ try {
       await page.locator("#loopx-analytics-settings").waitFor();
       assert.equal(tagRequests.length, 2, "rejection shared with documentation pages");
     }
+    // Verify client-side locale-toggle parity from static /loopx/zh/ -> EN (/loopx/)
+    // and /loopx/zh/?lang=en against a fresh direct load of /loopx/, without extra page_view events.
+    const readHeadMetadata = () => ({
+      pathname: location.pathname,
+      search: location.search,
+      hash: location.hash,
+      lang: document.documentElement.lang,
+      title: document.title,
+      description: document.querySelector('meta[name="description"]')?.getAttribute("content"),
+      canonical: document.querySelector('link[rel="canonical"]')?.href,
+      feedHref: document.querySelector('link[rel="alternate"][type="application/atom+xml"]')?.href,
+      feedTitle: document.querySelector('link[rel="alternate"][type="application/atom+xml"]')?.title,
+      ogLocale: document.querySelector('meta[property="og:locale"]')?.getAttribute("content"),
+      ogUrl: document.querySelector('meta[property="og:url"]')?.getAttribute("content"),
+      ogTitle: document.querySelector('meta[property="og:title"]')?.getAttribute("content"),
+      ogDescription: document.querySelector('meta[property="og:description"]')?.getAttribute("content"),
+      ogImageAlt: document.querySelector('meta[property="og:image:alt"]')?.getAttribute("content"),
+      twitterTitle: document.querySelector('meta[name="twitter:title"]')?.getAttribute("content"),
+      twitterDescription: document.querySelector('meta[name="twitter:description"]')?.getAttribute("content"),
+      jsonLd: JSON.parse(document.querySelector('script[type="application/ld+json"]')?.textContent ?? "null"),
+    });
+    await page.goto(`${origin}/loopx/#overview`);
+    await page.locator("h1").waitFor();
+    const directEnglishHead = await page.evaluate(readHeadMetadata);
+    assert.equal(directEnglishHead.feedHref, "https://loopx-project.github.io/loopx/blog/feed.xml");
+    assert.equal(directEnglishHead.canonical, "https://loopx-project.github.io/loopx/");
+
+    await page.goto(`${origin}/loopx/zh/#overview`);
+    await page.locator("h1").waitFor();
+    await page.locator("#loopx-analytics-settings").click();
+    await page.locator('[data-consent="granted"]').click();
+    await page.waitForFunction(() => window.dataLayer?.filter((r) => r[0] === "event" && r[1] === "page_view").length === 1);
+    assert.equal(await page.evaluate(() => document.querySelector('link[rel="alternate"][type="application/atom+xml"]')?.href), "https://loopx-project.github.io/loopx/blog/zh/feed.xml");
+    await page.locator(".language-toggle").click();
+    const toggledEnglishHead = await page.evaluate(readHeadMetadata);
+    assert.deepEqual(toggledEnglishHead, directEnglishHead, "switching /loopx/zh/ to EN matches direct /loopx/ head metadata");
+    assert.equal(
+      await page.evaluate(() => window.dataLayer.filter((r) => r[0] === "event" && r[1] === "page_view").length),
+      1,
+      "switching /loopx/zh/ to EN does not emit a duplicate page_view",
+    );
+
+    await page.goto(`${origin}/loopx/zh/?lang=en#overview`);
+    await page.locator("h1").waitFor();
+    assert.deepEqual(
+      await page.evaluate(readHeadMetadata),
+      directEnglishHead,
+      "opening /loopx/zh/?lang=en strips zh prefix and matches direct /loopx/ head metadata",
+    );
     await context.close();
   }
   assert.equal(inject("").status, 0);

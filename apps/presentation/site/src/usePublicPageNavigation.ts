@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useState } from "react";
 
-import { pageMetadata, type PublicPage } from "./page-metadata";
+import { chinesePagePath, pageMetadata, siteUrl, type PublicPage } from "./page-metadata";
 
 export type Language = "en" | "zh";
 export const InitialLanguageContext = createContext<Language | null>(null);
@@ -43,14 +43,51 @@ export function usePublicPageNavigation(page: PublicPage = "home") {
   const ssrLanguage = useContext(InitialLanguageContext);
   const [language, setLanguage] = useState<Language>(() => readLanguage(ssrLanguage));
 
-  useEffect(() => {
-    const { title, description } = pageMetadata[page][language];
+  useLayoutEffect(() => {
+    const meta = pageMetadata[page];
+    const { title, description } = meta[language];
+    const routePath = language === "zh" ? chinesePagePath(meta.path) : meta.path;
+    const canonicalUrl = new URL(routePath, siteUrl).href;
+    const htmlLang = language === "zh" ? "zh-CN" : "en";
+    const ogLocale = language === "zh" ? "zh_CN" : "en_US";
+    const feedUrl = language === "zh" ? `${siteUrl}blog/zh/feed.xml` : `${siteUrl}blog/feed.xml`;
+    const feedTitle = language === "zh" ? "LoopX 博客 (简体中文)" : "LoopX Blog (English)";
+
     document.title = title;
+    document.documentElement.lang = htmlLang;
     for (const selector of ['meta[name="description"]', 'meta[property="og:description"]', 'meta[name="twitter:description"]']) {
       document.querySelector(selector)?.setAttribute("content", description);
     }
-    for (const selector of ['meta[property="og:title"]', 'meta[name="twitter:title"]']) {
+    for (const selector of ['meta[property="og:title"]', 'meta[name="twitter:title"]', 'meta[property="og:image:alt"]']) {
       document.querySelector(selector)?.setAttribute("content", title);
+    }
+    document.querySelector('meta[property="og:locale"]')?.setAttribute("content", ogLocale);
+    document.querySelector('meta[property="og:url"]')?.setAttribute("content", canonicalUrl);
+    const canonicalLink = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (canonicalLink && canonicalLink.getAttribute("href") !== canonicalUrl) {
+      canonicalLink.setAttribute("href", canonicalUrl);
+    }
+    const feedLink = document.querySelector<HTMLLinkElement>('link[rel="alternate"][type="application/atom+xml"]');
+    if (feedLink) {
+      feedLink.setAttribute("href", feedUrl);
+      feedLink.setAttribute("title", feedTitle);
+    }
+    for (const script of document.querySelectorAll<HTMLScriptElement>('script[type="application/ld+json"]')) {
+      try {
+        const data = JSON.parse(script.textContent || "null");
+        if (data && typeof data === "object" && (data["@type"] === "SoftwareSourceCode" || data["@type"] === "TechArticle")) {
+          data.description = description;
+          data.inLanguage = htmlLang;
+          data.url = canonicalUrl;
+          if (data["@type"] === "TechArticle") {
+            data.headline = title;
+            data.mainEntityOfPage = canonicalUrl;
+          }
+          script.textContent = JSON.stringify(data);
+        }
+      } catch {
+        // Leave unrelated structured-data blocks untouched.
+      }
     }
   }, [language, page]);
 
