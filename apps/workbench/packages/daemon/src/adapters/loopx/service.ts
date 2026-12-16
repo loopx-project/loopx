@@ -190,13 +190,28 @@ export class LoopxService implements LoopxHooks {
 
   get coreEndpoint(): URL { return this.core; }
 
+  // Only requests overlapping a rename need a fence. Never cache directory
+  // data or let one Goal's rename discard updates to other Goals.
+  private readonly pendingTitleReads = new Set<Set<string>>();
+
+  observeGoalTitles(res: ServerResponse) {
+    const renamed = new Set<string>();
+    this.pendingTitleReads.add(renamed);
+    res.once('close', () => this.pendingTitleReads.delete(renamed));
+    return (titles: Map<string, string>) => {
+      for (const id of renamed) titles.delete(id);
+      if (titles.size) this.syncGoalTitles(titles);
+    };
+  }
+
   syncGoalTitle(goalId: string, title: string): void {
-    this.states.syncTitle(goalId, title);
-    for (const id of this.bindings.threadsOf(goalId)) {
-      if (this.bindings.get(id)?.goalTitle === title) continue;
-      this.bindings.update(id, { goalTitle: title });
-      this.manager?.announceLoopx(id);
-    }
+    for (const pending of this.pendingTitleReads) pending.add(goalId);
+    this.syncGoalTitles(new Map([[goalId, title]]));
+  }
+
+  private syncGoalTitles(titles: ReadonlyMap<string, string>): void {
+    for (const [goalId, title] of titles) this.states.syncTitle(goalId, title);
+    for (const id of this.bindings.syncTitles(titles)) this.manager?.announceLoopx(id);
   }
 
   binding(threadId: string, sessionId?: string | null): LoopxBinding | null {
