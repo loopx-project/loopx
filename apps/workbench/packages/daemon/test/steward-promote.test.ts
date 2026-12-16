@@ -814,6 +814,17 @@ test('S4 attach/create fail-closed security probes (PROBE_A & PROBE_B): rejects 
     assert.equal(corePreviewCalls, 0, 'failed permission pick must never call Core preview');
     assert.equal(loopx.binding(targetClaudeThread.id), null);
 
+    // A previous permission in another allowed root cannot authorize this attach.
+    loopx.bindings.update(seedRwThread.id, { workspace: realRepoB });
+    await assert.rejects(
+      loopx.attachExistingThreadToGoal({
+        goalId: 'goal-writable', threadId: targetCodexThread.id, agent: 'codex',
+        permission: 'workspace_auto', cwd: realRepoA,
+      }),
+      (err: any) => err.status === 409 && err.details?.code === 'permission_mismatch',
+    );
+    assert.equal(loopx.binding(targetCodexThread.id), null);
+
     // Legitimate attach to active goal-readonly with matching cwd and read_only-capable adapter succeeds!
     const ok = await loopx.attachExistingThreadToGoal({
       goalId: 'goal-readonly',

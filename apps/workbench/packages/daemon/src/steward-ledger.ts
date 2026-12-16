@@ -216,6 +216,8 @@ export interface StewardLedgerDeps {
 }
 
 export interface StewardLedgerReadOptions {
+  /** One pending owner directory GET paired by the local HTTP adapter. */
+  directory?: Promise<unknown>;
   cursor?: string | null;
   limit?: number;
   includeDoneSince?: string | null;
@@ -679,6 +681,7 @@ export class StewardLedgerService {
     core: URL | null | undefined,
     doneCutoffIso: string,
     timeoutMs: number,
+    directory?: Promise<unknown>,
   ): Promise<{
     goals: CoreGoalEntry[];
     health: StewardSourceHealthEntry;
@@ -692,7 +695,21 @@ export class StewardLedgerService {
       };
     }
     try {
-      const payload = await coreJson('/status.json', { timeoutMs }, core);
+      let payload: unknown;
+      if (directory) {
+        const started = performance.now();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          payload = await Promise.race([directory, new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Core directory timed out')), timeoutMs);
+          })]);
+        } finally {
+          clearTimeout(timer);
+        }
+        timeoutMs -= Math.floor(performance.now() - started);
+        if (payload === undefined && timeoutMs <= 0) throw new Error('Core directory timed out');
+      }
+      if (payload === undefined) payload = await coreJson('/status.json', { timeoutMs }, core);
       const goals = parseCoreGoalsStatus(payload, doneCutoffIso);
       return {
         goals,
@@ -727,11 +744,9 @@ export class StewardLedgerService {
     h.update(
       `capture:${ledgerCapture}|bucket:${doneBucket}|ls:${lsHealth.status}:${lsHealth.reason ?? ''}:${lsHealth.scannedAt ?? ''}|core:${coreHealth?.status ?? 'unavailable'}:${coreHealth?.reason ?? ''}\n`,
     );
-    for (const g of coreGoals) {
-      h.update(
-        `g:${g.goalId}:${g.status}:${g.activationState}:${g.phase}:${g.updatedAt ?? ''}:${g.userTodosOpen}:${g.agentTodosOpen}:${g.topTodo ?? ''}\n`,
-      );
-    }
+    // A rename or new attention text can leave updated_at untouched. Hash
+    // the normalized Goal fields used by the ledger, excluding scan times.
+    for (const goal of coreGoals) h.update(`g:${JSON.stringify(goal)}\n`);
     for (const t of threads) {
       const boundGoal = this.deps.loopx?.binding(t.id)?.goalId ?? t.loopx?.goalId ?? t.loopxInfo?.goalId ?? '';
       h.update(
@@ -1163,6 +1178,7 @@ export class StewardLedgerService {
       effectiveCoreUrl,
       doneCutoffIso,
       opts.timeoutMs ?? DEFAULT_CORE_GOALS_TIMEOUT_MS,
+      opts.directory,
     );
     return this.composeLedgerSnapshot(opts, coreSource, nowMs);
   }

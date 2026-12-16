@@ -181,9 +181,9 @@ function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Man
   return Object.assign(m, { api });
 }
 
-function harness(fail: Manager['fail'] = 'none', opts: { dataDir?: string; manager?: ReturnType<typeof fakeManager>; automaticContext?: boolean; global?: boolean; bindFailure?: 'exit' | 'readback' } = {}) {
-  const registry = join(mkdtempSync(join(tmpdir(), 'loopx-reg-')), opts.global ? 'registry.global.json' : 'registry.json');
-  writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-a', repo: granted,
+function harness(fail: Manager['fail'] = 'none', opts: { registry?: string; dataDir?: string; manager?: ReturnType<typeof fakeManager>; automaticContext?: boolean; global?: boolean; bindFailure?: 'exit' | 'readback' } = {}) {
+  const registry = opts.registry ?? join(mkdtempSync(join(tmpdir(), 'loopx-reg-')), opts.global ? 'registry.global.json' : 'registry.json');
+  if (!opts.registry) writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-a', repo: granted,
     coordination: { registered_agents: ['codex', 'writer'] }, bindFailure: opts.bindFailure,
     ...(opts.automaticContext ? { policy: { context_strategy: { mode: 'auto' } } } : {}) }] }));
   const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
@@ -306,6 +306,49 @@ test('pictures a launch carries go with its first message for an agent that read
   assert.ok(blind.sent[0]!.text.endsWith(imagePathNote(blind.stored.images)), 'with where the pictures are kept');
 });
 
+test('one join intent survives overlapping attempts, lost responses and restart', async () => {
+  const { service, threads, turns, manager, cli, dataDir } = harness();
+  Object.assign(manager.api as object, { threadView: (id: string) => threads.find(t => t.id === id) });
+  const input = { goalId: 'g-a', agent: 'codex', clientRequestId: 'join-attempt-0001', text: 'Review' };
+  await rejects(service.join({ ...input, clientRequestId: '' }), 400);
+  await rejects(service.join({ ...input, cwd: other }), 409, 'workspace_mismatch');
+  const results = await Promise.allSettled([service.join(input), service.join(input)]);
+  const first = results.find(r => r.status === 'fulfilled');
+  assert.ok(first && first.value.turnId);
+  for (const r of results) {
+    if (r.status === 'fulfilled') assert.deepEqual(r.value, first.value);
+    else assert.equal(r.reason.details.code, 'join_unconfirmed');
+  }
+  const restart = harness('none', { manager, dataDir, registry: cli.registry }).service;
+  assert.deepEqual(await restart.join(input), first.value);
+  assert.deepEqual(turns, [first.value.threadId]);
+  assert.equal(threads.length, 1);
+  assert.equal(JSON.parse(readFileSync(cli.registry, 'utf8')).goals[0].coordination.thread_agent_bindings.length, 1);
+  for (const change of [{ text: 'Other' }, { agent: 'codex-custom' }, { managedAgentId: 'writer' }, { model: 'other' }]) {
+    await rejects(restart.join({ ...input, ...change }), 409, 'join_unconfirmed');
+  }
+  await rejects(restart.join({ ...input, permission: 'full_access' }), 409, 'permission_mismatch');
+  await rejects(restart.join({ ...input, cwd: other }), 409, 'workspace_mismatch');
+  const next = await restart.join({ ...input, clientRequestId: 'join-attempt-0002' });
+  assert.notEqual(next.threadId, first.value.threadId);
+  restart.bindings.delete(first.value.threadId);
+  await rejects(restart.join(input), 409, 'join_binding_changed');
+  assert.equal(threads.length, 2);
+  assert.deepEqual(turns, [first.value.threadId, next.threadId]);
+});
+
+test('an interrupted first turn never authorizes another join', async () => {
+  for (const failure of ['before', 'after'] as const) {
+    const { service, manager, cli, dataDir } = harness(failure);
+    const input = { goalId: 'g-a', agent: 'codex', clientRequestId: 'join-interrupted', text: 'Review' };
+    await assert.rejects(service.join(input), /agent offline|daemon stopped/);
+    const restart = harness('none', { manager, dataDir, registry: cli.registry }).service;
+    await rejects(restart.join(input), 409, 'join_unconfirmed');
+    assert.equal(manager.threads.length, 1);
+    assert.equal(manager.turns.length, failure === 'before' ? 0 : 1);
+  }
+});
+
 test('each joined Workbench thread is recorded under the matching registered Goal agent', async () => {
   const { service, cli } = harness('none', { global: true });
   const first = await service.join({ goalId: 'g-a', agent: 'codex', managedAgentId: 'writer' });
@@ -354,6 +397,43 @@ test('a missing registry blocks workspace verification, but losing Core after cr
     assert.equal(result.coreBinding.reason, reason);
     assert.equal(service.bindings.get(result.threadId)?.goalId, 'g-a');
   }
+});
+
+test('a moved Goal cannot lend its previous workspace, member or permission to a new join', async () => {
+  const { service, cli, threads, turns } = harness();
+  const original = await service.join({ goalId: 'g-a', agent: 'codex', managedAgentId: 'writer' });
+  service.bindings.update(original.threadId, { permission: 'workspace_auto', goalInstanceId: 'old' });
+  const registry = JSON.parse(readFileSync(cli.registry, 'utf8'));
+  registry.goals[0].repo = other;
+  writeFileSync(cli.registry, JSON.stringify(registry));
+
+  const input = { goalId: 'g-a', agent: 'codex', clientRequestId: 'moved-goal-attempt' };
+  await rejects(service.join({ ...input, permission: 'workspace_auto', text: 'Review' }), 409, 'permission_mismatch');
+  assert.deepEqual(turns, []);
+  assert.equal(threads.length, 1);
+  const opened = await service.join(input);
+  const binding = service.binding(opened.threadId)!;
+  assert.equal(opened.workspace, other);
+  assert.equal(opened.permission, 'read_only');
+  assert.equal(binding.managedAgentId, null);
+  assert.equal(binding.goalInstanceId, null);
+  assert.equal(service.binding(original.threadId)?.permission, 'workspace_auto');
+});
+
+test('a permission reduction during Core lookup takes effect before a join reserves its request', async () => {
+  const { service, threads, turns } = harness();
+  const original = await service.join({ goalId: 'g-a', agent: 'codex' });
+  service.bindings.update(original.threadId, { permission: 'workspace_auto' });
+  const input = { goalId: 'g-a', agent: 'codex', clientRequestId: 'permission-race-1', text: 'Review' };
+  const pending = service.join({ ...input, permission: 'workspace_auto' });
+  await service.setGoalPermission('g-a', { permission: 'read_only', threadId: original.threadId,
+    expectedPermission: 'workspace_auto', goalInstanceId: null });
+  await rejects(pending, 409, 'permission_mismatch');
+  assert.deepEqual(turns, []);
+  assert.equal(threads.length, 1);
+  const joined = await service.join(input);
+  assert.equal(joined.permission, 'read_only');
+  assert.deepEqual(turns, [joined.threadId]);
 });
 
 test('a permission update remains pinned to an earlier joined conversation after a newer session opens', async () => {

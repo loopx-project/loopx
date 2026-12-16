@@ -449,6 +449,9 @@ export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const previewAllowedOrigins = normalizePreviewOrigins(deps.previewAllowedOrigins);
   const pets = deps.pets ?? new PetService();
+  // Per daemon, permanent owner only. No completed responses or action reads.
+  type DirectoryRead = { endpoint: string; deliver?: (value?: unknown) => void };
+  const directoryReads = new Map<string, DirectoryRead>();
   const viewers = (deps.loops && streamClients.get(deps.loops)) ?? new Map<string, number>();
   if (deps.loops) streamClients.set(deps.loops, viewers);
   const activeStreamClients = (goalId: string) => viewers.get(goalId) ?? 0;
@@ -724,10 +727,36 @@ export function createHttpServer(deps: HttpDeps): Server {
     const core = corePath(path);
     if (core !== null) {
       const allowedWorkdirs = Array.isArray(manager.allowedWorkdirs) ? manager.allowedWorkdirs : [];
-      return proxyToCore(req, res, core, url.search, deps.coreUrl ?? deps.loopx?.coreEndpoint, {
+      const endpoint = deps.coreUrl ?? deps.loopx?.coreEndpoint;
+      const options = {
         localOwner: authCtx.isPermanentToken && !trusted,
-        allowedWorkdirs, onGoalTitle: deps.loopx?.syncGoalTitle.bind(deps.loopx),
-      });
+        allowedWorkdirs,
+        onGoalTitle: deps.loopx?.syncGoalTitle.bind(deps.loopx),
+        observeGoalTitles: deps.loopx?.observeGoalTitles.bind(deps.loopx),
+      };
+      const key = req.headers['x-loopx-directory-read'];
+      if (method !== 'GET' || core !== '/status.json' || url.search || !authCtx.isPermanentToken
+        || endpoint?.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1' || endpoint.username || endpoint.password
+        || typeof key !== 'string' || !/^[a-f0-9-]{36}$/.test(key) || directoryReads.has(key) || directoryReads.size >= 64) {
+        return proxyToCore(req, res, core, url.search, endpoint, options);
+      }
+      // Observe the same bounded JSON used for titles without holding up the
+      // proxy. On disconnect, malformed, oversized or failed responses, let
+      // the ledger use its ordinary independent read within its own deadline.
+      const pending: DirectoryRead = { endpoint: endpoint.href };
+      const close = (value?: unknown) => {
+        if (directoryReads.get(key) !== pending) return;
+        directoryReads.delete(key);
+        pending.deliver?.(value);
+      };
+      directoryReads.set(key, pending);
+      res.once('close', close);
+      try {
+        await proxyToCore(req, res, core, url.search, endpoint, { ...options, onDirectory: close });
+      } finally {
+        close();
+      }
+      return;
     }
     if (method === 'POST' && /^\/api\/loopx\/(?:goal\/[^/]+\/permission|goals\/[^/]+\/gates\/[^/]+\/resolve)$/.test(path)
       && !authCtx.isPermanentToken && !authCtx.isLinkToken) throw new HttpError(401, 'unauthorized');
@@ -1332,7 +1361,23 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward ledger unavailable');
       const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
       const core = deps.coreUrl ?? deps.loopx?.coreEndpoint;
+      const key = url.searchParams.get('directoryRead');
+      const pending = key && authCtx.isPermanentToken ? directoryReads.get(key) : undefined;
+      let directory: Promise<unknown> | undefined;
+      if (pending && pending.endpoint === core?.href && !pending.deliver) {
+        // List updates can cancel the ledger while its directory is still loading.
+        // Keep one reader at a time and never start a fallback for a lost client.
+        directory = new Promise((resolve, reject) => {
+          pending.deliver = resolve;
+          res.once('close', () => {
+            if (res.writableFinished || pending.deliver !== resolve) return;
+            delete pending.deliver;
+            reject(new Error('Ledger client disconnected'));
+          });
+        });
+      }
       return sendJson(res, 200, await deps.stewardLedger.readLedger({
+        directory,
         cursor: url.searchParams.get('cursor'),
         limit,
         includeDoneSince: url.searchParams.get('includeDoneSince'),
