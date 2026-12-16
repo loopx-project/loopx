@@ -24,10 +24,11 @@ const day = (iso: string): string => {
  * here replaces the link on this device at once. Links are made and revoked here too — the daemon
  * lets only the permanent token do either.
  */
-export function AccessSettings({ token, auth, localView, onReplaced }: {
+export function AccessSettings({ token, auth, loading, localView, onReplaced }: {
   localView: boolean;
   token: string;
   auth: AuthKind | null;
+  loading?: boolean;
   /** Called with a token the daemon just accepted as the permanent one. */
   onReplaced: (token: string) => void;
 }) {
@@ -146,7 +147,7 @@ export function AccessSettings({ token, auth, localView, onReplaced }: {
   return <SettingsSection title={t('access.title')} hint={t('access.hint')} className="access-settings" busy={links.busy}>
     <div className="access-block">
       <h3>{t('access.current')}</h3>
-      {auth === null ? <p className="access-quiet">{t('access.currentUnknown')}</p> : auth.kind === 'permanent'
+      {auth === null ? <p role="status" className="access-quiet">{loading ? t('access.verifying') : t('access.currentUnknown')}</p> : auth.kind === 'permanent'
         ? <p className="access-quiet">{t('access.currentPermanent')}</p>
         : <p className="access-quiet">{t('access.currentLink', day(auth.expiresAt))}</p>}
       {ok && auth?.kind === 'permanent' && <p role="status" className="access-ok">{t('access.replaced')}</p>}

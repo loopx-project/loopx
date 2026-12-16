@@ -4232,7 +4232,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     ] },
     { label: t('settings.account'), entries: [
       ...(demo ? [{ id: 'connect', label: t('connect.connectHub'), icon: IconSignIn, onOpen: () => navigate(askToConnect) }] : [
-        { id: 'access', label: t('access.title'), icon: IconShield, render: () => <AccessSettings localView={localView} token={token} auth={authKind} onReplaced={next => onToken(next)} /> },
+        { id: 'access', label: t('access.title'), icon: IconShield, render: () => <AccessSettings localView={localView} token={token} auth={authKind} loading={authKindRead.loading} onReplaced={next => onToken(next)} /> },
         { id: 'sign-out', label: t('app.signOut'), icon: IconSignOut, onOpen: () => setConfirmSignOut(true) },
       ]),
     ] },
