@@ -618,3 +618,55 @@ def test_each_owner_inspect_request_keeps_fresh_transport(mode, monkeypatch):
         }
     assert len(observed) == 2 and observed[0] is not observed[1]
     assert service.store.load_session(sid) == before and calls == []
+
+
+def test_squad_is_explicit_bound_and_replay_uses_the_reviewed_snapshot(mode):
+    from loopx.chat.loopx_mode import execution_guidance
+
+    service, sid, _, settings, calls = mode
+    apply(mode, "configure", settings=settings)
+    member = {"agent_id": "reviewer", "role": "Independent check", "lesson": "Test both boundaries"}
+    save = {"operation": "save_squad", "name": "Release", "members": [member]}
+    def templates(**body):
+        return service.apply(sid, body, work_dir=None, objective="unused")["squads"]
+
+    assert templates(operation="list_squads") == []
+    saved, = templates(**save)
+    assert templates(**save) == [saved]
+    assert templates(operation="list_squads") == [saved]
+    assert not calls and saved["coordinator"] == "coordinator"
+    assert set(saved) == {"id", "name", "source_goal", "coordinator", "budget", "members"}
+    for patch in ({"agent_id": "wrong"}, {"workspace": "/forbidden"}, {"lesson": "x" * 601}):
+        with pytest.raises(ValueError):
+            templates(**{**save, "members": [{**member, **patch}]})
+    with pytest.raises(ValueError):
+        apply(mode, "start", squad_id="missing")
+    with pytest.raises(ValueError):
+        apply(mode, "resume", squad_id=saved["id"])
+    first = apply(mode, "start", squad_id=saved["id"])
+    assert len(calls) == 1
+    assert first["squad_id"] == saved["id"]
+    assert first["squad_name"] == "Release"
+    request = calls[0]["loopx_request"]
+    assert request["squad"] == saved
+    assert "Test both boundaries" in execution_guidance({"loopx_request":request})
+    assert "Test both boundaries" not in execution_guidance(None)
+    assert "Test both boundaries" not in calls[0]["message"]
+    assert templates(operation="delete_squad", squad_id=saved["id"]) == []
+    assert apply(mode, "start", squad_id=saved["id"])["turn_id"] == first["turn_id"]
+    with pytest.raises(ValueError, match="identity conflict"):
+        apply(mode, "start")
+    assert len(calls) == 1
+
+
+def test_squad_does_not_follow_changed_goal_bindings(mode):
+    service, sid, repo, settings, calls = mode
+    apply(mode, "configure", settings=settings)
+    saved, = service.apply(sid, {"operation": "save_squad", "name": "Checks",
+        "members": [{"agent_id":"reviewer", "role":"Check", "lesson":""}]},
+        work_dir=repo, objective="")["squads"]
+    config = repo / ".loopx/config/delegations.json"
+    config.write_text(config.read_text() + "\n")
+    with pytest.raises(ValueError, match="bindings changed"):
+        apply(mode, "start", squad_id=saved["id"])
+    assert not calls
