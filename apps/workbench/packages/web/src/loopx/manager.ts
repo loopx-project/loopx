@@ -790,17 +790,25 @@ export async function refreshManagerTail(
 
 function isManagerTail(sessionId: string, snapshot: Record<string, unknown>, active: ManagerActiveTurn | null): boolean {
   const session = snapshot.session as Record<string, unknown> | null;
-  if (snapshot.ok !== true || session?.session_id !== sessionId || session.channel_id !== 'manager'
+  if (snapshot.ok !== true || session?.session_id !== sessionId
     || session.managed_agent_id != null || session.status === 'closed' || !Array.isArray(snapshot.messages)
     || snapshot.messages.length > DEFAULT_MANAGER_HISTORY_LIMIT) return false;
+  // Only Core can identify the selected private steward. The literal local
+  // channel is also available on older paged services without read hints.
+  if (session.channel_id !== 'manager' && (session.goal_id !== 'loopx-manager' || !tailMarker(snapshot))) return false;
   return !active || ((session.active_turn_id == null || session.active_turn_id === active.turnId)
     && active.eventsPath === buildManagerTurnEventsPath(sessionId, active.turnId));
 }
 
-function parseSessionPage(snapshot: Record<string, unknown>, activeTurn: ManagerActiveTurn | null, goalId?: string): ManagerSessionSnapshot {
+function tailMarker(snapshot: Record<string, unknown>): string | undefined {
   const marker = snapshot.manager_tail;
+  return typeof marker === 'string' && /^[a-f0-9]{64}$/.test(marker) ? marker : undefined;
+}
+
+function parseSessionPage(snapshot: Record<string, unknown>, activeTurn: ManagerActiveTurn | null, goalId?: string): ManagerSessionSnapshot {
+  const marker = tailMarker(snapshot);
   return {
-    ...(typeof marker === 'string' && /^[a-f0-9]{64}$/.test(marker) && { managerTail: marker }),
+    ...(marker && { managerTail: marker }),
     messages: parseManagerHistory(snapshot.messages, { goalId }),
     activeTurn,
     historyPage: parseManagerHistoryPage(snapshot.message_page),
