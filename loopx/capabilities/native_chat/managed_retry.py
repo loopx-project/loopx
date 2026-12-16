@@ -11,7 +11,7 @@ from ...control_plane.hook_runtime.contracts import TURN_START_HOOK_DISPATCH_SCH
 from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...control_plane.turn_driver.loop_controller import (
-    DEFAULT_BOUNDED_PROGRESS_MAX_TURNS, ScheduledTurnCheck, scheduled_turn_followups,
+    ScheduledTurnCheck, scheduled_turn_followups,
 )
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
@@ -38,6 +38,10 @@ ADVANCEMENT_PROGRESS_STEP_PREFIX = ".progress."
 Recover = Callable[[str, Mapping[str, Any]], bool]
 
 
+def _review_needs_journal(execution: Mapping[str, Any]) -> bool:
+    return execution.get("result_kind") in ("validation_failed", "writeback_failed")
+
+
 def retry_candidate(
     store: Any, actor: Mapping[str, Any], operation: str, prior: Mapping[str, Any],
     recover: Recover | None,
@@ -46,7 +50,8 @@ def retry_candidate(
     native = (prior.get("response") or {}).get("native_loopx") or {}
     preparing = prior.get("status") == "failed" and prior.get("error_code") == "model_auth_unavailable"
     if not preparing and (prior.get("status") != "completed" or native.get("ok") is not False
-            or not (native.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code)
+            or not (native.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code,
+                                                 "stale_goal_authority")
                     or native.get("result_kind") == "host_failure")):
         return None, prior
     if operation.endswith((ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX, ADVANCEMENT_ADMISSION_RETRY_SUFFIX)):
@@ -83,6 +88,11 @@ def retry_candidate(
             attempts.append((retry, existing))
             continue
         existing_native = completed_native_execution(existing) or {}
+        if (operation.startswith("replan.") and existing.get("_automatic_continuation") is True
+                and _review_needs_journal(existing_native)):
+            # Startup recovery is exhausted. Return the executed review to
+            # the original ownership, journal and changed-basis checks.
+            return None, existing
         if (operation.startswith("monitor.") and expected.get("registered_watch")
                 and (existing_native.get("result_kind") == "host_failure"
                      or (existing_native.get("result_kind") == "validation_failed"
@@ -165,10 +175,59 @@ def _settled_selection_events(
     )
 
 
+def _refused_launch_facts(
+    registry: Path, root: Path, request: Mapping[str, Any], key: str,
+) -> dict[str, Any] | None:
+    """Correlate a refused launch with its exact Turn and independent settlement readback."""
+    from ...cli_commands.turn_settlement_probes import read_original_settlement
+    from ...control_plane.effect_program import SettlementIdentity
+    from ...control_plane.turn_driver.journal_store import (
+        find_loopx_turn_keys_by_instance, load_turn_journal, turn_journal_path,
+    )
+
+    actor = request["actor"]
+    goal, agent = actor["goal_id"], actor["agent_id"]
+    instance = request["turn_instance_id"]
+    try:
+        keys = find_loopx_turn_keys_by_instance(
+            root, goal_id=goal, agent_id=agent, turn_instance_ids=[instance, instance + ".replan"],
+        )
+        if keys != {instance: key, instance + ".replan": None}:
+            return None
+        journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
+        if (not journal or journal["turn_key"] != key or journal["host"]["kind"] != request["host"]
+                or journal["host"]["executable"] != "built-in" or journal.get("host_attempt_usage") != {}):
+            return None
+        plan = journal["plan"]
+        bound = SettlementIdentity(goal, agent, request["todo_id"], instance)
+        if (plan["transaction"]["settlement_plan"]["identity"] != bound.as_dict()
+                or (plan.get("goal_ref") or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
+            return None
+        evidence = read_original_settlement(
+            runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"), settlement_identity=bound,
+        )
+        if evidence.identity.value != bound or evidence.replay_phase is None:
+            return None
+        return {
+            "turn_key": key, "attempts": journal["host_attempt_count"],
+            "result_present": any(k in journal for k in (
+                "host_result", "host_failure", "host_session_candidate", "native_revert_anchor",
+                "task_validation", "receipt", "effect_attempts", "settlement_result", "controller_observation",
+            )),
+            "settlement_phase": evidence.replay_phase.value,
+            "recorded": any(row is not None for row in (
+                evidence.writeback_run, evidence.writeback_event, evidence.spend_run, evidence.spend_event,
+                evidence.completion_event, evidence.supersede_event,
+            )),
+        }
+    except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+        return None
+
+
 def recovery_probe(
     service: Any, actor: dict[str, Any], *, todo_id: str | None = None,
     watch: dict[str, Any] | None = None, choices: dict[str, str] | None = None,
-    obligation: str | None = None,
+    obligation: str | None = None, evidence: dict[str, str] | None = None,
 ) -> Recover:
     """The adapter observes the existing records. Managed admission decides whether to proceed."""
     def probe(operation: str, prior: Mapping[str, Any]) -> bool:
@@ -186,6 +245,8 @@ def recovery_probe(
             request["registered_watch"] = watch
         if choices is not None:
             request["advancement_choices"] = choices
+        if evidence is not None:
+            request["idle_delegation"] = evidence
         if actor != request["actor"]:
             return False
         if prior.get("loopx_request") != request:
@@ -199,6 +260,8 @@ def recovery_probe(
         )
         preparing = prior.get("status") == "failed"
         native = (prior.get("response") or {}).get("native_loopx") or {}
+        refused = (native.get("error_code") == "stale_goal_authority" and bool(todo_id)
+                   and not preparing and choices is None and watch is None and obligation is None)
         # A missing/extra event or any upstream start leaves the original attempt in place.
         if preparing:
             kinds = [e.get("kind") for e in events]
@@ -206,27 +269,56 @@ def recovery_probe(
                     or events[-1]["payload"].get("error_code") != prior.get("error_code")):
                 return False
         elif (not _only_selection_or_preparation(events, native)
-              or classify_native_payload_effects(native) != "zero_write" or not _unmodified_turn_start(native)
+              or classify_native_payload_effects(native) != ("unknown" if refused else "zero_write")
+              or not _unmodified_turn_start(native)
               or events[-1].get("payload") != {"response": prior.get("response")}):
             return False
-        _, root = native_goal_source(service.controller, actor["goal_id"])
+        registry, root = native_goal_source(service.controller, actor["goal_id"])
         if root is None:
             return False
         key = native.get("resume_turn_key")
-        journal = _inspect_turn_native_journals(root, actor=actor, turn=prior,
-            attempt_turn_instance_id=request["turn_instance_id"], primary_resume_keys=[key] if key else [],
-            replan_resume_keys=[], exact_attempt=True)
+        launch = None
+        if refused:
+            if (not isinstance(key, str) or registry is None or
+                    (launch := _refused_launch_facts(registry, root, request, key)) is None):
+                return False
+            journal = "unknown"  # Never reclassify an interrupted journal as a terminal failure.
+        else:
+            journal = _inspect_turn_native_journals(root, actor=actor, turn=prior,
+                attempt_turn_instance_id=request["turn_instance_id"], primary_resume_keys=[key] if key else [],
+                replan_resume_keys=[], exact_attempt=True)
         inspection = None
         idle_thread = None
-        if obligation and journal == "zero_write" and key:
+        if key and (launch or (obligation and journal == "zero_write")):
             inspection = inspect_loopx_turn_journal(root, goal_id=actor["goal_id"],
                 agent_id=actor["agent_id"], turn_key=key, retry_failed=True)
             session = service.store.load_session(sid) or {}
             thread, home = session.get("upstream_thread_id"), session.get("codex_home")
+            preceding = None
+            if launch:
+                # A warm adapter may not need preparation on this Turn. In that
+                # case bind its adjacent reply to the last completed native task.
+                anchor = prior
+                if "native_context_preparation" not in prior:
+                    anchor = service.store.previous_reply_turn(sid, before_turn_id=prior["turn_id"]) or {}
+                    preceding = anchor.get("upstream_turn_id")
+                    if anchor.get("status") != "completed" or not isinstance(preceding, str) or not preceding:
+                        return False
+                prepared = anchor.get("native_context_preparation")
+                if (not isinstance(prepared, Mapping)
+                        or prepared.get("schema_version") != "codex_native_context_preparation_v0"
+                        or prepared.get("planned_method") != "thread/resume"):
+                    return False
+                launch["source_thread_id"] = prepared.get("source_thread_id")
             start, end = parse_timestamp(prior.get("created_at")), parse_timestamp(prior.get("completed_at"))
-            if (thread and home and start and end and codex_thread_idle_during(
-                    Path(home), thread_id=thread, started_at=start, completed_at=end)):
-                idle_thread = thread
+            try:
+                if (thread and home and start and end and codex_thread_idle_during(
+                        Path(home), thread_id=thread, started_at=start, completed_at=end,
+                        preceding_turn_id=preceding)):
+                    idle_thread = thread
+            except (OSError, ValueError):
+                # Rotation, a partial write or a read timeout leaves dispatch unknown.
+                idle_thread = None
         # Omit raw prompts, hook dispatches, message bodies and provider diagnostics.
         observed = {key: prior.get(key) for key in (
             "session_id", "client_turn_id", "origin", "loopx_execution", "status", "loopx_request",
@@ -242,6 +334,7 @@ def recovery_probe(
             "error_code", "agent_selection", "receipt", "resume_turn_key", "quota_slot_spend_count",
         ) if k in native}}
         result = service.admit(request, continuation_retry={"prior": observed, "cooled": True,
+            **({"refused_launch": launch, "observation": native.get("journal_observation")} if launch else {}),
             "before_start": True, "journal": journal, "inspection": inspection, "obligation": obligation,
             "idle_thread": idle_thread})
         return result.get("retry_allowed") is True
@@ -504,15 +597,12 @@ def _journal_observation(
                      "schema_version", "journal_consistent", "replay_legal", "journal_status",
                      "turn_key_matches", "goal_matches", "owner_matches", "recorded_effects",
                  )}}
-        if watch:
-            selected = plan["route"]["selected_todo"]
+        if watch or review:
             facts.update(
                 host=journal["host"],
                 attempt=journal["host_attempt_count"],
-                cadence=plan["work_contract"]["automation_cadence_readback"],
                 completed_phases=journal["completed_phases"],
                 has_result="host_result" in journal, has_attempted_effect="effect_attempts" in journal,
-                selected={k: selected[k] for k in ("todo_id", "claimed_by", "task_class", "next_due_at", "status")},
             )
             if "host_failure" in journal:
                 facts["host_failure"] = journal["host_failure"]
@@ -522,21 +612,29 @@ def _journal_observation(
                 facts["task_validation"] = journal["task_validation"]
             if "admission" in journal:
                 facts["admission"] = journal["admission"]
+        if watch:
+            selected = plan["route"]["selected_todo"]
+            facts.update(
+                cadence=plan["work_contract"]["automation_cadence_readback"],
+                selected={k: selected[k] for k in ("todo_id", "claimed_by", "task_class", "next_due_at", "status")},
+            )
         if review:
             from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
 
             obligation, packet = admitted_replan_obligation_and_packet(plan)
-            stride = journal["host_result"]["agent_vision"]["stride_decision"]
             facts.update(
                 automatic=turn.get("_automatic_continuation"), route=plan["route"],
-                recovery=proof["recovery_decision"], validation_stage=journal["validation_stage"],
-                settlement_matches=journal.get("settlement_result") is not None,
-                validation=journal["task_validation"], host_kind=journal["host_result"]["result_kind"],
+                recovery=proof["recovery_decision"], settlement_matches=journal.get("settlement_result") is not None,
                 obligation=obligation["obligation_id"], context=obligation["replan_context"]["context_id"],
                 delivered=packet["stride_control"]["reference_context_id"],
                 delivered_obligation=packet["stride_control"]["reference_obligation_id"],
-                cited=stride["reference_context_id"], cited_obligation=stride["reference_obligation_id"],
             )
+            if "host_result" in journal:
+                stride = journal["host_result"]["agent_vision"]["stride_decision"]
+                facts.update(
+                    validation=journal["task_validation"], host_kind=journal["host_result"]["result_kind"],
+                    cited=stride["reference_context_id"], cited_obligation=stride["reference_obligation_id"],
+                )
         return facts
     except (KeyError, OSError, ValueError, TypeError, RuntimeError):
         # Never infer zero task effects from an unavailable or ambiguous journal.
@@ -565,10 +663,11 @@ def replan_operation(obligation: str) -> str:
 
 def next_replan_attempt(
     service: Any, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str, *, now_ms: int,
+    evidence: dict[str, str] | None = None,
 ) -> tuple[str | None, int | None]:
-    """Recheck each stop or failed review under one current Quota snapshot."""
+    """Recheck each stop or rejected replan under one current Quota snapshot."""
     base = replan_operation(obligation)
-    recover = recovery_probe(service, actor, obligation=obligation)
+    recover = recovery_probe(service, actor, obligation=obligation, evidence=evidence)
     attempt = 0
     while True:
         # Bound transport size independently of the number of prior waits.
@@ -588,10 +687,10 @@ def next_replan_attempt(
             execution = _owned_execution(actor, previous, operation, None)
             if not completed or not execution:
                 return None, None
-            evidence = None
-            if execution.get("result_kind") in ("validation_failed", "writeback_failed"):
-                evidence = _journal_observation(service.controller, actor, previous, execution, review=True)
-            waits.append(ScheduledTurnCheck(execution, review_observation=evidence))
+            observation = None
+            if _review_needs_journal(execution):
+                observation = _journal_observation(service.controller, actor, previous, execution, review=True)
+            waits.append(ScheduledTurnCheck(execution, review_observation=observation))
             ends.append(completed.timestamp())
             attempt += 1
         checks = scheduled_turn_followups(
@@ -601,7 +700,7 @@ def next_replan_attempt(
             return None, None
         for end, check in zip(ends, checks, strict=True):
             delay = check.get("recheck_after_seconds")
-            if not delay:
+            if type(delay) is not int or delay < 0:
                 return None, None
             due = int((end + delay) * 1000)
             if due > now_ms:
@@ -676,6 +775,21 @@ def _resumable_wait(actor: Mapping[str, Any], todo_id: str, waited: Mapping[str,
     return True
 
 
+def advancement_operation(client: object, base: str) -> str | None:
+    """Parse only canonical persisted progress and retry identities for this revision."""
+    if not isinstance(client, str) or not client.startswith("managed." + base):
+        return None
+    suffix = client[len("managed." + base):]
+    if suffix in ADVANCEMENT_ATTEMPT_SUFFIXES:
+        return base
+    if suffix.startswith(ADVANCEMENT_PROGRESS_STEP_PREFIX):
+        step, dot, retry = suffix[len(ADVANCEMENT_PROGRESS_STEP_PREFIX):].partition(".")
+        if (step.isascii() and step.isdecimal() and not step.startswith("0")
+                and dot + retry in ADVANCEMENT_ATTEMPT_SUFFIXES):
+            return base + ADVANCEMENT_PROGRESS_STEP_PREFIX + step
+    return None
+
+
 def held_choice_ids(
     store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], guard: Mapping[str, Any],
     revisions: Mapping[str, str], *, controller: Any = None, history: list[dict[str, Any]] | None = None,
@@ -701,24 +815,17 @@ def held_choice_ids(
             continue
         base = choice_operation(choices)
         owner = retained_choice_owner(store, session, actor, turn)
-        for step in range(DEFAULT_BOUNDED_PROGRESS_MAX_TURNS):
-            operation = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}" if step else base
-            if _owned_execution(owner, turn, operation, choices):
-                pending.pop(tid)
-                if (position >= len(history) and execution.get("result_kind") == "wait"
-                        and index is not None and controller is not None
-                        and _progress_after_wait(store, actor, tid, turn, None, controller=controller, index=index)):
-                    break
-                exhausted = step + 1 == DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
-                if execution.get("status") == "stopped" or exhausted:
-                    proof = stopped_turn_observation(controller, owner, turn, execution)
-                    recovery = None
-                    if exhausted and execution.get("ok") is False:
-                        from .managed_progress import recovered_progress
-
-                        recovery = recovered_progress(store, turn, controller=controller)
-                    stopped.append(ScheduledTurnCheck(execution, exhausted, proof, recovery))
-                break
+        operation = advancement_operation(turn.get("client_turn_id"), base)
+        if not operation or not _owned_execution(owner, turn, operation, choices):
+            continue
+        pending.pop(tid)
+        if (position >= len(history) and execution.get("result_kind") == "wait"
+                and index is not None and controller is not None
+                and _progress_after_wait(store, actor, tid, turn, None, controller=controller, index=index)):
+            continue
+        if execution.get("status") == "stopped":
+            proof = stopped_turn_observation(controller, owner, turn, execution)
+            stopped.append(ScheduledTurnCheck(execution, stop_observation=proof))
     return {
         item["exclude_todo_id"] for item in scheduled_turn_followups(guard, stopped, actor=actor)
         if "exclude_todo_id" in item

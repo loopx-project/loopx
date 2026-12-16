@@ -395,17 +395,10 @@ def _resolve_agent_lane_delivery_route(
         }, should_run
 
     item = prepared.item
-    fallback = prepared.receipt_bound_agent_next_action
-    if (
-        fallback is None
-        and not due_monitor_attempt
-        and not prepared.inbox_priority_due
-        and not task_orchestration_contract_is_actionable(
-            prepared.task_orchestration_contract
-        )
-        and not prepared.capability_monitor_fallback
-    ):
-        fallback = build_agent_lane_next_action(
+
+    def project_candidate(override: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        return build_agent_lane_next_action(
+            selected_todo_override=override,
             agent_identity=prepared.agent_identity,
             agent_todo_summary=prepared.agent_todo_summary,
             capability_gate=prepared.capability_gate,
@@ -420,6 +413,18 @@ def _resolve_agent_lane_delivery_route(
                 )
             ),
         )
+
+    fallback = prepared.receipt_bound_agent_next_action
+    if (
+        fallback is None
+        and not due_monitor_attempt
+        and not prepared.inbox_priority_due
+        and not task_orchestration_contract_is_actionable(
+            prepared.task_orchestration_contract
+        )
+        and not prepared.capability_monitor_fallback
+    ):
+        fallback = project_candidate()
     if receipt_bound_replan_decision:
         # The replan obligation is the immutable settlement authority for this
         # decision. A newly runnable Todo remains visible in summaries, but it
@@ -459,6 +464,20 @@ def _resolve_agent_lane_delivery_route(
         and replan_candidate is None
     ):
         return None, should_run
+    # Open work remains visible when an execution lease removes it from
+    # fresh offers. Give the router only a candidate we can actually return.
+    # An override is a preference and can resolve to a different queue item.
+    continuity_candidate = None
+    if isinstance(continuity_todo, dict):
+        prior_id = normalize_todo_id(continuity_todo.get("todo_id"))
+        continuity_candidate = project_candidate({
+            "todo_id": prior_id,
+            "selected_by": "in_flight_todo",
+            "source": "delivery_continuity.latest_accountable_delivery",
+        })
+        if not prior_id or normalize_todo_id((continuity_candidate or {}).get("todo_id")) != prior_id:
+            continuity_todo = None
+            continuity_candidate = None
     delivery_route = evaluate_delivery_route(
         agent_id=delivery_agent_id,
         previous_todo_id=(
@@ -516,32 +535,10 @@ def _resolve_agent_lane_delivery_route(
     selection = delivery_route["selection"]
     if selection == "continuity":
         delivery_continuity = delivery_route.get("continuity") or {}
-        selected_action = build_agent_lane_next_action(
-            agent_identity=prepared.agent_identity,
-            agent_todo_summary=prepared.agent_todo_summary,
-            capability_gate=prepared.capability_gate,
-            scoped_user_gate_fallback=prepared.scoped_user_gate_fallback,
-            receipt_bound_todo_id=prepared.receipt_bound_todo_id,
-            selected_todo_override={
-                "todo_id": delivery_continuity.get("todo_id"),
-                "selected_by": "in_flight_todo",
-                "source": "delivery_continuity.latest_accountable_delivery",
-                "selection_reason": delivery_continuity.get("reason"),
-            },
-            active_next_action=(
-                item.get("active_state_next_action")
-                or (
-                    item.get("project_asset", {}).get("next_action")
-                    if isinstance(item.get("project_asset"), dict)
-                    else None
-                )
-            ),
-        )
-        if not isinstance(selected_action, dict):
-            raise RuntimeError(
-                "TypeScript selected delivery continuity without a "
-                "projectable Todo candidate"
-            )
+        if (continuity_candidate is None or normalize_todo_id(delivery_continuity.get("todo_id"))
+                != normalize_todo_id(continuity_candidate.get("todo_id"))):
+            raise RuntimeError("delivery router selected an unavailable continuity candidate")
+        selected_action = {**continuity_candidate, "selection_reason": delivery_continuity.get("reason")}
     elif selection == "replan":
         if replan_candidate is None:
             raise RuntimeError("TypeScript selected replan without an eligible successor")

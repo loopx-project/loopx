@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ...control_plane.agents.workspace_guard import (
-    _git_command_output, _git_common_dir, _git_dir, _git_worktree_root,
+    _git_command_output, _git_common_dir, _git_worktree_root,
     capture_delivery_workspace, delivery_workspace_repository,
 )
 from ...control_plane.runtime.time import parse_timestamp
@@ -29,33 +29,63 @@ def _location(store: Any, row: Mapping[str, Any]) -> tuple[Path, Path, str]:
     return project, home / "worktrees" / name / project.name, "codex/" + name
 
 
-def _registration(project: Path, target: Path, branch: str) -> str:
-    if target.resolve() != target or project == target or _git_worktree_root(target) != target:
+def _directory_keys(directory: Path) -> tuple[str, str]:
+    """The mount number is transient. Keep the old key only for a verified upgrade."""
+    stamp = directory.stat()
+    old = f"{stamp.st_dev}:{stamp.st_ino}"
+    birth = getattr(stamp, "st_birthtime", None)
+    if birth and birth > 0:
+        return f"born:{float(birth).hex()}:{stamp.st_ino}", old
+    # Some systems expose a persistent filesystem ID but no creation time.
+    if hasattr(os, "statvfs"):
+        fsid = getattr(os.statvfs(directory), "f_fsid", None)
+        if fsid:
+            return f"fs:{fsid}:{stamp.st_ino}", old
+    return old, old
+
+
+def _registrations(project: Path, target: Path, branch: str) -> tuple[str, str]:
+    if target.resolve() != target or project == target:
         raise ValueError("the managed worktree is unavailable")
+    # Observe the linked root, repository, admin directory and branch together.
+    facts = (_git_command_output(target, "rev-parse", "--path-format=absolute", "--show-toplevel",
+                                 "--git-common-dir", "--absolute-git-dir", "--symbolic-full-name", "HEAD") or "").splitlines()
     common = _git_common_dir(project)
-    git_dir = _git_dir(target)
-    if (not common or not git_dir or git_dir.parent != common / "worktrees"
-            or _git_common_dir(target) != common
-            or _git_command_output(target, "symbolic-ref", "--quiet", "HEAD") != "refs/heads/" + branch
+    if not common or len(facts) != 4 or Path(facts[0]) != target or Path(facts[1]) != common:
+        raise ValueError("the managed worktree registration changed")
+    git_dir = Path(facts[2])
+    if (git_dir.parent != common / "worktrees" or git_dir.resolve() != git_dir
+            or facts[3] != "refs/heads/" + branch
             or (git_dir / "gitdir").read_text(encoding="utf-8").strip() != str(target / ".git")):
         raise ValueError("the managed worktree registration changed")
-    # Like the delivery lease, bind the actual directories. A path, a branch
-    # and even a Git worktree name can be reused while the session is idle.
-    identity = hashlib.sha256()
-    for directory in (common, git_dir, target):
-        stamp = directory.stat()
-        identity.update(f"{stamp.st_dev}:{stamp.st_ino};".encode())
-    return identity.hexdigest()
+    current, legacy = zip(*(_directory_keys(directory) for directory in (common, git_dir, target)), strict=True)
+    return _digest(current), _digest(legacy)
+
+
+def _digest(keys: tuple[str, ...]) -> str:
+    return hashlib.sha256((";".join(keys) + ";").encode()).hexdigest()
+
+
+def _registration(project: Path, target: Path, branch: str) -> str:
+    return _registrations(project, target, branch)[0]
+
+
+def verified_worktree(store: Any, row: Mapping[str, Any]) -> tuple[Path | None, str | None]:
+    """Return the checkout and, only on an exact legacy match, a durable replacement key."""
+    if "managed_worktree" not in row:
+        return None, None
+    project, target, branch = _location(store, row)
+    if row["managed_worktree"] != str(target):
+        raise ValueError("the managed worktree binding changed")
+    current, legacy = _registrations(project, target, branch)
+    bound = row.get("managed_worktree_registration")
+    if bound not in (current, legacy):
+        raise ValueError("the managed worktree binding changed")
+    return target, current if bound != current else None
 
 
 def observed_worktree(store: Any, row: Mapping[str, Any]) -> Path | None:
-    if "managed_worktree" not in row:
-        return None
-    project, target, branch = _location(store, row)
-    if (row["managed_worktree"] != str(target)
-            or row.get("managed_worktree_registration") != _registration(project, target, branch)):
-        raise ValueError("the managed worktree binding changed")
-    return target
+    return verified_worktree(store, row)[0]
 
 
 def _checkout(project: Path, target: Path, branch: str) -> str:
@@ -100,13 +130,27 @@ def _add_checkout(project: Path, target: Path, branch: str, *, retained: str | N
     return _registration(project, target, branch)
 
 
-def _branch_source(project: Path, branch: str, tip: str) -> str:
+def _branch_source(project: Path, branch: str, tip: str, *, legacy: bool = False) -> str:
     """Keep the durable source independent of the disposable checkout's registration."""
     common = _git_common_dir(project)
     if not common:
         raise ValueError("the managed worktree repository is unavailable")
-    directory = common.stat()
-    return hashlib.sha256(f"{directory.st_dev}:{directory.st_ino}:{branch}:{tip}".encode()).hexdigest()
+    current, previous = _directory_keys(common)
+    directory = previous if legacy else current
+    return hashlib.sha256(f"{directory}:{branch}:{tip}".encode()).hexdigest()
+
+
+def renew_binding(store: Any, row: dict[str, Any], target: Path, registration: str) -> None:
+    """Promote proven directory identity. Never bless a different branch tip for future restoration."""
+    project, _, branch = _location(store, row)
+    source = row.get("managed_worktree_source")
+    if source:
+        tip = _git_command_output(target, "rev-parse", "--verify", "HEAD")
+        if tip and source == _branch_source(project, branch, tip, legacy=True):
+            source = _branch_source(project, branch, tip)
+    if verified_worktree(store, row) != (target, registration):
+        raise ValueError("the managed worktree changed during upgrade")
+    store.bind_managed_worktree(row, target, registration, source=source, restored=True)
 
 
 def _legacy_branch_matches(service: Any, request: Mapping[str, Any], project: Path, ref: str, tip: str) -> bool:
@@ -139,7 +183,7 @@ def admit_idle_request(service: Any, session_id: str, agent_id: str) -> dict[str
         row = service.store.load_session(session_id) or {}
         if row.get("managed_agent_id") == agent_id:
             restore_missing_worktree(service, row)
-    service.admit(request)
+    service.admit(request, maintain_worktree=True)
     return request
 
 
@@ -168,7 +212,8 @@ def restore_missing_worktree(service: Any, session: Mapping[str, Any]) -> None:
             raise ValueError("the original managed worktree branch is unavailable or has local changes")
         source = _branch_source(project, branch, tip)
         if "managed_worktree_source" in row:
-            matches = row["managed_worktree_source"] == source
+            matches = (row["managed_worktree_source"] == source
+                       or row["managed_worktree_source"] == _branch_source(project, branch, tip, legacy=True))
         else:
             matches = _legacy_branch_matches(service, request, project, ref, tip)
         if not matches:

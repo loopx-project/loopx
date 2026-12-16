@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -252,10 +253,11 @@ def test_timed_out_probe_reaps_child_and_can_recover(tmp_path, monkeypatch):
     actual_node = shutil.which("node")
     assert actual_node is not None
     pid_file = tmp_path / "pid"
-    launcher = _launcher(tmp_path, (
-        "import os, time\nfrom pathlib import Path\n"
-        f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\ntime.sleep(30)\n"
-    ))
+    # Record the actual probe PID without charging Python startup and imports
+    # to the half-second timeout. exec keeps the same PID until the probe reaps it.
+    launcher = tmp_path / "node"
+    launcher.write_text(f'#!/bin/sh\necho "$$" > {shlex.quote(str(pid_file))}\nexec sleep 30\n')
+    launcher.chmod(0o700)
     monkeypatch.setattr(node_probe.shutil, "which", lambda _: str(launcher))
     probe = node_probe.probe_node(timeout=0.5)
     assert probe.diagnostic_code == "node_probe_timeout"

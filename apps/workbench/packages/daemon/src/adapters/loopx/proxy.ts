@@ -62,7 +62,19 @@ function proxiedWorkspaceRef(root: string): string {
   return `workspace-${createHash('sha256').update(root).digest('hex').slice(0, 12)}`;
 }
 
+/** The existing attached reader can also request a local, unrestricted second step. */
+export function attachedHandoff(path: string) {
+  return /^\/api\/loopx\/agent-handoff\/([^/]+)(\/managed-handoff)?$/.exec(path);
+}
+
+/** Core strips trailing slashes and final path parameters when dispatching session actions. */
+export function isManagedHandoff(path: string | null): boolean {
+  return path !== null && /^\/api\/chat\/sessions\/[^/]+\/managed-handoff\/*(?:;[^/]*)?$/.test(path);
+}
+
 export interface ProxyToCoreOptions {
+  /** Only a permanent login on this Workbench can grant unrestricted execution. */
+  localOwner?: boolean;
   /** Authoritative Workbench workdirs enforced on proxied goal.create previews. */
   allowedWorkdirs?: readonly string[];
   onGoalTitle?: (goalId: string, title: string) => void;
@@ -185,6 +197,12 @@ export function proxyToCore(
   options?: ProxyToCoreOptions,
 ): Promise<void> {
   return new Promise<void>((resolve) => {
+    if (isManagedHandoff(path) && options?.localOwner !== true) {
+      res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: 'handoff_owner' }));
+      resolve();
+      return;
+    }
     const headers = forwardable(req.headers, DROP_REQUEST);
     // The core is Python's http.server, which does not read a chunked request body. The body is buffered
     // (these are small JSON requests) and sent with its length; only the answer is streamed.

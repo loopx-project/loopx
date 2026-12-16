@@ -9,6 +9,7 @@ import { attachFallbackReference, splitReferences, withReferences } from '../con
 import { buildTimeline, splitNotes, withNotes, type StoredEvent } from '../timeline';
 import { Composer } from './Composer';
 import { ThreadView } from './ThreadView';
+import { useImageQuotes } from './NoteImageThumb';
 import { IconClose } from './icons';
 import { t } from '../i18n';
 import { effortsForModel, imagesBlocked, ModelPicker } from './Pickers';
@@ -373,6 +374,9 @@ export function SideChat({
     onEffort={effort => updateChoice({ effort })}
   />;
 
+  const initialNote = useMemo(() => ({ id: 'side-chat-passage', quote: quoteText, comment: '', nonce: 1 }), [quoteText]);
+  const sideImageQuotes = useImageQuotes(initialNote);
+
   return (
     <div className="dialog-scrim side-chat-scrim" onClick={onClose}>
       <aside className="side-chat" role="dialog" aria-modal="true" aria-label={t('sideChat.title')} onClick={(e) => e.stopPropagation()}>
@@ -398,6 +402,8 @@ export function SideChat({
               roots={roots}
               loadImage={loadImage}
               loadFile={loadFile}
+              onQuoteImage={sideImageQuotes.quoteImage}
+              quotedImageNumbers={sideImageQuotes.quotedImageNumbers}
               threads={threads}
               onOpenThread={onOpenThread}
             />
@@ -434,7 +440,10 @@ export function SideChat({
           onSendQueuedNow={(id) => threadId && api.sendQueuedNow(threadId, id).catch(onError)}
           restore={restore}
           referenceSource={{ api, cwd: thread?.cwd ?? cwd, threadId: threadId ?? undefined }}
-          note={{ id: 'side-chat-passage', quote: quoteText, comment: '', nonce: 1 }}
+          note={sideImageQuotes.note}
+          onNoteConsumed={sideImageQuotes.onNoteConsumed}
+          onNotesChange={sideImageQuotes.onNotesChange}
+          noteImages={thread ? { loadFile, loadImage } : undefined}
         />
       </aside>
     </div>

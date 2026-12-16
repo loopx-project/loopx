@@ -35,6 +35,7 @@ def _clean_install_env(home: Path) -> dict[str, str]:
             "LOOPX_PYTHON": sys.executable,
             "LOOPX_USAGE_PING": "0",
             "LOOPX_INSTALL_DESKTOP_APP": "0",
+            "LOOPX_INSTALL_WORKBENCH": "0",
             "LOOPX_INSTALL_GUARD_HELD": "0",
             "SHELL": "/bin/zsh",
         }

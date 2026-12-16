@@ -687,7 +687,7 @@ test("bounded ready opening discloses omitted suggested outcome parents before d
               ...Array.from({length: 6}, (_, index) => ({
                 ...makeOutcome(`history-${index}`, "Keep historical criteria available."),
                 owner_agent_id: "peer",
-                todo_ids: [],
+                todo_ids: [`peer-work-${index}`],
               })),
             ],
           }},
@@ -847,6 +847,12 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
     makeOutcome("o-sug", "todo-sug"),
     ...Array.from({length: 5}, (_, idx) => makeOutcome(`o-hist-${idx}`, `todo-hist-${idx}`)),
   ];
+  Object.assign(outcomes[0], {owner_registration_missing: true});
+  Object.assign(outcomes[3], {owner_registration_missing: true});
+  Object.assign(outcomes[4], {owner_registration_missing: "true"});
+  Object.assign(outcomes[5], {owner_registration_missing: false});
+  Object.assign(outcomes[6], {future_owner_gate: true});
+  outcomes.push({...makeOutcome("o-unlinked", "no-link"), todo_ids: []});
   const fallback = {reason: "blocked by open prerequisite", priority_todo_id: "todo-cur", guidance: "Inspect dependency first. ".repeat(20)};
   const payload = {
     ok: true, goal_id: "goal-unscoped", agent_id: "a1",
@@ -866,7 +872,7 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
           reason: "Adopt goal objective. " + FULL_OUTCOME_READ_GUIDANCE,
           content: {
             status: "loaded", ok: true, read_complete: true,
-            outcome_context: {suggested_outcome_ids: ["o-sug"]},
+            outcome_context: {coverage_complete: true, suggested_outcome_ids: ["o-sug"]},
             goal_acceptance_contract: {outcome_requirements: {
               schema_version: "loopx_goal_outcomes_v0", outcomes: structuredClone(outcomes),
             }},
@@ -886,10 +892,15 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
     .filter(item => item.path[0] === "interaction_contract")
     .map(item => item.path.slice(-2).join("/"));
   assert.ok(wcDeferredPaths.includes("3/requirements"), "historical non-active outcomes defer requirements");
+  for (const index of [4, 5, 6]) {
+    assert.ok(!wcDeferredPaths.some(path => path.startsWith(index + "/")), "unknown owner facts stay inline");
+  }
   assert.ok(wcDeferredPaths.includes("7/requirements"));
   assert.ok(!wcDeferredPaths.includes("0/requirements"), "selected_todo outcome keeps requirements inline");
   assert.ok(!wcDeferredPaths.includes("1/requirements"), "gap outcome keeps requirements inline");
   assert.ok(!wcDeferredPaths.includes("2/requirements"), "suggested outcome keeps requirements inline");
+  assert.ok(!wcDeferredPaths.includes("8/requirements"), "unlinked work can still carry current constraints");
+  assert.ok(wcDeferredPaths.includes("8/sources"), "unlinked evidence remains selectable");
   const phDeferredPaths = plan.deferred
     .filter(item => item.path[0] === "planning_horizon")
     .map(item => item.path.slice(-2).join("/"));

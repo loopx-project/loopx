@@ -23,9 +23,12 @@ let receiver: { earlyPause: boolean; opens: number; enables: number; enabled: bo
 const sessionId = '5'.repeat(32);
 let server: Server;
 let core: URL;
-const agy = { agent_id: 'agy-cli', adapter_kind: 'oar_runtime', source: 'builtin_oar', trust_scope: 'unrestricted_native',
+const oarEndpoint = (agent_id: string) => ({
+  agent_id, adapter_kind: 'oar_runtime', source: 'builtin_oar', trust_scope: 'unrestricted_native',
   managed_session_supported: true, managed_unrestricted_available: true, available: false, tool_calls: true,
-  unavailable_reason: 'oar_read_only_unavailable' };
+  unavailable_reason: 'oar_read_only_unavailable',
+});
+const agy = oarEndpoint('agy-cli');
 let endpoint = agy;
 let mode = 'confirmed';
 
@@ -36,15 +39,17 @@ before(async () => {
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
     const send = (status: number, value: unknown) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
     const url = req.url ?? '';
-    if (url === '/api/chat/capabilities') return send(200, { ok: true, adapters: [endpoint,
+    if (url === '/api/chat/capabilities') return send(200, { ok: true, adapters: [endpoint, oarEndpoint('pi'), oarEndpoint('opencode'),
       { agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only' }] });
     if (url.startsWith('/api/chat/sessions')) {
-      const goal_id = [...proposals.values()].at(-1).normalized_parameters.goal_id;
-      if ([...proposals.values()].at(-1).normalized_parameters.agent_id === 'agy-cli') {
-        const member = [...proposals.values()].at(-1).normalized_parameters.managed_agent_id ?? 'agy-cli';
+      const latestParams = [...proposals.values()].at(-1).normalized_parameters;
+      const goal_id = latestParams.goal_id;
+      const oarExecutor = ['agy-cli', 'pi', 'opencode'].includes(latestParams.agent_id) ? latestParams.agent_id : null;
+      if (oarExecutor) {
+        const member = latestParams.managed_agent_id ?? oarExecutor;
         const address = { session_id: sessionId, managed_agent_id: member, goal_id, goal_instance_id: 'v1' };
-        const session = { ...address, updated_at: 'initial', channel_id: 'agent.' + member, agent_id: 'agy-cli',
-          executor_endpoint_id: mode === 'replacement' ? 'codex' : 'agy-cli', session_mode: 'managed_runtime',
+        const session = { ...address, updated_at: 'initial', channel_id: 'agent.' + member, agent_id: oarExecutor,
+          executor_endpoint_id: mode === 'replacement' ? 'codex' : oarExecutor, session_mode: 'managed_runtime',
           agent_model_id: 'gemini', agent_reasoning_effort: null, continue_goal: receiver.enabled, status: 'ready', active_turn_id: null };
         const ok = { ...address, ok: true };
         if (url.startsWith('/api/chat/sessions?') && mode === 'offline') return send(503, { ok: false });
@@ -59,10 +64,10 @@ before(async () => {
             required_mode: 'unrestricted_explicit', adapter_mode: mode === 'unverified' ? null : 'unrestricted_explicit' } }] : [] });
         if (url === '/api/chat/sessions') {
           receiver.opens++;
-          assert.deepEqual(body, { mode: 'new', goal_id, agent_id: 'agy-cli', managed_agent_id: member,
+          assert.deepEqual(body, { mode: 'new', goal_id, agent_id: oarExecutor, managed_agent_id: member,
             if_no_managed_session: { goal_instance_id: 'v1', subscription_slot: null }, agent_model_id: 'gemini' });
           return send(200, { ...ok, resumed: false, schema_version: 'loopx_chat_session_v1', session,
-            agent_id: 'agy-cli', agent_model_id: 'gemini' });
+            agent_id: oarExecutor, agent_model_id: 'gemini' });
         }
         if (url.startsWith(`/api/chat/sessions/${sessionId}?`)) return send(200,
           { ...ok, schema_version: 'loopx_chat_store_v1', messages: [], session });
@@ -149,14 +154,14 @@ before(async () => {
 });
 after(() => server.close());
 
-type Manager = { threads: { id: string; cwd: string; permissionMode?: string }[]; turns: string[]; events: Map<string, { type: string; turnId: string; data?: Record<string, unknown> }[]>; fail: 'none' | 'before' | 'after' };
+type Manager = { threads: { id: string; cwd: string; permissionMode?: string; agent?: string }[]; turns: string[]; events: Map<string, { type: string; turnId: string; data?: Record<string, unknown> }[]>; fail: 'none' | 'before' | 'after' };
 
 function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Manager & { api: unknown } {
   const m: Manager = { threads: [], turns: [], events: new Map(), fail };
   const api = {
     validateThreadModel: async () => {},
     // Slow enough that two confirmations of one proposal overlap here.
-    createThread: async (o: { cwd: string; permissionMode?: string }) => { await new Promise((r) => setTimeout(r, 20)); const t = { id: `t${m.threads.length + 1}`, cwd: o.cwd, permissionMode: o.permissionMode }; m.threads.push(t); return t; },
+    createThread: async (o: { cwd: string; permissionMode?: string; agent?: string }) => { await new Promise((r) => setTimeout(r, 20)); const t = { id: `t${m.threads.length + 1}`, cwd: o.cwd, permissionMode: o.permissionMode, agent: o.agent }; m.threads.push(t); return t; },
     startTurn: async (id: string) => {
       if (m.fail === 'before') { m.fail = 'none'; throw new Error('agent offline'); }
       m.turns.push(id);
@@ -167,6 +172,8 @@ function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Man
       return { turnId };
     },
     threadView: () => ({ agent: activeAgent }),
+    availableGoalPermissions: () => ['read_only', 'workspace_auto', 'full_access'],
+    changeGoalPermission: async (_id: string, _permission: string, persist: () => void) => persist(),
     listEvents: (id: string) => m.events.get(id) ?? [],
     announceLoopx: () => {},
     autoHandover: { setOverride: () => {} },
@@ -349,6 +356,22 @@ test('a missing registry blocks workspace verification, but losing Core after cr
   }
 });
 
+test('a permission update remains pinned to an earlier joined conversation after a newer session opens', async () => {
+  const { service } = harness('none', { global: true });
+  const sessionA = await service.join({ goalId: 'g-a', agent: 'codex' });
+  await service.setGoalPermission('g-a', { permission: 'workspace_auto', threadId: sessionA.threadId,
+    expectedPermission: 'read_only', goalInstanceId: null });
+  const sessionB = await service.join({ goalId: 'g-a', agent: 'codex' });
+  assert.equal(service.binding(sessionB.threadId)?.permission, 'workspace_auto');
+  await service.setGoalPermission('g-a', { permission: 'read_only', threadId: sessionA.threadId,
+    expectedPermission: 'workspace_auto', goalInstanceId: null });
+  assert.equal(service.binding(sessionA.threadId)?.permission, 'read_only');
+  assert.equal(service.binding(sessionB.threadId)?.permission, 'workspace_auto');
+  // The newest sibling is still writable. It cannot override the shared read-only ceiling.
+  await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'workspace_auto' }), 409, 'permission_mismatch');
+  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex' })).permission, 'read_only');
+});
+
 test('joining a Goal works in its registered root, read-only unless the Goal was created writable here', async () => {
   const { service, threads } = harness();
   await rejects(service.join({ goalId: 'g-a', agent: 'codex', cwd: other, permission: 'read_only' }), 409, 'workspace_mismatch');
@@ -363,8 +386,9 @@ test('joining a Goal works in its registered root, read-only unless the Goal was
   await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' }), 409, 'permission_mismatch');
   service.bindings.update(joined.threadId, { permission: 'full_access' });
   assert.equal((await service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' })).permission, 'full_access');
-  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex' })).permission, 'full_access');
-  assert.equal(threads.at(-1)!.permissionMode, 'full_access');
+  const defaultJoin = await service.join({ goalId: 'g-a', agent: 'codex' });
+  assert.equal(defaultJoin.permission, 'workspace_auto');
+  assert.equal(threads.at(-1)!.permissionMode, 'ask');
   assert.equal((await service.join({ goalId: 'g-a', agent: 'codex', permission: 'read_only' })).permission, 'read_only');
   await rejects(service.join({ goalId: 'g-unknown', agent: 'codex' }), 409, 'goal_root_unknown');
 });
@@ -831,4 +855,54 @@ test('replaying an unrestricted launch checks the current receiver without wakin
   assert.equal(receiver.opens, 1);
   assert.equal(receiver.enables, 1);
   assert.deepEqual(turns, []);
+});
+
+test('pi and opencode default accounts support reviewed managed launch while named accounts stay excluded', async () => {
+  for (const agent of ['pi', 'opencode'] as const) {
+    mode = 'confirmed';
+    receiver = { earlyPause: false, opens: 0, enables: 0, enabled: false, lost: false, wrongInstance: false };
+    const dataDir = mkdtempSync(join(tmpdir(), `loopx-oar-${agent}-`));
+    const manager = fakeManager();
+    const registry = join(mkdtempSync(join(tmpdir(), 'loopx-reg-')), 'registry.json');
+    writeFileSync(registry, JSON.stringify({ goals: [] }));
+    const makeService = () => {
+      const svc = new LoopxService({
+        dataDir, core,
+        adapters: new Map([
+          [agent, { id: agent, capabilities: { permissionModes: [] } }],
+          [`${agent}-other`, { id: agent, capabilities: { permissionModes: [] } }],
+        ]) as never,
+        dirs: { all: () => [root] } as never,
+        cli: { command: [process.execPath, fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url))], registry },
+      });
+      svc.attach(manager.api as never);
+      return svc;
+    };
+    const service = makeService();
+    assert.equal(service.capabilities(true).find(a => a.agent === agent)?.reviewedLaunch?.executorId, agent);
+    assert.ok(!service.capabilities(true).find(a => a.agent === `${agent}-other`)?.reviewedLaunch);
+    assert.ok(!service.capabilities(false).some(a => a.reviewedLaunch));
+    const request = { agent, cwd: granted, permission: 'workspace_auto', objective: `Run ${agent} task`,
+      executionOwner: 'core_turn', unrestrictedExecutor: agent, model: 'gemini' };
+    await rejects(service.preview(request), 403);
+    await rejects(service.preview({ ...request, agent: `${agent}-other` }, undefined, true), 400);
+    await rejects(service.preview({ ...request, unrestrictedExecutor: undefined }, undefined, true), 400);
+    const { proposalId } = await service.preview(request, undefined, true);
+    const input = { ...request, proposalId };
+    const opened = await service.apply(input, true);
+    assert.equal(service.binding(opened.threadId)?.goalAgentId, agent);
+    assert.equal(service.binding(opened.threadId)?.managedAgentId, agent);
+    assert.equal(service.binding(opened.threadId)?.managedLaunch?.confirmed, true);
+    assert.equal(receiver.opens, 1);
+    assert.equal(receiver.enables, 1);
+    // Restart replay keeps owner & executor guards intact for non-agy reviewed executors.
+    const restart = makeService();
+    await rejects(restart.apply(input), 403);
+    await rejects(restart.apply({ ...input, unrestrictedExecutor: undefined }, true), 409);
+    await rejects(restart.apply({ ...input, agent: 'agy' }, true), 409);
+    const replay = await restart.apply(input, true);
+    assert.equal(replay.threadId, opened.threadId);
+    assert.equal(replay.reused, true);
+    assert.equal('delivery' in replay && replay.delivery === 'uncertain', false);
+  }
 });

@@ -99,6 +99,7 @@ class StewardTurnHost:
 
     def __init__(self, controller: StewardControllerProtocol) -> None:
         self.controller: StewardControllerProtocol = controller
+        self.handoff_allowed: Callable[[], bool] | None = None
         self.store: StewardStoreProtocol = controller.store
         self.bindings: StewardBindingsProtocol | None = controller.project_contexts.conversation_bindings
         self.managed: StewardManagedProtocol = cast(StewardManagedProtocol, StewardManagedMode(controller, self.bindings))
@@ -993,6 +994,7 @@ class StewardTurnHost:
         context: dict[str, object],
     ) -> dict[str, object]:
         """Run in the original Chat worker, through all native settlement owners."""
+        self.handoff_allowed = None
         return execute_steward_turn(
             self,
             session_id=session_id,

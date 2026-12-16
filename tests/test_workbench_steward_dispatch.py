@@ -251,7 +251,11 @@ def test_private_owner_steward_dispatches_controls_and_surfaces_409_conflict(mon
         assert sup_status["ok"] is True and sup_status["enabled"] is True
         sup_tick = inspector.read(STEWARD_SUPERVISION_TICK_TOOL_NAME, {})
         assert sup_tick["ok"] is True and sup_tick["reviewsRun"] == 1
-        reviewed = inspector.read(STEWARD_TASK_REVIEW_TOOL_NAME, {"task_id": "task_1", "verdict": "accepted"})
+        reviewed = inspector.read(
+            STEWARD_TASK_REVIEW_TOOL_NAME,
+            {"task_id": "task_1", "expected_last_turn_id": "turn_1", "verdict": "accepted"},
+        )
+        assert calls[-1]["payload"]["params"]["expected_last_turn_id"] == "turn_1"
         assert reviewed["ok"] is True and reviewed["verdict"] == "accepted"
         rev_list = inspector.read(STEWARD_TASK_REVIEWS_LIST_TOOL_NAME, {"task_id": "task_1"})
         assert rev_list["ok"] is True and len(rev_list["reviews"]) == 1

@@ -42,7 +42,7 @@ import type { VoiceService } from './voice-service.js';
 import { sendToolArtifact } from './borrowing-server.js';
 import { PetService } from './pets.js';
 import { CoreError, coreJson } from './adapters/loopx/core.js';
-import { corePath, coreUrl, proxyToCore } from './adapters/loopx/proxy.js';
+import { attachedHandoff, corePath, coreUrl, isManagedHandoff, proxyToCore } from './adapters/loopx/proxy.js';
 import { isLoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { isLinkTokenScope, linkTokenDenial, LinkTokens, type LinkTokenScope } from './link-tokens.js';
@@ -717,16 +717,20 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
 
     // LoopX core (goals, todos, steward, status): forwarded behind this hub's auth and workdir guard.
-    if ((path.startsWith('/api/loopx/agent-handoff/') || path.startsWith('/api/loopx/session-reader/')) && !authCtx.isPermanentToken) {
+    if ((path.startsWith('/api/loopx/agent-handoff/') || path.startsWith('/api/loopx/session-reader/'))
+      && (!authCtx.isPermanentToken || (trusted && attachedHandoff(path)?.[2]))) {
       return sendJson(res, 403, { error: 'Owner access required', code: 'handoff_owner' });
     }
     const core = corePath(path);
     if (core !== null) {
       const allowedWorkdirs = Array.isArray(manager.allowedWorkdirs) ? manager.allowedWorkdirs : [];
       return proxyToCore(req, res, core, url.search, deps.coreUrl ?? deps.loopx?.coreEndpoint, {
+        localOwner: authCtx.isPermanentToken && !trusted,
         allowedWorkdirs, onGoalTitle: deps.loopx?.syncGoalTitle.bind(deps.loopx),
       });
     }
+    if (method === 'POST' && /^\/api\/loopx\/(?:goal\/[^/]+\/permission|goals\/[^/]+\/gates\/[^/]+\/resolve)$/.test(path)
+      && !authCtx.isPermanentToken && !authCtx.isLinkToken) throw new HttpError(401, 'unauthorized');
     const permission = /^\/api\/loopx\/goals\/([^/]+)\/permission$/.exec(path);
     if (permission && method === 'POST') {
       // As for one-shot escalations, a local transport alone cannot grant a wider sandbox.
@@ -736,7 +740,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         const id = decodeURIComponent(permission[1]);
         if (!/^[\w][\w.-]{0,159}$/.test(id)) throw new HttpError(400, 'invalid_goal_id');
         const body = await readJson(req, 1024);
-        return sendJson(res, 200, await deps.loopx.setGoalPermission(id, body?.permission));
+        return sendJson(res, 200, await deps.loopx.setGoalPermission(id, body));
       } catch (err) {
         const status = err instanceof HttpError ? err.status : err instanceof URIError ? 400 : 409;
         const code = status === 400 ? 'invalid_goal_permission_request'
@@ -948,7 +952,9 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (parts[2] && parts[3] === 'proxy' && parts[4]) {
         if (parts[4] === 'hosts') throw new HttpError(400, 'a machine does not pass requests on to others');
         const rest = path.slice(`/api/hosts/${parts[2]}/proxy/`.length);
-        return hosts.proxy(decodeURIComponent(parts[2]), `/api/${rest}${url.search}`, req, res);
+        const target = `/api/${rest}`;
+        if (isManagedHandoff(corePath(target)) || attachedHandoff(target)?.[2]) throw new HttpError(403, 'Local owner access required');
+        return hosts.proxy(decodeURIComponent(parts[2]), target + url.search, req, res);
       }
     }
 
@@ -1736,7 +1742,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward review unavailable');
       const body = await readJson(req);
       return sendJson(res, 200, await deps.stewardLedger.supervision.reviewTasksBatch({
-        taskIds: body.taskIds, action: body.action, reason: body.reason,
+        taskIds: body.taskIds, action: body.action, reason: body.reason, expectedLastTurnIds: body.expectedLastTurnIds,
       }));
     }
 
@@ -1751,6 +1757,9 @@ export function createHttpServer(deps: HttpDeps): Server {
       }
       if (method === 'POST' && stewardTaskReviewMatch[2] === 'review') {
         const body = await readJson(req);
+        if (body.expectedLastTurnId !== undefined) {
+          deps.stewardLedger.supervision.assertReviewTurn(taskId, body.expectedLastTurnId);
+        }
         if (body.action === 'accept' || body.action === 'rework') {
           return sendJson(
             res,
@@ -1835,6 +1844,11 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
 
     // GET /api/threads, POST /api/threads
+    if (method === 'GET' && path === '/api/threads/subagents') {
+      const rawIds = url.searchParams.get('ids');
+      const ids = rawIds === null ? undefined : rawIds.split(',').map(id => id.trim()).filter(Boolean).slice(0, 64);
+      return sendJson(res, 200, await manager.listThreadSubagents(ids));
+    }
     if (path === '/api/threads') {
       if (method === 'GET') {
         return sendJson(res, 200, manager.listThreads({ archived: url.searchParams.get('archived') === '1' }));
@@ -2059,6 +2073,10 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (parts[0] === 'api' && parts[1] === 'threads' && parts[2]) {
       const threadId = parts[2];
       const sub = parts[3];
+
+      if (method === 'GET' && sub === 'subagents' && parts.length === 4) {
+        return sendJson(res, 200, { threadId, subagents: await manager.threadSubagents(threadId) });
+      }
 
       if (sub === 'preview-notes') {
         if (!parts[4] && method === 'GET') return sendJson(res, 200, manager.previewNotes.list(threadId, url.searchParams.get('page')));

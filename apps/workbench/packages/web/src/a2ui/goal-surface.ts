@@ -22,7 +22,7 @@ import {
 import { formatDateTime, t, type MessageKey } from '../i18n';
 import { en } from '../i18n/locales/en';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
-import { executionNext, executionSummary, selectGoalSummary } from '../loopx/goal-summary';
+import { executionNext, selectGoalSummary } from '../loopx/goal-summary';
 import { countHostTurnStates } from '../loopx/status';
 import { isTaskDone } from '../loopx/tasks';
 import { statusWord } from '../loopx/launch';
@@ -294,6 +294,15 @@ export interface GoalSurfaceDataModel extends GoalSurfaceProgress {
   readonly mountedVerifyTree?: GoalSurfaceMountedVerifyTree | null;
 }
 
+export interface GoalSurfaceGovernance {
+  owner: 'workbench_local_budget';
+  hourlyUsed: number;
+  hourlyLimit: number;
+  minIntervalMs: number;
+  reactiveAuthorized: boolean;
+  authorizedPair: { agent: string; model: string } | null;
+}
+
 /** What a loop's current cycle produced. Each field is absent until the cycle has it. */
 export interface GoalSurfaceCycle {
   metric?: GoalSurfaceMetric | null;
@@ -372,6 +381,7 @@ export interface GoalSurfaceEnvelope extends SurfaceMetadata {
   /** The Goal's loop and its cycle, sent along; the page reads loops from their own route. */
   loop?: Record<string, unknown> | null;
   activeCycle?: Record<string, unknown> | null;
+  governance?: GoalSurfaceGovernance;
 }
 
 /** The layout and the data it binds to, as the page renders them. */
@@ -1443,7 +1453,7 @@ export function synthesizeLocalGoalSurface(
   const live = countHostTurnStates(detail.hostTurns).live > 0;
   const execution = observations?.executionTasks;
   const stateLabel = finished ? t('loopx.goalsPage.filterDone') : stopped ? t('loopx.stoppedShort')
-    : waitingOnYou ? t('loopx.goalsPage.filterNeedsYou') : execution ? executionSummary(execution)
+    : waitingOnYou ? t('loopx.goalsPage.filterNeedsYou')
     : observations?.latestProgress ? t('loopx.delivery.progress') : live ? t('loopx.goalsPage.filterRunning')
     : status === 'active' || status === 'active_state_running' ? t('loopx.goalsPage.filterIdle') : statusWord(status);
   const tone: A2UIStatusTone = waitingOnYou && !stopped && !finished ? 'warning' : unreadable ? 'danger' : stopped ? 'neutral' : 'info';
@@ -1455,7 +1465,7 @@ export function synthesizeLocalGoalSurface(
       id: detail.goalId, title: detail.title, sinceDelta: null, stage, kind: null,
       status: stateLabel,
       recommendedAction: recommendation ?? (waitingOnYou ? t('a2ui.synth.waitingOnYou') : null),
-      todoProgress: execution ? t('loopx.delivery.ratio', execution.completed, execution.total) : todoTotal > 0 ? t('loopx.overview.todoProgress', todoDone, todoTotal) : null,
+      todoProgress: todoTotal > 0 ? t('loopx.overview.todoProgress', todoDone, todoTotal) : null,
     },
     checklist,
     table,

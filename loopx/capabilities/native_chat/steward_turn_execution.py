@@ -561,6 +561,8 @@ def execute_steward_turn(
         on_usage: Callable[[Mapping[str, object]], None],
     ) -> str:
         """One observation on the accepted native session, before any task lease exists."""
+        if intake:
+            raise ValueError("a retained intake cannot select an advancement task")
         if not original_thread:
             raise ValueError("Selection requires the original managed thread")
         current(None)
@@ -618,6 +620,8 @@ def execute_steward_turn(
                     or preparation.get("state") != "ready" or preparation.get("handoff_mode") != "hard_lease"
                     or decision.get("normal_delivery_allowed") is not True or preparation.get("delivery_allowed") is not True):
                 return None
+        if intake:
+            raise ValueError("a retained intake cannot acquire a task lease")
         todo_id = str(preparation["todo_id"])
         if (
             decision.get("goal_id") != actor["goal_id"]
@@ -672,6 +676,16 @@ def execute_steward_turn(
             and authority.get("replan_action_packet")
             and as_mapping(authority.get("_work_identity")).get("todo_id") == ""
         )
+        if intake:
+            from .managed_retry import replan_operation
+            from .steward_monitor_turns import ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+            obligation = as_mapping(authority.get("replan_action_packet")).get("obligation_id")
+            if not dispatch_governance or not isinstance(obligation, str):
+                raise ValueError("an intake review cannot run an ordinary task")
+            client = str(turn.get("client_turn_id"))
+            expected = "managed." + replan_operation(obligation)
+            if client != expected and not client.startswith(expected + "."):
+                raise ValueError("the incoming delegation review changed before launch")
         managed_todo_execution = bool(managed_turn and not dispatch_governance and not dispatch_work_lane)
         if dispatch_governance and not authority.get("replan_action_packet"):
             return as_dict(
@@ -824,12 +838,14 @@ def execute_steward_turn(
                 epoch=adapter.context_generation,
                 prune_root=maybe_prune_for_capture_location,
             )
-            if managed_policy is not None and compare:
+            if compare:
                 deliver_model_input = managed_session_model_delivery(**delivery_scope, remote_sandbox=remote_only_ma)
             if local_inbox and not remote_only_ma and (progressive or compare):
+                # A proven no-start may still have staged a file the receiver never saw.
+                fresh_inbox = intake and client.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
                 prepare_inbox = partial(managed_session_inbox_delivery, **delivery_scope,
                                         goal_instance_id=actor.get("goal_instance_id"),
-                                        progressive_enabled=progressive, delta_enabled=compare)
+                                        progressive_enabled=progressive, delta_enabled=compare and not fresh_inbox)
         prompt = build_steward_turn_prompt(
             host,
             actor=actor,
@@ -915,6 +931,10 @@ def execute_steward_turn(
         @contextmanager
         def launch() -> Iterator[None]:
             nonlocal report_launch_rejected
+            if intake:
+                from .managed_goal_continuation import verify_idle_review
+
+                verify_idle_review(host.controller, actor, intake, registry_path, runtime_root)
             observed = host._observe(actor)
             with ExitStack() as stack:
                 try:
@@ -1019,19 +1039,6 @@ def execute_steward_turn(
             normalize_advancement=normalize_advancement,
             normalize_report=normalize_report,
         )
-        if managed_native and dispatch_governance:
-            from .managed_route import unlinked_segment_review
-
-            missing = unlinked_segment_review(host.controller, actor, authority, built)
-            if missing:
-                return as_dict(build_result(native_request, {
-                    "result_kind": "wait", "classification": "report_replan_not_settled",
-                    "summary": "The segment review did not identify the work to continue.",
-                    "next_action": (
-                        f"Review the evidence again. Include retain:{missing} in todo_delta to continue, "
-                        "link a verified replacement, or explicitly stop."
-                    ),
-                }))
         if observation_only and built.get("result_kind") not in {"wait", "user_action_required", "iteration_failed"}:
             return as_dict(build_result(native_request, None,
                 fallback_reason="Read-only observations cannot settle material work without independent validation."))
@@ -1098,16 +1105,13 @@ def execute_steward_turn(
         failure = as_mapping(result.get("host_failure"))
         return report_launch_rejected and failure.get("kind") == "contract_rejected" and failure.get("attempt") == 1
 
-    from .managed_route import segment_review_scope
+    from ...control_plane.quota.live_decision_turn_reads import idle_delegation_review
 
+    intake = request.get("idle_delegation")
     with (
         managed_leases,
-        (
-            segment_review_scope(host.controller, host.store, dict(actor))
-            if managed_native and turn.get("_automatic_continuation") is True
-            and not request.get("todo_id") and str(turn.get("client_turn_id")).startswith("managed.replan.")
-            else nullcontext()
-        ),
+        (idle_delegation_review(Path(runtime_root), actor["goal_id"], actor["agent_id"], intake)
+         if isinstance(intake, dict) else nullcontext()),
         (
             host._task_execution_lease(
                 request,

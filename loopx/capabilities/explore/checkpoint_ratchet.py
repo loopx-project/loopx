@@ -334,6 +334,7 @@ def run_bounded_probe_command(
             cwd=str(cwd),
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=timeout_seconds,
             check=False,
         )

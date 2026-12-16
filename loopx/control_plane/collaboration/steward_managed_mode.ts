@@ -13,8 +13,10 @@ import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime
 import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
+import { unresolvedHostStart } from "../turn_driver/turn_journal_effect_readback.ts";
 import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
 import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts";
+import {readDelegationReviewFrontierRevision} from "../work_items/replan_semantics.ts";
 import {recoverableProgress} from "./managed_progress.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
@@ -45,6 +47,11 @@ export {projectStewardMonitorPresets, STEWARD_STANDARD_MONITOR_PRESETS};
  * still checks ownership, deadline, permissions and user work. */
 const WORKER_EXITED_ERROR =
   "The LoopX Chat execution worker exited before this turn finished. Your conversation is saved; execution may have occurred. This turn was not retried automatically.";
+// Frozen Chat encoding for the old missing-lane refusal only. The same
+// diagnostic code also covers user gates. A new poll still needs fresh Quota admission.
+const MISSING_MONITOR_LANE =
+  "the native steward operation was not committed: monitor_poll_admission_rejected: "
+  + "monitor-poll requires monitor_quiet_skip, due monitor todo, external monitor observation, or exact blocked successor wait";
 const FILE_LOCK_TIMEOUT_ERROR_PATTERN =
   /^file lock acquisition timed out \((?:recorded holder pid [1-9]\d*|lock busy, current holder unknown)\)$/;
 const READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_PATTERN =
@@ -150,6 +157,8 @@ function admitMonitorRestartRecovery(
     || original.error_code === "lock_acquire_timeout"
     || original.error_code === "runtime_error" && (
       original.error === "steward monitor external signal source temporarily unavailable"
+      || (original.error === MISSING_MONITOR_LANE
+        && isDeepStrictEqual(events, ["turn.queued", "agent.phase", "manager.context", "turn.failed"]))
       || original.error === "the portfolio scope changed after observation"
       || original.error === "disk I/O error"
       || original.error === WORKER_EXITED_ERROR
@@ -581,7 +590,32 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
       || !result || result.schema_version !== "loopx_turn_execution_v0" || result.mode !== "run_once"
       || result.ok !== false || (result.replayed != null && result.replayed !== false)
-      || !effects || effects.state_written !== false
+      || !effects) return false;
+  if (result.error_code === "stale_goal_authority") {
+    // The journal still blocks replay. Only a refused launch corroborated by
+    // the original idle thread and Quota can offer a fresh admission once.
+    const launch = jsonObject(basis.refused_launch), original = jsonObject(basis.observation);
+    const current = jsonObject(basis.inspection);
+    return codex && sameRequest && prior.automatic_advancement === true && basis.obligation == null
+      && (session.upstream_context_history == null || isDeepStrictEqual(session.upstream_context_history, []))
+      && /^advancement\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?$/.test(operation)
+      && request.registered_watch === undefined && request.advancement_choices === undefined
+      && typeof request.todo_id === "string" && !!request.todo_id && result.agent_selection == null
+      && result.effects_scope === "current_invocation" && result.receipt == null && result.result_kind == null
+      && result.status == null && result.quota_slot_spend_count == null && basis.journal === "unknown"
+      && isDeepStrictEqual(effects, {host_invoked: null, state_written: null, quota_spent: null, scheduler_acknowledged: null})
+      && typeof basis.idle_thread === "string" && !!basis.idle_thread && session.upstream_thread_id === basis.idle_thread
+      && typeof result.resume_turn_key === "string" && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key)
+      && launch?.source_thread_id === basis.idle_thread && launch.turn_key === result.resume_turn_key
+      && launch.attempts === 1 && launch.result_present === false
+      && launch.settlement_phase === "open" && launch.recorded === false
+      && original?.scope === "original_turn" && original.status === "observed" && unresolvedHostStart(original)
+      && current?.schema_version === "loopx_turn_journal_inspection_v1" && current.ok === true
+      && current.goal_matches === true && current.owner_matches === true && current.turn_key_matches === true
+      && isDeepStrictEqual(current.host_attempt_usage, {recorded_attempts: 1, measurements: [], unobserved_attempts: 1})
+      && unresolvedHostStart(current);
+  }
+  if (effects.state_written !== false
       || effects.quota_spent !== false || effects.scheduler_acknowledged !== false) return false;
   // Admission already bound the host to this session. A refusal before any
   // model started has the same evidence on all hosts. Only legacy Codex
@@ -671,6 +705,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   const requestFields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind",
     ...(request.creation_request === undefined ? [] : ["creation_request"]),
     ...(request.advancement_choices === undefined ? [] : ["advancement_choices"]),
+    ...(request.idle_delegation === undefined ? [] : ["idle_delegation"]),
     ...(request.registered_watch === undefined ? [] : ["registered_watch"]),
     ...(observationOnly ? ["monitor_deadline", "monitor_lease_version", "monitor_restart_recovery"] : []),
     ...(reportWork ? ["report_window_id", "report_subscription_revision", "report_quota_recovery", "report_timeout_recovery"] : []),
@@ -683,6 +718,17 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     throw new EffectRuntimeRequestError("managed work uses the native task's existing validation, without caller commands");
   }
   if (request.advancement_choices !== undefined) requireAdvancementChoices(request, session, turn);
+  if (request.idle_delegation !== undefined) {
+    const proof = requireJsonObject(request.idle_delegation, "idle delegation review");
+    if (request.work_kind !== "native_turn" || request.todo_id !== null || request.advancement_choices !== undefined ||
+      request.creation_request !== undefined || request.registered_watch !== undefined || session.continue_goal !== true ||
+      (turn && turn._automatic_continuation !== true) || !/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
+      Object.keys(proof).length !== 2 || typeof proof.held_advancement_digest !== "string" ||
+      !BARE_SHA256_PATTERN.test(proof.held_advancement_digest) ||
+      !readDelegationReviewFrontierRevision("unlinked_incoming_delegation", proof.frontier_revision)) {
+      throw new EffectRuntimeRequestError("idle review requires the original automatic delegation revision");
+    }
+  }
   if (request.registered_watch !== undefined) {
     const source = requireJsonObject(params.registered_watch, "current watch source");
     const watch = requireJsonObject(request.registered_watch, "original watch source");

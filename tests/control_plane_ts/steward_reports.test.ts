@@ -71,6 +71,15 @@ test("a managed work identity is registration-bound and never chosen from the ex
   const automatic = {...params, session: {...session, continue_goal: true}, request: selection};
   assert.deepEqual(admitManagedSessionTurn(automatic).actor, request.actor);
   assert.throws(() => admitManagedSessionTurn({...automatic, session}));
+  const proof = {frontier_revision: "1".repeat(64) + ":3", held_advancement_digest: "a".repeat(64)};
+  const review = {...request, idle_delegation: proof, turn_instance_id: "managed-session.replan." + digest};
+  assert.deepEqual(admitManagedSessionTurn({...automatic, request: review}).actor, request.actor);
+  assert.throws(() => admitManagedSessionTurn({...params, request: review}));
+  for (const change of [{todo_id: "todo_a"}, {idle_delegation: {...proof, frontier_revision: "1".repeat(64) + ":0"}},
+    {idle_delegation: {...proof, held_advancement_digest: null}},
+    {idle_delegation: "invalid"}, {turn_instance_id: selection.turn_instance_id}, {creation_request: {}}]) {
+    assert.throws(() => admitManagedSessionTurn({...automatic, request: {...review, ...change}}));
+  }
   for (const change of [{turn_instance_id: "different"}, {todo_id: "todo_a"}, {advancement_choices: {}},
       {advancement_choices: {...revisions, todo_a: null}}, {advancement_choices: {todo_a: revisions.todo_a}}]) {
     assert.throws(() => admitManagedSessionTurn({...automatic, request: {...selection, ...change}}));
@@ -1060,6 +1069,51 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
     assert.equal(check(change), false);
   }
   const key = "sha256:" + "e".repeat(64);
+  // A guarded launch can be refused after the attempt is reserved, leaving
+  // an unresolved journal. Its replay stays blocked, even when a fresh
+  // single-Todo admission is possible.
+  const unresolved = {journal_status: "in_progress", journal_consistent: true, completed_phases: [],
+    recovery_decision: {action: "blocked", reason: "host_outcome_unknown", can_continue: false,
+      reinvoke_host: false, resume_from: "host_execute"},
+    recorded_effects: {...effects, host_invoked: null}};
+  const originalRead = {...unresolved, status: "observed", scope: "original_turn"};
+  const hostUsage = {recorded_attempts: 1, measurements: [], unobserved_attempts: 1};
+  const currentRead = {...unresolved, schema_version: "loopx_turn_journal_inspection_v1", ok: true,
+    goal_matches: true, owner_matches: true, turn_key_matches: true, host_attempt_usage: hostUsage};
+  const launch = {turn_key: key, attempts: 1, result_present: false, settlement_phase: "open", recorded: false,
+    source_thread_id: "native"};
+  const refusal = {...lock, error_code: "stale_goal_authority", resume_turn_key: key,
+    effects: {host_invoked: null, state_written: null, quota_spent: null, scheduler_acknowledged: null}};
+  const revision = revisions.todo_a + ".progress.7";
+  const advancing = {...single, turn_instance_id: "managed-session." + revision};
+  const offer = (facts = {}, priorChanges = {}, failure = {}, sessionChanges = {}) => admitManagedSessionTurn({
+    goal, session: {...session, ...sessionChanges}, request: advancing, goal_active: true, queued_turn_count: 0,
+    continuation_retry: {cooled: true, before_start: true, journal: "unknown", idle_thread: "native",
+      refused_launch: launch, observation: originalRead, inspection: currentRead,
+      prior: {...prior, automatic_advancement: true, client_turn_id: "managed." + revision, loopx_request: advancing,
+        response: {native_loopx: {...refusal, ...failure}}, ...priorChanges}, ...facts},
+  }).retry_allowed;
+  assert.equal(offer(), true);
+  for (const change of [
+    {idle_thread: null}, {idle_thread: "other"}, {journal: "absent"}, {obligation: "due"},
+    {refused_launch: null}, {inspection: null}, {observation: null}, {cooled: false},
+    {refused_launch: {...launch, source_thread_id: "other"}},
+    {refused_launch: {...launch, source_thread_id: null}},
+    {inspection: {...currentRead, owner_matches: false}}, {inspection: {...currentRead, host_attempt_usage: null}},
+    {inspection: {...currentRead, host_attempt_usage: {...hostUsage, measurements: [{}]}}},
+    ...[{attempts: 2}, {result_present: true}, {settlement_phase: "spent"}, {recorded: true}, {turn_key: "other"}]
+      .map(patch => ({refused_launch: {...launch, ...patch}})),
+    ...[{journal_consistent: false}, {completed_phases: ["host_execute"]}, {recorded_effects: effects},
+      {recovery_decision: {...unresolved.recovery_decision, can_continue: true}}].flatMap(patch => [
+        {observation: {...originalRead, ...patch}}, {inspection: {...currentRead, ...patch}},
+      ]),
+  ]) assert.equal(offer(change), false);
+  for (const change of [{automatic_advancement: false}, {delta_count: 1}, {upstream_turn_id: "started"},
+    {loopx_request: {...advancing, todo_id: "todo_b"}}]) assert.equal(offer({}, change), false);
+  for (const change of [{error_code: "other"}, {effects}, {receipt: {}}, {agent_selection: {}}, {replayed: true},
+    {quota_slot_spend_count: 1}]) assert.equal(offer({}, {}, change), false);
+  assert.equal(offer({}, {}, {}, {upstream_context_history: [{thread_id: "previous"}]}), false);
+
   const decision = {action: "continue", retry_failed: true, can_continue: true, reinvoke_host: true, resume_from: "host_execute"};
   const inspection = {schema_version: "loopx_turn_journal_inspection_v1", ok: true, goal_matches: true, owner_matches: true,
     turn_key_matches: true, journal_consistent: true, journal_status: "failed", completed_phases: [], recovery_decision: decision};

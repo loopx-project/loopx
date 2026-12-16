@@ -38,6 +38,10 @@ _WORKER_EXITED_ERROR = (
 )
 _POST_CONTEXT_WATCH_ERRORS = frozenset({
     "steward monitor external signal source temporarily unavailable",
+    # Allow correlation of an old failed recovery carrier. Core still checks
+    # the original journal, lease and native receipts before any observation.
+    "the native steward operation was not committed: monitor_poll_admission_rejected: "
+    "monitor-poll requires monitor_quiet_skip, due monitor todo, external monitor observation, or exact blocked successor wait",
     "the portfolio scope changed after observation",
     "disk I/O error",
     _WORKER_EXITED_ERROR,
@@ -276,6 +280,7 @@ class StewardTurnHostProtocol(Protocol):
     store: StewardStoreProtocol
     bindings: StewardBindingsProtocol | None
     managed: StewardManagedProtocol
+    handoff_allowed: Callable[[], bool] | None
 
     def _observe(self, actor: Mapping[str, object]) -> dict[str, object] | None: ...
 

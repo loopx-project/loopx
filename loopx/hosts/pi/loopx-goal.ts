@@ -236,10 +236,10 @@ async function probeLoopxQuota(binding: Record<string, unknown>): Promise<Record
     const candidate = typeof failure?.stdout === "string" ? failure.stdout.trim() : "";
     const parsed = candidate ? parseJsonObject(candidate) : null;
     if (!parsed) throw error;
-    return await resolveQuotaDecisionEnvelope(parsed) as Record<string, unknown>;
+    return await resolveQuotaDecisionEnvelope(parsed, binding) as Record<string, unknown>;
   }
   const decision: unknown = JSON.parse(stdout || "{}");
-  return await resolveQuotaDecisionEnvelope(decision) as Record<string, unknown>;
+  return await resolveQuotaDecisionEnvelope(decision, binding) as Record<string, unknown>;
 }
 
 export default function (pi: ExtensionAPI) {
