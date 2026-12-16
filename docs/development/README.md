@@ -226,7 +226,10 @@ checkout can satisfy imports that a clean installation deliberately omits.
   absent, installed but disabled, explicitly enabled and removed. Check
   ownership, actual effects and preserved state. For distribution changes,
   [verify upgrade and rollback](../architecture/rfcs/monorepo-distribution-split-v0.md#responsibility-and-installation-acceptance)
-  on the affected packages. Report any untested configuration.
+  on the affected packages. When activation persists settings or registrations,
+  exercise the previous CLI against the same runtime after the documented
+  rollback. Verify unrelated entries and durable evidence survive. Report
+  any untested configuration.
 
 ### Review Disputes And Won't-Fix Decisions
 

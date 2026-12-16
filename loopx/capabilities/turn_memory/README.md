@@ -90,6 +90,31 @@ original Agent, Goal instance, source and extension against the current grant.
 A missing, changed or unreadable grant skips the pending observation. Changing
 the provider never reroutes it. Revocation cannot recall data already sent.
 
+## Revert to a Core without turn memory
+
+Stopping access and downgrading are separate operations. Older catalogs still
+read disabled declarations, and older configuration readers cannot interpret
+this namespace. Before replacing the CLI, save the approved manifests and
+configuration privately. Use the same runtime root throughout.
+
+```sh
+loopx --runtime-root "$ROOT" extension disable openviking-turn-memory --execute
+loopx --runtime-root "$ROOT" machine-config remove --namespace turn_memory --format json
+# Use plan_revision from that preview. Omit removal if the namespace is absent.
+loopx --runtime-root "$ROOT" machine-config remove --namespace turn_memory \
+  --expected-plan-revision "$REVISION" --execute
+loopx --runtime-root "$ROOT" extension uninstall openviking-turn-memory
+loopx --runtime-root "$ROOT" extension uninstall openviking-turn-memory --execute
+```
+
+Namespace removal applies to **all** turn memory bindings in this runtime.
+Repeat the extension steps for any other provider of this capability. The
+[registration operation](../../../docs/reference/extensions.md#runtime-lifecycle)
+preserves provider data and receipts. Switch Core and its companion together,
+then check `machine-config inspect` and `capability show agent-turn-recall`.
+To return, register the provider again and preview the intended grants before
+reapplying them.
+
 ## Extension contract
 
 Use the existing [extension lifecycle](../../../docs/reference/extensions.md).

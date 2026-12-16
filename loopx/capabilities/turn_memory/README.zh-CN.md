@@ -69,6 +69,20 @@ loopx --runtime-root "$ROOT" machine-config inspect --format json
 同批消息逐条复核。授权已撤销、改绑或无法读取时，跳过待发内容，改绑也不会把
 它转发给新服务。已发出的数据无法通过撤权收回。
 
+## 回退到不支持会话记忆的 Core
+
+日常停用只需撤权。回退到旧版时，旧目录还会读取已禁用的扩展声明，旧配置读取器
+也不认识 `turn_memory`。先私下保存已审核的清单和配置，再用当前版本按
+[回退步骤](README.md#revert-to-a-core-without-turn-memory)操作，全程指定同一个运行目录。
+
+1. 停用该能力的扩展。预览并执行 `machine-config remove --namespace turn_memory`，
+   执行时提供预览返回的版本。此操作会移除该运行目录下**所有**会话记忆绑定。
+   没有配置时跳过此步。
+2. 对每个相关扩展预览 `extension uninstall <id>`，确认后加 `--execute` 移除登记。
+   安装包、私有数据和投递回执会保留。
+3. 同时回退 Core 和配套召回包，复核 `machine-config inspect` 和
+   `capability show agent-turn-recall`。再次升级后重新登记扩展，预览并应用所需授权。
+
 ## 权限和验证
 
 扩展沿用 `turn_memory_provider_v1` 进程外 JSON 协议。召回最多 2 秒、5 条、4 KiB，
