@@ -1,7 +1,7 @@
 import type { zh } from './zh';
 
 export const en: typeof zh = {
-  lead: 'After a new thread’s first turn, the agent you choose gives it a short title by the rules below. Titles you set yourself are left alone.',
+  lead: 'After a new thread’s first turn, or when a new Goal (including a managed Goal) is created without an explicit title, the agent you choose gives it a short title by the rules below. Titles you set yourself are left alone.',
   agent: 'Naming agent',
   autoAgent: 'Automatic',
   autoHint: 'Each thread is named by its own agent on its cheapest model: Luna for Codex, Gemini 3.8 Flash Low for Antigravity, Haiku for Claude. A thread whose agent has no model of known price is not named.',

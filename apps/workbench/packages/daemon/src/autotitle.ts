@@ -252,6 +252,11 @@ export class AutoTitle implements DaemonExtension {
     return { queued: threads.length };
   }
 
+  /** Whether the extension may act now: installed, enabled, and holding what renaming needs. */
+  isAllowed(): boolean {
+    return this.allowed();
+  }
+
   /**
    * Suggests a concise title for a newly created Goal whose initial title was derived by truncating
    * the objective. Reuses the extension's permission gate, serialized queue, user naming rules,
@@ -281,12 +286,14 @@ export class AutoTitle implements DaemonExtension {
     const objective = input.objective.trim();
     if (!objective) return null;
     const namer = await this.namerForAgent(input.agent, settings);
-    if (!namer) return null;
+    // Re-check after async model discovery so disabling the extension while listModels() is pending stops before asking an agent.
+    if (!namer || !this.allowed()) return null;
     const targetId = input.threadId ?? input.goalId;
     try {
       const reply = await this.manager.askOnce(namer.agent, namingPrompt(settings.rules, objective, null), {
         model: namer.model, title: `${this.manifest.name.zh} · ${input.goalId.slice(0, 12)}`, timeoutMs: 120_000,
       });
+      if (!this.allowed()) return null;
       const title = cleanTitle(reply);
       if (!title) {
         this.recordError(targetId, '取名的 agent 没有给出标题');
@@ -294,6 +301,7 @@ export class AutoTitle implements DaemonExtension {
       }
       return title;
     } catch (err) {
+      if (!this.allowed()) return null;
       const message = err instanceof Error ? err.message : String(err);
       this.recordError(targetId, message);
       return null;
@@ -321,6 +329,10 @@ export class AutoTitle implements DaemonExtension {
     // On send the answer is still streaming; a finished turn, the second pass and a manual ask see it.
     const firstAnswer = answer ? turnAnswer(this.store.listEvents(threadId, 0, -1), first.turnId).trim() || null : null;
     const namer = await this.namer(threadId, settings);
+    if (!this.allowed()) {
+      if (automatic) return { title: '' };
+      throw new HttpError(403, '自动取名扩展未安装、已停用或缺少权限');
+    }
     if (!namer) {
       if (automatic) return { title: '' };
       throw new HttpError(409, '这个对话的 agent 没有已知价格的模型，自动模式不取名；可在自动取名设置里手动选一个 agent');
@@ -329,6 +341,7 @@ export class AutoTitle implements DaemonExtension {
       const reply = await this.manager.askOnce(namer.agent, namingPrompt(settings.rules, first.text, firstAnswer), {
         model: namer.model, title: `${this.manifest.name.zh} · ${threadId.slice(0, 8)}`, timeoutMs: 120_000,
       });
+      if (automatic && !this.allowed()) return { title: '' };
       const title = cleanTitle(reply);
       if (!title) throw new HttpError(502, '取名的 agent 没有给出标题');
       if (apply) {

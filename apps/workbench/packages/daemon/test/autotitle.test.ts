@@ -356,7 +356,42 @@ test('suggestGoalTitle respects extension permissions, queues behind active nami
     h.extensions.setEnabled(AUTOTITLE_ID, false);
     await h.manager.cancelTurn(asking()!.id);
     assert.equal(await queued, null);
-    await slow;
+    assert.equal(await slow, null, 'an in-flight askOnce whose extension was disabled returns null without writing back');
     assert.equal(h.manager.listThreads({ archived: true }).length, 2, 'queued goal naming opened no agent thread after disable');
+  } finally { await h.close(); }
+});
+
+test('disabling auto-title while model discovery is pending stops before asking an agent on both Goal and thread paths', async () => {
+  const h = await setup();
+  try {
+    // Keep settings.agent = null so namerForAgent() must await listModels().
+    assert.equal(h.autotitle.settings().agent, null);
+    let resolveModels!: (list: Array<{ id: string; label: string }>) => void;
+    let modelRequests = 0;
+    const origListModels = h.manager.listModels.bind(h.manager);
+    h.manager.listModels = (async () => {
+      modelRequests++;
+      return new Promise(resolve => { resolveModels = resolve; });
+    }) as typeof h.manager.listModels;
+
+    // 1. Goal path: disable while listModels() is pending -> zero archived threads, returns null.
+    const pendingGoal = h.autotitle.suggestGoalTitle({ agent: 'claude', objective: '登录接口总是超时', goalId: 'goal-pending-models' });
+    await wait(() => modelRequests === 1);
+    h.extensions.setEnabled(AUTOTITLE_ID, false);
+    resolveModels([{ id: 'haiku', label: 'Haiku' }]);
+    assert.equal(await pendingGoal, null);
+    assert.equal(h.manager.listThreads({ archived: true }).length, 0, 'goal naming never dispatched askOnce after disable during model discovery');
+
+    // 2. Ordinary thread path: disable while listModels() is pending -> zero archived threads, title stays default.
+    h.extensions.setEnabled(AUTOTITLE_ID, true);
+    const thread = await h.manager.createThread({ agent: 'claude', cwd: h.cwd });
+    await h.send(thread.id, '登录接口总是超时');
+    await wait(() => modelRequests === 2);
+    h.extensions.setEnabled(AUTOTITLE_ID, false);
+    resolveModels([{ id: 'haiku', label: 'Haiku' }]);
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(h.manager.listThreads({ archived: true }).length, 0, 'thread naming never dispatched askOnce after disable during model discovery');
+    assert.equal(h.manager.threadView(thread.id).title, '登录接口总是超时');
+    h.manager.listModels = origListModels;
   } finally { await h.close(); }
 });

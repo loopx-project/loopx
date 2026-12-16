@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -7,14 +7,19 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { CodexAppServerAdapter } from '../src/adapters/codex.js';
-import { Store } from '../src/store.js';
-import { Workdirs } from '../src/workdirs.js';
-import { ThreadManager } from '../src/threads.js';
+import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import { AttachmentStore, imagePathNote } from '../src/attachments.js';
 import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import { workspaceRef } from '../src/adapters/loopx/core.js';
+import type { AgentAdapter } from '../src/adapters/types.js';
+import { AUTOTITLE_ID, AutoTitle } from '../src/autotitle.js';
 import { HttpError } from '../src/errors.js';
+import { ExtensionHost } from '../src/extension-host.js';
+import { loadCatalog } from '../src/extensions.js';
 import { LoopxService, type GoalAutoTitleProvider } from '../src/adapters/loopx/service.js';
+import { Store } from '../src/store.js';
+import { ThreadManager } from '../src/threads.js';
+import { Workdirs } from '../src/workdirs.js';
 
 // A core shaped like the real one: projects carry an opaque reference and a title, never a path,
 // and goal.create only knows its own two permission words.
@@ -25,6 +30,7 @@ const proposals = new Map<string, any>();
 const goalTitles = new Map<string, string>();
 const renameEvents: Array<{ kind: 'preview' | 'apply' | 'cancel'; proposalId: string; goalId: string; title?: string; status?: string }> = [];
 let staleNextRenameApplies = 0;
+let onNextRenamePreview: (() => void) | null = null;
 let applies = 0;
 let receiver: { earlyPause: boolean; opens: number; enables: number; enabled: boolean; wrongInstance: boolean; lost: boolean; truncated?: number };
 const sessionId = '5'.repeat(32);
@@ -150,6 +156,11 @@ before(async () => {
         };
         proposals.set(id, proposal);
         renameEvents.push({ kind: 'preview', proposalId: id, goalId: p.goal_id, title: p.title, status: proposal.status });
+        if (onNextRenamePreview) {
+          const hook = onNextRenamePreview;
+          onNextRenamePreview = null;
+          hook();
+        }
         return send(201, { ok: true, proposal });
       }
       const textError =
@@ -1422,4 +1433,112 @@ test('createGoalForExistingThread auto-names blank titles without clobbering the
   await new Promise(r => setTimeout(r, 80));
   assert.equal(goalTitles.get(explicitCreated.goalId), '显式指定的目标标题');
   assert.equal(calls, 1, 'explicit title skips autotitle');
+});
+
+test('disabling auto-title while model discovery is pending skips askOnce and Core rename while always-enabled and pre-disabled controls hold', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-autotitle-models-'));
+  const fakeAcp = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url));
+  const adapter = new ClaudeAcpAdapter([process.execPath, fakeAcp]);
+  const pricedCatalog = [{ id: 'haiku', label: 'Haiku' }];
+  let holdNextModels = false;
+  let resolveHeldModels: (() => void) | null = null;
+  let modelCalls = 0;
+  adapter.models = async () => {
+    modelCalls++;
+    if (holdNextModels) {
+      holdNextModels = false;
+      await new Promise<void>((resolve) => { resolveHeldModels = resolve; });
+    }
+    return pricedCatalog;
+  };
+  const adapters = new Map<string, AgentAdapter>([['claude', adapter]]);
+  const store = new Store(dir);
+  const dirs = new Workdirs([root], join(dir, 'dirs.json'), join(dir, 'scratch'));
+  const manager = new ThreadManager(store, adapters, dirs, new AttachmentStore(dir));
+  const extensions = new ExtensionHost({ store: store.extensions, source: manager, catalog: loadCatalog() });
+  const autotitle = new AutoTitle(extensions.builtin(AUTOTITLE_ID)!, manager, store, extensions);
+  extensions.register(autotitle);
+  extensions.start();
+  extensions.install(AUTOTITLE_ID, ['events.summary', 'transcript.read', 'threads.rename', 'agents.ask']);
+  assert.equal(autotitle.settings().agent, null, 'default automatic model selection');
+
+  const registry = join(dir, 'registry.json');
+  writeFileSync(registry, JSON.stringify({ goals: [] }));
+  const fakeCli = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
+  const service = new LoopxService({
+    dataDir: dir, core, adapters, dirs,
+    cli: { command: [process.execPath, fakeCli], registry },
+    autotitle,
+  });
+  service.attach(manager);
+  manager.loopx = service;
+
+  const idle = (id: string) => waitFor(() => manager.threadView(id).status !== 'running', 15000);
+  const goalEvents = (goalId: string) => renameEvents.filter(e => e.goalId === goalId);
+  try {
+    // Control 1: always enabled -> 1 archived naming thread, 1 preview, 1 apply.
+    const enabledPrev = await service.preview({ agent: 'claude', cwd: granted, permission: 'workspace_auto', objective: '登录接口总是超时，帮我查一下' });
+    const enabledDone = await service.apply({ proposalId: enabledPrev.proposalId, agent: 'claude', permission: 'workspace_auto' });
+    const expectedEnabled = `${enabledPrev.title.slice(0, 5)} | 🐛 修复登录超时`;
+    await waitFor(() => goalTitles.get(enabledDone.goalId) === expectedEnabled, 15000);
+    await idle(enabledDone.threadId);
+    assert.equal(manager.listThreads({ archived: true }).length, 1);
+    assert.equal(goalEvents(enabledDone.goalId).filter(e => e.kind === 'preview').length, 1);
+    assert.equal(goalEvents(enabledDone.goalId).filter(e => e.kind === 'apply' && e.status === 'applied').length, 1);
+
+    // Control 2: disabled before launch -> 0 extra model calls, 0 new archived threads, 0 Core rename requests.
+    extensions.setEnabled(AUTOTITLE_ID, false);
+    const modelCallsBeforePreDisabled = modelCalls;
+    const preDisabledPrev = await service.preview({ agent: 'claude', cwd: granted, permission: 'workspace_auto', objective: '登录接口总是超时，提前停用对照' });
+    const preDisabledDone = await service.apply({ proposalId: preDisabledPrev.proposalId, agent: 'claude', permission: 'workspace_auto' });
+    await idle(preDisabledDone.threadId);
+    await new Promise(r => setTimeout(r, 100));
+    assert.equal(modelCalls, modelCallsBeforePreDisabled);
+    assert.equal(manager.listThreads({ archived: true }).length, 1);
+    assert.equal(goalEvents(preDisabledDone.goalId).length, 0);
+    assert.equal(goalTitles.get(preDisabledDone.goalId), preDisabledPrev.title);
+
+    // Regression 3: disabled while adapter.models() is pending -> 0 new archived threads, 0 Core rename requests, initial title preserved.
+    extensions.setEnabled(AUTOTITLE_ID, true);
+    holdNextModels = true;
+    const racePrev = await service.preview({ agent: 'claude', cwd: granted, permission: 'workspace_auto', objective: '登录接口总是超时，选模期间停用回归' });
+    const raceDone = await service.apply({ proposalId: racePrev.proposalId, agent: 'claude', permission: 'workspace_auto' });
+    await waitFor(() => resolveHeldModels !== null, 10000);
+    extensions.setEnabled(AUTOTITLE_ID, false);
+    resolveHeldModels!();
+    resolveHeldModels = null;
+    await idle(raceDone.threadId);
+    await waitFor(() => !(service as unknown as { autoNamingGoals: Set<string> }).autoNamingGoals.has(raceDone.goalId), 10000);
+    assert.equal(manager.listThreads({ archived: true }).length, 1, 'no naming turn started after disable during model discovery');
+    assert.equal(goalEvents(raceDone.goalId).length, 0, 'no goal.update preview or apply after disable during model discovery');
+    assert.equal(goalTitles.get(raceDone.goalId), racePrev.title, 'initial title stays unchanged');
+  } finally {
+    extensions.dispose();
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('disabling auto-title while Core goal.update preview is in flight cancels the unused preview and never applies', async () => {
+  let enabled = true;
+  const recorded: Array<{ targetId: string; title: string }> = [];
+  const { service } = harness('none', {
+    autotitle: {
+      isAllowed: () => enabled,
+      async suggestGoalTitle() { return '🛑 预览中途停用'; },
+      recordApplied(targetId, title) { recorded.push({ targetId, title }); },
+    },
+  });
+  onNextRenamePreview = () => { enabled = false; };
+  const preview = await service.preview({
+    agent: 'codex', cwd: granted, permission: 'workspace_auto',
+    objective: '验证预览进行中停用扩展时取消提案而不提交',
+  });
+  const done = await service.apply({ proposalId: preview.proposalId, agent: 'codex', permission: 'workspace_auto' });
+  await waitFor(() => renameEvents.some(e => e.goalId === done.goalId && e.kind === 'cancel'));
+  assert.equal(renameEvents.filter(e => e.goalId === done.goalId && e.kind === 'apply').length, 0);
+  assert.equal(goalTitles.get(done.goalId), preview.title);
+  assert.equal(service.binding(done.threadId)?.goalTitle, preview.title);
+  assert.equal(recorded.length, 0);
 });

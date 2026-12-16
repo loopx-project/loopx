@@ -1,7 +1,7 @@
 import type { zh } from './zh';
 
 export const ja: typeof zh = {
-  lead: '新しいスレッドの最初のターンが終わると、選んだエージェントが下のルールで短いタイトルを付けます。自分で付けたタイトルはそのままです。',
+  lead: '新しいスレッドの最初のターン後、またはタイトル未指定の新しい Goal（マネージド Goal を含む）作成後に、選んだエージェントが下のルールで短いタイトルを付けます。自分で付けたタイトルはそのままです。',
   agent: 'タイトルを付けるエージェント',
   autoAgent: '自動',
   autoHint: 'スレッド自身のエージェントの最も安いモデルで付けます。Codex は Luna、Antigravity は Gemini 3.8 Flash Low、Claude は Haiku です。価格の分かるモデルがないエージェントでは付けません',

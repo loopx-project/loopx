@@ -21,6 +21,7 @@ import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatu
 import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
 
 export interface GoalAutoTitleProvider {
+  isAllowed?(): boolean;
   suggestGoalTitle(input: { agent: string; objective: string; goalId: string; threadId?: string }): Promise<string | null>;
   recordApplied?(targetId: string, title: string): void;
 }
@@ -256,9 +257,10 @@ export class LoopxService implements LoopxHooks {
   }): void {
     const autotitle = this.autotitle;
     if (!autotitle) return;
+    const allowed = () => autotitle.isAllowed ? autotitle.isAllowed() : true;
     const objective = input.objective.trim();
     const expectedTitle = input.expectedTitle.trim();
-    if (!objective || !expectedTitle || this.autoNamingGoals.has(input.goalId)) return;
+    if (!allowed() || !objective || !expectedTitle || this.autoNamingGoals.has(input.goalId)) return;
     this.autoNamingGoals.add(input.goalId);
     void (async () => {
       try {
@@ -268,11 +270,11 @@ export class LoopxService implements LoopxHooks {
           goalId: input.goalId,
           threadId: input.threadId,
         });
-        if (!suggested) return;
+        if (!suggested || !allowed()) return;
         const nextTitle = formatAutoGoalTitle(suggested, expectedTitle);
         if (!nextTitle || nextTitle === expectedTitle) return;
         for (let attempt = 0; attempt < 2; attempt++) {
-          if (this.hasLocalGoalTitleChanged(input.goalId, expectedTitle)) return;
+          if (!allowed() || this.hasLocalGoalTitleChanged(input.goalId, expectedTitle)) return;
 
           const { proposal } = await previewGoalRename(input.goalId, nextTitle, randomUUID(), this.core, input.locale);
           const proposalId = typeof proposal?.proposal_id === 'string' ? proposal.proposal_id : '';
@@ -282,7 +284,8 @@ export class LoopxService implements LoopxHooks {
           const currentTitle = typeof proposal.canonical_update_basis?.current_title === 'string'
             ? proposal.canonical_update_basis.current_title
             : null;
-          const previewValid = proposal.status === 'preview_ready'
+          const previewValid = allowed()
+            && proposal.status === 'preview_ready'
             && proposal.action_kind === 'goal.update'
             && previewParams.goal_id === input.goalId
             && previewParams.title === nextTitle
@@ -300,10 +303,10 @@ export class LoopxService implements LoopxHooks {
             // Unrelated registry writes during launch (e.g. recording a managed session) can make the
             // first preview stale without changing display_name; retry once so a fresh preview re-checks
             // current_title against expectedTitle before applying.
-            if (attempt === 0 && err instanceof CoreError && err.status === 409 && err.code === 'action_stale') continue;
+            if (attempt === 0 && allowed() && err instanceof CoreError && err.status === 409 && err.code === 'action_stale') continue;
             return;
           }
-          if (done?.status === 'stale' && attempt === 0) continue;
+          if (done?.status === 'stale' && attempt === 0 && allowed()) continue;
           const outcome = done?.receipt?.outcome;
           if (done?.status !== 'applied'
             || done?.receipt?.projection_verified !== true
