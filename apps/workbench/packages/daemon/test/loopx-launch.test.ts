@@ -6,7 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { imagePathNote } from '../src/attachments.js';
+import { CodexAppServerAdapter } from '../src/adapters/codex.js';
+import { Store } from '../src/store.js';
+import { ThreadManager } from '../src/threads.js';
+import { AttachmentStore, imagePathNote } from '../src/attachments.js';
 import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import { workspaceRef } from '../src/adapters/loopx/core.js';
 import { HttpError } from '../src/errors.js';
@@ -434,6 +437,55 @@ test('a permission reduction during Core lookup takes effect before a join reser
   const joined = await service.join(input);
   assert.equal(joined.permission, 'read_only');
   assert.deepEqual(turns, [joined.threadId]);
+});
+
+test('joins recheck permissions and receiver after model discovery, before storing a thread', async () => {
+  for (const { permission, drift } of [
+    { permission: 'workspace_auto', drift: null },
+    { permission: undefined, drift: null },
+    { permission: undefined, drift: { managedAgentId: 'writer' } },
+    { permission: undefined, drift: { goalInstanceId: 'replacement' } },
+  ]) {
+    const { service, dataDir, cli } = harness();
+    const adapter = new CodexAppServerAdapter(['fixture']);
+    const store = new Store(dataDir);
+    const manager = new ThreadManager(store, new Map([['codex', adapter]]), [root], new AttachmentStore(dataDir));
+    manager.loopx = service;
+    service.attach(manager);
+    try {
+      const base = { goalId: 'g-a', agent: 'codex' };
+      const original = await service.join(base);
+      const change = (expectedPermission: string, permission: string) => service.setGoalPermission('g-a', {
+        threadId: original.threadId, expectedPermission, permission,
+      });
+      await change('read_only', 'workspace_auto');
+      const before = readFileSync(cli.registry, 'utf8');
+      let lookups = 0;
+      adapter.models = async () => {
+        if (++lookups === 1) {
+          if (drift) service.bindings.update(original.threadId, drift);
+          else await change('workspace_auto', 'read_only');
+        }
+        return [{ id: 'example', name: 'Example' }];
+      };
+      const input = { ...base, model: 'example', clientRequestId: 'model-discovery-join' };
+      await rejects(service.join({ ...input, permission }), 409, drift ? 'join_binding_changed' : 'permission_mismatch');
+      assert.equal(lookups, 1);
+      assert.deepEqual(store.listThreads().map(t => t.id), [original.threadId]);
+      assert.deepEqual(service.bindings.threadsOf(base.goalId), [original.threadId]);
+      assert.equal(readFileSync(cli.registry, 'utf8'), before);
+      const retry = await service.join(input);
+      assert.equal(retry.permission, drift ? 'workspace_auto' : 'read_only');
+      assert.equal(service.binding(retry.threadId)?.managedAgentId, drift?.managedAgentId ?? null);
+      assert.equal(service.binding(retry.threadId)?.goalInstanceId, drift?.goalInstanceId ?? null);
+      assert.deepEqual(await service.join(input), retry);
+      assert.equal(lookups, 2);
+      assert.equal(store.listThreads().length, 2);
+    } finally {
+      await manager.shutdown();
+      store.close();
+    }
+  }
 });
 
 test('a permission update remains pinned to an earlier joined conversation after a newer session opens', async () => {

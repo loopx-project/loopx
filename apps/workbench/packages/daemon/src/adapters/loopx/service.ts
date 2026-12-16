@@ -923,7 +923,9 @@ export class LoopxService implements LoopxHooks {
       const namedManagedAgentId = typeof input.managedAgentId === 'string' && input.managedAgentId.trim()
         ? input.managedAgentId.trim()
         : (typeof input.agentId === 'string' && input.agentId.trim() ? input.agentId.trim() : null);
-      const managedAgentId = namedManagedAgentId ?? (earlier?.goalAgentId === goalAgentId ? earlier.managedAgentId : null);
+      const receiver = (defaults: typeof earlier) =>
+        namedManagedAgentId ?? (defaults?.goalAgentId === goalAgentId ? defaults.managedAgentId : null);
+      const managedAgentId = receiver(earlier);
       const goalInstanceId = earlier?.goalInstanceId ?? null;
       const model = typeof input.model === 'string' && input.model ? input.model : undefined;
       const effort = typeof input.effort === 'string' && input.effort ? input.effort : undefined;
@@ -945,6 +947,21 @@ export class LoopxService implements LoopxHooks {
       // A join with a message uses the ordinary first-turn title under the shared Goal.
       const thread = await manager.createThread({
         agent: input.agent, cwd: workspace, title: text ? undefined : state.title || goalId, ...threadMode(adapter, permission),
+        beforePersist: () => {
+          // Model discovery can yield to another conversation changing the shared defaults.
+          try {
+            const current = resolvePermission(workspace);
+            if (current.earlier?.goalInstanceId !== earlier?.goalInstanceId || receiver(current.earlier) !== managedAgentId) {
+              throw new HttpError(409, '会话绑定已变化，请重新查看会话列表', { code: 'join_binding_changed' });
+            }
+            if (exceedsGoalPermission(permission, current.permission)) {
+              throw new HttpError(409, '此 Goal 的权限已收紧，请重新加入', { code: 'permission_mismatch' });
+            }
+          } catch (error) {
+            attempt?.cancelBeforeCreate();
+            throw error;
+          }
+        },
         ...(model ? { model } : {}), ...(effort ? { effort } : {}),
       });
       this.bindings.set(thread.id, { ...binding, goalTitle: state.title, basis: 'workbench', source: 'join' });

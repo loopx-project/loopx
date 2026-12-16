@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { HttpError } from '../../errors.js';
 import type { JoinCoreBindingResult } from './core.js';
@@ -34,6 +34,8 @@ export function reserveJoin(dataDir: string, requestId: unknown, intent: object)
     return { receipt: saved.receipt as JoinReceipt };
   }
   return {
+    // Only this request owns the exclusive reservation. Never release it on an uncertain write.
+    cancelBeforeCreate() { unlinkSync(file); },
     complete(receipt: JoinReceipt) {
       const checksum = digest(JSON.stringify([fingerprint, receipt]));
       writeFileSync(file + '.tmp', JSON.stringify({ receipt, checksum }), { flag: 'wx', mode: 0o600 });
