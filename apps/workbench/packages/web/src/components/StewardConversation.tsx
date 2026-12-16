@@ -1296,7 +1296,13 @@ export function StewardConversation({
       </button>
     </div>}
     {teamVisited && teamAvailable && messages && <GoalTeam hidden={!teamOpen} goal={goalScope?.title || goalId || ''} rows={receipts}
-      lead={localLead && sessionId ? {token,session:sessionId,sync:syncOnForeground} : undefined}
+      lead={localLead && sessionId ? {token, session:sessionId, sync:syncOnForeground, onQuote: quote => {
+        if (busy || unconfirmedPost.current) return;
+        addLocalNote(quote);
+        if (!draft.trim()) setDraft(t('loopx.compare.prompt'));
+        setShowTeam(false);
+        requestAnimationFrame(() => textareaRef.current?.focus());
+      }} : undefined}
       members={roster} messages={messages} disabled={busy || Boolean(unconfirmedPost.current)}
       partialHistory={!!historyPage?.prevCursor} onLoad={() => void loadEarlierHistory()}
       loading={loadingOlder} loadError={loadOlderError} onDraft={beginRequest}/>}
@@ -1593,7 +1599,7 @@ export function StewardConversation({
                       <span className="note-num">{i + 1}</span>
                       <span className="note-body">
                         {n.file ? <span className="note-file" title={n.file}>{n.file}</span> : null}
-                        <span className="note-quote" title={n.quote}>{n.quote}</span>
+                        <span className="note-quote" data-multiline={n.quote.includes('\n')} title={n.quote}>{n.quote}</span>
                         {n.comment ? <span className="note-comment">{n.comment}</span> : null}
                       </span>
                       <button

@@ -3,6 +3,7 @@ import { t } from '../i18n';
 import { redactRawPathsInText } from '../loopx/scope-paths';
 import { readLeadResult, goalLeadMode, type LeadAction, type LeadMode } from '../loopx/manager';
 import { IconArrowRight, IconChevron, IconRefresh } from './icons';
+import { CompareDeliveries } from './CompareDeliveries';
 import { LoopCycleIcon } from './LoopCycleIcon';
 
 function stateLabel(state: string) {
@@ -19,7 +20,8 @@ function stateLabel(state: string) {
   }
 }
 
-function Delivery({token, session, row}: {
+function Delivery({token, session, row, revision}: {
+  revision: number;
   token?: string; session: string; row: LeadMode['deliveries'][number];
 }) {
   const [open, setOpen] = useState(false);
@@ -34,7 +36,7 @@ function Delivery({token, session, row}: {
       .then(result => { if (!controller.signal.aborted) setData(result); })
       .catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
-  }, [open, session, token, row.operation_id, row.agent_id, row.status]);
+  }, [open, session, token, row.operation_id, row.agent_id, row.status, revision]);
   const status = open && data ? data.status : row.status;
   return <div className="gt-delivery" data-status={status}>
     <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
@@ -51,7 +53,41 @@ function Delivery({token, session, row}: {
   </div>;
 }
 
-export function GoalLead({token, session, sync}: {
+function Assignments({token, session, rows, disabled, onQuote, revision}: {
+  revision: number;
+  token?: string; session: string; rows: LeadMode['deliveries']; disabled: boolean; onQuote: (quote: string) => void;
+}) {
+  const [compare, setCompare] = useState(false);
+  const [attention, setAttention] = useState(false);
+  const ready = rows.filter(row => row.status === 'accepted');
+  const issues = rows.filter(row => !['accepted', 'prepared', 'running'].includes(row.status));
+  const grouped = new Map<string, typeof rows>();
+  for (const row of attention ? issues : rows) {
+    const group = grouped.get(row.agent_id) ?? [];
+    group.push(row);
+    grouped.set(row.agent_id, group);
+  }
+  return <section className="gt-operations">
+    <div className="gc-toolbar">
+      <h4>{t('loopx.lead.operations')} · {rows.length}</h4>
+      {!compare && (attention || issues.length > 0) && <button type="button" className="gt-toggle" aria-pressed={attention}
+        onClick={() => setAttention(!attention)}>{t('loopx.team.attention')} · {issues.length}</button>}
+      {(compare || ready.length >= 2) && <button className="gt-toggle" type="button" aria-pressed={compare}
+        onClick={() => setCompare(!compare)}>{t(compare ? 'loopx.compare.back' : 'loopx.compare.open')}</button>}
+    </div>
+    {compare ? <CompareDeliveries revision={revision} token={token} session={session} choices={ready} disabled={disabled} onQuote={onQuote}/>
+      : [...grouped].map(([agent, group]) => {
+          const items = group.map(row => <Delivery key={row.operation_id} revision={revision} row={row} session={session} token={token}/>);
+          return group.length === 1 ? items : <details className="gc-member" key={agent} open>
+            <summary>{agent} · {group.length}</summary>{items}
+          </details>;
+        })}
+    {!compare && !grouped.size && <p role="status">{t('loopx.team.empty')}</p>}
+  </section>;
+}
+
+export function GoalLead({token, session, sync, disabled, onQuote}: {
+  disabled: boolean; onQuote: (quote: string) => void;
   token?: string; session: string; sync: () => void;
 }) {
   const [mode, setMode] = useState<LeadMode>();
@@ -59,6 +95,7 @@ export function GoalLead({token, session, sync}: {
   const [budget, setBudget] = useState('');
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
+  const [revision, setRevision] = useState(0);
   const flight = useRef<AbortController | null>(null);
   const retry = useRef<{key: string; id: string} | null>(null);
   const read = async (action?: LeadAction, background = false) => {
@@ -82,6 +119,7 @@ export function GoalLead({token, session, sync}: {
       const order = new Map(mode?.deliveries.map((row, i) => [row.operation_id, i]));
       const index = (id: string) => order.get(id) ?? order.size;
       data.deliveries.sort((a, b) => index(a.operation_id) - index(b.operation_id));
+      if (!background && !action) setRevision(n => n + 1);
       setMode(data);
       setError('');
       if (action || mode?.busy !== data.busy) sync();
@@ -151,10 +189,8 @@ export function GoalLead({token, session, sync}: {
         {mode.members.map(m => <span key={m.id}>{m.agent_id} · {m.todo_id || m.id}</span>)}
       </div>}
       </>}
-      {mode.deliveries.length > 0 && <section className="gt-operations">
-        <h4>{t('loopx.lead.operations')} · {mode.deliveries.length}</h4>
-        {mode.deliveries.map(row => <Delivery key={row.operation_id} row={row} session={session} token={token}/>)}
-      </section>}
+      {mode.deliveries.length > 0 && <Assignments revision={revision} token={token} session={session} rows={mode.deliveries}
+        disabled={disabled || mode.busy || pending || !!error} onQuote={onQuote}/>}
       {active
         ? <div className="gt-stop"><span>{t('loopx.lead.stopHint')}</span>
             <button type="button" className="gt-toggle" disabled={pending} onClick={() => void read({operation:'pause'})}>{t('loopx.lead.pause')}</button></div>
