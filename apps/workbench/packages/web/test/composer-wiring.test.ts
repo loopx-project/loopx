@@ -63,4 +63,6 @@ test('task dispatch is an explicit composer mode, not the ordinary send path', (
   assert.match(composerBlock, /: dispatchSendActive \? dispatchSend : send\}/, 'only active dispatch sends create a Todo and managed task turn');
   assert.match(app, /dispatchInlineTask\(\{ token, binding, text, signal: abort\.signal \}\)/, 'App uses the typed inline dispatch owner');
   assert.match(app, /setDispatchReceipt\(\{ todoId: result\.todoId \}\)/, 'the created Todo is read back in the composer banner');
+  assert.match(composerBlock, /onStewardDispatch=\{dispatchComposer && binding/, 'Goal conversations can hand the current draft to the steward');
+  assert.match(composerBlock, /openGoalDetailReader\(binding\.goalId, 'steward', \{ stewardDraft: \{ hostId, threadId: selected\?\.id, text \} \}\)/, 'steward dispatch reuses the existing Goal steward draft route');
 });

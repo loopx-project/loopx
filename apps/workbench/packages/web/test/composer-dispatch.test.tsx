@@ -54,6 +54,24 @@ test('an unavailable Goal member cannot enable dispatch from the menu', async ()
   renderer.unmount();
 });
 
+test('the plus menu can hand the draft to the Goal steward', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const calls: string[] = [];
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(createElement(ComposerMenu, {
+      ...baseProps,
+      close: () => calls.push('close'),
+      onStewardDispatch: () => calls.push('steward'),
+    }));
+  });
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'composer-menu-steward-dispatch' }).props.onClick();
+  });
+  assert.deepEqual(calls, ['close', 'steward']);
+  renderer.unmount();
+});
+
 test('ordinary non-Goal composers do not show the dispatch item', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   let renderer!: ReactTestRenderer;

@@ -5377,6 +5377,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               setDispatchActive(active);
             },
           } : undefined}
+          onStewardDispatch={dispatchComposer && binding && binding.permission !== 'read_only'
+            ? text => openGoalDetailReader(binding.goalId, 'steward', { stewardDraft: { hostId, threadId: selected?.id, text } })
+            : undefined}
           left={draftTeam || controller.turn ? undefined : left}
           right={draftTeam || controller.turn ? undefined : right}
           composerActions={controller.turn ? undefined : <>
