@@ -466,6 +466,30 @@ def execution_turn_arguments(
     return None, selector, tuple(delegated_turn_context_arguments(service, row))
 
 
+def committed_todo_completion(service, row: dict, binding: dict) -> bool:
+    """Qualify an already-settled Todo through the Turn controller, without rerunning it."""
+    from ..turn_driver.execution_readback import empty_turn_effects, execution_payload
+    from ..turn_driver.loop_controller import ValidatedTurnReceipt
+
+    result = row["turn_result"]
+    if not binding.get("todo_id") or result.get("status") != "committed" or result.get("result_kind") != "validated_completion":
+        return False
+    key = matching_turn_key(service, row, binding)
+    if not key or row.get("turn_key") != key or result.get("resume_turn_key") != key:
+        return False
+    journal = load_turn_journal(turn_journal_path(service.root, goal_id=service.goal_id, turn_key=key))
+    if not journal or journal.get("turn_key") != key or journal.get("result_kind") != "validated_completion":
+        return False
+    check = journal.get("task_validation")
+    if not isinstance(check, dict) or check.get("ok") is not True:
+        return False
+    replay = execution_payload(journal["plan"], journal, execute=True, replayed=True, effects=empty_turn_effects())
+    receipt = ValidatedTurnReceipt.from_execution(replay)
+    return receipt.turn_key == key and receipt.lineage == {
+        "goal_id": service.goal_id, "agent_id": binding["agent_id"], "todo_id": binding["todo_id"],
+    }
+
+
 def validated_turn_journal(service, row: dict, binding: dict) -> dict | None:
     turn_key = matching_turn_key(service, row, binding)
     if turn_key is None:
