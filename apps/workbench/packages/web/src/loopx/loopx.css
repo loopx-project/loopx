@@ -1281,6 +1281,32 @@
 .original-task p { overflow-wrap: anywhere; }
 .original-composer .goal-failure, .original-composer .original-steer-notice { margin: 0; overflow-wrap: anywhere; }
 
+/* A conversation opened in the Goal reader keeps the page's height under the Goal tabs: the transcript
+   scrolls and the composer stays at the bottom, as in any other conversation. */
+.scroller:has(:is(.managed-goal-page, .goal-details > div:not([hidden])) > .goal-files-reader > .original-composer),
+.scroller:has(:is(.managed-goal-page, .goal-details > div:not([hidden])) > .goal-files-reader > .original-composer) :is(.managed-goal-page, .goal-details, .goal-details > div:not([hidden])) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding-bottom: 0;
+}
+.scroller:has(:is(.managed-goal-page, .goal-details > div:not([hidden])) > .goal-files-reader > .original-composer) { overflow: hidden; }
+.goal-details > .managed-goal-sections { flex: none; }
+.goal-files-reader:has(> .original-composer) { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.goal-files-reader:has(> .original-composer) > .original-transcript {
+  flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent;
+}
+/* Earlier turns fade out under the member line instead of being cut off. */
+.goal-files-reader:has(> .original-composer) > .original-transcript.is-scrolled::before {
+  content: ''; position: sticky; top: 0; z-index: 1; display: block; height: 16px; margin-bottom: -16px;
+  background: linear-gradient(var(--bg), transparent); pointer-events: none;
+}
+.goal-files-reader:has(> .original-composer) > .original-selection { margin-top: 12px; }
+.goal-files-reader:has(> .original-composer) > .original-composer { margin-bottom: calc(14px + var(--safe-bottom)); }
+.goal-files-reader:has(> .original-composer) .original-tech-fold[open] { max-height: 45dvh; overflow-y: auto; }
+
 /* Managed LoopX turn control bar, route tags, launcher, and live SSE turn surface */
 .original-managed-bar {
   display: flex;
