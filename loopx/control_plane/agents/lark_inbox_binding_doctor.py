@@ -61,9 +61,11 @@ def _scan_lark_inbox_bindings(
     agent_ids: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Inspect enabled Lark event inbox bindings via canonical load_registry."""
-    if registry_path is None or not registry_path.is_file():
+    if registry_path is None:
         return []
     try:
+        if not registry_path.is_file():
+            return []
         doc = load_registry(registry_path)
     except Exception:
         return []

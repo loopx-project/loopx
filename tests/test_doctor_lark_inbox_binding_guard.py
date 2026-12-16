@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -630,3 +631,47 @@ def test_advance_idle_session_retained_wait_preserves_and_clears_inbox_drift_war
         assert "inbox_binding_drifted" not in observed
         assert "inbox_binding_status" not in observed
         assert "inbox_binding_blocker" not in observed
+
+
+def test_lark_inbox_binding_doctor_ignores_permission_error_on_unreadable_registry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.agents.lark_inbox_binding_doctor import (
+        build_lark_inbox_binding_doctor_check,
+    )
+
+    registry_path = tmp_path / ".loopx" / "registry.json"
+    runtime_root = tmp_path / "runtime"
+
+    def _raise_permission_error(self: Path) -> bool:
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(Path, "is_file", _raise_permission_error)
+    assert build_lark_inbox_binding_doctor_check(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+    ) is None
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
+def test_lark_inbox_binding_doctor_survives_unreadable_loopx_directory(tmp_path: Path) -> None:
+    from loopx.control_plane.agents.lark_inbox_binding_doctor import (
+        build_lark_inbox_binding_doctor_check,
+    )
+
+    loopx_dir = tmp_path / ".loopx"
+    loopx_dir.mkdir(parents=True)
+    registry_path = loopx_dir / "registry.json"
+    registry_path.write_text('{"goals": []}', encoding="utf-8")
+    runtime_root = tmp_path / "runtime"
+
+    loopx_dir.chmod(0o000)
+    try:
+        result = build_lark_inbox_binding_doctor_check(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+        )
+    finally:
+        loopx_dir.chmod(0o700)
+    assert result is None
