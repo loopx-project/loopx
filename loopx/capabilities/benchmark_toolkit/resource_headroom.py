@@ -55,6 +55,7 @@ def _default_run_command(argv: list[str]) -> str | None:
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=5,
         )
     except (OSError, subprocess.SubprocessError):

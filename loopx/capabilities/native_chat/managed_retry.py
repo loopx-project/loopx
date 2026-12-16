@@ -11,7 +11,7 @@ from ...control_plane.hook_runtime.contracts import TURN_START_HOOK_DISPATCH_SCH
 from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...control_plane.turn_driver.loop_controller import (
-    DEFAULT_BOUNDED_PROGRESS_MAX_TURNS, ScheduledTurnCheck, scheduled_turn_followups,
+    ScheduledTurnCheck, scheduled_turn_followups,
 )
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
@@ -587,7 +587,7 @@ def next_replan_attempt(
     service: Any, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str, *, now_ms: int,
     evidence: dict[str, str] | None = None,
 ) -> tuple[str | None, int | None]:
-    """Recheck each stop or failed review under one current Quota snapshot."""
+    """Recheck each stop or rejected replan under one current Quota snapshot."""
     base = replan_operation(obligation)
     recover = recovery_probe(service, actor, obligation=obligation, evidence=evidence)
     attempt = 0
@@ -622,7 +622,7 @@ def next_replan_attempt(
             return None, None
         for end, check in zip(ends, checks, strict=True):
             delay = check.get("recheck_after_seconds")
-            if not delay:
+            if type(delay) is not int or delay < 0:
                 return None, None
             due = int((end + delay) * 1000)
             if due > now_ms:
@@ -697,6 +697,21 @@ def _resumable_wait(actor: Mapping[str, Any], todo_id: str, waited: Mapping[str,
     return True
 
 
+def advancement_operation(client: object, base: str) -> str | None:
+    """Parse only canonical persisted progress and retry identities for this revision."""
+    if not isinstance(client, str) or not client.startswith("managed." + base):
+        return None
+    suffix = client[len("managed." + base):]
+    if suffix in ADVANCEMENT_ATTEMPT_SUFFIXES:
+        return base
+    if suffix.startswith(ADVANCEMENT_PROGRESS_STEP_PREFIX):
+        step, dot, retry = suffix[len(ADVANCEMENT_PROGRESS_STEP_PREFIX):].partition(".")
+        if (step.isascii() and step.isdecimal() and not step.startswith("0")
+                and dot + retry in ADVANCEMENT_ATTEMPT_SUFFIXES):
+            return base + ADVANCEMENT_PROGRESS_STEP_PREFIX + step
+    return None
+
+
 def held_choice_ids(
     store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], guard: Mapping[str, Any],
     revisions: Mapping[str, str], *, controller: Any = None, history: list[dict[str, Any]] | None = None,
@@ -722,24 +737,17 @@ def held_choice_ids(
             continue
         base = choice_operation(choices)
         owner = retained_choice_owner(store, session, actor, turn)
-        for step in range(DEFAULT_BOUNDED_PROGRESS_MAX_TURNS):
-            operation = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}" if step else base
-            if _owned_execution(owner, turn, operation, choices):
-                pending.pop(tid)
-                if (position >= len(history) and execution.get("result_kind") == "wait"
-                        and index is not None and controller is not None
-                        and _progress_after_wait(store, actor, tid, turn, None, controller=controller, index=index)):
-                    break
-                exhausted = step + 1 == DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
-                if execution.get("status") == "stopped" or exhausted:
-                    proof = stopped_turn_observation(controller, owner, turn, execution)
-                    recovery = None
-                    if exhausted and execution.get("ok") is False:
-                        from .managed_progress import recovered_progress
-
-                        recovery = recovered_progress(store, turn, controller=controller)
-                    stopped.append(ScheduledTurnCheck(execution, exhausted, proof, recovery))
-                break
+        operation = advancement_operation(turn.get("client_turn_id"), base)
+        if not operation or not _owned_execution(owner, turn, operation, choices):
+            continue
+        pending.pop(tid)
+        if (position >= len(history) and execution.get("result_kind") == "wait"
+                and index is not None and controller is not None
+                and _progress_after_wait(store, actor, tid, turn, None, controller=controller, index=index)):
+            continue
+        if execution.get("status") == "stopped":
+            proof = stopped_turn_observation(controller, owner, turn, execution)
+            stopped.append(ScheduledTurnCheck(execution, stop_observation=proof))
     return {
         item["exclude_todo_id"] for item in scheduled_turn_followups(guard, stopped, actor=actor)
         if "exclude_todo_id" in item
