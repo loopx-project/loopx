@@ -850,8 +850,9 @@ questions in order:
    independent product contract. If an existing
    capability already owns that contract, add the implementation to
    `loopx/capabilities/<existing-capability>/` instead of creating a sibling.
-2. **Must LoopX core always ship and maintain the implementation?** If yes, it
-   may be a built-in capability. A new built-in needs a stable id, a real
+2. **Which installation must supply it?** Check [distribution ownership](../development/README.md#distribution-ownership)
+   before moving an import or shared helper. A built-in capability can ship
+   its implementation in an optional wheel. A new built-in needs a stable id, a real
    entrypoint or protocol call site, focused validation, and catalog
    registration.
 3. **Does the implementation need independent installation, enablement,
