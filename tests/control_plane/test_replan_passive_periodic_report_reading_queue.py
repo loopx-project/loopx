@@ -337,3 +337,24 @@ def test_fallback_without_count_requires_valid_binding() -> None:
         agent_todo_source_items=agent_items,
     )
     assert obligation is not None and obligation["required"] is True
+
+
+def test_frontier_counts_only_trust_complete_report_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.control_plane.goals.goal_frontier.projection import frontier_user_open_count
+    from loopx.control_plane.todos import quota_selection
+
+    row = {"role": "user", "todo_id": "a", "status": "open", "task_class": "user_action",
+           "action_kind": "review_periodic_report", "capability_binding_ref": _bound_report_ref(1)}
+    legacy = {"open_count": 1, "gate_open_items": [], "user_action_items": [row]}
+    assert frontier_user_open_count(legacy) == 0
+    assert frontier_user_open_count({**legacy, "user_action_items": [{**row, "role": "USER"}]}) == 1
+    assert frontier_user_open_count({**legacy, "user_action_items": [{**row, "done": True}]}) == 1
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("complete counts, gates and truncated lists should never replay selection")
+
+    monkeypatch.setattr(quota_selection, "project_quota_planning", unexpected)
+    assert frontier_user_open_count({**legacy, "open_count": 2}) == 2
+    assert frontier_user_open_count({**legacy, "gate_open_items": [{"role": "user"}]}) == 1
+    for value, expected in [(1, 0), (0, 1), (2, 1), (True, 1), (-1, 1)]:
+        assert frontier_user_open_count({**legacy, "periodic_report_review_open_count": value}) == expected

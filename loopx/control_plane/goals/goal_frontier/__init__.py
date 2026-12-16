@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-import re
 
 from ...agents.agent_scope import (
     agent_scope_blocking_handoff_gates,
@@ -98,6 +97,7 @@ from .projection import (
     build_vision_continuation_audit as build_vision_continuation_audit,
     build_vision_gap_judge as build_vision_gap_judge,
     compact_replan_obligation as compact_replan_obligation,
+    frontier_user_open_count,
     safe_non_negative_int as safe_non_negative_int,
 )
 from .replan_rules import (
@@ -276,20 +276,6 @@ def autonomous_replan_scope_decision(
     }
 
 
-_PERIODIC_REPORT_REVIEW_BINDING_RE = re.compile(r"^periodic-report-review:r[a-f0-9]{64}$")
-
-
-def _is_bound_periodic_report_review_todo(item: PayloadView) -> bool:
-    if str(item.get("role") or "").strip().lower() != "user":
-        return False
-    if str(item.get("task_class") or "").strip() != "user_action":
-        return False
-    if str(item.get("action_kind") or "").strip() != "review_periodic_report":
-        return False
-    binding_ref = item.get("capability_binding_ref")
-    return isinstance(binding_ref, str) and bool(_PERIODIC_REPORT_REVIEW_BINDING_RE.fullmatch(binding_ref))
-
-
 def _blocking_user_open_count(summary: Payload | None) -> int:
     if not isinstance(summary, dict):
         return 0
@@ -298,32 +284,6 @@ def _blocking_user_open_count(summary: Payload | None) -> int:
         return sum(1 for item in gate_items if isinstance(item, dict) and _todo_item_is_actionable_open(item))
     # Legacy or partial summaries without typed gate projection fail closed.
     return _open_todo_count(summary)
-
-
-def _frontier_owning_user_open_count(summary: Payload | None) -> int:
-    """Exclude passive periodic-report reading-queue items from owning an empty frontier."""
-    open_count = _open_todo_count(summary)
-    if not isinstance(summary, dict) or open_count <= 0:
-        return open_count
-    passive_count = summary.get("periodic_report_review_open_count")
-    if isinstance(passive_count, int) and not isinstance(passive_count, bool) and passive_count >= 0:
-        return max(0, open_count - passive_count)
-    gate_items = summary.get("gate_open_items")
-    action_items = summary.get("user_action_items")
-    if isinstance(gate_items, list) and isinstance(action_items, list):
-        actionable_gates = [
-            item for item in gate_items if isinstance(item, dict) and _todo_item_is_actionable_open(item)
-        ]
-        actionable_actions = [
-            item for item in action_items if isinstance(item, dict) and _todo_item_is_actionable_open(item)
-        ]
-        if len(actionable_gates) + len(actionable_actions) == open_count:
-            return len(actionable_gates) + sum(
-                1
-                for item in actionable_actions
-                if not _is_bound_periodic_report_review_todo(item)
-            )
-    return open_count
 
 
 def _todo_item_is_actionable_open(item: PayloadView) -> bool:
@@ -568,7 +528,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
             ready_deferred_successor_count=_ready_deferred_successor_count(agent_todo_summary, agent_id=agent_id),
             successor_vision_required=successor_vision_required,
             blocking_user_open_count=_blocking_user_open_count(user_todo_summary),
-            user_open_count=_frontier_owning_user_open_count(user_todo_summary),
+            user_open_count=frontier_user_open_count(user_todo_summary),
             succession_gap_count=len(succession_gap_items),
             succession_gap_acknowledged=_succession_gap_acknowledged(succession_gap_items, latest_replan_ack),
             vision_gap_acknowledged=(
