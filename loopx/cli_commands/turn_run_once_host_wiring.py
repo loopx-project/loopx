@@ -107,7 +107,27 @@ def resolve_turn_host_execution_binding(
             return native_host_runner(request, lambda: native_admission.launch_lifetime(
                 operation="native_conversation_turn_launch"))
 
-        host_runner = LocalChatHostRunner(run_native_host)
+        native_remediate = getattr(native_host_runner, "remediate_contract", None)
+        remediate_native_host = None
+        if callable(native_remediate):
+            def remediate_native_host(
+                request: Mapping[str, Any],
+                rejected_result: Mapping[str, Any],
+                remediation: str,
+            ) -> dict[str, Any] | None:
+                return native_remediate(
+                    request,
+                    rejected_result,
+                    remediation,
+                    lambda: native_admission.launch_lifetime(
+                        operation="native_conversation_turn_launch"
+                    ),
+                )
+
+        host_runner = LocalChatHostRunner(
+            run_native_host,
+            remediate_contract=remediate_native_host,
+        )
         session_binding_resolver = native_session_binding_resolver
     elif args.host == "codex-cli":
         if role_preview is not None:

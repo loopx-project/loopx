@@ -417,7 +417,7 @@ def host_result_contract_retry_remediation(
 
     if journal.get("validation_stage") == "host_result_contract":
         reason = str(journal.get("reason") or "").strip()
-        detail = f" ({_redact_remediation_detail(reason, limit=200)})" if reason else ""
+        detail = f" ({_redact_remediation_detail(reason, limit=600)})" if reason else ""
         if autonomous_replan:
             if not (isinstance(plan, Mapping) and is_todoless_autonomous_replan_plan(plan)):
                 return None

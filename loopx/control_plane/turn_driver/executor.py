@@ -1072,15 +1072,46 @@ def _host_result_stage(
         completed_phases = list(TRANSACTION_PHASES[:2])
 
     recorded_plan = journal.get("plan")
+    validation_plan = recorded_plan if from_journal and isinstance(recorded_plan, Mapping) else plan
     if checked_role_receipt is not None and result == checked_role_receipt[0]:
         validation = checked_role_receipt[1]
     else:
         validation = validate_loopx_turn_host_result(
-            recorded_plan if from_journal and isinstance(recorded_plan, Mapping) else plan,
+            validation_plan,
             result or {},
             completion_lifecycle_configured=completion_lifecycle_configured,
             from_journal=from_journal,
         )
+    if (
+        not validation.get("ok")
+        and not from_journal
+        and isinstance(host_runner, LocalChatHostRunner)
+        and host_runner.remediate_contract is not None
+        and isinstance(result, Mapping)
+    ):
+        remediation = host_result_contract_retry_remediation({
+            "plan": validation_plan,
+            "validation_stage": "host_result_contract",
+            "reason": "; ".join(validation.get("errors") or ["host result validation failed"]),
+        })
+        if remediation:
+            try:
+                remediated = host_runner.remediate_contract(request, result, remediation)
+            except Exception:  # noqa: BLE001 - fail closed to original contract failure
+                remediated = None
+            if (
+                isinstance(remediated, Mapping)
+                and remediated.get("turn_key") == result.get("turn_key")
+            ):
+                revalidated = validate_loopx_turn_host_result(
+                    validation_plan,
+                    remediated,
+                    completion_lifecycle_configured=completion_lifecycle_configured,
+                    from_journal=False,
+                )
+                if revalidated.get("ok"):
+                    result = dict(remediated)
+                    validation = revalidated
     if not validation.get("ok"):
         failure = _host_failure(
             plan,
