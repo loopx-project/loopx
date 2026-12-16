@@ -65,6 +65,10 @@ loopx --runtime-root "$ROOT" machine-config inspect --format json
 将 `bindings` 改为 `[]` 或运行 `extension disable openviking-turn-memory --execute`
 即可停用。既有服务端记忆和本地投递回执会保留，恢复时请一并保留回执。
 
+每次调用扩展前，LoopX 都会按原 Agent、Goal 实例、来源和扩展复核当前授权。
+同批消息逐条复核。授权已撤销、改绑或无法读取时，跳过待发内容，改绑也不会把
+它转发给新服务。已发出的数据无法通过撤权收回。
+
 ## 权限和验证
 
 扩展沿用 `turn_memory_provider_v1` 进程外 JSON 协议。召回最多 2 秒、5 条、4 KiB，

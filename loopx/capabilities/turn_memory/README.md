@@ -85,6 +85,11 @@ and `turn_memory_sync` for refresh. To stop all access, replace `bindings` with
 `[]` or use `loopx --runtime-root "$ROOT" extension disable openviking-turn-memory --execute`. Disabling leaves provider data and delivery receipts
 intact. Keep the receipts when restoring an installation.
 
+Before each provider call, including each item in a batch, LoopX checks the
+original Agent, Goal instance, source and extension against the current grant.
+A missing, changed or unreadable grant skips the pending observation. Changing
+the provider never reroutes it. Revocation cannot recall data already sent.
+
 ## Extension contract
 
 Use the existing [extension lifecycle](../../../docs/reference/extensions.md).
