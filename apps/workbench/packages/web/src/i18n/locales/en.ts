@@ -2356,6 +2356,7 @@ export const en: Messages = {
   'composer.queueFailed': (error: string) => `Send failed: ${error}`,
   'composer.queued': 'Queued messages',
   'composer.queue': 'Queued',
+  'composer.queueCount': (n: number) => `${n} queued messages`,
   'composer.modelQueue': 'Model queue',
   'composer.modelQueueWaiting': 'Waiting for model capacity',
   'composer.modelQueuePosition': (position: number) => `Queue position: ${position}`,
