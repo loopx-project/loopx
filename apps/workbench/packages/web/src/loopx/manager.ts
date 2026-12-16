@@ -98,6 +98,7 @@ export interface ManagerHistoryPage {
 }
 
 export interface ManagerSessionSnapshot {
+  managerTail?: string;
   messages: ManagerMessage[];
   activeTurn: ManagerActiveTurn | null;
   historyPage: ManagerHistoryPage | null;
@@ -239,7 +240,7 @@ export async function openManagerSession(
   signal?: AbortSignal,
   agentId?: string,
   hostContainer: 'antigravity' | null = detectStewardHostContainer(),
-): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null; historyPage: ManagerHistoryPage | null }> {
+): Promise<ManagerSessionSnapshot & { sessionId: string }> {
   const created = await call<{ session_id: string }>(token, '/api/loopx/api/chat/sessions', {
     method: 'POST',
     headers: !agentId && hostContainer ? { 'X-LoopX-Host-Container': hostContainer } : undefined,
@@ -250,9 +251,7 @@ export async function openManagerSession(
   const snapshot = await readManagerSessionSnapshot(token, created.session_id, signal);
   return {
     sessionId: created.session_id,
-    messages: snapshot.messages,
-    activeTurn: snapshot.activeTurn,
-    historyPage: snapshot.historyPage,
+    ...snapshot,
   };
 }
 
@@ -379,7 +378,7 @@ export async function switchManagerAgent(
   agentId: string,
   capabilities?: ManagerCapabilities | null,
   signal?: AbortSignal,
-): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null; historyPage: ManagerHistoryPage | null }> {
+): Promise<ManagerSessionSnapshot & { sessionId: string }> {
   const priorProfile = capabilities?.runtimeProfile;
   let runtimeTransactionId: string | null = null;
 
@@ -768,8 +767,33 @@ export async function readManagerSessionSnapshot(
     }
   }
   if (options.goalId) requireGoalCoordinator(snapshot.session, sessionId, options.goalId);
+  return parseSessionPage(sessionId, snapshot, options.goalId);
+}
+
+/** Passive reads must never negotiate an older Core down to unbounded history. */
+export async function refreshManagerTail(
+  token: string | undefined, sessionId: string, signal: AbortSignal, known?: string,
+): Promise<ManagerSessionSnapshot | null> {
+  const path = `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}?${managerHistoryQuery({})}`;
+  const snapshot = await call<Record<string, unknown>>(token, path, {
+    signal, cache: 'no-store', headers: known ? { 'X-LoopX-If-Manager-Tail': known } : {},
+  });
+  if (known && snapshot.ok === true && snapshot.session_id === sessionId && snapshot.unchanged_manager_tail === known) return null;
+  const session = snapshot.session as Record<string, unknown> | null;
+  if (snapshot.ok !== true || session?.session_id !== sessionId || session.channel_id !== 'manager'
+    || session.managed_agent_id != null || session.status === 'closed' || !Array.isArray(snapshot.messages)
+    || snapshot.messages.length > DEFAULT_MANAGER_HISTORY_LIMIT) return null;
+  const page = parseSessionPage(sessionId, snapshot);
+  const active = page.activeTurn;
+  if (active && active.eventsPath !== buildManagerTurnEventsPath(sessionId, active.turnId)) return null;
+  return page;
+}
+
+function parseSessionPage(sessionId: string, snapshot: Record<string, unknown>, goalId?: string): ManagerSessionSnapshot {
+  const marker = snapshot.manager_tail;
   return {
-    messages: parseManagerHistory(snapshot.messages, { goalId: options.goalId }),
+    ...(typeof marker === 'string' && /^[a-f0-9]{64}$/.test(marker) && { managerTail: marker }),
+    messages: parseManagerHistory(snapshot.messages, { goalId }),
     activeTurn: parseManagerActiveTurn(sessionId, snapshot),
     historyPage: parseManagerHistoryPage(snapshot.message_page),
   };
