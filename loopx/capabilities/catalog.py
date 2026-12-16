@@ -185,11 +185,11 @@ def _record_for_installed_capability(
     record: Mapping[str, object],
     *,
     builtin_cli_present: bool,
-    recall_state: Mapping[str, Any] | None,
+    recall_state: Mapping[str, object] | None,
 ) -> Mapping[str, object]:
     if builtin_cli_present:
         return record
-    state: Mapping[str, Any]
+    state: Mapping[str, object]
     if record is BENCHMARK_TOOLKIT_CATALOG_ENTRY:
         state = inspect_benchmark_toolkit_distribution(builtin_cli_present=False)
         provider_id = _register_companion_provider(registry, state)
@@ -213,7 +213,7 @@ def _record_for_installed_capability(
     if state["ready"]:
         return record
     if state["installed"]:
-        provider_id = state["distribution"]
+        provider_id = str(state["distribution"])
         if not any(provider["id"] == provider_id for provider in registry.providers()):
             _register_companion_provider(registry, state)
         return dict(record) | {"provider_id": provider_id, "next_real_step": hint}

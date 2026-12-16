@@ -1607,36 +1607,6 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             _atomic_write_json(path, payload, preserve_mode=True)
             return payload
 
-    def append_completed_response_events(
-        self,
-        session_id: str,
-        turn_id: str,
-        *,
-        response: dict[str, Any],
-        terminal_metadata: dict[str, Any] | None = None,
-        idempotent: bool = False,
-    ) -> None:
-        """Emit the canonical structured-response events for a completed Turn."""
-
-        events: list[tuple[str, dict[str, Any]]] = []
-        for proposal in response.get("proposals") or []:
-            events.append(("proposal.ready", {"proposal": proposal}))
-        if response.get("gate"):
-            events.append(("gate.ready", {"gate": response["gate"]}))
-        events.append(("turn.completed", {**(terminal_metadata or {}), "response": response}))
-        if idempotent:
-            kinds = {kind for kind, _payload in events}
-            existing = [
-                (str(event.get("kind") or ""), event.get("payload"))
-                for event in self.events_after(session_id, turn_id, None)
-                if event.get("kind") in kinds
-            ]
-            if existing != events[: len(existing)]:
-                raise ValueError("chat completion event history conflicts with response")
-            events = events[len(existing) :]
-        for kind, payload in events:
-            self.append_event(session_id, turn_id, kind=kind, payload=payload)
-
     def finalize_managed_turn_completion(
         self,
         session_id: str,
