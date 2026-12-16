@@ -703,6 +703,8 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
     && result.status === "failed"
     && result.ok === false
     && (result.result_kind === "host_failure" || result.result_kind === "validation_failed")
+    && (result.result_kind !== "host_failure"
+      || (!text(result.error_code) && object(result.host_failure).kind !== "contract_rejected"))
     && object(result.agent_selection).host_invoked === true
     && object(result.effects).host_invoked === true
     && object(result.effects).quota_spent === false

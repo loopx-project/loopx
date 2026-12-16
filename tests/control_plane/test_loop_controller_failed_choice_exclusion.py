@@ -79,8 +79,10 @@ def _failed_choice_execution(
     selection_todo_id: str = "todo_failed",
     quota_spent: bool = False,
     spend_count: int = 0,
+    error_code: str | None = None,
+    host_failure: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "ok": False,
         "schema_version": "loopx_turn_execution_v0",
         "mode": "run_once",
@@ -122,13 +124,23 @@ def _failed_choice_execution(
             },
         },
     }
+    if error_code is not None:
+        payload["error_code"] = error_code
+    if host_failure is not None:
+        payload["host_failure"] = host_failure
+    return payload
 
 
 def test_post_dispatch_failed_choice_excludes_only_proven_todo() -> None:
     results = scheduled_turn_followups(
         _guard(),
         [
-            ScheduledTurnCheck(_failed_choice_execution(result_kind="host_failure")),
+            ScheduledTurnCheck(
+                _failed_choice_execution(
+                    result_kind="host_failure",
+                    host_failure={"kind": "timeout", "attempt": 1},
+                )
+            ),
             ScheduledTurnCheck(_failed_choice_execution(result_kind="validation_failed")),
         ],
         actor=_actor(),
@@ -143,6 +155,20 @@ def test_pre_dispatch_or_writeback_or_mismatched_failed_choice_is_not_excluded()
     cases = [
         # Pre-dispatch failure stays eligible for bounded pre-commit retry.
         _failed_choice_execution(host_invoked=False, selection_host_invoked=False),
+        # Read-only selection succeeded (both host_invoked flags true), but work launch was explicitly refused.
+        _failed_choice_execution(
+            error_code="current_turn_work_changed",
+            host_failure={"kind": "contract_rejected", "attempt": 1},
+        ),
+        _failed_choice_execution(
+            error_code="current_turn_selection_changed",
+        ),
+        _failed_choice_execution(
+            error_code="goal_launch_not_allowed",
+        ),
+        _failed_choice_execution(
+            host_failure={"kind": "contract_rejected", "attempt": 1},
+        ),
         # writeback_failed has its own recovery replay path.
         _failed_choice_execution(result_kind="writeback_failed"),
         # Mismatched agent_selection vs receipt lineage must fail closed.
@@ -155,4 +181,4 @@ def test_pre_dispatch_or_writeback_or_mismatched_failed_choice_is_not_excluded()
         [ScheduledTurnCheck(case) for case in cases],
         actor=_actor(),
     )
-    assert results == [{}, {}, {}, {}]
+    assert results == [{}] * len(cases)
