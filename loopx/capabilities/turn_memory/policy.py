@@ -22,19 +22,41 @@ _PREFERENCE_OR_FEEDBACK_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
-_CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
-_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_INLINE_CODE_RE = re.compile(r"(`+)[^\n]+?\1")
 _QUOTED_SEGMENT_RE = re.compile(
-    r'(?:"[^"\n]{1,200}"|\'[^\'\n]{1,200}\'|“[^”\n]{1,200}”|「[^」\n]{1,200}」)'
+    r'(?:"[^"\n]+"|(?<!\w)\'[^\'\n]+\'(?!\w)|“[^”\n]+”|‘[^’\n]+’|「[^」\n]+」|『[^』\n]+』|《[^》\n]+》|«[^»\n]+»)'
 )
 
 
 def _strip_quoted_and_code_examples(text: str) -> str:
     """Remove fenced code blocks, blockquotes, and quoted examples before signal matching."""
-    without_fences = _CODE_FENCE_RE.sub(" ", str(text or ""))
-    non_quoted_lines = [
-        line for line in without_fences.splitlines() if not line.lstrip().startswith(">")
-    ]
+    non_quoted_lines: list[str] = []
+    active_fence_char: str | None = None
+    active_fence_len = 0
+    for line in str(text or "").splitlines():
+        stripped = line.lstrip()
+        if active_fence_char is not None:
+            if stripped.startswith(active_fence_char * active_fence_len) and stripped.strip(active_fence_char).strip() == "":
+                active_fence_char = None
+                active_fence_len = 0
+            continue
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match is not None:
+            fence_token = fence_match.group(1)
+            fence_info = fence_match.group(2)
+            # Backtick info strings cannot contain backticks in CommonMark; inline triple-backtick spans close on same line.
+            if fence_token[0] == "`" and fence_token in fence_info:
+                cleaned_inline = re.sub(r"`{3,}[^`\n]*`{3,}", " ", line)
+                if cleaned_inline.strip() and not cleaned_inline.lstrip().startswith(">"):
+                    non_quoted_lines.append(cleaned_inline)
+                continue
+            active_fence_char = fence_token[0]
+            active_fence_len = len(fence_token)
+            continue
+        if stripped.startswith(">") or line.startswith("    ") or line.startswith("\t"):
+            continue
+        non_quoted_lines.append(line)
     joined = " ".join(non_quoted_lines)
     joined = _INLINE_CODE_RE.sub(" ", joined)
     joined = _QUOTED_SEGMENT_RE.sub(" ", joined)

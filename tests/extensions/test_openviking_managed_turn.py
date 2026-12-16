@@ -3972,3 +3972,93 @@ def test_quota_spend_slot_does_not_scan_full_rollout_log_when_turn_memory_disabl
     assert "openviking_memory_sync" not in spent
     unbounded_calls = [call for call in observed_calls if call[0] is None or call[1] > 1000]
     assert unbounded_calls == [], f"unexpected unbounded rollout reads when turn memory disabled: {observed_calls}"
+
+
+def test_quoted_and_tilde_fenced_examples_stay_personal_while_explicit_rules_share(
+    tmp_path: Path,
+) -> None:
+    """Tilde fences, curly single quotes, backtick fences, and curly double quotes must not trigger Goal-shared capture."""
+    from loopx.capabilities.turn_memory.hooks import capture_channel_turn_memory
+
+    commit_users: list[str] = []
+
+    class _SharedGuardHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._send(200, {"status": "ok", "version": "0.5.8", "user_id": "owner"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length else b"{}"
+            payload = json.loads(raw.decode("utf-8") or "{}")
+            user = str(self.headers.get("X-OpenViking-User") or "")
+            if self.path.endswith("/sessions"):
+                self._send(200, {"status": "ok", "result": {"session_id": payload.get("session_id") or "ov-q"}})
+                return
+            if self.path.endswith("/messages"):
+                self._send(200, {"status": "ok"})
+                return
+            if self.path.endswith("/commit"):
+                commit_users.append(user)
+                self._send(200, {"status": "ok", "result": {"committed": True}})
+                return
+            self._send(404, {"status": "error"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SharedGuardHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        clear_managed_turn_memory_cache()
+        _write_machine_config(
+            tmp_path,
+            enabled=True,
+            auto_recall=False,
+            auto_sync=True,
+            commit_on_compaction=False,
+            goal_shared_memory=True,
+            sync_timeout_seconds=10,
+        )
+        _write_credentials(tmp_path, service_url=f"http://127.0.0.1:{port}")
+        cases = [
+            ("tilde_fence", "~~~text\nalways use plain text\n~~~", False),
+            ("curly_single", "The example says \u2018always use plain text\u2019 for demo output.", False),
+            ("backtick_fence", "```text\nalways use plain text\n```", False),
+            ("curly_double", "The example says \u201calways use plain text\u201d for demo output.", False),
+            ("ordinary_question", "Can you inspect the demo prompt format?", False),
+            ("explicit_rule", "From now on always use plain text in updates.", True),
+            ("explicit_contraction", "Please don't leak internal IDs in reports.", True),
+        ]
+        for idx, (label, text, expect_shared) in enumerate(cases):
+            commit_users.clear()
+            res = capture_channel_turn_memory(
+                runtime_root=tmp_path,
+                session={
+                    "session_id": f"sess-q-{idx}",
+                    "goal_id": "goal-quote-iso",
+                    "managed_agent_id": "agent-quote-iso",
+                },
+                turn={"turn_id": f"turn-q-{idx}", "message": text},
+                outbound_text=f"Reviewed {label}.",
+                surface="lark_steering",
+            )
+            assert res is not None and res["status"] == "synced", (label, res)
+            assert res["committed"] is True, (label, res)
+            assert res["goal_shared_synced"] is expect_shared, (label, res, commit_users)
+            if expect_shared:
+                assert len(commit_users) == 2, (label, commit_users)
+            else:
+                assert len(commit_users) == 1, (label, commit_users)
+    finally:
+        server.shutdown()
+        server.server_close()
