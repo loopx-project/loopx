@@ -45,6 +45,14 @@ def build_host_recovery_record(kind: str, *, native_session_sha256: str | None =
     return record
 
 
+class HostResultWithStoredSession(dict[str, Any]):
+    """Carry the adapter's committed binding outside model-controlled fields."""
+
+    def __init__(self, result: dict[str, Any], session_id: str) -> None:
+        super().__init__(result)
+        self.native_session_sha256 = native_session_digest(session_id)
+
+
 def assess_failed_turn_retry_request(
     request: Mapping[str, Any],
     journal: Mapping[str, Any],
@@ -92,10 +100,18 @@ def assess_failed_turn_retry_request(
         return rejected("host_recovery_shape_mismatch", "failed-Turn native session witness is invalid")
     receipt_value = journal.get("receipt")
     receipt = dict(receipt_value) if isinstance(receipt_value, Mapping) else {}
-    if receipt.get("failed_phase") != "host_execute":
+    plan = journal.get("plan")
+    host = plan.get("host") if isinstance(plan, Mapping) else None
+    rejected_result = (
+        receipt.get("failed_phase") == "validation"
+        and journal.get("validation_stage") == "host_result_contract"
+        and native_digest is not None
+        and isinstance(host, Mapping) and host.get("kind") == "codex-cli"
+    )
+    if receipt.get("failed_phase") != "host_execute" and not rejected_result:
         return rejected(
             "host_failure_phase_mismatch",
-            "failed-Turn session recovery requires a host execution failure",
+            "failed-Turn session recovery requires a host execution failure or a bound rejected result",
         )
     if session_binding_resolver is None:
         return rejected(

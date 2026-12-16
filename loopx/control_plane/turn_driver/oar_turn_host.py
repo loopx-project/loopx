@@ -105,7 +105,7 @@ def oar_turn_session_binding(
 
 
 def _require_oar_turn_completed(
-    prompt_result: Mapping[str, Any], runtime_id: str, native_session_id: str,
+    prompt_result: Mapping[str, Any], runtime_id: str, native_session_id: str, *, resume_id: str | None,
 ) -> None:
     run_kind = str(prompt_result.get("kind") or "")
     raw_outcome = prompt_result.get("outcome")
@@ -115,14 +115,14 @@ def _require_oar_turn_completed(
         reason = str(prompt_result.get("reason") or prompt_result.get("code") or "prompt rejected")
         raise BuiltInHostError(
             f"OAR runtime '{runtime_id}' rejected turn prompt: {reason}",
-            failure_kind="contract_rejected",
+            failure_kind="contract_rejected", native_session_id=resume_id,
         )
     if run_kind == "interrupted" or outcome_kind in {"aborted", "interrupted"}:
         timed_out = prompt_result.get("interrupted_by") == "timeout"
         raise BuiltInHostError(
             f"OAR runtime '{runtime_id}' turn was interrupted",
             failure_kind="executor_timeout" if timed_out else "contract_rejected",
-            native_session_id=(native_session_id or None) if timed_out else None,
+            native_session_id=(native_session_id or None) if timed_out else resume_id,
         )
     if outcome_kind == "failed":
         raw_failure = prompt_result.get("loopx_failure")
@@ -133,12 +133,12 @@ def _require_oar_turn_completed(
         )
         raise BuiltInHostError(
             str(outcome.get("reason") or f"OAR runtime '{runtime_id}' turn failed"),
-            failure_kind=failure_kind,
+            failure_kind=failure_kind, native_session_id=resume_id,
         )
     if run_kind != "ended" or outcome_kind != "completed":
         raise BuiltInHostError(
             f"OAR runtime '{runtime_id}' turn did not complete",
-            failure_kind="contract_rejected",
+            failure_kind="contract_rejected", native_session_id=resume_id,
         )
 
 
@@ -295,6 +295,7 @@ def run_oar_turn_host(
         raise BuiltInHostError(
             f"OAR runtime '{resolved_runtime}' failed to start session: {exc}",
             failure_kind=exc.failure_kind or "contract_rejected",
+            native_session_id=resume_id,
         ) from exc
 
     session_key = str(opened["session_key"])
@@ -336,7 +337,10 @@ def run_oar_turn_host(
     reserved_epoch = secrets.token_hex(32)
     try:
         if resume_id and native_session_id != resume_id:
-            raise BuiltInHostError("OAR did not resume the selected native session", failure_kind="contract_rejected")
+            raise BuiltInHostError(
+                "OAR did not resume the selected native session",
+                failure_kind="contract_rejected", native_session_id=resume_id,
+            )
         store_session(native_session_id, reserved_epoch)
 
         def _observe_oar_event(event: object) -> None:
@@ -369,7 +373,7 @@ def run_oar_turn_host(
         raise BuiltInHostError(
             f"OAR runtime '{resolved_runtime}' turn failed: {exc}",
             failure_kind=exc.failure_kind or "unknown",
-            native_session_id=(native_session_id or None) if exc.failure_kind == "executor_timeout" else None,
+            native_session_id=(native_session_id or None) if exc.failure_kind == "executor_timeout" else resume_id,
         ) from exc
     finally:
         try:
@@ -380,10 +384,13 @@ def run_oar_turn_host(
     if goal_admission is not None:
         goal_admission.require_running(operation=f"oar_{resolved_runtime}_turn_complete")
 
-    _require_oar_turn_completed(prompt_result, resolved_runtime, native_session_id)
+    _require_oar_turn_completed(prompt_result, resolved_runtime, native_session_id, resume_id=resume_id)
     final_id = prompt_result.get("native_session_id")
     if final_id is not None and (not isinstance(final_id, str) or (native_session_id and final_id != native_session_id)):
-        raise BuiltInHostError("OAR native session identity changed during Turn", failure_kind="contract_rejected")
+        raise BuiltInHostError(
+            "OAR native session identity changed during Turn",
+            failure_kind="contract_rejected", native_session_id=resume_id,
+        )
     compacted = (
         compaction_observed or prompt_result.get("compacted") is True
         or prompt_result.get("compaction_observed") is True

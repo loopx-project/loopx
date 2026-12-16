@@ -46,13 +46,30 @@ def _load_baseline_module(
     module = ModuleType("loopx._baseline_slash_command_install")
     module.__file__ = str(REPOSITORY_ROOT / relpath)
     module.__package__ = "loopx"
-    # Historical commit e5d5945f6 imported kiro_cli_goal_mode, opencode_goal_mode,
-    # and pi_goal_mode before those packages moved under loopx/hosts/; agy_goal_mode
+    # Historical commit e5d5945f6 imported the host helpers below before
+    # those packages moved under loopx/hosts/; agy_goal_mode
     # continues resolving via its compatibility shim.
     compiled_source = (
         source.replace("from .kiro_cli_goal_mode", "from .hosts.kiro_cli")
         .replace("from .opencode_goal_mode", "from .hosts.opencode")
         .replace("from .pi_goal_mode", "from .hosts.pi")
+        .replace("from .zcode_goal_mode", "from .hosts.zcode_goal_mode")
+        # The macOS watchdog shipped after this baseline. Require the specific
+        # additions in both rendered prompts and installed skills, byte for byte.
+        .replace(
+            "--with-agy-hooks --execute` and `{cli_bin} sync-global`",
+            "--with-agy-hooks --with-agy-watchdog --execute` on macOS "
+            "(omit `--with-agy-watchdog` on non-macOS) and `{cli_bin} sync-global`",
+        )
+        .replace(
+            "`Stop` recovery with the active",
+            "`Stop` recovery and macOS `~/Library/LaunchAgents/com.loopx.agy-watchdog.<digest>.plist` with the active",
+        )
+        .replace(
+            "`--conversation-id`; do not create",
+            "`--conversation-id`; if already bound on macOS without a loaded "
+            "`com.loopx.agy-watchdog.*` LaunchAgent, rerun that `bind-agent-thread` command immediately; do not create",
+        )
         if source_override is None
         else source
     )

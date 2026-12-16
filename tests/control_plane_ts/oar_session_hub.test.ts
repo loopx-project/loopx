@@ -478,6 +478,42 @@ test("LoopxControlPlaneMcpBridge serves SQLite authority tools, loopback callbac
   }
 });
 
+test("guarded prompts check live settings before dispatch without consuming a turn", async t => {
+  let calls = 0;
+  const runtime = scriptedRuntime({ id: "scripted", turn: turn => { calls++; turn.say("ok"); } });
+  let model: string | null = "carbon";
+  let effort: string | null = "high";
+  const hub = new OarSessionHub({ runtimeResolver: async () => ({
+    ...runtime,
+    session: async (...args: Parameters<typeof runtime.session>) => {
+      const session = await runtime.session(...args);
+      return new Proxy(session, { get(target, key) {
+        if (key === "model") return () => ({ seq: 1, value: model });
+        if (key === "effort") return () => ({ seq: 1, value: effort });
+        const value = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      } });
+    },
+  }) });
+  t.after(() => hub.disposeAll());
+  const opened = await hub.openSession({ runtimeId: "scripted", cwd: await tempDir(t) });
+  const prompt = { sessionKey: opened.session_key, input: "work" };
+  const pinned = decodeSendPromptParams({ ...prompt, expectedModel: "carbon", expectedEffort: "high" });
+  assert.throws(() => decodeSendPromptParams({ ...prompt, expectedModel: 3 }), /must be a string/);
+  for (const [nextModel, nextEffort] of [["neon", "high"], ["carbon", "low"], [null, "high"], ["carbon", null]] as const) {
+    model = nextModel;
+    effort = nextEffort;
+    await assert.rejects(hub.sendPrompt(pinned), { code: "oar_model_confirmation_failed" });
+    assert.equal(calls, 0);
+  }
+  model = "carbon";
+  effort = "high";
+  assert.equal((await hub.sendPrompt(pinned)).text, "ok");
+  effort = "low";
+  assert.equal((await hub.sendPrompt(decodeSendPromptParams({ ...prompt, expected_model: "carbon" }))).text, "ok");
+  assert.equal(calls, 2);
+});
+
 test("Workbench owner loss disposes a pending native open and status reads avoid native discovery", async (t) => {
   let markStarted!: () => void;
   let finishOpen!: () => void;

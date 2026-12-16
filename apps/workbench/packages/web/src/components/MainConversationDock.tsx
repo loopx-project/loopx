@@ -1,3 +1,8 @@
+import { deriveGoalDispatchedAgents, filterDockDispatchedEntries } from '../loopx/goal-dispatch-activity';
+import type { LoopxGoal } from '../loopx/status';
+import type { ManagerDelegation } from '../loopx/manager';
+import type { StoredEvent } from '../timeline';
+import { dispatchLabel } from './GoalDispatchedAgentsStrip';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiError,
@@ -27,6 +32,9 @@ import {
   type EscalationResolvedReceipt,
 } from './StewardInlineCards';
 import { AgentMark, IconChevron, IconClose } from './icons';
+import { clockLabel } from '../timeline';
+import { formatManagedOriginalLabel } from '../loopx/original-conversations';
+import type { SidebarOriginal } from '../loopx/use-managed-sidebar';
 
 export { filterMainDockApprovalCards };
 
@@ -38,12 +46,22 @@ export interface MainConversationDockProps {
   token: string | undefined;
   thread: Thread;
   goalId: string;
+  goal?: LoopxGoal | null;
+  originals?: readonly SidebarOriginal[];
+  onOpenOriginal?: (row: SidebarOriginal) => void;
+  threadEvents?: readonly StoredEvent[];
+  hostSubagents?: readonly import('../loopx/goal-dispatch-activity').DispatchedAgentEntry[];
+  localThreads?: readonly Thread[];
+  delegations?: readonly ManagerDelegation[];
+  coreFailure?: string | null;
+  onOpenGoalSteward?: (goalId: string) => void;
   agents: AgentInfo[];
   sharedState: LoopMatterState;
   openTab?: MainDockTab | null;
   onOpenTabChange?: (tab: MainDockTab | null) => void;
   /** Called whenever the active inline panel changes so the conversation stream can avoid duplicating visible task cards. */
   onActivePanelChange?: (panel: MainDockInlinePanel) => void;
+  inlineGateIds?: readonly string[];
   onOpenOverview?: () => void;
   onOpenThread: (threadId: string) => void;
   onFocusCurrentThread?: (turnId?: string | null) => void;
@@ -102,11 +120,13 @@ export function MainConversationDock({
   token,
   thread,
   goalId,
+  goal, originals, onOpenOriginal, threadEvents, hostSubagents, localThreads, delegations, coreFailure, onOpenGoalSteward,
   agents,
   sharedState: state,
   openTab,
   onOpenTabChange: setOpenTab,
   onActivePanelChange,
+  inlineGateIds,
   onOpenOverview,
   onOpenThread,
   onFocusCurrentThread,
@@ -134,6 +154,23 @@ export function MainConversationDock({
     () => classifiedTasks.filter((item) => item.bucket === 'in_progress'),
     [classifiedTasks],
   );
+  const dockDispatched = useMemo(() => {
+    const workbenchTasks = inProgressTasks.map(item => item.task);
+    const summary = deriveGoalDispatchedAgents({ goalId, goal, agents, delegations, threadEvents, hostSubagents,
+      localThreads: localThreads ?? [thread], workbenchTasks });
+    return filterDockDispatchedEntries(summary, workbenchTasks);
+  }, [goalId, goal, agents, delegations, threadEvents, hostSubagents, localThreads, thread, inProgressTasks]);
+  const activeDispatchedEntries = dockDispatched.activeEntries;
+  const settledDispatchedEntries = dockDispatched.entries.filter(entry => !entry.active);
+  const activeOriginals = (originals ?? []).filter(row => Boolean(row.activeTurnId));
+  const settledOriginals = (originals ?? []).filter(row => !row.activeTurnId);
+  const activeCount = inProgressTasks.length + activeOriginals.length + activeDispatchedEntries.length;
+  const hasLiveActive = inProgressTasks.some(item => item.stateKey === 'running')
+    || activeOriginals.length > 0 || dockDispatched.liveCount > 0;
+  const dispatchIssue = coreFailure ? t('loopx.dispatch.unavailable')
+    : dockDispatched.corePartial ? t('loopx.dispatch.partial')
+    : dockDispatched.workerObservationIssue ? t(`loopx.dispatch.${dockDispatched.workerObservationIssue}`) : null;
+  const openSteward = onOpenGoalSteward ?? onOpenGoal;
   const unseenDoneTasks = useMemo(
     () => classifiedTasks.filter((item) => item.bucket === 'unseen_done'),
     [classifiedTasks],
@@ -142,6 +179,13 @@ export function MainConversationDock({
     () => classifiedTasks.filter((item) => item.bucket === 'done'),
     [classifiedTasks],
   );
+  const settledCount = doneTasks.length + settledOriginals.length + settledDispatchedEntries.length;
+  // A failure must stay visible on the closed pill instead of hiding inside a reassuring "Completed" count.
+  const failedSettledCount = settledOriginals.filter(row => row.status === 'failed' || row.status === 'error').length
+    + settledDispatchedEntries.filter(entry => entry.state === 'failed').length
+    + doneTasks.filter(item => item.tone === 'error').length;
+  const canRevoke = Boolean(state.surface?.loopStandingSupervision);
+  const showProgress = activeCount > 0 || canRevoke;
 
   const runScopedApprovalAction = async (busyKey: string, action: () => Promise<unknown>) => {
     const originScope = scopeKey;
@@ -177,7 +221,7 @@ export function MainConversationDock({
   };
 
   // Child task dock state (multi-option list, detail drill-in, dismiss memory, and in-progress panel).
-  const [panelChoiceByScope, setPanelChoiceByScope] = useState<Record<string, 'approvals' | 'in_progress' | 'unseen_done' | 'done' | null | undefined>>({});
+  const [panelChoiceByScope, setPanelChoiceByScope] = useState<Record<string, MainDockInlinePanel | undefined>>({});
   const [dismissedIdsByScope, setDismissedIdsByScope] = useState<Record<string, string[]>>({});
   const [selectedCardIdByScope, setSelectedCardIdByScope] = useState<Record<string, string | null>>({});
   const [showAllByScope, setShowAllByScope] = useState<Record<string, boolean>>({});
@@ -188,20 +232,28 @@ export function MainConversationDock({
   const hasNewUndismissedApproval = useMemo(() => {
     if (approvalCards.length === 0) return false;
     const dismissed = new Set(dismissedIdsByScope[scopeKey] ?? []);
-    return approvalCards.some((c) => !dismissed.has(c.id));
-  }, [approvalCards, dismissedIdsByScope, scopeKey]);
+    // A gate already visible in the timeline should not also pop the dock open.
+    // The full approval options remain accessible from the dock on demand.
+    return approvalCards.some(card => {
+      const gate = card.kind === 'thread_approval' ? 'approval:' + card.approvalId
+        : card.kind === 'thread_input' ? 'input:' + card.inputId
+        : card.kind === 'core_action_proposal' ? 'action:' + card.proposalId : null;
+      return !dismissed.has(card.id) && !(gate && inlineGateIds?.includes(gate));
+    });
+  }, [approvalCards, dismissedIdsByScope, scopeKey, inlineGateIds]);
 
   const panelChoice = panelChoiceByScope[scopeKey];
   const activeSupPanel: MainDockInlinePanel = useMemo(() => {
-    if (openTab === 'done') return 'done';
+    if (openTab === 'done') return settledCount > 0 ? 'done' : null;
     if (openTab === 'approvals' && approvalCards.length > 0) return 'approvals';
-    if (panelChoice === 'in_progress') return 'in_progress';
+    if (panelChoice === 'in_progress') return (activeCount > 0 || canRevoke) ? 'in_progress' : null;
     if (panelChoice === 'unseen_done') return unseenDoneTasks.length > 0 ? 'unseen_done' : null;
-    if (panelChoice === 'done') return doneTasks.length > 0 ? 'done' : null;
+    if (panelChoice === 'done') return settledCount > 0 ? 'done' : null;
     if (panelChoice === 'approvals') return approvalCards.length > 0 ? 'approvals' : null;
     if (hasNewUndismissedApproval) return 'approvals';
     return null;
-  }, [openTab, approvalCards.length, unseenDoneTasks.length, doneTasks.length, panelChoice, hasNewUndismissedApproval]);
+  }, [openTab, approvalCards.length, unseenDoneTasks.length, settledCount, activeCount, canRevoke,
+    panelChoice, hasNewUndismissedApproval]);
 
   useEffect(() => {
     onActivePanelChange?.(activeSupPanel);
@@ -252,7 +304,40 @@ export function MainConversationDock({
     [closeSupPanel, thread.id, onFocusCurrentThread, onOpenThread, classifiedTasks, state],
   );
 
-  const selectSupPanel = useCallback((next: 'approvals' | 'in_progress' | 'unseen_done' | 'done') => {
+  const openDispatchedEntry = (entry: (typeof dockDispatched.entries)[number]) => {
+    const { target } = entry;
+    if (target.kind === 'thread') return () => onOpenThread(target.threadId);
+    if (target.kind === 'steward') return openSteward ? () => openSteward(target.goalId) : undefined;
+    if (target.kind === 'overview') return onOpenOverview ?? (onOpenGoal ? () => onOpenGoal(target.goalId) : undefined);
+    return undefined;
+  };
+
+  const renderDispatchedRow = (entry: (typeof dockDispatched.entries)[number]) => {
+    const open = openDispatchedEntry(entry);
+    const host = entry.source === 'host_subagent';
+    const icon = !host && agents.find(agent => agent.id === entry.agentId)?.icon;
+    const note = entry.summary || entry.hostSurface;
+    const failed = entry.state === 'failed';
+    return <div key={entry.id} className={`wb-dispatch-row wb-dock-item${entry.active ? '' : ' is-settled'}`} role="listitem"
+      data-testid="wb-sup-dispatched-row" data-dispatch-source={entry.source} data-dispatch-state={entry.state}>
+      <span className={`wb-managed-chip${host ? ' is-sub' : ''}${entry.live ? ' is-live' : failed ? ' is-error' : ''}`} aria-hidden="true">
+        {icon ? <AgentMark path={icon} size={12} /> : host ? (entry.active ? '⚡' : '✓') : '∞'}
+      </span>
+      <span className="wb-dock-item-main">
+        <span className="wb-dispatch-name">{entry.displayName}</span>
+        {note && <span className="wb-dispatch-note">{note}</span>}
+      </span>
+      <span className={`wb-dispatch-source${failed ? ' is-error' : ''}`} data-testid="wb-dispatch-source-badge">
+        {t(host ? 'loopx.dispatch.host' : 'loopx.dispatch.core')}
+      </span>
+      <span className={`sidebar-ws-dot ${entry.live ? 'is-running is-live' : entry.active ? 'is-waiting' : 'is-idle'}`} aria-hidden="true" />
+      <span className={`wb-dispatch-state${entry.live ? ' is-live' : failed ? ' is-error' : ''}`}>{dispatchLabel(entry.state)}</span>
+      {open && <button type="button" className="wb-dock-item-action" aria-label={t('loopx.dispatch.open', entry.displayName)}
+        onClick={() => { closeSupPanel(); open(); }}><IconChevron size={14} /></button>}
+    </div>;
+  };
+
+  const selectSupPanel = useCallback((next: NonNullable<MainDockInlinePanel>) => {
     if (activeSupPanel === next) {
       closeSupPanel();
       return;
@@ -505,7 +590,7 @@ export function MainConversationDock({
             disabled: busy,
             onSelect: () =>
               void runDetailApprovalAction(busyKey, () =>
-                api.stewardReviewTask(card.taskId, { action: 'accept' }),
+                api.stewardReviewTask(card.taskId, { expectedLastTurnId: card.turnId, action: 'accept' }),
               ),
           },
           {
@@ -515,7 +600,7 @@ export function MainConversationDock({
             disabled: busy,
             onSelect: () =>
               void runDetailApprovalAction(busyKey, () =>
-                api.stewardReviewTask(card.taskId, { action: 'rework' }),
+                api.stewardReviewTask(card.taskId, { expectedLastTurnId: card.turnId, action: 'rework' }),
               ),
           },
         ],
@@ -672,12 +757,8 @@ export function MainConversationDock({
     [scopeKey],
   );
 
-  // An older installation may have granted recovery for future host work.
-  // Keep a way to withdraw consent, even when the scope has no running tasks.
-  const canRevoke = Boolean(state.surface?.loopStandingSupervision);
-  const showProgress = inProgressTasks.length > 0 || canRevoke;
-  const hasTaskPanel = approvalCards.length > 0 || retainedEscalationReceipts.length > 0 ||
-    classifiedTasks.length > 0 || showProgress || openTab === 'approvals';
+  const hasTaskPanel = approvalCards.length > 0 || retainedEscalationReceipts.length > 0 || activeCount > 0
+    || canRevoke || unseenDoneTasks.length > 0 || settledCount > 0 || openTab === 'approvals';
 
   const showAllApprovals = Boolean(showAllByScope[scopeKey]);
   const doneExpanded = Boolean(doneOpenByScope[scopeKey]);
@@ -899,8 +980,12 @@ export function MainConversationDock({
           aria-label={t('mainConv.dock.inProgress')}
         >
           <div className="wb-sup-head">
-            <span className="wb-sup-head-title">{t('mainConv.dock.inProgress')}</span>
+            <span className="wb-sup-head-title">{t('mainConv.dock.inProgress')}
+              {activeCount > 0 && <span className="wb-sup-head-count">{activeCount}</span>}
+            </span>
             <div className="wb-sup-head-actions">
+              {onOpenOverview && (dockDispatched.entries.length > 0 || activeOriginals.length + settledOriginals.length > 0)
+                && <button type="button" className="wb-sup-pill-btn" onClick={onOpenOverview}>{t('loopx.tabOverview')}</button>}
               {canRevoke && (
                 <button type="button" className="wb-sup-pill-btn" data-testid="wb-revoke-legacy-recovery"
                   disabled={approvalBusySet.has('recovery')}
@@ -921,10 +1006,25 @@ export function MainConversationDock({
           </div>
 
           {currentApproval.error && <p className="main-dock-error" role="alert">{currentApproval.error}</p>}
-          <div className="wb-sup-list" role="list">
-            {inProgressTasks.length === 0 ? (
-              <p className="wb-sup-empty">{t('mainConv.dock.noInProgress')}</p>
-            ) : (
+          {dispatchIssue && (activeDispatchedEntries.length > 0
+            || Boolean(coreFailure) && (activeOriginals.length > 0 || dockDispatched.entries.length > 0))
+            && <div className="wb-dispatch-issue" role="status">{dispatchIssue}</div>}
+          {activeCount > 0 && <div className="wb-sup-list" role="list">
+            {activeOriginals.map(row => <div key={row.sessionId} role="listitem" className="wb-dispatch-row wb-dock-item wb-sup-original-row"
+              data-testid="wb-sup-original-row" data-original-session-id={row.sessionId}>
+              <span className="wb-managed-chip is-live" aria-hidden="true">∞</span>
+              <span className="wb-dock-item-main">
+                <span className="wb-dispatch-name">{formatManagedOriginalLabel(row, agents)}</span>
+              </span>
+              <span className="sidebar-ws-dot is-running is-live" aria-hidden="true" />
+              <span className="wb-dispatch-state is-live">{t('status.running')}
+                {row.updatedAt && clockLabel(row.updatedAt) && ` · ${clockLabel(row.updatedAt)}`}
+              </span>
+              {onOpenOriginal && <button type="button" className="wb-dock-item-action" aria-label={t('loopx.original.viewDetail')}
+                onClick={() => { closeSupPanel(); onOpenOriginal(row); }}><IconChevron size={14} /></button>}
+            </div>)}
+            {activeDispatchedEntries.map(renderDispatchedRow)}
+            {inProgressTasks.length > 0 && (
               inProgressTasks.map((item) => {
                 const agentInfo = agents.find((a) => a.id === item.task.agent);
                 const agentLbl = agentInfo?.label ?? item.task.agent;
@@ -975,7 +1075,7 @@ export function MainConversationDock({
                 );
               })
             )}
-          </div>
+          </div>}
 
           {doneTasks.length > 0 && (
             <div className="wb-sup-done-section">
@@ -1100,7 +1200,7 @@ export function MainConversationDock({
                         disabled={approvalBusySet.has(`accept:${item.task.id}`)}
                         onClick={() =>
                           void runScopedApprovalAction(`accept:${item.task.id}`, () =>
-                            api.stewardReviewTask(item.task.id, { verdict: 'accepted' }),
+                            api.stewardReviewTask(item.task.id, { expectedLastTurnId: item.task.lastTurnId, verdict: 'accepted' }),
                           )
                         }
                       >
@@ -1122,7 +1222,9 @@ export function MainConversationDock({
           aria-label={t('mainConv.dock.done')}
         >
           <div className="wb-sup-head">
-            <span className="wb-sup-head-title">{t('mainConv.dock.done')}</span>
+            <span className="wb-sup-head-title">{t('mainConv.dock.done')}
+              <span className="wb-sup-head-count">{settledCount}</span>
+            </span>
             <div className="wb-sup-head-actions">
               <button
                 type="button"
@@ -1135,11 +1237,29 @@ export function MainConversationDock({
               </button>
             </div>
           </div>
+          {dispatchIssue && settledDispatchedEntries.length > 0
+            && <div className="wb-dispatch-issue" role="status">{dispatchIssue}</div>}
           <div className="wb-sup-list" role="list">
-            {doneTasks.length === 0 ? (
-              <p className="wb-sup-empty">{t('mainConv.dock.noDone')}</p>
-            ) : (
-              doneTasks.map((item) => {
+            {settledOriginals.map(row => {
+              const failed = row.status === 'failed' || row.status === 'error';
+              const at = row.updatedAt ?? row.createdAt;
+              const time = at && clockLabel(at);
+              return <div key={row.sessionId} role="listitem" className="wb-dispatch-row wb-dock-item wb-sup-original-row is-settled"
+                data-testid="wb-sup-original-row" data-original-session-id={row.sessionId}>
+                <span className={`wb-managed-chip${failed ? ' is-error' : ''}`} aria-hidden="true">∞</span>
+                <span className="wb-dock-item-main">
+                  <span className="wb-dispatch-name">{formatManagedOriginalLabel(row, agents)}</span>
+                </span>
+                <span className={`wb-dispatch-state${failed ? ' is-error' : ''}`}>
+                  {failed ? t('mainConv.dock.status.failed') : t('loopx.handoff.managed')}
+                  {time && ` · ${time}`}
+                </span>
+                {onOpenOriginal && <button type="button" className="wb-dock-item-action" aria-label={t('loopx.original.viewHistory')}
+                  onClick={() => { closeSupPanel(); onOpenOriginal(row); }}><IconChevron size={14} /></button>}
+              </div>;
+            })}
+            {settledDispatchedEntries.map(renderDispatchedRow)}
+            {doneTasks.map((item) => {
                 const agentInfo = agents.find((a) => a.id === item.task.agent);
                 const agentLbl = agentInfo?.label ?? item.task.agent;
                 return (
@@ -1175,8 +1295,7 @@ export function MainConversationDock({
                     </span>
                   </button>
                 );
-              })
-            )}
+            })}
           </div>
         </article>
       )}
@@ -1199,15 +1318,12 @@ export function MainConversationDock({
             type="button"
             role="tab"
             aria-selected={activeSupPanel === 'in_progress'}
-            className={`wb-sup-pill is-progress${activeSupPanel === 'in_progress' ? ' is-active' : ''}`}
+            className={`wb-sup-pill is-progress${hasLiveActive ? ' is-live' : ''}${activeSupPanel === 'in_progress' ? ' is-active' : ''}`}
             data-testid="wb-pill-in-progress"
             onClick={() => selectSupPanel('in_progress')}
           >
-            <span>
-              {inProgressTasks.length > 0
-                ? t('mainConv.sup.pillInProgress', inProgressTasks.length)
-                : t('mainConv.recovery.legacy')}
-            </span>
+            {hasLiveActive && <span className="sidebar-ws-dot is-running" aria-hidden="true" />}
+            <span>{activeCount > 0 ? t('mainConv.sup.pillInProgress', activeCount) : t('mainConv.recovery.legacy')}</span>
           </button>
         )}
         {unseenDoneTasks.length > 0 && (
@@ -1223,16 +1339,18 @@ export function MainConversationDock({
             <span>{t('mainConv.sup.pillUnseenDone', unseenDoneTasks.length)}</span>
           </button>
         )}
-        {doneTasks.length > 0 && (
+        {settledCount > 0 && (
           <button
             type="button"
             role="tab"
             aria-selected={activeSupPanel === 'done'}
-            className={`wb-sup-pill is-done${activeSupPanel === 'done' ? ' is-active' : ''}`}
+            className={`wb-sup-pill is-done${failedSettledCount > 0 ? ' has-failure' : ''}${activeSupPanel === 'done' ? ' is-active' : ''}`}
             data-testid="wb-pill-done"
             onClick={() => selectSupPanel('done')}
           >
-            <span>{t('mainConv.sup.pillDone', doneTasks.length)}</span>
+            {failedSettledCount > 0 && <span className="wb-sup-fail-dot" aria-hidden="true" />}
+            <span>{t('mainConv.sup.pillDone', settledCount)}</span>
+            {failedSettledCount > 0 && <span className="wb-sup-pill-fail">{t('mainConv.sup.pillFailed', failedSettledCount)}</span>}
           </button>
         )}
       </div>

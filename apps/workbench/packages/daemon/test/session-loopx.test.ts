@@ -122,6 +122,7 @@ function world(fixtures: Fixture[]) {
       return thread;
     },
     announceLoopx: () => {},
+    observeActivity: () => {},
     autoHandover: { setOverride: () => {} },
   } as never);
   const local: LocalSessions = new LocalSessions({
@@ -140,6 +141,25 @@ const four: Fixture[] = [
   { id: 's-gone', text: bootstrap('missing') },
   { id: 's-plain', text: 'fix the build', originator: 'codex_cli_rs' },
 ];
+
+test('Workbench thread ids stay out of the native lookup and cannot be re-imported from a stale scan', async () => {
+  const { service, imports } = world([]);
+  const goalId = 'g-core';
+  service.bindings.set('local', { goalId, goalAgentId: 'codex', managedAgentId: null,
+    goalInstanceId: null, workspace: goalRoot, permission: 'read_only', basis: 'workbench', source: 'join' });
+  coreBindings.push({ host_surface: 'workbench', session_id: 'local', goal_id: goalId, agent_id: 'codex' });
+  try {
+    assert.equal((await service.lookup().bindings()).has('local'), false);
+    const session = { agent: 'codex', updatedAt: null, cwd: goalRoot };
+    const info = { goalId, goalTitle: 'Goal', basis: 'core' as const };
+    await service.syncSessions([
+      { ...session, sessionId: 'local', loopx: { ...info, source: 'codex-app' } },
+      { ...session, sessionId: 'stale', loopx: { ...info, source: 'workbench' } },
+    ]);
+    assert.deepEqual(imports, []);
+    assert.deepEqual(service.bindings.threadsOf(goalId), ['local']);
+  } finally { coreBindings.pop(); }
+});
 
 test('a scan recognises core-bound, heartbeat-text, deleted-Goal and ordinary sessions', async () => {
   coreBindings.length = 0;
@@ -818,6 +838,7 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
       return thread;
     },
     announceLoopx: (id: string) => announced.push(id),
+    observeActivity: () => {},
     autoHandover: { setOverride: () => {} },
   } as never);
   const local = new LocalSessions({
@@ -857,4 +878,20 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
   assert.equal(bridgeBound?.goalId, 'g-text');
   assert.equal(bridgeBound?.goalAgentId, 'pi');
   assert.equal(bridgeBound?.managedAgentId, 'bench-seat-bridge');
+});
+
+test('an imported conversation only inherits defaults from the registered project', async () => {
+  for (const workspace of [root, goalRoot]) {
+    const { local, service } = world([{ id: 's-text', text: bootstrap('g-text') }]);
+    service.bindings.set('earlier', {
+      goalId: 'g-text', goalAgentId: 'codex', managedAgentId: 'writer', goalInstanceId: 'one',
+      workspace, permission: 'workspace_auto', basis: 'workbench', source: 'join',
+    });
+    await local.scan();
+    const imported = service.bindings.get('thread-s-text')!;
+    assert.equal(imported.workspace, goalRoot);
+    assert.equal(imported.permission, workspace === goalRoot ? 'workspace_auto' : 'read_only');
+    assert.equal(imported.goalInstanceId, workspace === goalRoot ? 'one' : null);
+    assert.equal(imported.managedAgentId, workspace === goalRoot ? 'writer' : null);
+  }
 });

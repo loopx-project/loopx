@@ -183,7 +183,25 @@ def test_invalid_or_truncated_output_never_becomes_a_snapshot(config, provider, 
     assert provider.snapshots == {}
 
 
-@pytest.mark.parametrize("summary", ["x" * 401, {"invalid": "type"}])
+@pytest.mark.parametrize("length", [400, 401])
+def test_material_summary_follows_core_on_publication_and_replay(config, provider, length):
+    provider.candidate = json.dumps({"result_kind": "validated_progress", "classification": "recorded",
+                                     "next_action": "Validate the artifact.", "summary": "x" * length})
+    first = execute(config)
+    assert first["classification"] == "recorded"
+    if length == 400:
+        assert first["summary"] == "x" * length
+    else:
+        assert "summary" not in first
+    receipts = [json.loads(path.read_text()) for path in Path(config.state_dir).rglob("*.json")]
+    assert [row["candidate"] for row in receipts if row.get("stage") == "completed"] == [first]
+    assert len(provider.snapshots) == 1
+    count = len(provider.requests)
+    assert execute(config) == first
+    assert len(provider.requests) == count
+
+
+@pytest.mark.parametrize("summary", ["x" * 401 + " token=" + "x" * 24, {"invalid": "type"}])
 def test_structurally_invalid_candidate_is_rejected_before_memory_export(config, provider, summary):
     provider.candidate = json.dumps({"result_kind": "validated_progress", "classification": "recorded",
                                     "next_action": "Validate the artifact.", "summary": summary})
@@ -270,7 +288,9 @@ def test_generation_validation_retains_the_complete_source(complete_host_request
         with pytest.raises(AdapterError, match="invalid_typed_candidate"):
             asyncio.run(call)
     else:
-        assert asyncio.run(call)["result_kind"] == "replan_required"
+        generated = asyncio.run(call)
+        assert generated["result_kind"] == "replan_required"
+        assert json.loads(generated["agent_vision_json"]) == vision
 
 
 def test_lifecycle_only_profile_cannot_supply_an_executable_turn(tmp_path):

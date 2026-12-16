@@ -1,7 +1,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { nativeSource, pinSession, prepareSession, readSession, sessionCommand, type SessionOrigin } from '../src/adapters/loopx/session-reader.js';
 
@@ -21,6 +21,48 @@ function setup(t: TestContext) {
   writeFileSync(path, text);
   return { path, dir, text };
 }
+
+test('same-member handoffs expose the live managed journal through the native reader without copying it', async t => {
+  const dir = realpathSync(setup(t).dir);
+  const file = join(dir, 'messages.jsonl');
+  const meta = join(dir, 'session.json');
+  const row = { schema_version: 'loopx_chat_session_state_v1', session_id: basename(dir),
+    session_mode: 'managed_runtime', managed_agent_id: 'writer', goal_id: 'book', goal_instance_id: 'edition' };
+  const message = (role: string, text: string) => ({ schema_version: 'loopx_chat_message_v1', role, text });
+  writeFileSync(meta, JSON.stringify(row));
+  writeFileSync(file, jsonl(message('user', 'Continue chapter 2'), message('error', 'internal trace'),
+    { ...message('agent', 'Finished 📖. password=placeholder'), thinking: 'private reasoning' }));
+  const read = (...args: string[]) => sessionCommand([file, ...args]);
+  const locate = await read('locate');
+  assert.equal(locate.operation, 'locate');
+  assert.equal(locate.host, 'managed');
+  assert.equal(locate.events, 2);
+  assert.equal(locate.receiver, row.session_id);
+  assert.equal(locate.goal_instance_id, 'edition');
+  const timeline = await read('timeline');
+  assert.equal(timeline.operation, 'timeline');
+  assert.deepEqual(timeline.hits.map(hit => hit.role), ['agent', 'user']);
+  assert.doesNotMatch(JSON.stringify(timeline), /placeholder|internal trace|private reasoning/);
+  const search = await read('search', 'chapter');
+  assert.equal(search.operation, 'search');
+  assert.deepEqual(search.hits.map(hit => hit.event), [1]);
+  appendFileSync(file, jsonl(message('user', 'New request')));
+  const answer = await read('read_slice', '2');
+  assert.equal(answer.operation, 'read_slice');
+  assert.equal(answer.events, 3);
+  assert.match(answer.text, /Finished 📖/);
+  assert.doesNotMatch(answer.text, /placeholder/);
+  await assert.rejects(read('read_slice', '9'));
+  for (const change of [{ session_id: 'other' }, { session_mode: 'attached' }, { managed_agent_id: null },
+    { steward_context: {} }, { project_context: {} }]) {
+    writeFileSync(meta, JSON.stringify({ ...row, ...change }));
+    await assert.rejects(read('timeline'));
+  }
+  writeFileSync(meta, JSON.stringify(row));
+  renameSync(file, file + '.old');
+  symlinkSync(file + '.old', file);
+  await assert.rejects(read('timeline'));
+});
 
 test('one receiver reads the original by digest, with bounded Unicode cursors and no copied transcript', async t => {
   const { path, dir } = setup(t);

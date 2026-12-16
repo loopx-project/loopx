@@ -5,14 +5,13 @@ import time
 
 import pytest
 
-from test_chat_ordinary_project import ordinary  # noqa: F401
-from test_lark_private_conversations import connect, connect_group
+from test_lark_private_conversations import connect, connect_group, fast_ordinary  # noqa: F401
 from loopx.extensions.lark.conversation_identity import identity_ref
 
 
 @pytest.fixture
-def active_topic(ordinary):  # noqa: F811
-    store, runtime, provider, transport = connect_group(ordinary)
+def active_topic(fast_ordinary):  # noqa: F811
+    store, runtime, provider, transport = connect_group(fast_ordinary)
     with closing(runtime):
         root = provider.topic("admitted-root", "wait for interrupt")
         assert transport.admit("notes-app", root)["status"] == "durably_accepted"
@@ -157,8 +156,8 @@ def test_exact_control_replay_reverifies_provider_even_after_completion(active_t
     assert path.read_bytes() == before and not provider.writes
 
 
-def test_unknown_topic_keeps_original_source_first_route(ordinary):  # noqa: F811
-    _, runtime, provider, transport = connect_group(ordinary)
+def test_unknown_topic_keeps_original_source_first_route(fast_ordinary):  # noqa: F811
+    _, runtime, provider, transport = connect_group(fast_ordinary)
     with closing(runtime):
         root = provider.topic("unknown-root", "not locally admitted")
         event = provider.topic("unknown-control", "/help", root=root["message_id"])
@@ -171,10 +170,10 @@ def test_unknown_topic_keeps_original_source_first_route(ordinary):  # noqa: F81
         assert sum("auth" in args for args in provider.calls) == 2
 
 
-def test_core_source_preflight_is_fenced_fresh_and_precedes_write_or_replay(ordinary, monkeypatch):  # noqa: F811
+def test_core_source_preflight_is_fenced_fresh_and_precedes_write_or_replay(fast_ordinary, monkeypatch):  # noqa: F811
     from loopx.capabilities.native_chat import external_conversations
 
-    _, runtime, _, transport = connect(ordinary)
+    _, runtime, _, transport = connect(fast_ordinary)
     binding = transport._binding("notes-app")
     source = {"source_ref": "a" * 24, "sender_ref": binding["operator_ref"], "private_human_message": True}
     args = dict(binding_id=binding["binding_id"], source=source, request_ref="b" * 24,
@@ -224,8 +223,8 @@ def test_core_source_preflight_is_fenced_fresh_and_precedes_write_or_replay(ordi
 
 
 @pytest.mark.parametrize("verifier", [False, lambda _: True])
-def test_core_invalid_preflight_cannot_create_canonical_request(ordinary, verifier):  # noqa: F811
-    _, runtime, _, transport = connect(ordinary)
+def test_core_invalid_preflight_cannot_create_canonical_request(fast_ordinary, verifier):  # noqa: F811
+    _, runtime, _, transport = connect(fast_ordinary)
     binding = transport._binding("notes-app")
     source = {"source_ref": "a" * 24, "sender_ref": binding["operator_ref"], "private_human_message": True}
     with closing(runtime):

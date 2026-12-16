@@ -15,6 +15,8 @@ const goalSection = (value: string | null | undefined): GoalSection | null =>
 
 /** A Goal the overview should open, and the section a link named (the old page's tab, or `section=`). */
 export interface GoalRequest {
+  /** Local navigation only. Never serialize a managed receiver into a shared URL. */
+  original?: import('./original-conversations').OriginalConversation;
   goalId: string | null;
   section?: GoalSection | null;
   reportId?: string | null;
@@ -37,12 +39,23 @@ export function goalsBoardTarget(storage: WebHostStorage): string {
   return GOALS_BOARD_HASH;
 }
 
+export function goalConversations(goalId: string, threads: Thread[]): Thread[] {
+  return threads.filter(thread => {
+    const binding = goalOf(thread);
+    return !thread.archivedAt && !thread.loopxInfo?.missing && binding?.handoff?.phase !== 'completed'
+      && (binding?.goalId ?? thread.loopxInfo?.goalId) === goalId;
+  }).sort((a, b) => {
+    const left = a.updatedAt || a.createdAt || '';
+    const right = b.updatedAt || b.createdAt || '';
+    const delta = Date.parse(right) - Date.parse(left);
+    return Number.isNaN(delta) ? right.localeCompare(left) : delta;
+  });
+}
+
 /** Reading a Goal reuses its conversation; it never creates one or starts work. */
 export function goalConversation(goalId: string, threads: Thread[], threadId?: string): Thread | null {
-  return threads.find(thread => (threadId === undefined || thread.id === threadId)
-    && !thread.archivedAt && !thread.loopxInfo?.missing
-    && goalOf(thread)?.handoff?.phase !== 'completed'
-    && (goalOf(thread)?.goalId ?? thread.loopxInfo?.goalId) === goalId) ?? null;
+  const chats = goalConversations(goalId, threads);
+  return (threadId === undefined ? chats[0] : chats.find(thread => thread.id === threadId)) ?? null;
 }
 
 /** Goal identity, and the section a link opened, survive reloads on the steward's in-place reader. */

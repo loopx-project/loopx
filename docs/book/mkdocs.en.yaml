@@ -1,6 +1,7 @@
 INHERIT: ../../mkdocs.yaml
 
 site_name: LoopX · Developer Book
+site_description: "LoopX Developer Book: protocol-first guide to the stateful control plane for long-running AI agents, project onboarding, state machines, and extensions."
 site_url: https://loopx-project.github.io/loopx/docs/book/en/
 docs_dir: en
 site_dir: ../../output/docs-book-en
@@ -14,6 +15,7 @@ hooks: []
 
 theme:
   name: material
+  custom_dir: ../overrides
   language: en
   font: false
   logo: /loopx/docs/assets/loopx-logo.png

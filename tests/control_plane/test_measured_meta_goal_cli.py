@@ -22,6 +22,9 @@ import test_quota_settlement_cli as fixture
 def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch, provider):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    # Share the real CLI entry point for the repeated local settlement calls.
+    # Rendered commands and the independent verification still run as children.
+    monkeypatch.setattr(fixture, "_INPROCESS_CLI_ENABLED", True)
     project, state, registry = fixture._write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     goal = config["goals"][0]

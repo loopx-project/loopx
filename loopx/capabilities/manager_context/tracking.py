@@ -323,7 +323,7 @@ def query(
                     else:
                         item["decision"].pop("reason", None)
                         item["decision"]["reason_visibility"] = "owner_only"
-                        item["request_control"] = {"control_state": controlled["request_control_view"]["control_state"]}
+                        item["request_control"] = _observation_control(controlled["request_control_view"])
                 else:
                     item["request_control"] = None
                     item["read"] = {"status": "unavailable", "at": None}
@@ -399,6 +399,11 @@ def followthrough_page(root, source, *, goals=(), session_id=None, channel_id=No
     return page
 
 
+def _observation_control(view):
+    # Keep the current revision clock without exposing the brief or correction reason.
+    return {k: view[k] for k in ("control_state", "revision_created_at") if k in view} if isinstance(view, dict) else {}
+
+
 def delegation_snapshot(page, coverage, goals):
     """Send only decision inputs across the bridge, excluding briefs, messages and Todo text."""
     def select(row, fields):
@@ -424,7 +429,7 @@ def delegation_snapshot(page, coverage, goals):
         ))
         for key in ("delivery", "read", "decision"):
             facts[key] = select(row.get(key), ("at", "status"))
-        facts["request_control"] = select(row.get("request_control"), ("control_state",))
+        facts["request_control"] = _observation_control(row.get("request_control"))
         facts["agenda"] = select(row.get("agenda"), ("step",))
         facts["linked_todos"] = gate_fields(row.get("linked_todos"))
         facts["return_replies"] = [
@@ -456,7 +461,7 @@ def _observe_delegations(root, session, page, observed_at, coverage, goals):
 
 def record_followup(root, registry, *, session, request, scope, source_store):
     """Attach one promptless reminder to this conversation's original open request."""
-    from ...control_plane.collaboration.links import _core_todos
+    from ...control_plane.collaboration.links import followup_todos
 
     key = request["followup_key"]
     request_id = key.split(".", 1)[0]
@@ -477,7 +482,7 @@ def record_followup(root, registry, *, session, request, scope, source_store):
             links, link_error = _receipt(root, "links", original)
             if decision_error or link_error or state.get("warnings"):
                 raise ValueError("current request evidence unavailable")
-            core = _core_todos(registry, root, goal_id, todo_ids=links.get("todo_ids", []))
+            core = followup_todos(scope, root, original, links.get("todo_ids", []))
             cache_key = (goal_id, (original.get("goal_ref") or {}).get("goal_instance_id"))
             work = read_linked_work(root, registry, original, {cache_key: core}, include_core_details=True)
             current = state.get("readback") or {}

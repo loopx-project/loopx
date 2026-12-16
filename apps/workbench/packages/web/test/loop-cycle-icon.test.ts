@@ -9,7 +9,7 @@ import type { AgentInfo, Api, StewardInlineCard, StewardSurfaceSnapshot, Steward
 import { LoopCycleIcon, type LoopCycleState } from '../src/components/LoopCycleIcon';
 import { LooMark } from '../src/components/icons';
 import { LoopInlineTaskCards } from '../src/components/LoopInlineTaskCards';
-import { MainConversationDock } from '../src/components/MainConversationDock';
+import { MainConversationDock, type MainDockInlinePanel } from '../src/components/MainConversationDock';
 import {
   type LoopMatterState,
 } from '../src/loopx/supervision';
@@ -682,7 +682,7 @@ test('LoopInlineTaskCards renders flat dispatched cards, folds past 3 items, hid
 
 test('MainConversationDock reports active inline panel changes and App wires timeline overlays instead of bottom-sticky cards', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-  const reportedPanels: Array<'approvals' | 'in_progress' | 'unseen_done' | 'done' | null> = [];
+  const reportedPanels: MainDockInlinePanel[] = [];
   const agents: AgentInfo[] = [
     { id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z', available: true } as AgentInfo,
   ];
